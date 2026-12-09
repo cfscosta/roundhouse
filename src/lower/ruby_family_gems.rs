@@ -15,7 +15,8 @@ use crate::build_target::BuildTarget;
 use crate::dialect::ModelBodyItem;
 use crate::expr::ExprNode;
 
-/// (root constant, gem, what a reference would be written against).
+/// (root constant, gem, what a reference would be written against). A root
+/// may be nested (`Net::SSH`): `Net::HTTP` beside it is not the gem's.
 const GEMS: &[(&str, &str, &str)] = &[
     ("Faye", "faye-websocket", "a missing WebSocket adapter"),
     ("EventMachine", "eventmachine", "a missing scheduler"),
@@ -25,6 +26,8 @@ const GEMS: &[(&str, &str, &str)] = &[
     ("RestClient", "rest-client", "a missing HTTP client"),
     ("ElasticAPM", "elastic-apm", "a missing APM agent"),
     ("Puma", "puma", "a missing Puma server"),
+    ("Net::SSH", "net-ssh", "a missing SSH client"),
+    ("Ed25519", "ed25519", "a missing signature library"),
 ];
 
 /// As [`GEMS`], for the gems spinel also ships, as a spin package.

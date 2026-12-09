@@ -42,8 +42,8 @@ fn scoped_consts(app: &App, root: &str) -> crate::det::HashSet<Span> {
     let known = known_names(app);
     let mut out = crate::det::HashSet::default();
     fn walk(expr: &Expr, owner: &str, root: &str, known: &crate::det::HashSet<String>, out: &mut crate::det::HashSet<Span>) {
-        if let ExprNode::Const { path } = &*expr.node
-            && path.first().is_some_and(|seg| seg.as_str() == root)
+        if const_name(expr, root).is_some()
+            && !path_is_rooted(expr)
             && resolves_in_scope(owner, root, known)
         {
             out.insert(expr.span);
@@ -262,15 +262,23 @@ fn send_method(expr: &Expr, root: &str) -> Option<String> {
     Some(method.as_str().to_string())
 }
 
+/// Whether a constant path is written from the top level (`::Oj`).
+fn path_is_rooted(expr: &Expr) -> bool {
+    matches!(&*expr.node, ExprNode::Const { path } if path.first().is_some_and(|seg| seg.as_str().is_empty()))
+}
+
 /// `Oj`, `::Oj`, or `Oj::ParseError`. A constant nested under another class
-/// (`Foo::Oj`) is a different name.
+/// (`Foo::Oj`) is a different name. A nested root (`Net::SSH`) matches its
+/// segments in order: `Net::SSH::Exception` is the gem's, `Net::HTTP` is not.
 fn const_name(expr: &Expr, root: &str) -> Option<String> {
     let ExprNode::Const { path } = &*expr.node else {
         return None;
     };
     let mut parts = path.iter().filter(|seg| !seg.as_str().is_empty());
-    if parts.next().is_none_or(|seg| seg.as_str() != root) {
-        return None;
+    for want in root.split("::") {
+        if parts.next().is_none_or(|seg| seg.as_str() != want) {
+            return None;
+        }
     }
     let mut name = String::from(root);
     for seg in parts {

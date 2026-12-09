@@ -1035,6 +1035,119 @@ pub const GEM_CATALOG: &[GemClass] = &[
     // `include ElasticAPM::SpanHelpers` gives the includer `span_method`
     // and `span_class_method`; the Ruby emit replays those calls.
     GemClass { name: "ElasticAPM::SpanHelpers", class_methods: &[], instance_methods: &[] },
+    // Net::SSH — the SSH client (net-ssh). As Faraday: the real gem on ruby
+    // and jruby, refused elsewhere (`lower::ruby_family_gems`). `start`
+    // yields the session and answers the block's value (the session
+    // without a block); a channel's callbacks answer the channel.
+    GemClass {
+        name: "Net::SSH",
+        class_methods: &[("start", GemTy::Yields("Net::SSH::Connection::Session"))],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "Net::SSH::Connection::Session",
+        class_methods: &[],
+        instance_methods: &[
+            ("open_channel", GemTy::Yields("Net::SSH::Connection::Channel")),
+            ("exec!", GemTy::Untyped),
+            ("exec", GemTy::Untyped),
+            ("loop", GemTy::Untyped),
+            ("process", GemTy::Untyped),
+            ("close", GemTy::Nil),
+            ("closed?", GemTy::Bool),
+            ("busy?", GemTy::Bool),
+            ("host", GemTy::Str),
+            ("options", GemTy::Untyped),
+            ("transport", GemTy::Untyped),
+            ("forward", GemTy::Untyped),
+        ],
+    },
+    GemClass {
+        name: "Net::SSH::Connection::Channel",
+        class_methods: &[],
+        instance_methods: &[
+            ("exec", GemTy::Yields("Net::SSH::Connection::Channel")),
+            ("subsystem", GemTy::Yields("Net::SSH::Connection::Channel")),
+            ("request_pty", GemTy::Yields("Net::SSH::Connection::Channel")),
+            ("send_channel_request", GemTy::Yields("Net::SSH::Connection::Channel")),
+            ("on_data", GemTy::Yields("Net::SSH::Connection::Channel")),
+            ("on_extended_data", GemTy::Yields("Net::SSH::Connection::Channel")),
+            ("on_request", GemTy::Yields("Net::SSH::Connection::Channel")),
+            ("on_close", GemTy::Yields("Net::SSH::Connection::Channel")),
+            ("on_eof", GemTy::Yields("Net::SSH::Connection::Channel")),
+            ("on_process", GemTy::Yields("Net::SSH::Connection::Channel")),
+            ("on_open_failed", GemTy::Yields("Net::SSH::Connection::Channel")),
+            ("send_data", GemTy::Untyped),
+            ("eof!", GemTy::Untyped),
+            ("eof?", GemTy::Bool),
+            ("wait", GemTy::Untyped),
+            ("close", GemTy::Untyped),
+            ("active?", GemTy::Bool),
+            ("closing?", GemTy::Bool),
+            ("local_id", GemTy::Int),
+            ("remote_id", GemTy::Int),
+            ("connection", GemTy::Instance("Net::SSH::Connection::Session")),
+            ("[]", GemTy::Untyped),
+            ("[]=", GemTy::Untyped),
+        ],
+    },
+    // What `on_request` / `on_extended_data` hand their block after the channel.
+    GemClass {
+        name: "Net::SSH::Buffer",
+        class_methods: &[],
+        instance_methods: &[
+            ("read_long", GemTy::Int),
+            ("read_int64", GemTy::Int),
+            ("read_byte", GemTy::Int),
+            ("read_bool", GemTy::Bool),
+            ("read_string", GemTy::Str),
+            ("read", GemTy::Str),
+            ("to_s", GemTy::Str),
+            ("length", GemTy::Int),
+        ],
+    },
+    // `load_data_private_key(data, passphrase, ask_passphrase)` answers the
+    // OpenSSL or ed25519 key; opaque here.
+    GemClass {
+        name: "Net::SSH::KeyFactory",
+        class_methods: &[
+            ("load_data_private_key", GemTy::Untyped),
+            ("load_private_key", GemTy::Untyped),
+            ("load_data_public_key", GemTy::Untyped),
+            ("load_public_key", GemTy::Untyped),
+        ],
+        instance_methods: &[],
+    },
+    GemClass { name: "Net::SSH::Exception", class_methods: &[], instance_methods: MESSAGE_ERROR },
+    GemClass { name: "Net::SSH::AuthenticationFailed", class_methods: &[], instance_methods: MESSAGE_ERROR },
+    GemClass { name: "Net::SSH::ConnectionTimeout", class_methods: &[], instance_methods: MESSAGE_ERROR },
+    GemClass { name: "Net::SSH::Disconnect", class_methods: &[], instance_methods: MESSAGE_ERROR },
+    GemClass { name: "Net::SSH::ChannelOpenFailed", class_methods: &[], instance_methods: MESSAGE_ERROR },
+    GemClass { name: "Net::SSH::ChannelRequestFailed", class_methods: &[], instance_methods: MESSAGE_ERROR },
+    GemClass { name: "Net::SSH::HostKeyError", class_methods: &[], instance_methods: MESSAGE_ERROR },
+    GemClass { name: "Net::SSH::HostKeyMismatch", class_methods: &[], instance_methods: MESSAGE_ERROR },
+    GemClass { name: "Net::SSH::HostKeyUnknown", class_methods: &[], instance_methods: MESSAGE_ERROR },
+    // Ed25519 — the ed25519 signer. As Faraday: the real gem on ruby and
+    // jruby, refused elsewhere (`lower::ruby_family_gems`).
+    GemClass { name: "Ed25519", class_methods: &[], instance_methods: &[] },
+    GemClass {
+        name: "Ed25519::SigningKey",
+        class_methods: &[("generate", GemTy::Instance("Ed25519::SigningKey"))],
+        instance_methods: &[
+            ("verify_key", GemTy::Instance("Ed25519::VerifyKey")),
+            ("sign", GemTy::Str),
+            ("to_bytes", GemTy::Str),
+            ("to_str", GemTy::Str),
+            ("seed", GemTy::Str),
+            ("keypair", GemTy::Str),
+        ],
+    },
+    GemClass {
+        name: "Ed25519::VerifyKey",
+        class_methods: &[],
+        instance_methods: &[("verify", GemTy::Bool), ("to_bytes", GemTy::Str), ("to_str", GemTy::Str)],
+    },
+    GemClass { name: "Ed25519::VerifyError", class_methods: &[], instance_methods: MESSAGE_ERROR },
 ];
 
 const WEBAUTHN_OPTIONS: &[(&str, GemTy)] = &[
@@ -1072,3 +1185,6 @@ const REST_CLIENT_ERROR: &[(&str, GemTy)] = &[
     ("http_headers", GemTy::Untyped),
     ("response", GemTy::Untyped),
 ];
+
+/// An exception read for its message.
+const MESSAGE_ERROR: &[(&str, GemTy)] = &[("message", GemTy::Str), ("to_s", GemTy::Str)];

@@ -118,6 +118,8 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "elastic_apm",
     "onelogin/ruby-saml",
     "marcel",
+    "net/ssh",
+    "ed25519",
 ];
 
 /// Requires in `GEM_REQUIRES` a tree loads only when the app has the gem,
@@ -158,9 +160,18 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str, &str)] = &[
     // http-cookie, which it loads, has a circular require that warns under `-w`.
     ("rest-client", "RestClient", "rest-client"),
     ("elastic_apm", "ElasticAPM", "elastic-apm"),
+    ("net/ssh", "Net::SSH", "net-ssh"),
+    ("ed25519", "Ed25519", "ed25519"),
     // The gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
     ("sitemap_generator", "SitemapGenerator", "sitemap_generator"),
 ];
+
+/// Optional gems a runtime gem loads by itself when they are installed:
+/// (gem, companions). net-ssh reads an ed25519 key only with ed25519 and
+/// bcrypt_pbkdf present and raises `NotImplementedError` otherwise, and no
+/// app body names either. A companion is declared beside its gem only when
+/// the app's lockfile carries it: the author chose that support.
+pub(crate) const LOCKED_COMPANIONS: &[(&str, &[&str])] = &[("net-ssh", &["ed25519", "bcrypt_pbkdf"])];
 
 /// Whether the compiler's own tables have a Ruby-family tree declare or
 /// require `gem`: the runtime gems the emitted Gemfile declares on demand
@@ -177,7 +188,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 33] = [
+    const RUNTIME_GEMS: [(Marker, &str); 35] = [
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -326,6 +337,10 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // SAML 2.0 SP (`OneLogin::RubySaml::*`): real `ruby-saml` gem on the
         // Ruby family, pure-Ruby port over OpenSSL + Zlib on Spinel.
         (Marker::Constant("OneLogin"), "ruby-saml"),
+        // The SSH client and the ed25519 signer, the same way. net-ssh's
+        // own optional gems ride along through `LOCKED_COMPANIONS`.
+        (Marker::Constant("Net::SSH"), "net-ssh"),
+        (Marker::Constant("Ed25519"), "ed25519"),
     ];
     &RUNTIME_GEMS
 }
@@ -887,6 +902,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("bcrypt", GemFate::Modeled),      // catalog/gems: BCrypt::*; has_secure_password
     ("commonmarker", GemFate::Modeled), // catalog/gems: Commonmarker, Commonmarker::Node
     ("discard", GemFate::Modeled),
+    ("ed25519", GemFate::Modeled),     // catalog/gems: Ed25519; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
     ("elastic-apm", GemFate::Modeled), // catalog/gems: ElasticAPM, SpanHelpers; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target     // ingest/discard: include Discard::Model -> scopes + predicates + discard/undiscard (not discard_all/undiscard_all); Relation#unscope(where:)
     ("faye-websocket", GemFate::Modeled), // Spinel faye_websocket: text/open/message/close; no protocols/error events
     ("eventmachine", GemFate::Modeled), // Spinel faye_websocket: schedule runs on the caller, no reactor
@@ -905,6 +921,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("marcel", GemFate::Modeled),      // catalog/gems: Marcel::MimeType (ActiveStorage MIME detector)
     ("mocha", GemFate::Modeled),       // lower/mocha bridge
     ("multi_json", GemFate::Modeled), // ingest/multi_json + lower/oj: on the oj adapter, dump on ruby, jruby and spinel; load, other adapters and every other target refused
+    ("net-ssh", GemFate::Modeled),     // catalog/gems: Net::SSH; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
     ("nokogiri", GemFate::Modeled),    // catalog/gems: Nokogiri
     ("oj", GemFate::Modeled),          // ingest/oj + lower/oj: under Oj.mimic_JSON, load/generate on ruby, jruby and spinel; dump and every other target refused
     ("aws-sdk-s3", GemFate::Modeled), // lower/aws_s3 + runtime/gems/aws_sdk_s3: Client, Resource, Bucket, Object and Presigner for put/get/head/delete/copy/list and URLs, with their common options; every other operation and option reported
@@ -941,6 +958,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("active_record_doctor", GemFate::Infrastructure),
     ("annotaterb", GemFate::Infrastructure),
     ("autotuner", GemFate::Infrastructure),
+    ("bcrypt_pbkdf", GemFate::Infrastructure), // net-ssh's own ed25519 key KDF; no app body calls it, the ruby family declares it with net-ssh (`LOCKED_COMPANIONS`)
     ("better_errors", GemFate::Infrastructure),
     ("benchmark-perf", GemFate::Infrastructure),
     ("binding_of_caller", GemFate::Infrastructure),

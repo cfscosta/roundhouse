@@ -30,7 +30,7 @@ use zip::write::SimpleFileOptions;
 
 use crate::App;
 use crate::emit::{self, EmittedFile};
-use crate::gems::{DEMAND_REQUIRES, GEM_REQUIRES, Marker, VARIATION_MARKER, compiler_runtime_gems};
+use crate::gems::{DEMAND_REQUIRES, GEM_REQUIRES, LOCKED_COMPANIONS, Marker, VARIATION_MARKER, compiler_runtime_gems};
 use crate::ingest::ingest_app;
 
 pub use crate::build_target::{BuildTarget, ParamBindCapability};
@@ -14220,7 +14220,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 10] = [
+    const TEST_GEMS: [(Marker, &str, &str); 12] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -14246,6 +14246,8 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
         (Marker::Constant("OneLogin"), "ruby-saml", "onelogin/ruby-saml"),
         (Marker::Constant("Zip"), "rubyzip", "zip"),
         (Marker::Constant("Marcel"), "marcel", "marcel"),
+        (Marker::Constant("Net::SSH"), "net-ssh", "net/ssh"),
+        (Marker::Constant("Ed25519"), "ed25519", "ed25519"),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
@@ -14751,6 +14753,18 @@ fn apply_runtime_gem_wiring(files: &mut Vec<(String, String)>, app: &App) -> Res
         });
         if demanded {
             needed.push(gem);
+        }
+    }
+    // The optional gems a demanded gem loads by itself, when the app's
+    // lockfile carries them (net-ssh's ed25519 key support).
+    for (gem, companions) in LOCKED_COMPANIONS {
+        if !needed.contains(gem) {
+            continue;
+        }
+        for companion in *companions {
+            if !needed.contains(companion) && app.gem_lock.as_ref().is_some_and(|lock| lock.has(companion)) {
+                needed.push(companion);
+            }
         }
     }
     // A project's extension rows, after the compiler's and in extension
@@ -19875,6 +19889,8 @@ mod tests {
             ("JWT.encode({ a: 1 }, \"k\", \"HS256\")", "jwt"),
             ("RestClient.get(\"http://example.test\")", "rest-client"),
             ("WebAuthn.generate_user_id", "webauthn"),
+            ("Net::SSH.start(\"h\", \"u\") { |ssh| ssh.exec!(\"true\") }", "net-ssh"),
+            ("Ed25519::SigningKey.new(seed).verify_key", "ed25519"),
         ] {
             let mut files = vec![
                 ("test/test_helper.rb".to_string(), "require_relative \"../boot\"\n".to_string()),
@@ -19895,6 +19911,47 @@ mod tests {
             assert!(!gemfile.contains("group :test"), "{gem}: the emptied group stays: {gemfile}");
             assert!(!gemfile.contains("Test-only gems"), "{gem}: its comment stays: {gemfile}");
         }
+    }
+
+    /// net-ssh reads an ed25519 key only with ed25519 and bcrypt_pbkdf
+    /// installed, and no app body names either: an app naming `Net::SSH`
+    /// declares each companion its lockfile carries, and only those.
+    #[test]
+    fn net_ssh_declares_the_companions_its_lock_carries() {
+        let declared = |lock: Option<&str>| {
+            let mut files = vec![
+                (
+                    "app/services/remote_shell.rb".to_string(),
+                    "class RemoteShell\n  def run(host)\n    Net::SSH.start(host, \"u\") { |ssh| ssh.exec!(\"true\") }\n  end\nend\n".to_string(),
+                ),
+                ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
+            ];
+            let mut app = App::new();
+            app.gem_lock = lock.map(crate::gems::Lockfile::parse);
+            apply_runtime_gem_wiring(&mut files, &app).unwrap();
+            let gemfile = files.iter().find(|(p, _)| p == "Gemfile").unwrap().1.clone();
+            ["net-ssh", "ed25519", "bcrypt_pbkdf"].into_iter().filter(|g| gemfile.contains(&format!("gem {g:?}"))).collect::<Vec<_>>()
+        };
+        assert_eq!(declared(None), ["net-ssh"]);
+        let full = "GEM\n  specs:\n    bcrypt_pbkdf (1.1.2)\n    ed25519 (1.4.0)\n    net-ssh (7.3.10)\n\nDEPENDENCIES\n  bcrypt_pbkdf\n  ed25519\n  net-ssh\n";
+        assert_eq!(declared(Some(full)), ["net-ssh", "ed25519", "bcrypt_pbkdf"]);
+        let ssh_only = "GEM\n  specs:\n    net-ssh (7.3.10)\n\nDEPENDENCIES\n  net-ssh\n";
+        assert_eq!(declared(Some(ssh_only)), ["net-ssh"]);
+    }
+
+    /// The boot requires `net/ssh` and `ed25519` only for an app that names
+    /// the constant: `Net::HTTP` alone is not net-ssh's.
+    #[test]
+    fn net_ssh_and_ed25519_are_demand_gated_requires() {
+        for (konst, require, gem) in [("Net::SSH", "net/ssh", "net-ssh"), ("Ed25519", "ed25519", "ed25519")] {
+            assert!(DEMAND_REQUIRES.contains(&(require, konst, gem)), "{require}");
+            assert!(GEM_REQUIRES.contains(&require), "{require}");
+        }
+        assert!(names_constant("Net::SSH.start(host, user) do |ssh|\n", "Net::SSH"));
+        assert!(names_constant("rescue Net::SSH::AuthenticationFailed\n", "Net::SSH"));
+        assert!(names_constant("key = Net::SSH::KeyFactory.load_data_private_key(data, nil, false)\n", "Net::SSH"));
+        assert!(!names_constant("Net::HTTP.get(uri)\n", "Net::SSH"));
+        assert!(!names_constant("x = Foo::Net::SSH.start(h)\n", "Net::SSH"));
     }
 
     /// Only a gem the test groups alone declare is lifted, and a group keeps
@@ -19922,6 +19979,8 @@ mod tests {
             ("client = ::RestClient", "rest-client", "rest-client"),
             ("WebAuthn.generate_user_id", "webauthn", "webauthn"),
             ("Zip::File.open(\"a.zip\") { |z| z }", "rubyzip", "zip"),
+            ("Ed25519::SigningKey.new(seed).verify_key", "ed25519", "ed25519"),
+            ("Net::SSH.start(\"h\", \"u\")", "net-ssh", "net/ssh"),
         ] {
             let mut files = vec![
                 ("test/test_helper.rb".to_string(), "require_relative \"../boot\"\n".to_string()),
