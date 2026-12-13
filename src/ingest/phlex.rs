@@ -106,15 +106,52 @@ const BASE: &str = r##"module Phlex
   class SGML
 __PHLEX_CALL__
 
-    def __phlex_render__(out)
+    # As Phlex's `internal_call`: with a content block, `view_template`
+    # gets a block that writes it (`yield`, `yield(x)`, `block.call`), and
+    # without one it gets none, so `block_given?` reads as in Phlex.
+    def __phlex_render__(out, &given)
       # As Phlex's `internal_call`: an instance renders once, even when
       # the first time wrote nothing (`render?`).
       raise Phlex::DoubleRenderError, __PHLEX_DOUBLE_RENDER__ if @__phlex_out
       @__phlex_out = out
-      before_template
-      view_template
-      after_template
+      return out unless render?
+      __PHLEX_CONTENT__
+      if content
+        before_template(&content)
+        view_template do |*args|
+          if args.length > 0
+            __phlex_yield_args__(content, args)
+          else
+            __phlex_yield__(content)
+          end
+        end
+        after_template(&content)
+      else
+        before_template
+        view_template
+        after_template
+      end
       out
+    end
+
+    def render?
+      true
+    end
+
+    # Phlex's `__yield_content__`: the block gets the component, and its
+    # value is written only when it wrote nothing itself.
+    def __phlex_yield__(content)
+      length = @__phlex_out.bytesize
+      value = content.call(self)
+      __phlex_text__(value) if @__phlex_out.bytesize == length
+      nil
+    end
+
+    def __phlex_yield_args__(content, args)
+      length = @__phlex_out.bytesize
+      value = content.call(*args)
+      __phlex_text__(value) if @__phlex_out.bytesize == length
+      nil
     end
 
     # Phlex's `plain`: unlike a block's value, anything it does not write
@@ -157,6 +194,7 @@ __PHLEX_CALL__
     end
 
     def view_template
+      yield if block_given?
       nil
     end
 
@@ -469,11 +507,15 @@ fn base_source(v3: bool) -> String {
     .replace(
         "__PHLEX_CALL__",
         &pick(
-            "    def call\n      __phlex_render__(String.new)\n    end",
+            "    def call(&content)\n      __phlex_render__(String.new, &content)\n    end",
             // Phlex 3's `call`: `rerenderable: true` lets the component render
             // again once this rendering is over, however it ends.
-            "    def call(rerenderable: false)\n      out = String.new\n      __phlex_render__(out)\n    ensure\n      @__phlex_out = nil if rerenderable && @__phlex_out.equal?(out)\n    end",
+            "    def call(rerenderable: false, &content)\n      out = String.new\n      __phlex_render__(out, &content)\n    ensure\n      @__phlex_out = nil if rerenderable && @__phlex_out.equal?(out)\n    end\n\n    # Phlex 3's `with_content`: the block renders when no other is given.\n    def with_content(&content)\n      raise ArgumentError, \"with_content requires a block.\" unless content\n      @__phlex_content = content\n      self\n    end",
         ),
+    )
+    .replace(
+        "__PHLEX_CONTENT__",
+        &pick("content = given", "content = given || @__phlex_content"),
     )
     .replace(
         "__PHLEX_NESTED_NAME_CHECK__",
@@ -704,6 +746,16 @@ fn own_methods(by_name: &HashMap<ClassId, Vec<&crate::dialect::LibraryClass>>, c
         .collect()
 }
 
+/// Whether a method body ends in `self` or `super`, so it gives back the
+/// receiver or what the parent's method does.
+fn ends_in_self(body: &Expr) -> bool {
+    match &*body.node {
+        crate::expr::ExprNode::Seq { exprs } => exprs.last().is_some_and(ends_in_self),
+        crate::expr::ExprNode::SelfRef | crate::expr::ExprNode::Super { .. } => true,
+        _ => false,
+    }
+}
+
 pub(super) fn lower_components(app: &mut crate::App, sources: &[SourceFile]) -> IngestResult<()> {
     let parents = parents(app);
     let roots = roots(&parents);
@@ -739,6 +791,20 @@ pub(super) fn lower_components(app: &mut crate::App, sources: &[SourceFile]) -> 
     }
     let owns: HashMap<ClassId, HashSet<String>> =
         chains.iter().map(|(id, (chain, _))| (id.clone(), own_methods(&by_name, chain, &declared))).collect();
+    // A component whose `with_content` is the app's own, unless it is seen
+    // to give back the component (its body ends in `self` or `super`):
+    // `render` renders what it returns.
+    let with_content_unknown: HashSet<ClassId> = chains
+        .iter()
+        .filter(|(id, _)| owns.get(*id).is_some_and(|own| own.contains("with_content")))
+        .filter(|(_, (chain, _))| {
+            let defined = chain.iter().flat_map(|c| by_name.get(c).into_iter().flatten()).find_map(|class| {
+                class.methods.iter().find(|m| m.name.as_str() == "with_content" && m.receiver == crate::dialect::MethodReceiver::Instance)
+            });
+            !defined.is_some_and(|m| ends_in_self(&m.body))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
     // For each component, the Phlex names a component under it defines:
     // there a call in the base's methods runs the subclass's method.
     let mut overridden: HashMap<ClassId, HashMap<String, ClassId>> = HashMap::default();
@@ -773,6 +839,15 @@ pub(super) fn lower_components(app: &mut crate::App, sources: &[SourceFile]) -> 
             continue;
         };
         refused.push((id.clone(), at_declaration(class, sources, &reason)));
+    }
+    // Phlex 2 keeps a block given to `new` as the content, which the
+    // rewrite passes on only as `render`'s argument.
+    if !v3 {
+        for (id, error) in constructor_blocks(sources, &selected, &owns, &declared) {
+            if !refused.iter().any(|(r, _)| r == &id) {
+                refused.push((id, error));
+            }
+        }
     }
     let branch_only = branch_only_names(sources, &chains, &by_name);
     let mut deps: HashMap<ClassId, Vec<(ClassId, IngestError)>> = HashMap::default();
@@ -811,6 +886,7 @@ pub(super) fn lower_components(app: &mut crate::App, sources: &[SourceFile]) -> 
                 renders: Vec::new(),
                 branch_only: branch_only.get(&id).cloned().unwrap_or_default(),
                 overridden: overridden.get(&id).cloned().unwrap_or_default(),
+                with_content_unknown: &with_content_unknown,
                 next: 0,
                 touched: false,
             };
@@ -907,6 +983,90 @@ fn at_declaration(class: Option<&crate::dialect::LibraryClass>, sources: &[Sourc
         (Some(source), Some(span)) => refuse(source, span.start as usize, reason),
         _ => IngestError::Unsupported { file: "<phlex>".into(), message: format!("Phlex component: {reason}") },
     }
+}
+
+/// Each `SomeComponent.new` given a block anywhere in the app, other than
+/// as the argument of `render` in a component, which the rewrite passes
+/// on: Phlex 2 keeps the block as the content a later `call` renders, and
+/// the synthesized base would hand it to `initialize`.
+fn constructor_blocks(
+    sources: &[SourceFile],
+    components: &HashSet<ClassId>,
+    owns: &HashMap<ClassId, HashSet<String>>,
+    declared: &HashSet<String>,
+) -> Vec<(ClassId, IngestError)> {
+    struct Scan<'a> {
+        source: &'a SourceFile,
+        components: &'a HashSet<ClassId>,
+        /// Each component's own methods: an app `render` is no Phlex one.
+        owns: &'a HashMap<ClassId, HashSet<String>>,
+        declared: &'a HashSet<String>,
+        nesting: Vec<String>,
+        /// Where a `render` argument the rewrite takes apart starts.
+        passed: HashSet<usize>,
+        found: Vec<(ClassId, IngestError)>,
+    }
+    impl Scan<'_> {
+        fn nested(&mut self, path: Option<Vec<String>>, visit: impl FnOnce(&mut Self)) {
+            let depth = self.nesting.len();
+            self.nesting.extend(path.unwrap_or_default());
+            visit(self);
+            self.nesting.truncate(depth);
+        }
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Scan<'_> {
+        fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+            self.nested(class_name_path(node), |scan| ruby_prism::visit_class_node(scan, node));
+        }
+
+        fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+            let path = super::util::module_name_path(node);
+            self.nested(path, |scan| ruby_prism::visit_module_node(scan, node));
+        }
+
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            let scope = self.nesting.join("::");
+            let name = constant_id_str(&node.name());
+            let component = ClassId(Symbol::from(scope.as_str()));
+            if name == "render"
+                && node.receiver().is_none()
+                && self.components.contains(&component)
+                && !self.owns.get(&component).is_some_and(|own| own.contains("render"))
+            {
+                let args: Vec<_> = node.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+                if let [only] = args.as_slice() {
+                    self.passed.insert(only.location().start_offset());
+                }
+            }
+            let offset = node.location().start_offset();
+            if name == "new" && node.block().is_some() && !self.passed.contains(&offset) {
+                let target = node.receiver().filter(|r| r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some()).and_then(|r| {
+                    let written = std::str::from_utf8(r.location().as_slice()).ok()?.to_string();
+                    resolve_constant(&written, &scope, self.declared)
+                });
+                if let Some(target) = target.map(|t| ClassId(Symbol::from(t.as_str()))).filter(|t| self.components.contains(t)) {
+                    let reason = format!(
+                        "`{}.new` is given a block, which Phlex 2 keeps as the content; that is lowered only as `render`'s argument in a component",
+                        target.0
+                    );
+                    self.found.push((target, refuse(self.source, offset, &reason)));
+                }
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    let mut found = Vec::new();
+    for source in sources {
+        // `Card.new { }` or `Card::new { }`.
+        if !source.text.contains("new") {
+            continue;
+        }
+        let parsed = super::prism::parse_silent(source.text.as_bytes());
+        let mut scan = Scan { source, components, owns, declared, nesting: Vec::new(), passed: HashSet::default(), found: Vec::new() };
+        ruby_prism::Visit::visit(&mut scan, &parsed.node());
+        found.extend(scan.found);
+    }
+    found
 }
 
 /// For each component, the Phlex names (`phlex_name`) a class-body branch
@@ -1073,6 +1233,8 @@ struct Rewriter<'s> {
     /// Phlex names a component under this one defines, each with one
     /// such component: a call here runs that one's method when it renders.
     overridden: HashMap<String, ClassId>,
+    /// Components whose own `with_content` may not give back the component.
+    with_content_unknown: &'s HashSet<ClassId>,
     next: usize,
     /// Whether the method being rewritten held a Phlex call: one that
     /// held none keeps its ingested body and spans.
@@ -1214,9 +1376,6 @@ impl<'s> Rewriter<'s> {
 
     fn rewrite_def(&mut self, def: &ruby_prism::DefNode<'_>) -> IngestResult<String> {
         let name = constant_id_str(&def.name());
-        if name == "view_template" && def.parameters().is_some_and(|p| p.block().is_some()) {
-            return Err(self.fail(def.location().start_offset(), "a `view_template` that takes the content block is not lowered yet"));
-        }
         // Through `node`, which refuses a heredoc: copied, a default's
         // opener would lose the body that follows it.
         let params = match def.parameters() {
@@ -1394,21 +1553,21 @@ impl<'s> Rewriter<'s> {
                     Ok(format!("__phlex_raw_safe__({})", self.node(value)?))
                 }
                 "render" => {
-                    if block.is_some() {
-                        return Err(self.fail(offset, "`render` with a content block is not lowered yet"));
-                    }
                     let [component] = args.as_slice() else {
                         return Err(self.fail(offset, "`render` takes one component"));
                     };
-                    if component.as_call_node().is_some_and(|c| c.block().is_some()) {
-                        return Err(self.fail(offset, "`render` with a content block is not lowered yet"));
-                    }
-                    let target = component.as_call_node().filter(|c| constant_id_str(&c.name()) == "new").and_then(|c| self.named_component(&c.receiver()?));
-                    let Some(target) = target else {
+                    let Some((construction, content)) = self.rendered(component, offset)? else {
                         return Err(self.fail(offset, "only `render SomeComponent.new(...)` is lowered yet"));
                     };
-                    self.rendered_here(target, offset);
-                    Ok(format!("({}).__phlex_render__(@__phlex_out)", self.node(component)?))
+                    // `render`'s own block wins over one given to the component, as in Phlex.
+                    let content = match block {
+                        Some(block) => Some(self.content_block(&block)?),
+                        None => content,
+                    };
+                    Ok(match content {
+                        Some(content) => format!("({construction}).__phlex_render__(@__phlex_out) {content}"),
+                        None => format!("({construction}).__phlex_render__(@__phlex_out)"),
+                    })
                 }
                 _ => Err(self.fail(offset, &format!("`{name}` is not lowered yet"))),
             },
@@ -1425,6 +1584,64 @@ impl<'s> Rewriter<'s> {
                 ),
             )),
             Call::Other => unreachable!("only Phlex calls are rewritten"),
+        }
+    }
+
+    /// The component `render` is given, as the Ruby that constructs it, and
+    /// the content block that came with it: `SomeComponent.new(...)`; in
+    /// Phlex 2 a block on `new` is the content (Phlex 3 passes it to
+    /// `initialize`, as plain Ruby does); in Phlex 3 `.with_content { }`.
+    fn rendered(&mut self, component: &ruby_prism::Node<'_>, offset: usize) -> IngestResult<Option<(String, Option<String>)>> {
+        let Some(call) = component.as_call_node() else { return Ok(None) };
+        let new_of = |c: &ruby_prism::CallNode<'_>| -> Option<ClassId> {
+            if constant_id_str(&c.name()) != "new" {
+                return None;
+            }
+            self.named_component(&c.receiver()?)
+        };
+        if constant_id_str(&call.name()) == "with_content" {
+            let Some((inner, target)) =
+                call.receiver().and_then(|r| r.as_call_node()).filter(|c| c.block().is_none()).and_then(|c| new_of(&c).map(|t| (c, t)))
+            else {
+                return Ok(None);
+            };
+            if !self.v3 {
+                return Err(self.fail(offset, "`with_content` is Phlex 3's; the locked Phlex is 2"));
+            }
+            let block = match call.block().and_then(|b| b.as_block_node()) {
+                Some(block) if call.arguments().is_none() => block,
+                _ => return Err(self.fail(offset, "`with_content` takes one block")),
+            };
+            if self.with_content_unknown.contains(&target) {
+                return Err(self.fail(
+                    offset,
+                    &format!("`{}#with_content` is the app's own and may not give back the component, which `render` needs", target.0),
+                ));
+            }
+            self.rendered_here(target, offset);
+            // Called, not taken apart: the component keeps the block, as
+            // Phlex 3's `with_content` does, or does what its own does.
+            let construction = self.node(&inner.as_node())?;
+            return Ok(Some((format!("({construction}).with_content {}", self.content_block(&block)?), None)));
+        }
+        let Some(target) = new_of(&call) else { return Ok(None) };
+        self.rendered_here(target, offset);
+        match call.block() {
+            Some(block) if !self.v3 => {
+                let Some(block) = block.as_block_node() else {
+                    return Err(self.fail(offset, "a component given a block argument (`&`) is not lowered yet"));
+                };
+                // The construction without its block, then the block as content.
+                let receiver = call.receiver().expect("`new` has a constant receiver");
+                let receiver = self.text(receiver.location().start_offset(), receiver.location().end_offset()).to_string();
+                let mut arguments = Vec::new();
+                for argument in call.arguments().map(|a| a.arguments().iter().collect::<Vec<_>>()).unwrap_or_default() {
+                    arguments.push(self.node(&argument)?);
+                }
+                let construction = format!("{receiver}.new({})", arguments.join(", "));
+                Ok(Some((construction, Some(self.content_block(&block)?))))
+            }
+            _ => Ok(Some((self.node(component)?, None))),
         }
     }
 
@@ -1448,6 +1665,34 @@ impl<'s> Rewriter<'s> {
         let written = self.text(loc.start_offset(), loc.end_offset());
         let found = ClassId(Symbol::from(resolve_constant(written, self.scope.0.as_str(), self.declared)?.as_str()));
         self.components.contains(&found).then_some(found)
+    }
+
+    /// A content block, as a block for `__phlex_render__`: its parameters
+    /// kept, its statements rewritten. It stays a block of the method it is
+    /// written in, so `self` is the component that renders, as in Phlex.
+    /// Ending in a Phlex call, it ends in `nil` (`statements`), so its value
+    /// is never taken for content.
+    fn content_block(&mut self, block: &ruby_prism::BlockNode<'_>) -> IngestResult<String> {
+        // Only a written parameter list: `_1` and `it` stay in the body,
+        // where Ruby binds them to the new block.
+        let params = block
+            .parameters()
+            .filter(|p| p.as_block_parameters_node().is_some())
+            .map(|p| {
+                let l = p.location();
+                self.text(l.start_offset(), l.end_offset()).to_string()
+            })
+            .unwrap_or_default();
+        let body = match block.body() {
+            None => String::new(),
+            Some(body) => {
+                let Some(statements) = body.as_statements_node() else {
+                    return Err(self.fail(body.location().start_offset(), "a content block with `rescue` or `ensure` is not lowered yet"));
+                };
+                self.statements(&statements)?
+            }
+        };
+        Ok(format!("do {params}\n{body}end"))
     }
 
     /// An element's block: its statements, then its value written when it
@@ -1758,14 +2003,6 @@ impl<'pr> ruby_prism::Visit<'pr> for Finder<'_, '_> {
     fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
         self.check_heredoc(node.location().start_offset());
         ruby_prism::visit_interpolated_string_node(self, node);
-    }
-
-    fn visit_yield_node(&mut self, node: &ruby_prism::YieldNode<'pr>) {
-        // Phlex passes a component's content block to `view_template`;
-        // the rewrite calls it without one.
-        if self.error.is_none() {
-            self.error = Some(self.rewriter.fail(node.location().start_offset(), "`yield` in a component is not lowered yet"));
-        }
     }
 
     fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}

@@ -149,6 +149,8 @@ mod rescue_surface;
 mod dispatcher_json_contract;
 #[path = "emit_and_run/dispatcher_json.rs"]
 mod dispatcher_json;
+#[path = "emit_and_run/phlex_component.rs"]
+mod phlex_component;
 #[path = "emit_and_run/preloader_runtime.rs"]
 mod preloader_runtime;
 #[path = "support/previewer_open_tempfile_app.rs"]
