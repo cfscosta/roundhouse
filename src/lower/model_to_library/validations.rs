@@ -2804,7 +2804,7 @@ mod tests {
 
     #[test]
     fn format_emits_invalid_error() {
-        let expr = inline_format_check(Messages::default(), &attr(), "[A-Z]+", "", None, false, crate::lower::model_to_library::RuntimeRelation::Absent);
+        let expr = inline_format_check(Messages::default(), &attr(), "[A-Z]+", "", false, None, false, crate::lower::model_to_library::RuntimeRelation::Absent);
         assert_eq!(collect_error_messages(&expr), vec!["Title is invalid"]);
     }
 
@@ -2814,7 +2814,7 @@ mod tests {
     /// reached any emit target even once ingest stopped refusing it.
     #[test]
     fn format_check_carries_flags_into_the_regex_literal() {
-        let expr = inline_format_check(Messages::default(), &attr(), "a.b", "im", None, false, crate::lower::model_to_library::RuntimeRelation::Absent);
+        let expr = inline_format_check(Messages::default(), &attr(), "a.b", "im", false, None, false, crate::lower::model_to_library::RuntimeRelation::Absent);
         let flags = find_regex_flags(&expr).expect("expected a Regex literal in the format check");
         assert_eq!(flags, "im");
     }
