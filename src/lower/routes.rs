@@ -308,16 +308,53 @@ pub fn standard_resource_actions() -> &'static [(&'static str, HttpMethod, &'sta
 /// generate no helper and are skipped. When two routes share an
 /// `as_name` (a resources index and create), the first wins — they
 /// describe the same path template.
+///
+/// By shape alone, as a strict target's controller fills the segments:
+/// every `id` / `<x>_id` takes the id, whatever `to_param` its model
+/// defines. The Ruby family reads [`ruby_family_helper_id_segments`].
 pub fn helper_id_segments(app: &App) -> crate::det::HashMap<String, Vec<bool>> {
+    segments(app, &crate::det::HashSet::default())
+}
+
+/// [`helper_id_segments`] as the Ruby family fills them: a segment
+/// whose model defines its own `to_param` is not id-shaped. Rails
+/// fills it with that `to_param` (`redirect_to @article` is
+/// `/articles/1-hello` under `to_param :title`), so the record goes in
+/// whole and the route-param projection sends it `to_param`. `id`
+/// names one of the route's [`id_models`], `<x>_id` model `X`.
+pub fn ruby_family_helper_id_segments(app: &App) -> crate::det::HashMap<String, Vec<bool>> {
+    segments(app, &own_to_param_models(&app.models))
+}
+
+/// The defaulted segments a route's helper takes as keywords, off its positional parameters: those that are not a
+/// suffix of its segments (`scope defaults: { user_id: "me" }` over a nested `:id`). See `build_helper_function`.
+pub(crate) fn keyworded_segments(route: &FlatRoute) -> crate::det::HashSet<String> {
+    let has_format = route.path.ends_with("(.:format)");
+    let segs: Vec<&String> = route.path_params.iter().filter(|p| !(has_format && p.as_str() == "format")).collect();
+    let defaulted = |p: &String| route.param_defaults.iter().any(|(n, _)| n == p);
+    let suffix = segs.iter().position(|p| defaulted(p)).is_none_or(|first| segs[first..].iter().all(|p| defaulted(p)));
+    if suffix {
+        return crate::det::HashSet::default();
+    }
+    segs.into_iter().filter(|p| defaulted(p)).cloned().collect()
+}
+
+fn segments(app: &App, own_to_param: &crate::det::HashSet<String>) -> crate::det::HashMap<String, Vec<bool>> {
     let mut out: crate::det::HashMap<String, Vec<bool>> = crate::det::HashMap::default();
     for r in flatten_routes_for_helpers(app) {
         if !r.named || r.as_name.is_empty() {
             continue;
         }
+        let keyworded = keyworded_segments(&r);
         let shape: Vec<bool> = r
             .path_params
             .iter()
-            .map(|p| p == "id" || p.ends_with("_id"))
+            .filter(|p| !keyworded.contains(*p))
+            .map(|p| if p == "id" {
+                !id_models(r.controller.0.as_str(), &r.as_name).iter().any(|model| own_to_param.contains(model))
+            } else {
+                p.strip_suffix("_id").is_some_and(|stem| !own_to_param.contains(&naming::camelize(stem)))
+            })
             .collect();
         out.entry(format!("{}_path", r.as_name)).or_insert(shape);
     }
@@ -333,6 +370,50 @@ pub fn helper_id_segments(app: &App) -> crate::det::HashMap<String, Vec<bool>> {
         out.entry(format!("{}_path", h.name.as_str())).or_insert_with(|| vec![false; h.params.len()]);
     }
     out
+}
+
+/// Per route helper, the segments the Ruby family fills with a model's own `to_param`: id-shaped by
+/// [`helper_id_segments`], not by [`ruby_family_helper_id_segments`].
+pub fn own_to_param_segments(app: &App) -> crate::det::HashMap<String, Vec<bool>> {
+    let shapes = helper_id_segments(app);
+    ruby_family_helper_id_segments(app)
+        .into_iter()
+        .map(|(helper, segs)| {
+            let own = segs.iter().zip(&shapes[&helper]).map(|(ruby, shape)| *shape && !ruby).collect();
+            (helper, own)
+        })
+        .collect()
+}
+
+/// The models that define their own instance `to_param`: Rails fills a route segment from it, not from `id`.
+pub fn own_to_param_models(models: &[crate::dialect::Model]) -> crate::det::HashSet<String> {
+    models
+        .iter()
+        .filter(|m| m.methods().any(|d| d.name.as_str() == "to_param" && d.receiver == crate::dialect::MethodReceiver::Instance))
+        .map(|m| m.name.0.as_str().to_string())
+        .collect()
+}
+
+/// The models a route's `:id` may name: its controller's, qualified (`Admin::ArticlesController` -> `Admin::Article`)
+/// and flattened (`AdminArticle`), then each whole-word tail of its helper's name, for an `as:` route on another
+/// controller (`as: :blog_post` -> `BlogPost`, lobsters' `/domains/:id => home#for_domain, as: "domain"` -> `Domain`)
+/// or a namespaced route's top-level model (`admin_article` -> `Article`).
+pub(crate) fn id_models(controller: &str, as_name: &str) -> Vec<String> {
+    let base = naming::underscore(controller.strip_suffix("Controller").unwrap_or(controller));
+    let tails = std::iter::once(as_name).chain(as_name.match_indices('_').map(|(i, _)| &as_name[i + 1..]));
+    [naming::classify_path(&base), naming::singularize_camelize(&base.replace('/', "_"))]
+        .into_iter()
+        .chain(tails.map(naming::singularize_camelize))
+        .collect()
+}
+
+/// The two of [`id_models`] a strict target's route helper reads for its `:id`: its controller's model, flattened
+/// (`StoriesController` -> `Story`), and its helper's last word. A strict target's controller sends the id while its
+/// views send a slug model's `to_param`, so no one type fits every model the route may name.
+pub(crate) fn strict_id_models(controller: &str, as_name: &str) -> Vec<String> {
+    let base = naming::underscore(controller.strip_suffix("Controller").unwrap_or(controller));
+    let word = as_name.rsplit('_').next().unwrap_or(as_name);
+    vec![naming::singularize_camelize(&base.replace('/', "_")), naming::singularize_camelize(word)]
 }
 
 /// The app's `direct` helpers, as the `RouteHelpers` methods a call names

@@ -2,8 +2,11 @@
 //! target's `Time` answers — `Time.current`, `httpdate`, and `to_fs`.
 //!
 //! Plain Ruby has no `Time.current` — the Rails-ism is as undefined on
-//! the CRuby tree as under spinel AOT, just lazily so — and the corpus
-//! apps run UTC, where the two are second-for-second equivalent.
+//! the CRuby tree as under spinel AOT, just lazily so. Rails answers it
+//! as `Time.zone.now`, so the Ruby family and Spinel, whose runtime
+//! carries the app's zone and the test clock, ground it to
+//! `ActiveSupport.now`; every other target to `Time.now.utc`, which is
+//! the same only for an app that runs UTC.
 //! Grounding it here keeps `Time` un-reopened (built-in reopening in
 //! the shared runtime is off-limits) and lands on vocabulary every
 //! emitter already speaks: all target families handle `Time.now` and a
@@ -76,7 +79,7 @@ pub(crate) type TimeFormats = BTreeMap<Symbol, crate::app::TimeFormat>;
 /// hook owns (models, library classes, controllers, seeds — not views).
 pub fn apply_time_current_lowering(app: &mut App) {
     let formats = std::mem::take(&mut app.time_formats);
-    super::for_each_hook_body(app, &mut |body| rewrite_time_current(body, &formats));
+    super::for_each_hook_body(app, &mut |body| rewrite_time_current(body, &formats, false));
     // TEST BODIES TOO, for the reason the `to_fs` note above gives: it
     // is a hole we opened ourselves, and a test body reaches it the
     // same way an app body does — campfire's
@@ -86,7 +89,7 @@ pub fn apply_time_current_lowering(app: &mut App) {
     // Both halves of this pass expand into vocabulary every target
     // already speaks (`Time.now.utc`, `strftime`), so nothing here
     // leans on a CRuby overlay the strict-target test lanes lack.
-    super::for_each_test_body(app, &mut |body| rewrite_time_current(body, &formats));
+    super::for_each_test_body(app, &mut |body| rewrite_time_current(body, &formats, false));
     app.time_formats = formats;
 }
 
@@ -95,14 +98,15 @@ pub fn apply_time_current_lowering(app: &mut App) {
 /// the synthesized `now` send takes the site's own type (`Time.now` and
 /// `Time.current` type identically), and the outer expr keeps its type.
 /// Also the implementation behind the ruby emitter's view-pipeline copy.
-pub(crate) fn rewrite_time_current(expr: &mut Expr, formats: &TimeFormats) {
+/// `zoned`: the target's runtime has `ActiveSupport.now` (the Ruby family and Spinel).
+pub(crate) fn rewrite_time_current(expr: &mut Expr, formats: &TimeFormats, zoned: bool) {
     expr.node
-        .for_each_child_mut(&mut |c| rewrite_time_current(c, formats));
-    rewrite_node(expr, formats);
+        .for_each_child_mut(&mut |c| rewrite_time_current(c, formats, zoned));
+    rewrite_node(expr, formats, zoned);
 }
 
-pub(crate) fn rewrite_node(expr: &mut Expr, formats: &TimeFormats) {
-    rewrite_node_inner(expr, formats);
+pub(crate) fn rewrite_node(expr: &mut Expr, formats: &TimeFormats, zoned: bool) {
+    rewrite_node_inner(expr, formats, zoned);
     // `Time.current` and `to_fs(:iso8601)` just became `Time.now.utc` and
     // zero-arg `iso8601`. Crystal's spelling is applied here so every
     // caller of this function (hooks, tests, route helpers, view classes)
@@ -110,7 +114,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr, formats: &TimeFormats) {
     super::time_calendar::ground_crystal_time_bridge(expr);
 }
 
-fn rewrite_node_inner(expr: &mut Expr, formats: &TimeFormats) {
+fn rewrite_node_inner(expr: &mut Expr, formats: &TimeFormats, zoned: bool) {
     let is_target = matches!(
         &*expr.node,
         ExprNode::Send { recv: Some(r), method, args, block: None, .. }
@@ -119,6 +123,14 @@ fn rewrite_node_inner(expr: &mut Expr, formats: &TimeFormats) {
                 && matches!(&*r.node,
                     ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Time")
     );
+    // Rails' `Time.current` is `Time.zone.now`: the app's `config.time_zone`, and the clock `travel_to` moves.
+    if is_target && zoned {
+        let mut recv = Expr::new(expr.span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] });
+        recv.ty = Some(Ty::Class { id: crate::ident::ClassId(Symbol::from("ActiveSupport")), args: vec![].into() });
+        *expr.node = ExprNode::Send { recv: Some(recv), method: Symbol::from("now"), args: vec![], block: None, parenthesized: false };
+        expr.ty = Some(Ty::Time);
+        return;
+    }
     if is_target {
         let span = expr.span;
         let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
@@ -227,18 +239,102 @@ fn rewrite_node_inner(expr: &mut Expr, formats: &TimeFormats) {
 /// measured.
 enum Builtin {
     Strftime(&'static str),
+    /// `:db`, the one format `TimeWithZone#to_fs` renders in UTC
+    /// (`if format == :db then utc.to_fs(format)`). An app's times are
+    /// TimeWithZones (`Time.current`, `from_now`, a record's columns),
+    /// so a non-UTC app's `:db` text is the UTC one, the text its
+    /// database stores. `getutc`, not `utc`, which mutates.
+    UtcStrftime(&'static str),
     Method(&'static str),
 }
 
 fn builtin_time_format(name: &str) -> Option<Builtin> {
     Some(match name {
-        "db" => Builtin::Strftime("%Y-%m-%d %H:%M:%S"),
+        "db" => Builtin::UtcStrftime("%Y-%m-%d %H:%M:%S"),
         "number" => Builtin::Strftime("%Y%m%d%H%M%S"),
         "time" => Builtin::Strftime("%H:%M"),
         "short" => Builtin::Strftime("%d %b %H:%M"),
         "long" => Builtin::Strftime("%B %d, %Y %H:%M"),
         "iso8601" => Builtin::Method("iso8601"),
         "rfc2822" => Builtin::Method("rfc2822"),
+        _ => return None,
+    })
+}
+
+/// A receiver that is a Date: typed one, or spelled as one — a `Date`
+/// constructor, a `to_date`, or a Date moved by whole days. (`fused`
+/// also asks this of a fixture preamble's assignments, to type the
+/// locals they bind.)
+pub(crate) fn is_date_receiver(recv: &Expr) -> bool {
+    if matches!(recv.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Date)) {
+        return true;
+    }
+    let ExprNode::Send { recv: Some(r), method, .. } = &*recv.node else { return false };
+    match method.as_str() {
+        "to_date" => true,
+        "today" | "current" | "yesterday" | "tomorrow" | "new" | "civil" | "parse" | "iso8601" => {
+            matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["Date"]))
+        }
+        // `Date + 1` and `Date + 2.days` stay Dates; `Date + 12.hours`
+        // is a time in ActiveSupport, and so is anything not known whole.
+        "+" | "-" => {
+            let ExprNode::Send { args, .. } = &*recv.node else { return false };
+            matches!(args.as_slice(), [operand] if is_whole_days(operand)) && is_date_receiver(r)
+        }
+        "next_day" | "prev_day" | "next_month" | "prev_month" | "next_year" | "prev_year"
+        | "beginning_of_month" | "end_of_month" | "beginning_of_week" | "end_of_week" => is_date_receiver(r),
+        _ => false,
+    }
+}
+
+/// An amount a Date moves by and stays a Date: an Integer literal, or a
+/// day-or-longer Duration (`2.days`, and its lowered spelling
+/// `ActiveSupport::Duration.days(2)`).
+fn is_whole_days(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lit { value: crate::expr::Literal::Int { .. } } => true,
+        ExprNode::Send { method, .. } => matches!(
+            method.as_str(),
+            "day" | "days" | "week" | "weeks" | "fortnight" | "fortnights" | "month" | "months" | "year" | "years"
+        ),
+        _ => false,
+    }
+}
+
+/// A plain `Time`, not a TimeWithZone: built by the `Time` class's own
+/// constructors (`Time.now`, `Time.new(…)`, `Time.at(…)`), which Rails
+/// leaves unzoned. `Time.current` and `Time.zone.now` are zoned.
+///
+/// A DateTime is never zoned either: `DateTime#to_fs` formats in its
+/// own offset, so a `DateTime` constructor or a `to_datetime` is plain.
+fn is_plain_time_receiver(recv: &Expr) -> bool {
+    let ExprNode::Send { recv: Some(r), method, .. } = &*recv.node else { return false };
+    if method.as_str() == "to_datetime" {
+        return true;
+    }
+    let class = match &*r.node {
+        ExprNode::Const { path } if path.len() == 1 => path[0].as_str(),
+        _ => return false,
+    };
+    match class {
+        "Time" => matches!(method.as_str(), "now" | "new" | "at" | "local" | "mktime" | "utc" | "gm"),
+        "DateTime" => matches!(method.as_str(), "now" | "new" | "civil" | "parse" | "iso8601" | "strptime" | "rfc3339" | "xmlschema"),
+        _ => false,
+    }
+}
+
+/// Rails' `Date::DATE_FORMATS` (activesupport 8.1.4,
+/// `core_ext/date/conversions.rb`), confirmed by running each one:
+/// `Date.new(2026, 1, 2).to_fs(:db)` → `"2026-01-02"`. `:long_ordinal`
+/// declines as it does for a time; `:iso8601` is `Date#iso8601`.
+fn builtin_date_format(name: &str) -> Option<Builtin> {
+    Some(match name {
+        "db" => Builtin::Strftime("%Y-%m-%d"),
+        "number" => Builtin::Strftime("%Y%m%d"),
+        "short" => Builtin::Strftime("%d %b"),
+        "long" => Builtin::Strftime("%B %d, %Y"),
+        "rfc822" | "rfc2822" => Builtin::Strftime("%d %b %Y"),
+        "iso8601" => Builtin::Method("iso8601"),
         _ => return None,
     })
 }
@@ -312,8 +408,39 @@ fn rewrite_to_fs(expr: &mut Expr, formats: &TimeFormats) {
         return;
     }
 
-    match builtin_time_format(&name) {
+    // A Date has its own table (`Date::DATE_FORMATS`): `:db` is
+    // `%Y-%m-%d`, and nothing is converted to UTC — a Date has no
+    // `getutc`. A receiver is a Date when the analyzer typed it one, or
+    // when it is spelled as one: fixture ERB is never analyzed, and
+    // `<%= Date.today.to_fs(:db) %>` is its idiom for a date column.
+    let builtin = if is_date_receiver(&recv) { builtin_date_format(&name) } else { builtin_time_format(&name) };
+    match builtin {
         Some(Builtin::Strftime(fmt)) => *expr.node = strftime_call(recv, fmt, span),
+        // Only a TimeWithZone converts (`utc.to_fs(format)`); a plain
+        // Time formats in its own offset. Every time Rails hands an app
+        // is zoned (`2.days.ago`, `Time.current`, an attribute), so only
+        // a Time built from the `Time` class's own constructors is plain.
+        Some(Builtin::UtcStrftime(fmt)) if is_plain_time_receiver(&recv) => *expr.node = strftime_call(recv, fmt, span),
+        Some(Builtin::UtcStrftime(fmt)) => {
+            // Typed as the `httpdate` grounding types its `getutc`.
+            let getutc_ty = match recv.ty.as_ref() {
+                None | Some(Ty::Var { .. }) => None,
+                Some(Ty::Untyped) => Some(Ty::Untyped),
+                Some(_) => Some(Ty::Time),
+            };
+            let mut getutc = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(recv),
+                    method: Symbol::from("getutc"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            getutc.ty = getutc_ty;
+            *expr.node = strftime_call(getutc, fmt, span);
+        }
         Some(Builtin::Method(m)) => {
             *expr.node = ExprNode::Send {
                 recv: Some(recv),

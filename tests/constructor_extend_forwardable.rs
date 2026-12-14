@@ -103,8 +103,8 @@ fn an_active_support_delegate_keeps_keyword_constructor_calls() {
         assert!(!errors.iter().any(|e| e.contains("constructor keyword arguments")), "{target:?}: {errors:#?}");
     }
     let run = widget_box().run_ruby(
-        // Not `box.to_s`: the emitted Ruby's `Module#delegate` runtime reads `to:` as a method name only.
-        "box = WidgetBoxMaker.seven\nraise [box.value, box.size].inspect unless [box.value, box.size] == [7, 1]\nputs \"active support delegate passed\"\n",
+        // `box.to_s` is `Registry.to_s`: the runtime's `Module#delegate` takes a constant `to:` as the target (#2575).
+        "box = WidgetBoxMaker.seven\nraise [box.value, box.size, box.to_s].inspect unless [box.value, box.size, box.to_s] == [7, 1, \"reg\"]\nputs \"active support delegate passed\"\n",
     );
     run.assert_passes();
     assert!(run.stdout.contains("active support delegate passed"), "{}", run.stdout);
