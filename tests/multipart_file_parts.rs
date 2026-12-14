@@ -19,6 +19,17 @@ raise "order" unless files.map(&:original_filename) == ["first.jpg", "second.jpg
 puts "PASS"
 "##;
 
+// Rack 3.2.9 answers UTF-8 for the same body (`tag_multipart_encoding`).
+const TEXT_PART_CONTRACT: &str = r##"require_relative "runtime/multipart"
+body = "--parts-test\r\nContent-Disposition: form-data; name=\"note[title]\"\r\n\r\nA\xC3\xA7\xC3\xA3o\r\n--parts-test--\r\n".b
+form = ActionDispatch::Http::Multipart.parse(body, "multipart/form-data; boundary=parts-test")
+title = form.fields["note[title]"]
+raise "encoding #{title.encoding}" unless title.encoding == Encoding::UTF_8
+raise "normalize" unless title.unicode_normalize(:nfd).length == 6
+raise "join" unless "T\u00edtulo: " + title == "T\u00edtulo: A\u00e7\u00e3o"
+puts "PASS"
+"##;
+
 fn app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table :widgets do |t|\n    t.string :name\n  end\nend\n")
@@ -35,4 +46,9 @@ fn repeated_multipart_files_keep_order_and_binary_bytes() {
 #[ignore = "requires the Spinel toolchain"]
 fn repeated_file_parts_run_with_emitted_rbs() {
     app().run_spinel_with_rbs(CONTRACT).assert_passes();
+}
+
+#[test]
+fn a_text_part_is_utf8_as_rack_tags_it() {
+    app().run_ruby(TEXT_PART_CONTRACT).assert_passes();
 }

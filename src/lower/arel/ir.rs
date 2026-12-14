@@ -99,6 +99,8 @@ pub struct PreloadDirective {
     /// FK column on the target table pointing back at the parent
     /// (`article_id`). Both the `IN` filter and the group key.
     pub foreign_key: Symbol,
+    /// The association scope's `order`, as SQL (`tag asc`).
+    pub order: Option<String>,
 }
 
 /// `INSERT INTO <table> (<cols>) VALUES (<values>)`.

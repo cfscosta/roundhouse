@@ -49,6 +49,11 @@ pub(super) struct RecordShapes {
     /// Each model's association readers and the records they answer;
     /// `None` for a polymorphic `belongs_to` with no recorded targets.
     readers: HashMap<String, HashMap<Symbol, Option<RecordValue>>>,
+    /// Each model's table columns, `None` when it declares an attribute
+    /// its table lacks (`attribute_names`).
+    columns: HashMap<String, Option<Vec<Symbol>>>,
+    /// Each model's own public instance methods.
+    methods: HashMap<String, Vec<Symbol>>,
 }
 
 impl RecordShapes {
@@ -69,7 +74,20 @@ impl RecordShapes {
                     None => Err("the model's attributes are not its table's columns"),
                 }
             };
-            out.attributes.insert(name, attrs);
+            out.attributes.insert(name.clone(), attrs);
+            out.columns.insert(
+                name.clone(),
+                super::attribute_names(&name, app).map(|cols| cols.into_iter().map(Symbol::from).collect()),
+            );
+            let methods = m
+                .methods()
+                .filter(|d| {
+                    d.receiver == crate::dialect::MethodReceiver::Instance
+                        && d.visibility == crate::dialect::MethodVisibility::Public
+                })
+                .map(|d| d.name.clone())
+                .collect();
+            out.methods.insert(name, methods);
         }
         for m in &app.models {
             let name = m.name.0.as_str().to_string();
@@ -149,6 +167,30 @@ impl RecordShapes {
     /// reader is no association.
     pub(super) fn reader(&self, model: &str, reader: &Symbol) -> Option<Option<RecordValue>> {
         self.readers.get(model)?.get(reader).cloned()
+    }
+
+    /// The names `public_send` reads on a record of `model` that a
+    /// run-time `extract!` name is dispatched over: its table columns
+    /// and its association readers, in name order. Then the model's
+    /// own public methods besides them, which Rails reads too but the
+    /// lowering does not dispatch. `None` when the columns are not the
+    /// model's attributes.
+    pub(super) fn extract_names(&self, model: &str) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
+        let mut names: Vec<Symbol> = self.columns.get(model)?.clone()?;
+        names.extend(self.readers.get(model).into_iter().flat_map(|r| r.keys().cloned()));
+        names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        names.dedup();
+        let mut others: Vec<Symbol> = self
+            .methods
+            .get(model)
+            .into_iter()
+            .flatten()
+            .filter(|m| !names.contains(m))
+            .cloned()
+            .collect();
+        others.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        others.dedup();
+        Some((names, others))
     }
 
     pub(super) fn attributes(&self, model: &str) -> Result<&[Symbol], &'static str> {
