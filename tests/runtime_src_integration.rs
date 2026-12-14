@@ -1533,10 +1533,17 @@ fn every_runtime_method_body_concretely_typed() {
     // value on a coded column is the coder's object class before an Array is an `IN` list or a Hash another table's
     // conditions, and its three calls in `hash_conditions`, `hash_has_empty_in?` and `coded_predicate` pass the
     // untyped value as `_coded_where_value`'s do). The ceiling is the measure.
-    // MEASURED 1187 on button_to runtime `params:` extraction (main's 1185, +2 in
+    // MEASURED 1194 on the column dirty affixes: +3 in active_record/base.rb (the strict stubs of `attribute_change`,
+    // `attribute_in_database` and `attribute_before_last_save` read the Dirty diff's untyped value, as
+    // `attribute_was` beside them does) and +6 in active_record/connection.rb (`attribute_change` reads the pending
+    // pair's halves and copies an Array baseline, as `attribute_previously_was` does). The ceiling is the measure.
+    // MEASURED 1199 when String baselines are copied too: +5 in active_record/connection.rb (the `is_a?(String)` test
+    // and `dup` on the same untyped baseline in `attribute_change` and `attribute_previously_was`). The ceiling is the
+    // measure.
+    // MEASURED 1201 on button_to runtime `params:` extraction (main's 1199, +2 in
     // action_view/view_helpers.rb: `button_to_params_opt` reads the untyped `:params`
     // entry from `Hash[Symbol, untyped]` opts and checks `is_a?(Hash)`).
-    const CEILING: usize = 1187;
+    const CEILING: usize = 1201;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
