@@ -1533,7 +1533,13 @@ fn every_runtime_method_body_concretely_typed() {
     // value on a coded column is the coder's object class before an Array is an `IN` list or a Hash another table's
     // conditions, and its three calls in `hash_conditions`, `hash_has_empty_in?` and `coded_predicate` pass the
     // untyped value as `_coded_where_value`'s do). The ceiling is the measure.
-    const CEILING: usize = 1185;
+    // MEASURED 1196 on Rails 8's `touch:` option in `update_columns` (1185):
+    // `attributes` is `Hash[Symbol | String, untyped]`, so the extracted
+    // `touch:` option value (`true`, column Symbol/String, Hash `{ time: }`,
+    // or Array of columns + Hash) and its optional `time:` value stay untyped
+    // (+11 in active_record/connection.rb, all in `update_columns`). The
+    // ceiling is the measure.
+    const CEILING: usize = 1196;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
