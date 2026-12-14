@@ -134,4 +134,17 @@ module JsonBuilder
     json
   end
 
+  HTML_UNESCAPES = { "\\u003c" => "<", "\\u003e" => ">", "\\u0026" => "&" }.freeze
+
+  # Not the writer's text as written: its strings escape <>& whatever the setting, so they are unescaped first and the
+  # response's own policy (the controller's `escape_json_responses`) applied, as Rails' renderer does.
+  def self.render_json_text(json)
+    escape_json_response(unescape_html_entities(json), ActionController::JsonRender.response_escape)
+  end
+
+  # Not a plain gsub of `\u003c`: a backslash the text escaped (`\\`) is taken whole, so the `u003c` after it stays text.
+  def self.unescape_html_entities(json)
+    return json unless json.include?("\\u00")
+    json.gsub(/\\(?:u003c|u003e|u0026|.)/m) { |m| HTML_UNESCAPES[m] || m }
+  end
 end
