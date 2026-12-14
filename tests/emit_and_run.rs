@@ -16890,6 +16890,8 @@ mod relation_finders;
 mod attach_hash;
 #[path = "emit_and_run/attached_record.rs"]
 mod attached_record;
+#[path = "emit_and_run/attachment_read_binds.rs"]
+mod attachment_read_binds;
 #[path = "emit_and_run/many_attached.rs"]
 mod many_attached;
 
