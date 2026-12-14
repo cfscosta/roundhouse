@@ -159,6 +159,7 @@ module ActiveRecord
     def self._find_primary_key_input: (Integer | Float | String | nil id) -> Base?
     def self._cast_primary_key: (Integer | Float | String | nil id) -> (Integer | String | nil)
     def self.connection: () -> Connection
+    def self.generate_unique_secure_token: (?Integer length) -> String
     def self.lease_connection: () -> Connection
     def self.connection_handler: () -> ConnectionAdapters::ConnectionHandler
     def self.with_connection: (?prevent_permanent_checkout: bool) { (Connection) -> untyped } -> untyped
@@ -283,9 +284,11 @@ module ActiveRecord
     def self.paginate: (?(Integer | String | nil) num, ?page: (Integer | String | nil), ?per_page: (Integer | String | nil)) -> Relation
     def self.any?: () -> bool
     def self.none?: () -> bool
+    NO_TYPED_STORE_STORED: Hash[String, String?]
     def _typed_store_stored: () -> Hash[String, String?]
     def _settle_held_columns: () -> nil
     def _note_hydrated: () -> void
+    def initialize_dup: (Base other) -> nil
     def _note_reloaded: () -> nil
     def _note_unloaded: (Hash[String, untyped] row) -> nil
     def has_attribute?: (Symbol name) -> bool
@@ -332,6 +335,7 @@ module ActiveRecord
     def self._take_enlisted: (Integer from) -> Array[ActiveRecord::EnlistedRecord]?
     def self._commit_enlisted_from: (Integer from) -> nil
     def self._rollback_enlisted: (Integer from) -> nil
+    def _rolled_back: (Integer kind, bool run_callback, Object pass) -> Exception?
     def _restore_after_rollback: (Integer kind) -> nil
     # Ruby-family overrides of base.rb's dirty-tracking stubs.
     def __track_saved_changes: (bool was_new) -> void
