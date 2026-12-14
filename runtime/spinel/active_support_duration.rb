@@ -40,10 +40,15 @@ module ActiveSupport
     end
 
     def self.sub(receiver, duration)
-      return receiver - duration.value if receiver.is_a?(Time)
-      return receiver - duration.value if receiver.is_a?(Integer) || receiver.is_a?(Float)
-      return ActiveSupport::Duration.new(receiver.value - duration.value) if receiver.is_a?(Duration)
-      raise TypeError, "cannot subtract ActiveSupport::Duration from #{receiver.class}"
+      if receiver.is_a?(Time)
+        receiver - duration.value
+      elsif receiver.is_a?(Integer) || receiver.is_a?(Float)
+        receiver - duration.value
+      elsif receiver.is_a?(Duration)
+        new(receiver.seconds - duration.value)
+      else
+        raise TypeError, "cannot subtract ActiveSupport::Duration from #{receiver.class}"
+      end
     end
 
     def self.seconds(n)
