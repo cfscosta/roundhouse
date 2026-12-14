@@ -349,10 +349,6 @@ module ActionView
     end
 
     def self.build_select_tag(name, option_tags, opts, trusted_options)
-      if option_tags.is_a?(Hash) && opts.empty?
-        opts = option_tags
-        option_tags = nil
-      end
       orig_name = name.to_s
       include_blank = nil
       prompt = nil
@@ -361,18 +357,36 @@ module ActionView
       multiple = false
       has_custom_name = false
       attrs = { name: orig_name, id: sanitize_to_id(orig_name) }
-      opts.each do |k, v|
-        sym = k.is_a?(Symbol) ? k : k.to_s.to_sym
-        if sym == :include_blank
-          has_include_blank = true
-          include_blank = v
-        elsif sym == :prompt
-          has_prompt = true
-          prompt = v
-        else
-          multiple = true if sym == :multiple && v
-          has_custom_name = true if sym == :name
-          attrs[sym] = v
+      if option_tags.is_a?(Hash) && opts.empty?
+        option_tags.each do |k, v|
+          sym = k.is_a?(Symbol) ? k : k.to_s.to_sym
+          if sym == :include_blank
+            has_include_blank = true
+            include_blank = v
+          elsif sym == :prompt
+            has_prompt = true
+            prompt = v
+          else
+            multiple = true if sym == :multiple && v
+            has_custom_name = true if sym == :name
+            attrs[sym] = v
+          end
+        end
+        option_tags = nil
+      else
+        opts.each do |k, v|
+          sym = k.is_a?(Symbol) ? k : k.to_s.to_sym
+          if sym == :include_blank
+            has_include_blank = true
+            include_blank = v
+          elsif sym == :prompt
+            has_prompt = true
+            prompt = v
+          else
+            multiple = true if sym == :multiple && v
+            has_custom_name = true if sym == :name
+            attrs[sym] = v
+          end
         end
       end
       if multiple && !has_custom_name && !orig_name.end_with?("[]")
