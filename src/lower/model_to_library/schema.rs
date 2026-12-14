@@ -4450,6 +4450,25 @@ fn attribute_storage_read(model: &Model, name: &Symbol) -> Expr {
     }
 }
 
+
+/// Arms for each `alias_attribute :new, :column` of the model: the column's own arm under the alias's name, so a
+/// record's `[]`/`[]=` resolves an alias as Rails' `attribute_aliases` does, whatever the caller knew of its type.
+fn alias_arms(model: &Model, table: &Table, arms: &[crate::expr::Arm]) -> Vec<crate::expr::Arm> {
+    let mut out = Vec::new();
+    for (new, old) in crate::ingest::alias_attribute::aliases_over(model, &table.columns) {
+        let found = arms.iter().find(|a| matches!(&a.pattern, crate::expr::Pattern::Lit { value: Literal::Str { value } } if value == old.as_str())
+            || matches!(&a.pattern, crate::expr::Pattern::Lit { value: Literal::Sym { value } } if *value == old));
+        let Some(arm) = found else { continue };
+        let mut arm = arm.clone();
+        arm.pattern = match &arm.pattern {
+            crate::expr::Pattern::Lit { value: Literal::Str { .. } } => crate::expr::Pattern::Lit { value: Literal::Str { value: new.as_str().to_string() } },
+            _ => crate::expr::Pattern::Lit { value: Literal::Sym { value: new.clone() } },
+        };
+        out.push(arm);
+    }
+    out
+}
+
 fn synth_index_read(owner: &ClassId, table: &Table, model: &Model, runtime_relation: super::RuntimeRelation) -> MethodDef {
     let name = Symbol::from("name");
     let ruby_family = runtime_relation == super::RuntimeRelation::Present;
@@ -4505,6 +4524,8 @@ fn synth_index_read(owner: &ClassId, table: &Table, model: &Model, runtime_relat
             }),
         })
         .collect();
+    let aliased = alias_arms(model, table, &arms);
+    arms.extend(aliased);
 
     if ruby_family {
         // #1556 hydrates these declared aliases through their casting
@@ -5257,7 +5278,7 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
     // `try_into`) bridge the dispatch. Ruby/Spinel emit unwraps Cast
     // as the inner value (no cast operator); TS no-ops or emits
     // `(value as T)` depending on width.
-    let arms: Vec<crate::expr::Arm> = table
+    let mut arms: Vec<crate::expr::Arm> = table
         .columns
         .iter()
         .map(|c| {
@@ -5323,6 +5344,8 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
             }
         })
         .collect();
+    let aliased = alias_arms(model, table, &arms);
+    arms.extend(aliased);
 
     // Same armless-`case` gap as the reader right above (empty
     // `table.columns`): nothing to assign, so the natural no-op body is

@@ -2821,31 +2821,56 @@ module ActiveRecord
       return nil if undone.nil?
       # Rails' `rollback_records`: each record's after_rollback (once) and then its restore; once a callback raises,
       # the rest are restored without theirs, and the error propagates.
+      # In the order of each record's first callback-bearing entry, as before: an `update_column` (kind 4) runs no
+      # callback, so it doesn't move its record ahead; records it alone enlisted come after, to be restored.
+      records = []
+      undone.each { |entry| records << entry.record if entry.kind != 4 && !records.any? { |r| r.equal?(entry.record) } }
+      undone.each { |entry| records << entry.record unless records.any? { |r| r.equal?(entry.record) } }
       failure = nil
-      pass = Object.new
-      undone.each { |entry| failure = entry.record._rolled_back(entry.kind, failure.nil?, pass) || failure }
+      started = 0
+      begin
+        records.each do |record|
+          started += 1
+          failure = record._rolled_back(_kinds_of(undone, record), failure.nil?) || failure
+        end
+      ensure
+        # Not left half restored when a callback leaves by `throw`: Rails' `rollback_records` restores the rest too.
+        records.drop(started).each { |record| record._restore_kinds(_kinds_of(undone, record)) }
+      end
       raise failure unless failure.nil?
       nil
     end
 
-    # Rails' `rolledback!` for one enlisted write: its after_rollback once per record in a rollback (not for
-    # `update_column`'s entry, kind 4, which runs no callback), then its state put back even when the callback raises.
-    # Answers the callback's error, for the rollback to raise once every entry is restored.
-    # The rollback's own work (dropping its after_commit work, the hooks) runs before this, so a raising callback
-    # leaves nothing of the rolled-back transaction for a later COMMIT.
-    def _rolled_back(kind, run_callback, pass)
+    def self._kinds_of(undone, record)
+      kinds = []
+      undone.each { |entry| kinds << entry.kind if entry.record.equal?(record) }
+      kinds
+    end
+
+    # Rails' `rolledback!` for one record of a rollback: its after_rollback once (not when only `update_column`'s
+    # entries, kind 4, enlisted it, which run no callback), before any of its entries puts its state back, and then
+    # every entry restored even when the callback raises. Answers the callback's error, for the rollback to raise once
+    # every record is restored. The rollback's own work (dropping its after_commit work, the hooks) runs before this, so
+    # a raising callback leaves nothing of the rolled-back transaction for a later COMMIT.
+    def _rolled_back(kinds, run_callback)
       failure = nil
-      # Not a flag: a mark of this rollback's own, so an earlier one's (a savepoint's) does not carry over.
-      if run_callback && kind != 4 && !pass.equal?(@__after_rollback_pass)
-        @__after_rollback_pass = pass
-        begin
-          after_rollback
-        rescue Exception => e
-          failure = e
+      begin
+        if run_callback && kinds.any? { |kind| kind != 4 }
+          begin
+            after_rollback
+          rescue Exception => e
+            failure = e
+          end
         end
+      ensure
+        _restore_kinds(kinds)
       end
-      _restore_after_rollback(kind)
       failure
+    end
+
+    def _restore_kinds(kinds)
+      kinds.each { |kind| _restore_after_rollback(kind) }
+      nil
     end
 
     # A rolled-back create gets back the id it had before the insert, as

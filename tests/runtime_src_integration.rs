@@ -1533,14 +1533,14 @@ fn every_runtime_method_body_concretely_typed() {
     // value on a coded column is the coder's object class before an Array is an `IN` list or a Hash another table's
     // conditions, and its three calls in `hash_conditions`, `hash_has_empty_in?` and `coded_predicate` pass the
     // untyped value as `_coded_where_value`'s do). The ceiling is the measure.
-    // MEASURED 1194 on the column dirty affixes: +3 in active_record/base.rb (the strict stubs of `attribute_change`,
-    // `attribute_in_database` and `attribute_before_last_save` read the Dirty diff's untyped value, as
-    // `attribute_was` beside them does) and +6 in active_record/connection.rb (`attribute_change` reads the pending
-    // pair's halves and copies an Array baseline, as `attribute_previously_was` does). The ceiling is the measure.
-    // MEASURED 1199 when String baselines are copied too: +5 in active_record/connection.rb (the `is_a?(String)` test
-    // and `dup` on the same untyped baseline in `attribute_change` and `attribute_previously_was`). The ceiling is the
-    // measure.
-    const CEILING: usize = 1199;
+    // MEASURED 1188 on a mail's own delivery options (1185): the options Hash is copied as the message is built and the
+    // `:file` delivery reads its `location`, both values of a mixed-value settings Hash as `smtp_settings`' are (+3 in
+    // action_mailer.rb and action_mailer_delivery.rb). The ceiling is the measure.
+    // MEASURED 1201 with the column dirty affixes beside it (+13): the strict stubs of `attribute_change`,
+    // `attribute_in_database` and `attribute_before_last_save` in active_record/base.rb read the Dirty diff's untyped
+    // value, and `attribute_change` in active_record/connection.rb reads the pending pair's halves and copies an Array
+    // or String baseline, as `attribute_previously_was` does. The ceiling is the measure.
+    const CEILING: usize = 1201;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

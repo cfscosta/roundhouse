@@ -1496,7 +1496,7 @@ fn report_roda_form_fields(app: &App, target: BuildTarget) {
             return;
         }
         if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
-            && matches!(method.as_str(), "color_field" | "datetime_local_field")
+            && matches!(method.as_str(), "color_field" | "datetime_local_field" | "datetime_field")
             && names_builder(recv, builders)
             && !e.span.is_synthetic()
         {
@@ -5406,6 +5406,8 @@ end
 
 module MochaBridge
   CONST_NAME = /\A[A-Z]\w*(::[A-Z]\w*)*\z/
+  # Not CONST_NAME for `raises`: a String it is given may be a message that starts with `::`.
+  CLASS_OPERAND = /\A(::)?[A-Z]\w*(::[A-Z]\w*)*\z/
 
   def self.chain(konst, kind, meth, ops, &blk)
     # A head spelled `Const.reader` (`ActionCable.server`) is the object
@@ -5458,6 +5460,11 @@ module MochaBridge
     # `Mocha::ParameterMatchers::Methods` is where mocha 3 keeps the
     # matcher methods; `Mocha::API` includes it into a test class.
     extend Mocha::ParameterMatchers::Methods unless singleton_class.include?(Mocha::ParameterMatchers::Methods)
+    # The lowering hands a class operand over by its name (`instance_of(Integer)` as "Integer"); mocha's
+    # `instance_of?`/`kind_of?` test needs the class itself.
+    if %w[instance_of kind_of is_a].include?(name.to_s) && arg.is_a?(String) && arg.match?(CLASS_OPERAND) && Object.const_defined?(arg)
+      arg = Object.const_get(arg)
+    end
     arg.nil? ? public_send(name) : public_send(name, arg)
   end
 end
@@ -13797,6 +13804,10 @@ fn apply_net_smtp_gem(files: &mut Vec<(String, String)>) {
         return;
     }
     let Some((_, gemfile)) = files.iter_mut().find(|(p, _)| p == "Gemfile") else { return };
+    // Not rewritten when the app names net-smtp itself: its version constraint is the app's.
+    if gemfile_declares_outside_test_group(gemfile, "net-smtp") {
+        return;
+    }
     let before = gemfile.clone();
     ensure_runtime_gem_declaration(gemfile, "net-smtp", DECLARATION);
     if *gemfile != before {
@@ -17089,6 +17100,19 @@ fn walk_ruby(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_app_s_own_net_smtp_declaration_keeps_its_version() {
+        let mailer = ("app/mailers/notice_mailer.rb".to_string(), "class NoticeMailer < ApplicationMailer\nend\n".to_string());
+        let gemfile = "source \"https://rubygems.org\"\ngem \"rails\"\ngem \"net-smtp\", \"~> 0.5\"\n";
+        let mut files = vec![("Gemfile".to_string(), gemfile.to_string()), ("Gemfile.lock".to_string(), "x".to_string()), mailer.clone()];
+        super::apply_net_smtp_gem(&mut files);
+        assert_eq!(files[0].1, gemfile);
+        assert!(files.iter().any(|(p, _)| p == "Gemfile.lock"));
+        let mut bare = vec![("Gemfile".to_string(), "gem \"rails\"\n".to_string()), mailer];
+        super::apply_net_smtp_gem(&mut bare);
+        assert_eq!(bare[0].1, "gem \"rails\"\ngem \"net-smtp\"\n");
+    }
+
     #[test]
     fn untype_string_returns_rewrites_only_the_named_single_returns() {
         let methods: crate::det::HashSet<(String, bool, String)> = [
