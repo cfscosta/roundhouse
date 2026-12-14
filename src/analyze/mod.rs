@@ -6714,11 +6714,29 @@ impl Analyzer {
                     {
                         continue; // the module's own answer
                     }
+                    // Not the includer's own table alone: a method its superclass defines answers it too (a mailer's
+                    // `message`, ActionMailer::Base's).
                     let answers: Vec<_> = hosts.iter().map(|h| {
-                        self.classes.get(h).and_then(|c| c.instance_methods.get(&name))
+                        let mut at = Some(h);
+                        for _ in 0..32 {
+                            let Some(cls) = at.and_then(|id| self.classes.get(id)) else { return None };
+                            if let Some(ty) = cls.instance_methods.get(&name) {
+                                return Some(ty);
+                            }
+                            // Not the parent's: an override whose return nothing resolved answers nothing yet.
+                            if cls.source_instance_methods.contains(&name) {
+                                return None;
+                            }
+                            at = cls.parent.as_ref();
+                        }
+                        None
                     }).collect();
                     let Some(Some(first)) = answers.first() else { continue };
                     if first.is_unknown() {
+                        continue;
+                    }
+                    // Not a `self`-typed answer: dispatch from the module would read `self` as the module.
+                    if answers.iter().flatten().any(|a| a.subst_self(&Ty::Bottom) != **a) {
                         continue;
                     }
                     if answers.iter().all(|a| *a == Some(*first)) {

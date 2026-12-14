@@ -866,7 +866,8 @@ fn emit_select_reading(
             && !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Hash { .. } | ExprNode::Array { .. })
     };
     let needs_binds = opts.iter().any(|(k, v)| {
-        bindable(k, v) && matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "required" | "disabled"))
+        bindable(k, v)
+            && matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "required" | "disabled" | "prompt"))
     });
     let mut binds: Vec<Expr> = Vec::new();
     let bound_opts: Vec<(Expr, Expr)> = opts
@@ -972,14 +973,42 @@ fn emit_select_reading(
     append_attr_parts(&mut parts, &attr_opts);
     parts.push(InterpPart::Text { value: ">".to_string() });
     // Rails' `add_options`: the prompt first, and only while the record's value is blank; `true` is its default text.
-    let prompt_text = match opt("prompt").as_ref().map(|v| &*v.node) {
-        None | Some(ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } }) => None,
-        Some(ExprNode::Lit { value: Literal::Bool { value: true } }) => Some(lit_str("Please select".to_string())),
-        Some(_) => opt("prompt").map(to_s),
+    // A runtime prompt (bound above) is read as Rails reads it: nothing for false or nil, the default text for true.
+    let (prompt_text, prompt_flag) = match opt("prompt") {
+        None => (None, None),
+        Some(v) => match &*v.node {
+            ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } } => (None, None),
+            ExprNode::Lit { value: Literal::Bool { value: true } } => (Some(lit_str("Please select".to_string())), None),
+            ExprNode::Lit { .. } => (Some(to_s(v)), None),
+            _ => {
+                let is_true = send(Some(v.clone()), "==", vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } })], None, false);
+                let text = Expr::new(Span::synthetic(), ExprNode::If {
+                    cond: is_true,
+                    then_branch: lit_str("Please select".to_string()),
+                    else_branch: to_s(v.clone()),
+                });
+                (Some(text), Some(v))
+            }
+        },
     };
     let mut blank: Vec<InterpPart> = Vec::new();
     if let Some(text) = prompt_text {
-        let blank_value = send(Some(send(Some(to_s(value_read.clone())), "strip", vec![], None, false)), "empty?", vec![], None, false);
+        // Rails' `value.blank?`: an empty Array is blank, where its text `[]` is not.
+        // The value's type is not known here yet, so the test is made where it runs.
+        let array = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Array")] });
+        let blank_value = Expr::new(Span::synthetic(), ExprNode::If {
+            cond: send(Some(value_read.clone()), "is_a?", vec![array], None, false),
+            then_branch: send(Some(value_read.clone()), "empty?", vec![], None, false),
+            else_branch: send(Some(send(Some(to_s(value_read.clone())), "strip", vec![], None, false)), "empty?", vec![], None, false),
+        });
+        let blank_value = match prompt_flag {
+            None => blank_value,
+            Some(flag) => Expr::new(Span::synthetic(), ExprNode::If {
+                cond: flag,
+                then_branch: blank_value,
+                else_branch: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: false } }),
+            }),
+        };
         let option = string_interp(vec![
             InterpPart::Text { value: "<option value=\"\">".to_string() },
             InterpPart::Expr { expr: view_helpers_call("html_escape", vec![text]) },
@@ -1168,11 +1197,32 @@ fn emit_select_options(
         // element, as Rails' `option_text_and_value` takes first and last and `option_html_attributes` the Hash.
         ExprNode::Array { elements, .. } if !elements.is_empty() && elements.iter().all(|e| option_element(e).is_some()) => {
             let mut parts: Vec<InterpPart> = blank;
-            for e in elements {
+            let mut setup: Vec<Expr> = Vec::new();
+            // Read once each, in the order written, as Rails builds the array before the options: the selection test and
+            // `value=` otherwise each run the expression.
+            let mut once = |e: Expr, what: String| -> Expr {
+                if matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
+                    return e;
+                }
+                let name = Symbol::from(format!("rh_option_{what}_{field_str}"));
+                setup.push(Expr::new(Span::synthetic(), ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: VarId(0), name: name.clone() },
+                    value: e,
+                }));
+                Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name })
+            };
+            let mut read: Vec<(Expr, Expr, Vec<(String, Expr)>)> = Vec::new();
+            for (i, e) in elements.iter().enumerate() {
                 let (text, value, attrs) = option_element(e).expect("checked element");
+                let text = once(text, format!("text{i}"));
+                let value = once(value, format!("value{i}"));
+                read.push((text, value, attrs));
+            }
+            drop(once);
+            for (text, value, attrs) in read {
                 push_dynamic_option(&mut parts, to_s(text), to_s(value), &attrs, selected.as_ref(), multiple);
             }
-            Some((Vec::new(), string_interp(parts)))
+            Some((setup, string_interp(parts)))
         }
         // `<literal array> + <coll>.map { |x| [...] }` — static prefix,
         // then a loop over the map source.

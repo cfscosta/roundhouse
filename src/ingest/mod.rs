@@ -35,6 +35,7 @@ pub(crate) mod validates_with;
 pub(crate) mod enumerable_many;
 pub(crate) mod validate_block;
 pub(crate) mod each_validator;
+pub(crate) mod mail_delivery_classes;
 pub(crate) mod mailer_callbacks;
 pub(crate) mod mailer_defaults;
 pub(crate) mod has_many_hold;
