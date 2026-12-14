@@ -12,7 +12,6 @@
 //! Untyped/edge nodes that don't map cleanly emit a `/* TODO kind */`
 //! marker rather than panicking, so a full model still renders and the
 //! gaps are visible in the output.
-#![allow(dead_code)]
 
 use std::cell::RefCell;
 use crate::det::{HashMap, HashSet};
@@ -837,24 +836,6 @@ fn coerce_send_result(
     rendered
 }
 
-/// The EMITTED return type of a static call (`X.m(...)`) — the
-/// registered (possibly inherited) signature string, when known.
-fn emitted_static_ret(e: &Expr) -> Option<String> {
-    let ExprNode::Send { recv: Some(r), method, .. } = &*e.node else {
-        return None;
-    };
-    if method.as_str() == "new" {
-        return None;
-    }
-    let ExprNode::Const { path } = &*r.node else {
-        return None;
-    };
-    let cls = super::naming::type_name(
-        &path.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("::"),
-    );
-    ancestor_static_ret_incl_self(&cls, &camel(method.as_str()))
-}
-
 /// `ancestor_static_ret` including the class's own registration.
 fn ancestor_static_ret_incl_self(class: &str, name: &str) -> Option<String> {
     if let Some(ret) =
@@ -1210,6 +1191,7 @@ pub fn emit_expr(e: &Expr) -> String {
 fn try_string_builder(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
         crate::expr::IrHint::MutableStringLiteral => None, // emitted as the plain literal
+        crate::expr::IrHint::StrictLambdaBlock => None,
         crate::expr::IrHint::StringBuilderInit => {
             if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
                 let n = camel(name.as_str());

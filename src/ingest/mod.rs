@@ -64,6 +64,7 @@ mod job_class_lookup;
 mod settled_conditionals;
 mod dry_monads;
 mod dry_validation;
+mod phlex;
 mod representable;
 mod active_model_serializer;
 mod active_model_serializer_08;
@@ -71,7 +72,9 @@ mod class_arg_specialize;
 mod action_cable_config;
 mod recurring_commands;
 mod session_config;
+pub(crate) mod alias_attribute;
 pub(crate) mod database_ownership;
+pub(crate) mod store_accessor;
 pub(crate) mod database_yml;
 pub mod sidekiq_yml;
 pub mod cable_yml;
@@ -125,7 +128,15 @@ pub(crate) use file_program::{normalize_source, resolve_gem_require};
 pub(crate) fn source_gems_mount() -> &'static str {
     source_gems::MOUNT
 }
+
+/// A plain Ruby local/method name (`deleted_at`, `_tag`): what a macro's Symbol argument must be before it is spliced into a template.
+fn is_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
 mod glob_autoload;
+pub(crate) use glob_autoload::i18n_load_path_files;
 pub mod channel_callbacks;
 mod active_model_attributes;
 pub mod current_attributes;
@@ -133,6 +144,7 @@ pub mod delegate;
 mod acts_as_tenant;
 mod acts_as_votable;
 mod discard;
+mod to_param_macro;
 mod model_callbacks;
 mod model_delegate;
 pub mod thread_mattr;
@@ -154,7 +166,7 @@ pub(crate) use gem_hooks::method_missing_readers;
 mod gem_routes;
 mod gem_shadowed_files;
 mod column_accessors;
-mod model_macros;
+pub(crate) mod model_macros;
 mod referenced_carriers;
 mod extend_splice;
 mod included_extend;
@@ -190,6 +202,7 @@ pub mod util;
 pub mod view;
 pub mod vite;
 pub mod current_page;
+pub mod ivar_yield_helpers;
 mod computed_partials;
 mod yield_partials;
 mod form_partial_record;

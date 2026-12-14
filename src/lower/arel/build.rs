@@ -173,10 +173,11 @@ pub fn try_build_arel_with_assocs(
 
     let op = match method.as_str() {
         "all" => Some(ArelOp::Select(build_all(&table_ref))),
-        "count" => Some(ArelOp::Select(build_count(&table_ref))),
-        "where" => build_where_kwargs(args, table, &table_ref).map(ArelOp::Select),
-        "find_by" => build_find_by_kwargs(args, table, &table_ref).map(ArelOp::Select),
-        "exists?" => build_exists_kwargs(args, table, &table_ref).map(ArelOp::Select),
+        // Not with a column: Rails counts that column's non-NULL values, which the runtime's `count_of` does.
+        "count" if args.is_empty() => Some(ArelOp::Select(build_count(&table_ref))),
+        "where" => build_where_kwargs(args, table, &table_ref, &info.coded_columns).map(ArelOp::Select),
+        "find_by" => build_find_by_kwargs(args, table, &table_ref, &info.coded_columns).map(ArelOp::Select),
+        "exists?" => build_exists_kwargs(args, table, &table_ref, &info.coded_columns).map(ArelOp::Select),
         _ => None,
     }?;
     Some((op, class_id))
@@ -248,6 +249,10 @@ fn attach_preloads(
         if registry.get(&edge.to).is_some_and(|i| i.default_scoped) {
             continue;
         }
+        // A scope this batch cannot carry keeps the lazy reader, which builds its Relation through it.
+        let Some(order) = scope_order_sql(edge.scope.as_ref()) else {
+            continue;
+        };
         let Some(table_ref) = registry.get(&edge.to).and_then(|i| i.table.clone()) else {
             continue;
         };
@@ -256,9 +261,59 @@ fn attach_preloads(
             target_class: edge.to.clone(),
             target_table: table_ref,
             foreign_key: edge.foreign_key.clone(),
+            order,
         });
     }
     ArelOp::Select(sel)
+}
+
+/// `Some(None)` for no scope, `Some(Some(sql))` for an `order(...)` of
+/// strings, symbols and `col: :asc/:desc` pairs, `None` for anything else.
+fn scope_order_sql(scope: Option<&Expr>) -> Option<Option<String>> {
+    let Some(scope) = scope else { return Some(None) };
+    let body = match &*scope.node {
+        ExprNode::Lambda { body, .. } => body,
+        _ => scope,
+    };
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*body.node else { return None };
+    if method.as_str() != "order" || args.is_empty() {
+        return None;
+    }
+    let mut terms = Vec::new();
+    for arg in args {
+        match &*arg.node {
+            ExprNode::Lit { value: Literal::Str { value } } if value.trim().is_empty() => {}
+            ExprNode::Lit { value: Literal::Str { value } } => terms.push(value.clone()),
+            ExprNode::Lit { value: Literal::Sym { value } } => terms.push(format!("{} ASC", order_column_sql(value.as_str()))),
+            ExprNode::Hash { entries, .. } => {
+                for (k, v) in entries {
+                    let ExprNode::Lit { value: Literal::Sym { value: col } } = &*k.node else { return None };
+                    let dir = match &*v.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().to_ascii_uppercase(),
+                        ExprNode::Lit { value: Literal::Str { value } } => value.to_ascii_uppercase(),
+                        _ => return None,
+                    };
+                    if dir != "ASC" && dir != "DESC" {
+                        return None;
+                    }
+                    terms.push(format!("{} {dir}", order_column_sql(col.as_str())));
+                }
+            }
+            _ => return None,
+        }
+    }
+    // Rails drops blank order arguments (`compact_blank!`), so `order({})` orders nothing.
+    Some((!terms.is_empty()).then(|| terms.join(", ")))
+}
+
+/// `:"comments.body"` names the table and the column, which Rails quotes apart (`quote_table_name`).
+fn order_column_sql(name: &str) -> String {
+    match name.split_once('.') {
+        Some((table, column)) if !column.contains('.') => {
+            format!("{}.{}", crate::naming::sql_ident(table), crate::naming::sql_ident(column))
+        }
+        _ => crate::naming::sql_ident(name),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -537,8 +592,8 @@ fn build_count(table_ref: &TableRef) -> Select {
 /// `Model.where(col1: v1, col2: v2)` → AND-chained Eq predicates.
 /// Returns None if the args aren't a single trailing kwargs hash or
 /// any key isn't a literal column symbol present in the schema.
-fn build_where_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef) -> Option<Select> {
-    let preds = predicates_from_kwargs(args, table, table_ref)?;
+fn build_where_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef, coded: &crate::det::HashSet<Symbol>) -> Option<Select> {
+    let preds = predicates_from_kwargs(args, table, table_ref, coded)?;
     Some(Select {
         single_record: false, // where(...) — a collection
         table: table_ref.clone(),
@@ -553,8 +608,8 @@ fn build_where_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef) -> Opt
 
 /// `Model.find_by(col1: v1, …)` → AND-chained Eq + `LIMIT 1` →
 /// nilable single hydrate at the visitor.
-fn build_find_by_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef) -> Option<Select> {
-    let preds = predicates_from_kwargs(args, table, table_ref)?;
+fn build_find_by_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef, coded: &crate::det::HashSet<Symbol>) -> Option<Select> {
+    let preds = predicates_from_kwargs(args, table, table_ref, coded)?;
     Some(Select {
         single_record: true, // find_by(...) — Rails answers a record or nil
         table: table_ref.clone(),
@@ -569,8 +624,8 @@ fn build_find_by_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef) -> O
 
 /// `Model.exists?(col1: v1, …)` → AND-chained Eq + `LIMIT 1` over
 /// `SELECT 1` projection → bool from `step?` at the visitor.
-fn build_exists_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef) -> Option<Select> {
-    let preds = predicates_from_kwargs(args, table, table_ref)?;
+fn build_exists_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef, coded: &crate::det::HashSet<Symbol>) -> Option<Select> {
+    let preds = predicates_from_kwargs(args, table, table_ref, coded)?;
     Some(Select {
         single_record: false, // exists?(...) — a Bool via ColumnSpec::Exists
         table: table_ref.clone(),
@@ -593,10 +648,13 @@ fn build_exists_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef) -> Op
 ///   - args isn't exactly one Hash with `kwargs: true`
 ///   - the hash is empty (where() with no args isn't a useful Arel)
 ///   - any key isn't a Sym or doesn't match a schema column
+///   - any key is a column of `coded` (a `serialize … coder:` one): Rails compares what the coder dumps the value to
+///     (`"str"` is `"--- str\n"` under YAML), which the SQL baked here from the literal would not
 fn predicates_from_kwargs(
     args: &[Expr],
     table: &Table,
     table_ref: &TableRef,
+    coded: &crate::det::HashSet<Symbol>,
 ) -> Option<Predicate> {
     if args.len() != 1 {
         return None;
@@ -611,6 +669,9 @@ fn predicates_from_kwargs(
     let mut acc: Option<Predicate> = None;
     for (k, v) in entries {
         let col_name = key_as_column_symbol(k)?;
+        if coded.contains(&col_name) {
+            return None;
+        }
         let col = table
             .columns
             .iter()

@@ -402,6 +402,35 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 run.call(method, args, block.as_ref(), &HashMap::default(), 0)
             }
             .and_then(|()| {
+                // `attr_accessor name` with the name the call gave: the reader and writer it defines, the class's own.
+                let mut accessors: Vec<MethodDef> = Vec::new();
+                run.out.retain(|st| {
+                    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*st.node else { return true };
+                    let (reader, writer) = match method.as_str() {
+                        "attr_reader" => (true, false),
+                        "attr_writer" => (false, true),
+                        "attr_accessor" => (true, true),
+                        _ => return true,
+                    };
+                    // Not a name Ruby refuses (`attr_reader :ok?` raises NameError): that one stays, reported.
+                    let names: Option<Vec<Symbol>> = args
+                        .iter()
+                        .map(|a| match &*a.node {
+                            ExprNode::Lit { value: Literal::Sym { value } } if ivar_ident(value.as_str()) => Some(value.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let Some(names) = names else { return true };
+                    for name in &names {
+                        if reader {
+                            accessors.push(MethodDef { name_span: st.span, ..super::library_class::synth_attr_reader(&lc.name, name, MethodReceiver::Instance) });
+                        }
+                        if writer {
+                            accessors.push(MethodDef { name_span: st.span, ..super::library_class::synth_attr_writer(&lc.name, name, MethodReceiver::Instance) });
+                        }
+                    }
+                    false
+                });
                 // A value the defined bodies capture is the class's constant (`precedence BASE` -> `ROUNDHOUSE_MACRO_…_1 = BASE`).
                 let slots: Vec<(Symbol, Expr)> = run
                     .out
@@ -452,9 +481,22 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 let mut kept: Vec<MethodDef> = std::mem::take(&mut run.methods).into_iter().rev().filter(|m| later.insert((m.name.clone(), m.receiver))).collect();
                 kept.reverse();
                 run.methods = kept;
+                // Not ordered against the run's `define_method`s: one of the same name is refused below as defined twice.
+                // Against the class's own `def` of the name, the later in its body wins, as Ruby has it.
+                let mut replacing: HashSet<(Symbol, MethodReceiver)> = HashSet::default();
+                for m in accessors {
+                    let own_at = lc.methods.iter().find(|d| d.name == m.name && d.receiver == m.receiver).map(|d| d.name_span).filter(|at| at.file == expr.span.file);
+                    if let Some(at) = own_at {
+                        if at.start >= expr.span.end {
+                            continue;
+                        }
+                        replacing.insert((m.name.clone(), m.receiver));
+                    }
+                    run.methods.push(m);
+                }
                 for m in &run.methods {
                     let key = (m.name.clone(), m.receiver);
-                    if own.contains(&key) || !defined.insert(key) {
+                    if (own.contains(&key) && !replacing.contains(&key)) || !defined.insert(key) {
                         return Err(format!("`{}` is defined twice", m.name.as_str()));
                     }
                 }
@@ -513,7 +555,8 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             .map(|(name, _)| name.clone())
             .collect();
         let lc = &mut app.library_classes[lc_index];
-        lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name)));
+        // A method the expansion added over the class's own `def` (an accessor written after it) replaces it.
+        lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name)) && !added.iter().any(|a| a.name == m.name && a.receiver == m.receiver));
         lc.methods.extend(added);
         lc.constants.extend(slot_constants);
         let calls = std::mem::take(&mut lc.unknown_calls);
@@ -1313,7 +1356,7 @@ fn assigned_constants(app: &App, ancestors: &[ClassId]) -> HashMap<Symbol, Optio
         for (name, value) in &assigned {
             let value = match &*value.node {
                 ExprNode::Send { recv: Some(r), method, args, .. } if method.as_str() == "freeze" && args.is_empty() => r,
-                _ => value,
+                _ => crate::expr::ractor_make_shareable_value(value).unwrap_or(value),
             };
             let folds = matches!(&*value.node, ExprNode::Array { elements, .. }
                 if elements.iter().all(|e| matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } })));
@@ -1406,6 +1449,9 @@ impl Run<'_> {
         let def = self.method_def(name).cloned().ok_or_else(|| format!("`{}` is not one of the class's methods", name.as_str()))?;
         if !super::model_macros::supported_source_signature_with(&def, self.sources, true, true, true, true) {
             return Err(format!("`{}`'s parameters are not ones it binds", name.as_str()));
+        }
+        if let Some(local) = reassigned_capture(&def.body) {
+            return Err(format!("it reassigns `{}` after a defined method captured it", local.as_str()));
         }
         let mut bound = self.bind(&def, args, block, env)?;
         let outer_block = std::mem::replace(&mut self.block_given, block.is_some());
@@ -2140,11 +2186,12 @@ impl Run<'_> {
         if !valid_def_name(&name) {
             return Err(format!("`{}` is not a method name", name.as_str()));
         }
+        // `define_method(name, &Ractor.shareable_proc { … })` defines what its block does; the `def` it becomes is shareable.
+        let block = crate::expr::ractor_shareable_proc_block(block).filter(|_| receiver == MethodReceiver::Instance).unwrap_or(block);
         let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*block.node else {
             return Err("a definition's block is not a block".into());
         };
-        let mut shadow: HashSet<Symbol> = params.iter().cloned().chain(rest_param.iter().cloned()).chain(block_param.iter().cloned()).collect();
-        shadow.extend(extra_params.iter().map(|p| p.name.clone()));
+        let mut shadow = block_params(block);
         collect_locals(body, &mut shadow);
         if let Some(captured) = env.keys().find(|k| shadow.contains(*k) && assigns(body, k)) {
             return Err(format!("the defined `{}` reassigns its captured `{}`", name.as_str(), captured.as_str()));
@@ -2284,7 +2331,7 @@ impl Run<'_> {
                     || self.table.contains_key(name)
                     || self.extended.contains_key(name)
                     || self.table.contains_key(&Symbol::from("respond_to_missing?"))
-                    || crate::emit::audit::CLASS_METHODS.contains(&name.as_str())
+                    || crate::ruby_core::CLASS_METHODS.contains(&name.as_str())
                 {
                     return None;
                 }
@@ -2309,7 +2356,7 @@ impl Run<'_> {
                             || self.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.visibility != MethodVisibility::Private && &m.name == name)
                     }
                 };
-                if !defined && crate::emit::audit::OBJECT_METHODS.contains(&name.as_str()) {
+                if !defined && crate::ruby_core::instance_methods::object_reaches_with_stdlib(name.as_str()) {
                     return None;
                 }
                 Some(Val::Lit(lit(e.span, Literal::Bool { value: defined })))
@@ -2923,6 +2970,12 @@ fn plain_param(name: Symbol) -> Param {
     Param { name, default: None, keyword: false, rest: false, forwarding: false, from_keyword: false, from_kwrest: false }
 }
 
+/// The names a block's parameters bind: none for a block that is not a literal one.
+fn block_params(block: &Expr) -> HashSet<Symbol> {
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, .. } = &*block.node else { return HashSet::default() };
+    params.iter().chain(rest_param).chain(block_param).cloned().chain(extra_params.iter().map(|p| p.name.clone())).collect()
+}
+
 fn collect_locals(e: &Expr, out: &mut HashSet<Symbol>) {
     visit(e, &mut |x| match &*x.node {
         ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
@@ -2930,6 +2983,30 @@ fn collect_locals(e: &Expr, out: &mut HashSet<Symbol>) {
         }
         _ => {}
     });
+}
+
+/// A local a `define_method` block reads, assigned again after it: the defined method reads the later value when it runs.
+fn reassigned_capture(body: &Expr) -> Option<Symbol> {
+    let mut captured: HashSet<Symbol> = HashSet::default();
+    let mut found = None;
+    visit(body, &mut |e| match &*e.node {
+        ExprNode::Send { method, block: Some(block), .. } if matches!(method.as_str(), "define_method" | "define_singleton_method") => {
+            let mut own = block_params(block);
+            collect_locals(block, &mut own);
+            visit(block, &mut |r| {
+                if let ExprNode::Var { name, .. } = &*r.node
+                    && !own.contains(name)
+                {
+                    captured.insert(name.clone());
+                }
+            });
+        }
+        ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } if captured.contains(name) => {
+            found.get_or_insert_with(|| name.clone());
+        }
+        _ => {}
+    });
+    found
 }
 
 fn assigns(e: &Expr, name: &Symbol) -> bool {
@@ -2963,11 +3040,14 @@ fn collapse_literal_send(e: &mut Expr) {
 // Not a name Ruby would reject at run time (`:@foo?`, `:@1x`): that call raises NameError, which an `@foo?` would not.
 fn ivar_name(arg: &Expr) -> Option<String> {
     let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node else { return None };
-    let bare = value.as_str().strip_prefix('@')?;
+    value.as_str().strip_prefix('@').filter(|bare| ivar_ident(bare)).map(str::to_string)
+}
+
+/// A name `@name` makes an ivar of: not `ok?` or `1x`.
+fn ivar_ident(bare: &str) -> bool {
     let mut chars = bare.chars();
-    let first = chars.next()?;
-    ((first.is_ascii_alphabetic() || first == '_' || !first.is_ascii()) && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()))
-        .then(|| bare.to_string())
+    chars.next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_' || !first.is_ascii())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii())
 }
 
 fn collapse_literal_index(e: &mut Expr) {

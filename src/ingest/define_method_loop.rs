@@ -36,7 +36,7 @@ use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 
-use super::util::{constant_id_str, flatten_statements, node_span};
+use super::util::{constant_id_str, flatten_statements, node_span, shareable_proc_block};
 use super::ingest_expr;
 
 /// One element's key: what the loop parameter reads as.
@@ -105,6 +105,15 @@ impl ConstTable {
     /// block spliced into a class body reads its initializer's, not the class's.
     pub(super) fn barrier() -> Self {
         ConstTable { barrier: true, ..Default::default() }
+    }
+
+    /// The Symbols a literal Array constant of this body holds (`KEYS = %i[a b].freeze`), for a `Struct.new(*KEYS)`
+    /// beside it: `None` for a Hash, a String element, or a constant the table does not hold.
+    pub(super) fn symbols(&self, name: &str) -> Option<Vec<String>> {
+        match self.map.get(name)? {
+            Entries::Array(keys) => keys.iter().map(|k| matches!(k, Key::Sym(_)).then(|| k.text().to_string())).collect(),
+            Entries::Hash(_) => None,
+        }
     }
 
     /// Only the visibility markers of a body whose constants another table already holds (an `included do` block).
@@ -395,6 +404,13 @@ fn defining_call(call: &CallNode<'_>, singletons: bool) -> Option<bool> {
     }
 }
 
+/// A defining call's literal block, written in place or wrapped
+/// (`define_method(name, &Ractor.shareable_proc { … })`).
+fn define_block<'pr>(define: &CallNode<'pr>) -> Option<ruby_prism::BlockNode<'pr>> {
+    let block = define.block()?;
+    block.as_block_node().or_else(|| shareable_proc_block(&block).filter(|_| constant_id_str(&define.name()) == "define_method"))
+}
+
 fn plan<'pr>(stmt: &Node<'pr>, file: &str, named: &HashSet<String>, allow_macros: bool, singletons: bool) -> Option<Plan<'pr>> {
     let call = stmt.as_call_node()?;
     if constant_id_str(&call.name()) != "each" || call.arguments().is_some() {
@@ -428,7 +444,7 @@ fn plan<'pr>(stmt: &Node<'pr>, file: &str, named: &HashSet<String>, allow_macros
         let c = s.as_call_node()?;
         if let Some(on_class) = defining_call(&c, singletons) {
             if !(c.arguments().is_some_and(|a| a.arguments().iter().count() == 1)
-                && c.block().is_some_and(|b| b.as_block_node().is_some()))
+                && define_block(&c).is_some())
             {
                 return None;
             }
@@ -514,7 +530,7 @@ fn required_params(params: Option<Node<'_>>) -> Option<Vec<String>> {
 }
 
 fn define_ok(define: &CallNode<'_>, plan: &Plan<'_>, named: &HashSet<String>) -> bool {
-    let Some(block) = define.block().and_then(|b| b.as_block_node()) else { return false };
+    let Some(block) = define_block(define) else { return false };
     let Some(params) = required_params(block.parameters()) else { return false };
     let loop_params: Vec<&str> = std::iter::once(plan.key_param.as_str()).chain(plan.value_param.as_deref()).collect();
     if params.iter().any(|p| loop_params.contains(&p.as_str())) {
@@ -724,6 +740,16 @@ impl<'pr> ruby_prism::Visit<'pr> for BodyCheck<'_> {
     }
 }
 
+/// Whether a block `body` one scope inside a loop's block keeps its
+/// meaning as a body of its own: the loop's `params` are only read, no
+/// other outer local is reached, and nothing in it leaves the block.
+/// The test-class loop (`ingest::test`) holds its `test` blocks to this.
+pub(super) fn closure_reads_only(body: &Node<'_>, params: &[&str]) -> bool {
+    let mut check = BodyCheck { depth: 0, loops: 0, loop_params: params, ok: true };
+    ruby_prism::Visit::visit(&mut check, body);
+    check.ok
+}
+
 /// Whether `stmt` is a loop this unrolls, with the enclosing bodies' tables
 /// in scope.
 pub(super) fn unrollable(stmt: &Node<'_>, named: &HashSet<String>) -> bool {
@@ -797,7 +823,7 @@ fn unroll_with(
     for (define, on_class) in &plan.defines {
         let receiver = if *on_class { MethodReceiver::Class } else { receiver };
         let names = plan_names(define, &plan)?;
-        let block = define.block()?.as_block_node()?;
+        let block = define_block(define)?;
         let params: Vec<Param> = required_params(block.parameters())?
             .into_iter()
             .map(|p| Param::positional(Symbol::from(p.as_str())))
