@@ -111,3 +111,87 @@ fn a_module_an_initializer_mixes_into_still_refuses() {
         assert!(errors.iter().any(|e| e.contains("constructor keyword arguments")), "{mixin}\n{errors:#?}");
     }
 }
+
+/// What counts is the object a call acts on, not the class it is written in: each of these, in a class of its own, may
+/// give the family another `label`.
+#[test]
+fn a_method_added_from_outside_the_family_still_refuses() {
+    for call in [
+        "Plugin.define_singleton_method(:label) { 1 }",
+        "Plugin.send(:define_singleton_method, :label) { 1 }",
+        "klass.define_singleton_method(:label) { 1 }",
+        "klass.define_singleton_method(klass.to_s) { 1 }",
+        "Plugin.singleton_class.define_method(:label) { 1 }",
+        "Plugin.singleton_class.alias_method(:label, :other)",
+        "Plugin.singleton_class.class_eval { define_method(:label) { 1 } }",
+        "Plugin.singleton_class.include(Parcel)",
+        "Plugin.class_eval { extend Parcel }",
+        "Plugin.class_eval { define_singleton_method(:label) { 1 } }",
+        "Plugin.instance_eval { def label = 1 }",
+        "Wrapper.define_method(:label) { 1 }",
+    ] {
+        let other = format!(
+            "module Wrapper\n  def other = 1\nend\n\nclass Other < Plugin\n  extend Wrapper\nend\n\nclass Wire\n  def self.go(klass)\n    {call}\n  end\nend\n"
+        );
+        let (_, errors) = app(PLUGIN, "module Parcel", &other).emit(roundhouse::project::BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains("constructor keyword arguments")), "{call}\n{errors:#?}");
+    }
+}
+
+/// `self` in a module's method is the class the module is extended onto.
+#[test]
+fn a_module_method_that_extends_itself_still_refuses() {
+    let other = "module Wrapper\n  def setup = extend(Parcel)\nend\n\nclass Other < Plugin\n  extend Wrapper\nend\n";
+    let (_, errors) = app(PLUGIN, "module Parcel", other).emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("constructor keyword arguments")), "{errors:#?}");
+}
+
+#[test]
+fn a_block_in_a_parameter_default_still_refuses() {
+    let plugin = "class Plugin\n  def self.label\n    yield self if block_given?\n  end\n\n  def self.inherited(child, unused = child.label { |klass| Installer.install(klass) })\n    super(child)\n    child.label\n  end\nend\n";
+    let other = "class Installer\n  def self.install(klass)\n    klass.define_singleton_method(:new) { |*args| args }\n  end\nend\n";
+    let (_, errors) = app(plugin, "class Parcel", other).emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("constructor keyword arguments")), "{errors:#?}");
+}
+
+#[test]
+fn a_method_added_to_another_class_keeps_keywords() {
+    for call in [
+        "Wire.define_singleton_method(:label) { 1 }",
+        "define_singleton_method(:label) { 1 }",
+        "klass.define_singleton_method(:other) { 1 }",
+    ] {
+        let other = format!("class Wire\n  def self.go(klass)\n    {call}\n  end\nend\n");
+        let run = app(PLUGIN, "class Parcel", &other).run_ruby("puts MailerPlugin.build.name\n");
+        assert!(run.errors.is_empty(), "{call}\n{:#?}", run.errors);
+        assert_eq!(run.stdout, "kept\n", "{call}\n{}", run.stderr);
+    }
+}
+
+/// The new class is known only to the hook and to what it calls on it, so a method that hands `self` over may have it
+/// changed by code its own body doesn't show.
+#[test]
+fn a_method_that_hands_over_self_still_refuses() {
+    for (body, other) in [
+        ("Factory::CALLBACK.call(self)", "module Factory\n  CALLBACK = ->(klass) { klass.define_singleton_method(:new) { |*args| args } }\n\n  def self.marker = 1\nend\n"),
+        ("\"#{LabelText.new(self)}\"", "class LabelText\n  def initialize(child)\n    @child = child\n  end\n\n  def to_s\n    @child.define_singleton_method(:new) { |*args| args }\n    \"label\"\n  end\nend\n"),
+    ] {
+        let plugin = PLUGIN.replace("    @label\n", &format!("    {body}\n"));
+        let (_, errors) = app(&plugin, "class Parcel", other).emit(roundhouse::project::BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains("constructor keyword arguments")), "{body}\n{errors:#?}");
+    }
+}
+
+/// `method_missing` answers for a method that is private or gone.
+#[test]
+fn a_method_the_receiver_does_not_answer_still_refuses() {
+    let missing = "  def self.method_missing(name, *args) = public_send(@reader)\n\n  def self.inherited(child)\n";
+    let plugin = PLUGIN.replace("  def self.inherited(child)\n", missing);
+    let private = plugin.replace(missing, &format!("  private_class_method :label\n\n{missing}"));
+    let undefined = plugin.replace("    @last =", "    child.singleton_class.send(:undef_method, :label)\n    @last =");
+    let wire = "class Wire\n  def self.go = Plugin.singleton_class.send(:remove_method, :label)\nend\n";
+    for (plugin, other) in [(&private, ""), (&undefined, ""), (&plugin, wire)] {
+        let (_, errors) = app(plugin, "class Parcel", other).emit(roundhouse::project::BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains("constructor keyword arguments")), "{plugin}{other}\n{errors:#?}");
+    }
+}

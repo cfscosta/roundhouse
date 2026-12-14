@@ -5,7 +5,7 @@
 
 use crate::App;
 use crate::det::HashSet;
-use crate::dialect::{MethodDef, MethodReceiver};
+use crate::dialect::{MethodDef, MethodReceiver, MethodVisibility};
 use crate::expr::{Expr, ExprNode, SINGLETON_BODY};
 use crate::ident::{ClassId, Symbol};
 
@@ -23,14 +23,16 @@ pub(super) fn harmless_methods(
 ) -> HashSet<Symbol> {
     let (mut called, mut given_code) = (HashSet::default(), HashSet::default());
     if let Some(receiver) = hook.params.first().map(|param| &param.name) {
-        called_on(&hook.body, receiver, &mut called, &mut given_code);
+        for expr in hook.params.iter().filter_map(|param| param.default.as_ref()).chain([&hook.body]) {
+            called_on(expr, receiver, &mut called, &mut given_code);
+        }
     }
     called.retain(|name| context.app_methods.contains(name) && !given_code.contains(name));
     if called.is_empty() {
         return called;
     }
     let family = Family::of(index, owner);
-    let Some(extended) = family.extended_modules(app, index, context) else { return HashSet::default() };
+    let Some(extended) = family.extended_modules(app, index, context, &called) else { return HashSet::default() };
     called.retain(|name| {
         let mut answered = false;
         let harmless = super::methods(app).filter(|(_, method)| method.name == *name).all(|(class, method)| {
@@ -39,7 +41,8 @@ pub(super) fn harmless_methods(
                 MethodReceiver::Instance => extended.contains(class),
             };
             answered |= runs && method.receiver == MethodReceiver::Class && family.line.contains(class);
-            !runs || !changes_lookup(method, context)
+            // A private one isn't what an explicit receiver runs: `method_missing` is.
+            !runs || (method.visibility == MethodVisibility::Public && !hands_over_self(&method.body) && !changes_lookup(method, context))
         });
         harmless && answered
     });
@@ -58,6 +61,22 @@ fn called_on(expr: &Expr, receiver: &Symbol, called: &mut HashSet<Symbol>, given
         }
     }
     expr.node.for_each_child(&mut |child| called_on(child, receiver, called, given_code));
+}
+
+/// `self` used as anything but the receiver of a call: passed, stored, yielded or returned, so that code the body doesn't
+/// name may act on it (`CALLBACK.call(self)`, `"#{Label.new(self)}"`).
+fn hands_over_self(expr: &Expr) -> bool {
+    if matches!(&*expr.node, ExprNode::SelfRef) {
+        return true;
+    }
+    if let ExprNode::Send { recv: Some(recv), args, block, .. } = &*expr.node
+        && matches!(&*recv.node, ExprNode::SelfRef)
+    {
+        return args.iter().chain(block).any(hands_over_self);
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |child| found = found || hands_over_self(child));
+    found
 }
 
 struct Family {
@@ -88,22 +107,37 @@ impl Family {
     }
 
     /// The app's modules some class of the family may be extended with, or `None` where one is not named, or where the
-    /// family or such a module gets methods the index doesn't record. Read as the scan of constructor lookup reads a
-    /// mixin: on the class itself, on its constant, or on a hook's receiver.
+    /// family or such a module may get a method of a `called` name that the index doesn't record.
     fn extended_modules(
         &self,
         app: &App,
         index: &SourceContractIndex<'_>,
         context: &ConstructorMutationContext<'_>,
+        called: &HashSet<Symbol>,
     ) -> Option<HashSet<ClassId>> {
-        let mut found = Extended { family: self, index, context, modules: HashSet::default(), opaque: HashSet::default(), unnamed: false };
-        crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| found.visit(owner, body));
+        let mut added = Added {
+            family: self,
+            app,
+            index,
+            context,
+            called,
+            modules: HashSet::default(),
+            to_instances_of: HashSet::default(),
+            to_unknown_instances: false,
+            unknown: false,
+        };
+        crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| {
+            added.visit(owner.map_or(Object::Other, |owner| Object::Classes(vec![owner.clone()])), false, body)
+        });
         // An initializer's `Labels.prepend(Factory)`.
         for mixin in &app.module_mixins {
-            found.opaque.extend(found.resolve(mixin.target.as_str()));
+            added.to_instances_of.extend(added.resolve(mixin.target.as_str()));
         }
-        let modules = with_included(index, found.modules);
-        (!found.unnamed && modules.is_disjoint(&found.opaque)).then_some(modules)
+        let modules = with_included(index, added.modules);
+        (!added.unknown
+            && modules.is_disjoint(&added.to_instances_of)
+            && (modules.is_empty() || !added.to_unknown_instances))
+            .then_some(modules)
     }
 }
 
@@ -119,93 +153,122 @@ fn with_included(index: &SourceContractIndex<'_>, modules: HashSet<ClassId>) -> 
     all
 }
 
-struct Extended<'a> {
-    family: &'a Family,
-    index: &'a SourceContractIndex<'a>,
-    context: &'a ConstructorMutationContext<'a>,
-    modules: HashSet<ClassId>,
-    /// The owners whose instances get methods the index doesn't record: from a `prepend`, an `include` it left as a call
-    /// or an initializer wrote, or `define_method`.
-    opaque: HashSet<ClassId>,
-    unnamed: bool,
+/// The object a call acts on.
+#[derive(Clone)]
+enum Object {
+    Classes(Vec<ClassId>),
+    /// None of the app's classes.
+    Other,
+    /// It may be any of them.
+    Unknown,
 }
 
-impl Extended<'_> {
+/// The methods the app's calls add to classes, asked of the object each call acts on and not of where it is written.
+struct Added<'a> {
+    family: &'a Family,
+    app: &'a App,
+    index: &'a SourceContractIndex<'a>,
+    context: &'a ConstructorMutationContext<'a>,
+    called: &'a HashSet<Symbol>,
+    /// The modules a class of the family may be extended with.
+    modules: HashSet<ClassId>,
+    /// The owners whose instances get methods the index doesn't record.
+    to_instances_of: HashSet<ClassId>,
+    to_unknown_instances: bool,
+    /// The family may get a method nothing here can name.
+    unknown: bool,
+}
+
+impl Added<'_> {
     fn resolve(&self, spelling: &str) -> Vec<ClassId> {
         let name = spelling.trim_start_matches("::");
         self.context.owner_aliases.resolve(name, name.len() != spelling.len()).cloned().collect()
     }
 
-    fn names_family(&self, spelling: &str) -> bool {
-        self.resolve(spelling).iter().any(|class| self.family.classes.contains(class))
-    }
-
-    fn add(&mut self, spelling: &str) {
-        let modules = self.resolve(spelling);
-        // Not only another name for a module (`Mixer = Labels`): one with no method of its own (`module Labels; prepend
-        // Factory; end`) isn't in the app either.
-        self.unnamed |= modules.is_empty() && !leaves_constructors(spelling);
-        self.modules.extend(modules.into_iter().filter(|module| self.index.modules.contains(module)));
-    }
-
-    fn visit(&mut self, owner: Option<&ClassId>, expr: &Expr) {
-        if let ExprNode::Send { recv, method, args, .. } = &*expr.node {
-            self.mixin(owner, expr, recv.as_ref(), method.as_str(), args);
+    /// What `recv` is, and whether the call acts on its singleton class.
+    fn object(&self, this: &Object, recv: Option<&Expr>) -> (Object, bool) {
+        let Some(recv) = recv else { return (this.clone(), false) };
+        match &*recv.node {
+            ExprNode::SelfRef => (this.clone(), false),
+            ExprNode::Send { recv, method, .. } if method.as_str() == "singleton_class" => (self.object(this, recv.as_ref()).0, true),
+            ExprNode::Const { path } => {
+                let classes = spelling(recv).map(|name| self.resolve(&name)).unwrap_or_default();
+                // `Alias = Plugin; Alias.extend(Labels)`
+                let named = |leaf: &Symbol| super::classes(self.app).any(|class| class.constants.iter().any(|(name, _)| name == leaf));
+                match classes.is_empty() {
+                    false => (Object::Classes(classes), false),
+                    true if path.last().is_some_and(named) => (Object::Unknown, false),
+                    true => (Object::Other, false),
+                }
+            }
+            _ => (Object::Unknown, false),
         }
-        expr.node.for_each_child(&mut |child| self.visit(owner, child));
     }
 
-    fn mixin(&mut self, owner: Option<&ClassId>, expr: &Expr, recv: Option<&Expr>, method: &str, args: &[Expr]) {
+    fn visit(&mut self, this: Object, in_singleton: bool, expr: &Expr) {
+        if let ExprNode::Send { recv, method, args, block, .. } = &*expr.node {
+            self.call(&this, in_singleton || expr.decisions & SINGLETON_BODY != 0, recv.as_ref(), method.as_str(), args);
+            if let Some(block) = block
+                && matches!(method.as_str(), "class_eval" | "module_eval" | "instance_eval" | "class_exec" | "module_exec" | "instance_exec")
+            {
+                let (object, singleton) = self.object(&this, recv.as_ref());
+                recv.iter().chain(args).for_each(|part| self.visit(this.clone(), in_singleton, part));
+                return self.visit(object, singleton, block);
+            }
+        }
+        expr.node.for_each_child(&mut |child| self.visit(this.clone(), in_singleton, child));
+    }
+
+    fn call(&mut self, this: &Object, in_singleton: bool, recv: Option<&Expr>, method: &str, args: &[Expr]) {
         if matches!(method, "send" | "public_send" | "__send__") {
             if let Some((name, rest)) = args.split_first().and_then(|(first, rest)| Some((literal_method_name(first)?, rest))) {
-                self.mixin(owner, expr, recv, name, rest);
+                self.call(this, in_singleton, recv, name, rest);
             }
             return;
         }
-        let singleton = recv.and_then(|recv| match &*recv.node {
-            ExprNode::Send { recv, method, .. } if method.as_str() == "singleton_class" => Some(recv.as_ref()),
-            _ => None,
-        });
-        let in_singleton_body = recv.is_none() && expr.decisions & SINGLETON_BODY != 0;
-        let target = match method {
-            "define_singleton_method" => {
-                self.unnamed |= owner.is_some_and(|owner| self.family.classes.contains(owner) || self.family.modules.contains(owner));
-                return;
-            }
-            "define_method" if in_singleton_body => {
-                self.unnamed |= owner.is_some_and(|owner| self.family.classes.contains(owner));
-                return;
-            }
-            "include" | "prepend" | "define_method" if !in_singleton_body && singleton.is_none() => {
-                self.opaque.extend(owner.cloned());
-                return;
-            }
-            "extend" => recv,
-            "include" | "prepend" if singleton.is_some() => singleton.flatten(),
-            "include" | "prepend" if in_singleton_body => None,
+        let mixes_in = matches!(method, "extend" | "include" | "prepend");
+        let defines = match method {
+            "define_singleton_method" | "define_method" | "alias_method" => &args[..args.len().min(1)],
+            "remove_method" | "undef_method" => args,
+            "attr" | "attr_reader" | "attr_writer" | "attr_accessor" => args,
+            _ if mixes_in => &[],
             _ => return,
         };
-        let on_family = match target.map(|target| &*target.node) {
-            None | Some(ExprNode::SelfRef) => {
-                if !owner.is_some_and(|owner| self.family.classes.contains(owner) || self.family.modules.contains(owner)) {
-                    return;
-                }
-                true
+        let called = |name: &str| self.called.iter().any(|called| called.as_str().trim_end_matches('=') == name.trim_end_matches('='));
+        if !mixes_in && defines.iter().all(|name| literal_method_name(name).is_some_and(|name| !called(name))) {
+            return;
+        }
+        let (object, singleton) = self.object(this, recv);
+        let to_itself = matches!(method, "extend" | "define_singleton_method") || singleton || (recv.is_none() && in_singleton);
+        match &object {
+            Object::Other => return,
+            Object::Unknown if !to_itself => {
+                self.to_unknown_instances = true;
+                return;
             }
-            Some(ExprNode::Const { .. }) => {
-                if !target.and_then(spelling).is_some_and(|name| self.names_family(&name)) {
-                    return;
-                }
-                true
+            Object::Classes(classes) if !to_itself => {
+                self.to_instances_of.extend(classes.iter().cloned());
+                return;
             }
-            // A hook's receiver, where the hook is a module's the family includes. Any other may still be one of them.
-            Some(_) => owner.is_some_and(|owner| self.family.modules.contains(owner) || self.family.classes.contains(owner)),
-        };
-        for arg in args {
-            match (&*arg.node, spelling(arg)) {
-                (_, Some(name)) => self.add(&name),
-                (ExprNode::SelfRef, _) => self.modules.extend(owner.cloned()),
-                _ => self.unnamed |= on_family,
+            Object::Classes(classes) if !classes.iter().any(|class| self.family.classes.contains(class) || self.family.modules.contains(class)) => {
+                // In a method of a module, `self` is what the module is mixed into.
+                self.to_instances_of.extend(classes.iter().filter(|class| self.index.modules.contains(*class)).cloned());
+                return;
+            }
+            Object::Unknown | Object::Classes(_) => {}
+        }
+        self.unknown |= !mixes_in;
+        for arg in args.iter().filter(|_| mixes_in) {
+            match (&*arg.node, spelling(arg), this) {
+                (_, Some(name), _) => {
+                    let modules = self.resolve(&name);
+                    // Another name for a module, or one with no method of its own (`module Labels; prepend Factory; end`),
+                    // which isn't in the app.
+                    self.unknown |= modules.is_empty() && !leaves_constructors(&name);
+                    self.modules.extend(modules.into_iter().filter(|module| self.index.modules.contains(module)));
+                }
+                (ExprNode::SelfRef, _, Object::Classes(classes)) => self.modules.extend(classes.iter().cloned()),
+                _ => self.unknown = true,
             }
         }
     }
