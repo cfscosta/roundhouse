@@ -204,6 +204,7 @@ pub fn synthesize_record_model(app: &mut App) {
                 hook: crate::dialect::CallbackHook::AfterSave,
                 targets: vec![Symbol::from(SYNC_EMBEDS)],
                 on: None,
+                also_on: Vec::new(),
                 condition: None,
             },
             leading_comments: Vec::new(),

@@ -332,7 +332,7 @@ fn a_pattern_star_matches_any_run_and_nothing_else_is_special() {
 
 #[test]
 fn every_parameter_of_every_cell_takes_every_edge_value() {
-    for probe in differential_probes::matrix() {
+    for probe in differential_probes::full_matrix() {
         for (k, (name, ty)) in probe.params.iter().enumerate() {
             let values = ty.values();
             for v in values {
@@ -460,6 +460,15 @@ fn pruning_takes_a_go_function_out_whole_and_nothing_else() {
         Some("package v2\n\nimport (\n\t\"fmt\"\n)\n")
     );
     assert_eq!(differential_probes::without_import_lines(imports, &at(3)), None, "not an import spec");
+}
+
+#[test]
+fn a_varying_cell_may_change_its_order_and_not_its_values() {
+    use differential_probes::same_up_to_order;
+    let want = vec!["h:b=0;a=-2;".to_string()];
+    assert!(same_up_to_order(&want, &["h:a=-2;b=0;".to_string()]));
+    assert!(!same_up_to_order(&want, &["h:a=-3;b=0;".to_string()]));
+    assert!(!same_up_to_order(&want, &["h:b=0;".to_string()]));
 }
 
 #[test]

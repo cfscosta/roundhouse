@@ -3990,6 +3990,7 @@ fn parse_callback(
     let args = call.arguments()?;
     let mut targets: Vec<Symbol> = Vec::new();
     let mut on: Option<CallbackOn> = None;
+    let mut also_on: Vec<CallbackOn> = Vec::new();
     let mut if_cond: Option<Expr> = None;
     let mut unless_cond: Option<Expr> = None;
     for arg in args.arguments().iter() {
@@ -4009,13 +4010,33 @@ fn parse_callback(
                         named.dedup();
                         list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
                     }) => {}
+                    // A subset of them fires on each lifecycle it names, as several single-`on:` callbacks would.
+                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some() => {
+                        let list = assoc.value().as_array_node()?;
+                        // `on: []` never fires in Rails, and no `on` here reads as every lifecycle.
+                        if list.elements().iter().next().is_none() {
+                            return None;
+                        }
+                        for e in list.elements().iter() {
+                            let one = match symbol_value(&e)?.as_str() {
+                                "create" => CallbackOn::Create,
+                                "update" => CallbackOn::Update,
+                                "destroy" => CallbackOn::Destroy,
+                                _ => return None,
+                            };
+                            if on.is_none() {
+                                on = Some(one);
+                            } else if on != Some(one) && !also_on.contains(&one) {
+                                also_on.push(one);
+                            }
+                        }
+                    }
                     "on" => {
                         on = Some(match symbol_value(&assoc.value())?.as_str() {
                             "create" => CallbackOn::Create,
                             "update" => CallbackOn::Update,
                             "destroy" => CallbackOn::Destroy,
-                            // `on: [:create, :update]` array form and
-                            // unknown values: not modeled — reject.
+                            // An unknown value is no lifecycle Rails fires.
                             _ => return None,
                         });
                     }
@@ -4075,7 +4096,7 @@ fn parse_callback(
         (Some(a), Some(b)) => Some(and_condition(a, negate_condition(b))),
     };
 
-    Some(Callback { hook, targets, on, condition })
+    Some(Callback { hook, targets, on, also_on, condition })
 }
 
 /// A callback's `if:`/`unless:` value → the condition expression that

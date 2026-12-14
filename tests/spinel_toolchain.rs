@@ -328,6 +328,10 @@ mod action_dispatch_request_put;
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
 mod action_mailer_smtp_app;
+#[path = "spinel_toolchain/after_commit_on_list.rs"]
+mod after_commit_on_list;
+#[path = "support/after_commit_on_list_app.rs"]
+mod after_commit_on_list_app;
 #[path = "spinel_toolchain/after_rollback.rs"]
 mod after_rollback;
 #[path = "support/after_rollback_app.rs"]
@@ -348,6 +352,10 @@ mod multipart_file_parts;
 mod default_format_dispatch;
 #[path = "spinel_toolchain/route_default_format.rs"]
 mod route_default_format;
+#[path = "support/route_files.rs"]
+mod route_files_contract;
+#[path = "spinel_toolchain/route_files.rs"]
+mod route_files;
 #[path = "support/route_request_defaults.rs"]
 mod route_request_defaults_contract;
 #[path = "spinel_toolchain/route_request_defaults.rs"]
