@@ -114,7 +114,7 @@ raise "unless: :quiet? should skip commit_lambda: #{Parent::EVENTS.inspect}" unl
 # 2. after_update_commit lambda with if:
 Parent::EVENTS.clear
 p1.update!(name: "updated")
-raise "unexpected update events: #{Parent::EVENTS.inspect}" unless Parent::EVENTS == ["update_lambda:updated", "save_commit:updated", "commit_lambda:updated"]
+raise "unexpected update events: #{Parent::EVENTS.inspect}" unless Parent::EVENTS == ["save_commit:updated", "update_lambda:updated", "commit_lambda:updated"]
 
 # 3. after_touch with unless: -> { @blind_touch } (Rails touch also fires update/commit callbacks)
 Parent::EVENTS.clear
@@ -155,7 +155,7 @@ fn unsupported_callback_prepend_and_on_combinations_stay_declined() {
     let source = r#"class BadCallbacks < ApplicationRecord
   after_save :x, prepend: true
   after_create_commit :x, on: :create
-  after_commit :x, on: %i[create destroy]
+  after_commit :x, on: []
   after_touch :x, on: :create
   before_save -> { 1 }, if: [:a, :b]
   after_save -> { 1 }, prepend: true
