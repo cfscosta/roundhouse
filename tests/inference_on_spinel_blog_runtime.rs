@@ -779,7 +779,11 @@ fn untyped_subexpressions_baseline() {
     // MEASURED 1584 on a rolled-back record's after_rollback (#2701, 1577): `_rolled_back(kind, run_callback, pass)`
     // reads its three unseeded parameters and `_rollback_enlisted` threads the callback's error through the entries
     // (+7); the RBS-paired gate stays fully typed.
-    const CEILING: usize = 1584;
+    // MEASURED 1588 on Model.sum(:col) integer-column typing (#2540, 1584):
+    // `integer_sum_column?(expr)` reads its unseeded `expr` parameter and
+    // `@model.schema_column_types[column]` (+4 on this RBS-less probe); the
+    // RBS-paired gate stays fully typed.
+    const CEILING: usize = 1588;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
