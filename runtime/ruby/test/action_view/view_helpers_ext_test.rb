@@ -36,12 +36,18 @@ class ViewHelpersExtTest < Minitest::Test
   end
 
   # The plain form. Note the closing ` />`: `hidden_field_tag` goes
-  # through Rails' legacy `tag()` spelling, unlike `image_tag` beside it
-  # in the runtime, which closes `>`. The id is the NAME sanitized —
+  # through Rails' legacy `tag()` spelling, as `image_tag` beside it in
+  # the runtime does. The id is the NAME sanitized —
   # `boost[content]` loses its `]` and its `[` becomes `_`.
   def test_hidden_field_tag_derives_its_id_from_the_name
     assert_equal %(<input type="hidden" name="boost[content]" id="boost_content" value="x" />),
                  ViewHelpers.hidden_field_tag("boost[content]", "x")
+  end
+
+  # `image_tag` closes its `<img>` the same way, the caller's options ahead of `src`. Here, not in
+  # `view_helpers_test.rb`: the Crystal lane that runs that file does not compile `image_tag` yet.
+  def test_image_tag_closes_the_img
+    assert_equal %(<img alt="a" src="https://h/x.png" />), ViewHelpers.image_tag("https://h/x.png", alt: "a")
   end
 
   # A Symbol name is as ordinary as a String one — campfire writes both,

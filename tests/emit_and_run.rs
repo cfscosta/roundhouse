@@ -23983,6 +23983,8 @@ mod route_param_suffix;
 mod button_to_get_app;
 #[path = "emit_and_run/button_to_get.rs"]
 mod button_to_get;
+#[path = "emit_and_run/button_to_form_order.rs"]
+mod button_to_form_order;
 #[path = "support/ivar_yield_helper_app.rs"]
 mod ivar_yield_helper_app;
 #[path = "emit_and_run/ivar_yield_helper.rs"]

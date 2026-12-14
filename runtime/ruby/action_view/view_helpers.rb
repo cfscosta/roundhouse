@@ -1012,21 +1012,19 @@ module ActionView
       inner_opts = opts.to_h.dup
       inner_opts.delete(:method)
       inner_opts.delete(:form_class)
-      # `.to_h` makes form_attrs a Hash (Ruby no-op; Crystal converts
-       # the NamedTuple literal). Subsequent `[:class] = ...` mutation
-      # would fail on Crystal's immutable NamedTuple.
-      form_attrs = { action: href, method: "post" }.to_h
       # Rails' `button_to` defaults the form class to `button_to` when
-      # the caller doesn't pass one — match that so the cross-target
-      # compare sees the same `class` attribute set.
+      # the caller doesn't pass one, and writes `class`, `method`,
+      # `action` in that order (its `form_options`). Written as text, as
+      # `button_to_html` writes it: Swift, Rust and Go walk a Hash in key
+      # order, which would put `action` first.
       # `.to_s` narrows the `opts[k]` union (Hash/Symbol/String/...)
       # to String for strict-typed targets. Ruby `String#to_s` is a no-op;
       # `||` short-circuits before `.to_s` runs on a real String value.
-      form_attrs[:class] = (form_class || "button_to").to_s
+      form_class_text = (form_class || "button_to").to_s
       button_attrs = render_attrs({ type: "submit" }.merge(inner_opts))
       method_text = method.nil? ? "post" : method.to_s
       method_input = if method_text != "post"
-                       %(<input type="hidden" name="_method" value="#{method_text}"#{hidden_autocomplete_attr}>)
+                       %(<input type="hidden" name="_method" value="#{method_text}"#{hidden_autocomplete_attr} />)
                      else
                        ""
                      end
@@ -1037,7 +1035,7 @@ module ActionView
       # Through the one choke point, so the broadcast-render omission
       # above covers button_to forms too.
       auth_token_input = csrf_token_hidden_input_for(href.to_s, method_text)
-      %(<form#{render_attrs(form_attrs)}>#{method_input}<button#{button_attrs}>#{html_escape(text)}</button>#{auth_token_input}</form>)
+      %(<form class="#{html_escape(form_class_text)}" method="post" action="#{html_escape(href)}">#{method_input}<button#{button_attrs}>#{html_escape(text)}</button>#{auth_token_input}</form>)
     end
   
     # ── Asset / meta tag helpers (stubs for now) ─────────────────────
@@ -1322,7 +1320,7 @@ module ActionView
         attrs[:width] = parts[0]
         attrs[:height] = parts.length > 1 ? parts[1] : parts[0]
       end
-      "<img#{render_attrs(attrs)}>"
+      "<img#{render_attrs(attrs)} />"
     end
 
     # `image_tag(src, <literal options>)` whose src is known only per call
@@ -1398,7 +1396,7 @@ module ActionView
       # Rails' GET form carries neither a method override nor the token.
       form_method = method == "get" ? "get" : "post"
       token = method == "get" ? "" : csrf_token_hidden_input_for(url.to_s, method)
-      "<form action=\"#{html_escape(url.to_s)}\" method=\"#{form_method}\" class=\"#{html_escape(form_class)}\">#{method_override_input(method)}<button type=\"submit\"#{render_attrs(attrs)}>#{html}</button>#{token}</form>"
+      "<form class=\"#{html_escape(form_class)}\" method=\"#{form_method}\" action=\"#{html_escape(url.to_s)}\">#{method_override_input(method)}<button type=\"submit\"#{render_attrs(attrs)}>#{html}</button>#{token}</form>"
     end
 
     # Rails' `ensure_valid_html5_tag_name` (`/\A[a-zA-Z][^\s\/>]*\z/`):
@@ -1547,7 +1545,7 @@ module ActionView
       return "" if @broadcast_rendering == true
       return "" if ActionController.forgery_switched_off
       return "" if token_fields_omitted?
-      %(<input type="hidden" name="authenticity_token" value="#{html_escape(form_authenticity_token)}"#{hidden_autocomplete_attr}>)
+      %(<input type="hidden" name="authenticity_token" value="#{html_escape(form_authenticity_token)}"#{hidden_autocomplete_attr} />)
     end
 
     # The token input of a form that posts to `action` with `method` (its override, `delete` for a `method: :delete`
@@ -1556,7 +1554,7 @@ module ActionView
       return "" if @broadcast_rendering == true
       return "" if ActionController.forgery_switched_off
       return "" if token_fields_omitted?
-      %(<input type="hidden" name="authenticity_token" value="#{html_escape(form_authenticity_token_for(action, method))}"#{hidden_autocomplete_attr}>)
+      %(<input type="hidden" name="authenticity_token" value="#{html_escape(form_authenticity_token_for(action, method))}"#{hidden_autocomplete_attr} />)
     end
 
     # Rails' `autocomplete="off"` on a hidden input, which `load_defaults` 8.1 drops: a view of an app before it turns it
@@ -1634,7 +1632,7 @@ module ActionView
       html
     end
 
-    # Rails emits `<input type="hidden" name="_method" value="patch">`
+    # Rails emits `<input type="hidden" name="_method" value="patch" />`
     # for forms whose semantic method is PATCH/PUT/DELETE (form's HTML
     # `method` attribute stays "post"; the server routes off _method).
     # Returns the empty string for get/post — the inline macro emits
@@ -1645,7 +1643,7 @@ module ActionView
       if method_str == "get" || method_str == "post"
         ""
       else
-        %(<input type="hidden" name="_method" value="#{html_escape(method_str)}"#{hidden_autocomplete_attr}>)
+        %(<input type="hidden" name="_method" value="#{html_escape(method_str)}"#{hidden_autocomplete_attr} />)
       end
     end
 

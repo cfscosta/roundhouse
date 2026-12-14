@@ -3083,7 +3083,7 @@ mod tests {
         // method to land on.
         let emitted = inline_helper_block_emit("button_to");
 
-        assert!(emitted.contains("<form action="), "the wrapping form opens inline:\n{emitted}");
+        assert!(emitted.contains("<form class="), "the wrapping form opens inline:\n{emitted}");
         assert!(
             emitted.contains("<button type=\\\"submit\\\""),
             "the button opens before the block body:\n{emitted}"

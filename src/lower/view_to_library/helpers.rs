@@ -873,7 +873,9 @@ pub(crate) fn link_to_wrapper_markup(
 }
 
 /// Inline-expand `button_to text, url, opts` into the wrapping
-/// `<form action="..." method="post" class="<form_class>">...</form>`
+/// `<form class="<form_class>" method="post" action="...">...</form>`
+/// (`action` first when both the class and the url run code: see
+/// [`button_to_wrapper_markup`])
 /// + method override hidden input + `<button>` + CSRF token hidden
 /// input shape Rails' runtime button_to produces. `method:` and
 /// `form_class:` are peeled off `opts` at lower time; the rest
@@ -970,20 +972,27 @@ pub(crate) fn button_to_wrapper_markup(
     // Rails' GET form carries neither a method override nor the token (`button_to_html` reads a computed one).
     let get = super::form_with::is_get(&method_expr);
     let token_input = super::form_with::csrf_token_input_for(&url_expr, &method_expr);
+    let form_method = if get { "get" } else { "post" };
+    let literal = |e: &Expr| matches!(&*e.node, ExprNode::Lit { .. });
+    let class_first = literal(&form_class_expr) || literal(&url_expr);
+    let class_part = InterpPart::Expr { expr: view_helpers_call("html_escape", vec![form_class_expr]) };
+    let url_part = InterpPart::Expr { expr: view_helpers_call("html_escape", vec![url_expr]) };
     let mut parts: Vec<InterpPart> = Vec::new();
-    // <form action="<href>" method="post" class="<form_class>">
-    parts.push(InterpPart::Text {
-        value: "<form action=\"".to_string(),
-    });
-    parts.push(InterpPart::Expr {
-        expr: view_helpers_call("html_escape", vec![url_expr]),
-    });
-    parts.push(InterpPart::Text {
-        value: format!("\" method=\"{}\" class=\"", if get { "get" } else { "post" }),
-    });
-    parts.push(InterpPart::Expr {
-        expr: view_helpers_call("html_escape", vec![form_class_expr]),
-    });
+    if class_first {
+        // <form class="<form_class>" method="post" action="<href>">, the order of Rails' `form_options`. Only where
+        // a literal class (the default `button_to` among them) or a literal url makes the order unobservable: the
+        // markup evaluates what it writes in that order, and Ruby evaluates the url, an argument, before the options.
+        parts.push(InterpPart::Text { value: "<form class=\"".to_string() });
+        parts.push(class_part);
+        parts.push(InterpPart::Text { value: format!("\" method=\"{form_method}\" action=\"") });
+        parts.push(url_part);
+    } else {
+        // A computed `form_class:` with a computed url stays after the url it follows in the call: `action` first.
+        parts.push(InterpPart::Text { value: "<form action=\"".to_string() });
+        parts.push(url_part);
+        parts.push(InterpPart::Text { value: format!("\" method=\"{form_method}\" class=\"") });
+        parts.push(class_part);
+    }
     parts.push(InterpPart::Text {
         value: "\">".to_string(),
     });
