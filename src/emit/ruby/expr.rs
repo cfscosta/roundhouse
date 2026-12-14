@@ -1327,26 +1327,32 @@ fn recv_needs_parens(r: &Expr) -> bool {
 /// breaks callers that pass Symbol-keyed Hashes.
 fn is_indifferent_params(recv: &Expr) -> bool {
     let ty = recv.ty.as_ref().map(Ty::peel_nilable);
+    let is_param_ty = |t: Option<&Ty>| match t {
+        Some(Ty::Class { id, .. }) => {
+            id.0.as_str() == crate::analyze::PARAM_VALUE
+                || id.0.as_str() == "ActionController::Parameters"
+        }
+        Some(Ty::Hash { key, value }) => {
+            matches!(key.as_ref(), Ty::Str)
+                && matches!(value.as_ref().peel_nilable(), Ty::Class { id, .. } if id.0.as_str() == crate::analyze::PARAM_VALUE)
+        }
+        _ => false,
+    };
     match &*recv.node {
         ExprNode::Ivar { name } if name.as_str() == "params" => match ty {
+            None | Some(Ty::Untyped | Ty::Var { .. }) => true,
             Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
-            Some(Ty::Class { id, .. }) => {
-                id.0.as_str() == crate::analyze::PARAM_VALUE
-                    || id.0.as_str() == "ActionController::Parameters"
-            }
-            _ => false,
+            other => is_param_ty(other),
         },
-        _ => match ty {
-            Some(Ty::Class { id, .. }) => {
-                id.0.as_str() == crate::analyze::PARAM_VALUE
-                    || id.0.as_str() == "ActionController::Parameters"
-            }
-            Some(Ty::Hash { key, value }) => {
-                matches!(key.as_ref(), Ty::Str)
-                    && matches!(value.as_ref().peel_nilable(), Ty::Class { id, .. } if id.0.as_str() == crate::analyze::PARAM_VALUE)
-            }
-            _ => false,
+        ExprNode::Var { name, .. } if name.as_str() == "params" => match ty {
+            Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
+            other => is_param_ty(other),
         },
+        // Unlowered controller `params` call (e.g. Futamura specialization) is
+        // Rails' native ActionController::Parameters and keeps symbol keys.
+        ExprNode::Send { recv: None, method, args, block: None, .. }
+            if method.as_str() == "params" && args.is_empty() => false,
+        _ => is_param_ty(ty),
     }
 }
 
