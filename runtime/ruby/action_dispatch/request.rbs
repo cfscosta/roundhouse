@@ -71,7 +71,11 @@ module ActionDispatch
     def self.parse_v6_octets: (String text) -> Array[Integer]
     def self.parse_ip_octets: (String text) -> Array[Integer]
     def self.trusted_v4_octets?: (Integer a, Integer b) -> bool
+    def self.cgnat_v4_octets?: (Integer a, Integer b) -> bool
+    def self.ipv4_mapped_v6?: (Array[Integer] octets) -> bool
+    def self.trusted_octets?: (Array[Integer] octets) -> bool
     def self.trusted_proxy_ip?: (String value) -> bool
+    def self.trusted_forwarded_host_peer?: (String value) -> bool
     def self.strip_ip_port: (String token) -> String
     def self.resolve_remote_ip: (String remote_addr, ?String x_forwarded_for) -> String
     def trusted_forwarded_peer?: () -> bool

@@ -367,37 +367,28 @@ module ActionDispatch
       return true if a == 127
       return true if a == 10
       return true if a == 172 && (b & 0xf0) == 16
+      return true if a == 169 && b == 254
       a == 192 && b == 168
     end
 
-    # Matches Rails 8.1's `ActionDispatch::RemoteIp::TRUSTED_PROXIES`:
-    # loopback (`127.0.0.0/8`, `::1`), RFC 1918 private (`10.0.0.0/8`,
-    # `172.16.0.0/12`, `192.168.0.0/16`), RFC 4193 ULA (`fc00::/7`), and
-    # IPv4-mapped IPv6 forms of the IPv4 ranges (dotted-quad and hex).
-    # Excludes CGNAT (`100.64.0.0/10`) and link-local (`169.254.0.0/16`,
-    # `fe80::/10`), matching Rails' default proxy list.
-    def self.trusted_proxy_ip?(value)
-      ip = value.to_s.strip
-      # Empty is not loopback. A missing address must not count as the
-      # proxy in front of the app.
-      return false if ip.empty?
-      low = ip.downcase
-      return true if low == "localhost"
+    def self.cgnat_v4_octets?(a, b)
+      a == 100 && (b & 0xc0) == 64
+    end
 
-      octets = parse_ip_octets(low)
+    def self.ipv4_mapped_v6?(octets)
+      return false if octets.length != 16
+      i = 0
+      while i < 10
+        return false if octets[i] != 0
+        i += 1
+      end
+      octets[10] == 0xff && octets[11] == 0xff
+    end
+
+    def self.trusted_octets?(octets)
       return false if octets.empty?
-
       if octets.length == 16
-        mapped = true
-        i = 0
-        while i < 10
-          if octets[i] != 0
-            mapped = false
-            break
-          end
-          i += 1
-        end
-        if mapped && octets[10] == 0xff && octets[11] == 0xff
+        if ipv4_mapped_v6?(octets)
           return trusted_v4_octets?(octets[12], octets[13])
         end
         loopback = octets[15] == 1
@@ -412,10 +403,45 @@ module ActionDispatch
           end
           return true if loopback
         end
-        return (octets[0] & 0xfe) == 0xfc
+        return true if (octets[0] & 0xfe) == 0xfc
+        return octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80
       end
 
       trusted_v4_octets?(octets[0], octets[1])
+    end
+
+    # Matches Rails 8.1.4.1's `ActionDispatch::RemoteIp::TRUSTED_PROXIES`:
+    # loopback (`127.0.0.0/8`, `::1`), RFC 1918 private (`10.0.0.0/8`,
+    # `172.16.0.0/12`, `192.168.0.0/16`), link-local (`169.254.0.0/16`,
+    # `fe80::/10`), RFC 4193 ULA (`fc00::/7`), and IPv4-mapped IPv6 forms
+    # of the IPv4 ranges (dotted-quad and hex). Excludes CGNAT
+    # (`100.64.0.0/10`), matching Rails' default proxy list.
+    def self.trusted_proxy_ip?(value)
+      ip = value.to_s.strip
+      # Empty is not loopback. A missing address must not count as the
+      # proxy in front of the app.
+      return false if ip.empty?
+      low = ip.downcase
+      return true if low == "localhost"
+
+      trusted_octets?(parse_ip_octets(low))
+    end
+
+    # Preserves Roundhouse's existing forwarded-host peer policy: all
+    # `trusted_proxy_ip?` ranges plus RFC 6598 CGNAT (`100.64.0.0/10` and
+    # its IPv4-mapped IPv6 form) used by private overlay proxies.
+    def self.trusted_forwarded_host_peer?(value)
+      ip = value.to_s.strip
+      return false if ip.empty?
+      low = ip.downcase
+      return true if low == "localhost"
+
+      octets = parse_ip_octets(low)
+      return false if octets.empty?
+      return true if trusted_octets?(octets)
+      return cgnat_v4_octets?(octets[12], octets[13]) if ipv4_mapped_v6?(octets)
+      return cgnat_v4_octets?(octets[0], octets[1]) if octets.length == 4
+      false
     end
 
     def self.strip_ip_port(token)
@@ -445,8 +471,11 @@ module ActionDispatch
       while i >= 0
         ip = strip_ip_port(candidates[i].to_s)
         if !ip.empty?
-          fallback = ip
-          return ip unless trusted_proxy_ip?(ip)
+          octets = parse_ip_octets(ip.downcase)
+          if !octets.empty?
+            fallback = ip
+            return ip unless trusted_octets?(octets)
+          end
         end
         i -= 1
       end
@@ -455,7 +484,7 @@ module ActionDispatch
 
     def trusted_forwarded_peer?
       peer = @env.key?("REMOTE_ADDR") ? @env["REMOTE_ADDR"].to_s : "127.0.0.1"
-      ActionDispatch::Request.trusted_proxy_ip?(peer)
+      ActionDispatch::Request.trusted_forwarded_host_peer?(peer)
     end
 
     def host_authority?(value)
