@@ -3612,7 +3612,7 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
     // (`Rack::Utils`, `Rack::BodyProxy`, `Rack::Request`, `Rack::Response`). Keep
     // unported `Rack::*` constants (such as `Rack::Builder`) refused on Spinel
     // unless `rack` itself is compiled from source.
-    if lock.version_of("rack").is_some()
+    if lock.dependencies.iter().any(|d| d == "rack")
         && !lock.is_source("rack")
         && !lock.is_in_repo("rack")
         && !lock.is_from_git("rack")
