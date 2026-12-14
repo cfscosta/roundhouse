@@ -39,6 +39,8 @@ mod nullable_column_to_s;
 mod find_or_create_block_before_hook;
 #[path = "emit_and_run/eager_load_conditions.rs"]
 mod eager_load_conditions;
+#[path = "emit_and_run/eager_load_keyword_table.rs"]
+mod eager_load_keyword_table;
 #[path = "emit_and_run/zeitwerk_eager_gem.rs"]
 mod zeitwerk_eager_gem;
 #[path = "emit_and_run/lobsters_boot_calls.rs"]
@@ -76,6 +78,8 @@ mod pundit_app;
 mod render_notifications;
 #[path = "emit_and_run/session_cookie_key.rs"]
 mod session_cookie_key;
+#[path = "emit_and_run/turbo_refresh_streams.rs"]
+mod turbo_refresh_streams;
 #[path = "emit_and_run/inertia_runtime_props.rs"]
 mod inertia_runtime_props;
 #[path = "emit_and_run/form_builder_fields.rs"]
@@ -105,6 +109,10 @@ mod time_tag;
 mod attribute_name_escape;
 #[path = "emit_and_run/multiparameter_params.rs"]
 mod multiparameter_params;
+#[path = "support/format_variant_to_param_app.rs"]
+mod format_variant_to_param_app;
+#[path = "emit_and_run/format_variant_to_param.rs"]
+mod format_variant_to_param;
 #[path = "emit_and_run/session_options_key.rs"]
 mod session_options_key;
 #[path = "emit_and_run/httpdate_from_now.rs"]
@@ -151,6 +159,10 @@ mod previewer_open_tempfile_app;
 mod previewer_open_tempfile;
 #[path = "emit_and_run/framework_surface_rest.rs"]
 mod framework_surface_rest;
+#[path = "support/time_current_zone_app.rs"]
+mod time_current_zone_app;
+#[path = "emit_and_run/time_current_zone.rs"]
+mod time_current_zone;
 #[path = "emit_and_run/date_calendar_duration.rs"]
 mod date_calendar_duration;
 #[path = "emit_and_run/interval_columns.rs"]
@@ -159,8 +171,14 @@ mod interval_columns;
 mod branch_local_join;
 #[path = "emit_and_run/utc_zone_time.rs"]
 mod utc_zone_time;
+#[path = "emit_and_run/sti_subclass.rs"]
+mod sti_subclass;
 #[path = "emit_and_run/model_body_unknown_call.rs"]
 mod model_body_unknown_call;
+#[path = "emit_and_run/alias_attribute.rs"]
+mod alias_attribute;
+#[path = "emit_and_run/store_accessor.rs"]
+mod store_accessor;
 #[path = "emit_and_run/rspec_specs.rs"]
 mod rspec_specs;
 #[path = "emit_and_run/mocha_app_answers.rs"]
@@ -175,18 +193,48 @@ mod discard;
 mod callback_abort;
 #[path = "emit_and_run/dirty_clear_restore.rs"]
 mod dirty_clear_restore;
+#[path = "emit_and_run/dirty_generic_receivers.rs"]
+mod dirty_generic_receivers;
+#[path = "support/dirty_generic_receivers_app.rs"]
+mod dirty_generic_receivers_app;
+#[path = "emit_and_run/job_argument_string_cruby.rs"]
+mod job_argument_string_cruby;
+#[path = "emit_and_run/sanitize_to_id_cruby.rs"]
+mod sanitize_to_id_cruby;
+#[path = "emit_and_run/attachment_preload_objects.rs"]
+mod attachment_preload_objects;
+#[path = "emit_and_run/sanitize_sql_cruby.rs"]
+mod sanitize_sql_cruby;
+#[path = "emit_and_run/errors_created_on_first_read.rs"]
+mod errors_created_on_first_read;
 #[path = "support/dirty_will_change.rs"]
 mod dirty_will_change_contract;
 #[path = "emit_and_run/dirty_will_change.rs"]
 mod dirty_will_change;
+#[path = "support/dirty_changed_attributes.rs"]
+mod dirty_changed_attributes_contract;
+#[path = "emit_and_run/dirty_changed_attributes.rs"]
+mod dirty_changed_attributes;
 #[path = "emit_and_run/partial_writes.rs"]
 mod partial_writes;
+#[path = "emit_and_run/hydration_baseline.rs"]
+mod hydration_baseline;
+#[path = "emit_and_run/integer_in_list.rs"]
+mod integer_in_list;
+#[path = "support/dirty_changes_applied.rs"]
+mod dirty_changes_applied_contract;
+#[path = "emit_and_run/dirty_changes_applied.rs"]
+mod dirty_changes_applied;
 #[path = "emit_and_run/will_save_change_to_attribute.rs"]
 mod will_save_change_to_attribute;
 #[path = "emit_and_run/pundit_source.rs"]
 mod pundit_source;
 #[path = "emit_and_run/constantize_by_name.rs"]
 mod constantize_by_name;
+#[path = "support/dirty_reload.rs"]
+mod dirty_reload_contract;
+#[path = "emit_and_run/dirty_reload.rs"]
+mod dirty_reload;
 #[path = "emit_and_run/ancestry_source.rs"]
 mod ancestry_source;
 #[path = "emit_and_run/acts_as_follower_source.rs"]
@@ -367,6 +415,10 @@ mod controller_sibling_classes;
 mod i18n_locales;
 #[path = "emit_and_run/i18n_runtime.rs"]
 mod i18n_runtime;
+#[path = "emit_and_run/i18n_runtime_keys.rs"]
+mod i18n_runtime_keys;
+#[path = "support/i18n_runtime_keys_app.rs"]
+mod i18n_runtime_keys_app;
 #[path = "emit_and_run/i18n_explicit_in_view.rs"]
 mod i18n_explicit_in_view;
 #[path = "emit_and_run/helper_translate.rs"]
@@ -383,6 +435,8 @@ mod controller_test_case;
 mod assert_recognizes;
 #[path = "emit_and_run/assert_routing.rs"]
 mod assert_routing;
+#[path = "emit_and_run/test_folders.rs"]
+mod test_folders;
 #[path = "emit_and_run/class_new_constants.rs"]
 mod class_new_constants;
 #[path = "emit_and_run/missing_class_method.rs"]
@@ -540,6 +594,10 @@ mod backticks;
 mod string_setbyte_contract;
 #[path = "emit_and_run/string_setbyte.rs"]
 mod string_setbyte;
+#[path = "support/string_remove.rs"]
+mod string_remove;
+#[path = "emit_and_run/string_remove.rs"]
+mod string_remove_runs;
 #[path = "support/json_params.rs"]
 mod json_params_contract;
 #[path = "emit_and_run/json_params.rs"]
@@ -604,6 +662,14 @@ mod request_optional_port;
 mod request_port;
 #[path = "emit_and_run/action_dispatch_request_put.rs"]
 mod action_dispatch_request_put;
+#[path = "emit_and_run/action_mailer_smtp.rs"]
+mod action_mailer_smtp;
+#[path = "support/action_mailer_smtp_app.rs"]
+mod action_mailer_smtp_app;
+#[path = "emit_and_run/after_rollback.rs"]
+mod after_rollback;
+#[path = "support/after_rollback_app.rs"]
+mod after_rollback_app;
 #[path = "emit_and_run/controller_url_helpers.rs"]
 mod controller_url_helpers;
 #[path = "emit_and_run/url_helpers_only_path.rs"]
@@ -642,10 +708,18 @@ mod concern_guarded_filter;
 mod before_action_return;
 #[path = "emit_and_run/sti_global_id.rs"]
 mod sti_global_id;
+#[path = "emit_and_run/sti_has_many.rs"]
+mod sti_has_many;
+#[path = "support/sti_has_many_app.rs"]
+mod sti_has_many_app;
 #[path = "support/sqlite3_batch_transaction.rs"]
 mod sqlite3_batch_transaction_contract;
 #[path = "emit_and_run/sqlite3_batch_transaction.rs"]
 mod sqlite3_batch_transaction;
+#[path = "support/update_all_sql_literal.rs"]
+mod update_all_sql_literal_contract;
+#[path = "emit_and_run/update_all_sql_literal.rs"]
+mod update_all_sql_literal;
 #[path = "emit_and_run/global_id_app.rs"]
 mod global_id_app;
 #[path = "support/bind_record_id_app.rs"]
@@ -2724,7 +2798,7 @@ fn a_missing_translation_raises_where_the_environment_says_so() {
             "  # config.i18n.raise_on_missing_translations = true",
             "  config.i18n.raise_on_missing_translations = true",
         )
-        .run_ruby("begin\n  Article.missing_text(true)\n  raise \"no raise\"\nrescue I18n::MissingTranslationData => e\n  raise e.message unless e.message == \"Translation missing: en.no.such.key\"\nend\nraise \"found\" unless Article.scoped_title == \"Store\"\nputs \"raise passed\"\n")
+        .run_ruby_development("begin\n  Article.missing_text(true)\n  raise \"no raise\"\nrescue I18n::MissingTranslationData => e\n  raise e.message unless e.message == \"Translation missing: en.no.such.key\"\nend\nraise \"found\" unless Article.scoped_title == \"Store\"\nputs \"raise passed\"\n")
         .assert_passes();
 }
 
@@ -4129,7 +4203,7 @@ fn public_files_are_served_from_the_boot_listing() {
     emit_and_run::real_blog()
         .write("public/robots.txt", "User-agent: *\n")
         .write("public/nested/deep/note.txt", "deep\n")
-        .run_ruby(r##"
+        .run_ruby_development(r##"
 require "rack"
 require "rack/mock"
 %w[nio websocket/driver].each { |feature| $LOADED_FEATURES << "#{feature}.rb" }
@@ -4324,7 +4398,7 @@ builder.instance_eval(File.read("config.ru"), "config.ru")
 check = ->(cond, what) { raise "FAILED: #{what}" unless cond }
 asked = Hash.new(0)
 spy = Class.new(Hash) {
-  define_method(:[]) { |key| asked[key] += 1 if key == "HTTPS"; super(key) }
+  define_method(:[]) { |key| asked[key] += 1 if key == "HTTPS" || key == "HTTP_X_FORWARDED_PROTO"; super(key) }
   define_method(:fetch) { |key, *rest, &blk| asked[key] += 1 if key == "HTTP_X_FORWARDED_PROTO"; super(key, *rest, &blk) }
 }
 env_of = ->(pairs) { spy.new.merge!({ "REQUEST_METHOD" => "GET" }).merge!(pairs) }
@@ -7629,7 +7703,7 @@ end
 }
 
 /// Rails' `serializable_hash`: every column in schema order, timestamps as
-/// `TimeWithZone#as_json` writes them, strings HTML-escaped.
+/// `TimeWithZone#as_json` writes them, strings as the response escapes them (not at all under `load_defaults 8.1`).
 #[test]
 fn render_json_record_writes_its_columns() {
     records_json_app()
@@ -7648,7 +7722,7 @@ class RecordsControllerTest < ActionDispatch::IntegrationTest
   test "one record" do
     get "/records/one", params: { id: @article.id }
     assert_equal "application/json", response.media_type
-    assert_match(/\A\{"id":#{@article.id},"title":"A \\u003cb\\u003e \\u0026 co","body":"Long enough body text","created_at":#{TIME},"updated_at":#{TIME}\}\z/, response.body)
+    assert_match(/\A\{"id":#{@article.id},"title":"A <b> & co","body":"Long enough body text","created_at":#{TIME},"updated_at":#{TIME}\}\z/, response.body)
   end
 
   test "an Array of records" do
@@ -7907,7 +7981,11 @@ async fn record_json_is_rails_serializable_hash() {
 /// The fixtures' test, as ActiveRecord 8.1.4 answers it.
 #[test]
 fn render_json_record_writer_test_passes() {
-    json_writer_app().run_test("test/controllers/articles_controller_test.rb").assert_passes();
+    // Not the strict targets' text: Ruby's renderer follows real-blog's `load_defaults 8.1`, which leaves `<>&` as they are.
+    json_writer_app()
+        .write("test/controllers/articles_controller_test.rb", &JSON_WRITER_TEST.replace(r"\\u003cb\\u003e \\u0026 co", "<b> & co"))
+        .run_test("test/controllers/articles_controller_test.rb")
+        .assert_passes();
 }
 
 /// The same test, translated to TypeScript, against the writer the TypeScript project builds.
@@ -8177,7 +8255,7 @@ fn render_json_values_hold_records_and_times() {
 class ValuesControllerTest < ActionDispatch::IntegrationTest
   setup do
     @article = Article.create!(title: "A <b>", body: "Long enough body text")
-    @record = %({"id":#{@article.id},"title":"A \\u003cb\\u003e","body":"Long enough body text","created_at":"#{@article.created_at.utc.strftime("%Y-%m-%dT%H:%M:%S.%LZ")}","updated_at":"#{@article.updated_at.utc.strftime("%Y-%m-%dT%H:%M:%S.%LZ")}"})
+    @record = %({"id":#{@article.id},"title":"A <b>","body":"Long enough body text","created_at":"#{@article.created_at.utc.strftime("%Y-%m-%dT%H:%M:%S.%LZ")}","updated_at":"#{@article.updated_at.utc.strftime("%Y-%m-%dT%H:%M:%S.%LZ")}"})
   end
 
   test "a hash literal" do
@@ -8214,7 +8292,9 @@ class ValuesControllerTest < ActionDispatch::IntegrationTest
 
   test "to_json writes what render json: does" do
     get "/values/#{@article.id}", params: { shape: "to_json" }
-    assert_equal %(#{@record}|{"a":#{@record}}), response.body
+    # Not the render's text: Rails' `to_json` escapes as `escape_html_entities_in_json` says (on), whatever the response policy.
+    escaped = @record.gsub("<b>", "\\u003cb\\u003e")
+    assert_equal %(#{escaped}|{"a":#{escaped}}), response.body
   end
 
   test "a record that may be nil" do
@@ -8226,9 +8306,9 @@ class ValuesControllerTest < ActionDispatch::IntegrationTest
 
   test "only:, except: and methods: as Rails' serializable_hash reads them" do
     get "/values/#{@article.id}", params: { shape: "only" }
-    assert_equal %({"title":"A \\u003cb\\u003e","id":#{@article.id}}), response.body
+    assert_equal %({"title":"A <b>","id":#{@article.id}}), response.body
     get "/values/#{@article.id}", params: { shape: "except" }
-    assert_match(/\A\{"id":#{@article.id},"title":"A \\u003cb\\u003e","created_at":"[^"]+"\}\z/, response.body)
+    assert_match(/\A\{"id":#{@article.id},"title":"A <b>","created_at":"[^"]+"\}\z/, response.body)
     get "/values/#{@article.id}", params: { shape: "methods" }
     assert_equal %({"id":#{@article.id},"headline":"A \\u003cB\\u003e"}), response.body
     get "/values/#{@article.id}", params: { shape: "relation_only" }
@@ -16076,6 +16156,16 @@ fn uri_parser_app() -> emit_and_run::Overlay {
   def self.default(url)
     URI::DEFAULT_PARSER.escape(url.to_s)
   end
+
+  def self.urls(line)
+    URI::RFC2396_PARSER.extract(line)
+  end
+
+  def self.each_url(line)
+    seen = []
+    answer = URI::RFC2396_PARSER.extract(line) { |url| seen << url }
+    [seen, answer]
+  end
 end
 "#,
         )
@@ -16092,6 +16182,10 @@ fn uri_parser_constants_escape_on_the_ruby_family() {
             r##"raise "rfc2396" unless Linker.rfc2396("a b/é") == "a%20b/%C3%A9"
 raise "rfc3986" unless Linker.rfc3986("a%20b") == "a b"
 raise "default" unless Linker.default("a b") == "a%20b"
+raise "extract one" unless Linker.urls("see https://a.example/x?y=1 now") == ["https://a.example/x?y=1"]
+raise "extract none" unless Linker.urls("no links here") == []
+raise "extract two" unless Linker.urls("http://a.example mailto:b@c.example") == ["http://a.example", "mailto:b@c.example"]
+raise "extract block" unless Linker.each_url("http://a.example x http://b.example") == [["http://a.example", "http://b.example"], nil]
 "##,
         )
         .assert_passes();
@@ -16100,10 +16194,21 @@ raise "default" unless Linker.default("a b") == "a%20b"
 #[test]
 fn uri_parser_calls_are_reported_on_a_strict_target() {
     let (_emitted, errors) = uri_parser_app().emit(roundhouse::project::BuildTarget::Rust);
-    for call in ["URI::RFC2396_Parser#escape", "URI::RFC3986_Parser#unescape", "URI::RFC3986_Parser#escape"] {
+    for call in ["URI::RFC2396_Parser#escape", "URI::RFC2396_Parser#extract", "URI::RFC3986_Parser#unescape", "URI::RFC3986_Parser#escape"] {
         assert!(errors.iter().any(|e| e.contains(&format!("{call} not supported (rust)"))), "{call}: {errors:#?}");
     }
     assert!(!errors.iter().any(|e| e.contains("constant not supported")), "{errors:#?}");
+}
+
+#[test]
+fn uri_extract_on_a_parser_that_may_be_nil_is_reported_on_a_strict_target() {
+    let app = uri_parser_app().write(
+        "app/models/maybe.rb",
+        "class Maybe < ApplicationRecord\n  def urls(on)\n    parser = on ? URI::RFC2396_PARSER : nil\n    parser.extract(name.to_s)\n  end\nend\n",
+    )
+    .write("app/models/linker.rb", "class Linker\nend\n");
+    let (_emitted, errors) = app.emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("URI::RFC2396_Parser#extract not supported (rust)")), "{errors:#?}");
 }
 
 /// `module_function :name` promotes the def to the module, and ingest
@@ -16832,6 +16937,10 @@ end
 mod pagy;
 #[path = "emit_and_run/pagy9.rs"]
 mod pagy9;
+#[path = "support/preload_scope_order_app.rs"]
+mod preload_scope_order_app;
+#[path = "emit_and_run/preload_scope_order.rs"]
+mod preload_scope_order;
 #[path = "emit_and_run/yield_partial_render.rs"]
 mod yield_partial_render;
 #[path = "emit_and_run/string_bytes.rs"]
@@ -21403,6 +21512,8 @@ mod module_reflection;
 mod gem_class_eval_mixins;
 #[path = "emit_and_run/hash_subclass_include.rs"]
 mod hash_subclass_include;
+#[path = "emit_and_run/hydration_defaults.rs"]
+mod hydration_defaults;
 #[path = "emit_and_run/module_query_class_unions.rs"]
 mod module_query_class_unions;
 #[path = "emit_and_run/guarded_declarations.rs"]
@@ -21417,6 +21528,8 @@ mod value_seq_order;
 mod typescript_error_class;
 #[path = "emit_and_run/class_macros.rs"]
 mod class_macros;
+#[path = "emit_and_run/class_macro_locals.rs"]
+mod class_macro_locals;
 #[path = "emit_and_run/accessor_override.rs"]
 mod accessor_override;
 #[path = "emit_and_run/reset_counters.rs"]
@@ -21615,6 +21728,8 @@ mod active_model_keyword_super;
 mod arguments_deserialize;
 #[path = "emit_and_run/i18n_config.rs"]
 mod i18n_config;
+#[path = "emit_and_run/presence_in_available_locales.rs"]
+mod presence_in_available_locales;
 #[path = "emit_and_run/computed_class_constants.rs"]
 mod computed_class_constants;
 #[path = "emit_and_run/guarded_absent_constant.rs"]
@@ -22961,6 +23076,8 @@ mod preload_instance_dependent_belongs_to;
 mod preload_inverse_before_after_initialize;
 #[path = "emit_and_run/preload_onto_subclass.rs"]
 mod preload_onto_subclass;
+#[path = "emit_and_run/preload_batch_sql.rs"]
+mod preload_batch_sql;
 
 #[path = "emit_and_run/relation_merge_order.rs"]
 mod relation_merge_order;
@@ -22980,6 +23097,8 @@ mod order_values;
 mod scoping_all_is_scope;
 #[path = "emit_and_run/create_array.rs"]
 mod create_array;
+#[path = "emit_and_run/attribute_api_attribute_names.rs"]
+mod attribute_api_attribute_names;
 #[path = "emit_and_run/partial_select_missing_attribute.rs"]
 mod partial_select_missing_attribute;
 
@@ -23189,6 +23308,8 @@ mod clone_shares_has_one;
 mod declared_primary_key_reads;
 #[path = "emit_and_run/dup_after_initialize.rs"]
 mod dup_after_initialize;
+#[path = "support/dup_after_initialize_app.rs"]
+mod dup_after_initialize_app;
 #[path = "emit_and_run/model_update_override.rs"]
 mod model_update_override;
 #[path = "emit_and_run/new_nil_assigns_nothing.rs"]
@@ -23328,6 +23449,10 @@ mod json_update_columns_app;
 mod json_update_columns;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
+#[path = "support/faker_shape_gem.rs"]
+mod faker_shape_gem;
+#[path = "emit_and_run/faker_shape_gem.rs"]
+mod faker_shape_gem_test;
 #[path = "emit_and_run/extension_gem_package.rs"]
 mod extension_gem_package;
 #[path = "support/json_held_values_app.rs"]
@@ -23409,6 +23534,8 @@ mod view_raise_statement;
 mod params_string_filter_scalars;
 #[path = "emit_and_run/hidden_field_autocomplete.rs"]
 mod hidden_field_autocomplete;
+#[path = "emit_and_run/yjit_boot.rs"]
+mod yjit_boot;
 #[path = "emit_and_run/record_as_json_in_literal.rs"]
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]
@@ -23669,6 +23796,8 @@ mod enumerable_many;
 mod validate_blocks;
 #[path = "emit_and_run/serialize_coder.rs"]
 mod serialize_coder;
+#[path = "emit_and_run/serialize_yaml.rs"]
+mod serialize_yaml;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
 #[path = "emit_and_run/nested_record_form.rs"]
@@ -23701,6 +23830,12 @@ mod application_message_verifier_runs;
 mod typed_store_rails_contract;
 #[path = "emit_and_run/typed_store_rails.rs"]
 mod typed_store_rails;
+#[path = "emit_and_run/image_tag_split.rs"]
+mod image_tag_split;
+#[path = "emit_and_run/relation_list_copies.rs"]
+mod relation_list_copies;
+#[path = "emit_and_run/route_query_one_key.rs"]
+mod route_query_one_key;
 #[path = "support/serialize_coder_where.rs"]
 mod serialize_coder_where_contract;
 #[path = "emit_and_run/serialize_coder_where.rs"]
@@ -23719,10 +23854,18 @@ fn model_classes_sort_by_their_model_name() {
 mod form_field_empty_value_app;
 #[path = "support/record_clone_app.rs"]
 mod record_clone_app;
+#[path = "emit_and_run/record_dup.rs"]
+mod record_dup;
+#[path = "support/record_dup_app.rs"]
+mod record_dup_app;
 #[path = "emit_and_run/record_clone.rs"]
 mod record_clone;
 #[path = "emit_and_run/form_field_empty_value.rs"]
 mod form_field_empty_value;
+#[path = "support/form_field_reader_app.rs"]
+mod form_field_reader_app;
+#[path = "emit_and_run/form_field_reader.rs"]
+mod form_field_reader;
 #[path = "support/template_iteration_app.rs"]
 mod template_iteration_app;
 #[path = "emit_and_run/template_iteration.rs"]
@@ -23764,7 +23907,75 @@ mod setter_assignment_value;
 mod required_ignored_lib_file_contract;
 #[path = "emit_and_run/required_ignored_lib_file.rs"]
 mod required_ignored_lib_file;
+#[path = "emit_and_run/redirect_to_param_record.rs"]
+mod redirect_to_param_record;
+#[path = "emit_and_run/to_param_macro.rs"]
+mod to_param_macro;
 #[path = "support/const_class_eval_defs.rs"]
 mod const_class_eval_defs_contract;
 #[path = "emit_and_run/const_class_eval_defs.rs"]
 mod const_class_eval_defs;
+#[path = "emit_and_run/spaceship_as_integer.rs"]
+mod spaceship_as_integer;
+#[path = "emit_and_run/previously_was_unchanged_column.rs"]
+mod previously_was_unchanged_column;
+#[path = "support/route_param_suffix_app.rs"]
+mod route_param_suffix_app;
+#[path = "emit_and_run/route_param_suffix.rs"]
+mod route_param_suffix;
+#[path = "support/button_to_get_app.rs"]
+mod button_to_get_app;
+#[path = "emit_and_run/button_to_get.rs"]
+mod button_to_get;
+#[path = "support/ivar_yield_helper_app.rs"]
+mod ivar_yield_helper_app;
+#[path = "emit_and_run/ivar_yield_helper.rs"]
+mod ivar_yield_helper;
+#[path = "support/bare_render_app.rs"]
+mod bare_render_app;
+#[path = "emit_and_run/bare_render.rs"]
+mod bare_render;
+#[path = "support/count_column_app.rs"]
+mod count_column_app;
+#[path = "support/attribute_api_names_app.rs"]
+mod attribute_api_names_app;
+#[path = "support/has_many_new_attrs_app.rs"]
+mod has_many_new_attrs_app;
+#[path = "emit_and_run/has_many_push_answer.rs"]
+mod has_many_push_answer;
+#[path = "support/has_many_push_answer_app.rs"]
+mod has_many_push_answer_app;
+#[path = "emit_and_run/has_many_new_attrs.rs"]
+mod has_many_new_attrs;
+#[path = "emit_and_run/count_column.rs"]
+mod count_column;
+#[path = "support/delegate_block_app.rs"]
+mod delegate_block_app;
+#[path = "emit_and_run/delegate_block.rs"]
+mod delegate_block;
+#[path = "support/as_json_only_list_app.rs"]
+mod as_json_only_list_app;
+#[path = "emit_and_run/as_json_only_list.rs"]
+mod as_json_only_list;
+#[path = "support/rescue_from_env_guard_app.rs"]
+mod rescue_from_env_guard_app;
+#[path = "emit_and_run/rescue_from_env_guard.rs"]
+mod rescue_from_env_guard;
+#[path = "support/url_options_hash_local_app.rs"]
+mod url_options_hash_local_app;
+#[path = "emit_and_run/url_options_hash_local.rs"]
+mod url_options_hash_local;
+#[path = "support/as_json_keyword_call_app.rs"]
+mod as_json_keyword_call_app;
+#[path = "support/json_render_writer_escape_app.rs"]
+mod json_render_writer_escape_app;
+#[path = "emit_and_run/as_json_keyword_call.rs"]
+mod as_json_keyword_call;
+#[path = "emit_and_run/json_render_writer_escape.rs"]
+mod json_render_writer_escape;
+#[path = "support/filter_ivar_type_app.rs"]
+mod filter_ivar_type_app;
+#[path = "emit_and_run/filter_ivar_type.rs"]
+mod filter_ivar_type;
+#[path = "emit_and_run/ractor_shareable.rs"]
+mod ractor_shareable;

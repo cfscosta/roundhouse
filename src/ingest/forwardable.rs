@@ -51,6 +51,11 @@ pub fn lower_forwardable(app: &mut crate::App) {
         let mut forwards: Vec<Forward> = Vec::new();
         for (at, call) in lc.unknown_calls.iter().enumerate() {
             let Some(decl) = declaration(call) else { continue };
+            // Not lowered: a declaration that names a constructor method stays in `unknown_calls`, where the
+            // constructor-lookup check reads it (its `new` may be the part lowering would drop for the target lacking it).
+            if decl.2.iter().any(|(method, name)| [method, name].iter().any(|n| matches!(n.as_str(), "new" | "allocate" | "initialize"))) {
+                continue;
+            }
             let side = decl.0;
             let target = match side {
                 MethodReceiver::Class => class_ivar_target(lc, &decl.1),

@@ -78,6 +78,8 @@ pub struct AssociationEdge {
     /// target column for belongs_to), `None` for the default `id`.
     /// Consumers that assume `id` must check it.
     pub primary_key: Option<Symbol>,
+    /// The declared `-> { … }` scope of a has_many, `None` otherwise.
+    pub scope: Option<crate::expr::Expr>,
 }
 
 /// Compute the full association graph for `app`. Every declared
@@ -116,6 +118,7 @@ fn lift_edge_shape(from: ClassId, assoc: &Association) -> AssociationEdge {
             target,
             foreign_key,
             through,
+            scope,
             ..
         } => AssociationEdge {
             from,
@@ -131,6 +134,7 @@ fn lift_edge_shape(from: ClassId, assoc: &Association) -> AssociationEdge {
             join_table: None,
             resolution: Resolution::Direct,
             primary_key: None,
+            scope: scope.clone(),
         },
         Association::BelongsTo {
             name,
@@ -147,6 +151,7 @@ fn lift_edge_shape(from: ClassId, assoc: &Association) -> AssociationEdge {
             join_table: None,
             resolution: Resolution::Direct,
             primary_key: None,
+            scope: None,
         },
         Association::HasOne {
             name,
@@ -163,6 +168,7 @@ fn lift_edge_shape(from: ClassId, assoc: &Association) -> AssociationEdge {
             join_table: None,
             resolution: Resolution::Direct,
             primary_key: None,
+            scope: None,
         },
         Association::HasAndBelongsToMany {
             name,
@@ -181,6 +187,7 @@ fn lift_edge_shape(from: ClassId, assoc: &Association) -> AssociationEdge {
             join_table: Some(join_table.clone()),
             resolution: Resolution::Direct,
             primary_key: None,
+            scope: None,
         },
     }
 }
@@ -283,7 +290,7 @@ mod tests {
             enums: indexmap::IndexMap::new(),
             enum_defaults: indexmap::IndexMap::new(),
             class_attr_defaults: indexmap::IndexMap::new(),
-            lexical_json_shadow: false,
+            lexical_shadows: Vec::new(),
             shares_attributes_with_clones: false,
             singleton_coders: Vec::new(),
             sti_subclass_names: Vec::new(),

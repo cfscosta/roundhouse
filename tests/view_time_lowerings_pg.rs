@@ -52,8 +52,8 @@ fn postgresql_tree_views_keep_time_current_and_duration_arithmetic() {
 }
 
 #[test]
-fn a_tree_without_the_zone_port_grounds_view_times_to_utc() {
+fn a_tree_without_the_zone_port_grounds_view_times_to_the_apps_zone() {
     let view = emitted_view(false);
-    assert!(view.contains("Time.now.utc.year"), "{view}");
+    assert!(view.contains("ActiveSupport.now.year"), "{view}");
     assert!(!view.contains("Time.current"), "{view}");
 }

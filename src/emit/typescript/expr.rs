@@ -1336,6 +1336,7 @@ pub(super) fn collect_reassigned(body: &Expr) -> HashSet<Symbol> {
 fn try_string_builder_stmt(e: &Expr, declared: &mut HashSet<Symbol>) -> Option<Vec<JsStmt>> {
     match e.hint().as_ref()? {
         IrHint::MutableStringLiteral => None, // emitted as the plain literal
+        IrHint::StrictLambdaBlock => None,
         IrHint::StringBuilderInit => {
             if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
                 let escaped = escape_reserved_word(name.as_str());
@@ -1920,14 +1921,24 @@ pub(super) fn js_expr(e: &Expr) -> Js {
             Js::new(e.span, JsExpr::Template(tpl))
         }
         ExprNode::SelfRef => Js::ident(e.span, "this"),
-        ExprNode::Lambda { params, body, .. } => {
+        ExprNode::Lambda { params, rest_param, body, .. } => {
             // Async coloring (Phase 3): a Lambda whose body contains
             // a Send to a name in the active async set must itself
             // be `async`, otherwise the inner `await` emit sites are
             // syntax errors.
             let body_async = body_has_async_send(body);
-            let js_params: Vec<JsParam> =
-                params.iter().map(|p| js_param(p.as_str())).collect();
+            let splat = SPLAT_BLOCK.with(|c| {
+                let hit = std::ptr::eq(c.get(), e);
+                if hit {
+                    c.set(std::ptr::null());
+                }
+                hit
+            });
+            let js_params: Vec<JsParam> = if splat {
+                vec![js_param(row_pattern(params, rest_param.as_ref()))]
+            } else {
+                params.iter().map(|p| js_param(p.as_str())).collect()
+            };
             // Multi-statement bodies need a block form so each
             // statement separates cleanly. Single-expression bodies
             // stay in the concise `args => expr` form. Lambdas open a
@@ -2125,6 +2136,56 @@ pub(super) fn js_expr(e: &Expr) -> Js {
 thread_local! {
     // Not a flag the next lambda consumes: an argument's own block can be emitted before this one
     static VOID_BLOCK: std::cell::Cell<*const Expr> = const { std::cell::Cell::new(std::ptr::null()) };
+    // The block whose parameters take one yielded row apart (`[a, b]`), by the same identity rule.
+    static SPLAT_BLOCK: std::cell::Cell<*const Expr> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// The Array methods that yield each element as ONE value, the shapes the
+/// analyzer splats across a block's parameters (`block_params_for`).
+const ROW_YIELDING_METHODS: &[&str] = &[
+    "each", "map", "collect", "flat_map", "collect_concat", "select", "filter", "reject", "find", "detect",
+    "sort_by", "group_by", "min_by", "max_by", "partition", "sum", "filter_map", "map!", "collect!", "index",
+    "find_index", "any?", "all?", "none?", "one?", "to_h", "sort_by!", "select!", "reject!", "keep_if", "delete_if",
+];
+
+/// Whether `blk` takes apart each row `recv` yields to `method`, as Ruby
+/// does: an Array of Arrays (or tuples) yielded to a block that takes
+/// more than one parameter (`rows.map { |field, other| … }` binds
+/// `field` to `row[0]`). JS hands the callback the whole row, so the arrow
+/// destructures it. A lambda passed as a block keeps its arity.
+fn splats_rows(recv: Option<&Expr>, method: &str, blk: &Expr) -> bool {
+    let Some(Ty::Array { elem }) = recv.and_then(|r| strip_nullable(r.ty.as_ref())) else {
+        return false;
+    };
+    if !matches!(&**elem, Ty::Array { .. } | Ty::Tuple { .. }) || !ROW_YIELDING_METHODS.contains(&method) {
+        return false;
+    }
+    if matches!(blk.hint(), Some(crate::expr::IrHint::StrictLambdaBlock)) {
+        return false;
+    }
+    // An optional parameter is refused on this target; a rest beside one
+    // required parameter splats too (`|field, *rest|`), as in the analyzer.
+    matches!(&*blk.node, ExprNode::Lambda { params, rest_param, .. }
+        if params.len() >= 2 || (params.len() == 1 && rest_param.is_some()))
+}
+
+/// The array pattern a splatting block's parameters bind: `[field, other]`,
+/// `[field, ...rest]`.
+fn row_pattern(params: &[Symbol], rest_param: Option<&Symbol>) -> String {
+    let mut names: Vec<String> = params.iter().map(|p| p.as_str().to_string()).collect();
+    if let Some(rest) = rest_param {
+        names.push(format!("...{}", rest.as_str()));
+    }
+    format!("[{}]", names.join(", "))
+}
+
+/// Puts back the `SPLAT_BLOCK` a call found when it returns.
+struct RestoreSplatBlock(*const Expr);
+
+impl Drop for RestoreSplatBlock {
+    fn drop(&mut self) {
+        SPLAT_BLOCK.with(|c| c.set(self.0));
+    }
 }
 
 /// Send emission that folds a trailing block (Ruby `do ... end` /
@@ -2143,6 +2204,8 @@ fn js_send_with_block(
     };
     let predicate = recv.and(ruby_predicate_block(method, blk));
     let blk = predicate.as_ref().unwrap_or(blk);
+    let splat = splats_rows(recv, method, blk);
+    let _restore = RestoreSplatBlock(SPLAT_BLOCK.with(|c| c.replace(if splat { blk as *const Expr } else { std::ptr::null() })));
     // `N.times { |i| body }` — JS Numbers have no `.times` method,
     // so a fall-through emit produces `3.times(i => …)` which tsc
     // (and esbuild's parser) reject. Rewrite to a counted loop that
@@ -2208,6 +2271,9 @@ fn js_send_with_block(
     }
     let mut all_args: Vec<Expr> = args.to_vec();
     all_args.push(blk.clone());
+    if splat {
+        SPLAT_BLOCK.with(|c| c.set(all_args.last().map_or(std::ptr::null(), |b| b as *const Expr)));
+    }
     let void = matches!(method, "each" | "each_with_index" | "reverse_each" | "each_key" | "each_value" | "each_pair" | "each_char" | "times" | "upto" | "downto");
     let outer = VOID_BLOCK.with(|c| c.replace(if void { all_args.last().map_or(std::ptr::null(), |b| b as *const Expr) } else { std::ptr::null() }));
     // The block is already in `all_args`. Passing it here keeps
@@ -2238,20 +2304,31 @@ fn try_js_async_hof(
 ) -> Option<Js> {
     // Block must be a Lambda — that's the only shape carrying
     // params + body in a way we can splice into a for-of header.
-    let ExprNode::Lambda { params, body, .. } = &*block.node else {
+    let ExprNode::Lambda { params, rest_param, body, .. } = &*block.node else {
         return None;
     };
     if !body_has_async_send(body) {
         return None;
     }
     let recv = recv?;
+    // A block that takes each row apart (`splats_rows`): the loop binds the
+    // row, which a filter keeps whole, and the body reads its elements.
+    let splat = SPLAT_BLOCK.with(|c| std::ptr::eq(c.get(), block));
 
     // Single-param HOFs: the bound name from the block's `params[0]`
     // becomes the for-of binding; the body emits with that name in
     // scope (the body-typer already assigned the right VarId at
     // ingest, so js_expr will pick it up).
-    let single_param = || -> Option<String> { Some(params.first()?.as_str().to_string()) };
-    let for_of = |binding: String, body_stmts: Vec<JsStmt>| {
+    let single_param = || -> Option<String> {
+        if splat {
+            return Some("__row".to_string());
+        }
+        Some(params.first()?.as_str().to_string())
+    };
+    let for_of = |binding: String, mut body_stmts: Vec<JsStmt>| {
+        if splat && binding == "__row" {
+            body_stmts.insert(0, const_decl(&row_pattern(params, rest_param.as_ref()), synth_ident("__row")));
+        }
         JsStmt::synth(JsStmtNode::ForOf { binding, iterable: js_expr(recv), body: body_stmts })
     };
 
@@ -3481,17 +3558,49 @@ fn js_send_inner(
                     }
                     ("<=>", 1) => {
                         let other = js_expr(&args[0]);
+                        // Ruby answers nil when a side is NaN: neither `<`, `>` nor `===` holds then. For any
+                        // other two numbers `===` holds once `<` and `>` do not, so the tail costs nothing.
+                        let equal = Js::synth(JsExpr::Ternary {
+                            cond: Js::binary(Span::synthetic(), "===", synth_ident("__a"), synth_ident("__b")),
+                            then: zero(),
+                            else_: Js::synth(JsExpr::Null),
+                        });
+                        let ordered = Js::synth(JsExpr::Ternary {
+                            cond: Js::binary(Span::synthetic(), "<", synth_ident("__a"), synth_ident("__b")),
+                            then: Js::num(Span::synthetic(), "-1"),
+                            else_: Js::synth(JsExpr::Ternary {
+                                cond: Js::binary(Span::synthetic(), ">", synth_ident("__a"), synth_ident("__b")),
+                                then: Js::num(Span::synthetic(), "1"),
+                                else_: equal,
+                            }),
+                        });
+                        // A side that is not a number (nil, a String, a boolean, from a nilable or untyped side)
+                        // answers nil, and two nil sides 0 (`Object#<=>`), where `<` and `>` would coerce it: null
+                        // reads as 0, "5" as 5. Checked first when a side is not known to be a number.
+                        let number = |ty: Option<&Ty>| matches!(ty, Some(Ty::Int | Ty::Float));
+                        let body = if number(r.ty.as_ref()) && number(args[0].ty.as_ref()) {
+                            ordered
+                        } else {
+                            let not_number = |x: &str| {
+                                let kind = Js::unary(Span::synthetic(), "typeof ", synth_ident(x));
+                                Js::binary(Span::synthetic(), "!==", kind, Js::str(Span::synthetic(), "number"))
+                            };
+                            let is_nil = |x: &str| {
+                                Js::binary(Span::synthetic(), "==", synth_ident(x), Js::synth(JsExpr::Null))
+                            };
+                            Js::synth(JsExpr::Ternary {
+                                cond: Js::binary(Span::synthetic(), "||", not_number("__a"), not_number("__b")),
+                                then: Js::synth(JsExpr::Ternary {
+                                    cond: Js::binary(Span::synthetic(), "&&", is_nil("__a"), is_nil("__b")),
+                                    then: zero(),
+                                    else_: Js::synth(JsExpr::Null),
+                                }),
+                                else_: ordered,
+                            })
+                        };
                         let cmp = Js::synth(JsExpr::Arrow {
                             params: vec![js_param("__a"), js_param("__b")],
-                            body: ArrowBody::Expr(Js::synth(JsExpr::Ternary {
-                                cond: Js::binary(Span::synthetic(), "<", synth_ident("__a"), synth_ident("__b")),
-                                then: Js::num(Span::synthetic(), "-1"),
-                                else_: Js::synth(JsExpr::Ternary {
-                                    cond: Js::binary(Span::synthetic(), ">", synth_ident("__a"), synth_ident("__b")),
-                                    then: Js::num(Span::synthetic(), "1"),
-                                    else_: zero(),
-                                }),
-                            })),
+                            body: ArrowBody::Expr(body),
                             is_async: false,
                         });
                         return Js::call(span, cmp, vec![n(), other]);
