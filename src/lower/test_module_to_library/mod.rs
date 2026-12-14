@@ -153,9 +153,11 @@ pub fn lower_test_modules_with_inner(
     lower_test_modules_with_inner_opts(test_modules, fixtures, models, extras, route_id_segments, direct_helpers, false)
 }
 
-/// `lower_test_modules_with_inner`, with `owner_objects` for the Ruby
+/// `lower_test_modules_with_inner`, with `ruby_family` for the Ruby
 /// family: an association constructor hands its owner OBJECT to the
-/// automatic inverse (see `rewrite_assoc_create_with_models_in_place`).
+/// automatic inverse (see `rewrite_assoc_create_with_models_in_place`),
+/// and a record whose model defines its own `to_param` fills a route
+/// segment with it, as only that family's controllers do.
 pub fn lower_test_modules_with_inner_opts(
     test_modules: &[TestModule],
     fixtures: &[Fixture],
@@ -163,7 +165,7 @@ pub fn lower_test_modules_with_inner_opts(
     extras: Vec<(ClassId, ClassInfo)>,
     route_id_segments: &crate::det::HashMap<String, Vec<bool>>,
     direct_helpers: &crate::det::HashSet<String>,
-    owner_objects: bool,
+    ruby_family: bool,
 ) -> Vec<LoweredTestModule> {
     let mut classes: HashMap<ClassId, ClassInfo> = HashMap::default();
     for (id, info) in extras {
@@ -395,6 +397,7 @@ pub fn lower_test_modules_with_inner_opts(
     // per-method loop.
     let blank_defs = crate::lower::blank::AppDefinitions::from_class_registry(&classes);
 
+    let own_to_param = if ruby_family { crate::lower::routes::own_to_param_models(models) } else { Default::default() };
     for (idx, mut lc) in all_lcs.into_iter().enumerate() {
         let synthesized = &synthesized_per_module[idx];
         let lifted_sigs = lifted_sigs_per_module[idx];
@@ -425,7 +428,7 @@ pub fn lower_test_modules_with_inner_opts(
             // `lowered_real_blog_typing_residual` enforces a
             // 0-untyped ceiling.
             let mut rewritten = crate::lower::seeds_to_library::
-                rewrite_assoc_create_with_models_in_place(&mut method.body, models, owner_objects);
+                rewrite_assoc_create_with_models_in_place(&mut method.body, models, ruby_family);
             // A record standing where a route helper wants an id.
             // Type-directed, so it must be here and not back where the
             // `RouteHelpers.` receiver was added: at THAT point a test
@@ -435,7 +438,7 @@ pub fn lower_test_modules_with_inner_opts(
             // recognize, and both asserted a redirect to
             // `/rooms/#<Room:0x000000012339eda0>`.
             rewritten |= crate::lower::controller_to_library::rewrites::
-                project_route_helper_ids_in_place(&mut method.body, direct_helpers);
+                project_route_helper_ids_in_place(&mut method.body, direct_helpers, &own_to_param, route_id_segments);
             // Inline assert_*/refute_* sends — replaces vacuous
             // Minitest dispatch with real `raise` so spinel's
             // assertion-correctness signal is non-fake. See

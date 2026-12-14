@@ -85,7 +85,6 @@ use crate::dialect::{AccessorKind, LibraryClass, MethodDef, MethodReceiver, Para
 use crate::effect::EffectSet;
 use crate::expr::{Expr, ExprNode, InterpPart, IrHint, LValue, Literal, RescueClause};
 use crate::ident::{ClassId, Symbol, VarId};
-use crate::naming::singularize;
 use crate::span::Span;
 
 mod record_partial;
@@ -109,10 +108,13 @@ pub fn lower_jbuilder_to_library_classes(
 ) -> Vec<LibraryClass> {
     let partials = std::rc::Rc::new(partial_params(app));
     let direct_helpers = crate::lower::routes::direct_helper_names(app);
+    // None: no strict target's controller fills a segment with a model's own `to_param` (only the Ruby family's
+    // gets the segment table), so its views keep the id that controller redirects to.
+    let own_to_param = std::rc::Rc::new(crate::det::HashSet::default());
     let mut lcs: Vec<LibraryClass> = views
         .iter()
         .filter(|v| v.jbuilder && !v.analysis_only)
-        .map(|v| build_library_class(v, app, &partials, /*type_body=*/ false))
+        .map(|v| build_library_class(v, app, &partials, &own_to_param, /*type_body=*/ false))
         .collect();
 
     // Merge: caller extras + framework runtime stubs + the jbuilder LCs
@@ -188,7 +190,7 @@ pub fn lower_jbuilder_to_library_classes(
             // the follow-up type when the projection is a no-op — the
             // cloning entry re-walked every jbuilder body twice.
             if crate::lower::controller_to_library::rewrites::
-                project_route_helper_ids_in_place(&mut method.body, &direct_helpers)
+                project_route_helper_ids_in_place(&mut method.body, &direct_helpers, &own_to_param, &Default::default())
             {
                 crate::lower::typing::type_method_body(method, &classes, &empty_ivars);
             }
@@ -237,7 +239,8 @@ pub fn jbuilder_signature_classes(views: &[View], app: &App) -> Vec<LibraryClass
 /// grounded once, in a shared home.
 pub fn lower_jbuilder_to_library_class(view: &View, app: &App) -> LibraryClass {
     let partials = std::rc::Rc::new(partial_params(app));
-    let mut lc = build_library_class(view, app, &partials, /*type_body=*/ true);
+    let own_to_param = std::rc::Rc::new(crate::lower::routes::own_to_param_models(&app.models));
+    let mut lc = build_library_class(view, app, &partials, &own_to_param, /*type_body=*/ true);
     // `presence` / `present?` / `blank?` in a value
     // (`json.note(widget.note.presence || "none")`): the app-wide blank
     // lowering walks no view, and the Spinel runtime has no such method
@@ -267,6 +270,7 @@ fn build_library_class(
     view: &View,
     app: &App,
     partials: &std::rc::Rc<PartialParams>,
+    own_to_param: &std::rc::Rc<crate::det::HashSet<String>>,
     type_body: bool,
 ) -> LibraryClass {
     let (dir, base) = split_view_name(view.name.as_str());
@@ -364,6 +368,7 @@ fn build_library_class(
             .map(|h| h.name.as_str().to_string())
             .collect(),
         models: known_models.iter().cloned().collect(),
+        own_to_param: own_to_param.clone(),
         model_columns: std::rc::Rc::new(
             known_models.iter().map(|m| (m.clone(), columns_for_model(m, app))).collect(),
         ),
@@ -667,6 +672,8 @@ struct Ctx {
     /// template SOLO, with only framework stubs registered, so
     /// `boost.message.room` has no type to ask.
     models: crate::det::HashSet<String>,
+    /// The models that define their own `to_param`: a record of one fills a route segment with it, not its id.
+    own_to_param: std::rc::Rc<crate::det::HashSet<String>>,
     /// Each of those models' column-type tables, for an element of a
     /// collection the template names by its model (`array!(widgets,
     /// :created_at)` reads `Widget`'s columns as `arg_columns` reads
@@ -5388,8 +5395,11 @@ fn rewrite_path_arg_local(arg: &Expr, stem: &str, ctx: &Ctx) -> Expr {
         } if args.is_empty() => Some(method.clone()),
         _ => None,
     };
+    // `to_param` for a model that defines its own, as Rails fills the segment.
+    let param = |model: &str| if ctx.own_to_param.contains(model) { "to_param" } else { "id" };
     if let Some(n) = name {
-        return send(Some(var_ref(n)), "id", Vec::new(), None, false);
+        let model = crate::naming::singularize_camelize(n.as_str());
+        return send(Some(var_ref(n)), param(&model), Vec::new(), None, false);
     }
     // An ATTRIBUTE CHAIN whose last reader names a model —
     // `boost.message`, `boost.message.room`. Same record-standing-where-
@@ -5403,13 +5413,9 @@ fn rewrite_path_arg_local(arg: &Expr, stem: &str, ctx: &Ctx) -> Expr {
     // `users(:david).bot_key` and `message.room_id` both end in a
     // reader too, and neither names a model.
     if let ExprNode::Send { recv: Some(_), method, args, block: None, .. } = &*arg.node {
-        if args.is_empty()
-            && method.as_str() != "id"
-            && ctx
-                .models
-                .contains(&crate::naming::singularize_camelize(method.as_str()))
-        {
-            return send(Some(arg.clone()), "id", Vec::new(), None, false);
+        let model = crate::naming::singularize_camelize(method.as_str());
+        if args.is_empty() && method.as_str() != "id" && ctx.models.contains(&model) {
+            return send(Some(arg.clone()), param(&model), Vec::new(), None, false);
         }
     }
     arg.clone()
@@ -5839,13 +5845,6 @@ fn rewrite_lvalue(lv: &LValue) -> LValue {
         },
         LValue::Const { path } => LValue::Const { path: path.clone() },
     }
-}
-
-// Silence unused-import warnings until we wire up a future stretch
-// primitive that needs `singularize`.
-#[allow(dead_code)]
-fn _unused() {
-    let _ = singularize;
 }
 
 #[cfg(test)]

@@ -218,7 +218,12 @@ module ActionDispatch
           filename = filename[bslash + 1, filename.length - bslash - 1].to_s unless bslash.nil?
           form.add_file(name, UploadedFile.new(content, filename, part_type))
         else
-          form.add_field(name, content)
+          # Rack tags a text part UTF-8 (`tag_multipart_encoding`). The
+          # body was read as bytes, and a field left ASCII-8BIT raises
+          # Encoding::CompatibilityError at its first `unicode_normalize`
+          # or join with a UTF-8 String. A `text/plain; charset=` part,
+          # which Rack tags with that charset, is not modeled.
+          form.add_field(name, content.force_encoding(Encoding::UTF_8))
         end
         nil
       end

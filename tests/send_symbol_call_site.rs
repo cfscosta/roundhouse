@@ -12,7 +12,11 @@
 use roundhouse::analyze::{diagnose, Analyzer, DiagnosticKind};
 
 fn errors(model: &str) -> Vec<String> {
-    let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
+    errors_with(model, &[])
+}
+
+fn errors_with(model: &str, extra: &[(&str, &str)]) -> Vec<String> {
+    let mut tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
         (
             "app/models/application_record.rb",
             "class ApplicationRecord < ActiveRecord::Base\nend\n",
@@ -26,6 +30,7 @@ fn errors(model: &str) -> Vec<String> {
     .iter()
     .map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec()))
     .collect();
+    tree.extend(extra.iter().map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec())));
     let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest tree");
     Analyzer::new(&app).analyze(&mut app);
     diagnose(&app)
@@ -86,6 +91,50 @@ fn a_times_fraction_of_a_second_is_a_rational() {
         ));
         assert!(found.len() == 1 && found[0].contains("upcase"), "{read}: {found:?}");
     }
+}
+
+#[test]
+fn a_rationals_digit_count_picks_its_class_like_cruby() {
+    for (read, class) in [
+        ("round", "Int"),
+        ("round(0)", "Int"),
+        ("floor(-1)", "Int"),
+        ("round(2)", "Rational"),
+        ("ceil(1)", "Rational"),
+        ("truncate(3)", "Rational"),
+        ("round(1, half: :even)", "Rational"),
+        ("round(0, **{})", "Int"),
+        ("fdiv(2)", "Float"),
+    ] {
+        let found = errors(&format!(
+            "class Thing < ApplicationRecord\n  def go\n    DateTime.parse(\"2026-01-01\").sec_fraction.{read}.upcase\n  end\nend\n"
+        ));
+        assert!(found.len() == 1 && found[0].contains(class), "{read}: {found:?}");
+    }
+}
+
+#[test]
+fn forwarded_keywords_are_not_a_digit_count() {
+    let found = errors(
+        "class Thing < ApplicationRecord\n  def go(**)\n    DateTime.parse(\"2026-01-01\").sec_fraction.round(2, **).foo\n  end\nend\n",
+    );
+    assert_eq!(found, [r#"SendDispatchFailed { method: Symbol("foo"), recv_ty: Class { id: ClassId(Symbol("Rational")), args: Shared([]) } }"#], "Rational");
+    let found = errors("class Thing < ApplicationRecord\n  def go(**)\n    1.5.round(2, **).foo\n  end\nend\n");
+    assert_eq!(found, [r#"SendDispatchFailed { method: Symbol("foo"), recv_ty: Float }"#], "Float");
+}
+
+#[test]
+fn a_reopened_rationals_own_round_answers_what_it_returns() {
+    let found = errors_with(
+        "class Thing < ApplicationRecord\n  def go\n    DateTime.parse(\"2026-01-01\").sec_fraction.round(2).foo\n  end\nend\n",
+        &[("lib/rational_round.rb", "class Rational\n  def round(n)\n    \"x\"\n  end\nend\n")],
+    );
+    assert!(found.len() == 1 && found[0].contains("recv_ty: Str"), "{found:?}");
+    let found = errors_with(
+        "class Thing < ApplicationRecord\n  def go\n    Rational.round(2).foo\n  end\nend\n",
+        &[("lib/rational_round.rb", "class Rational\n  def self.round(n)\n    \"x\"\n  end\nend\n")],
+    );
+    assert!(found.len() == 1 && found[0].contains("recv_ty: Str"), "class side: {found:?}");
 }
 
 #[test]
