@@ -562,6 +562,7 @@ fn implicit_record_send(e: &Expr) -> bool {
 fn try_string_builder(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
         IrHint::MutableStringLiteral => None, // emitted as the plain literal
+        IrHint::StrictLambdaBlock => None,
         IrHint::StringBuilderInit => match &*e.node {
             ExprNode::Assign { target: LValue::Var { name, .. }, .. } => Some(format!("{name} = []")),
             _ => None,

@@ -592,18 +592,16 @@ fn a_record_whose_partial_reads_locals_through_dispatch_is_refused() {
 }
 
 /// A `partial:` that is not a literal is evaluated before the render,
-/// so the record call is not lowered and is refused where it stands,
-/// as a non-literal local is (#1616).
+/// as Ruby evaluates it, and set aside: Jbuilder renders the record's
+/// own partial whatever the option says. (It was refused while the
+/// lowered call dropped it, #1616.)
 #[test]
-fn a_record_with_a_non_literal_partial_option_is_refused() {
+fn a_record_with_a_non_literal_partial_option_is_evaluated_and_renders_the_record_partial() {
     let files = emitted();
     let src = view(&files, "widgets/dynamic_partial_json.rb");
-    assert!(
-        !src.contains("Views::Widgets.")
-            && !src.contains("io << \"\"")
-            && src.contains("jbuilder call with unrecognised arguments not supported"),
-        "dynamic_partial: no partial call is emitted, and the statement is refused:\n{src}"
-    );
+    let evaluated = src.find("= partial_for(widget)").unwrap_or_else(|| panic!("dynamic_partial: the option is evaluated:\n{src}"));
+    let call = src.find("Views::Widgets.widget_json(__rec").unwrap_or_else(|| panic!("dynamic_partial: the record's partial is rendered:\n{src}"));
+    assert!(evaluated < call && !src.contains("not supported"), "dynamic_partial: evaluated first, nothing refused:\n{src}");
 }
 
 /// A record whose class is not statically known has no partial to
@@ -624,8 +622,9 @@ fn a_record_of_no_known_model_is_refused_not_rendered_empty() {
 /// A String `as:` is compared like the Symbol: `as: "entry"` is
 /// refused as `as: :entry` is, rather than binding the record as
 /// `widget` for a partial that reads `entry`; `as: "widget"` renders
-/// the partial. An `as:` that is not a literal is not lowered, and is
-/// refused where it stands (#1539).
+/// the partial. An `as:` that is not a literal is evaluated and checked
+/// when the template runs: any name but `widget` raises the `NameError`
+/// the partial raises in Rails.
 #[test]
 fn a_string_as_is_compared_like_a_symbol() {
     let files = emitted();
@@ -636,10 +635,11 @@ fn a_string_as_is_compared_like_a_symbol() {
     );
     let src = view(&files, "widgets/dynamic_as_json.rb");
     assert!(
-        !src.contains("Views::Widgets.")
-            && !src.contains("io << \"\"")
-            && src.contains("jbuilder call with unrecognised arguments not supported"),
-        "dynamic_as: no partial call is emitted, and the statement is refused:\n{src}"
+        src.contains("= local_name")
+            && src.contains(".to_s == \"widget\"")
+            && src.contains("Views::Widgets.widget_json(__rec")
+            && src.contains("NameError.new(\"undefined local variable or method 'widget'\")"),
+        "dynamic_as: the name is checked when the template runs:\n{src}"
     );
     let src = view(&files, "widgets/widget_string_json.rb");
     assert!(

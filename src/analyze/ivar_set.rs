@@ -355,6 +355,39 @@ pub(crate) fn harvest_ivar_set(
     out.insert(name, merged);
 }
 
+pub(crate) fn carry_reflected_sets(
+    body: &Expr,
+    from: &IvarNameEnv<'_>,
+    to: &IvarNameEnv<'_>,
+    ivars: &mut HashMap<Symbol, Ty>,
+) {
+    let mut stack = vec![body];
+    while let Some(e) = stack.pop() {
+        if let ExprNode::Send { recv, method, args, .. } = &*e.node {
+            if method.as_str() == "instance_variable_set"
+                && is_self_ivar_reflection(recv, method.as_str())
+                && args.len() == 2
+            {
+                if let (Some(old), Some(new)) =
+                    (fold_ivar_name(&args[0], from), fold_ivar_name(&args[0], to))
+                {
+                    if old != new {
+                        if let Some(ty) = ivars.remove(&old) {
+                            let ty = narrow_to_named_model(&new, ty, to.models_by_ivar);
+                            let merged = match ivars.remove(&new) {
+                                Some(prev) => super::body::join_ivar_slot(prev, ty),
+                                None => ty,
+                            };
+                            ivars.insert(new, merged);
+                        }
+                    }
+                }
+            }
+        }
+        e.node.for_each_child(&mut |c| stack.push(c));
+    }
+}
+
 /// When the folded ivar name is exactly one model's conventional
 /// name and the RHS is a union that includes that model, keep only
 /// that model — Nil and sibling leafable variants are dropped.
@@ -415,4 +448,61 @@ pub(crate) fn models_by_conventional_ivar<'a>(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn class(name: &str) -> Ty {
+        Ty::Class { id: ClassId(Symbol::from(name)), args: vec![].into() }
+    }
+
+    #[test]
+    fn carry_moves_an_ancestor_fold_onto_the_running_class() {
+        let src = r#"class LeafRecordsController < ApplicationController
+  private
+    def set_record
+      instance_variable_set "@#{instance_name}", nil
+    end
+
+    def instance_name
+      self.class.to_s.remove("Controller").demodulize.singularize.underscore
+    end
+end
+"#;
+        let tree = [(PathBuf::from("app/controllers/leaf_records_controller.rb"), src.as_bytes().to_vec())]
+            .into_iter()
+            .collect();
+        let app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
+        let ctrl = &app.controllers[0];
+        let lookup = |n: &Symbol| ctrl.actions().find(|a| &a.name == n).map(|a| &a.body);
+        let body = lookup(&Symbol::from("set_record")).expect("set_record");
+        let mut models = HashMap::default();
+        models.insert(Symbol::from("widget"), ClassId(Symbol::from("Widget")));
+        let parent = ClassId(Symbol::from("LeafRecordsController"));
+        let child = ClassId(Symbol::from("WidgetsController"));
+        let env = |id| IvarNameEnv {
+            self_class: Some(id),
+            owned: None,
+            lookup: Some(&lookup),
+            models_by_ivar: Some(&models),
+            hash_readers: None,
+        };
+
+        let mut ivars = HashMap::default();
+        ivars.insert(
+            Symbol::from("leaf_record"),
+            Ty::Union { variants: vec![class("Widget"), class("Gadget"), Ty::Nil].into() },
+        );
+        carry_reflected_sets(body, &env(&parent), &env(&child), &mut ivars);
+        assert_eq!(ivars.len(), 1, "{ivars:?}");
+        assert_eq!(ivars.get(&Symbol::from("widget")), Some(&class("Widget")));
+
+        let mut same = HashMap::default();
+        same.insert(Symbol::from("leaf_record"), class("Widget"));
+        carry_reflected_sets(body, &env(&parent), &env(&parent), &mut same);
+        assert_eq!(same.get(&Symbol::from("leaf_record")), Some(&class("Widget")));
+    }
 }
