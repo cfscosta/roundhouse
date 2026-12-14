@@ -108,7 +108,7 @@ end
 
     let ctrl_rb = emitted
         .iter()
-        .find(|(p, _)| p.contains("pings_controller"))
+        .find(|(p, _)| p.ends_with("pings_controller.rb"))
         .map(|(_, c)| c.as_str())
         .expect("pings_controller emitted");
     assert!(
@@ -174,7 +174,7 @@ end
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let script = r#"
-require_relative "runtime/spinel/active_support_duration"
+require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/active_support_duration"
 
 class CustomClock
   def +(other)
@@ -194,6 +194,7 @@ raise "time sub" unless ActiveSupport::Duration.sub(t0, offset) == Time.utc(2026
 clock = CustomClock.new
 raise "custom add" unless ActiveSupport::Duration.add(clock, offset) == [:plus_dur, 300]
 raise "custom sub" unless ActiveSupport::Duration.sub(clock, offset) == [:minus_dur, 300]
+raise "int sub" unless ActiveSupport::Duration.sub(1000, offset) == 700
 puts "ALL OK"
 "#;
     let out = std::process::Command::new("ruby")

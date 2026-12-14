@@ -388,7 +388,8 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
                 && !is_typed_duration(recv)
     );
     if is_static_time_arith {
-        let ExprNode::Send { args, .. } = &mut *expr.node else { unreachable!() };
+        let ExprNode::Send { recv, args, .. } = &mut *expr.node else { unreachable!() };
+        let recv_is_time = recv.as_ref().and_then(|r| r.ty.as_ref()).is_some_and(is_time_only_ty);
         let dur = take(&mut args[0]);
         let span = dur.span;
         args[0] = Expr::new(
@@ -402,6 +403,9 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
             },
         );
         args[0].ty = Some(Ty::Union { variants: vec![Ty::Int, Ty::Float].into() });
+        if recv_is_time {
+            expr.ty = Some(Ty::Time);
+        }
         return;
     }
 
