@@ -2413,7 +2413,7 @@ impl Analyzer {
         let declared_sigs = app.rbs_signatures.clone();
         let declared = |owner: &ClassId, method: &crate::dialect::MethodDef| -> Option<Ty> {
             let sig = declared_sigs.get(owner)?.get(&method.name)?;
-            let sig = resolve_rbs_declared_ty(sig, owner.0.as_str(), &self.classes);
+            let sig = resolve_bare_indifferent_ty(sig, owner.0.as_str(), &self.classes);
             let Ty::Fn(fn_ty) = &sig else { return None };
             let FnTy { params, .. } = &**fn_ty;
             (params.len() == method.params.len() && params.iter().zip(&method.params).all(|(d, p)| d.kind == p.ty_kind()))
@@ -11592,6 +11592,59 @@ fn bind_framework_assigned_ivars(body: &Expr, ivars: &mut HashMap<Symbol, Ty>) {
         e.node.for_each_child(&mut |c| walk(c, out));
     }
     walk(body, ivars);
+}
+
+fn resolve_bare_indifferent_ty(ty: &Ty, scope: &str, classes: &HashMap<ClassId, ClassInfo>) -> Ty {
+    match ty {
+        Ty::Class { id, args } => {
+            let new_args: Vec<Ty> = args.iter().map(|t| resolve_bare_indifferent_ty(t, scope, classes)).collect();
+            if let Some(prefix) = scope.rsplit_once("::").map(|(p, _)| p)
+                && id.0.as_str().strip_suffix("::HashWithIndifferentAccess") == Some(prefix)
+                && new_args.len() <= 2
+            {
+                let bare = ClassId(Symbol::from("HashWithIndifferentAccess"));
+                if let Some(outer) = body::lexical_class(&bare, scope, classes) {
+                    return Ty::Class { id: outer, args: new_args.into() };
+                }
+                return match new_args.as_slice() {
+                    [] => indifferent::of(Ty::Untyped),
+                    [value] | [_, value] => indifferent::of(value.clone()),
+                    _ => unreachable!(),
+                };
+            }
+            Ty::Class { id: id.clone(), args: new_args.into() }
+        }
+        Ty::Array { elem } => Ty::Array {
+            elem: std::sync::Arc::new(resolve_bare_indifferent_ty(elem, scope, classes)),
+        },
+        Ty::Hash { key, value } => Ty::Hash {
+            key: std::sync::Arc::new(resolve_bare_indifferent_ty(key, scope, classes)),
+            value: std::sync::Arc::new(resolve_bare_indifferent_ty(value, scope, classes)),
+        },
+        Ty::Tuple { elems } => Ty::Tuple {
+            elems: elems.iter().map(|t| resolve_bare_indifferent_ty(t, scope, classes)).collect(),
+        },
+        Ty::Union { variants } => Ty::Union {
+            variants: variants.iter().map(|t| resolve_bare_indifferent_ty(t, scope, classes)).collect(),
+        },
+        Ty::Fn(fn_ty) => {
+            let FnTy { params, block, ret, effects } = &**fn_ty;
+            Ty::Fn(Box::new(FnTy {
+                params: params
+                    .iter()
+                    .map(|p| crate::ty::Param {
+                        name: p.name.clone(),
+                        ty: resolve_bare_indifferent_ty(&p.ty, scope, classes).into(),
+                        kind: p.kind.clone(),
+                    })
+                    .collect(),
+                block: block.as_ref().map(|b| std::sync::Arc::new(resolve_bare_indifferent_ty(b, scope, classes))),
+                ret: std::sync::Arc::new(resolve_bare_indifferent_ty(ret, scope, classes)),
+                effects: effects.clone(),
+            }))
+        }
+        other => other.clone(),
+    }
 }
 
 fn resolve_rbs_declared_ty(ty: &Ty, scope: &str, classes: &HashMap<ClassId, ClassInfo>) -> Ty {
