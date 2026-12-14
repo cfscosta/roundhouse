@@ -1240,7 +1240,7 @@ pub fn classify_form_builder_method(method: &str) -> Option<FormBuilderMethod> {
         "search_field" => Some(FormBuilderMethod::SearchField),
         "telephone_field" | "phone_field" => Some(FormBuilderMethod::TelephoneField),
         "color_field" => Some(FormBuilderMethod::ColorField),
-        "datetime_local_field" => Some(FormBuilderMethod::DatetimeLocalField),
+        "datetime_local_field" | "datetime_field" => Some(FormBuilderMethod::DatetimeLocalField),
         // The INPUT TAG only. Receiving the upload is Active Storage,
         // which is deferred by design — but rendering `<input
         // type="file">` needs none of it, and without this the call

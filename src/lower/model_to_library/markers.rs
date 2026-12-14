@@ -1912,6 +1912,10 @@ pub(super) fn push_callback_methods(
         match item {
             ModelBodyItem::Callback { callback, .. } => {
                 push_symbol_callback(methods, model, callback, item.span());
+                for on in &callback.also_on {
+                    let one = crate::dialect::Callback { on: Some(*on), also_on: Vec::new(), ..callback.clone() };
+                    push_symbol_callback(methods, model, &one, item.span());
+                }
             }
             ModelBodyItem::Unknown { expr, .. } => {
                 push_block_callback(methods, model, expr, stems);
