@@ -1,5 +1,5 @@
 //! `count(column)` counts that column as Rails' SQL does (`COUNT(col)`, `COUNT(distinct col)`), on a model, a relation
-//! and an association, and a class method's `where(…)` before a column calculation stays a relation. lobsters' `Domain#n_submitters` is `stories.count("distinct user_id")`: the association's
+//! and an association, within a LIMIT/OFFSET window as Rails' subquery counts it, and a class method's `where(…)` before a column calculation stays a relation. lobsters' `Domain#n_submitters` is `stories.count("distinct user_id")`: the association's
 //! loaded Array took it as `Array#count(obj)` and answered 0. Shared by `emit_and_run::count_column` (ruby) and
 //! `spinel_toolchain::count_column` (the Spinel lane).
 
@@ -53,6 +53,21 @@ class CountColumnTest < ActiveSupport::TestCase
     assert_equal 4, Comment.having("COUNT(*) > 1").count(:commenter)
     assert_equal 0, Comment.having("COUNT(*) > 10").count
     assert_raises(NotImplementedError) { Comment.group(:body).count(:all) }
+    assert_equal 2, Comment.limit(2).count
+    assert_equal 1, Comment.offset(3).count
+    assert_equal 0, Comment.limit(0).count
+    assert_equal 2, Comment.limit(2).size
+    assert_equal 2, Comment.order(:id).limit(2).count(:commenter)
+    assert_equal 2, Comment.distinct.limit(2).count(:commenter)
+    assert_equal 1, Comment.order(:id).offset(3).count(:all)
+    windowed = Comment.limit(1)
+    assert_equal false, windowed.count > 1
+    assert_equal true, Comment.limit(3).count > 2
+    assert_equal 2, Comment.limit(2).count("*")
+    assert_equal 2, Comment.from("(SELECT * FROM comments) AS recent").distinct.limit(2).count
+    assert_equal 2, Comment.from("comments AS comments").joins("INNER JOIN articles ON articles.id = comments.article_id").distinct.limit(2).count
+    assert_equal 2, Comment.select("MAX(id) AS max_id").limit(2).count(:all)
+    assert_equal 2, Comment.joins("INNER JOIN articles ON articles.id = comments.article_id").order(:id).limit(2).count(:body)
   end
 end
 "#,
