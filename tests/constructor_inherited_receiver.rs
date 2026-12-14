@@ -74,3 +74,19 @@ fn an_extend_on_a_value_is_refused_itself() {
         assert!(errors.iter().any(|e| e.contains("Object#extend not supported")), "{other}\n{errors:#?}");
     }
 }
+
+/// Code the hook hands to the method may replace `new`, which the method's own body doesn't show.
+#[test]
+fn a_call_that_hands_over_code_still_refuses() {
+    let replace = "klass.define_singleton_method(:new) { |*args| args }";
+    for (label, call) in [
+        ("def self.label\n    yield self", format!("child.label {{ |klass| {replace} }}")),
+        ("def self.label(&block)\n    block.call(self)", format!("child.label {{ |klass| {replace} }}")),
+        ("def self.label(code)\n    code.call(self)", format!("child.label(->(klass) {{ {replace} }})")),
+        ("def self.label(code)\n    code.call(self)", format!("code = ->(klass) {{ {replace} }}\n    child.label(code)")),
+    ] {
+        let plugin = format!("class Plugin\n  {label}\n  end\n\n  def self.inherited(child)\n    super\n    {call}\n  end\nend\n");
+        let (_, errors) = app(&plugin, "class Parcel", "").emit(roundhouse::project::BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains("constructor keyword arguments")), "{plugin}\n{errors:#?}");
+    }
+}

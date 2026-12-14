@@ -21,11 +21,11 @@ pub(super) fn harmless_methods(
     owner: &ClassId,
     hook: &MethodDef,
 ) -> HashSet<Symbol> {
-    let mut called = HashSet::default();
+    let (mut called, mut given_code) = (HashSet::default(), HashSet::default());
     if let Some(receiver) = hook.params.first().map(|param| &param.name) {
-        called_on(&hook.body, receiver, &mut called);
+        called_on(&hook.body, receiver, &mut called, &mut given_code);
     }
-    called.retain(|name| context.app_methods.contains(name));
+    called.retain(|name| context.app_methods.contains(name) && !given_code.contains(name));
     if called.is_empty() {
         return called;
     }
@@ -46,14 +46,18 @@ pub(super) fn harmless_methods(
     called
 }
 
-/// The methods called by name on `receiver` itself.
-fn called_on(expr: &Expr, receiver: &Symbol, called: &mut HashSet<Symbol>) {
-    if let ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
+/// The methods called by name on `receiver` itself, and those of them that some call may hand code to run: a block, or
+/// an argument that isn't a literal. What that code does to the receiver isn't in the method's own body.
+fn called_on(expr: &Expr, receiver: &Symbol, called: &mut HashSet<Symbol>, given_code: &mut HashSet<Symbol>) {
+    if let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node
         && matches!(&*recv.node, ExprNode::Var { name, .. } if name == receiver)
     {
         called.insert(method.clone());
+        if block.is_some() || !args.iter().all(|arg| matches!(&*arg.node, ExprNode::Lit { .. })) {
+            given_code.insert(method.clone());
+        }
     }
-    expr.node.for_each_child(&mut |child| called_on(child, receiver, called));
+    expr.node.for_each_child(&mut |child| called_on(child, receiver, called, given_code));
 }
 
 struct Family {
