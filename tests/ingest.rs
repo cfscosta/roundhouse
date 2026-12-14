@@ -1318,7 +1318,7 @@ fn unmodeled_validates_options_warn_and_drop_their_rule_or_call() {
     let (model, warnings, gaps) = ingest_widget(
         r#"
 class Widget < ApplicationRecord
-  validates :name, presence: true, uniqueness: { conditions: -> { where(active: true) } }
+  validates :name, presence: true, uniqueness: { conditions: :active_scope }
   # A bound computed from neither a literal, a Symbol, a lambda nor a value constant.
   validates :stock, comparison: { less_than_or_equal_to: Time.now }
   validates :price, numericality: { greater_than: 0, odd: true }
