@@ -478,6 +478,16 @@ module ActiveRecord
       []
     end
 
+    # The names an `attribute` declaration adds beyond the columns; a model with any overrides it.
+    def self.schema_attribute_api_names
+      []
+    end
+
+    # The public reader of an `attribute` name, as serialization reads it; a model with any overrides it.
+    def _attribute_api_read(_name)
+      nil
+    end
+
     def self.schema_columns
       raise NotImplementedError, "#{name}.schema_columns must be overridden"
     end
@@ -594,6 +604,13 @@ module ActiveRecord
     # it, and a model with one overrides both, so this default never dumps.
     def self._coded_where_value(_col, _value)
       nil
+    end
+
+    # Whether a `where` value on coded column `col` is one serialized value (Rails' `Type::Serialized#force_equality?`:
+    # it is the coder's `object_class`) rather than an `IN` list or another table's conditions. The same models override
+    # it, so this default never forces.
+    def self._coded_forces_equality(_col, _value)
+      false
     end
 
     # A `where` value on enum column `col` as its stored value. Only a
@@ -851,6 +868,20 @@ module ActiveRecord
     def mark_persisted!
       @persisted = true
       @destroyed = false
+    end
+
+    # What `dup` leaves off the copy, by model (generated): its primary key and associations before `after_initialize`
+    # runs, its timestamps after.
+    def _detach_for_dup
+      nil
+    end
+
+    def _clear_key_for_dup
+      nil
+    end
+
+    def _clear_for_dup
+      nil
     end
 
     # Seat this record on `records`, loaded by a relation built off its
@@ -1151,14 +1182,15 @@ module ActiveRecord
     #     (`saved_changes(record).__struct__`) and fails the
     #     warnings-as-errors gate. `has_attribute?` above and
     #     `fill_timestamps` below take the same precaution.
+    # Not the name as given: the changes are keyed by String, and Rails takes a Symbol or a String.
     def saved_change_to_attribute?(name)
       changes = saved_changes
-      changes.key?(name)
+      changes.key?(name.to_s)
     end
 
     def saved_change_to_attribute(name)
       changes = saved_changes
-      changes[name]
+      changes[name.to_s]
     end
 
     # The PREVIOUS value of an attribute the last save changed — the
@@ -1236,6 +1268,12 @@ module ActiveRecord
 
     def changed
       changes_to_save.keys
+    end
+
+    # `changed_attributes`: nothing is pending here (see `changes_to_save`), so it is empty. The ruby family's
+    # connection.rb reopen holds the real one.
+    def changed_attributes
+      {}
     end
 
     def has_changes_to_save?
@@ -1457,6 +1495,7 @@ module ActiveRecord
     def before_destroy;    end
     def after_destroy;     end
     def after_commit;      end
+    def after_rollback;    end
     def after_create_commit;  end
     def after_update_commit;  end
     def after_destroy_commit; end
