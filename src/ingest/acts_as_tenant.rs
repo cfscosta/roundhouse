@@ -66,17 +66,11 @@
 use crate::dialect::{ControllerBodyItem, LibraryClass, Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, Literal};
 
-use super::{survey, IngestError, IngestResult};
+use super::{is_ident, survey, IngestError, IngestResult};
 
 const GEM: &str = "acts_as_tenant";
 /// The class the gem's module becomes.
 const STATE_CLASS: &str = "ActsAsTenant";
-
-fn is_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
 
 fn is_const_path(s: &str) -> bool {
     !s.is_empty()

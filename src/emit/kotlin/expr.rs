@@ -9,7 +9,6 @@
 //! Untyped/edge nodes that don't map cleanly emit a `/* TODO kind */`
 //! marker rather than panicking, so a full model still renders and the
 //! gaps are visible in the output.
-#![allow(dead_code)]
 
 use std::cell::RefCell;
 use crate::det::{HashMap, HashSet};
@@ -852,6 +851,7 @@ pub fn emit_expr(e: &Expr) -> String {
 fn try_string_builder(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
         IrHint::MutableStringLiteral => None, // emitted as the plain literal
+        IrHint::StrictLambdaBlock => None,
         IrHint::StringBuilderInit => {
             if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
                 return Some(format!("val {} = StringBuilder()", camel(name.as_str())));

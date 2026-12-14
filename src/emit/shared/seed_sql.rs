@@ -33,7 +33,9 @@
 //! Anything else — a loop, a conditional creating rows, a computed
 //! value — makes the whole thing decline and return `None`. FAILING
 //! CLOSED matters here: a partial seed is worse than none, because it
-//! looks like it worked. The caller ledgers the decline.
+//! looks like it worked. The schema-only file that ships instead names
+//! the first statement declined (`seed_sql_decline`), so the app's
+//! author can see which line to rewrite.
 //!
 //! ## Timestamps
 //!
@@ -93,6 +95,14 @@ pub fn render_schema_only_sql(app: &App) -> Option<String> {
          -- first-run flow works against it exactly as it does under Rails.\n\
          -- `sqlite3 <db> < db/seed.sql` creates the tables.\n",
     );
+    if let Some(declined) = seed_sql_decline(app) {
+        out.push_str(&format!(
+            "-- The first statement the generator declines is {declined}\n\
+             -- It evaluates `Model.create!(literal: values)`, `x = Model.create!(…)`\n\
+             -- with `x.id` in a later row, `puts`, and a `return if Model.count > 0`\n\
+             -- guard; any other statement makes the whole seed decline.\n",
+        ));
+    }
     for stmt in stmts {
         out.push_str(&stmt);
         out.push_str(";\n");
@@ -108,8 +118,7 @@ pub fn render_seed_sql(app: &App) -> Option<String> {
     // (`article.comments.create!(…)` → `Comment.create!(article_id:
     // article.id, …)`) on the way out and leaves `app.seeds` untouched.
     // Interpreting the raw form would decline on every association row.
-    let seeds = crate::lower::seeds_to_library::rewrite_assoc_create(app.seeds.as_ref()?);
-    let inserts = Interp::new(&app.schema, &app.models).run(&seeds)?;
+    let inserts = interpret_seeds(app)?.ok()?;
     if inserts.is_empty() {
         return None;
     }
@@ -136,6 +145,40 @@ pub fn render_seed_sql(app: &App) -> Option<String> {
     Some(out)
 }
 
+/// The seeds' INSERTs, or the span of the first statement declined;
+/// None when the app has no seeds.
+fn interpret_seeds(app: &App) -> Option<Result<Vec<String>, crate::span::Span>> {
+    let seeds = crate::lower::seeds_to_library::rewrite_assoc_create(app.seeds.as_ref()?);
+    Some(Interp::new(&app.schema, &app.models).run(&seeds))
+}
+
+/// `db/seeds.rb:<line>:` and that line's source, for the first statement
+/// `render_seed_sql` declines. None when the seeds render, or there are
+/// none; a statement with no source position is named by its absence.
+pub fn seed_sql_decline(app: &App) -> Option<String> {
+    let span = interpret_seeds(app)?.err()?;
+    let source = (span.file.0 as usize)
+        .checked_sub(1)
+        .and_then(|i| app.sources.get(i))
+        .filter(|_| !span.is_synthetic());
+    let Some(source) = source else {
+        return Some("one with no source position.".to_string());
+    };
+    let (line, _) = source.line_col(span.start);
+    let text = source
+        .text
+        .lines()
+        .nth(line as usize - 1)
+        .unwrap_or("")
+        .trim();
+    let text: String = if text.chars().count() > 100 {
+        text.chars().take(100).collect::<String>() + "…"
+    } else {
+        text.to_string()
+    };
+    Some(format!("{}:{line}:\n--   {text}", source.path))
+}
+
 /// A local bound by `a = Model.create!(…)`, remembered as the row id
 /// the INSERT assigned so `a.id` resolves.
 struct Binding {
@@ -152,6 +195,8 @@ struct Interp<'s> {
     /// Microseconds past `SEED_EPOCH` for the next row.
     tick: i64,
     out: Vec<String>,
+    /// The innermost statement that declined first.
+    declined: Option<crate::span::Span>,
 }
 
 impl<'s> Interp<'s> {
@@ -163,19 +208,25 @@ impl<'s> Interp<'s> {
             bindings: Vec::new(),
             tick: 0,
             out: Vec::new(),
+            declined: None,
         }
     }
 
-    fn run(mut self, body: &Expr) -> Option<Vec<String>> {
-        self.stmts(body)?;
-        Some(self.out)
+    fn run(mut self, body: &Expr) -> Result<Vec<String>, crate::span::Span> {
+        match self.stmts(body) {
+            Some(()) => Ok(self.out),
+            None => Err(self.declined.unwrap_or(body.span)),
+        }
     }
 
     fn stmts(&mut self, e: &Expr) -> Option<()> {
         match &*e.node {
             ExprNode::Seq { exprs } => {
                 for stmt in exprs {
-                    self.stmts(stmt)?;
+                    if self.stmts(stmt).is_none() {
+                        self.declined.get_or_insert(stmt.span);
+                        return None;
+                    }
                 }
                 Some(())
             }

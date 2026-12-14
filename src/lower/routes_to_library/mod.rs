@@ -477,9 +477,19 @@ pub(crate) fn controller_symbol(class_name: &str) -> String {
 
 /// Build the `RouteHelpers` module from `app.routes` as a list of
 /// `LibraryFunction`s, one per named route. Empty when the app has
-/// no routes.
+/// no routes. As a strict target calls them; the Ruby family reads
+/// [`lower_ruby_family_route_helpers`].
 pub fn lower_routes_to_library_functions(app: &App) -> Vec<LibraryFunction> {
-    lower_route_helpers(app, true)
+    lower_route_helpers(app, true, crate::lower::routes::strict_id_models)
+}
+
+/// [`lower_routes_to_library_functions`] as the Ruby family calls them:
+/// its controllers send a record of any model with its own `to_param`
+/// that `to_param` (`routes::ruby_family_helper_id_segments`), a
+/// namespaced or multiword one's included, so the `:id` segment of
+/// every route naming that model takes a String.
+pub fn lower_ruby_family_route_helpers(app: &App) -> Vec<LibraryFunction> {
+    lower_route_helpers(app, true, crate::lower::routes::id_models)
 }
 
 /// The same helpers with a Hash query option kept a scalar, for the
@@ -487,10 +497,14 @@ pub fn lower_routes_to_library_functions(app: &App) -> Vec<LibraryFunction> {
 /// rendering's `keys` throws on the object it is passed, where the
 /// scalar form renders.
 pub fn lower_routes_to_library_functions_without_hash_query(app: &App) -> Vec<LibraryFunction> {
-    lower_route_helpers(app, false)
+    lower_route_helpers(app, false, crate::lower::routes::strict_id_models)
 }
 
-fn lower_route_helpers(app: &App, hash_query: bool) -> Vec<LibraryFunction> {
+/// A route's `:id` models by its controller and `as:` name: `routes::id_models` in the Ruby family,
+/// `routes::strict_id_models` elsewhere.
+type IdModels = fn(&str, &str) -> Vec<String>;
+
+fn lower_route_helpers(app: &App, hash_query: bool, id_models: IdModels) -> Vec<LibraryFunction> {
     let flat = flatten_routes_for_helpers(app);
     if flat.is_empty() {
         return Vec::new();
@@ -582,6 +596,7 @@ fn lower_route_helpers(app: &App, hash_query: bool) -> Vec<LibraryFunction> {
             query_keys.get(&helper).map(|v| v.as_slice()).unwrap_or(&[]),
             string_segments.get(&helper),
             None,
+            id_models,
         ));
     }
     // Format variants — one function per (route, format) a call site
@@ -601,6 +616,7 @@ fn lower_route_helpers(app: &App, hash_query: bool) -> Vec<LibraryFunction> {
             query_keys.get(name).map(|v| v.as_slice()).unwrap_or(&[]),
             string_segments.get(name),
             Some(ext),
+            id_models,
         ));
     }
     // Hash-form `url_for` resolvers ride along here rather than at each
@@ -662,7 +678,7 @@ fn lower_route_helpers(app: &App, hash_query: bool) -> Vec<LibraryFunction> {
     // by us, rather than written by the app, is the one place it never
     // gets lowered.
     for f in &mut funcs {
-        crate::lower::time_current::rewrite_time_current(&mut f.body, &app.time_formats);
+        crate::lower::time_current::rewrite_time_current(&mut f.body, &app.time_formats, false);
     }
     funcs
 }
@@ -883,6 +899,18 @@ pub fn lower_url_option_helpers(app: &App) -> Vec<LibraryFunction> {
 /// the route as written (an optional segment it could not place is
 /// dropped, not moved to the query). Generated only for an app whose
 /// views build such a URL.
+/// A path segment's dynamic part: the literal before it (`~` of `~:username`), its name, and the literal after it (`.png` of
+/// `:short_id.png`), which Rails' `[^/.?]+` segment never holds.
+fn dynamic_segment(seg: &str) -> Option<(&str, &str, &str)> {
+    if let Some(glob) = seg.strip_prefix('*') {
+        return Some(("", glob, ""));
+    }
+    let colon = seg.find(':')?;
+    let (prefix, rest) = (&seg[..colon], &seg[colon + 1..]);
+    let end = rest.find('.').unwrap_or(rest.len());
+    Some((prefix, &rest[..end], &rest[end..]))
+}
+
 fn lower_dynamic_url_helper(app: &App, module_path: &[Symbol], flat: &[FlatRoute]) -> Option<LibraryFunction> {
     if !app.views.iter().any(|v| crate::lower::view_to_library::view_uses_dynamic_url_hash(&v.body)) {
         return None;
@@ -905,12 +933,7 @@ fn lower_dynamic_url_helper(app: &App, module_path: &[Symbol], flat: &[FlatRoute
             let _ = std::fmt::Write::write_fmt(&mut arms, format_args!("  if key == \"{controller}#{action}\"\n"));
             for r in flat.iter().filter(|r| r.method == HttpMethod::Get && controller_symbol(r.controller.0.as_str()) == *controller && &r.action == action) {
                 // This variant's own segments (an expanded optional group carries its siblings' names too).
-                let names: Vec<String> = r
-                    .path
-                    .split('/')
-                    .filter_map(|seg| seg.strip_prefix(':').or_else(|| seg.strip_prefix('*')))
-                    .map(str::to_string)
-                    .collect();
+                let names: Vec<String> = r.path.split('/').filter_map(dynamic_segment).map(|(_, name, _)| name.to_string()).collect();
                 let present: Vec<String> = names.iter().map(|p| format!("(given.key?(\"{p}\") || recall.key?(\"{p}\"))")).collect();
                 let cond = if present.is_empty() { "true".to_string() } else { present.join(" && ") };
                 let score: Vec<String> = names.iter().map(|p| format!("(given.key?(\"{p}\") ? 1 : 0)")).collect();
@@ -918,17 +941,19 @@ fn lower_dynamic_url_helper(app: &App, module_path: &[Symbol], flat: &[FlatRoute
                 let path = r
                     .path
                     .split('/')
-                    .map(|seg| match seg.strip_prefix(':').or_else(|| seg.strip_prefix('*')) {
-                        Some(p) => format!("#{{given.key?(\"{p}\") ? given.fetch(\"{p}\", \"\").to_s : recall.fetch(\"{p}\", \"\")}}"),
+                    .map(|seg| match dynamic_segment(seg) {
+                        Some((prefix, p, suffix)) => format!(
+                            "{prefix}#{{given.key?(\"{p}\") ? given.fetch(\"{p}\", \"\").to_s : recall.fetch(\"{p}\", \"\")}}{suffix}"
+                        ),
                         None => seg.to_string(),
                     })
                     .collect::<Vec<_>>()
                     .join("/");
                 let written: Vec<String> = r
                     .source_path
-                    .split(|c: char| c == '/' || c == '(' || c == ')' || c == '.')
-                    .filter_map(|seg| seg.strip_prefix(':').or_else(|| seg.strip_prefix('*')))
-                    .map(|p| format!("\"{p}\""))
+                    .split(|c: char| c == '/' || c == '(' || c == ')')
+                    .filter_map(dynamic_segment)
+                    .map(|(_, p, _)| format!("\"{p}\""))
                     .collect();
                 let _ = std::fmt::Write::write_fmt(
                     &mut arms,
@@ -1296,30 +1321,19 @@ fn build_url_options_function(
 /// Does the route's resource model override `to_param`? Rails feeds a
 /// path helper's `:id` segment from `record.to_param`, so an override
 /// (lobsters' Story#to_param → short_id) makes the helper's id param
-/// String-shaped, not Integer. Controller → model by singularizing
-/// the controller symbol (`StoriesController` → `story`); an
-/// `as:`-named route can point at a foreign controller (lobsters'
-/// `/domains/:id => home#for_domain, as: "domain"`), so the helper's
-/// own name is the fallback resource lookup (`domain_path` → Domain).
-fn model_overrides_to_param(controller: &str, helper_name: &str, app: &App) -> bool {
-    let base = controller.strip_suffix("Controller").unwrap_or(controller);
-    let from_controller = crate::naming::singularize(&crate::naming::underscore(base).replace('/', "_"));
-    if named_model_overrides_to_param(&from_controller, app) {
-        return true;
-    }
-    let base = helper_name.strip_suffix("_path").unwrap_or(helper_name);
-    let word = base.rsplit('_').next().unwrap_or(base);
-    named_model_overrides_to_param(&crate::naming::singularize(word), app)
+/// String-shaped, not Integer. The model is any `id_models` names.
+fn model_overrides_to_param(controller: &str, helper_name: &str, app: &App, id_models: IdModels) -> bool {
+    let as_name = helper_name.strip_suffix("_path").unwrap_or(helper_name);
+    id_models(controller, as_name).iter().any(|model| named_model_overrides_to_param(model, app))
 }
 
-/// Whether the resource's model fills its `:id` segment with a
+/// Whether the model named `model` fills its `:id` segment with a
 /// String: it overrides `to_param`, or its primary key is not an
 /// integer (`create_table id: :uuid`), where Rails' default
 /// `to_param` — `id.to_s` — is a uuid the helper must take as a
 /// String (roundhouse#90).
-fn named_model_overrides_to_param(resource: &str, app: &App) -> bool {
-    let model_name = crate::naming::camelize(resource);
-    app.models.iter().any(|m| m.name.0.as_str() == model_name && model_renders_own_param(m, app))
+fn named_model_overrides_to_param(model: &str, app: &App) -> bool {
+    app.models.iter().any(|m| m.name.0.as_str() == model && model_renders_own_param(m, app))
 }
 
 /// [`named_model_overrides_to_param`] for a model in hand, so a
@@ -1355,6 +1369,8 @@ fn build_helper_function(
     // `format: :json` asks for — see `format_variant_demand`. The
     // extension is a literal here, so it costs the base helper nothing.
     ext: Option<&str>,
+    // The models its `:id` may name ([`IdModels`]).
+    id_models: IdModels,
 ) -> LibraryFunction {
     // `scope format: true`: the helper takes the format as one more
     // required, last segment param (`count.:format`).
@@ -1369,7 +1385,7 @@ fn build_helper_function(
     } else {
         route
     };
-    let slug_id = model_overrides_to_param(route.controller.0.as_str(), helper_name, app);
+    let slug_id = model_overrides_to_param(route.controller.0.as_str(), helper_name, app, id_models);
     // Slugness is PER PARAM: a nested parent's segment names its model
     // directly (`story_id` in `/stories/:story_id/suggestions` → Story,
     // whose to_param is a short_id slug) — the owning route's
@@ -1384,7 +1400,7 @@ fn build_helper_function(
             return true;
         }
         if let Some(stem) = p.strip_suffix("_id") {
-            if !stem.is_empty() && named_model_overrides_to_param(stem, app) {
+            if !stem.is_empty() && named_model_overrides_to_param(&crate::naming::camelize(stem), app) {
                 return true;
             }
         }
@@ -1482,7 +1498,8 @@ fn build_helper_function(
     // at the call site, naming the helper — rather than a URL with its
     // segments swapped. A wrong URL that returns 200 for the wrong
     // record is the failure this shape must not have.
-    let keyworded = |p: &String| -> bool { !defaults_are_a_suffix && default_for(p).is_some() };
+    let keyworded_set = crate::lower::routes::keyworded_segments(route);
+    let keyworded = |p: &String| -> bool { keyworded_set.contains(p) };
     let keyword_default = |p: &String| -> Expr {
         Expr::new(
             Span::synthetic(),
@@ -2923,6 +2940,16 @@ fn expr_splats_into_a_route_helper(
             return true;
         }
     }
+    // A `params:` beside the host options a class's own `default_url_options` takes (`url_for_options_of`), which the
+    // emit splits off later; on that class too (`ArticleLinks.article_url(…, params: …)`), which keeps its receiver.
+    if let ExprNode::Send { recv, method, args, .. } = &*e.node
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Const { .. }))
+        && (method.as_str().ends_with("_url") || method.as_str().ends_with("_path") || recv.is_none())
+        && matches!(args.last().map(|a| &*a.node), Some(ExprNode::Hash { entries, kwargs: true })
+            if entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "params")))
+    {
+        return true;
+    }
     let mut found = false;
     e.node.for_each_child(&mut |c| {
         if !found {
@@ -3088,6 +3115,3 @@ fn var_ref_slug(name: &str, slug_id: bool) -> Expr {
     )
 }
 
-// Avoid unused-import noise — `Literal` is referenced via lit_str helper only.
-#[allow(dead_code)]
-const _: Option<Literal> = None;

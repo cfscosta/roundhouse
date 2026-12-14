@@ -104,12 +104,14 @@ fn jbuilder_merge_bang_of_an_array_is_refused() {
 }
 
 /// A literal `merge!` stays sound beside an extract whose attribute list
-/// is dynamic (`json.call(obj, params[:extra])`): that statement is
-/// refused, a raise before it writes any key, so it sets no key the
-/// merge could collide with. Rails 8.1 + jbuilder 2.15 answers
-/// `{"label":"WIDGET","id":1,"price":5,"short":"WI"}` without `extra`.
+/// is dynamic (`json.call(obj, params[:extra])`): the run-time name is
+/// one of the record's columns or raises, so it sets no key the merge
+/// could collide with. Rails 8.1 + jbuilder 2.15 answers
+/// `{"label":"WIDGET","id":1,"price":5,"short":"WI"}` without `extra`,
+/// `{"label":"WIDGET","id":1,"price":5,"name":"widget","short":"WI"}`
+/// with `extra=name`, and `NoMethodError` with `extra=label`.
 #[test]
-fn jbuilder_literal_merge_beside_a_refused_dynamic_extract_lowers() {
+fn jbuilder_literal_merge_beside_a_dynamic_extract_lowers() {
     emit_and_run::empty_app()
         .write(
             "db/schema.rb",
@@ -145,14 +147,15 @@ end
 w = Widget.create!(name: "widget", price: 5)
 got = probe("/widgets/#{w.id}.json")
 raise "show #{got.inspect}" unless got == [200, %({"label":"WIDGET","id":#{w.id},"price":5,"short":"WI"})]
-# The dynamic extract itself stays refused when it runs.
-refused = begin
-  probe("/widgets/#{w.id}.json", "extra=name")
+got = probe("/widgets/#{w.id}.json", "extra=name")
+raise "extra #{got.inspect}" unless got == [200, %({"label":"WIDGET","id":#{w.id},"price":5,"name":"widget","short":"WI"})]
+missing = begin
+  probe("/widgets/#{w.id}.json", "extra=label")
   nil
-rescue RuntimeError => e
+rescue NoMethodError => e
   e.message
 end
-raise "extra #{refused.inspect}" unless refused.to_s.include?("extract! with dynamic attributes")
+raise "extra=label #{missing.inspect}" unless missing == "undefined method 'label' for an instance of Widget"
 puts "ALL OK"
 "##,
         )

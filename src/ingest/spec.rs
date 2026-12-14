@@ -736,6 +736,7 @@ impl Reader<'_> {
             helpers,
             constants: Vec::new(),
             includes: Vec::new(),
+            unharnessed: None,
         };
         // `config.include` modules, then the helper files' own `def`s
         // (methods on Object): Ruby finds the group's methods first,

@@ -86,15 +86,11 @@ const TEMPLATES: &[(&str, &str)] = &[
         "json.count @widgets.size\njson.gadget @widgets.first, partial: \"widgets/widget\", as: :widget, label: @widgets.size\n",
     ),
     // A partial path built at run time is lowered to a switch over the
-    // partials it may name (#360) only with one interpolation between
-    // fixed text, outside the collection form. These stay refused.
+    // partials it may name (#360) only with some fixed text, outside the
+    // collection form. These stay refused.
     (
         "dynamic_partial_collection",
         "json.count @widgets.size\njson.partial! \"widgets/#{@widgets.first.name}\", collection: @widgets, as: :widget\n",
-    ),
-    (
-        "dynamic_partial_two_values",
-        "json.count @widgets.size\njson.partial! \"#{@widgets.size}/#{@widgets.first.name}\", widget: @widgets.first\n",
     ),
     (
         "dynamic_partial_no_text",
