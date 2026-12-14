@@ -44,8 +44,10 @@ module ActiveSupport
         receiver - duration.value
       elsif receiver.is_a?(Integer) || receiver.is_a?(Float)
         receiver - duration.value
-      elsif receiver.is_a?(Duration)
-        new(receiver.seconds - duration.value)
+      elsif receiver.is_a?(ActiveSupport::Duration)
+        f = receiver.to_f
+        i = receiver.to_i
+        new((f == i ? i : f) - duration.value)
       else
         raise TypeError, "cannot subtract ActiveSupport::Duration from #{receiver.class}"
       end
