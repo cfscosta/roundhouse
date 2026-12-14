@@ -897,11 +897,14 @@ pub struct Callback {
     /// `parse_callback`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<CallbackOn>,
+    /// The further lifecycles of an `on: [:create, :update]` list, `on` holding its first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_on: Vec<CallbackOn>,
     pub condition: Option<Expr>,
 }
 
 /// The `on:` restriction on a lifecycle callback declaration.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallbackOn {
     Create,
