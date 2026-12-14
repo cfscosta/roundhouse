@@ -5098,6 +5098,45 @@ end
 }
 
 #[test]
+fn uri_extract_answers_nil_with_a_block() {
+    // Without a block `extract` answers the URLs; with one it yields each
+    // and answers nil. A forwarded `&blk` may be nil, so it can be either.
+    let app = app_from_files(&[(
+        "app/models/linker.rb",
+        r#"class Linker
+  def plain(line)
+    URI::RFC2396_PARSER.extract(line)
+  end
+
+  def blocked(line)
+    URI::RFC2396_PARSER.extract(line) { |url| url.upcase }
+  end
+
+  def forwarded(line, &blk)
+    URI::RFC2396_PARSER.extract(line, &blk)
+  end
+
+  def maybe_nil(line, on)
+    parser = on ? URI::RFC2396_PARSER : nil
+    parser.extract(line) { |url| url.upcase }
+  end
+end
+"#,
+    )]);
+    let linker = app.library_classes.iter().find(|c| c.name.0.as_str() == "Linker").expect("Linker");
+    let ty = |name: &str| {
+        let method = linker.methods.iter().find(|m| m.name.as_str() == name).expect("method");
+        method.body.ty.clone().expect("body typed")
+    };
+    let strings = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+    assert_eq!(ty("plain"), strings);
+    assert_eq!(ty("blocked"), Ty::Nil);
+    // A parser that may be nil still answers nil with a block.
+    assert_eq!(ty("maybe_nil"), Ty::Nil);
+    assert_eq!(ty("forwarded"), Ty::Union { variants: vec![strings, Ty::Nil].into() });
+}
+
+#[test]
 fn repeated_before_action_replaces_the_earlier_declaration() {
     // campfire's shape: the RoomScoped concern declares
     // `before_action :set_room`, and MessagesController, which includes
@@ -6135,4 +6174,70 @@ end
     let remote = app.library_classes.iter().find(|c| c.name.0.as_str() == "Remote").expect("Remote");
     let ty = remote.methods.iter().find(|m| m.name.as_str() == "status").expect("status").body.ty.clone();
     assert!(matches!(ty, Some(Ty::Int)), "the app's own get: {ty:?}");
+}
+
+/// `<=>` answers an Integer where Ruby's core signatures say so (Integer,
+/// String and Symbol compared with their own kind) and Integer or nil where
+/// it can answer nil: Float (NaN), `true` and `false` (`Object#<=>`), an
+/// operand of another kind or an untyped one (`(untyped) -> Integer?`), a
+/// receiver that can be nil. Typed `bool`,
+/// `(a <=> b) * -1` read as `bool * Integer`.
+#[test]
+fn spaceship_answers_an_integer_or_nil_as_ruby_does() {
+    let cases = [
+        ("int", "(Integer, Integer)"),
+        ("str", "(String, String)"),
+        ("sym", "(Symbol, Symbol)"),
+        ("int_untyped", "(Integer, untyped)"),
+        ("str_untyped", "(String, untyped)"),
+        ("sym_untyped", "(Symbol, untyped)"),
+        ("int_rational", "(Integer, Rational)"),
+        ("float", "(Float, Float)"),
+        ("bool", "(bool, bool)"),
+        ("int_float", "(Integer, Float)"),
+        ("str_int", "(String, Integer)"),
+        ("sym_str", "(Symbol, String)"),
+        ("nilable_str", "(String?, String)"),
+        ("int_record", "(Integer, Item)"),
+    ];
+    let probes: String = cases
+        .iter()
+        .map(|(name, sig)| format!("  #: {sig} -> untyped\n  def self.{name}(a, b)\n    (a <=> b).answer_of_{name}\n  end\n"))
+        .collect();
+    // An operand never typed (no signature, no caller: still a type variable when typing ends) reads as like, unlike
+    // an `untyped` one.
+    let model = format!(
+        "class Item < ApplicationRecord\n{probes}  #: (Integer, Integer) -> Integer\n  def self.reversed(a, b)\n    (a <=> b) * -1\n  end\n\n  \
+         def self.var_operand(b)\n    (1 <=> b).answer_of_var_operand\n  end\n\n  \
+         #: (Integer) -> untyped\n  def self.int_rational_class(a)\n    (a <=> Rational).answer_of_int_rational_class\n  end\nend\n"
+    );
+    let app = app_from_files(&[
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+        ("app/models/item.rb", &model),
+    ]);
+    let diagnostics = diagnose(&app);
+    let answer = |name: &str| {
+        diagnostics.iter().find_map(|d| match &d.kind {
+            DiagnosticKind::SendDispatchFailed { method, recv_ty } if method.as_str() == format!("answer_of_{name}") => {
+                Some(recv_ty.clone())
+            }
+            _ => None,
+        })
+    };
+    let int_or_nil = Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() };
+    for name in ["int", "str", "sym", "int_rational", "var_operand"] {
+        assert_eq!(answer(name), Some(Ty::Int), "{name}");
+    }
+    for name in [
+        "float", "bool", "int_float", "str_int", "sym_str", "nilable_str", "int_record", "int_untyped", "str_untyped",
+        "sym_untyped", "int_rational_class",
+    ] {
+        assert_eq!(answer(name), Some(int_or_nil.clone()), "{name}");
+    }
+    let binops: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::IncompatibleBinop { .. }))
+        .map(|d| d.message.clone())
+        .collect();
+    assert!(binops.is_empty(), "{binops:?}");
 }
