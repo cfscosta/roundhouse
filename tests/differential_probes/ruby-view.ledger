@@ -2,9 +2,6 @@
 # ActionView 8.1.4 under load_defaults 8.1, one per line: <kind>\t<cell>, and for `wrong`
 # \t<the values it renders otherwise on>. Kinds as in ruby.ledger; dropped: ActionView
 # rendered it on no value. Rewritten by ROUNDHOUSE_PROBES_BLESS=1 on a run of the whole table.
-panic	html:button_to(url)(s)#attr
-panic	html:button_to(url)(s)#block
-panic	html:button_to(url)(s)#tag
 panic	html:concat(s)#attr
 panic	html:concat(s)#block
 panic	html:concat(s)#tag

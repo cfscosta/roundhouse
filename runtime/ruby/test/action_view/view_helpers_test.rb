@@ -399,6 +399,12 @@ class ViewHelpersTest < Minitest::Test
                     %(<form class="x&quot;y" method="post" action="/a?b=1&amp;c=2">)
   end
 
+  # Its label is text, escaped once; `button_to_raw` takes one already escaped.
+  def test_button_to_escapes_its_label_and_button_to_raw_does_not
+    assert_includes ViewHelpers.button_to("<Go>", "/x"), %(<button type="submit">&lt;Go&gt;</button>)
+    assert_includes ViewHelpers.button_to_raw("&lt;Go&gt;", "/x"), %(<button type="submit">&lt;Go&gt;</button>)
+  end
+
   # The block spelling with computed options (`lower::tag_builder`): the same form around the captured markup.
   def test_button_to_html_writes_the_form_as_button_to
     out = ViewHelpers.button_to_html("/x", "<b>x</b>", method: :delete, form_class: "inline-form")
@@ -411,6 +417,13 @@ class ViewHelpersTest < Minitest::Test
   def test_button_to_post_method_omits_hidden_input
     out = ViewHelpers.button_to("Submit", "/articles", method: :post)
     refute_includes out, "_method"
+  end
+
+  # Rails' GET form: `method="get"`, neither a method override nor the token, as `button_to_html` and the lowering
+  # write it.
+  def test_button_to_get_is_a_get_form_without_the_token
+    assert_equal %(<form class="button_to" method="get" action="/"><button type="submit">Skip</button></form>),
+                 ViewHelpers.button_to("Skip", "/", method: :get)
   end
 
   def test_button_to_custom_form_class

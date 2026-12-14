@@ -214,11 +214,6 @@ fn probes_answer_as_cruby_on_go() {
 /// `load_defaults 8.1` (`differential_probes::VIEW_PRODUCTIONS`).
 const KNOWN_RUBY_VIEW: &[Known] = &[
     known(
-        "html:button_to(url)(s)#*",
-        "button_to with a computed label and a URL computed as a String stays a call (a literal URL, or an inert label, \
-         is lowered), and the emitted view module has no button_to: NoMethodError",
-    ),
-    known(
         "html:concat(s)#*",
         "concat inside a capture block raises in the emitted view (\"concat outside capture\"): its views write through io<<",
     ),

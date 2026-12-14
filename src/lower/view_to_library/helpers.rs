@@ -474,7 +474,22 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                 },
             ))
         }
-        ButtonTo { text, target, opts } => emit_button_to_inline(text, target, *opts, ctx),
+        ButtonTo { text, target, opts } => emit_button_to_inline(text, target, *opts, ctx).or_else(|| {
+            // The inline form declines a label and a url computed as a
+            // String that both run code (its markup writes the url first).
+            // The runtime `button_to_raw` takes them in Ruby's order, the
+            // label escaped once as the inline form escapes it; without
+            // this the call stayed bare and the view module raised
+            // NoMethodError.
+            if !matches!(target.ty, Some(crate::ty::Ty::Str)) {
+                return None;
+            }
+            let mut args = vec![escaped_label(text, ctx), rewrite_helpers_in_expr(target, ctx)];
+            if let Some(o) = opts {
+                args.push((*o).clone());
+            }
+            Some(view_helpers_call("button_to_raw", args))
+        }),
         // Layout-`<head>` helpers — bare zero-arg ViewHelpers calls.
         CsrfMetaTags => Some(view_helpers_call("csrf_meta_tags", Vec::new())),
         CspMetaTag => Some(view_helpers_call("csp_meta_tag", Vec::new())),

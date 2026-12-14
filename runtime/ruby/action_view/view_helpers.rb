@@ -999,6 +999,13 @@ module ActionView
     end
   
     def self.button_to(text, href, opts = EMPTY_HTML_OPTS)
+      button_to_raw(html_escape(text), href, opts)
+    end
+
+    # `button_to` with its label already escaped as Rails would (the
+    # lowering's label, which keeps a safe buffer as it is): written as it
+    # is, as `link_to_raw` writes its own.
+    def self.button_to_raw(text, href, opts = EMPTY_HTML_OPTS)
       # Use `.fetch(k, nil)` instead of bare `opts[:k]`: Ruby's Hash#[]
       # returns nil for missing keys, but Crystal's strict Hash#[]
       # raises KeyError. fetch-with-default produces nil-on-missing in
@@ -1021,23 +1028,20 @@ module ActionView
       # to String for strict-typed targets. Ruby `String#to_s` is a no-op;
       # `||` short-circuits before `.to_s` runs on a real String value.
       form_class_text = (form_class || "button_to").to_s
-      button_attrs = render_attrs({ type: "submit" }.merge(inner_opts))
       method_text = method.nil? ? "post" : method.to_s
-      method_input = if method_text != "post"
-                       %(<input type="hidden" name="_method" value="#{method_text}"#{hidden_autocomplete_attr} />)
-                     else
-                       ""
-                     end
+      # Rails' GET form carries neither a method override nor the token, as `button_to_html` writes it.
+      form_method = method_text == "get" ? "get" : "post"
+      button_attrs = render_attrs({ type: "submit" }.merge(inner_opts))
       # Rails appends a CSRF authenticity_token hidden input AFTER the
       # button; value via form_authenticity_token like the other csrf
       # emitters. Keeps the element in the DOM tree at the same
       # position Rails puts it.
       # Through the one choke point, so the broadcast-render omission
       # above covers button_to forms too.
-      auth_token_input = csrf_token_hidden_input_for(href.to_s, method_text)
-      %(<form class="#{html_escape(form_class_text)}" method="post" action="#{html_escape(href)}">#{method_input}<button#{button_attrs}>#{html_escape(text)}</button>#{auth_token_input}</form>)
+      auth_token_input = form_method == "get" ? "" : csrf_token_hidden_input_for(href.to_s, method_text)
+      %(<form class="#{html_escape(form_class_text)}" method="#{form_method}" action="#{html_escape(href)}">#{method_override_input(method_text)}<button#{button_attrs}>#{text}</button>#{auth_token_input}</form>)
     end
-  
+
     # ── Asset / meta tag helpers (stubs for now) ─────────────────────
     # Full implementations require an asset manifest + importmap config.
     # The shapes here match what the layout consumes; iteration ≥3 will

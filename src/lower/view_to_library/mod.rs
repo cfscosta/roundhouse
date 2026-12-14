@@ -1687,6 +1687,7 @@ pub(crate) fn insert_framework_stubs(
         "pagy_url_for",
         "link_to",
         "button_to",
+        "button_to_raw",
         "html_escape",
         "builder_text",
         "builder_attr",
@@ -1748,6 +1749,7 @@ pub(crate) fn insert_framework_stubs(
     let opts_hash_helpers: &[(&str, &[(&str, &Ty)])] = &[
         ("link_to", &[("text", &untyped), ("href", &Ty::Str), ("opts", &any_hash)]),
         ("button_to", &[("text", &untyped), ("href", &Ty::Str), ("opts", &any_hash)]),
+        ("button_to_raw", &[("text", &Ty::Str), ("href", &Ty::Str), ("opts", &any_hash)]),
         ("stylesheet_link_tag", &[("name", &Ty::Str), ("opts", &any_hash)]),
         ("content_tag_html", &[("name", &Ty::Sym), ("html", &Ty::Str), ("opts", &any_hash)]),
         ("simple_format", &[("text", &Ty::Str), ("wrapper_tag", &Ty::Sym), ("opts", &any_hash)]),
