@@ -4342,14 +4342,11 @@ fn walk_decl_body_hosted<'pr>(
                 module_function_active = false;
                 bare_visibility_marker = true;
             }
-            if visibility.names_inherited(&statement) {
-                out.unknown_calls.push(ingest_expr(&statement, file)?);
-            } else if !mode.is_class_side()
-                && visibility::is_direct_named_visibility_marker(&statement)
+            if visibility.names_inherited(&statement)
+                || (!mode.is_class_side()
+                    && visibility::is_direct_named_visibility_marker(&statement))
             {
-                let mut expr = ingest_expr(&statement, file)?;
-                expr.decisions |= crate::expr::LOCAL_VISIBILITY_MARKER;
-                out.unknown_calls.push(expr);
+                out.unknown_calls.push(ingest_expr(&statement, file)?);
             }
             continue;
         }

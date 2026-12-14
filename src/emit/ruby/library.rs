@@ -10524,6 +10524,12 @@ fn emit_library_class_decl_inner(
         Some(file) if span.file != file => 0,
         _ => span.start,
     };
+    let carried_visibility: Vec<Expr> = lc
+        .unknown_calls
+        .iter()
+        .filter(|call| call.decisions & crate::expr::INHERITED_VISIBILITY != 0)
+        .filter_map(|call| filter_carried_visibility_call(call, lc, app, classes))
+        .collect();
     let mut body: Vec<_> = eager.iter().map(|&i| {
         (lc.constants[i].1.span.start, BodyItem::Constant(i, &lc.constants[i].1))
     }).collect();
@@ -10818,11 +10824,8 @@ fn emit_library_class_decl_inner(
     if positioned.is_empty()
         && let Some(vfile) = visibility_body_file
     {
-        for call in &lc.unknown_calls {
-            if call.decisions & crate::expr::INHERITED_VISIBILITY != 0
-                && !call.span.is_synthetic()
-                && call.span.file == vfile
-            {
+        for call in &carried_visibility {
+            if !call.span.is_synthetic() && call.span.file == vfile {
                 body.push((call.span.start, BodyItem::Call(call)));
                 in_body_visibility.push(call);
             }
@@ -11379,7 +11382,8 @@ fn emit_library_class_decl_inner(
             .filter(|call| {
                 !is_preserved_external_include(call)
                     && !in_body(call)
-                    && call.decisions & (crate::expr::INHERITED_VISIBILITY | crate::expr::LOCAL_VISIBILITY_MARKER) == 0
+                    && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
+                    && !is_local_only_visibility_marker(lc, call)
             })
             .collect()
     } else {
@@ -11440,13 +11444,9 @@ fn emit_library_class_decl_inner(
     // not be interleaved at their include point in `body` run after includes
     // and methods so Ruby applies the override locally without modifying the
     // ancestor.
-    let inherited_visibility_calls: Vec<&Expr> = lc
-        .unknown_calls
+    let inherited_visibility_calls: Vec<&Expr> = carried_visibility
         .iter()
-        .filter(|call| {
-            call.decisions & crate::expr::INHERITED_VISIBILITY != 0
-                && !in_body_visibility.iter().any(|kept| std::ptr::eq(*kept, *call))
-        })
+        .filter(|call| !in_body_visibility.iter().any(|kept| std::ptr::eq(*kept, *call)))
         .collect();
     if !inherited_visibility_calls.is_empty() {
         if !lc.methods.is_empty() || !lc.includes.is_empty() {
@@ -12224,9 +12224,134 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
     lc.unknown_calls.iter().filter(|call| picked.iter().any(|p| std::ptr::eq(*p, *call))).collect()
 }
 
+/// Narrow an `INHERITED_VISIBILITY` directive (`private :a, :b`) to only the
+/// method names actually carried on `lc`, its superclass chain, or its
+/// included modules. A gem method roundhouse does not carry (e.g. rolify's
+/// `private :has_role?`) must not be emitted, or Ruby raises `NameError`.
+fn filter_carried_visibility_call(
+    call: &Expr,
+    lc: &LibraryClass,
+    app: &App,
+    classes: &[LibraryClass],
+) -> Option<Expr> {
+    let ExprNode::Send { method, args, .. } = &*call.node else { return None };
+    let side = if method.as_str().ends_with("_class_method") {
+        MethodReceiver::Class
+    } else {
+        MethodReceiver::Instance
+    };
+    let kept: Vec<Expr> = args
+        .iter()
+        .filter(|arg| {
+            let target_name = match &*arg.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                _ => return false,
+            };
+            method_carried_on_hierarchy(lc, app, classes, side, target_name)
+        })
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let mut narrowed = call.clone();
+    if let ExprNode::Send { args: ref mut narrowed_args, .. } = *narrowed.node {
+        *narrowed_args = kept;
+    }
+    Some(narrowed)
+}
+
+fn method_carried_on_hierarchy(
+    lc: &LibraryClass,
+    app: &App,
+    classes: &[LibraryClass],
+    side: MethodReceiver,
+    target_name: &str,
+) -> bool {
+    if lc.methods.iter().any(|m| m.receiver == side && m.name.as_str() == target_name) {
+        return true;
+    }
+    let mut queue: Vec<ClassId> = Vec::new();
+    let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+    queue.push(lc.name.clone());
+    if let Some(p) = &lc.parent {
+        queue.push(p.clone());
+    }
+    queue.extend(lc.includes.iter().cloned());
+    while let Some(cur) = queue.pop() {
+        if !seen.insert(cur.clone()) {
+            continue;
+        }
+        for opening in classes.iter().chain(app.library_classes.iter()).filter(|c| c.name == cur) {
+            if opening.methods.iter().any(|m| m.receiver == side && m.name.as_str() == target_name) {
+                return true;
+            }
+            if let Some(p) = &opening.parent {
+                queue.push(p.clone());
+            }
+            queue.extend(opening.includes.iter().cloned());
+            if side == MethodReceiver::Class && opening.is_module {
+                queue.push(ClassId(Symbol::from(format!("{}::ClassMethods", cur.0.as_str()))));
+            }
+        }
+        for model in app.models.iter().filter(|m| m.name == cur) {
+            if model.body.iter().any(|item| {
+                matches!(
+                    item,
+                    crate::dialect::ModelBodyItem::Method { method, .. }
+                        if method.receiver == side && method.name.as_str() == target_name
+                )
+            }) {
+                return true;
+            }
+            if let Some(p) = &model.parent {
+                queue.push(p.clone());
+            }
+        }
+    }
+    false
+}
+
+fn is_local_only_visibility_marker(lc: &LibraryClass, call: &Expr) -> bool {
+    if call.decisions & crate::expr::INHERITED_VISIBILITY != 0 || call.span.is_synthetic() {
+        return false;
+    }
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
+        return false;
+    };
+    if !matches!(
+        method.as_str(),
+        "public" | "protected" | "private" | "private_class_method" | "public_class_method"
+    ) || args.is_empty()
+    {
+        return false;
+    }
+    let side = if method.as_str().ends_with("_class_method") {
+        MethodReceiver::Class
+    } else {
+        MethodReceiver::Instance
+    };
+    args.iter().all(|a| {
+        let target_name = match &*a.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+            ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+            _ => return false,
+        };
+        lc.methods.iter().any(|m| {
+            m.receiver == side
+                && m.name.as_str() == target_name
+                && !m.name_span.is_synthetic()
+                && m.name_span.file == call.span.file
+                && m.name_span.start < call.span.start
+        })
+    })
+}
+
 /// A class-body call of `lc` that isn't written back but that a pass models, so it isn't dropped.
 pub(crate) fn models_class_body_call(app: &App, lc: &LibraryClass, call: &Expr) -> bool {
-    call.decisions & (crate::expr::INHERITED_VISIBILITY | crate::expr::LOCAL_VISIBILITY_MARKER) != 0
+    call.decisions & crate::expr::INHERITED_VISIBILITY != 0
+        || is_local_only_visibility_marker(lc, call)
         || is_preserved_external_include(call)
         || crate::lower::job_payload::modelled_class_body_call(app, lc, call)
         || crate::lower::sti_scope::models_class_body_setting(app, lc, call)

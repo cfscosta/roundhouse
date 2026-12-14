@@ -382,18 +382,112 @@ const THOR_DSL_ANNOTATIONS: &[&str] = &["desc", "long_desc", "option", "method_o
 /// methods (carried to includers via `INHERITED_VISIBILITY` in `walk_included`)
 /// and does not alter the default visibility of surrounding DSL calls such as
 /// `has_many`, `before_validation`, or `before_save`.
+const MODELED_INCLUDED_MODEL_DSL: &[&str] = &[
+    "has_many",
+    "has_one",
+    "belongs_to",
+    "has_and_belongs_to_many",
+    "validates",
+    "validate",
+    "validates_presence_of",
+    "validates_uniqueness_of",
+    "validates_format_of",
+    "validates_length_of",
+    "validates_size_of",
+    "validates_inclusion_of",
+    "validates_exclusion_of",
+    "validates_numericality_of",
+    "validates_acceptance_of",
+    "validates_confirmation_of",
+    "validates_associated",
+    "validates_with",
+    "validates_each",
+    "before_validation",
+    "after_validation",
+    "before_save",
+    "after_save",
+    "around_save",
+    "before_create",
+    "after_create",
+    "around_create",
+    "before_update",
+    "after_update",
+    "around_update",
+    "before_destroy",
+    "after_destroy",
+    "around_destroy",
+    "after_commit",
+    "after_create_commit",
+    "after_update_commit",
+    "after_destroy_commit",
+    "after_save_commit",
+    "after_rollback",
+    "after_initialize",
+    "after_find",
+    "after_touch",
+    "scope",
+    "default_scope",
+    "enum",
+    "delegate",
+    "include",
+    "extend",
+    "prepend",
+    "serialize",
+    "store",
+    "store_accessor",
+    "normalizes",
+    "attribute",
+    "encrypts",
+    "has_one_attached",
+    "has_many_attached",
+    "has_rich_text",
+    "has_secure_password",
+    "has_secure_token",
+    "accepts_nested_attributes_for",
+    "attr_readonly",
+    "alias_attribute",
+    "broadcasts",
+    "broadcasts_to",
+    "broadcasts_refreshes",
+    "broadcasts_refreshes_to",
+    "composed_of",
+    "ignored_columns",
+    "table_name=",
+    "inheritance_column=",
+    "primary_key=",
+];
+
+fn is_modeled_included_dsl_call(stmt: &Node<'_>) -> bool {
+    stmt.as_call_node().is_some_and(|c| {
+        c.receiver().is_none_or(|r| r.as_self_node().is_some())
+            && MODELED_INCLUDED_MODEL_DSL.contains(&constant_id_str(&c.name()))
+    })
+}
+
 fn marker_mixed_with_unmodeled_call(body: &Node<'_>) -> bool {
     let Some(statements) = body.as_statements_node() else { return false };
     let stmts = flatten_statements(statements.as_node());
+    let is_marker = |stmt: &Node<'_>| stmt.as_call_node().is_some_and(|c| c.receiver().is_none() && marker(&c));
+    if !stmts.iter().any(is_marker) {
+        return false;
+    }
     let is_bare_marker = |stmt: &Node<'_>| {
         stmt.as_call_node().is_some_and(|c| c.receiver().is_none() && marker(&c) && c.arguments().is_none())
     };
-    let Some(first_bare_marker) = stmts.iter().position(is_bare_marker) else {
-        return false;
-    };
-    stmts[first_bare_marker..]
-        .iter()
-        .any(|stmt| !is_bare_thor_annotation(stmt) && statement_has_unmodeled_call(stmt))
+    if let Some(first_bare_marker) = stmts.iter().position(is_bare_marker)
+        && stmts[first_bare_marker..]
+            .iter()
+            .any(|stmt| !is_bare_thor_annotation(stmt) && statement_has_unmodeled_call(stmt))
+    {
+        return true;
+    }
+    let has_named_marker = stmts.iter().any(|stmt| is_marker(stmt) && !is_bare_marker(stmt));
+    has_named_marker
+        && stmts.iter().any(|stmt| {
+            !is_bare_thor_annotation(stmt)
+                && !is_modeled_included_dsl_call(stmt)
+                && statement_has_unmodeled_call(stmt)
+        })
 }
 
 /// A direct top-level named visibility marker (`private :a, :b`, `protected :a`,
@@ -969,26 +1063,30 @@ impl Visibility {
     /// to that one message rather than surfacing a new, more specific
     /// one that would read as a second construct now being claimed
     /// supported.
-    fn walk_included(&mut self, body: Option<Node<'_>>, file: &str) -> IngestResult<()> {
+    fn walk_included(&mut self, body: Option<Node<'_>>, file: &str, allow_carried_named: bool) -> IngestResult<()> {
         if body.as_ref().is_some_and(marker_mixed_with_unmodeled_call) {
             return Err(Self::unsupported(
                 file,
                 "conditional or dynamic visibility declarations are not modeled",
             ));
         }
-        // Only direct top-level named markers (`private :foo, :bar`) are
-        // carried to includers by `ingest_concern_model_items_with_constants`.
-        let direct_named_offsets: HashSet<usize> = body
-            .as_ref()
-            .and_then(|b| b.as_statements_node())
-            .map(|s| {
-                flatten_statements(s.as_node())
-                    .into_iter()
-                    .filter(is_direct_named_visibility_marker)
-                    .map(|stmt| stmt.location().start_offset())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Only direct top-level named markers (`private :foo, :bar`) inside a
+        // module's own top-level `included` block are carried to includers by
+        // `ingest_concern_model_items_with_constants`.
+        let direct_named_offsets: HashSet<usize> = if allow_carried_named {
+            body.as_ref()
+                .and_then(|b| b.as_statements_node())
+                .map(|s| {
+                    flatten_statements(s.as_node())
+                        .into_iter()
+                        .filter(is_direct_named_visibility_marker)
+                        .map(|stmt| stmt.location().start_offset())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            HashSet::default()
+        };
         let mut included = Self::default();
         included
             .walk(body, false, file, None)
@@ -1424,7 +1522,7 @@ impl Visibility {
                 // nothing to walk and falls back to the dynamic-marker
                 // check, same as any other unrecognized call.
                 if let Some(block) = call.block().and_then(|b| b.as_block_node()) {
-                    self.walk_included(block.body(), file)?;
+                    self.walk_included(block.body(), file, module_owner.is_some() && !class_side && !self.carrier)?;
                 } else {
                     Self::reject_dynamic_declarations(node, file)?;
                 }

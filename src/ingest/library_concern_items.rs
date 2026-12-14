@@ -340,13 +340,57 @@ pub(super) fn splice(
                 lc.methods.push(def);
             }
         }
-        // Always drain transient local visibility markers from `unknown_calls`
-        // so they never leak to emission; evaluate them in source order with
-        // concern hook markers whenever this opening has any hook visibility
-        // markers so a later `public :token` overrides an earlier concern hook.
+        // Always drain transient local-only visibility markers from
+        // `unknown_calls` so they never leak to emission; evaluate them in
+        // source order with concern hook markers whenever this opening has any
+        // hook visibility markers so a later `public :token` overrides an
+        // earlier concern hook.
+        let is_direct_named_marker_ir = |expr: &Expr| -> bool {
+            matches!(
+                &*expr.node,
+                ExprNode::Send { recv: None, method, args, block: None, .. }
+                    if matches!(
+                        method.as_str(),
+                        "public" | "protected" | "private" | "private_class_method" | "public_class_method"
+                    ) && !args.is_empty()
+                        && args.iter().all(|a| matches!(
+                            &*a.node,
+                            ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }
+                        ))
+            )
+        };
+        let is_local_only_marker = |expr: &Expr, methods: &[MethodDef]| -> bool {
+            if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0
+                || expr.span.is_synthetic()
+                || !is_direct_named_marker_ir(expr)
+            {
+                return false;
+            }
+            let ExprNode::Send { method, args, .. } = &*expr.node else { return false };
+            let side = if method.as_str().ends_with("_class_method") {
+                MethodReceiver::Class
+            } else {
+                MethodReceiver::Instance
+            };
+            args.iter().all(|a| {
+                let target_name = match &*a.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                    ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                    _ => return false,
+                };
+                methods.iter().any(|m| {
+                    m.receiver == side
+                        && m.name.as_str() == target_name
+                        && !m.name_span.is_synthetic()
+                        && m.name_span.file == expr.span.file
+                        && m.name_span.start < expr.span.start
+                })
+            })
+        };
         let mut local_markers: Vec<Expr> = Vec::new();
+        let methods_snapshot = &lc.methods;
         lc.unknown_calls.retain(|c| {
-            if c.decisions & crate::expr::LOCAL_VISIBILITY_MARKER != 0 {
+            if is_local_only_marker(c, methods_snapshot) {
                 local_markers.push(c.clone());
                 false
             } else {
@@ -354,20 +398,6 @@ pub(super) fn splice(
             }
         });
         if !marker_order.is_empty() {
-            let is_direct_named_marker_ir = |expr: &Expr| -> bool {
-                matches!(
-                    &*expr.node,
-                    ExprNode::Send { recv: None, method, args, block: None, .. }
-                        if matches!(
-                            method.as_str(),
-                            "public" | "protected" | "private" | "private_class_method" | "public_class_method"
-                        ) && !args.is_empty()
-                            && args.iter().all(|a| matches!(
-                                &*a.node,
-                                ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }
-                            ))
-                )
-            };
             let mut local_inherited_markers: Vec<Expr> = Vec::new();
             lc.unknown_calls.retain(|c| {
                 if c.decisions & crate::expr::INHERITED_VISIBILITY == 0 && is_direct_named_marker_ir(c) {
@@ -453,7 +483,6 @@ pub(super) fn splice(
                     if let ExprNode::Send { args: ref mut carried_args, .. } = *carried.node {
                         *carried_args = unmatched_args;
                     }
-                    carried.decisions &= !crate::expr::LOCAL_VISIBILITY_MARKER;
                     carried.decisions |= crate::expr::INHERITED_VISIBILITY;
                     lc.unknown_calls.push(carried);
                 }
