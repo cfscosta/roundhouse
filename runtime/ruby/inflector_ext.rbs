@@ -4,6 +4,7 @@ module Inflector
   PARAMETERIZE_EDGES: Regexp
 
   def self.parameterize: (String) -> String
+  def self.remove_matches: (String text, Regexp pattern) -> String
   def self.pluralize_word: (String? word, untyped count) -> String
   def self.pluralize_tail: (String s, Integer drop) -> String
   def self.pluralize_uncountable?: (String d) -> bool

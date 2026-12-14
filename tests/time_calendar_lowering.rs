@@ -270,6 +270,10 @@ fn a_temporal_reader_presents_its_memo_on_every_read() {
 }
 
 fn lowered_probe(body: &str) -> roundhouse::expr::Expr {
+    lowered_probe_for(body, roundhouse::project::BuildTarget::Ruby)
+}
+
+fn lowered_probe_for(body: &str, target: roundhouse::project::BuildTarget) -> roundhouse::expr::Expr {
     let tree = [
         ("db/schema.rb", SCHEMA.to_string()),
         (
@@ -281,7 +285,7 @@ fn lowered_probe(body: &str) -> roundhouse::expr::Expr {
     .map(|(p, s)| (std::path::PathBuf::from(p), s.into_bytes()))
     .collect();
     let mut app = ingest_app_from_tree(tree).expect("ingest");
-    roundhouse::session::analyze_and_lower(&mut app);
+    roundhouse::session::analyze_and_lower_for(&mut app, target);
     let model = app.models.iter().find(|m| m.name.0.as_str() == "Event").expect("Event");
     for item in &model.body {
         if let roundhouse::dialect::ModelBodyItem::Method { method, .. } = item {
@@ -330,8 +334,10 @@ fn crystal_clock_spelling_is_in_the_ir() {
         "Time.now.utc.iso8601"
     );
 
-    let current = lowered_probe("Time.current");
+    // The Ruby family reads it as `Time.zone.now` (`ActiveSupport.now`); a strict target keeps the UTC clock.
+    let current = lowered_probe_for("Time.current", roundhouse::project::BuildTarget::Crystal);
     assert_eq!(ir_shape(&current), "Time.utc");
+    assert_eq!(ir_shape(&lowered_probe("Time.current")), "ActiveSupport.now");
 
     let ctor = lowered_probe("Time.utc(2020, 1, 2)");
     assert_eq!(ir_shape(&ctor), "Time.utc(2020, 1, 2)");
