@@ -67,6 +67,8 @@ struct StringCoreExt {
     site: Site,
     /// Inflection rows stamp `Ty::Str`. `parameterize` left the analyzer's type.
     stamp_string: bool,
+    /// Where a Regexp argument goes instead: a ruby-family runtime, as no strict target replaces by Regexp.
+    on_regexp: Option<(&'static [&'static str], &'static str)>,
 }
 
 /// The string family. Names are not repeated in the rewrite.
@@ -79,6 +81,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "humanize",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     StringCoreExt {
         name: "titleize",
@@ -88,6 +91,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "titleize",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     StringCoreExt {
         name: "underscore",
@@ -97,6 +101,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "underscore",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     StringCoreExt {
         name: "demodulize",
@@ -106,6 +111,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "demodulize",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     StringCoreExt {
         name: "singularize",
@@ -115,6 +121,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "singularize",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     // Rails' alias of `titleize`, its own runtime method so a nil
     // receiver's error names `titlecase`, as Rails' does.
@@ -126,6 +133,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "titlecase",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     // The String methods over the `ActiveSupport::Inflector` bodies: nil
     // raises in the runtime, as it does in Rails.
@@ -137,6 +145,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "camelize",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     // Rails' alias of `camelize`, its own runtime method for the same
     // reason as `titlecase`.
@@ -148,6 +157,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "camelcase",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     StringCoreExt {
         name: "classify",
@@ -157,6 +167,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "classify",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     StringCoreExt {
         name: "dasherize",
@@ -166,6 +177,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "dasherize",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     StringCoreExt {
         name: "deconstantize",
@@ -175,6 +187,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "deconstantize",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     StringCoreExt {
         name: "foreign_key",
@@ -184,6 +197,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "foreign_key",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     // ActiveSupport's `String#remove` takes one or more patterns; the
     // runtime helper takes one. Multi-arg calls stay dynamic.
@@ -195,6 +209,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "remove",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: Some((&["Inflector"], "remove_matches")),
     },
     StringCoreExt {
         name: "strip_heredoc",
@@ -204,6 +219,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "strip_heredoc",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     StringCoreExt {
         name: "ordinalize",
@@ -213,6 +229,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "ordinalize",
         site: Site::Fused,
         stamp_string: true,
+        on_regexp: None,
     },
     // Zero-arg `String#parameterize` → `Inflector.parameterize(recv)`.
     // Separator kwargs and untyped receivers stay verbatim.
@@ -224,6 +241,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         runtime_name: "parameterize",
         site: Site::ModelBodies,
         stamp_string: false,
+        on_regexp: None,
     },
 ];
 
@@ -324,6 +342,23 @@ struct Matched {
     stamp_string: bool,
 }
 
+/// The method of a call that lowers to a ruby-family-only runtime body because it passes a Regexp (`on_regexp`).
+pub(crate) fn regexp_call_on_ruby_family_only(expr: &Expr) -> Option<&'static str> {
+    let ExprNode::Send { recv: Some(receiver), method, args, block: None, .. } = &*expr.node else { return None };
+    // `diagnose` runs after this pass on an emit, where the call already names the runtime body.
+    if let ExprNode::Const { path } = &*receiver.node
+        && let Some(rule) = STRING_CORE_EXT.iter().find(|rule| {
+            rule.on_regexp.is_some_and(|(to, name)| name == method.as_str() && path.iter().map(Symbol::as_str).eq(to.iter().copied()))
+        })
+    {
+        return Some(rule.name);
+    }
+    let rule = STRING_CORE_EXT.iter().find(|rule| {
+        rule.name == method.as_str() && rule.on_regexp.is_some() && args.len() == rule.arity && rule.receiver.matches(receiver.ty.as_ref())
+    })?;
+    args.iter().any(|a| matches!(&a.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Regexp")).then_some(rule.name)
+}
+
 fn match_rule(expr: &Expr, site: Site) -> Option<Matched> {
     let ExprNode::Send {
         recv: Some(receiver),
@@ -345,14 +380,18 @@ fn match_rule(expr: &Expr, site: Site) -> Option<Matched> {
     let mut grounded = Vec::with_capacity(1 + args.len());
     grounded.push(receiver.clone());
     grounded.extend(args.iter().cloned());
-    let method = if rule.runtime_name == name {
+    let regexp_arg = args.iter().any(|a| matches!(&a.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Regexp"));
+    let (runtime_receiver, runtime_name) = match rule.on_regexp {
+        Some(target) if regexp_arg => target,
+        _ => (rule.runtime_receiver, rule.runtime_name),
+    };
+    let method = if runtime_name == name {
         method.clone()
     } else {
-        Symbol::from(rule.runtime_name)
+        Symbol::from(runtime_name)
     };
     Some(Matched {
-        path: rule
-            .runtime_receiver
+        path: runtime_receiver
             .iter()
             .copied()
             .map(Symbol::from)

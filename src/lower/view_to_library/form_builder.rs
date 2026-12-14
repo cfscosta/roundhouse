@@ -2434,7 +2434,8 @@ fn label_for_attr(binding: &FormBuilderBinding, field: &str) -> String {
 /// The ` value="…"` part of a field the record fills. Rails writes `value=""` for a `""` and nothing for nil; a column
 /// whose `""` may stand for a new record's nil (`kept_empty_column_names`) writes neither, as before.
 fn record_value_attr(binding: &FormBuilderBinding, field: &Symbol, ctx: &ViewCtx) -> Expr {
-    let kept = binding.metadata_class(ctx).and_then(|class| ctx.kept_empty_columns.get(class)).is_some_and(|s| s.contains(field.as_str()));
+    let kept = binding.metadata_class(ctx).and_then(|class| ctx.kept_empty_columns.get(class)).is_some_and(|s| s.contains(field.as_str()))
+        || binding.metadata_class(ctx).and_then(|class| ctx.store_readers.get(class)).is_some_and(|s| s.contains(field.as_str()));
     let helper = if kept && !binding.model_name.is_empty() && !binding.recordless { "value_attr" } else { "optional_value_attr" };
     view_helpers_call(helper, vec![field_value_read(binding, field.clone(), ctx)])
 }
