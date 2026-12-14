@@ -8,19 +8,8 @@ module ActionController
       Rails.application.action_controller_escape_json_responses
     end
 
-    def render(body = nil, status: :ok, content_type: nil, location: nil, json: RENDER_UNSET, plain: nil, html: nil)
-      if !json.equal?(RENDER_UNSET)
-        @_body = ActionController::JsonRender.body(json, json_render_escape)
-        content_type = "application/json; charset=utf-8" if content_type.nil?
-      elsif !plain.nil?
-        @_body = plain.to_s
-        content_type = "text/plain" if content_type.nil?
-      elsif !html.nil?
-        @_body = ActionView::ViewHelpers.html_escape(html.to_s)
-        content_type = "text/html" if content_type.nil?
-      else
-        @_body = body.nil? ? "" : body
-      end
+    def render(body, status: :ok, content_type: nil, location: nil)
+      @_body = body
       @_status = resolve_status(status)
       @_performed = true
       unless content_type.nil?
@@ -37,6 +26,22 @@ module ActionController
       @_location = ActionController.sanitize_location(location) unless location.nil?
       apply_vary_header
       nil
+    end
+
+    def render_keyword_options(body = nil, status: :ok, content_type: nil, location: nil, json: RENDER_UNSET, plain: nil, html: nil)
+      if !json.equal?(RENDER_UNSET)
+        body_text = ActionController::JsonRender.body(json, json_render_escape)
+        content_type = "application/json; charset=utf-8" if content_type.nil?
+      elsif !plain.nil?
+        body_text = plain.to_s
+        content_type = "text/plain" if content_type.nil?
+      elsif !html.nil?
+        body_text = ActionView::ViewHelpers.html_escape(html.to_s)
+        content_type = "text/html" if content_type.nil?
+      else
+        body_text = body.nil? ? "" : body
+      end
+      render(body_text, status: status, content_type: content_type, location: location)
     end
 
     # ActionDispatch::Response::CONTENT_TYPE_PARSER, with numbered captures

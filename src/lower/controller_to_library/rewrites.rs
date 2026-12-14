@@ -218,6 +218,28 @@ pub(super) fn rewrite_render_to_views(
             if (method.as_str() == "render" || method.as_str() == "render_to_string")
                 && !args.is_empty() =>
         {
+            if method.as_str() == "render"
+                && args.iter().any(|a| {
+                    a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0
+                        || matches!(
+                            &*a.node,
+                            ExprNode::KeywordSplat { .. }
+                                | ExprNode::ForwardKeywords
+                                | ExprNode::ForwardKeywordsWithPairs { .. }
+                        )
+                })
+            {
+                return Some(Expr::new(
+                    e.span,
+                    ExprNode::Send {
+                        recv: None,
+                        method: Symbol::from("render_keyword_options"),
+                        args: args.clone(),
+                        block: block.clone(),
+                        parenthesized: true,
+                    },
+                ));
+            }
             // `render_to_string` renders the same view surface but
             // RETURNS the string (no response, no layout) — the rewrite
             // produces the bare `Views::X.y(...)` call, which IS a
