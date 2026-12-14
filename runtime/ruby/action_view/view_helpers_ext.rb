@@ -276,7 +276,9 @@ module ActionView
 
     def self.mark_option_tags(html)
       return html if html.is_a?(SafeOptionTags)
-      html.respond_to?(:html_safe) ? html.html_safe : SafeOptionTags.new(html).freeze
+      marked = raw(html)
+      return marked unless marked.class == String
+      SafeOptionTags.new(html).freeze
     end
 
     # Rails' `options_for_select(container, selected = nil)`: renders an
@@ -294,15 +296,17 @@ module ActionView
       if selected.is_a?(Hash)
         selected_val = selected.key?(:selected) ? selected[:selected] : selected["selected"]
         disabled_val = selected.key?(:disabled) ? selected[:disabled] : selected["disabled"]
-      elsif selected.is_a?(Array) && !selected.empty? && selected.last.is_a?(Hash)
-        opts = selected.last
-        rest = selected[0, selected.length - 1]
-        selected_val = opts.key?(:selected) ? opts[:selected] : (opts.key?("selected") ? opts["selected"] : rest)
-        disabled_val = opts.key?(:disabled) ? opts[:disabled] : opts["disabled"]
+      elsif selected.is_a?(Array) && !selected.empty?
+        last = selected.last
+        if last.is_a?(Hash)
+          rest = selected[0, selected.length - 1]
+          selected_val = last.key?(:selected) ? last[:selected] : (last.key?("selected") ? last["selected"] : rest)
+          disabled_val = last.key?(:disabled) ? last[:disabled] : last["disabled"]
+        end
       end
 
-      selected_list = selected_val.nil? ? [] : (selected_val.is_a?(Array) ? selected_val.map(&:to_s) : [selected_val.to_s])
-      disabled_list = disabled_val.nil? ? [] : (disabled_val.is_a?(Array) ? disabled_val.map(&:to_s) : [disabled_val.to_s])
+      selected_list = selected_val.nil? ? [] : (selected_val.is_a?(Array) ? selected_val.map { |v| v.to_s } : [selected_val.to_s])
+      disabled_list = disabled_val.nil? ? [] : (disabled_val.is_a?(Array) ? disabled_val.map { |v| v.to_s } : [disabled_val.to_s])
 
       out = []
       container.each do |element|
@@ -354,8 +358,10 @@ module ActionView
       prompt = nil
       has_include_blank = false
       has_prompt = false
-      extra = {}
-      opts.to_h.each do |k, v|
+      multiple = false
+      has_custom_name = false
+      attrs = { name: orig_name, id: sanitize_to_id(orig_name) }
+      opts.each do |k, v|
         sym = k.is_a?(Symbol) ? k : k.to_s.to_sym
         if sym == :include_blank
           has_include_blank = true
@@ -364,12 +370,14 @@ module ActionView
           has_prompt = true
           prompt = v
         else
-          extra[sym] = v
+          multiple = true if sym == :multiple && v
+          has_custom_name = true if sym == :name
+          attrs[sym] = v
         end
       end
-      html_name = (extra[:multiple] && !orig_name.end_with?("[]")) ? (orig_name + "[]") : orig_name
-      attrs = { name: html_name, id: sanitize_to_id(orig_name) }
-      extra.each { |k, v| attrs[k] = v }
+      if multiple && !has_custom_name && !orig_name.end_with?("[]")
+        attrs[:name] = orig_name + "[]"
+      end
       body = +""
       if has_prompt && prompt
         prompt_label = prompt.is_a?(String) ? prompt : "Please select"
@@ -383,11 +391,13 @@ module ActionView
         end
       end
       unless option_tags.nil?
-        already_safe = trusted_options || option_tags.is_a?(SafeOptionTags)
-        body = body + (already_safe ? option_tags.to_s : html_escape(option_tags.to_s))
+        if trusted_options || option_tags.is_a?(SafeOptionTags)
+          body = body + option_tags.to_s
+        else
+          body = body + html_escape(option_tags.to_s)
+        end
       end
-      rendered = "<select#{render_attrs(attrs)}>#{body}</select>"
-      rendered.respond_to?(:html_safe) ? rendered.html_safe : rendered
+      raw("<select#{render_attrs(attrs)}>#{body}</select>")
     end
 
     def self.number_with_precision(value, options = {})
