@@ -400,6 +400,7 @@ module Params
   end
 
   def self.indifferent_key?(hash, key)
+    return false if hash.nil?
     return hash.key?(key) unless hash.is_a?(Hash)
     hash.key?(key) || hash.key?(key.to_s)
   end
