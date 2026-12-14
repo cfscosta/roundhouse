@@ -46,16 +46,10 @@
 use crate::dialect::{Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, Literal};
 
-use super::{survey, IngestError, IngestResult};
+use super::{is_ident, survey, IngestError, IngestResult};
 
 const VOTE_COLUMNS: [&str; 7] =
     ["votable_id", "votable_type", "voter_id", "voter_type", "vote_flag", "vote_scope", "vote_weight"];
-
-fn is_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
 
 /// Indices (and arguments) of `acts_as_votable` / `acts_as_voter` calls.
 fn macro_calls(model: &Model, name: &str) -> Vec<(usize, Vec<Expr>)> {

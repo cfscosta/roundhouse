@@ -22,6 +22,10 @@ module Inflector
        .gsub(PARAMETERIZE_EDGES, "")
   end
 
+  def self.remove_matches(text, pattern)
+    text.gsub(pattern, "")
+  end
+
   # AS `String#pluralize(count)`: count-aware inflection of the string
   # itself, singular when `count == 1`, else the plural (NOT the
   # count-labeling `pluralize(count, word)` in inflector.rb). Rails'
