@@ -957,6 +957,11 @@ pub struct App {
     /// handler gives no `jitter:` and the job class doesn't set its own.
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub active_job_retry_jitter: f64,
+    /// Rails' `config.yjit`, which its last boot initializer (`enable_yjit`, railties 8.1.4 `finisher.rb`) hands to
+    /// `RubyVM::YJIT.enable`. Read by `ingest::app::read_yjit`, written at the end of the ruby family's `boot.rb` by
+    /// `project::apply_yjit`.
+    #[serde(default, skip_serializing_if = "Yjit::is_default")]
+    pub yjit: Yjit,
     /// The target's runtime defines `ActiveModel::Validator`
     /// (`runtime/ruby/active_model_validator.rb`, the ruby family), so a
     /// `validates_with` class keeps its base instead of being dropped as
@@ -1121,6 +1126,39 @@ pub struct ModuleMixin {
     /// The module being mixed in.
     pub module: Symbol,
     pub kind: MixinKind,
+}
+
+/// [`App::yjit`]: the value every environment starts from, and the environments whose own file sets theirs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Yjit {
+    /// From `config.load_defaults`, replaced by a `config.yjit = …` in `config/application.rb` or an initializer.
+    pub default: YjitDefault,
+    /// `config.yjit = …` in `config/environments/<name>.rb`, by name: on or off in that environment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<(String, bool)>,
+}
+
+impl Yjit {
+    /// Some environment turns YJIT on.
+    pub fn turns_on(&self) -> bool {
+        self.default != YjitDefault::Off || self.environments.iter().any(|(_, on)| *on)
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `config.yjit` before an environment file sets its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum YjitDefault {
+    /// Rails' `@yjit = false`: `config.load_defaults` before 7.2, or none.
+    #[default]
+    Off,
+    /// `config.load_defaults` 7.2 or 8.0, or `config.yjit = true`.
+    On,
+    /// `config.load_defaults` 8.1 or later: `!Rails.env.local?`, on outside development and test.
+    OutsideLocal,
 }
 
 /// `ActionView::PartialRenderer.collection_cache = <receiver>.<reader>`:
@@ -1626,6 +1664,7 @@ impl App {
             wrap_parameters_by_default: false,
             hidden_field_autocomplete: false,
             active_job_retry_jitter: 0.0,
+            yjit: Yjit::default(),
             ports_active_model_validator: false,
             each_validator_calls: Vec::new(),
             setter_macro_calls: Vec::new(),
