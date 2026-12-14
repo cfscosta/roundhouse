@@ -642,6 +642,20 @@ fn rewrite_render_json_representer(e: &Expr, representers: &HashSet<ClassId>) ->
 /// with that entry swapped for `plain: <encoded>`, plus `content_type:
 /// "application/json"` unless the author gave one. Other entries ride
 /// along untouched.
+/// A writer's text as `render json:` sends it (`JsonBuilder.render_json_text`): the response's escaping policy, where the
+/// writer escaped every string's `<>&`.
+fn render_text(text: Expr) -> Expr {
+    let span = text.span;
+    let builder = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("JsonBuilder")] });
+    with_ty(
+        Expr::new(
+            span,
+            ExprNode::Send { recv: Some(builder), method: Symbol::from("render_json_text"), args: vec![text], block: None, parenthesized: true },
+        ),
+        Ty::Str,
+    )
+}
+
 fn with_plain_json(e: &Expr, encoded: Expr) -> Expr {
     let ExprNode::Send { method, args, block, parenthesized, .. } = &*e.node else {
         unreachable!("with_plain_json is handed a render Send")
@@ -649,6 +663,8 @@ fn with_plain_json(e: &Expr, encoded: Expr) -> Expr {
     let ExprNode::Hash { entries, .. } = &*args[0].node else {
         unreachable!("with_plain_json is handed render's keyword Hash")
     };
+    // Not for JSONP: Rails keeps the encoder's escaping inside a callback.
+    let encoded = if entries.iter().any(|(k, _)| is_sym(k, "callback")) { encoded } else { render_text(encoded) };
     let span = encoded.span;
     let sym = |name: &str| {
         with_ty(
@@ -731,14 +747,17 @@ fn rewrite_render_json(
             Ty::Sym,
         )
     };
+    // Not for JSONP: Rails keeps the encoder's escaping inside a callback.
+    let jsonp = entries.iter().any(|(k, _)| is_key(k, "callback"));
+    let render_text = |t: Expr| if jsonp { t } else { render_text(t) };
     let encoded = match (variant, record) {
-        (Some(text), _) => text,
+        (Some(text), _) => render_text(text),
         (None, record) => match record {
-        Some((id, true)) => collection_text(value, id),
-        Some((_, false)) => writer_call(value.clone()),
+        Some((id, true)) => render_text(collection_text(value, id)),
+        Some((_, false)) => render_text(writer_call(value.clone())),
         // Not encoded again: Rails sends a String it is handed as the body.
         None if text => value.clone(),
-        None => super::as_json_value::json_text(value, written)?,
+        None => render_text(super::as_json_value::json_text(value, written)?),
         },
     };
     let mut new_entries: Vec<(Expr, Expr)> = Vec::new();
