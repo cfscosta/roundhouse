@@ -3203,21 +3203,26 @@ class Widget < ApplicationRecord
   validates :uri, uniqueness: true
   validates :name, uniqueness: { scope: [:owner_id, :kind], case_sensitive: false, allow_blank: true }
   validates :code, uniqueness: { conditions: -> { where(active: true) } }
+  validates :bad_code, uniqueness: { conditions: :active_scope }
 end
 "#,
     );
     let rules = validation_rules(&model);
     let rule = |attr: &str| rules.iter().find(|v| v.attribute.as_str() == attr).copied();
     assert!(
-        matches!(rule("uri").map(|v| v.rules.as_slice()), Some([roundhouse::dialect::ValidationRule::Uniqueness { scope, case_sensitive: true, allow_nil: false, allow_blank: false }]) if scope.is_empty()),
+        matches!(rule("uri").map(|v| v.rules.as_slice()), Some([roundhouse::dialect::ValidationRule::Uniqueness { scope, case_sensitive: true, allow_nil: false, allow_blank: false, conditions: None }]) if scope.is_empty()),
         "{:?}", rule("uri")
     );
     assert!(
-        matches!(rule("name").map(|v| v.rules.as_slice()), Some([roundhouse::dialect::ValidationRule::Uniqueness { scope, case_sensitive: false, allow_blank: true, .. }]) if scope.len() == 2),
+        matches!(rule("name").map(|v| v.rules.as_slice()), Some([roundhouse::dialect::ValidationRule::Uniqueness { scope, case_sensitive: false, allow_blank: true, conditions: None, .. }]) if scope.len() == 2),
         "{:?}", rule("name")
     );
-    assert!(rule("code").is_none(), "conditions: stays a gap: {rules:?}");
-    assert!(warnings.iter().any(|w| w.contains("validates :code, uniqueness: conditions:")), "{warnings:?}");
+    assert!(
+        matches!(rule("code").map(|v| v.rules.as_slice()), Some([roundhouse::dialect::ValidationRule::Uniqueness { conditions: Some(_), .. }])),
+        "lambda conditions: lowers: {:?}", rule("code")
+    );
+    assert!(rule("bad_code").is_none(), "non-lambda conditions: stays a gap: {rules:?}");
+    assert!(warnings.iter().any(|w| w.contains("validates :bad_code, uniqueness: conditions:")), "{warnings:?}");
 
     let (model, warnings, _) = ingest_widget(
         "class Widget < ApplicationRecord\n  default_scope { where(kept: true) }\n  validates :uri, uniqueness: true\nend\n",
