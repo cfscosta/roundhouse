@@ -435,6 +435,13 @@ fn core_receiver(recv: &Expr, rest_params: &[&Symbol]) -> bool {
 
 const EXTENDS_WITHOUT_CONSTRUCTOR_HOOK: &[&str] = &["Forwardable"];
 
+/// A framework, core or standard-library module verified to leave constructors alone when extended. `ActiveSupport::Concern`
+/// brings `included`, `prepended`, `class_methods` and the two `*_features` hooks, for a module's own includers.
+pub(super) fn leaves_constructors(spelling: &str) -> bool {
+    let name = spelling.trim_start_matches("::");
+    name == "ActiveSupport::Concern" || catalog_leaves(name, Question::NewOrInitialize) || EXTENDS_WITHOUT_CONSTRUCTOR_HOOK.contains(&name)
+}
+
 /// `extend Forwardable` (a catalog module) written in a class body, not
 /// in its `class << self`, and not a module of the app's own by that name.
 fn forwardable_extend(expr: &Expr, known_modules: &KnownModules) -> bool {

@@ -29,6 +29,8 @@ fn a_method_outside_the_family_keeps_keywords() {
         ("module Parcel", "class Other\n  def open(mods)\n    mods.each { |mod| extend mod }\n  end\nend\n"),
         // An `include` gives its instances the method.
         ("module Parcel", "class Other < Plugin\n  include Parcel\nend\n"),
+        ("module Parcel", "class Other < Plugin\n  prepend Parcel\nend\n"),
+        ("class Parcel", "module Shared\n  extend ActiveSupport::Concern\n\n  def other = 1\nend\n\nclass Other < Plugin\n  include Shared\nend\n"),
     ] {
         let run = app(PLUGIN, parcel, other).run_ruby("puts MailerPlugin.build.name\n");
         assert!(run.errors.is_empty(), "{parcel} / {other}\n{:#?}", run.errors);
@@ -53,6 +55,13 @@ fn a_method_the_family_may_answer_with_still_refuses() {
         (PLUGIN, "module Parcel", "class Other < Plugin\n  def self.fill(mod)\n    extend mod\n  end\nend\n"),
         (PLUGIN, "module Parcel", "module Wrapper\n  include Parcel\nend\n\nclass Other < Plugin\n  extend Wrapper\nend\n"),
         (PLUGIN, "module Parcel", "class Other\n  def self.fill\n    Plugin.extend(Parcel)\n  end\nend\n"),
+        (PLUGIN, "module Parcel", "module Wrapper\n  prepend Parcel\nend\n\nclass Other < Plugin\n  extend Wrapper\nend\n"),
+        (PLUGIN, "module Parcel", "module Wrapper\n  send(:prepend, Parcel)\nend\n\nclass Other < Plugin\n  extend Wrapper\nend\n"),
+        (PLUGIN, "module Parcel", "module Wrapper\n  send(:include, Parcel)\nend\n\nclass Other < Plugin\n  extend Wrapper\nend\n"),
+        (PLUGIN, "module Parcel", "module Wrapper\n  [Parcel].each { |mod| prepend mod }\nend\n\nclass Other < Plugin\n  extend Wrapper\nend\n"),
+        (PLUGIN, "module Parcel", "module Wrapper\n  prepend Parcel\n\n  def other = 1\nend\n\nclass Other < Plugin\n  extend Wrapper\nend\n"),
+        (PLUGIN, "module Parcel", "module Wrapper\n  send(:include, Parcel)\n\n  def other = 1\nend\n\nclass Other < Plugin\n  extend Wrapper\nend\n"),
+        (PLUGIN, "class Parcel", "class Other < Plugin\n  define_singleton_method(:label) { 1 }\nend\n"),
     ] {
         let (_, errors) = app(plugin, parcel, other).emit(roundhouse::project::BuildTarget::Ruby);
         if !errors.iter().any(|e| e.contains("constructor keyword arguments")) {
@@ -88,5 +97,17 @@ fn a_call_that_hands_over_code_still_refuses() {
         let plugin = format!("class Plugin\n  {label}\n  end\n\n  def self.inherited(child)\n    super\n    {call}\n  end\nend\n");
         let (_, errors) = app(&plugin, "class Parcel", "").emit(roundhouse::project::BuildTarget::Ruby);
         assert!(errors.iter().any(|e| e.contains("constructor keyword arguments")), "{plugin}\n{errors:#?}");
+    }
+}
+
+/// An initializer's mixin gives the module its methods from outside its body.
+#[test]
+fn a_module_an_initializer_mixes_into_still_refuses() {
+    for mixin in ["prepend", "include"] {
+        let other = "module Wrapper\n  def other = 1\nend\n\nclass Other < Plugin\n  extend Wrapper\nend\n";
+        let (_, errors) = app(PLUGIN, "module Parcel", other)
+            .write("config/initializers/wrapper.rb", &format!("Wrapper.{mixin}(Parcel)\n"))
+            .emit(roundhouse::project::BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains("constructor keyword arguments")), "{mixin}\n{errors:#?}");
     }
 }

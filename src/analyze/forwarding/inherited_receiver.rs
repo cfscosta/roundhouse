@@ -10,7 +10,7 @@ use crate::expr::{Expr, ExprNode, SINGLETON_BODY};
 use crate::ident::{ClassId, Symbol};
 
 use super::SourceContractIndex;
-use super::constructor::{ConstructorMutationContext, changes_lookup, literal_method_name};
+use super::constructor::{ConstructorMutationContext, changes_lookup, leaves_constructors, literal_method_name};
 
 /// Of the methods `hook` calls on its receiver, the ones the owner's family answers with definitions that all leave
 /// constructor lookup alone. Empty where that cannot be told.
@@ -87,17 +87,23 @@ impl Family {
         Self { line, classes, modules }
     }
 
-    /// The app's modules some class of the family may be extended with, or `None` where one is not named. Read as the
-    /// scan of constructor lookup reads a mixin: on the class itself, on its constant, or on a hook's receiver.
+    /// The app's modules some class of the family may be extended with, or `None` where one is not named, or where the
+    /// family or such a module gets methods the index doesn't record. Read as the scan of constructor lookup reads a
+    /// mixin: on the class itself, on its constant, or on a hook's receiver.
     fn extended_modules(
         &self,
         app: &App,
         index: &SourceContractIndex<'_>,
         context: &ConstructorMutationContext<'_>,
     ) -> Option<HashSet<ClassId>> {
-        let mut found = Extended { family: self, app, index, context, modules: HashSet::default(), unnamed: false };
+        let mut found = Extended { family: self, index, context, modules: HashSet::default(), opaque: HashSet::default(), unnamed: false };
         crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| found.visit(owner, body));
-        (!found.unnamed).then(|| with_included(index, found.modules))
+        // An initializer's `Labels.prepend(Factory)`.
+        for mixin in &app.module_mixins {
+            found.opaque.extend(found.resolve(mixin.target.as_str()));
+        }
+        let modules = with_included(index, found.modules);
+        (!found.unnamed && modules.is_disjoint(&found.opaque)).then_some(modules)
     }
 }
 
@@ -115,10 +121,12 @@ fn with_included(index: &SourceContractIndex<'_>, modules: HashSet<ClassId>) -> 
 
 struct Extended<'a> {
     family: &'a Family,
-    app: &'a App,
     index: &'a SourceContractIndex<'a>,
     context: &'a ConstructorMutationContext<'a>,
     modules: HashSet<ClassId>,
+    /// The owners whose instances get methods the index doesn't record: from a `prepend`, an `include` it left as a call
+    /// or an initializer wrote, or `define_method`.
+    opaque: HashSet<ClassId>,
     unnamed: bool,
 }
 
@@ -134,10 +142,9 @@ impl Extended<'_> {
 
     fn add(&mut self, spelling: &str) {
         let modules = self.resolve(spelling);
-        let leaf = spelling.rsplit("::").next().unwrap_or(spelling);
-        // `Mixer = Labels; extend Mixer`: the constant is another name of some module.
-        self.unnamed |= modules.is_empty()
-            && super::classes(self.app).any(|class| class.constants.iter().any(|(name, _)| name.as_str() == leaf));
+        // Not only another name for a module (`Mixer = Labels`): one with no method of its own (`module Labels; prepend
+        // Factory; end`) isn't in the app either.
+        self.unnamed |= modules.is_empty() && !leaves_constructors(spelling);
         self.modules.extend(modules.into_iter().filter(|module| self.index.modules.contains(module)));
     }
 
@@ -159,10 +166,23 @@ impl Extended<'_> {
             ExprNode::Send { recv, method, .. } if method.as_str() == "singleton_class" => Some(recv.as_ref()),
             _ => None,
         });
+        let in_singleton_body = recv.is_none() && expr.decisions & SINGLETON_BODY != 0;
         let target = match method {
+            "define_singleton_method" => {
+                self.unnamed |= owner.is_some_and(|owner| self.family.classes.contains(owner) || self.family.modules.contains(owner));
+                return;
+            }
+            "define_method" if in_singleton_body => {
+                self.unnamed |= owner.is_some_and(|owner| self.family.classes.contains(owner));
+                return;
+            }
+            "include" | "prepend" | "define_method" if !in_singleton_body && singleton.is_none() => {
+                self.opaque.extend(owner.cloned());
+                return;
+            }
             "extend" => recv,
             "include" | "prepend" if singleton.is_some() => singleton.flatten(),
-            "include" | "prepend" if recv.is_none() && expr.decisions & SINGLETON_BODY != 0 => None,
+            "include" | "prepend" if in_singleton_body => None,
             _ => return,
         };
         let on_family = match target.map(|target| &*target.node) {
