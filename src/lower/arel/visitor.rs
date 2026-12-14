@@ -13,11 +13,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::dialect::AccessorKind;
-use crate::effect::EffectSet;
 use crate::expr::{ArrayStyle, BlockStyle, Expr, ExprNode, Literal, LValue};
 use crate::ident::{ClassId, Symbol, VarId};
-use crate::schema::{Column, ColumnType, Schema, Table};
+use crate::schema::{ColumnType, Schema, Table};
 use crate::span::Span;
 use crate::ty::Ty;
 use crate::emit::shared::schema_sql::Dialect;
@@ -468,10 +466,17 @@ fn push_preload_stmts(
     if planned {
         close.push_str(" ORDER BY ");
         close.push_str(&crate::naming::sql_ident(directive.foreign_key.as_str()));
+        if let Some(order) = &directive.order {
+            close.push_str(", ");
+            close.push_str(order);
+        }
         if let Some(pk) = target_table.columns.iter().find(|c| c.primary_key) {
             close.push_str(", ");
             close.push_str(&crate::naming::sql_ident(pk.name.as_str()));
         }
+    } else if let Some(order) = &directive.order {
+        close.push_str(" ORDER BY ");
+        close.push_str(order);
     }
     let sql = concat_chain(vec![
         lit_str(format!(
@@ -1495,12 +1500,6 @@ fn lookup_table<'s>(schema: &'s Schema, name: &Symbol) -> &'s Table {
         .get(name)
         .unwrap_or_else(|| panic!("Arel visitor: table {} not in schema", name.as_str()))
 }
-
-// Suppress unused-import warnings for symbols that future visitors
-// (postgres, libsql) and Phase 2 hooks will consume but that the
-// Phase 1 surface doesn't reach.
-#[allow(dead_code)]
-fn _phase2_anchor(_: AccessorKind, _: EffectSet, _: &Column) {}
 
 #[cfg(test)]
 mod tests {

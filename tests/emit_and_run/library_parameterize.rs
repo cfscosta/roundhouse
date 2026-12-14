@@ -54,3 +54,16 @@ puts "library parameterize passed"
     );
     run.assert_passes();
 }
+
+/// `Inflector.parameterize` is `runtime/ruby/inflector_ext.rb`, which no strict target loads: Rust, TypeScript and Go
+/// emitted a call to a function their runtime does not define, and nothing reported it.
+#[test]
+fn a_parameterize_call_is_explicitly_unsupported_on_strict_targets() {
+    for target in [roundhouse::project::BuildTarget::Rust, roundhouse::project::BuildTarget::Typescript] {
+        let (_emitted, errors) = app().emit(target);
+        assert!(
+            errors.iter().any(|error| error.contains("Inflector.parameterize is only available on the ruby family and spinel")),
+            "{target:?}: {errors:#?}"
+        );
+    }
+}

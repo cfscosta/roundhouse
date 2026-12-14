@@ -87,6 +87,28 @@ class TreesController < ApplicationController
 end
 "#;
 
+/// [`MERGED_BACK`] through `Hash#map`, which binds `k` and `v` without a
+/// splat: the pairs it builds carry the walk's own result, which `to_h`
+/// keys back into a Hash, and `inner.merge` feeds that to `canonical`.
+const MERGED_BACK_MAPPED: &str = r#"
+class TreesController < ApplicationController
+  def index
+    inner = canonical({ "b" => [1, "x"] })
+    @tree = canonical({ "a" => inner.merge("d" => 2), "c" => [inner.merge("e" => nil)] })
+  end
+
+  private
+
+  def canonical(value)
+    case value
+    when Hash then value.map { |k, v| [k.to_s, canonical(v)] }.to_h
+    when Array then value.map { |v| canonical(v) }
+    else value
+    end
+  end
+end
+"#;
+
 const SELF_RECURSIVE: &str = r#"
 class TreesController < ApplicationController
   def index
@@ -322,6 +344,19 @@ fn a_class_method_cycle_settles_bounded() {
 fn a_result_merged_back_into_its_own_parameter_settles_bounded() {
     let settled = analyze(
         &[("app/controllers/trees_controller.rb", MERGED_BACK)],
+        &[("TreesController", "canonical", false)],
+    );
+    assert_bounded(&settled);
+    assert!(!settled.params.is_empty(), "canonical's parameter was never unified");
+    assert_settles(&settled);
+}
+
+/// The widening that ends this walk's oscillation keeps its top-level Hash
+/// and Array: cut to depth 0 it answered `Integer | String | untyped | nil`.
+#[test]
+fn a_result_merged_back_through_hash_map_keeps_its_containers() {
+    let settled = analyze(
+        &[("app/controllers/trees_controller.rb", MERGED_BACK_MAPPED)],
         &[("TreesController", "canonical", false)],
     );
     assert_bounded(&settled);
