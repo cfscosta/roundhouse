@@ -309,10 +309,88 @@ const MIXINS_WITHOUT_CONSTRUCTOR_HOOK: &[(&str, bool)] = &[
     ("ActiveModel::Model", true),
     ("ActiveModel::Validations", false),
     ("ActiveModel::Attributes", true),
+    // Included into a model (campfire's `User`): its `class_methods` add finders, not `new`.
+    ("ActionText::Attachable", false),
     ("Sidekiq::Worker", false),
     ("Enumerable", false),
     ("Comparable", false),
 ];
+
+/// Core and standard-library modules verified not to replace `Klass.new`
+/// when a class body extends them (Ruby 4.0.7): their instance methods,
+/// which `extend` adds to the class's singleton, are the `def_delegator`
+/// family, none is `new` or `allocate`, and `extended` is `Module`'s own,
+/// so the class's `new` is still `Class#new`. An `extend` adds nothing to
+/// the `initialize` the instance runs, so this answers both questions.
+///
+/// Only the class body's own `extend` (`forwardable_extend`): extended
+/// onto the singleton class (`class << self`), Forwardable's delegators
+/// define class methods. Not SingleForwardable, whose delegators land on
+/// the class itself. And what a delegator declares is checked on its own
+/// (`delegator_may_replace_constructor`): any declaration in the class
+/// that may define `new`, `allocate` or `initialize` refuses it anyway.
+const EXTENDS_WITHOUT_CONSTRUCTOR_HOOK: &[&str] = &["Forwardable"];
+
+/// `extend Forwardable` (a catalog module) written in a class body, not
+/// in its `class << self`, and not a module of the app's own by that name.
+fn forwardable_extend(expr: &Expr, known_modules: &KnownModules) -> bool {
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { return false };
+    method.as_str() == "extend"
+        && expr.decisions & crate::expr::SINGLETON_BODY == 0
+        && matches!(args.as_slice(), [arg] if mixin_spelling(arg).is_some_and(|name| EXTENDS_WITHOUT_CONSTRUCTOR_HOOK.contains(&name.as_str()))
+            && !known_modules.name(arg))
+}
+
+/// Whether a delegator declaration (Forwardable's `def_delegator` family
+/// and `delegate`/`instance_delegate`, SingleForwardable's
+/// `single_delegate` family) may define `new`, `allocate` or `initialize`.
+/// ActiveSupport's `delegate :a, to: target` shape is read as its own
+/// (below). Otherwise every argument has to be a literal Symbol or
+/// String, an Array of them, or a Hash whose keys and values are (a value
+/// may also be `true`, `false` or `nil`, as ActiveSupport's `allow_nil:`
+/// takes), and none may name one of the three, key or value alike (in
+/// `instance_delegate initialize: :@setup, to: :@other`, `to` is a
+/// forwarded name). Anything else (a constant, a splat or double splat, a
+/// call) may name one, so it counts. In a `class << self` that extends
+/// Forwardable, or a class body that extends SingleForwardable, `:new`
+/// defines the class's own `new`; in a class body that extends Forwardable,
+/// `:initialize` replaces the instance's (Ruby 4.0.7). Either way the
+/// constructor is no longer the one the source spells, so the lookup is
+/// unmodeled, whichever side the call stands on.
+fn delegator_may_replace_constructor(method: &str, args: &[Expr]) -> bool {
+    // ActiveSupport's `delegate :a, :b, to: target, prefix: …`: names first, then options whose values are not
+    // names (`to: Registry`, `allow_nil: true`). Only a written constructor name counts; a prefixed name is
+    // `prefix_name`, which never spells one. A splatted list stays as main reads it: under Forwardable this
+    // shape raises ArgumentError (its `delegate` takes one Hash), so it defines nothing there.
+    if let [names @ .., ExprNode::Hash { entries, .. }] = args.iter().map(|a| &*a.node).collect::<Vec<_>>().as_slice()
+        && method == "delegate"
+        && !names.is_empty()
+        && !names.iter().any(|n| matches!(n, ExprNode::Hash { .. }))
+        && entries.iter().any(|(key, _)| literal_method_name(key) == Some("to"))
+    {
+        return args[..names.len()]
+            .iter()
+            .any(|arg| literal_method_name(arg).is_some_and(|name| matches!(name, "new" | "allocate" | "initialize")));
+    }
+    fn name(expr: &Expr) -> bool {
+        literal_method_name(expr).is_some_and(|name| !matches!(name, "new" | "allocate" | "initialize"))
+    }
+    fn names(expr: &Expr) -> bool {
+        match &*expr.node {
+            ExprNode::Array { elements, .. } => elements.iter().all(name),
+            _ => name(expr),
+        }
+    }
+    let settled = |arg: &Expr| match &*arg.node {
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(key, value)| {
+            names(key)
+                && (names(value)
+                    || matches!(&*value.node, ExprNode::Lit { value: crate::expr::Literal::Bool { .. } | crate::expr::Literal::Nil }))
+        }),
+        _ => names(arg),
+    };
+    !args.iter().all(settled)
+}
 
 /// Whether `name` is a catalog mixin that leaves `question` unaffected.
 fn catalog_leaves(name: &str, question: Question) -> bool {
@@ -466,6 +544,10 @@ fn collect_app_lookup_mutations(
             findings.hook_owners.insert(class.name.clone());
         }
         for expr in &class.unknown_calls {
+            // A delegator that may define a constructor method still marks the class (`delegator_may_replace_constructor`).
+            if forwardable_extend(expr, context.known_modules) {
+                continue;
+            }
             scan_mutations(expr, Some(&class.name), true, None);
         }
         for method in &class.methods {
@@ -1291,6 +1373,10 @@ fn mutates_constructor_lookup_method(
                     .any(|module| super::constant_names_class(arg, module)),
             }) || !known_modules.name(arg)
         }),
+        "def_delegator" | "def_delegators" | "def_instance_delegator" | "def_instance_delegators"
+        | "def_single_delegator" | "def_single_delegators" | "delegate" | "instance_delegate" | "single_delegate" => {
+            delegator_may_replace_constructor(method, args)
+        }
         "define_method" | "define_singleton_method" => args.first().is_none_or(|arg| {
             literal_method_name(arg).is_none_or(|name| {
                 matches!(name, "new" | "initialize") || defines_constructor_lookup_callback(name)

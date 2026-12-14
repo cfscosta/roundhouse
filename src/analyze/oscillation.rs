@@ -20,7 +20,12 @@
 //!   cut to `untyped`. One still moving every round after that is cut
 //!   shallower, [`WIDEN_STEP`] levels each [`WIDEN_STEP`] rounds, down to
 //!   its top level: a cycle through several methods can add an arm a
-//!   round for as long as the nesting leaves room.
+//!   round for as long as the nesting leaves room. The top-level
+//!   containers themselves are kept (`Hash[untyped, untyped]`, not
+//!   `untyped`): a cut to depth 0 would turn a recursive walk's
+//!   `Hash | Array | scalar` into its scalar arms beside `untyped`, so a
+//!   method that always answers a container would read as one that never
+//!   does.
 //!
 //! A pinned entry is joined again after every later harvest and
 //! unification, so a round cannot take back what the join holds. The
@@ -44,15 +49,23 @@ const WIDEN_DEPTH: usize = 4;
 /// Rounds, and levels, between tighter cuts of an entry that keeps moving.
 const WIDEN_STEP: usize = 2;
 
+/// Containers the tightest widening keeps: the top level. A cut to 0 turns
+/// every container arm into `untyped`.
+const MIN_WIDEN_DEPTH: usize = 1;
+
 /// Moves an entry may make in all, consecutive or not, before they count
 /// as a streak: one that grows a little every other round never moves
 /// [`STREAK`] rounds in a row.
 const MOVES_SLACK: usize = 2;
 
-/// How deep an entry that has moved `streak` rounds in a row is cut, if at all.
+/// How deep an entry that has moved `streak` rounds in a row is cut, if at
+/// all: never shallower than [`MIN_WIDEN_DEPTH`].
 fn widen_depth(streak: usize) -> Option<usize> {
-    (streak >= STREAK)
-        .then(|| WIDEN_DEPTH.saturating_sub((streak - STREAK) / WIDEN_STEP * WIDEN_STEP))
+    (streak >= STREAK).then(|| {
+        WIDEN_DEPTH
+            .saturating_sub((streak - STREAK) / WIDEN_STEP * WIDEN_STEP)
+            .max(MIN_WIDEN_DEPTH)
+    })
 }
 
 /// A harvested return: the class, whether it is class-side, the method.

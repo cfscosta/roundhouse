@@ -732,9 +732,11 @@ impl Printer {
                 // Single bare parameter prints without parens — except
                 // on async arrows, where `async x => x` trips enough
                 // downstream tooling that the parenthesized form is
-                // the boring choice.
+                // the boring choice. A destructuring pattern (`[a, b]`)
+                // always takes parens.
                 if let [p] = params.as_slice() {
-                    if !is_async && p.ty.is_none() && p.default.is_none() && !p.optional {
+                    let pattern = p.name.starts_with('[') || p.name.starts_with('{');
+                    if !is_async && !pattern && p.ty.is_none() && p.default.is_none() && !p.optional {
                         self.word(&p.name);
                     } else {
                         self.params(params);
