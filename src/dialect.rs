@@ -110,12 +110,14 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub class_attr_defaults: IndexMap<Symbol, crate::expr::Expr>,
 
-    /// An enclosing module (via EnumConstants nesting) defines a `JSON`
-    /// constant, or the body nests a `JSON` class, module or value class,
-    /// that would shadow bare `JSON` in `serialize` coder resolution.
-    /// Fail closed: claim only `::JSON` when set.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub lexical_json_shadow: bool,
+    /// Which of the stdlib constants `serialize` reads by name
+    /// ([`crate::lower::serialize::SHADOWABLE`]: `JSON`, `YAML`, `Psych`,
+    /// `Array`, `Hash`) an enclosing module (via EnumConstants nesting)
+    /// defines, or the body nests as a class, module or value class: each
+    /// would shadow the bare name in `serialize`'s coder and `type:`
+    /// resolution. Fail closed: claim only the rooted `::Name` for one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lexical_shadows: Vec<crate::ident::Symbol>,
 
     /// Some record of this model is `clone`d (Rails' `ActiveRecord::Core#clone`, whose copy shares the original's
     /// attributes). Stamped by `lower::record_clone` after analysis; the Ruby-family model lowering reads it.
@@ -2581,6 +2583,12 @@ pub struct TestModule {
     /// import-stripper, so the field is informational only there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub includes: Vec<ClassId>,
+    /// Set when the class derives from a base the emitted tests have no
+    /// harness for: that base, resolved (or the class itself, for a
+    /// reopen of a class already left out). Its body is not read, and
+    /// the app ingest leaves it out with a warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unharnessed: Option<ClassId>,
 }
 
 impl TestModule {

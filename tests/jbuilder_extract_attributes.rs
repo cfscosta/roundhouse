@@ -8,7 +8,8 @@
 //! classified the statement as unknown, and an unknown statement is
 //! written as nothing, so the response was a 200 with the keys missing
 //! and nothing reported it. `array!` with attribute names did the same
-//! and rendered `{}`.
+//! and rendered `{}`. Names known only at run time are now dispatched
+//! over the record's columns and association readers.
 //!
 //! Expected values are Rails 8.1.4 with jbuilder 2.15.1 on the same
 //! templates, with row 1 `name: "alpha", size: 3` and row 2
@@ -25,6 +26,20 @@ const ACTIONS: &[(&str, &str)] = &[
     ("mixed", "json.extract!(@widget, :id, *Widget::PUBLIC_ATTRS)"),
     ("string_literal", "json.extract!(@widget, \"name\", \"size\")"),
     ("literal", "json.extract!(@widget, :name, :size)"),
+    ("splat_then_name", "json.call(@widget, *params[:fields], :id)"),
+    ("after_same_record", "json.call(@widget, :id, :name)\njson.call(@widget, params[:field]) unless params[:field].nil?"),
+    ("other_key", "json.size 0\njson.call(@widget, params[:field])"),
+    ("in_block", "json.data do\n  json.call(@widget, @field.to_sym) if @field\nend"),
+    ("literal_then_name", "json.call(@widget, :id, params[:field])"),
+    ("splat_nil", "json.call(@widget, *@none)"),
+    ("found_record", "json.extract!(Widget.find(params[:id]), *@attrs)"),
+    ("reassigned", "w = @widget\njson.call(w, :name)\nw = Widget.new(name: \"other\")\njson.call(w, params[:field])"),
+    ("guarded_merge", "json.merge!({ \"size\" => 0 })\njson.call(@widget, params[:field]) if params[:field]"),
+    ("literal_set_elsewhere", "json.size 0\njson.extract!(@widget, :size, params[:field])"),
+    ("repeated_literal", "json.call(@widget, :id, :id, *@none)"),
+    // A name argument that assigns the receiver's ivar: the record is
+    // the one the receiver read, first.
+    ("receiver_assigned", "json.extract!(@widget, (@widget = Widget.new(name: \"name\")).name)"),
 ];
 
 fn app() -> emit_and_run::Overlay {
@@ -32,7 +47,12 @@ fn app() -> emit_and_run::Overlay {
     let mut routes = String::from("Rails.application.routes.draw do\n");
     let mut overlay = emit_and_run::empty_app();
     for (action, line) in ACTIONS {
-        let ivars = if *action == "splat_ivar" { "\n    @attrs = %i[name size]" } else { "" };
+        let ivars = match *action {
+            "splat_ivar" | "found_record" => "\n    @attrs = %i[name size]",
+            "in_block" => "\n    @field = params[:field]",
+            "splat_nil" | "repeated_literal" => "\n    @none = nil",
+            _ => "",
+        };
         controller.push_str(&format!(
             "  def {action}\n    @widget = Widget.find(params[:id]){ivars}\n  end\n\n"
         ));
@@ -116,31 +136,98 @@ Widget.create!(name: "alpha", size: 3)
 Widget.create!(name: "beta", size: 5)
 "##;
 
-/// A list the lowering cannot read at compile time is refused where it
-/// stands, the way a non-lowerable `merge!` is, instead of rendering a
-/// 200 with the keys missing.
+/// Names known only at run time (a splat, a param, an ivar, a
+/// constant) write what Rails writes (`support/jbuilder_extract_dynamic/oracle.rb`):
+/// one pair per name, read from the record. They were refused as
+/// "extract! with dynamic attributes". A name the record does not answer
+/// raises Ruby's `NoMethodError`; a name written already, by this call
+/// or an earlier `extract!` of the record, is not written again (Jbuilder
+/// sets it again in place); and a block that writes nothing drops its
+/// key, as it does in Rails.
 #[test]
-fn jbuilder_extract_with_a_dynamic_attribute_list_is_refused() {
+fn jbuilder_extract_with_names_known_at_run_time_renders_as_rails_does() {
     app()
         .run_ruby(&format!(
             r##"{PROBE}
 [
-  ["/widgets/1/splat_params", "fields[]=name&fields[]=size"],
-  ["/widgets/1/splat_const", ""],
-  ["/widgets/1/splat_ivar", ""],
-  ["/widgets/1/single_dynamic", "field=name"],
-  ["/widgets/1/mixed", ""],
-].each do |path, query|
-  message = refusal(path, query)
-  raise "#{{path}} was not refused: #{{probe(path, query).inspect}}" if message.nil?
-  raise "#{{path}}: #{{message}}" unless message.include?("extract! with dynamic attributes not supported")
+  ["/widgets/1/splat_params", "fields[]=name&fields[]=size", %({{"title":"t","name":"alpha","size":3,"done":true}})],
+  ["/widgets/1/splat_params", "fields[]=name&fields[]=id&fields[]=name", %({{"title":"t","name":"alpha","id":1,"done":true}})],
+  ["/widgets/1/splat_const", "", %({{"title":"t","name":"alpha","size":3,"done":true}})],
+  ["/widgets/1/splat_ivar", "", %({{"title":"t","name":"alpha","size":3,"done":true}})],
+  ["/widgets/1/single_dynamic", "field=name", %({{"title":"t","name":"alpha","done":true}})],
+  ["/widgets/1/mixed", "", %({{"title":"t","id":1,"name":"alpha","size":3,"done":true}})],
+  ["/widgets/1/splat_then_name", "fields[]=id&fields[]=name", %({{"title":"t","id":1,"name":"alpha","done":true}})],
+  ["/widgets/1/after_same_record", "field=name", %({{"title":"t","id":1,"name":"alpha","done":true}})],
+  ["/widgets/1/after_same_record", "field=size", %({{"title":"t","id":1,"name":"alpha","size":3,"done":true}})],
+  ["/widgets/1/after_same_record", "", %({{"title":"t","id":1,"name":"alpha","done":true}})],
+  ["/widgets/1/other_key", "field=name", %({{"title":"t","size":0,"name":"alpha","done":true}})],
+  ["/widgets/1/in_block", "field=size", %({{"title":"t","data":{{"size":3}},"done":true}})],
+  ["/widgets/1/in_block", "", %({{"title":"t","done":true}})],
+  ["/widgets/1/literal_then_name", "field=id", %({{"title":"t","id":1,"done":true}})],
+  ["/widgets/1/literal_then_name", "field=name", %({{"title":"t","id":1,"name":"alpha","done":true}})],
+  ["/widgets/1/splat_nil", "", %({{"title":"t","done":true}})],
+  ["/widgets/1/found_record", "", %({{"title":"t","name":"alpha","size":3,"done":true}})],
+  ["/widgets/1/guarded_merge", "", %({{"title":"t","size":0,"done":true}})],
+  ["/widgets/1/guarded_merge", "field=name", %({{"title":"t","size":0,"name":"alpha","done":true}})],
+  ["/widgets/1/receiver_assigned", "", %({{"title":"t","name":"alpha","done":true}})],
+].each do |path, query, want|
+  got = probe(path, query)
+  raise "#{{path}}?#{{query}}: #{{got.inspect}}" unless got == [200, want]
 end
-got = probe("/widgets/1/literal")
-raise "literal #{{got.inspect}}" unless got == [200, %({{"title":"t","name":"alpha","size":3,"done":true}})]
+begin
+  probe("/widgets/1/single_dynamic", "field=nope")
+  raise "nope was read"
+rescue NoMethodError => e
+  raise "nope: #{{e.message}}" unless e.message == "undefined method 'nope' for an instance of Widget"
+end
 puts "ALL OK"
 "##
         ))
         .assert_passes();
+}
+
+/// A run-time name that another statement of the object also sets is
+/// one pair in Jbuilder, whose value and place depend on the order of
+/// the two writes. The lowering writes pairs as it goes, so that name is
+/// refused when the template reaches it rather than written twice.
+#[test]
+fn jbuilder_extract_with_a_run_time_name_another_statement_sets_is_refused() {
+    app()
+        .run_ruby(&format!(
+            r##"{PROBE}
+[
+  ["/widgets/1/other_key", "field=size"],
+  # The same name from a record the template reassigned in between:
+  # another value, which Jbuilder writes in place of the first.
+  ["/widgets/1/reassigned", "field=name"],
+  ["/widgets/1/guarded_merge", "field=size"],
+].each do |path, query|
+  message = refusal(path, query)
+  raise "#{{path}}?#{{query}} was not refused: #{{probe(path, query).inspect}}" if message.nil?
+  raise "#{{path}}?#{{query}}: #{{message}}" unless message.include?("extract! with dynamic attributes not supported") && message.include?("is also set by another statement")
+end
+# A literal name another statement sets, or a literal name given twice,
+# is refused where it stands.
+[["/widgets/1/literal_set_elsewhere", "field=name"], ["/widgets/1/repeated_literal", ""]].each do |path, query|
+  message = refusal(path, query)
+  raise "#{{path}}: #{{message.inspect}}" unless message.to_s.include?("extract! with dynamic attributes not supported (all targets)")
+end
+puts "ALL OK"
+"##
+        ))
+        .assert_passes();
+}
+
+/// The record of a run-time `extract!` is evaluated once, before the
+/// names: `Widget.find` is not repeated in each reader, and runs even
+/// when the list is empty.
+#[test]
+fn jbuilder_extract_with_run_time_names_evaluates_the_record_once() {
+    let (emitted, _errors) = app().emit(roundhouse::project::BuildTarget::Ruby);
+    let view = std::fs::read_to_string(emitted.join("app/views/widgets/found_record_json.rb")).expect("view");
+    assert_eq!(view.matches("Widget.find(").count(), 1, "{view}");
+    let find = view.find("Widget.find(").unwrap();
+    assert!(find < view.find(".each").expect("the names are looped"), "{view}");
 }
 
 /// A String literal names its key exactly as a Symbol does, and

@@ -1117,16 +1117,18 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
 /// the block writes would be looked up from the model, where the emitted
 /// class cannot follow. So is one whose class does not ingest: it stays
 /// the model's statement, and keeps the errors it had there.
-pub(super) fn model_value_class(statement: &ruby_prism::Node<'_>, owner: &ClassId, file: &str) -> bool {
-    model_value_class_of(statement, owner, file).is_some()
+///
+/// `enclosing` is the statements of the model's body, which a `Struct.new(*KEYS)` reads.
+pub(super) fn model_value_class(statement: &ruby_prism::Node<'_>, enclosing: &[ruby_prism::Node<'_>], owner: &ClassId, file: &str) -> bool {
+    model_value_class_of(statement, enclosing, owner, file).is_some()
 }
 
-/// The class a [`model_value_class`] statement declares.
-fn model_value_class_of(statement: &ruby_prism::Node<'_>, owner: &ClassId, file: &str) -> Option<LibraryClass> {
+/// The classes a [`model_value_class`] statement declares: a struct's base ahead of it.
+fn model_value_class_of(statement: &ruby_prism::Node<'_>, enclosing: &[ruby_prism::Node<'_>], owner: &ClassId, file: &str) -> Option<Vec<LibraryClass>> {
     let write = statement.as_constant_write_node()?;
     let value = write.value();
-    if struct_constant_block(&value) {
-        return struct_constant_class(owner, struct_constant(statement)?, file).ok();
+    if struct_constant_block(statement, enclosing) {
+        return struct_constant_class(owner, struct_constant(statement, enclosing)?, file).ok();
     }
     // `def Other.x` in the block defines on `Other`, which the class cannot carry.
     let block = data_define_block(&value)?;
@@ -1136,7 +1138,7 @@ fn model_value_class_of(statement: &ruby_prism::Node<'_>, owner: &ClassId, file:
     if block.body().map(flatten_statements).unwrap_or_default().iter().any(on_other) {
         return None;
     }
-    data_class(statement, Some(owner), file).ok().flatten()
+    data_class(statement, Some(owner), file).ok().flatten().map(|class| vec![class])
 }
 
 /// The value classes the model `outer`'s body declares
@@ -1158,7 +1160,8 @@ pub fn ingest_model_value_classes(source: &[u8], file: &str, outer: &str) -> Vec
 /// The classes [`model_value_class`] statements of `owner`'s body declare,
 /// in source order.
 fn model_value_classes(owner: &ClassId, class: &ruby_prism::ClassNode<'_>, file: &str) -> Vec<LibraryClass> {
-    class.body().map(flatten_statements).unwrap_or_default().iter().filter_map(|s| model_value_class_of(s, owner, file)).collect()
+    let statements = class.body().map(flatten_statements).unwrap_or_default();
+    statements.iter().filter_map(|s| model_value_class_of(s, &statements, owner, file)).flatten().collect()
 }
 
 /// A file whose only statement is `X = Struct.new(…)` or `A::X = Struct.new(…)`,
@@ -1180,20 +1183,11 @@ fn file_struct_class(root: &ruby_prism::Node<'_>, file: &str) -> IngestResult<Op
 
 fn file_struct_class_named(name: String, spec: StructConstant<'_>, file: &str) -> IngestResult<Option<Vec<LibraryClass>>> {
     let id = ClassId(Symbol::from(name));
-    let mut class = struct_class(
-        id.clone(),
-        &spec.members,
-        spec.keyword_init,
-        crate::dialect::LibraryClassOrigin::StructConstant {
-            members: spec.members.clone(),
-            keyword_init: spec.keyword_init,
-            positional_written: spec.positional_written,
-        },
-    );
+    let (base, mut class) = struct_constant_shell(&id, &spec);
     if spec.body.is_some() {
         class.methods.extend(walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?.methods);
     }
-    Ok(Some(vec![class]))
+    Ok(Some(base.into_iter().chain([class]).collect()))
 }
 
 fn file_struct_write<'pr>(root: &ruby_prism::Node<'pr>) -> Option<(String, StructConstant<'pr>)> {
@@ -1207,7 +1201,7 @@ fn file_struct_write<'pr>(root: &ruby_prism::Node<'pr>) -> Option<(String, Struc
             (static_constant_path(&write.target().as_node())?.join("::"), write.value())
         }
     };
-    Some((name, struct_constant_spec(&value)?))
+    Some((name, struct_constant_spec(&value, &[])?))
 }
 
 /// A file-level `X = Data.define(…)` or `A::X = Data.define(…)`, with
@@ -2647,6 +2641,8 @@ struct StructConstant<'pr> {
     keyword_init: bool,
     /// `keyword_init: false` written out.
     positional_written: bool,
+    /// The block defines `initialize`, whose `super` reaches the generated one: the members then sit on a base class.
+    own_initialize: bool,
     body: Option<ruby_prism::Node<'pr>>,
 }
 
@@ -2654,22 +2650,188 @@ fn struct_constants<'pr>(body: &Option<ruby_prism::Node<'pr>>) -> Vec<StructCons
     let Some(statements) = body.as_ref().and_then(|b| b.as_statements_node()) else {
         return Vec::new();
     };
-    statements.body().iter().filter_map(|stmt| struct_constant(&stmt)).collect()
+    let enclosing: Vec<ruby_prism::Node<'pr>> = statements.body().iter().collect();
+    enclosing.iter().filter_map(|stmt| struct_constant(stmt, &enclosing)).collect()
 }
 
-/// One body statement `X = Struct.new(…)`.
-fn struct_constant<'pr>(stmt: &ruby_prism::Node<'pr>) -> Option<StructConstant<'pr>> {
+/// One body statement `X = Struct.new(…)`, among the `enclosing` body's statements.
+fn struct_constant<'pr>(stmt: &ruby_prism::Node<'pr>, enclosing: &[ruby_prism::Node<'_>]) -> Option<StructConstant<'pr>> {
     let write = stmt.as_constant_write_node()?;
-    let spec = struct_constant_spec(&write.value())?;
-    Some(StructConstant { name: Symbol::from(constant_id_str(&write.name())), ..spec })
+    let spec = struct_constant_spec(&write.value(), enclosing)?;
+    let name = constant_id_str(&write.name()).to_string();
+    // Not when the body names a constant as the base would be (`PairStruct` beside `Pair`): the two would be one class.
+    if spec.own_initialize && declares_constant(enclosing, &format!("{name}Struct")) {
+        return None;
+    }
+    Some(StructConstant { name: Symbol::from(name), ..spec })
 }
 
-fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>) -> Option<StructConstant<'pr>> {
+/// Whether `statements` declare the constant `name` directly: `X = …` in any form, `class X` or `module X`.
+fn declares_constant(statements: &[ruby_prism::Node<'_>], name: &str) -> bool {
+    let mut bindings = ConstantBindings { name, count: 0 };
+    for stmt in statements {
+        ruby_prism::Visit::visit(&mut bindings, stmt);
+    }
+    bindings.count > 0
+        || statements.iter().any(|stmt| {
+            let path = stmt
+                .as_class_node()
+                .and_then(|c| class_name_path(&c))
+                .or_else(|| stmt.as_module_node().and_then(|m| module_name_path(&m)));
+            path.is_some_and(|p| p.last().is_some_and(|last| last == name))
+        })
+}
+
+/// `Struct.new(*KEYS)`: the Symbols `KEYS` holds, when the body the struct is
+/// written in assigns it once, ahead of the struct, a literal Array of Symbols it does not change in place. Ruby's
+/// lexical lookup finds that body's constant before any other, and `Struct.new` reads the list as it runs.
+///
+/// Only a frozen literal (`%i[a b].freeze`), so no other name bound to the
+/// Array can change it in place, and only one the body binds nowhere else:
+/// `KEYS += [:c]`, `KEYS ||= …` or a multiple assignment rebinds it.
+fn splatted_members(name: &str, at: usize, enclosing: &[ruby_prism::Node<'_>]) -> Option<Vec<String>> {
+    let frozen_literal_ahead = enclosing.iter().any(|stmt| {
+        stmt.as_constant_write_node().is_some_and(|w| {
+            constant_id_str(&w.name()) == name
+                && w.value().as_call_node().is_some_and(|c| {
+                    constant_id_str(&c.name()) == "freeze"
+                        && c.arguments().is_none()
+                        && c.block().is_none()
+                        && c.receiver().is_some_and(|r| r.as_array_node().is_some())
+                })
+        }) && stmt.location().end_offset() <= at
+    });
+    if !frozen_literal_ahead {
+        return None;
+    }
+    let mut bindings = ConstantBindings { name, count: 0 };
+    for stmt in enclosing {
+        ruby_prism::Visit::visit(&mut bindings, stmt);
+    }
+    if bindings.count != 1 {
+        return None;
+    }
+    super::define_method_loop::ConstTable::of(&ClassId(Symbol::from("")), enclosing).symbols(name)
+}
+
+/// How many times a body binds the constant `name`, in any form: `X = …`,
+/// `X += …`, `X ||= …`, `X &&= …`, a multiple assignment's `X, Y = …`, and a
+/// path write whose last segment is `name` (`self::X = …`).
+struct ConstantBindings<'n> {
+    name: &'n str,
+    count: usize,
+}
+
+impl ConstantBindings<'_> {
+    fn binding(&mut self, node: &ruby_prism::Node<'_>) {
+        let bare = node
+            .as_constant_write_node()
+            .map(|n| n.name())
+            .or_else(|| node.as_constant_or_write_node().map(|n| n.name()))
+            .or_else(|| node.as_constant_and_write_node().map(|n| n.name()))
+            .or_else(|| node.as_constant_operator_write_node().map(|n| n.name()))
+            .or_else(|| node.as_constant_target_node().map(|n| n.name()));
+        let path = node
+            .as_constant_path_write_node()
+            .map(|n| n.target())
+            .or_else(|| node.as_constant_path_or_write_node().map(|n| n.target()))
+            .or_else(|| node.as_constant_path_and_write_node().map(|n| n.target()))
+            .or_else(|| node.as_constant_path_operator_write_node().map(|n| n.target()))
+            .and_then(|t| t.name())
+            .or_else(|| node.as_constant_path_target_node().and_then(|t| t.name()));
+        if bare.or(path).is_some_and(|n| constant_id_str(&n) == self.name) {
+            self.count += 1;
+        }
+    }
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for ConstantBindings<'_> {
+    fn visit_branch_node_enter(&mut self, node: ruby_prism::Node<'pr>) {
+        self.binding(&node);
+    }
+    fn visit_leaf_node_enter(&mut self, node: ruby_prism::Node<'pr>) {
+        self.binding(&node);
+    }
+}
+
+/// Whether `def`, an `initialize`, passes keywords to `super`: `super(k: v)`,
+/// `super(**opts)` or `super(...)`, or a bare `super` (which forwards every
+/// parameter) when the method takes keywords, `**` or `...`.
+fn initialize_passes_keywords_to_super(def: &ruby_prism::DefNode<'_>) -> bool {
+    if def.receiver().is_some() || constant_id_str(&def.name()) != "initialize" {
+        return false;
+    }
+    let takes_keywords = def.parameters().is_some_and(|p| p.keywords().iter().next().is_some() || p.keyword_rest().is_some());
+    struct Supers {
+        takes_keywords: bool,
+        found: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Supers {
+        fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
+            self.found |= node.arguments().is_some_and(|a| {
+                a.arguments().iter().any(|arg| arg.as_keyword_hash_node().is_some() || arg.as_forwarding_arguments_node().is_some())
+            });
+            ruby_prism::visit_super_node(self, node);
+        }
+        fn visit_forwarding_super_node(&mut self, node: &ruby_prism::ForwardingSuperNode<'pr>) {
+            self.found |= self.takes_keywords;
+            ruby_prism::visit_forwarding_super_node(self, node);
+        }
+        // A nested `def`'s `super` is that method's.
+        fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
+    }
+    let mut supers = Supers { takes_keywords, found: false };
+    if let Some(body) = def.body() {
+        ruby_prism::Visit::visit(&mut supers, &body);
+    }
+    supers.found
+}
+
+/// Whether `body` reads or writes one of `names` as an instance variable (`@a`, `@a = …`, `@a ||= …`).
+fn reaches_ivar(body: &ruby_prism::Node<'_>, names: &[Symbol]) -> bool {
+    struct Ivars<'a> {
+        names: &'a [Symbol],
+        found: bool,
+    }
+    impl Ivars<'_> {
+        fn check(&mut self, node: &ruby_prism::Node<'_>) {
+            let name = node
+                .as_instance_variable_read_node()
+                .map(|n| n.name())
+                .or_else(|| node.as_instance_variable_write_node().map(|n| n.name()))
+                .or_else(|| node.as_instance_variable_operator_write_node().map(|n| n.name()))
+                .or_else(|| node.as_instance_variable_or_write_node().map(|n| n.name()))
+                .or_else(|| node.as_instance_variable_and_write_node().map(|n| n.name()))
+                .or_else(|| node.as_instance_variable_target_node().map(|n| n.name()));
+            if let Some(name) = name {
+                let name = constant_id_str(&name);
+                let bare = name.trim_start_matches('@');
+                self.found |= self.names.iter().any(|n| n.as_str() == bare);
+            }
+        }
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Ivars<'_> {
+        fn visit_branch_node_enter(&mut self, node: ruby_prism::Node<'pr>) {
+            self.check(&node);
+        }
+        fn visit_leaf_node_enter(&mut self, node: ruby_prism::Node<'pr>) {
+            self.check(&node);
+        }
+    }
+    let mut ivars = Ivars { names, found: false };
+    ruby_prism::Visit::visit(&mut ivars, body);
+    ivars.found
+}
+
+/// `X = Struct.new(…) [do … end]`, the struct this ingest reads as a class; `enclosing` is the statements of the body
+/// it is written in, which a `*KEYS` member list reads.
+fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>, enclosing: &[ruby_prism::Node<'_>]) -> Option<StructConstant<'pr>> {
     let call = value.as_call_node()?;
     if call.name().as_slice() != b"new" || constant_path_of(&call.receiver()?)? != vec!["Struct".to_string()] {
         return None;
     }
-    let mut members = Vec::new();
+    let mut written: Vec<String> = Vec::new();
+    let mut splatted = false;
     let mut keyword_init = false;
     let mut positional_written = false;
     for arg in call.arguments()?.arguments().iter() {
@@ -2687,12 +2849,21 @@ fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>) -> Option<StructCons
             positional_written = !keyword_init;
             continue;
         }
-        let member = symbol_value(&arg)?;
+        if let Some(splat) = arg.as_splat_node() {
+            let read = splat.expression()?.as_constant_read_node()?;
+            written.extend(splatted_members(&constant_id_str(&read.name()), value.location().start_offset(), enclosing)?);
+            splatted = true;
+            continue;
+        }
+        written.push(symbol_value(&arg)?);
+    }
+    let mut members = Vec::new();
+    for member in written {
         // A trailing `?` / `!` is held under another name (`struct_slot`); any other character is no method's name.
         let stem = member.strip_suffix(['?', '!']).unwrap_or(&member);
         if !stem.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
             || !stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            || crate::emit::ruby::expr::is_ruby_keyword(stem)
+            || crate::ruby_core::is_keyword(stem)
         {
             return None;
         }
@@ -2711,6 +2882,7 @@ fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>) -> Option<StructCons
     if members.is_empty() {
         return None;
     }
+    let mut own_initialize = false;
     let body = match call.block() {
         None => None,
         Some(block) => {
@@ -2733,12 +2905,32 @@ fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>) -> Option<StructCons
                 }) {
                     return None;
                 }
-                // Not an `initialize` of its own: in Ruby the generated one is
-                // the anonymous Struct parent's, which its `super` reaches. Here
-                // both would sit in one class, and that `super` would miss.
-                if statements.body().iter().any(|stmt| {
+                // An `initialize` of its own: in Ruby the generated one is the
+                // anonymous Struct parent's, which its `super` reaches. In one
+                // class that `super` would miss, so the members go on a base
+                // class of their own (`struct_constant_shell`), as for a
+                // `class X < Struct.new(…)`.
+                own_initialize = statements.body().iter().any(|stmt| {
                     stmt.as_def_node().is_some_and(|def| def.receiver().is_none() && constant_id_str(&def.name()) == "initialize")
-                }) {
+                });
+                // Not one whose block also reaches `@a` for a member `a`: a Struct
+                // member is no instance variable in Ruby, and the generated class
+                // holds it in one, so the two would share storage. Checked for
+                // the shapes read here and nowhere before, a splatted member
+                // list and a block's own `initialize`.
+                let slots: Vec<Symbol> = members.iter().map(struct_slot).collect();
+                if (own_initialize || splatted) && body.as_ref().is_some_and(|b| reaches_ivar(b, &slots)) {
+                    return None;
+                }
+                // Nor one whose `initialize` passes keywords to `super` when
+                // `keyword_init:` is omitted: Ruby 3.2 binds them to members by
+                // name, where the base's positional constructor would take them
+                // as one Hash. Written `false`, Ruby passes that Hash too.
+                if own_initialize
+                    && !keyword_init
+                    && !positional_written
+                    && statements.body().iter().any(|stmt| stmt.as_def_node().is_some_and(|def| initialize_passes_keywords_to_super(&def)))
+                {
                     return None;
                 }
             } else if body.is_some() {
@@ -2747,7 +2939,7 @@ fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>) -> Option<StructCons
             body
         }
     };
-    Some(StructConstant { name: Symbol::from(""), members, keyword_init, positional_written, body })
+    Some(StructConstant { name: Symbol::from(""), members, keyword_init, positional_written, own_initialize, body })
 }
 
 fn struct_block_declaration(stmt: &ruby_prism::Node<'_>) -> bool {
@@ -2761,7 +2953,7 @@ fn struct_block_declaration(stmt: &ruby_prism::Node<'_>) -> bool {
     struct_block_marker(stmt)
         || struct_block_literal_definer_loop(stmt)
         // Another `Y = Struct.new(…)`: the block keeps its lexical scope, so Y is the enclosing scope's constant.
-        || struct_constant(stmt).is_some()
+        || struct_constant(stmt, &[]).is_some()
         || stmt.as_call_node().is_some_and(|call| {
             call.receiver().is_none()
                 && call.block().is_none()
@@ -2802,8 +2994,10 @@ fn struct_block_marker(stmt: &ruby_prism::Node<'_>) -> bool {
 }
 
 /// `X = Struct.new(…) do … end` whose block this ingest reads as the class's body: the walk of the enclosing body leaves it to that class.
-pub(super) fn struct_constant_block(value: &ruby_prism::Node<'_>) -> bool {
-    value.as_call_node().is_some_and(|c| c.block().is_some()) && struct_constant_spec(value).is_some_and(|s| s.body.is_some())
+/// `statement` is the `X = Struct.new(…)` itself and `enclosing` the statements of the body it is written in.
+pub(super) fn struct_constant_block(statement: &ruby_prism::Node<'_>, enclosing: &[ruby_prism::Node<'_>]) -> bool {
+    statement.as_constant_write_node().is_some_and(|w| w.value().as_call_node().is_some_and(|c| c.block().is_some()))
+        && struct_constant(statement, enclosing).is_some_and(|s| s.body.is_some())
 }
 
 /// The classes `owner`'s body defines through `X = Struct.new(…)`, with
@@ -2818,25 +3012,60 @@ fn struct_constant_classes(
         let name = spec.name.clone();
         // A block's `Y = Struct.new(…)` is `owner`'s constant too: the block keeps the class body's lexical scope.
         let nested = struct_constant_classes(owner, &spec.body, file)?;
-        out.push((name, struct_constant_class(owner, spec, file)?));
+        // A base ahead of the class it serves (`struct_constant_shell`).
+        out.extend(struct_constant_class(owner, spec, file)?.into_iter().map(|class| (name.clone(), class)));
         out.extend(nested);
     }
     Ok(out)
 }
 
-/// The class `owner`'s body defines through one `X = Struct.new(…)`.
-fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) -> IngestResult<LibraryClass> {
-    let id = ClassId(Symbol::from(format!("{}::{}", owner.0.as_str(), spec.name.as_str())));
-    let mut class = struct_class(
-        id.clone(),
-        &spec.members,
-        spec.keyword_init,
-        crate::dialect::LibraryClassOrigin::StructConstant {
-            members: spec.members.clone(),
-            keyword_init: spec.keyword_init,
-            positional_written: spec.positional_written,
-        },
+/// The class a `X = Struct.new(…)` named `id` defines, without its block's
+/// methods, and the base its members sit on when the block defines its own
+/// `initialize`. Ruby's class is a subclass of an anonymous Struct class
+/// that holds the members and the generated constructor, which the
+/// block's `initialize` reaches through `super`; the base stands for that
+/// class, named as a `class X < Struct.new(…)` superclass's is
+/// (`struct_base_id`). The class then has no origin of its own: like that
+/// subclass, its `initialize` decides what `new` takes.
+fn struct_constant_shell(id: &ClassId, spec: &StructConstant<'_>) -> (Option<LibraryClass>, LibraryClass) {
+    let origin = crate::dialect::LibraryClassOrigin::StructConstant {
+        members: spec.members.clone(),
+        keyword_init: spec.keyword_init,
+        positional_written: spec.positional_written,
+    };
+    if !spec.own_initialize {
+        return (None, struct_class(id.clone(), &spec.members, spec.keyword_init, origin));
+    }
+    // The readers and writers stay on the class, as Ruby defines them there,
+    // ahead of a module the block includes; only the generated `initialize`,
+    // which Ruby's `super` finds on `Struct`, goes on the base.
+    let mut class = struct_class(id.clone(), &spec.members, spec.keyword_init, origin);
+    let base_id = struct_base_id(id);
+    let mut constructor: Vec<MethodDef> = Vec::new();
+    class.methods.retain(|m| {
+        let generated = m.name.as_str() == "initialize" && m.receiver == MethodReceiver::Instance;
+        if generated {
+            let mut m = m.clone();
+            m.enclosing_class = Some(base_id.0.clone());
+            constructor.push(m);
+        }
+        !generated
+    });
+    let base = struct_library_class(
+        base_id,
+        constructor,
+        crate::dialect::LibraryClassOrigin::StructSuperclass { owner: id.0.clone(), members: spec.members.clone() },
     );
+    class.origin = None;
+    class.parent = Some(base.name.clone());
+    (Some(base), class)
+}
+
+/// The class `owner`'s body defines through one `X = Struct.new(…)`, after
+/// the base it needs (`struct_constant_shell`).
+fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) -> IngestResult<Vec<LibraryClass>> {
+    let id = ClassId(Symbol::from(format!("{}::{}", owner.0.as_str(), spec.name.as_str())));
+    let (base, mut class) = struct_constant_shell(&id, &spec);
     if spec.body.is_some() {
         let body = walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?;
         class.methods.extend(body.methods);
@@ -2854,7 +3083,7 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
         class.unknown_calls.extend(body.unknown_calls);
         class.class_ivar_initializers.extend(body.class_initializers);
     }
-    Ok(class)
+    Ok(base.into_iter().chain([class]).collect())
 }
 
 /// Same as `library_class_from_node` but for module-as-namespace
@@ -6441,13 +6670,14 @@ pub(super) fn ingest_library_method_with_keywords(
                 .iter()
                 .any(|kw| kw.as_required_keyword_parameter_node().is_some())
             // A keyword named after a Ruby reserved word (`next: nil`)
-            // cannot be flattened: `def f(next = nil)` does not parse,
-            // while `def f(next: nil)` does.
+            // cannot be flattened: such a parameter is only legal as a
+            // keyword — `def f(next = nil)` does not parse, while
+            // `def f(next: nil)` does.
             || pn.keywords().iter().any(|kw| {
                 let Some(okp) = kw.as_optional_keyword_parameter_node() else { return false };
                 let name = okp.name();
                 std::str::from_utf8(name.as_slice())
-                    .is_ok_and(|s| is_ruby_reserved_word(s.trim_end_matches(':')))
+                    .is_ok_and(|s| crate::ruby_core::is_keyword(s.trim_end_matches(':')))
             });
         for kw in pn.keywords().iter() {
             if let Some(rkp) = kw.as_required_keyword_parameter_node() {
@@ -8751,9 +8981,10 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         let _constants = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::of(&id, &flatten_statements(module.body().unwrap())));
         let mut items: Vec<ModelBodyItem> = Vec::new();
         let mut enums: Vec<ConcernEnumDecl> = Vec::new();
+        // `self.extend ActiveSupport::Concern` is the same `extend` on the module.
         let is_concern = flatten_statements(module.body().unwrap()).iter().any(|stmt| {
             stmt.as_call_node().is_some_and(|call| {
-                call.receiver().is_none()
+                call.receiver().is_none_or(|r| r.as_self_node().is_some())
                     && call.block().is_none()
                     && constant_id_str(&call.name()) == "extend"
                     && call.arguments().is_some_and(|args| {
@@ -9286,19 +9517,6 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
         synthesized.append(&mut lc.methods);
         lc.methods = synthesized;
     }
-}
-
-/// Ruby reserved words: a parameter with one of these names is only
-/// legal as a keyword (`next: nil`), never as a positional.
-fn is_ruby_reserved_word(m: &str) -> bool {
-    matches!(
-        m,
-        "__ENCODING__" | "__LINE__" | "__FILE__" | "BEGIN" | "END" | "alias" | "and" | "begin"
-            | "break" | "case" | "class" | "def" | "defined?" | "do" | "else" | "elsif" | "end"
-            | "ensure" | "false" | "for" | "if" | "in" | "module" | "next" | "nil" | "not" | "or"
-            | "redo" | "rescue" | "retry" | "return" | "self" | "super" | "then" | "true" | "undef"
-            | "unless" | "until" | "when" | "while" | "yield"
-    )
 }
 
 /// `NAME = value unless defined?(NAME)`, no `else`: the write.

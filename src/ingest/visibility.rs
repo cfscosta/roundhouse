@@ -506,10 +506,11 @@ impl Visibility {
             {
                 defaults.extend(visibility.defaults);
             }
-            for statement in flatten_statements(body) {
+            let statements = flatten_statements(body);
+            for statement in &statements {
                 // `X = Struct.new(…) do … end`: the block is that class's body, with defaults of its own.
                 if let Some(cw) = statement.as_constant_write_node()
-                    && (super::library_class::struct_constant_block(&cw.value())
+                    && (super::library_class::struct_constant_block(statement, &statements)
                         || super::data_factory::declaration(&statement).is_some())
                 {
                     let block_body = cw.value().as_call_node().and_then(|c| c.block()).and_then(|b| b.as_block_node()).and_then(|b| b.body());
@@ -1105,7 +1106,8 @@ impl Visibility {
         // class must not privatize def self.x or leak into class_methods.
         let mut default = MethodVisibility::Public;
         let mut module_function = false;
-        for statement in flatten_statements(body) {
+        let statements = flatten_statements(body);
+        for statement in &statements {
             STATEMENT.set(Some((statement.location().start_offset(), statement.location().end_offset())));
             let offset = statement.location().start_offset();
             self.defaults.insert(offset, default);
@@ -1284,9 +1286,9 @@ impl Visibility {
                 // `X = Data.define(:a) do def … end` defines X's methods,
                 // not this body's; `library_class::data_block_classes`
                 // gives them a class of their own.
-                if node.as_constant_write_node().is_some_and(|cw| {
-                    super::library_class::data_define_block(&cw.value()).is_some() || super::library_class::struct_constant_block(&cw.value())
-                }) {
+                if node.as_constant_write_node().is_some_and(|cw| super::library_class::data_define_block(&cw.value()).is_some())
+                    || super::library_class::struct_constant_block(node, &statements)
+                {
                     continue;
                 }
                 // A `def` is handled above. Anything else — an `if` that
