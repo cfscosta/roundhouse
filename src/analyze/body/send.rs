@@ -671,6 +671,25 @@ impl<'a> BodyTyper<'a> {
             }
             return new_ctx;
         }
+        // The sidekiq-bulk gem's `Worker.push_bulk(items) { |item| … }` yields each of `items`, as `items.each` would
+        // (`lower::sidekiq_native` folds it to that loop).
+        if class_object_receiver
+            && method.as_str() == "push_bulk"
+            && let Some(Ty::Class { id, .. }) = recv_ty
+            && self.classes().get(id).is_some_and(|c| c.class_methods.contains_key(&Symbol::from("perform_async")))
+            && !self.source_class_side(id, method)
+            && let (Some(name), Some(items)) = (params.first(), args.first())
+            // Not a Hash's: its one block parameter is the whole pair, where `each`'s first parameter is the key.
+            && matches!(items.ty, Some(Ty::Array { .. }))
+            && let Some(item) = items
+                .ty
+                .as_ref()
+                .and_then(|t| self.block_params_for(Some(t), &Symbol::from("each"), false))
+                .and_then(|v| v.into_iter().next())
+        {
+            new_ctx.local_bindings.insert(name.clone(), item);
+            return new_ctx;
+        }
         // Untyped receiver: bind every block param to `Untyped` (the
         // gradual choice extends to the destructured params). Without
         // this, `untyped_hash.each { |k, v| ... }` would give k=Untyped
@@ -1374,7 +1393,7 @@ impl<'a> BodyTyper<'a> {
     }
 
     /// Whether source defines `method` on `of`'s instances (own, included or inherited), harvested or not.
-    fn declares_instance_method(&self, of: &ClassId, method: &Symbol) -> bool {
+    pub(super) fn declares_instance_method(&self, of: &ClassId, method: &Symbol) -> bool {
         let mut stack = vec![of];
         let mut seen = crate::det::HashSet::default();
         while let Some(id) = stack.pop() {
@@ -2027,6 +2046,27 @@ impl<'a> BodyTyper<'a> {
         }
         if method.as_str() == "transaction"
             && matches!(recv_ty, Some(Ty::Class { .. }))
+        {
+            if let Some(ret) = block_ret {
+                if !matches!(ret, Ty::Var { .. }) {
+                    return ret.clone();
+                }
+            }
+        }
+        // `record.with_lock { ... }` (`ActiveRecord::Locking::Pessimistic`)
+        // runs `transaction { lock!; yield }` and answers the block's value.
+        // Adopt the informative block type on model instances (mirroring
+        // `transaction`) when the model uses the cataloged `Untyped` entry.
+        if method.as_str() == "with_lock"
+            && instance_receiver
+            && self.is_model_class(recv_ty)
+            && matches!(
+                recv_ty.and_then(|t| match t {
+                    Ty::Class { id, .. } => self.classes().get(id).and_then(|c| c.instance_methods.get(method)),
+                    _ => None,
+                }),
+                None | Some(Ty::Untyped)
+            )
         {
             if let Some(ret) = block_ret {
                 if !matches!(ret, Ty::Var { .. }) {
@@ -4295,6 +4335,15 @@ pub(super) fn record_method(
         }
         "length" | "size" | "count" => Ty::Int,
         "empty?" | "any?" => Ty::Bool,
+        "key?" | "has_key?" | "include?" | "member?" if args.len() == 1 => Ty::Bool,
+        "to_h" if args.is_empty() => Ty::Hash {
+            key: std::sync::Arc::new(Ty::Str),
+            value: std::sync::Arc::new(if row.fields.is_empty() {
+                Ty::Untyped
+            } else {
+                union_many(row.fields.values().cloned().collect())
+            }),
+        },
         "keys" => Ty::Array { elem: std::sync::Arc::new(Ty::Sym) },
         _ => unknown(),
     }
