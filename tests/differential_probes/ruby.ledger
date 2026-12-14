@@ -22,7 +22,6 @@ refused	i:super-inline(i)#tail
 refused	i:super-inline(i)#to_s+
 refused	i:super-inline(i)#unless-cond
 refused	i:super-inline(i)#||=
-dropped	i:yield-self(i)#block
 panic	s:Time.to_fs(:epoch)(i)#and
 panic	s:Time.to_fs(:epoch)(i)#block
 panic	s:Time.to_fs(:epoch)(i)#case
