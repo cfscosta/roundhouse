@@ -918,6 +918,13 @@ module ActionCable
       assert_broadcasts(stream, 0, &block)
     end
 
+    # Rails' `broadcasts(stream)`: every message published to `stream` so
+    # far in this test (the log starts each test empty, as Rails' test
+    # adapter does), each as the text it went out as.
+    def broadcasts(stream)
+      Broadcasts.log.select { |entry| entry[:stream] == stream }.map { |entry| (entry[:payload] || entry[:html]).to_s }
+    end
+
     # `assert_broadcast_on stream, data`: some broadcast to `stream` —
     # during the block, or so far in this test without one — carries
     # `data`. Compared as Rails compares it, after a JSON round trip:
@@ -2226,6 +2233,23 @@ module ActionCable
         name = stream.to_s
         if !subscription.streams.include?(name)
           raise "Stream #{name} has not been started"
+        end
+        nil
+      end
+
+      def assert_has_no_stream(stream)
+        name = stream.to_s
+        if subscription.streams.include?(name)
+          raise "Stream #{name} has been started"
+        end
+        nil
+      end
+
+      # Rails' `assert_no_streams`: the subscription started none.
+      def assert_no_streams
+        count = subscription.streams.length
+        if count > 0
+          raise "No streams started was expected, but #{count} found"
         end
         nil
       end

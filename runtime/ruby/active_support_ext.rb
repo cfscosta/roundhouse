@@ -1761,6 +1761,7 @@ module ActiveSupport
     new_hour = hour.nil? ? time.hour : hour
     new_min = min.nil? ? (hour.nil? ? time.min : 0) : min
     new_sec = sec.nil? ? (hour.nil? && min.nil? ? time.sec : 0) : sec
+    raise ArgumentError, "Can't change both :nsec and :usec at the same time" unless nsec.nil? || usec.nil?
     new_nsec = time.nsec
     new_nsec = 0 unless hour.nil? && min.nil? && sec.nil?
     new_nsec = usec * 1000 unless usec.nil?

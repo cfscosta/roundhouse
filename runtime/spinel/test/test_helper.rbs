@@ -86,6 +86,7 @@ module ActionCable
     def capture_broadcasts_on: (String stream) { () -> void } -> Array[Hash[Symbol, untyped]]
     def assert_broadcasts: (String stream, Integer count) { () -> void } -> void
     def assert_no_broadcasts: (String stream) { () -> void } -> void
+    def broadcasts: (String stream) -> Array[String]
     def assert_broadcast_on: (String stream, untyped data) ?{ () -> void } -> void
   end
 end
@@ -315,6 +316,8 @@ module ActionCable
       def subscription: () -> ActionCable::Channel::Base
       def unsubscribe: () -> void
       def assert_has_stream: (untyped stream) -> void
+      def assert_has_no_stream: (untyped stream) -> void
+      def assert_no_streams: () -> void
     end
   end
 

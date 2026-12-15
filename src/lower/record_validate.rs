@@ -26,6 +26,7 @@ pub(crate) fn apply_record_validate_lowering(app: &mut App) {
 
 fn walk(e: &mut Expr, models: &crate::det::HashSet<crate::ident::ClassId>) {
     e.node.for_each_child_mut(&mut |child| walk(child, models));
+    let mut renamed = false;
     if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &mut *e.node {
         if method.as_str() == "validate"
             && args.is_empty()
@@ -33,6 +34,11 @@ fn walk(e: &mut Expr, models: &crate::det::HashSet<crate::ident::ClassId>) {
             && matches!(&recv.ty, Some(crate::ty::Ty::Class { id, .. }) if models.contains(id))
         {
             *method = Symbol::from("valid?");
+            renamed = true;
         }
+    }
+    // `valid?`'s answer, which analysis could not give `validate`.
+    if renamed {
+        e.ty = Some(crate::ty::Ty::Bool);
     }
 }

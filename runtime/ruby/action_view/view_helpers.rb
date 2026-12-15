@@ -1559,35 +1559,29 @@ module ActionView
     # pairs by name. Two levels (a Hash or Array value of scalars), the
     # forms written in the corpus.
     def self.button_to_params(params)
-      names = [""].drop(1)
-      values = [""].drop(1)
-      present = [true].drop(1)
+      # Each input behind its name and a NUL, so sorting the strings
+      # sorts by name (a Range, a `sort_by` block and a `while` are not
+      # every target's).
+      entries = [""].drop(1)
       params.each do |key, value|
         if value.is_a?(Hash)
           value.each do |inner_key, inner|
-            names << "#{key}[#{inner_key}]"
-            values << inner.to_s
-            present << !inner.nil?
+            entries << button_to_param_entry("#{key}[#{inner_key}]", inner)
           end
         elsif value.is_a?(Array)
           value.each do |inner|
-            names << "#{key}[]"
-            values << inner.to_s
-            present << !inner.nil?
+            entries << button_to_param_entry("#{key}[]", inner)
           end
         else
-          names << key.to_s
-          values << value.to_s
-          present << !value.nil?
+          entries << button_to_param_entry(key.to_s, value)
         end
       end
-      order = (0...names.length).sort_by { |i| names[i] }
-      out = +""
-      order.each do |i|
-        value_attr = present[i] ? %( value="#{html_escape(values[i])}") : ""
-        out << %(<input type="hidden" name="#{html_escape(names[i])}"#{value_attr}#{hidden_autocomplete_attr}>)
-      end
-      out
+      entries.sort.map { |entry| entry.split("\u0000", 2).last.to_s }.join
+    end
+
+    def self.button_to_param_entry(name, value)
+      value_attr = value.nil? ? "" : %( value="#{html_escape(value.to_s)}")
+      "#{name}\u0000<input type=\"hidden\" name=\"#{html_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
     end
 
     def self.csrf_token_hidden_input_for(action, method)
