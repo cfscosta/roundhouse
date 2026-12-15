@@ -2028,10 +2028,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         // whether a test request answers a mapped exception with its status
         // (the harness's `run_controller`) or raises it into the test.
         if let Ok(test_env) = vfs.read(&dir.join("config/environments/test.rb"))
-            && let Some(mode) = extract_show_exceptions(&test_env, &dir.join("config/environments/test.rb").display().to_string())
-            && let Ok(mut synth) = crate::runtime_src::parse_methods(&format!(
-                "def config_test_show_exceptions\n  {mode:?}\nend\n"
-            ))
+            && let Some(method) = show_exceptions_method(&test_env, &dir.join("config/environments/test.rb").display().to_string())
+            && let Ok(mut synth) = crate::runtime_src::parse_methods(&method)
         {
             methods.append(&mut synth);
         }
@@ -17947,28 +17945,18 @@ fn wrap_parameters_format_includes_json(rest: &str) -> bool {
         .any(|tok| tok == ":json" || tok == "json")
 }
 
-/// `config.action_dispatch.show_exceptions = …` as Rails reads it: a Symbol
-/// names the mode, `true` is `:all` and `false` is `:none` (the pre-7.1
-/// booleans). Every assignment counts, in order, with its control flow: one
-/// under a condition, or of any other value, leaves the setting to the
-/// runtime's default (Rails' own, "all") rather than guess which runs.
-pub(super) fn extract_show_exceptions(source: &[u8], file: &str) -> Option<&'static str> {
-    let mut found = None;
-    for assignment in conditional_config_assignments(source, file, true) {
-        if assignment.path != ["action_dispatch", "show_exceptions"] {
-            continue;
-        }
-        if assignment.condition.is_some() {
-            return None;
-        }
-        found = Some(match assignment.value.trim() {
-            ":all" | "true" => "all",
-            ":rescuable" => "rescuable",
-            ":none" | "false" => "none",
-            _ => return None,
-        });
-    }
-    found
+/// `config.action_dispatch.show_exceptions` as the test environment's file
+/// sets it: the reader runs that file's assignments of the setting, under the
+/// conditions written and with the locals they read, from Rails' default
+/// (`:all`), then names the mode: a Symbol names it, `true` is `:all` and
+/// `false` is `:none` (the pre-7.1 booleans). None when the file assigns it
+/// nowhere, which leaves the runtime's default.
+pub(super) fn show_exceptions_method(source: &[u8], file: &str) -> Option<String> {
+    let wanted = ["action_dispatch".to_string(), "show_exceptions".to_string()];
+    let program = setting_program(source, file, &wanted)?;
+    Some(format!(
+        "def config_test_show_exceptions\n__value = :all\n{program}case __value\nwhen :none, false then \"none\"\nwhen :rescuable then \"rescuable\"\nelse \"all\"\nend\nend\n"
+    ))
 }
 
 pub(super) fn extract_config_time_zone(source: &[u8]) -> Option<String> {
@@ -19590,23 +19578,27 @@ mod route_glob_tests {
 
 #[cfg(test)]
 mod show_exceptions_tests {
-    use super::extract_show_exceptions;
+    use super::show_exceptions_method;
 
-    fn read(body: &str) -> Option<&'static str> {
-        extract_show_exceptions(format!("Rails.application.configure do\n{body}end\n").as_bytes(), "config/environments/test.rb")
+    fn read(body: &str) -> Option<String> {
+        show_exceptions_method(format!("Rails.application.configure do\n{body}end\n").as_bytes(), "config/environments/test.rb")
     }
 
     #[test]
-    fn the_last_plain_assignment_names_the_mode() {
-        assert_eq!(read("  config.action_dispatch.show_exceptions = :rescuable\n"), Some("rescuable"));
-        assert_eq!(read("  config.action_dispatch.show_exceptions = false\n"), Some("none"));
-        assert_eq!(read("  config.action_dispatch.show_exceptions = :none\n  config.action_dispatch.show_exceptions = :all\n"), Some("all"));
+    fn the_reader_runs_the_assignments_in_order_from_rails_default() {
+        let method = read("  config.action_dispatch.show_exceptions = :none\n  config.action_dispatch.show_exceptions = :rescuable\n").unwrap();
+        let start = method.find("__value = :all").unwrap();
+        let none = method.find("__value = (:none)").unwrap();
+        let rescuable = method.find("__value = (:rescuable)").unwrap();
+        assert!(start < none && none < rescuable, "{method}");
         assert_eq!(read("  config.cache_classes = false\n"), None);
     }
 
     #[test]
-    fn a_conditional_or_unread_value_leaves_the_default() {
-        assert_eq!(read("  config.action_dispatch.show_exceptions = :rescuable\n  if false\n    config.action_dispatch.show_exceptions = :none\n  end\n"), None);
-        assert_eq!(read("  config.action_dispatch.show_exceptions = :none\n  mode = :rescuable\n  config.action_dispatch.show_exceptions = mode\n"), None);
+    fn a_conditional_assignment_keeps_its_condition() {
+        let method = read("  config.action_dispatch.show_exceptions = :none\n  if ENV[\"RESCUE\"]\n    config.action_dispatch.show_exceptions = :rescuable\n  end\n").unwrap();
+        assert!(method.contains("ENV[\"RESCUE\"]"), "{method}");
+        let method = read("  mode = :rescuable\n  config.action_dispatch.show_exceptions = mode\n").unwrap();
+        assert!(method.contains("mode = :rescuable"), "{method}");
     }
 }

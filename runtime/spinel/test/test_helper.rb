@@ -544,7 +544,7 @@ module Dom
     else
       # A compound of attribute predicates alone (`[data-controller=
       # countdown]`) anchors on its first one's NAME, which sits mid-tag
-      # as a class does: not the predicate, whose operator (`src*=edge`)
+      # as a class does, after whatever whitespace: not the predicate, whose operator (`src*=edge`)
       # or unescaped value (`change->form#submit`) the markup never
       # spells. The walk back to `<` recovers the tag and every part,
       # value included, is checked there.
@@ -556,7 +556,7 @@ module Dom
         at = first.index(op)
         cut = at if !at.nil? && at < cut
       end
-      " " + first[0, cut].to_s
+      first[0, cut].to_s
     end
   end
 

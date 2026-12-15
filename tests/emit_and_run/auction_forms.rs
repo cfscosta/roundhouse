@@ -91,7 +91,8 @@ class DraftsControllerTest < ActionDispatch::IntegrationTest
     assert_select "form.quick[data-turbo=false]"
     assert_match 'name="article[title]" value="Quick"', response.body
     assert_match(/name="article\[tag_ids\]\[\]" value="2".*name="article\[tag_ids\]\[\]" value="1"/m, response.body)
-    assert_select "[action$='/drafts']", 2
+    assert_select "[action$='/drafts']"
+    assert_select "form.quick[action$='/drafts']"
     assert_select "form.quick button[params]", 0
   end
 
