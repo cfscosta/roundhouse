@@ -2028,7 +2028,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         // whether a test request answers a mapped exception with its status
         // (the harness's `run_controller`) or raises it into the test.
         if let Ok(test_env) = vfs.read(&dir.join("config/environments/test.rb"))
-            && let Some(mode) = extract_show_exceptions(&test_env)
+            && let Some(mode) = extract_show_exceptions(&test_env, &dir.join("config/environments/test.rb").display().to_string())
             && let Ok(mut synth) = crate::runtime_src::parse_methods(&format!(
                 "def config_test_show_exceptions\n  {mode:?}\nend\n"
             ))
@@ -17949,22 +17949,24 @@ fn wrap_parameters_format_includes_json(rest: &str) -> bool {
 
 /// `config.action_dispatch.show_exceptions = …` as Rails reads it: a Symbol
 /// names the mode, `true` is `:all` and `false` is `:none` (the pre-7.1
-/// booleans). The last uncommented assignment wins; anything else is left
-/// to the runtime default.
-pub(super) fn extract_show_exceptions(source: &[u8]) -> Option<&'static str> {
-    let source = String::from_utf8_lossy(source);
+/// booleans). Every assignment counts, in order, with its control flow: one
+/// under a condition, or of any other value, leaves the setting to the
+/// runtime's default (Rails' own, "all") rather than guess which runs.
+pub(super) fn extract_show_exceptions(source: &[u8], file: &str) -> Option<&'static str> {
     let mut found = None;
-    for line in source.lines() {
-        let t = line.trim_start();
-        let Some(rest) = t.strip_prefix("config.action_dispatch.show_exceptions") else { continue };
-        let Some(rest) = rest.trim_start().strip_prefix('=') else { continue };
-        let value = rest.split('#').next().unwrap_or("").trim();
-        found = match value {
-            ":all" | "true" => Some("all"),
-            ":rescuable" => Some("rescuable"),
-            ":none" | "false" => Some("none"),
-            _ => found,
-        };
+    for assignment in conditional_config_assignments(source, file, true) {
+        if assignment.path != ["action_dispatch", "show_exceptions"] {
+            continue;
+        }
+        if assignment.condition.is_some() {
+            return None;
+        }
+        found = Some(match assignment.value.trim() {
+            ":all" | "true" => "all",
+            ":rescuable" => "rescuable",
+            ":none" | "false" => "none",
+            _ => return None,
+        });
     }
     found
 }
@@ -19583,5 +19585,28 @@ mod route_glob_tests {
         assert_eq!(rel("config/extra/linked/*.rb"), ["config/extra/linked/c.rb"]);
         assert_eq!(rel(&format!("{}/config/extra/*.rb", app.display())), ["config/extra/a.rb"]);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod show_exceptions_tests {
+    use super::extract_show_exceptions;
+
+    fn read(body: &str) -> Option<&'static str> {
+        extract_show_exceptions(format!("Rails.application.configure do\n{body}end\n").as_bytes(), "config/environments/test.rb")
+    }
+
+    #[test]
+    fn the_last_plain_assignment_names_the_mode() {
+        assert_eq!(read("  config.action_dispatch.show_exceptions = :rescuable\n"), Some("rescuable"));
+        assert_eq!(read("  config.action_dispatch.show_exceptions = false\n"), Some("none"));
+        assert_eq!(read("  config.action_dispatch.show_exceptions = :none\n  config.action_dispatch.show_exceptions = :all\n"), Some("all"));
+        assert_eq!(read("  config.cache_classes = false\n"), None);
+    }
+
+    #[test]
+    fn a_conditional_or_unread_value_leaves_the_default() {
+        assert_eq!(read("  config.action_dispatch.show_exceptions = :rescuable\n  if false\n    config.action_dispatch.show_exceptions = :none\n  end\n"), None);
+        assert_eq!(read("  config.action_dispatch.show_exceptions = :none\n  mode = :rescuable\n  config.action_dispatch.show_exceptions = mode\n"), None);
     }
 }

@@ -1560,9 +1560,10 @@ module ActionView
     # or Array value, and an Array inside that Hash), the forms written in
     # the corpus; a deeper value is written as its string.
     def self.button_to_params(params)
-      # Each input behind its name and a NUL, so sorting the strings
-      # sorts by name (a Range, a `sort_by` block and a `while` are not
-      # every target's).
+      # Each input behind its name and its position, NUL-separated, so
+      # sorting the strings sorts by name and keeps an Array's elements in
+      # their order (a Range, a `sort_by` block and a `while` are not every
+      # target's).
       entries = [""].drop(1)
       return "" if params.nil?
       params.each do |key, value|
@@ -1570,26 +1571,26 @@ module ActionView
           value.each do |inner_key, inner|
             if inner.is_a?(Array)
               inner.each do |element|
-                entries << button_to_param_entry("#{key}[#{inner_key}][]", element)
+                entries << button_to_param_entry("#{key}[#{inner_key}][]", entries.length, element)
               end
             else
-              entries << button_to_param_entry("#{key}[#{inner_key}]", inner)
+              entries << button_to_param_entry("#{key}[#{inner_key}]", entries.length, inner)
             end
           end
         elsif value.is_a?(Array)
           value.each do |inner|
-            entries << button_to_param_entry("#{key}[]", inner)
+            entries << button_to_param_entry("#{key}[]", entries.length, inner)
           end
         else
-          entries << button_to_param_entry(key.to_s, value)
+          entries << button_to_param_entry(key.to_s, entries.length, value)
         end
       end
-      entries.sort.map { |entry| entry.split("\u0000", 2).last.to_s }.join
+      entries.sort.map { |entry| entry.split("\u0000", 3).last.to_s }.join
     end
 
-    def self.button_to_param_entry(name, value)
+    def self.button_to_param_entry(name, position, value)
       value_attr = value.nil? ? "" : %( value="#{html_escape(value.to_s)}")
-      "#{name}\u0000<input type=\"hidden\" name=\"#{html_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
+      "#{name}\u0000#{position.to_s.rjust(9, "0")}\u0000<input type=\"hidden\" name=\"#{html_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
     end
 
     def self.csrf_token_hidden_input_for(action, method)

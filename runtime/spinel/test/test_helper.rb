@@ -543,11 +543,20 @@ module Dom
       classes[0]
     else
       # A compound of attribute predicates alone (`[data-controller=
-      # countdown]`) anchors on its first, which sits mid-tag as a class
-      # does; the walk back to `<` recovers the tag and every part is
-      # checked there.
+      # countdown]`) anchors on its first one's NAME, which sits mid-tag
+      # as a class does: not the predicate, whose operator (`src*=edge`)
+      # or unescaped value (`change->form#submit`) the markup never
+      # spells. The walk back to `<` recovers the tag and every part,
+      # value included, is checked there.
       attrs = selector_attrs(without_negations(target_chunk(selector)))
-      attrs.empty? ? "" : attrs[0]
+      return "" if attrs.empty?
+      first = attrs[0]
+      cut = first.length
+      ["=", "*", "^", "$"].each do |op|
+        at = first.index(op)
+        cut = at if !at.nil? && at < cut
+      end
+      " " + first[0, cut].to_s
     end
   end
 
@@ -922,7 +931,7 @@ module ActionCable
     # far in this test (the log starts each test empty, as Rails' test
     # adapter does), each as the text it went out as.
     def broadcasts(stream)
-      Broadcasts.log.select { |entry| entry[:stream] == stream }.map { |entry| (entry[:payload] || entry[:html]).to_s }
+      ActionCable.server.pubsub.broadcasts(stream)
     end
 
     # `assert_broadcast_on stream, data`: some broadcast to `stream` —
@@ -2974,7 +2983,7 @@ module RequestDispatch
     # negotiate over the header's formats, the path's extension first.
     accept = ""
     headers.each { |k, v| accept = v.to_s if env_key(k.to_s) == "HTTP_ACCEPT" }
-    controller.request_format = :turbo_stream if controller.request_format == :html && accept.include?("text/vnd.turbo-stream.html")
+    controller.request_format = :turbo_stream if path_format.empty? && controller.request_format == :html && accept.include?("text/vnd.turbo-stream.html")
     controller.accepts_any_format = !accept.include?(",") && accept.split(";", 2)[0].to_s.strip == "*/*"
     controller.accept_header = accept
     controller.accepted_format_names = ActionDispatch::MimeNegotiation.accepted_formats(accept)
