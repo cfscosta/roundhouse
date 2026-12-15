@@ -204,6 +204,7 @@ pub fn synthesize_record_model(app: &mut App) {
                 hook: crate::dialect::CallbackHook::AfterSave,
                 targets: vec![Symbol::from(SYNC_EMBEDS)],
                 on: None,
+                also_on: Vec::new(),
                 condition: None,
             },
             leading_comments: Vec::new(),
@@ -211,6 +212,7 @@ pub fn synthesize_record_model(app: &mut App) {
             span: Span::synthetic(),
         });
     }
+    let commit_callbacks_reversed = app.models.iter().any(|m| m.commit_callbacks_reversed);
     app.models.push(Model {
         sti_subclass_names: Vec::new(),
         mixin_sends: Vec::new(),
@@ -227,9 +229,11 @@ pub fn synthesize_record_model(app: &mut App) {
         span: Span::synthetic(),
         enums: indexmap::IndexMap::new(),
         enum_defaults: indexmap::IndexMap::new(),
+        attribute_defaults: indexmap::IndexMap::new(),
         class_attr_defaults: indexmap::IndexMap::new(),
         lexical_shadows: Vec::new(),
         shares_attributes_with_clones: false,
+        commit_callbacks_reversed,
         singleton_coders: Vec::new(),
     });
 }

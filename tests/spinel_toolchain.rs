@@ -64,6 +64,10 @@ mod haml_class_shortcut_merge;
 mod haml_class_shortcut_merge_native;
 #[path = "spinel_toolchain/lobsters_zero.rs"]
 mod lobsters_zero;
+#[path = "support/module_conditional_constant_app.rs"]
+mod module_conditional_constant_app;
+#[path = "spinel_toolchain/module_conditional_constant.rs"]
+mod module_conditional_constant;
 #[path = "support/addressable_gem.rs"]
 mod addressable_gem;
 #[path = "support/class_param_or_assign.rs"]
@@ -74,14 +78,26 @@ mod class_param_or_assign;
 mod addressable;
 #[path = "spinel_toolchain/conditional_definitions.rs"]
 mod conditional_definitions;
+#[path = "support/column_attribute_default_app.rs"]
+mod column_attribute_default_app;
+#[path = "spinel_toolchain/column_attribute_default.rs"]
+mod column_attribute_default;
 #[path = "support/ordered_options_app.rs"]
 mod ordered_options_app;
 #[path = "spinel_toolchain/ordered_options.rs"]
 mod ordered_options;
+#[path = "support/range_define_loop_app.rs"]
+mod range_define_loop_app;
+#[path = "spinel_toolchain/range_define_loop.rs"]
+mod range_define_loop;
 #[path = "support/class_ext_app.rs"]
 mod class_ext_app;
 #[path = "spinel_toolchain/class_ext.rs"]
 mod class_ext;
+#[path = "support/column_dirty_affixes_app.rs"]
+mod column_dirty_affixes_app;
+#[path = "spinel_toolchain/column_dirty_affixes.rs"]
+mod column_dirty_affixes;
 #[path = "support/aasm_gem.rs"]
 mod aasm_gem;
 #[path = "spinel_toolchain/aasm.rs"]
@@ -312,6 +328,10 @@ mod action_dispatch_request_put;
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
 mod action_mailer_smtp_app;
+#[path = "spinel_toolchain/after_commit_on_list.rs"]
+mod after_commit_on_list;
+#[path = "support/after_commit_on_list_app.rs"]
+mod after_commit_on_list_app;
 #[path = "spinel_toolchain/after_rollback.rs"]
 mod after_rollback;
 #[path = "support/after_rollback_app.rs"]
@@ -332,6 +352,10 @@ mod multipart_file_parts;
 mod default_format_dispatch;
 #[path = "spinel_toolchain/route_default_format.rs"]
 mod route_default_format;
+#[path = "support/route_files.rs"]
+mod route_files_contract;
+#[path = "spinel_toolchain/route_files.rs"]
+mod route_files;
 #[path = "support/route_request_defaults.rs"]
 mod route_request_defaults_contract;
 #[path = "spinel_toolchain/route_request_defaults.rs"]

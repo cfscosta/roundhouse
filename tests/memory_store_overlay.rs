@@ -199,8 +199,8 @@ Time.singleton_class.alias_method :__fc_orig_now, :now
 Time.define_singleton_method(:now) { Time.at(now) }
 
 begin
-  # Explicit expires_in: 0 expires immediately (must NOT become permanent sentinel 0.0).
-  raise "zero acquire" unless cache.write("lock/zero", "1", unless_exist: true, expires_in: 0) == true
+  # Explicit expires_in: 0 does not store a permanent sentinel 0.0 entry.
+  raise "zero acquire" unless cache.write("lock/zero", "1", unless_exist: true, expires_in: 0) == false
   raise "zero should expire" unless cache.read_str("lock/zero").nil?
   raise "zero reacquire" unless cache.write("lock/zero", "2", unless_exist: true, expires_in: 10) == true
   raise "zero live after reacquire" unless cache.read_str("lock/zero") == "2"

@@ -102,6 +102,13 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub enum_defaults: IndexMap<Symbol, crate::expr::Literal>,
 
+    /// `attribute :column, default: v` over one of the table's own columns:
+    /// the value an unset attribute of a new record starts at, which Rails
+    /// prefers over the column default (`ingest::column_attribute_defaults`).
+    /// A lambda's body, its implicit `self` already read as this class.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub attribute_defaults: IndexMap<Symbol, crate::expr::Expr>,
+
     /// `mattr_*` / `cattr_*` seeds lowered into
     /// `LibraryClass::class_ivar_initializers` as `@@attr = <expr>`.
     /// Plain (no `default:`) declarations store `nil` so first read
@@ -123,6 +130,10 @@ pub struct Model {
     /// attributes). Stamped by `lower::record_clone` after analysis; the Ruby-family model lowering reads it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shares_attributes_with_clones: bool,
+    /// Rails runs this model's transaction callbacks in reverse declared order: the app's `config.load_defaults` is
+    /// before 7.1, or it sets `active_record.run_after_transaction_callbacks_in_order_defined = false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commit_callbacks_reversed: bool,
 
     /// `serialize … coder: Const` paths that resolve to a program class with its own `load` and `dump` (stamped by
     /// `lower::serialize::stamp_singleton_coders` at the end of ingest). Only these are claimed as coder classes.
@@ -890,11 +901,14 @@ pub struct Callback {
     /// `parse_callback`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<CallbackOn>,
+    /// The further lifecycles of an `on: [:create, :update]` list, `on` holding its first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_on: Vec<CallbackOn>,
     pub condition: Option<Expr>,
 }
 
 /// The `on:` restriction on a lifecycle callback declaration.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallbackOn {
     Create,

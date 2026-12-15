@@ -105,9 +105,10 @@ module Rails
       s = shard_of(k)
       entries = SHARD_ENTRIES[s]
       expires = SHARD_EXPIRES[s]
+      ttl_f = ttl.to_f
       SHARD_LOCKS[s].synchronize do
         entries[k] = value
-        expires[k] = ttl > 0 ? Time.now.to_f + ttl : 0.0
+        expires[k] = ttl_f > 0.0 ? Time.now.to_f + ttl_f : 0.0
         if entries.size > SHARD_MAX
           entries.clear
           expires.clear
@@ -116,32 +117,21 @@ module Rails
       value
     end
 
-    # Thread-safe atomic compare-and-set for the typed helper (`ttl == 0`
-    # means no expiry, matching `write_str`).
+    # Thread-safe atomic compare-and-set for `write(..., unless_exist: true, expires_in:)`.
     def write_if_absent_str(key, value, ttl)
-      write_if_absent_entry(key.to_s, value, ttl > 0, ttl.to_f)
-    end
-
-    # Shared CAS implementation keeping explicit expiration (including 0 and
-    # fractional seconds) distinct from the `0.0` no-expiry sentinel.
-    def write_if_absent_entry(k, value, has_expiry, ttl_seconds)
+      k = key.to_s
       s = shard_of(k)
       entries = SHARD_ENTRIES[s]
       expires = SHARD_EXPIRES[s]
+      ttl_f = ttl.to_f
       stored = false
       SHARD_LOCKS[s].synchronize do
-        now = Time.now.to_f
         hit = entries[k]
         due = expires[k]
+        now = Time.now.to_f
         if hit.nil? || due.nil? || (due != 0.0 && due <= now)
           entries[k] = value
-          if has_expiry
-            due_at = now + ttl_seconds
-            due_at = -1.0 if due_at == 0.0
-            expires[k] = due_at
-          else
-            expires[k] = 0.0
-          end
+          expires[k] = ttl_f > 0.0 ? now + ttl_f : 0.0
           if entries.size > SHARD_MAX
             entries.clear
             expires.clear
@@ -152,14 +142,36 @@ module Rails
       stored
     end
 
+    def read(key, opts = {})
+      read_str(key.to_s)
+    end
+
+    def exist?(key, opts = {})
+      !read_str(key.to_s).nil?
+    end
+
     def write(key, value, opts = {})
-      if opts.is_a?(Hash) && opts[:unless_exist]
-        ttl_val = opts[:expires_in]
-        if ttl_val.nil?
-          return write_if_absent_entry(key.to_s, value.to_s, false, 0.0)
-        else
-          return write_if_absent_entry(key.to_s, value.to_s, true, ttl_val.to_f)
+      ttl_present = false
+      ttl = 0.0
+      unless_exist = false
+      if opts.is_a?(Hash)
+        if opts.key?(:expires_in) && !opts[:expires_in].nil?
+          ttl_present = true
+          ttl = opts[:expires_in].to_f
         end
+        unless_exist = !!opts[:unless_exist]
+      end
+      if unless_exist
+        return false if ttl_present && ttl <= 0.0
+        return write_if_absent_str(key.to_s, value.to_s, ttl)
+      end
+      if ttl_present && ttl <= 0.0
+        forget(key.to_s)
+        return true
+      end
+      if value.is_a?(String)
+        write_str(key.to_s, value, ttl)
+        return true
       end
       value
     end
@@ -173,15 +185,16 @@ module Rails
       s = shard_of(k)
       entries = SHARD_ENTRIES[s]
       expires = SHARD_EXPIRES[s]
+      ttl_f = ttl.to_f
       n = 0
       SHARD_LOCKS[s].synchronize do
-        now = Time.now.to_f
         hit = entries[k]
         due = expires[k]
+        now = Time.now.to_f
         if hit.nil? || due.nil? || (due != 0.0 && due <= now)
           n = amount
           entries[k] = amount.to_s
-          expires[k] = ttl > 0 ? now + ttl : 0.0
+          expires[k] = ttl_f > 0.0 ? now + ttl_f : 0.0
           if entries.size > SHARD_MAX
             entries.clear
             expires.clear

@@ -521,6 +521,39 @@ impl Lockfile {
         self.in_repo.iter().any(|n| n == name)
     }
 
+    /// Direct dependencies of the root `Gemfile` plus the gemspec dependencies
+    /// of every reachable in-repo (`PATH`) gem/engine compiled into the app tree.
+    ///
+    /// Transitive dependencies of external gems stay excluded: only `PATH` gems
+    /// are traversed, so an engine's own `add_dependency` entries (such as
+    /// `view_component` in `vendor/portal/portal.gemspec`) are treated like
+    /// direct app dependencies without pulling in unrelated transitive specs.
+    pub fn direct_and_in_repo_dependencies(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        let mut seen: crate::det::HashSet<&str> = crate::det::HashSet::default();
+        let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+        for dep in &self.dependencies {
+            if seen.insert(dep.as_str()) {
+                out.push(dep.as_str());
+                if self.is_in_repo(dep) {
+                    queue.push_back(dep.as_str());
+                }
+            }
+        }
+        while let Some(repo) = queue.pop_front() {
+            let Some(deps) = self.spec_deps.get(repo) else { continue };
+            for dep in deps {
+                if seen.insert(dep.as_str()) {
+                    out.push(dep.as_str());
+                    if self.is_in_repo(dep) {
+                        queue.push_back(dep.as_str());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn is_source(&self, name: &str) -> bool {
         self.source.iter().any(|n| n == name)
     }
@@ -1528,6 +1561,15 @@ pub fn locked_external_gem_namespaces(app: &crate::App) -> std::collections::BTr
         .filter(|gem| !lock.is_from_git(&gem.name) && !app.extensions.is_rails_dependent(&gem.name))
         .map(|gem| namespace_of(&gem.name))
         .collect();
+    // Not the root's dependencies alone: an in-repo engine's unknown gem is wired into the Gemfile too (`project`).
+    namespaces.extend(
+        lock.direct_and_in_repo_dependencies()
+            .into_iter()
+            .filter(|dep| !lock.is_in_repo(dep) && !lock.is_source(dep) && !lock.dependencies.iter().any(|d| d == dep))
+            .filter(|dep| matches!(fate_of(dep), GemFate::Unknown))
+            .filter(|dep| !lock.is_from_git(dep) && !app.extensions.is_rails_dependent(dep))
+            .map(|dep| namespace_of(dep)),
+    );
     namespaces.extend(native_extension_gem_namespaces(app));
     namespaces
 }
@@ -2448,6 +2490,53 @@ GEM
         assert!(parsed.is_from_git("widgets"));
         assert!(!parsed.is_from_git("billing"));
         assert!(parsed.is_in_repo("billing"));
+    }
+
+    #[test]
+    fn direct_and_in_repo_dependencies_traverses_only_reachable_path_gems() {
+        let lock = "\
+PATH
+  remote: vendor/portal
+  specs:
+    portal (0.1.0)
+      core_engine
+      view_component (~> 4.12)
+
+PATH
+  remote: vendor/core_engine
+  specs:
+    core_engine (0.1.0)
+      portal
+      shelf (~> 1.0)
+
+PATH
+  remote: vendor/unused_engine
+  specs:
+    unused_engine (0.1.0)
+      orphan_dep
+
+GEM
+  remote: https://rubygems.org/
+  specs:
+    method_source (1.1.0)
+    orphan_dep (1.0.0)
+    shelf (1.0.0)
+      sub_dep
+    sub_dep (1.0.0)
+    view_component (4.12.0)
+      method_source (~> 1.0)
+
+PLATFORMS
+  ruby
+
+DEPENDENCIES
+  portal!
+";
+        let parsed = Lockfile::parse(lock);
+        assert_eq!(
+            parsed.direct_and_in_repo_dependencies(),
+            vec!["portal", "core_engine", "view_component", "shelf"]
+        );
     }
 }
 
