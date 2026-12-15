@@ -77,14 +77,16 @@ const COMPUTED_TEST: &str = "test/controllers/computed_buttons_controller_test.r
 /// A label and a url computed as Strings, which the inline form declines (both run code, and its markup writes the
 /// url first): the runtime `button_to_raw` writes them, POST and GET, as ActionView 8.1 does, the label evaluated
 /// before the url and escaped once (a safe `h(x)` part kept as it is), the options kept, a helper in them lowered as
-/// anywhere else in the view. The view module defines neither `button_to` nor `truncate`, so a call left bare raised
-/// NoMethodError.
+/// anywhere else in the view and its value escaped once, at the form's class, a button attribute and a `data:` value,
+/// as Rails escapes an html-safe value. The view module defines neither `button_to` nor `truncate`, so a call left
+/// bare raised NoMethodError.
 const COMPUTED_VIEW: &str = r##"<% a = "x" %><%= button_to("Go" + a, "/b?n=" + a.length.to_s) %>
 <%= button_to("Go" + a, "/g?n=" + a.length.to_s, method: :get) %>
 <% n = 1 %><%= button_to("N" + (n += 1).to_s, "/n?n=" + n.to_s) %>
 <% lt = "<" %><%= button_to(h(lt) + "&", "/e?x=" + lt.length.to_s, form_class: "f") %>
 <%= button_to("Go" + a, articles_path + "?n=1") %>
-<%= button_to("Go" + a, "/c" + a, form_class: truncate("abcdef", length: 4)) %>
+<%= button_to("Go" + a, "/c" + a, form_class: truncate("<&bcdef", length: 5)) %>
+<%= button_to("Go" + a, "/t" + a, title: truncate("a&<bcdef", length: 6), name: h("<&"), data: { x: truncate("<&bcdef", length: 5) }) %>
 "##;
 
 const COMPUTED_WRITES: &[&str] = &[
@@ -93,7 +95,11 @@ const COMPUTED_WRITES: &[&str] = &[
     r#"<form class="button_to" method="post" action="/n?n=2"><button type="submit">N2</button></form>"#,
     r#"<form class="f" method="post" action="/e?x=1"><button type="submit">&lt;&amp;</button></form>"#,
     r#"<form class="button_to" method="post" action="/articles?n=1"><button type="submit">Gox</button></form>"#,
-    r#"<form class="a..." method="post" action="/cx"><button type="submit">Gox</button></form>"#,
+    r#"<form class="&lt;&amp;..." method="post" action="/cx"><button type="submit">Gox</button></form>"#,
+    // The button's own attributes by their parts: Rails writes them before `type` (S15 is that order).
+    r#"title="a&amp;&lt;...""#,
+    r#"name="&lt;&amp;""#,
+    r#"data-x="&lt;&amp;...""#,
 ];
 
 fn computed_app() -> emit_and_run::Overlay {

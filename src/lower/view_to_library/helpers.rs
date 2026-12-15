@@ -485,10 +485,11 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                 return None;
             }
             // The options are lowered as the url is: a helper in them (`form_class: truncate(x, length: 4)`) is no
-            // method of the view module, and the call that wraps it is not walked again.
+            // method of the view module, and the call that wraps it is not walked again. The runtime escapes each
+            // value it writes, so a value already escaped is passed unescaped (`attr_option_values`).
             let mut args = vec![escaped_label(text, ctx), rewrite_helpers_in_expr(target, ctx)];
             if let Some(o) = opts {
-                args.push(rewrite_helpers_in_expr(o, ctx));
+                args.push(attr_option_values(o, ctx));
             }
             Some(view_helpers_call("button_to_raw", args))
         }),
@@ -814,7 +815,24 @@ fn escaped_label(text: &Expr, ctx: &ViewCtx) -> Expr {
     // An escape the template applied (`h(x)`, `ERB::Util.html_escape(x)`)
     // is html-safe in Rails: escaped here once, before the rewrite folds a
     // literal one to text that no longer looks escaped.
-    let escaped_arg = match &*text.node {
+    if let Some(arg) = template_escape_arg(text, ctx) {
+        return view_helpers_call("html_escape", vec![lit_str_coerce(rewrite_helpers_in_expr(arg, ctx))]);
+    }
+    // A label Rails holds as an html-safe buffer (an escape the view helpers
+    // applied, `truncate(x) + "!"`, `x.html_safe`) is written as it is.
+    let lowered = rewrite_helpers_in_expr(text, ctx);
+    match super::walker::safe_buffer_value(&lowered, ctx) {
+        // The view helpers' escape and a `+` of buffers are Strings already.
+        Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "+")) => safe,
+        Some(safe) => lit_str_coerce(safe),
+        None => view_helpers_call("html_escape", vec![lit_str_coerce(lowered)]),
+    }
+}
+
+/// The argument of an escape the template applied (`h(x)`, `ERB::Util.html_escape(x)`, `ERB::Util.h(x)`), read
+/// before the rewrite, which folds a literal one to text that no longer looks escaped.
+fn template_escape_arg<'a>(e: &'a Expr, ctx: &ViewCtx) -> Option<&'a Expr> {
+    match &*e.node {
         ExprNode::Send { recv: None, method, args, block: None, .. }
             if method.as_str() == "h" && args.len() == 1 && !ctx.is_local("h") =>
         {
@@ -828,19 +846,42 @@ fn escaped_label(text: &Expr, ctx: &ViewCtx) -> Expr {
             Some(&args[0])
         }
         _ => None,
+    }
+}
+
+/// The options of the runtime `button_to_raw`, lowered as the template's own expressions are. The runtime escapes
+/// every value it writes (the form's class, the button's attributes, a `data:` value), so a whole value Rails holds
+/// html-safe, an escape the template applied or a helper the rewrite lowers to the view helpers' escape
+/// (`truncate(…)`), goes in unescaped: the runtime's escape is then the only one, as Rails writes an html-safe value
+/// as it is. A safe value joined with other text is left as it is.
+fn attr_option_values(opts: &Expr, ctx: &ViewCtx) -> Expr {
+    let ExprNode::Hash { entries, kwargs } = &*opts.node else {
+        return rewrite_helpers_in_expr(opts, ctx);
     };
-    if let Some(arg) = escaped_arg {
-        return view_helpers_call("html_escape", vec![lit_str_coerce(rewrite_helpers_in_expr(arg, ctx))]);
-    }
-    // A label Rails holds as an html-safe buffer (an escape the view helpers
-    // applied, `truncate(x) + "!"`, `x.html_safe`) is written as it is.
-    let lowered = rewrite_helpers_in_expr(text, ctx);
-    match super::walker::safe_buffer_value(&lowered, ctx) {
-        // The view helpers' escape and a `+` of buffers are Strings already.
-        Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "+")) => safe,
-        Some(safe) => lit_str_coerce(safe),
-        None => view_helpers_call("html_escape", vec![lit_str_coerce(lowered)]),
-    }
+    let entries = entries
+        .iter()
+        .map(|(k, v)| {
+            let value = if matches!(&*v.node, ExprNode::Hash { .. }) {
+                attr_option_values(v, ctx)
+            } else if let Some(arg) = template_escape_arg(v, ctx) {
+                lit_str_coerce(rewrite_helpers_in_expr(arg, ctx))
+            } else {
+                let lowered = rewrite_helpers_in_expr(v, ctx);
+                match &*lowered.node {
+                    ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                        if method.as_str() == "html_escape"
+                            && args.len() == 1
+                            && matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) =>
+                    {
+                        args[0].clone()
+                    }
+                    _ => lowered,
+                }
+            };
+            (rewrite_helpers_in_expr(k, ctx), value)
+        })
+        .collect();
+    Expr { node: Box::new(ExprNode::Hash { entries, kwargs: *kwargs }), ..opts.clone() }
 }
 
 /// The anchor both spellings share, split where the link's CONTENT
