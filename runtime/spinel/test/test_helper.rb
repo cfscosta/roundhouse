@@ -542,7 +542,12 @@ module Dom
     elsif classes.length > 0
       classes[0]
     else
-      ""
+      # A compound of attribute predicates alone (`[data-controller=
+      # countdown]`) anchors on its first, which sits mid-tag as a class
+      # does; the walk back to `<` recovers the tag and every part is
+      # checked there.
+      attrs = selector_attrs(without_negations(target_chunk(selector)))
+      attrs.empty? ? "" : attrs[0]
     end
   end
 
@@ -2552,6 +2557,9 @@ module RequestDispatch
   # `request_parameters` (body alone) the encoder would; a controller
   # that reads the raw body sees an empty one. campfire's direct-upload
   # tests are the corpus's use.
+  #
+  # `as: :turbo_stream` is turbo-rails' encoder: params unchanged, the
+  # Accept header naming a stream then HTML (`dispatch_request`).
   def get(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
     dispatch_request("GET", path, params, xhr_headers(headers.merge(env), xhr), as)
   end
@@ -2730,6 +2738,12 @@ module RequestDispatch
 
   def dispatch_request(method, path, params, headers = {}, as = nil)
     path = integration_request_path(path)
+    # turbo-rails' `as: :turbo_stream` encoder: the params travel as
+    # they are, and the request accepts a stream first, then HTML,
+    # unless the test names its own Accept.
+    if as == :turbo_stream && headers.keys.none? { |k| env_key(k.to_s) == "HTTP_ACCEPT" }
+      headers = headers.merge("HTTP_ACCEPT" => "text/vnd.turbo-stream.html,text/html")
+    end
     require_relative "../config/routes"
     # Controllers load on demand (the CRuby target's routes.rb no longer
     # eager-requires them; they're lazy-loaded at dispatch). The blog's
@@ -2930,6 +2944,18 @@ module RequestDispatch
       controller.request_format = :rss if req_format == :rss
     end
     controller.request_format = :json if as == :json
+    # The Accept header, read as both production dispatchers read it
+    # (main.rb): a turbo-stream request answers as a stream unless the
+    # URL pinned a format, and `respond_to` / an implicit render
+    # negotiate over the header's formats, the path's extension first.
+    accept = ""
+    headers.each { |k, v| accept = v.to_s if env_key(k.to_s) == "HTTP_ACCEPT" }
+    controller.request_format = :turbo_stream if controller.request_format == :html && accept.include?("text/vnd.turbo-stream.html")
+    controller.accepts_any_format = !accept.include?(",") && accept.split(";", 2)[0].to_s.strip == "*/*"
+    controller.accept_header = accept
+    controller.accepted_format_names = ActionDispatch::MimeNegotiation.accepted_formats(accept)
+    controller.explicit_format = path_format
+    controller.explicit_format_registered = path_format.empty? || !Mime[path_format].nil?
     # The request object, built the way the dispatcher builds it (see
     # `main.rb`'s `controller.request = ActionDispatch::Request.new(...)`).
     # Without it `controller.request` was nil and any filter touching it
@@ -3017,18 +3043,14 @@ module RequestDispatch
     # Restored to what it found, so a request inside a test's own cached
     # block leaves that block cached.
     snapshot = method == "GET" || method == "HEAD"
-    if Db.in_lease?
-      cached = Db.query_cache_enabled?
-      Db.query_cache_begin unless cached
-      Db.read_snapshot_begin if snapshot
-      begin
-        controller.process_action(action)
-      ensure
-        Db.read_snapshot_end if snapshot
-        Db.query_cache_end unless cached
-      end
-    else
-      Db.with_connection do
+    # Rails' generated config/environments/test.rb sets
+    # `config.action_dispatch.show_exceptions = :rescuable` (every app
+    # in the corpus keeps it): an exception the app did not rescue that
+    # Rails' `rescue_responses` maps to a status is answered with that
+    # status, as the production dispatchers answer it (main.rb), and
+    # anything else still raises into the test.
+    begin
+      if Db.in_lease?
         cached = Db.query_cache_enabled?
         Db.query_cache_begin unless cached
         Db.read_snapshot_begin if snapshot
@@ -3038,7 +3060,31 @@ module RequestDispatch
           Db.read_snapshot_end if snapshot
           Db.query_cache_end unless cached
         end
+      else
+        Db.with_connection do
+          cached = Db.query_cache_enabled?
+          Db.query_cache_begin unless cached
+          Db.read_snapshot_begin if snapshot
+          begin
+            controller.process_action(action)
+          ensure
+            Db.read_snapshot_end if snapshot
+            Db.query_cache_end unless cached
+          end
+        end
       end
+    rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound
+      if controller.request_format == :json
+        controller.render(%({"status":404,"error":"Not Found"}), status: 404, content_type: "application/json; charset=UTF-8")
+      else
+        controller.render("<h1>404 Not Found</h1>", status: 404, content_type: "text/html; charset=utf-8")
+      end
+    rescue ActionController::ParameterMissing, ActionController::BadRequest
+      controller.render("<h1>400 Bad Request</h1>", status: 400, content_type: "text/html; charset=utf-8")
+    rescue ActionController::UnknownFormat
+      controller.render(controller.unacceptable_body, status: 406, content_type: controller.unacceptable_content_type)
+    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved
+      controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")
     end
     @__flash = controller.flash
     # Fold this response's Set-Cookie writes back into the browser.

@@ -1552,6 +1552,44 @@ module ActionView
 
     # The token input of a form that posts to `action` with `method` (its override, `delete` for a `method: :delete`
     # button): that form's own token, as Rails' `token_tag(nil, form_options:)` writes it.
+    # `button_to url, params: { … }`'s hidden inputs, after the button
+    # and the token: Rails' `to_form_params`, which names a nested Hash's
+    # keys `outer[inner]` and an Array's elements `name[]`, writes each
+    # value's `to_param`, omits a nil value's attribute, and sorts the
+    # pairs by name. Two levels (a Hash or Array value of scalars), the
+    # forms written in the corpus.
+    def self.button_to_params(params)
+      names = [""].drop(1)
+      values = [""].drop(1)
+      present = [true].drop(1)
+      params.each do |key, value|
+        if value.is_a?(Hash)
+          value.each do |inner_key, inner|
+            names << "#{key}[#{inner_key}]"
+            values << inner.to_s
+            present << !inner.nil?
+          end
+        elsif value.is_a?(Array)
+          value.each do |inner|
+            names << "#{key}[]"
+            values << inner.to_s
+            present << !inner.nil?
+          end
+        else
+          names << key.to_s
+          values << value.to_s
+          present << !value.nil?
+        end
+      end
+      order = (0...names.length).sort_by { |i| names[i] }
+      out = +""
+      order.each do |i|
+        value_attr = present[i] ? %( value="#{html_escape(values[i])}") : ""
+        out << %(<input type="hidden" name="#{html_escape(names[i])}"#{value_attr}#{hidden_autocomplete_attr}>)
+      end
+      out
+    end
+
     def self.csrf_token_hidden_input_for(action, method)
       return "" if @broadcast_rendering == true
       return "" if ActionController.forgery_switched_off

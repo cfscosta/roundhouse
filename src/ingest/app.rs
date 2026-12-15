@@ -4018,6 +4018,8 @@ end
     splice_concerns_into_controllers(&mut app, &splice_resolver);
     // After the splice: each controller's copy of a concern's body names that controller's model.
     super::controller_name_constants::fold(&mut app);
+    // After the splice: a concern's filter list, named by its constant, reads as the list.
+    super::params_filter_constants::fold(&mut app);
     // After the splice: a concern's filter reads the key as the controller's own body does.
     crate::lower::primary_key_send::rewrite_guarded(&mut app);
     // After the splice: an action a concern provides is not implicit.
