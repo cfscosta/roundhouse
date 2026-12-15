@@ -1540,7 +1540,11 @@ fn every_runtime_method_body_concretely_typed() {
     // `attribute_in_database` and `attribute_before_last_save` in active_record/base.rb read the Dirty diff's untyped
     // value, and `attribute_change` in active_record/connection.rb reads the pending pair's halves and copies an Array
     // or String baseline, as `attribute_previously_was` does. The ceiling is the measure.
-    const CEILING: usize = 1201;
+    // MEASURED 1204 on scheduled jobs over main (1201): a job `set(wait:/wait_until:)` puts down waits in
+    // `ActiveJob::SCHEDULED`, and its three reads of a queue constant's element (`promote_due`'s release, and
+    // the time `due_index` and `next_due_in` read) are untyped as `drain`'s and `perform_held`'s `work` are (+3 in
+    // active_job.rb). The ceiling is the measure.
+    const CEILING: usize = 1204;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
