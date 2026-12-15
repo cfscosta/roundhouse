@@ -113,6 +113,7 @@ pub mod job_class_side;
 pub mod transaction_after_commit;
 pub mod module_mattr_storage;
 pub mod job_payload;
+mod recurring_tasks;
 pub mod sidekiq_native;
 pub mod broadcast_job;
 pub mod mailer_class_side;
@@ -1136,7 +1137,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("mailer_class_side");
     diags.extend(mailer_templates::apply_mailer_templates_for(app, target));
     ran!("mailer_templates");
-    diags.extend(job_class_side::apply_job_class_side(app));
+    diags.extend(job_class_side::apply_job_class_side_for(app, target.has_runtime_relation()));
     ran!("job_class_side");
     transaction_after_commit::apply_transaction_after_commit(app);
     ran!("transaction_after_commit");
