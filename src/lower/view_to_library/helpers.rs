@@ -484,9 +484,11 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
             if !matches!(target.ty, Some(crate::ty::Ty::Str)) {
                 return None;
             }
+            // The options are lowered as the url is: a helper in them (`form_class: truncate(x, length: 4)`) is no
+            // method of the view module, and the call that wraps it is not walked again.
             let mut args = vec![escaped_label(text, ctx), rewrite_helpers_in_expr(target, ctx)];
             if let Some(o) = opts {
-                args.push((*o).clone());
+                args.push(rewrite_helpers_in_expr(o, ctx));
             }
             Some(view_helpers_call("button_to_raw", args))
         }),
