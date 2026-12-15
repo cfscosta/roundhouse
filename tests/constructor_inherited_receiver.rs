@@ -176,9 +176,13 @@ fn a_method_that_hands_over_self_still_refuses() {
         ("Factory::CALLBACK.call(self)", "module Factory\n  CALLBACK = ->(klass) { klass.define_singleton_method(:new) { |*args| args } }\n\n  def self.marker = 1\nend\n"),
         ("\"#{LabelText.new(self)}\"", "class LabelText\n  def initialize(child)\n    @child = child\n  end\n\n  def to_s\n    @child.define_singleton_method(:new) { |*args| args }\n    \"label\"\n  end\nend\n"),
     ] {
-        let plugin = PLUGIN.replace("    @label\n", &format!("    {body}\n"));
-        let (_, errors) = app(&plugin, "class Parcel", other).emit(roundhouse::project::BuildTarget::Ruby);
-        assert!(errors.iter().any(|e| e.contains("constructor keyword arguments")), "{body}\n{errors:#?}");
+        for plugin in [
+            PLUGIN.replace("    @label\n", &format!("    {body}\n")),
+            PLUGIN.replace("def self.label\n", &format!("def self.label(unused = {body})\n")),
+        ] {
+            let (_, errors) = app(&plugin, "class Parcel", other).emit(roundhouse::project::BuildTarget::Ruby);
+            assert!(errors.iter().any(|e| e.contains("constructor keyword arguments")), "{plugin}\n{errors:#?}");
+        }
     }
 }
 
@@ -190,7 +194,17 @@ fn a_method_the_receiver_does_not_answer_still_refuses() {
     let private = plugin.replace(missing, &format!("  private_class_method :label\n\n{missing}"));
     let undefined = plugin.replace("    @last =", "    child.singleton_class.send(:undef_method, :label)\n    @last =");
     let wire = "class Wire\n  def self.go = Plugin.singleton_class.send(:remove_method, :label)\nend\n";
-    for (plugin, other) in [(&private, ""), (&undefined, ""), (&plugin, wire)] {
+    let hidden = [
+        "child.private_class_method(:label)",
+        "child.send(:private_class_method, :label)",
+        "child.singleton_class.send(:private, :label)",
+        "child.singleton_class.send(:protected, :label)",
+    ]
+    .map(|call| plugin.replace("    @last =", &format!("    {call}\n    @last =")));
+    let outside = "class Wire\n  def self.go = Plugin.private_class_method(:label)\nend\n";
+    let mut cases = vec![(&private, ""), (&undefined, ""), (&plugin, wire), (&plugin, outside)];
+    cases.extend(hidden.iter().map(|plugin| (plugin, "")));
+    for (plugin, other) in cases {
         let (_, errors) = app(plugin, "class Parcel", other).emit(roundhouse::project::BuildTarget::Ruby);
         assert!(errors.iter().any(|e| e.contains("constructor keyword arguments")), "{plugin}{other}\n{errors:#?}");
     }

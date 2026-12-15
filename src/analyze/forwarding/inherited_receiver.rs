@@ -42,7 +42,8 @@ pub(super) fn harmless_methods(
             };
             answered |= runs && method.receiver == MethodReceiver::Class && family.line.contains(class);
             // A private one isn't what an explicit receiver runs: `method_missing` is.
-            !runs || (method.visibility == MethodVisibility::Public && !hands_over_self(&method.body) && !changes_lookup(method, context))
+            let mut code = method.params.iter().filter_map(|param| param.default.as_ref()).chain([&method.body]);
+            !runs || (method.visibility == MethodVisibility::Public && !code.any(hands_over_self) && !changes_lookup(method, context))
         });
         harmless && answered
     });
@@ -163,7 +164,7 @@ enum Object {
     Unknown,
 }
 
-/// The methods the app's calls add to classes, asked of the object each call acts on and not of where it is written.
+/// The methods the app's calls add to classes, remove or hide, asked of the object each call acts on and not of where it is written.
 struct Added<'a> {
     family: &'a Family,
     app: &'a App,
@@ -175,7 +176,7 @@ struct Added<'a> {
     /// The owners whose instances get methods the index doesn't record.
     to_instances_of: HashSet<ClassId>,
     to_unknown_instances: bool,
-    /// The family may get a method nothing here can name.
+    /// The family may get a method nothing here can name, or lose one.
     unknown: bool,
 }
 
@@ -229,7 +230,7 @@ impl Added<'_> {
         let mixes_in = matches!(method, "extend" | "include" | "prepend");
         let defines = match method {
             "define_singleton_method" | "define_method" | "alias_method" => &args[..args.len().min(1)],
-            "remove_method" | "undef_method" => args,
+            "remove_method" | "undef_method" | "private" | "protected" | "private_class_method" => args,
             "attr" | "attr_reader" | "attr_writer" | "attr_accessor" => args,
             _ if mixes_in => &[],
             _ => return,
@@ -239,7 +240,7 @@ impl Added<'_> {
             return;
         }
         let (object, singleton) = self.object(this, recv);
-        let to_itself = matches!(method, "extend" | "define_singleton_method") || singleton || (recv.is_none() && in_singleton);
+        let to_itself = matches!(method, "extend" | "define_singleton_method" | "private_class_method") || singleton || (recv.is_none() && in_singleton);
         match &object {
             Object::Other => return,
             Object::Unknown if !to_itself => {
