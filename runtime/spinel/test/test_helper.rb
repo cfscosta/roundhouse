@@ -3067,12 +3067,14 @@ module RequestDispatch
     # Restored to what it found, so a request inside a test's own cached
     # block leaves that block cached.
     snapshot = method == "GET" || method == "HEAD"
-    # Rails' generated config/environments/test.rb sets
-    # `config.action_dispatch.show_exceptions = :rescuable` (every app
-    # in the corpus keeps it): an exception the app did not rescue that
-    # Rails' `rescue_responses` maps to a status is answered with that
-    # status, as the production dispatchers answer it (main.rb), and
-    # anything else still raises into the test.
+    # `config.action_dispatch.show_exceptions` (Rails' generated
+    # config/environments/test.rb sets `:rescuable`): unless it is
+    # `:none`, an exception the app did not rescue that Rails'
+    # `rescue_responses` maps to a status is answered with that status,
+    # as the production dispatchers answer it (main.rb). Anything else
+    # raises into the test, as does every exception under `:none`
+    # (campfire's setting). `:all`'s 500 page is not modeled.
+    rescues = Rails.application.config_test_show_exceptions != "none"
     begin
       if Db.in_lease?
         cached = Db.query_cache_enabled?
@@ -3097,17 +3099,21 @@ module RequestDispatch
           end
         end
       end
-    rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound
+    rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound => e
+      raise e unless rescues
       if controller.request_format == :json
         controller.render(%({"status":404,"error":"Not Found"}), status: 404, content_type: "application/json; charset=UTF-8")
       else
         controller.render("<h1>404 Not Found</h1>", status: 404, content_type: "text/html; charset=utf-8")
       end
-    rescue ActionController::ParameterMissing, ActionController::BadRequest
+    rescue ActionController::ParameterMissing, ActionController::BadRequest => e
+      raise e unless rescues
       controller.render("<h1>400 Bad Request</h1>", status: 400, content_type: "text/html; charset=utf-8")
-    rescue ActionController::UnknownFormat
+    rescue ActionController::UnknownFormat => e
+      raise e unless rescues
       controller.render(controller.unacceptable_body, status: 406, content_type: controller.unacceptable_content_type)
-    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved
+    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved => e
+      raise e unless rescues
       controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")
     end
     @__flash = controller.flash

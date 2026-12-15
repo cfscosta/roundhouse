@@ -10514,6 +10514,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "cast_boolean"),
     ("ActiveSupport", "cast_datetime"),
     ("ActiveSupport", "change_time_usec"),
+    ("ActiveSupport", "change_time"),
     ("ActiveSupport", "deep_stringify_keys"),
     ("ActiveSupport", "deep_stringify_keys_value"),
     ("ActiveSupport", "deep_symbolize_keys"),

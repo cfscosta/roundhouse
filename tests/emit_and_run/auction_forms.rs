@@ -49,7 +49,7 @@ fn app() -> emit_and_run::Overlay {
         )
         .write(
             "app/views/drafts/new.html.erb",
-            "<%= render \"form\", article: @article %>\n<%= button_to \"Quick draft\", drafts_path, params: { article: { title: \"Quick\", body: \"Quick body text\" } }, form: { data: { turbo: false }, class: \"quick\" } %>\n",
+            "<%= render \"form\", article: @article %>\n<%= button_to \"Quick draft\", drafts_path, params: { article: { title: \"Quick\", body: \"Quick body text\", tag_ids: [ 2, 1 ] } }, form: { data: { turbo: false }, class: \"quick\" } %>\n",
         )
         .write(
             "app/views/drafts/_form.html.erb",
@@ -90,6 +90,8 @@ class DraftsControllerTest < ActionDispatch::IntegrationTest
     get new_draft_url
     assert_select "form.quick[data-turbo=false]"
     assert_match 'name="article[title]" value="Quick"', response.body
+    assert_match 'name="article[tag_ids][]" value="2"', response.body
+    assert_match 'name="article[tag_ids][]" value="1"', response.body
     assert_select "form.quick button[params]", 0
   end
 
@@ -134,4 +136,26 @@ end
 #[test]
 fn auction_form_flow_runs() {
     app().run_test(FILE).assert_passes();
+}
+
+/// The fold reads only a list whose value is certain: frozen, defined
+/// once, and named by a reference that one scope answers. A folded filter
+/// lowers to a params class; each of these stays the constant reference.
+#[test]
+fn an_uncertain_filter_constant_is_not_folded() {
+    let modules = "module Frozen\n  LIST = [ :title ].freeze\nend\n\n\
+module Unfrozen\n  LIST = [ :title ]\nend\n\n\
+module Shared\n  LIST = [ :title, :body ].freeze\nend\n\n\
+module Drafts\n  module Shared\n    LIST = [ :title ].freeze\n  end\nend\n";
+    let controller = "class Drafts::FieldsController < ApplicationController\n  def create\n    @frozen = params.expect(article: Frozen::LIST)\n    @unfrozen = params.expect(article: Unfrozen::LIST)\n    @shared = params.expect(article: Shared::LIST)\n    @rooted = params.expect(article: ::Shared::LIST)\n    head :ok\n  end\nend\n";
+    let (emitted, _errors) = emit_and_run::real_blog()
+        .write("app/controllers/concerns/fields.rb", modules)
+        .write("app/controllers/drafts/fields_controller.rb", controller)
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    let out = std::fs::read_to_string(emitted.join("app/controllers/drafts/fields_controller.rb")).unwrap();
+    let line = |ivar: &str| out.lines().find(|l| l.trim_start().starts_with(ivar)).unwrap_or_default().to_string();
+    assert!(line("@frozen =").contains("expect_present"), "{out}");
+    assert!(line("@unfrozen =").contains("Unfrozen::LIST"), "{out}");
+    assert!(line("@shared =").contains("Shared::LIST"), "{out}");
+    assert!(line("@rooted =").contains("[\"title\", \"body\"]"), "{out}");
 }

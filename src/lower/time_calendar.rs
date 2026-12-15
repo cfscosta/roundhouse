@@ -503,13 +503,24 @@ fn change_time_args(args: &[Expr]) -> Option<Vec<Expr>> {
         return None;
     }
     let mut out: Vec<Option<Expr>> = vec![None; KEYS.len()];
+    // The positional call evaluates the values in slot order. When that is
+    // not the order written, only values whose reading has no effect may
+    // move (`change(sec: shift, min: shift)` must shift for `sec` first).
+    let mut in_order = true;
+    let mut last_slot = 0;
     for (key, value) in entries {
         let ExprNode::Lit { value: Literal::Sym { value: name } } = &*key.node else { return None };
         let slot = KEYS.iter().position(|k| *k == name.as_str())?;
         if !matches!(value.ty, Some(Ty::Int)) || out[slot].is_some() {
             return None;
         }
+        in_order &= slot >= last_slot;
+        last_slot = slot;
         out[slot] = Some(value.clone());
+    }
+    let effect_free = |e: &Expr| matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. });
+    if !in_order && !entries.iter().all(|(_, value)| effect_free(value)) {
+        return None;
     }
     Some(
         out.into_iter()

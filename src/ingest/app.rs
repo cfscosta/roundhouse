@@ -2024,6 +2024,17 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                 methods.append(&mut synth);
             }
         }
+        // `config.action_dispatch.show_exceptions` in the test environment:
+        // whether a test request answers a mapped exception with its status
+        // (the harness's `run_controller`) or raises it into the test.
+        if let Ok(test_env) = vfs.read(&dir.join("config/environments/test.rb"))
+            && let Some(mode) = extract_show_exceptions(&test_env)
+            && let Ok(mut synth) = crate::runtime_src::parse_methods(&format!(
+                "def config_test_show_exceptions\n  {mode:?}\nend\n"
+            ))
+        {
+            methods.append(&mut synth);
+        }
         // `config.content_security_policy do |policy| … end`. The
         // request copies this per call; nil (the runtime default) when
         // the initializer is absent or DISABLE_CONTENT_SECURITY_POLICY
@@ -17934,6 +17945,28 @@ fn wrap_parameters_format_includes_json(rest: &str) -> bool {
     rest.split(|c: char| matches!(c, ',' | '[' | ']' | '(' | ')' | ' ' | '\t'))
         .map(|tok| tok.trim().trim_matches(|c| c == '"' || c == '\''))
         .any(|tok| tok == ":json" || tok == "json")
+}
+
+/// `config.action_dispatch.show_exceptions = …` as Rails reads it: a Symbol
+/// names the mode, `true` is `:all` and `false` is `:none` (the pre-7.1
+/// booleans). The last uncommented assignment wins; anything else is left
+/// to the runtime default.
+pub(super) fn extract_show_exceptions(source: &[u8]) -> Option<&'static str> {
+    let source = String::from_utf8_lossy(source);
+    let mut found = None;
+    for line in source.lines() {
+        let t = line.trim_start();
+        let Some(rest) = t.strip_prefix("config.action_dispatch.show_exceptions") else { continue };
+        let Some(rest) = rest.trim_start().strip_prefix('=') else { continue };
+        let value = rest.split('#').next().unwrap_or("").trim();
+        found = match value {
+            ":all" | "true" => Some("all"),
+            ":rescuable" => Some("rescuable"),
+            ":none" | "false" => Some("none"),
+            _ => found,
+        };
+    }
+    found
 }
 
 pub(super) fn extract_config_time_zone(source: &[u8]) -> Option<String> {

@@ -1556,17 +1556,25 @@ module ActionView
     # and the token: Rails' `to_form_params`, which names a nested Hash's
     # keys `outer[inner]` and an Array's elements `name[]`, writes each
     # value's `to_param`, omits a nil value's attribute, and sorts the
-    # pairs by name. Two levels (a Hash or Array value of scalars), the
-    # forms written in the corpus.
+    # pairs by name. A nil `params:` writes nothing. Three levels (a Hash
+    # or Array value, and an Array inside that Hash), the forms written in
+    # the corpus; a deeper value is written as its string.
     def self.button_to_params(params)
       # Each input behind its name and a NUL, so sorting the strings
       # sorts by name (a Range, a `sort_by` block and a `while` are not
       # every target's).
       entries = [""].drop(1)
+      return "" if params.nil?
       params.each do |key, value|
         if value.is_a?(Hash)
           value.each do |inner_key, inner|
-            entries << button_to_param_entry("#{key}[#{inner_key}]", inner)
+            if inner.is_a?(Array)
+              inner.each do |element|
+                entries << button_to_param_entry("#{key}[#{inner_key}][]", element)
+              end
+            else
+              entries << button_to_param_entry("#{key}[#{inner_key}]", inner)
+            end
           end
         elsif value.is_a?(Array)
           value.each do |inner|

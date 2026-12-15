@@ -1559,7 +1559,9 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1226 with `button_to`'s `params:` hidden inputs (+12 in action_view/view_helpers.rb):
     // `button_to_params` reads the params Hash's keys and values, and a nested Hash's or Array's, which are
     // as mixed as any options Hash's. The ceiling is the measure.
-    const CEILING: usize = 1226;
+    // MEASURED 1229 with an Array inside a Hash value (`article[tag_ids][]`, +3 in action_view/view_helpers.rb):
+    // its elements are as mixed as the Hash's values. The ceiling is the measure.
+    const CEILING: usize = 1229;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
