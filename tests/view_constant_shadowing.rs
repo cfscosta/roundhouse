@@ -217,3 +217,31 @@ fn a_reference_whose_full_path_also_names_a_view_is_rooted() {
         "the top-level Audit::Events is the template's meaning:\n{out}"
     );
 }
+
+#[test]
+fn a_namespace_the_app_opens_only_through_a_nested_class_is_rooted() {
+    // The app has no record for `Audit::Events`: it only opens that
+    // namespace on the way to `Audit::Events::Item`. A sibling view
+    // directory makes `Views::Api::V1::Audit::Events`, so the inner
+    // reading of the template's `Audit::Events` has a target, and the
+    // top-level one has to count as present too, or `.name` answers
+    // "Views::Api::V1::Audit::Events". Both declaration forms.
+    for svc in [
+        "class Audit::Events::Item\n  def self.label\n    \"i\"\n  end\nend\n",
+        "module Audit\n  module Events\n    class Item\n      def self.label\n        \"i\"\n      end\n    end\n  end\nend\n",
+    ] {
+        let out = emit_views(vec![
+            ("db/schema.rb", SCHEMA),
+            ("app/services/audit/events/item.rb", svc),
+            ("app/views/api/v1/audit/events/index.html.erb", "<p>events</p>\n"),
+            (
+                "app/views/api/v1/widgets/show.html.erb",
+                "<%= Audit::Events::Item.label %>|<%= Audit::Events.name %>\n",
+            ),
+        ]);
+        assert!(
+            out.contains("::Audit::Events::Item.label") && out.contains("::Audit::Events.name"),
+            "the top-level Audit::Events namespace is the template's meaning:\n{out}"
+        );
+    }
+}

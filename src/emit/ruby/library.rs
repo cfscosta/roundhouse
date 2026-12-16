@@ -9466,6 +9466,21 @@ pub(crate) fn apply_constant_rooting(
         }))
         .collect();
     let known = |n: &str| class_names.contains(n);
+    // A top-level path the app defines, counting a namespace it only
+    // opens on the way to a class: `module Audit; module Events; class
+    // Item` gives `Audit::Events` no record of its own, yet a template's
+    // `Audit::Events` means it. Only the view rule below reads this.
+    let app_namespaces: crate::det::HashSet<String> = app
+        .models
+        .iter()
+        .map(|m| m.name.0.as_str())
+        .chain(app.library_classes.iter().map(|c| c.name.0.as_str()))
+        .flat_map(|n| {
+            let segs: Vec<&str> = n.split("::").collect();
+            (1..segs.len()).map(move |i| segs[..i].join("::"))
+        })
+        .collect();
+    let top_level = |n: &str| known(n) || app_namespaces.contains(n);
     for lc in lcs.iter_mut() {
         let name = if matches!(lc.origin, Some(LibraryClassOrigin::DataFactory { .. })) {
             lc.name.0.as_str().rsplit_once("::").unwrap().0
@@ -9502,9 +9517,9 @@ pub(crate) fn apply_constant_rooting(
         // scope, as its body is: `def tag(value = Util.tag)` in a
         // compact `class Gadget::Thing` reads `::Util`.
         for m in &mut lc.methods {
-            root_shadowed_constants(&mut m.body, name, &shadowing, &prefixes, &known);
+            root_shadowed_constants(&mut m.body, name, &shadowing, &prefixes, &known, &top_level);
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
-                root_shadowed_constants(default, name, &shadowing, &prefixes, &known);
+                root_shadowed_constants(default, name, &shadowing, &prefixes, &known, &top_level);
             }
         }
     }
@@ -9516,9 +9531,11 @@ fn root_shadowed_constants(
     shadowing: &[String],
     prefixes: &[String],
     known: &dyn Fn(&str) -> bool,
+    top_level: &dyn Fn(&str) -> bool,
 ) {
-    expr.node
-        .for_each_child_mut(&mut |c| root_shadowed_constants(c, own, shadowing, prefixes, known));
+    expr.node.for_each_child_mut(&mut |c| {
+        root_shadowed_constants(c, own, shadowing, prefixes, known, top_level)
+    });
     let ExprNode::Const { path } = &mut *expr.node else {
         return;
     };
@@ -9580,7 +9597,7 @@ fn root_shadowed_constants(
     // no lexical scope of its own, so the top level always wins there.
     let by_enclosing = prefixes.iter().map(String::as_str).chain(view.then_some(own)).any(|p| {
         known(&format!("{p}::{}", head.as_str()))
-            && (!known(&format!("{p}::{joined}")) || (view && known(&joined)))
+            && (!known(&format!("{p}::{joined}")) || (view && top_level(&joined)))
     });
     if !by_own_segment && !by_enclosing {
         return;
