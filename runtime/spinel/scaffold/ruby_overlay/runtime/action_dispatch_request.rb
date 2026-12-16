@@ -314,15 +314,124 @@ module ActionDispatch
       out
     end
 
+    def self.ascii_byte_at(bytes, i)
+      raise ArgumentError, "ascii_byte_at: index outside bytes" if i < 0 || i >= bytes.length
+      bytes[i]
+    end
+
+    def self.ascii_strip(text)
+      printable = " !\"\#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+      bytes = text.bytes
+      start_i = 0
+      while start_i < bytes.length
+        b = ascii_byte_at(bytes, start_i)
+        break unless b == 32 || (b >= 9 && b <= 13)
+        start_i += 1
+      end
+      end_i = bytes.length
+      while end_i > start_i
+        b = ascii_byte_at(bytes, end_i - 1)
+        break unless b == 32 || (b >= 9 && b <= 13)
+        end_i -= 1
+      end
+      out = ""
+      i = start_i
+      while i < end_i
+        b = ascii_byte_at(bytes, i)
+        return "" if b < 32 || b > 126
+        out = out + printable[b - 32, 1].to_s
+        i += 1
+      end
+      out
+    end
+
+    def self.split_ascii_xff(raw)
+      printable = " !\"\#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+      bytes = raw.bytes
+      out = []
+      i = 0
+      n = bytes.length
+      while i < n
+        seg_start = i
+        while i < n && ascii_byte_at(bytes, i) != 44
+          i += 1
+        end
+        seg_end = i
+        i += 1 if i < n && ascii_byte_at(bytes, i) == 44
+        while seg_start < seg_end
+          b = ascii_byte_at(bytes, seg_start)
+          break unless b == 32 || (b >= 9 && b <= 13)
+          seg_start += 1
+        end
+        while seg_end > seg_start
+          b = ascii_byte_at(bytes, seg_end - 1)
+          break unless b == 32 || (b >= 9 && b <= 13)
+          seg_end -= 1
+        end
+        if seg_start < seg_end
+          seg = ""
+          valid = true
+          j = seg_start
+          while j < seg_end
+            b = ascii_byte_at(bytes, j)
+            if b < 32 || b > 126
+              valid = false
+              break
+            end
+            seg = seg + printable[b - 32, 1].to_s
+            j += 1
+          end
+          out << seg if valid
+        end
+      end
+      out
+    end
+
+    def self.valid_v6_zone?(zone)
+      return false if zone.length == 0
+      i = 0
+      while i < zone.length
+        ch = zone[i, 1].to_s
+        ok = (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9") || ch == "." || ch == "_" || ch == "-"
+        return false unless ok
+        i += 1
+      end
+      true
+    end
+
+    def self.valid_port?(port)
+      return false if port.length == 0 || port.length > 5
+      value = 0
+      i = 0
+      while i < port.length
+        d = hex_digit_value(port[i, 1].to_s, 10)
+        return false if d < 0
+        value = value * 10 + d
+        i += 1
+      end
+      value <= 65535
+    end
+
     def self.parse_v6_octets(text)
-      head = text
+      addr = text
+      has_zone = false
+      pct = text.index("%")
+      unless pct.nil?
+        pct_i = pct.to_i
+        zone = text[pct_i + 1, text.length - pct_i - 1].to_s
+        return [] unless valid_v6_zone?(zone)
+        addr = text[0, pct_i].to_s
+        has_zone = true
+      end
+      head = addr
       tail = ""
       elided = false
-      idx = text.index("::")
+      idx = addr.index("::")
       unless idx.nil?
+        idx_i = idx.to_i
         elided = true
-        head = text[0, idx].to_s
-        tail = text[idx + 2, text.length - idx - 2].to_s
+        head = addr[0, idx_i].to_s
+        tail = addr[idx_i + 2, addr.length - idx_i - 2].to_s
         return [] if tail.include?("::")
       end
 
@@ -353,6 +462,9 @@ module ActionDispatch
       while k < right.length
         out << right[k]
         k += 1
+      end
+      if has_zone && !(out[0] == 0xfe && (out[1] & 0xc0) == 0x80)
+        return []
       end
       out
     end
@@ -417,7 +529,7 @@ module ActionDispatch
     # of the IPv4 ranges (dotted-quad and hex). Excludes CGNAT
     # (`100.64.0.0/10`), matching Rails' default proxy list.
     def self.trusted_proxy_ip?(value)
-      ip = value.to_s.strip
+      ip = ascii_strip(value.to_s)
       # Empty is not loopback. A missing address must not count as the
       # proxy in front of the app.
       return false if ip.empty?
@@ -431,7 +543,7 @@ module ActionDispatch
     # `trusted_proxy_ip?` ranges plus RFC 6598 CGNAT (`100.64.0.0/10` and
     # its IPv4-mapped IPv6 form) used by private overlay proxies.
     def self.trusted_forwarded_host_peer?(value)
-      ip = value.to_s.strip
+      ip = ascii_strip(value.to_s)
       return false if ip.empty?
       low = ip.downcase
       return true if low == "localhost"
@@ -445,27 +557,38 @@ module ActionDispatch
     end
 
     def self.strip_ip_port(token)
-      t = token.to_s.strip
+      t = ascii_strip(token.to_s)
       return "" if t.empty?
       if t.start_with?("[")
         close = t.index("]")
-        return t[1, close - 1].to_s unless close.nil? || close <= 1
-        return t
+        return "" if close.nil?
+        close_i = close.to_i
+        return "" if close_i <= 1
+        inner = t[1, close_i - 1].to_s
+        return "" unless inner.include?(":")
+        rest = t[close_i + 1, t.length - close_i - 1].to_s
+        return inner if rest.empty?
+        return "" unless rest.start_with?(":")
+        return valid_port?(rest[1, rest.length - 1].to_s) ? inner : ""
       end
       if t.count(":") == 1
         colon = t.index(":")
-        return t[0, colon].to_s unless colon.nil?
+        unless colon.nil?
+          colon_i = colon.to_i
+          return "" if colon_i == 0
+          port = t[colon_i + 1, t.length - colon_i - 1].to_s
+          return valid_port?(port) ? t[0, colon_i].to_s : ""
+        end
       end
       t
     end
 
     def self.resolve_remote_ip(remote_addr, x_forwarded_for = "")
-      peer = remote_addr.to_s.strip
+      peer = ascii_strip(remote_addr.to_s)
       return peer if peer.empty? || !trusted_proxy_ip?(peer)
-      xff = x_forwarded_for.to_s.strip
-      return peer if xff.empty?
+      candidates = split_ascii_xff(x_forwarded_for.to_s)
+      return peer if candidates.empty?
 
-      candidates = xff.split(",")
       fallback = ""
       i = candidates.length - 1
       while i >= 0

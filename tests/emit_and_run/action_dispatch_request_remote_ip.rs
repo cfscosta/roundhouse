@@ -58,6 +58,27 @@ end
   check("upstream.test", req.host, "forwarded_host untrusted #{peer}")
 end
 
+# Scoped link-local IPv6 peers, port validation, and invalid UTF-8 XFF entries.
+scoped = ActionDispatch::Request.new(
+  "REMOTE_ADDR" => "fe80::1%eth0",
+  "HTTP_HOST" => "upstream.test",
+  "HTTP_X_FORWARDED_HOST" => "public.test",
+  "HTTP_X_FORWARDED_FOR" => "198.51.100.7, 192.0.2.8:bad-port, [2001:db8::42]junk",
+)
+check("public.test", scoped.host, "forwarded_host scoped fe80::1%eth0")
+check("198.51.100.7", scoped.remote_ip, "xff skips malformed ports and bracket junk")
+
+bad_utf8 = (+"198.51.100.7, \xFF, 10.0.0.4").force_encoding("UTF-8")
+check("198.51.100.7", ActionDispatch::Request.new(
+  "REMOTE_ADDR" => "127.0.0.1",
+  "HTTP_X_FORWARDED_FOR" => bad_utf8,
+).remote_ip, "xff skips invalid utf-8 entry without raising")
+
+check("127.0.0.1", ActionDispatch::Request.new(
+  "REMOTE_ADDR" => "127.0.0.1",
+  "HTTP_X_FORWARDED_FOR" => (+"\xFF").force_encoding("UTF-8"),
+).remote_ip, "xff only invalid utf-8 falls back to peer")
+
 puts "overlay ActionDispatch::Request remote_ip passed"
 "##,
     );

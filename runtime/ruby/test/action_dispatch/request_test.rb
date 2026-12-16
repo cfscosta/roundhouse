@@ -405,4 +405,49 @@ class ActionDispatchRequestTest < Minitest::Test
       assert_equal "upstream.test", req.host, "expected #{peer} to ignore X-Forwarded-Host"
     end
   end
+
+  def test_test_request_create_does_not_stringify_unrelated_env_values
+    scratch = Object.new
+    scratch.define_singleton_method(:to_s) { raise "should not be called" }
+    req = ActionDispatch::TestRequest.create({
+      "HTTP_HOST" => "chat.test",
+      "custom.scratch" => scratch,
+    })
+    assert_equal "chat.test", req.host
+    assert_same scratch, req.env["custom.scratch"]
+  end
+
+  def test_scoped_link_local_ipv6_peer_port_validation_and_invalid_utf8_xff
+    # Scoped link-local IPv6 peer is trusted; malformed or global scoped zones are not.
+    req = ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "fe80::1%eth0",
+      "HTTP_HOST" => "upstream.test",
+      "HTTP_X_FORWARDED_HOST" => "public.test",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+    })
+    assert_equal "public.test", req.host
+    assert_equal "198.51.100.7", req.remote_ip
+    refute ActionDispatch::Request.trusted_forwarded_host_peer?("fe80::1%")
+    refute ActionDispatch::Request.trusted_forwarded_host_peer?("fe80::1%bad zone")
+    refute ActionDispatch::Request.trusted_forwarded_host_peer?("2001:db8::1%eth0")
+
+    # Malformed port suffixes and trailing bracket junk are skipped.
+    assert_equal "198.51.100.7", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "127.0.0.1",
+      "HTTP_X_FORWARDED_FOR" => "198.51.100.7, 192.0.2.8:bad-port, [2001:db8::42]junk, [2001:db8::42]:99999",
+    }).remote_ip
+
+    # Invalid UTF-8 entries in X-Forwarded-For are skipped without raising.
+    bad_utf8 = (+"198.51.100.7, \xFF, 10.0.0.4").force_encoding("UTF-8")
+    assert_equal "198.51.100.7", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "127.0.0.1",
+      "HTTP_X_FORWARDED_FOR" => bad_utf8,
+    }).remote_ip
+
+    only_bad = (+"\xFF").force_encoding("UTF-8")
+    assert_equal "127.0.0.1", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "127.0.0.1",
+      "HTTP_X_FORWARDED_FOR" => only_bad,
+    }).remote_ip
+  end
 end
