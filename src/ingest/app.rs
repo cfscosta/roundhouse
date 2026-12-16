@@ -3592,7 +3592,7 @@ end
                     }
                 });
                 if let Some(sigs) = unwrap_or_record(parsed)? {
-                    let instance = crate::rbs::parse_instance_method_names(&source).unwrap_or_default();
+                    let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
                     for (class_id, methods) in sigs {
                         // This file's word on each method wins, so it also says which side it was declared on.
                         let sides = app.rbs_instance_methods.entry(class_id.clone()).or_default();
@@ -4524,7 +4524,7 @@ fn read_source_gem_sigs<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: 
             let Ok(source) = vfs.read_to_string(&file) else { continue };
             let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_app_signatures(&source));
             let Ok(signatures) = parsed else { continue };
-            let instance = crate::rbs::parse_instance_method_names(&source).unwrap_or_default();
+            let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
             for (class_id, methods) in signatures {
                 let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
                 for (method, ty) in methods {

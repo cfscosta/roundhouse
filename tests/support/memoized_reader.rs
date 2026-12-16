@@ -33,6 +33,11 @@ pub const SINGLETON_DECLARED: &str = "singleton_declared";
 pub const DECLARED_CONTRADICTED: &str = "declared_contradicted";
 /// The same, the declaration shipped by the gem.
 pub const SHIPPED_SIG_CONTRADICTED: &str = "shipped_sig_contradicted";
+/// The app declares the presenter's instance `h` one thing and its class-side `h` a view context (the table keeps one
+/// type for the name), and the instance `h` defines itself as an app object the analyzer cannot type.
+pub const BOTH_SIDES_DECLARED: &str = "both_sides_declared";
+/// The same, shipped by the gem.
+pub const SHIPPED_SIG_BOTH_SIDES: &str = "shipped_sig_both_sides";
 /// The same, the class-side declaration shipped by the gem.
 pub const SHIPPED_SIG_SINGLETON: &str = "shipped_sig_singleton";
 /// Declared on the base; the presenter defines `h` itself, answering an app object, and declares nothing.
@@ -54,6 +59,8 @@ fn sig(namespace: &str, ret: &str) -> String {
 /// The presenter's CLASS-side `h`: not a declaration of the instance `h` it defines.
 const CLASS_SIDE_H: &str = "class UserPresenter\n  def self.h: () -> ActionView::Base\nend\n";
 
+/// The presenter's instance `h` declared an app class, then its class-side `h` a view context.
+const BOTH_SIDES_H: &str = "class UserPresenter\n  def h: () -> Linker2\n  def self.h: () -> ActionView::Base\nend\n";
 /// The presenter's own INSTANCE `h`, declared a view context.
 const OWN_H: &str = "class UserPresenter\n  def h: () -> ActionView::Base\nend\n";
 
@@ -68,6 +75,7 @@ fn source_gem(variant: &str) -> bool {
             | SHIPPED_SIG_OVERRIDE
             | SHIPPED_SIG_SINGLETON
             | SHIPPED_SIG_CONTRADICTED
+            | SHIPPED_SIG_BOTH_SIDES
     )
 }
 
@@ -78,6 +86,7 @@ fn shipped_sig(variant: &str) -> Option<String> {
         SHIPPED_SIG_WRONG_TYPE => Some(sig("LulalalaPresenter", "Linker2")),
         SHIPPED_SIG_SINGLETON => Some(sig("LulalalaPresenter", "ActionView::Base") + CLASS_SIDE_H),
         SHIPPED_SIG_CONTRADICTED => Some(sig("LulalalaPresenter", "ActionView::Base") + OWN_H),
+        SHIPPED_SIG_BOTH_SIDES => Some(sig("LulalalaPresenter", "ActionView::Base") + BOTH_SIDES_H),
         _ => None,
     }
 }
@@ -88,6 +97,7 @@ fn declaration(variant: &str) -> Option<String> {
         DECLARED | OVERRIDE_UNDECLARED => Some(sig("GemPresenter", "ActionView::Base")),
         SINGLETON_DECLARED => Some(sig("GemPresenter", "ActionView::Base") + CLASS_SIDE_H),
         DECLARED_CONTRADICTED => Some(sig("GemPresenter", "ActionView::Base") + OWN_H),
+        BOTH_SIDES_DECLARED => Some(sig("GemPresenter", "ActionView::Base") + BOTH_SIDES_H),
         SOURCE_GEM => Some(sig("LulalalaPresenter", "ActionView::Base")),
         SHIPPED_SIG_APP_WINS => Some(sig("LulalalaPresenter", "Linker2")),
         WRONG_TYPE => Some(sig("GemPresenter", "Linker2")),
@@ -99,8 +109,18 @@ fn presenter(variant: &str) -> String {
     let superclass = if source_gem(variant) { "LulalalaPresenter::Base" } else { "GemPresenter::Base" };
     let own_reader = if matches!(
         variant,
-        OVERRIDE_UNDECLARED | SHIPPED_SIG_OVERRIDE | SINGLETON_DECLARED | SHIPPED_SIG_SINGLETON | DECLARED_CONTRADICTED | SHIPPED_SIG_CONTRADICTED
-    ) { "  def h\n    Linker2.new\n  end\n\n" } else { "" };
+        OVERRIDE_UNDECLARED
+            | SHIPPED_SIG_OVERRIDE
+            | DECLARED_CONTRADICTED
+            | SHIPPED_SIG_CONTRADICTED
+    ) {
+        "  def h\n    Linker2.new\n  end\n\n"
+    } else if matches!(variant, SINGLETON_DECLARED | SHIPPED_SIG_SINGLETON | BOTH_SIDES_DECLARED | SHIPPED_SIG_BOTH_SIDES) {
+        // A body the analyzer cannot type, so only the declarations are in play.
+        "  def h\n    Object.const_get(ENV.fetch(\"LINKER_CLASS\", \"Linker2\")).new\n  end\n\n"
+    } else {
+        ""
+    };
     format!(
         "class UserPresenter < {superclass}\n{own_reader}  def link\n    h.link_to(\"<m>\", \"/m\")\n  end\n\n  def shout\n    h.truncate(\"<s>\")\n  end\n\n  def own\n    Linker2.new.link_to(\"<o>\")\n  end\nend\n"
     )
@@ -161,7 +181,9 @@ pub fn expectations(variant: &str) -> (Vec<&'static str>, Vec<&'static str>) {
         | SINGLETON_DECLARED
         | SHIPPED_SIG_SINGLETON
         | DECLARED_CONTRADICTED
-        | SHIPPED_SIG_CONTRADICTED => (vec!["g1:&lt;m&gt;"], vec!["g1:<m>", "g1:<a"]),
+        | SHIPPED_SIG_CONTRADICTED
+        | BOTH_SIDES_DECLARED
+        | SHIPPED_SIG_BOTH_SIDES => (vec!["g1:&lt;m&gt;"], vec!["g1:<m>", "g1:<a"]),
         other => panic!("unknown variant {other}"),
     }
 }

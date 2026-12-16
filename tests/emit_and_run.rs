@@ -24203,6 +24203,10 @@ gem_reader!(a_gems_class_side_declaration_does_not_vouch_for_an_instance_reader,
 /// follows it too. The presenter's own `h` answers an app object, declared `ActionView::Base` or not.
 gem_reader!(a_declaration_the_body_contradicts_is_not_trusted, memoized_reader::DECLARED_CONTRADICTED);
 gem_reader!(a_gems_declaration_the_body_contradicts_is_not_trusted, memoized_reader::SHIPPED_SIG_CONTRADICTED);
+/// The table keeps one type for a name declared on both sides, so a name that is also declared on the class side is no
+/// instance declaration at all, whichever type the table holds. The app's `sig/`, and the gem's.
+gem_reader!(a_name_declared_on_both_sides_is_not_an_instance_declaration, memoized_reader::BOTH_SIDES_DECLARED);
+gem_reader!(a_gems_name_declared_on_both_sides_is_not_an_instance_declaration, memoized_reader::SHIPPED_SIG_BOTH_SIDES);
 
 #[test]
 #[ignore = "requires the Spinel toolchain"]
