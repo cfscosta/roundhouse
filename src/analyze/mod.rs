@@ -7382,76 +7382,119 @@ impl Analyzer {
         defined: &BTreeSet<ParamKey>,
         open: &mut BTreeSet<(ParamKey, usize)>,
     ) -> Vec<(ParamKey, Vec<Ty>)> {
-        let mut placed: HashMap<(&ClassId, &Symbol, SiteRecv), Option<ParamKey>> = HashMap::default();
+        let mut placed: HashMap<(&ClassId, &Symbol, SiteRecv), Vec<ParamKey>> = HashMap::default();
+        let mut children: Option<HashMap<&ClassId, Vec<&ClassId>>> = None;
         let mut observations = Vec::new();
         for &(class_id, (_, method, arg_tys, kw_tys, recv)) in sites {
-            let key = placed
+            let keys = placed
                 .entry((class_id, method, *recv))
-                .or_insert_with(|| self.param_key(defined, class_id.clone(), method.clone(), *recv))
+                .or_insert_with(|| {
+                    let Some(key) = self.param_key(defined, class_id.clone(), method.clone(), *recv) else { return Vec::new() };
+                    let children = children.get_or_insert_with(|| self.subclasses_by_parent());
+                    let below = self.overrides_below(children, defined, class_id, &key);
+                    std::iter::once(key).chain(below).collect()
+                })
                 .clone();
-            let Some(key) = key else { continue };
-            // Not the placed row: keyword placement pads the slots a call leaves to their defaults with the same `Var`.
-            let positional = arg_tys.len().saturating_sub(usize::from(kw_tys.group));
-            let shape = params_by_method.get(&key).or_else(|| {
-                // Not an includer whose own `def`s disagree: Ruby runs those, never the module's.
-                if params_by_method.poisoned.contains(&key) {
-                    return None;
+            for key in keys {
+                // Not the placed row: keyword placement pads the slots a call leaves to their defaults with the same `Var`.
+                let positional = arg_tys.len().saturating_sub(usize::from(kw_tys.group));
+                let shape = params_by_method.get(&key).or_else(|| {
+                    // Not an includer whose own `def`s disagree: Ruby runs those, never the module's.
+                    if params_by_method.poisoned.contains(&key) {
+                        return None;
+                    }
+                    let (shape, keyword_named) = self.included_param_shape(&key, params_by_method)?;
+                    // Not past a `*rest`: a row puts every positional after it in the rest slot,
+                    // so a keyword placed on its own index would read as one more rest element.
+                    if shape.slots.iter().any(|(_, kind)| matches!(kind, ParamKind::Rest)) {
+                        return None;
+                    }
+                    // The module's shape places a key by name, keyword or not, so
+                    // only where every key names a source keyword: `f(name: x)`
+                    // against `def f(name)` binds the whole Hash, as Ruby does.
+                    // A call with no keyword group places nothing.
+                    let by_keyword = kw_tys.splat.is_none()
+                        && !kw_tys.anonymous_forward
+                        && if kw_tys.keys.is_empty() {
+                            !kw_tys.group
+                        } else {
+                            kw_tys.keys.iter().all(|(k, _)| keyword_named.contains(k))
+                        };
+                    by_keyword.then_some(shape)
+                });
+                for (i, t) in arg_tys.iter().take(positional).enumerate() {
+                    // Not skipped without a shape: a concern's method keys to the includer, which has none, and its row folds into the module's.
+                    let plain = shape.is_none_or(|s| s.slots.get(i).is_some_and(|(_, kind)| matches!(kind, ParamKind::Required | ParamKind::Optional)));
+                    if plain && leaves_unknown(t) {
+                        open.insert((key.clone(), i));
+                    }
                 }
-                let (shape, keyword_named) = self.included_param_shape(&key, params_by_method)?;
-                // Not past a `*rest`: a row puts every positional after it in the rest slot,
-                // so a keyword placed on its own index would read as one more rest element.
-                if shape.slots.iter().any(|(_, kind)| matches!(kind, ParamKind::Rest)) {
-                    return None;
-                }
-                // The module's shape places a key by name, keyword or not, so
-                // only where every key names a source keyword: `f(name: x)`
-                // against `def f(name)` binds the whole Hash, as Ruby does.
-                // A call with no keyword group places nothing.
-                let by_keyword = kw_tys.splat.is_none()
-                    && !kw_tys.anonymous_forward
-                    && if kw_tys.keys.is_empty() {
-                        !kw_tys.group
-                    } else {
-                        kw_tys.keys.iter().all(|(k, _)| keyword_named.contains(k))
-                    };
-                by_keyword.then_some(shape)
-            });
-            for (i, t) in arg_tys.iter().take(positional).enumerate() {
-                // Not skipped without a shape: a concern's method keys to the includer, which has none, and its row folds into the module's.
-                let plain = shape.is_none_or(|s| s.slots.get(i).is_some_and(|(_, kind)| matches!(kind, ParamKind::Required | ParamKind::Optional)));
-                if plain && leaves_unknown(t) {
-                    open.insert((key.clone(), i));
-                }
-            }
-            let arg_tys = Self::place_keyword_args(shape, arg_tys.clone(), kw_tys.clone());
-            {
-                let mut defaulted = self.defaulted_param_slots.lock().unwrap_or_else(|e| e.into_inner());
-                match shape {
-                    Some(shape) => {
-                        // Not a positional argument nobody typed: the join leaves it out (`open_param_slots`), the default unused.
-                        // A module's shape (`included_param_shape`): its flattened keyword a key filled is not left to its default.
-                        let from_module = params_by_method.get(&key).is_none();
-                        for (i, (name, kind)) in shape.slots.iter().enumerate() {
-                            let left = match kind {
-                                ParamKind::Optional => {
-                                    i >= positional && !(from_module && kw_tys.keys.iter().any(|(k, _)| k == name))
+                let arg_tys = Self::place_keyword_args(shape, arg_tys.clone(), kw_tys.clone());
+                {
+                    let mut defaulted = self.defaulted_param_slots.lock().unwrap_or_else(|e| e.into_inner());
+                    match shape {
+                        Some(shape) => {
+                            // Not a positional argument nobody typed: the join leaves it out (`open_param_slots`), the default unused.
+                            // A module's shape (`included_param_shape`): its flattened keyword a key filled is not left to its default.
+                            let from_module = params_by_method.get(&key).is_none();
+                            for (i, (name, kind)) in shape.slots.iter().enumerate() {
+                                let left = match kind {
+                                    ParamKind::Optional => {
+                                        i >= positional && !(from_module && kw_tys.keys.iter().any(|(k, _)| k == name))
+                                    }
+                                    ParamKind::Keyword { required: false } => arg_tys.get(i).is_none_or(|t| t.is_unknown()),
+                                    _ => false,
+                                };
+                                if left {
+                                    defaulted.insert((key.clone(), i));
                                 }
-                                ParamKind::Keyword { required: false } => arg_tys.get(i).is_none_or(|t| t.is_unknown()),
-                                _ => false,
-                            };
-                            if left {
-                                defaulted.insert((key.clone(), i));
                             }
                         }
-                    }
-                    None => {
-                        defaulted.insert((key.clone(), usize::MAX));
+                        None => {
+                            defaulted.insert((key.clone(), usize::MAX));
+                        }
                     }
                 }
+                observations.push((key, arg_tys));
             }
-            observations.push((key, arg_tys));
         }
         observations
+    }
+
+    fn subclasses_by_parent(&self) -> HashMap<&ClassId, Vec<&ClassId>> {
+        let mut children: HashMap<&ClassId, Vec<&ClassId>> = HashMap::default();
+        for (id, info) in &self.classes {
+            if let Some(parent) = &info.parent {
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        children
+    }
+
+    /// The `def`s of `key`'s method that subclasses of the receiver's class put in front of `key`'s: Ruby runs them when the receiver is one of those subclasses.
+    fn overrides_below(
+        &self,
+        children: &HashMap<&ClassId, Vec<&ClassId>>,
+        defined: &BTreeSet<ParamKey>,
+        receiver: &ClassId,
+        key: &ParamKey,
+    ) -> Vec<ParamKey> {
+        let (_, method, side) = key;
+        let mut out = Vec::new();
+        let mut seen: crate::det::HashSet<&ClassId> = Default::default();
+        let mut stack: Vec<&ClassId> = children.get(receiver).cloned().unwrap_or_default();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let own = (id.clone(), method.clone(), *side);
+            if defined.contains(&own) && own != *key {
+                out.push(own);
+            }
+            stack.extend(children.get(id).into_iter().flatten().copied());
+        }
+        out.sort();
+        out
     }
 
     /// The shape of the module `def` a call keyed to an includer reaches.
