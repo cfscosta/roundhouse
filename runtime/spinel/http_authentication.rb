@@ -170,7 +170,7 @@ module ActionController
 
     module Basic
       def self.user_name_and_password(request)
-        HttpAuthentication.basic_credentials(request.authorization.to_s)
+        decode_credentials(request).split(":", 2)
       end
 
       def self.decode_credentials(request)

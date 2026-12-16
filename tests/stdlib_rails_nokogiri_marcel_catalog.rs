@@ -191,6 +191,38 @@ class TempProbe
   def without_block
     Tempfile.open("x").path
   end
+
+  def to_path_non_null
+    Tempfile.open("x").to_path
+  end
+
+  def create_no_block
+    Tempfile.create("x")
+  end
+
+  def instance_open_ignores_block
+    Tempfile.new("x").open { "hello" }.path
+  end
+
+  def read_all
+    Tempfile.new("x").read
+  end
+
+  def read_limited
+    Tempfile.new("x").read(1)
+  end
+
+  def flush_file
+    Tempfile.new("x").flush
+  end
+
+  def binmode_file
+    Tempfile.new("x").binmode
+  end
+
+  def unlink_result
+    Tempfile.new("x").unlink
+  end
 end
 "#;
     let tree: HashMap<PathBuf, Vec<u8>> = [
@@ -210,13 +242,30 @@ end
         .collect();
     assert!(
         errors.is_empty(),
-        "Tempfile.open/create with block must propagate block return type: {errors:?}"
+        "Tempfile methods must type cleanly: {errors:?}"
     );
     let cls = app.library_classes.iter().find(|c| c.name.0.as_str() == "TempProbe").unwrap();
-    for name in ["from_open", "from_create", "without_block"] {
-        let m = cls.methods.iter().find(|m| m.name.as_str() == name).unwrap();
-        assert_eq!(m.body.ty.as_ref(), Some(&roundhouse::ty::Ty::Str), "{name}: {:?}", m.body.ty);
+    let ty_of = |name: &str| cls.methods.iter().find(|m| m.name.as_str() == name).unwrap().body.ty.clone();
+    let str_or_nil = roundhouse::ty::Ty::Union {
+        variants: vec![roundhouse::ty::Ty::Str, roundhouse::ty::Ty::Nil].into(),
+    };
+    let bool_or_nil = roundhouse::ty::Ty::Union {
+        variants: vec![roundhouse::ty::Ty::Bool, roundhouse::ty::Ty::Nil].into(),
+    };
+    let file_ty = roundhouse::ty::Ty::Class {
+        id: roundhouse::ident::ClassId(roundhouse::ident::Symbol::from("File")),
+        args: vec![].into(),
+    };
+    for name in ["from_open", "from_create", "to_path_non_null", "instance_open_ignores_block", "read_all"] {
+        assert_eq!(ty_of(name), Some(roundhouse::ty::Ty::Str), "{name}: {:?}", ty_of(name));
     }
+    for name in ["without_block", "read_limited"] {
+        assert_eq!(ty_of(name), Some(str_or_nil.clone()), "{name}: {:?}", ty_of(name));
+    }
+    for name in ["create_no_block", "flush_file", "binmode_file"] {
+        assert_eq!(ty_of(name), Some(file_ty.clone()), "{name}: {:?}", ty_of(name));
+    }
+    assert_eq!(ty_of("unlink_result"), Some(bool_or_nil), "unlink_result: {:?}", ty_of("unlink_result"));
 }
 
 #[test]
@@ -301,5 +350,172 @@ raise "nil request_id should omit request-id attr in #{frag1.inspect}" if frag1.
     assert!(
         emitted_probe.contains("runtime/active_support_digest"),
         "Spinel emitted RuntimeProbe should require runtime/active_support_digest:\n{emitted_probe}"
+    );
+}
+
+#[test]
+fn coderabbit_fixes_verified_end_to_end() {
+    // 1. CRuby runtime checks:
+    //    - Initializer-only ActiveSupport::Digest boots cleanly + hash_digest_class= returns assigned class
+    //    - HttpAuthentication::Basic.user_name_and_password preserves [] / ["u"] / ["u", "p:q"]
+    //    - broadcast_refresh_to handles **attributes (method: :morph), blank/nil filtering, empty-stream guard,
+    //      and shares StreamName.stream_name_from normalization with subscriptions
+    //    - ActiveStorage::Analyzer & NullAnalyzer accept? run cleanly
+    //    - rescue ActionView::Template::Error propagates unmatched RuntimeError without NameError
+    emit_and_run::empty_app()
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write(
+            "config/initializers/digest_boot.rb",
+            "BOOT_DIGEST = ActiveSupport::Digest.hexdigest(\"boot\")\n",
+        )
+        .write(
+            "app/models/runtime_checks.rb",
+            r#"class RuntimeChecks
+  def email_match?(addr)
+    addr.to_s.match?(URI::MailTo::EMAIL_REGEXP)
+  end
+
+  def rescue_template_error
+    raise RuntimeError, "original"
+  rescue ActionView::Template::Error
+    "caught"
+  end
+
+  def analyzer_accepts
+    [ActiveStorage::Analyzer.accept?(nil), ActiveStorage::Analyzer::NullAnalyzer.accept?(nil)]
+  end
+end
+"#,
+        )
+        .run_ruby(
+            r##"
+require "digest"
+expected_boot = Digest::SHA256.hexdigest("boot")[0, 32]
+raise "BOOT_DIGEST mismatch: #{BOOT_DIGEST.inspect}" unless BOOT_DIGEST == expected_boot
+
+ret = (ActiveSupport::Digest.hash_digest_class = Digest::SHA256)
+raise "setter must return assigned class, got #{ret.inspect}" unless ret == Digest::SHA256
+
+# Basic auth credential array shape
+req_struct = Struct.new(:authorization)
+missing = ActionController::HttpAuthentication::Basic.user_name_and_password(req_struct.new(nil))
+raise "missing auth expected [], got #{missing.inspect}" unless missing == []
+colonless = ActionController::HttpAuthentication::Basic.user_name_and_password(
+  req_struct.new("Basic #{Base64.strict_encode64("onlyuser")}")
+)
+raise "colonless expected ['onlyuser'], got #{colonless.inspect}" unless colonless == ["onlyuser"]
+with_colons = ActionController::HttpAuthentication::Basic.user_name_and_password(
+  req_struct.new(ActionController::HttpAuthentication::Basic.encode_credentials("alice", "p:a:s:s"))
+)
+raise "with_colons expected ['alice', 'p:a:s:s'], got #{with_colons.inspect}" unless with_colons == ["alice", "p:a:s:s"]
+
+# Turbo broadcast_refresh_to: **attributes, flattening/filtering, empty-stream guard, shared normalizer
+Broadcasts.reset_log!
+Turbo::StreamsChannel.broadcast_refresh_to("agents", method: :morph)
+Turbo::StreamsChannel.broadcast_refresh_to(nil, "agents")
+Turbo::StreamsChannel.broadcast_refresh_to(["agents", []])
+Turbo::StreamsChannel.broadcast_refresh_to(nil, "", "   ")
+custom = Class.new do
+  def to_s = "display-7"
+  def to_param = "token-7"
+end.new
+Turbo::StreamsChannel.broadcast_refresh_to(custom, :messages)
+log = Broadcasts.log
+raise "expected 4 broadcasts (empty skipped), got #{log.length}" unless log.length == 4
+frag_morph = Broadcasts.render_fragment(action: log[0][:action], target: log[0][:target], html: log[0][:html], attributes: log[0][:attributes])
+raise "expected method=\"morph\" in #{frag_morph.inspect}" unless frag_morph.include?('method="morph"')
+raise "expected 'agents' for nil+agents, got #{log[1][:stream].inspect}" unless log[1][:stream] == "agents"
+raise "expected 'agents' for nested empty, got #{log[2][:stream].inspect}" unless log[2][:stream] == "agents"
+sub_stream = Turbo::Streams::StreamName.stream_name_from([custom, :messages])
+raise "refresh stream #{log[3][:stream].inspect} != subscription stream #{sub_stream.inspect}" unless log[3][:stream] == sub_stream
+
+# Analyzer & NullAnalyzer + ActionView::Template::Error rescue + EMAIL_REGEXP
+checks = RuntimeChecks.new
+raise "email_match? failed" unless checks.email_match?("a@b.co") && !checks.email_match?("nope")
+raise "analyzer_accepts mismatch" unless checks.analyzer_accepts == [false, true]
+got_err = begin
+  checks.rescue_template_error
+  nil
+rescue RuntimeError => e
+  e.message
+end
+raise "original RuntimeError should propagate, got #{got_err.inspect}" unless got_err == "original"
+"##,
+        )
+        .assert_passes();
+
+    // 2. Rust target emits a concrete regex for URI::MailTo::EMAIL_REGEXP (never undefined EMAIL_REGEXP)
+    let (rust_dir, rust_errors) = emit_and_run::empty_app()
+        .write(
+            "db/schema.rb",
+            "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"contacts\", force: :cascade do |t|\n    t.string \"email\", null: false\n  end\nend\n",
+        )
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write(
+            "app/models/contact.rb",
+            "class Contact < ActiveRecord::Base\n  def valid_email?\n    email.to_s.match?(URI::MailTo::EMAIL_REGEXP)\n  end\nend\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Rust);
+    assert!(rust_errors.is_empty(), "Rust emit errors: {rust_errors:?}");
+    let rust_src = std::fs::read_to_string(rust_dir.join("src/models/contact.rs")).unwrap_or_default();
+    assert!(
+        rust_src.contains("regex::Regex::new(") && !rust_src.contains("EMAIL_REGEXP"),
+        "Rust should emit concrete Regex::new and never reference undefined EMAIL_REGEXP:\n{rust_src}"
+    );
+
+    // 3. Spinel refuses Nokogiri::XML::Node.new while CRuby accepts it
+    let node_app = || {
+        emit_and_run::empty_app()
+            .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
+            .write(
+                "app/controllers/application_controller.rb",
+                "class ApplicationController < ActionController::Base\nend\n",
+            )
+            .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+            .write(
+                "app/models/node_probe.rb",
+                "class NodeProbe\n  def make(html)\n    frag = Nokogiri::HTML::DocumentFragment.parse(html.to_s)\n    Nokogiri::XML::Node.new(\"span\", frag.document)\n  end\nend\n",
+            )
+    };
+    let (_ruby_node_dir, ruby_node_errors) = node_app().emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(ruby_node_errors.is_empty(), "CRuby should accept Nokogiri::XML::Node.new: {ruby_node_errors:?}");
+    let (_spinel_node_dir, spinel_node_errors) = node_app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(
+        spinel_node_errors.iter().any(|e| e.contains("Nokogiri::XML::Node.new")),
+        "Spinel must reject Nokogiri::XML::Node.new with a target-specific diagnostic, got: {spinel_node_errors:?}"
+    );
+
+    // 4. Test-only Marcel reference declares and requires marcel in CRuby tree
+    let (test_marcel_dir, test_marcel_errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write(
+            "test/models/marcel_only_test.rb",
+            "require \"test_helper\"\nclass MarcelOnlyTest < ActiveSupport::TestCase\n  test \"detects mime\" do\n    assert_equal \"text/plain\", Marcel::MimeType.for(name: \"a.txt\")\n  end\nend\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(test_marcel_errors.is_empty(), "Test-only Marcel emit errors: {test_marcel_errors:?}");
+    let test_gemfile = std::fs::read_to_string(test_marcel_dir.join("Gemfile")).unwrap_or_default();
+    let test_helper = std::fs::read_to_string(test_marcel_dir.join("test/test_helper.rb")).unwrap_or_default();
+    assert!(
+        test_gemfile.contains("\"marcel\""),
+        "Test-only Marcel should declare marcel in Gemfile:\n{test_gemfile}"
+    );
+    assert!(
+        test_helper.contains("require \"marcel\""),
+        "Test-only Marcel should require marcel in test_helper.rb:\n{test_helper}"
     );
 }

@@ -2675,6 +2675,7 @@ impl<'a> BodyTyper<'a> {
                             return Ty::Class { id: id.clone(), args: args.clone() };
                         }
                         if cid == id
+                            && !instance_receiver
                             && !source_here
                             && source_ancestor.is_none()
                             && cid.0.as_str() == "Tempfile"
@@ -2688,6 +2689,16 @@ impl<'a> BodyTyper<'a> {
                     }
                     if !kernel_class_side && !class_dynamic_finder && let Some(ty) = cls.instance_methods.get(method) {
                         if !controller_writer || instance_receiver {
+                            if cid == id
+                                && instance_receiver
+                                && !cls.source_instance_methods.contains(method)
+                                && cid.0.as_str() == "Tempfile"
+                                && method.as_str() == "read"
+                                && !call_args.is_empty()
+                                && !matches!(call_args[0].ty, Some(Ty::Nil))
+                            {
+                                return Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+                            }
                             return unwrap_fn_ret(&subst(ty));
                         }
 

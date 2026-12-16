@@ -336,13 +336,16 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("decode_credentials", Ty::Str),
     ], &[]);
     let tempfile = || Ty::Class { id: ClassId(Symbol::from("Tempfile")), args: vec![].into() };
+    let file = || Ty::Class { id: ClassId(Symbol::from("File")), args: vec![].into() };
+    let bool_or_nil = || Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() };
     register_stdlib_class(classes, "Tempfile", &[
-        ("new", tempfile()), ("open", tempfile()), ("create", tempfile()),
+        ("new", tempfile()), ("open", tempfile()), ("create", file()),
     ], &[
-        ("path", Ty::Str), ("to_path", Ty::Str),
+        ("open", file()),
+        ("path", str_or_nil()), ("to_path", Ty::Str),
         ("read", Ty::Str), ("write", Ty::Int), ("puts", Ty::Nil), ("print", Ty::Nil),
-        ("rewind", Ty::Int), ("flush", tempfile()), ("binmode", tempfile()),
-        ("close", Ty::Nil), ("close!", Ty::Nil), ("unlink", Ty::Nil),
+        ("rewind", Ty::Int), ("flush", file()), ("binmode", file()),
+        ("close", Ty::Nil), ("close!", Ty::Nil), ("unlink", bool_or_nil()),
         ("size", Ty::Int), ("pos", Ty::Int),
     ]);
     register_stdlib_class(classes, "File", &[
@@ -354,7 +357,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("extname", Ty::Str), ("expand_path", Ty::Str), ("size", Ty::Int),
         // CRuby: `File.mtime/atime/ctime(path) -> Time`.
         ("mtime", Ty::Time), ("atime", Ty::Time), ("ctime", Ty::Time),
-    ], &[]);
+    ], &[
+        ("path", Ty::Str), ("to_path", Ty::Str), ("size", Ty::Int), ("pos", Ty::Int),
+    ]);
     register_stdlib_class(classes, "Dir", &[
         ("entries", str_arr()), ("glob", str_arr()), ("[]", str_arr()),
         ("exist?", Ty::Bool), ("exists?", Ty::Bool), ("mkdir", Ty::Int),
