@@ -131,10 +131,19 @@ module CableSolid
     dir = File.dirname(path)
     FileUtils.mkdir_p(dir) unless dir.empty? || File.directory?(dir)
     db = SQLite3::Database.new(path)
-    db.busy_timeout = BUSY_TIMEOUT_MS
-    db.execute("PRAGMA journal_mode = WAL")
-    SCHEMA.each { |statement| db.execute(statement) }
-    db
+    begin
+      db.busy_timeout = BUSY_TIMEOUT_MS
+      db.execute("PRAGMA journal_mode = WAL")
+      SCHEMA.each { |statement| db.execute(statement) }
+      db
+    rescue StandardError
+      begin
+        db.close unless db.closed?
+      rescue StandardError
+        nil
+      end
+      raise
+    end
   end
 
   # This process's writer, opened at its first publish (per pid: a forked
@@ -158,7 +167,13 @@ module CableSolid
         [timestamp(Time.now), SQLite3::Blob.new(name), SQLite3::Blob.new(message_json), channel_hash(name)]
       )
       inserted_id = db.last_insert_row_id
-      trim(db, 1, inserted_id) if autotrim?
+      if autotrim?
+        begin
+          trim(db, 1, inserted_id)
+        rescue StandardError => e
+          $stderr.puts("solid_cable trim failed: #{e.class}: #{e.message}")
+        end
+      end
     end
     nil
   end
