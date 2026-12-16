@@ -634,35 +634,50 @@ module Dom
   end
 
   # The value of attribute `name` in a start tag: "" for a bare one, nil
-  # when absent. The name counts only whole, after HTML whitespace and
-  # before `=`, whitespace, `>` or `/` (`disabled` is not in
-  # `data-disabled`, and `src` may follow a newline).
+  # when absent. The tag is read token by token, as an HTML tokenizer
+  # reads it: names are separated by HTML whitespace (space, tab, LF, FF,
+  # CR) and a quoted value is skipped whole, so `disabled` is not in
+  # `data-disabled` and `value` is not inside `title="a value"`.
   def self.attr_value(tag, name)
     return nil if name == ""
-    from = 0
-    while (at = tag.index(name, from))
-      before = at == 0 ? "" : tag[at - 1, 1].to_s
-      after = tag[at + name.length, 1].to_s
-      if (before == " " || before == "\n" || before == "\t" || before == "\r") &&
-         (after == "=" || after == " " || after == "\n" || after == "\t" || after == "\r" || after == ">" || after == "/" || after == "")
-        return "" unless after == "="
-        quote = tag[at + name.length + 1, 1].to_s
-        rest = tag[at + name.length + 2, tag.length].to_s
-        if quote == "\"" || quote == "'"
-          close = rest.index(quote)
-          return close.nil? ? rest : rest[0, close].to_s
-        end
-        raw = tag[at + name.length + 1, tag.length].to_s
-        stop = raw.length
-        [" ", ">", "\n", "\t"].each do |c|
-          k = raw.index(c)
-          stop = k if !k.nil? && k < stop
-        end
-        return raw[0, stop].to_s
+    i = 0
+    n = tag.length
+    # Past `<tagname`.
+    i += 1 while i < n && !html_space?(tag[i, 1].to_s) && tag[i, 1] != ">"
+    while i < n
+      c = tag[i, 1].to_s
+      if html_space?(c) || c == "/"
+        i += 1
+        next
       end
-      from = at + 1
+      break if c == ">"
+      start = i
+      i += 1 while i < n && !html_space?(tag[i, 1].to_s) && tag[i, 1] != "=" && tag[i, 1] != ">" && tag[i, 1] != "/"
+      attr = tag[start, i - start].to_s
+      i += 1 while i < n && html_space?(tag[i, 1].to_s)
+      value = ""
+      if i < n && tag[i, 1] == "="
+        i += 1
+        i += 1 while i < n && html_space?(tag[i, 1].to_s)
+        q = tag[i, 1].to_s
+        if q == "\"" || q == "'"
+          close = tag.index(q, i + 1)
+          close = n if close.nil?
+          value = tag[i + 1, close - i - 1].to_s
+          i = close + 1
+        else
+          from = i
+          i += 1 while i < n && !html_space?(tag[i, 1].to_s) && tag[i, 1] != ">"
+          value = tag[from, i - from].to_s
+        end
+      end
+      return value if attr == name
     end
     nil
+  end
+
+  def self.html_space?(c)
+    c == " " || c == "\t" || c == "\n" || c == "\f" || c == "\r"
   end
 
   def self.selector_attrs(chunk)

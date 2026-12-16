@@ -49,7 +49,7 @@ fn app() -> emit_and_run::Overlay {
         )
         .write(
             "app/views/drafts/new.html.erb",
-            "<%= render \"form\", article: @article %>\n<%= button_to \"Quick draft\", drafts_path, params: { article: { title: \"Quick\", body: \"Quick body text\", tag_ids: [ 2, 1 ] } }, form: { data: { turbo: false }, class: \"quick\" } %>\n<img\nsrc=\"/install-edge.png\" alt=\"edge\">\n<span data-disabled=\"1\">x</span>\n",
+            "<%= render \"form\", article: @article %>\n<%= button_to \"Quick draft\", drafts_path, params: { article: { title: \"Quick\", body: \"Quick body text\", tag_ids: [ 2, 1 ] } }, form: { data: { turbo: false }, class: \"quick\" } %>\n<img\nsrc=\"/install-edge.png\" alt=\"edge\">\n<span data-disabled=\"1\">x</span>\n<input title=\"a value\" value=\"abc\"><button type=\"button\"\u{c}disabled>off</button>\n",
         )
         .write(
             "app/views/drafts/_form.html.erb",
@@ -95,7 +95,12 @@ class DraftsControllerTest < ActionDispatch::IntegrationTest
     assert_select "form.quick[action$='/drafts']"
     # A name after any whitespace, and only a whole one.
     assert_select "[src*='install-edge']"
-    assert_select "[disabled]", 0
+    # Whole names after any HTML whitespace (form feed too), and never a
+    # word inside another attribute's quoted value.
+    assert_select "[disabled]"
+    assert_select "button[disabled]"
+    assert_select "span[disabled]", 0
+    assert_select "input[value='abc']"
     assert_select "form.quick button[params]", 0
   end
 
