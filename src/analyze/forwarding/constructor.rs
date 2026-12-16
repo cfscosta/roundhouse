@@ -994,10 +994,11 @@ pub(super) fn scan_constructor_mutations(
                 }
             }
         }
-        // Not any receiver's `each`: an app's own may `instance_exec` the block on a singleton class.
+        // Not any receiver's once the app defines that iterator: its own may `instance_exec` the block on a singleton class.
         let kept = match &*expr.node {
             ExprNode::Send { recv: Some(recv), method, block: Some(block), .. }
-                if KEEPS_SELF.contains(&method.as_str()) && core_receiver(recv, rest_params) =>
+                if KEEPS_SELF.contains(&method.as_str())
+                    && (!context.app_methods.contains(method) || core_receiver(recv, rest_params)) =>
             {
                 Some(block)
             }

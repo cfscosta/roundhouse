@@ -121,23 +121,37 @@ fn a_local_rewritten_in_place_keeps_the_lookup_unknown() {
     ));
 }
 
-/// Only a core receiver's `each` is known to yield without rebinding `self`; an app's own may `instance_exec` the block.
+/// Once the app defines `each`, a receiver handed in may be one whose `each` runs the block on the singleton class.
+const RUNNER: &str = "class Runner\n  def initialize(target)\n    @target = target\n  end\n\n  def each(&block)\n    @target.singleton_class.instance_exec(:new, &block)\n  end\nend\n";
+
 #[test]
 fn an_iterator_on_a_receiver_handed_in_keeps_the_lookup_unknown() {
-    refused(&PANEL.replace("  def self.counters(*names)\n    names.each do |name|", "  def self.counters(runner)\n    runner.each do |name|"));
+    let handed_in = PANEL.replace("  def self.counters(*names)\n    names.each do |name|", "  def self.counters(runner)\n    runner.each do |name|");
+    refused(&format!("{RUNNER}{handed_in}"));
     // A rest parameter written again holds what it was given.
-    refused(&PANEL.replace("  def self.counters(*names)\n    names.each do |name|", "  def self.counters(runner, *names)\n    names = runner\n    names.each do |name|"));
+    refused(&format!("{RUNNER}{}", PANEL.replace("  def self.counters(*names)\n    names.each do |name|", "  def self.counters(runner, *names)\n    names = runner\n    names.each do |name|")));
     // A block parameter of the rest parameter's name holds whatever that block is handed.
-    refused(&PANEL.replace(
+    refused(&(RUNNER.to_owned() + &PANEL.replace(
         "  def self.counters(*names)\n    names.each do |name|",
         "  def self.counters(runner, *names)\n    [runner].each do |names|\n    names.each do |name|",
-    ).replace("      define_method(:\"#{name}_count\") { @slots.fetch(name, []).size }\n    end\n", "      define_method(:\"#{name}_count\") { @slots.fetch(name, []).size }\n    end\n    end\n"));
+    ).replace("      define_method(:\"#{name}_count\") { @slots.fetch(name, []).size }\n    end\n", "      define_method(:\"#{name}_count\") { @slots.fetch(name, []).size }\n    end\n    end\n")));
 }
 
 #[test]
 fn a_computed_name_a_subclass_may_run_as_initialize_keeps_the_lookup_unknown() {
     let inherited = PANEL.replace(ANY_NAME.0, ANY_NAME.1).replacen("class Panel\n", "class BasePanel\n", 1) + "class Panel < BasePanel\nend\n";
     refused(&inherited);
+}
+
+/// With no iterator of the app's own by that name, a receiver handed in (view_component's polymorphic `types`) is core's.
+#[test]
+fn an_iterator_on_a_receiver_handed_in_leaves_the_lookup_known_while_the_app_defines_none() {
+    let handed_in = PANEL.replace("  def self.counters(*names)\n    names.each do |name|", "  def self.counters(types)\n    types.each_with_object({}) do |name, memo|");
+    let lookup: Vec<_> = spinel_errors(&handed_in).into_iter().filter(|e| e.contains(UNKNOWN_LOOKUP)).collect();
+    assert!(lookup.is_empty(), "{lookup:#?}");
+    // The method's own rest parameter stays an Array even once the app defines `each`.
+    let lookup: Vec<_> = spinel_errors(&format!("{RUNNER}{PANEL}")).into_iter().filter(|e| e.contains(UNKNOWN_LOOKUP)).collect();
+    assert!(lookup.is_empty(), "{lookup:#?}");
 }
 
 /// view_component 4's `ViewComponent::Base` includes both: each defines `html_escape` and its aliases, no `new`.
