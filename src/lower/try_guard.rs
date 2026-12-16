@@ -259,10 +259,15 @@ fn may_hold_one_of(ty: &Ty, answerers: &[&'static str], unknown: bool) -> bool {
         Ty::Hash { .. } | Ty::Record { .. } => is("Hash"),
         Ty::Class { id, .. } => match id.0.as_str() {
             "Object" | "BasicObject" => unknown,
-            "Numeric" => is("Integer") || is("Float"),
+            // Not either one: a Numeric may be the one that does not answer.
+            "Numeric" => is("Integer") && is("Float"),
             class => is(class),
         },
-        Ty::Union { variants } => variants.iter().any(|variant| may_hold_one_of(variant, answerers, unknown)),
+        // Not any variant: the call is made on whichever arrives, so `String | Integer` with `squish` would call it on 7.
+        Ty::Union { variants } => {
+            let mut held = variants.iter().filter(|variant| !matches!(variant, Ty::Nil)).peekable();
+            held.peek().is_some() && held.all(|variant| may_hold_one_of(variant, answerers, unknown))
+        }
         _ => unknown,
     }
 }

@@ -452,3 +452,12 @@ fn an_every_object_method_the_emitted_ruby_lacks_stays_narrowed() {
     assert!(src.contains("other.duplicable? if other.is_a?(Stack)"), "{src}");
     assert!(src.contains("n.duplicable? if n.is_a?(Stack)"), "{src}");
 }
+
+/// A receiver that may be one of two core values keeps the nil guard only if both answer: `String | Integer` with
+/// `squish` would otherwise call it on the Integer, where Rails answers nil.
+#[test]
+fn a_union_of_core_values_keeps_the_nil_guard_only_if_every_variant_answers() {
+    let src = probe("    x = other ? \"a b\" : 7\n    x.try(:squish)\n");
+    assert!(!src.contains("x && x.squish"), "an Integer answers no `squish`:\n{src}");
+    assert!(src.contains("x.squish if x.is_a?(Stack)"), "{src}");
+}
