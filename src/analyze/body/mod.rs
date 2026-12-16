@@ -9114,8 +9114,13 @@ fn never_falsy(ty: &Ty) -> bool {
         | Ty::Tuple { .. }
         | Ty::Record { .. }
         | Ty::Relation { .. }
-        | Ty::Class { .. }
         | Ty::Fn(_) => true,
+        // `Object` and `BasicObject` (and `Kernel`, included in `Object`)
+        // admit `nil` and `false`, as do `NilClass` and `FalseClass`.
+        Ty::Class { id, .. } => !matches!(
+            id.0.as_str().trim_start_matches("::"),
+            "Object" | "BasicObject" | "Kernel" | "NilClass" | "FalseClass"
+        ),
         // `Bool` is the whole point of the exclusion — it is the one
         // scalar that carries `false`.
         Ty::Union { variants } => variants.iter().all(never_falsy),
@@ -9507,8 +9512,7 @@ pub(crate) fn resolve_declared_type(
                         }
                     }
                 }
-                if resolve_id(id).is_none()
-                    && let Some(owner_str) = trimmed.strip_suffix("::ClassMethods")
+                if let Some(owner_str) = trimmed.strip_suffix("::ClassMethods")
                     && !owner_str.is_empty()
                 {
                     let owner_raw = if rooted {
@@ -9519,10 +9523,16 @@ pub(crate) fn resolve_declared_type(
                     if let Some(owner) = resolve_id(&owner_raw)
                         && classes.get(&owner).is_some_and(|info| info.is_module)
                     {
-                        return Ty::Class {
-                            id: ClassId(Symbol::from("Class")),
-                            args: vec![Ty::Class { id: owner, args: vec![].into() }].into(),
-                        };
+                        let concrete = ClassId(Symbol::from(
+                            format!("{}::ClassMethods", owner.0.as_str()).as_str(),
+                        ));
+                        if !classes.contains_key(&concrete) {
+                            return Ty::Class {
+                                id: ClassId(Symbol::from("Class")),
+                                args: vec![Ty::Class { id: owner, args: vec![].into() }].into(),
+                            };
+                        }
+                        return Ty::Class { id: concrete, args: vec![].into() };
                     }
                 }
             }

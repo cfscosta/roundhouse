@@ -384,3 +384,90 @@ end
         })]
     );
 }
+
+#[test]
+fn object_truthiness_and_nested_concern_class_methods_owner_precedence() {
+    let app = analyze_tree(&[
+        (
+            "app/models/concerns/billing/taggable.rb",
+            r#"module Billing
+  module Taggable
+    extend ActiveSupport::Concern
+
+    class_methods do
+      #: -> String
+      def billing_tag
+        "billing"
+      end
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/lib/taggable/class_methods.rb",
+            r#"module Taggable
+  class ClassMethods
+    def unrelated_top_marker
+      42
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/lib/billing/consumer.rb",
+            r#"module Billing
+  class Consumer
+    #: (Taggable::ClassMethods) -> String
+    def read_tag(klass)
+      klass.billing_tag
+    end
+
+    def object_and
+      value = false #: Object
+      value && 7
+    end
+
+    def basic_object_and
+      value = false #: BasicObject
+      value && 7
+    end
+
+    def object_or
+      value = false #: Object
+      value || 7
+    end
+  end
+end
+"#,
+        ),
+    ]);
+    let errors = error_messages(&app);
+    assert!(errors.is_empty(), "unexpected errors:\n{}", errors.join("\n"));
+    assert_eq!(send_types_in(&app, "Billing::Consumer", "billing_tag"), vec![Some(Ty::Str)]);
+
+    let consumer = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "Billing::Consumer")
+        .expect("Billing::Consumer");
+    let method_ret = |name: &str| {
+        consumer
+            .methods
+            .iter()
+            .find(|m| m.name.as_str() == name)
+            .and_then(|m| m.body.ty.clone())
+    };
+    let object_ty = Ty::Class {
+        id: roundhouse::ident::ClassId(roundhouse::ident::Symbol::from("Object")),
+        args: vec![].into(),
+    };
+    let basic_ty = Ty::Class {
+        id: roundhouse::ident::ClassId(roundhouse::ident::Symbol::from("BasicObject")),
+        args: vec![].into(),
+    };
+    assert_eq!(method_ret("object_and"), Some(Ty::Union { variants: vec![Ty::Int, object_ty.clone()].into() }));
+    assert_eq!(method_ret("basic_object_and"), Some(Ty::Union { variants: vec![Ty::Int, basic_ty].into() }));
+    assert_eq!(method_ret("object_or"), Some(Ty::Union { variants: vec![Ty::Int, object_ty].into() }));
+}
