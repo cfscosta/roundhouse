@@ -1611,7 +1611,7 @@ impl<'a> BodyTyper<'a> {
                 while let Some(c) = stack.pop() {
                     let Some(cls) = self.classes().get(c).filter(|_| seen.insert(c)) else { continue };
                     if cls.source_class_methods.contains(method)
-                        || cls.class_method_extensions.iter().any(|m| self.declares_instance_method(m, method))
+                        || cls.class_method_extensions.iter().chain(&cls.hook_extensions).any(|m| self.declares_instance_method(m, method))
                     {
                         return true;
                     }
@@ -2413,7 +2413,7 @@ impl<'a> BodyTyper<'a> {
                         let Some(current) = owner else { break };
                         let Some(info) = self.classes().get(current) else { break };
                         if info.class_methods.contains_key(method)
-                            || info.class_method_extensions.iter().any(|m| self.declares_instance_method(m, method))
+                            || info.class_method_extensions.iter().chain(&info.hook_extensions).any(|m| self.declares_instance_method(m, method))
                         { break; }
                         if current.0.as_str() == "Net::HTTP" { return unknown(); }
                         owner = info.parent.as_ref();
@@ -4622,6 +4622,9 @@ pub(super) fn hash_method(
         // ActiveSupport's default-filling merges (`with_defaults` is an
         // alias of `reverse_merge`) and ActionController::Parameters'
         // `to_unsafe_h` (the unfiltered hash) also keep the shape.
+        // With keyword arguments `extract!` stays as written
+        // (`lower::symbolize_keys`), so it is not answered as a Hash.
+        "extract!" if args.iter().any(|a| matches!(&*a.node, ExprNode::KeywordSplat { .. } | ExprNode::Hash { kwargs: true, .. })) => unknown(),
         "except" | "except!" | "slice" | "slice!" | "without"
         | "select" | "filter" | "reject" | "compact" | "compact!"
         | "select!" | "filter!" | "reject!" | "keep_if" | "delete_if"
@@ -4630,6 +4633,9 @@ pub(super) fn hash_method(
         // ActiveSupport's `compact_blank` — `reject(&:blank?)`, so the
         // same shape as the `compact` beside it.
         | "compact_blank" | "compact_blank!"
+        // ActiveSupport's `extract!(*keys)`: the named pairs it removed,
+        // a new Hash of the receiver's shape.
+        | "extract!"
         | "to_unsafe_h" | "permit!" => Ty::Hash {
             key: std::sync::Arc::new(key.clone()),
             value: std::sync::Arc::new(value.clone()),
