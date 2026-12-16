@@ -203,6 +203,27 @@ fn ingest_test_class(
         for method in &mut helpers {
             rewrite_const_reads(&mut method.body, &owner, &renamed);
         }
+        // A hoisted module's constants are set before the test class
+        // exists, so one set from the class's constants cannot be.
+        for class in inner_classes.iter().filter(|c| hoisted_modules.iter().any(|(_, h)| *h == c.name)) {
+            let own: Vec<&str> = class.constants.iter().map(|(c, _)| c.as_str()).collect();
+            let reads_owner = |path: &[Symbol]| {
+                let under_owner = path.len() > owner.len() && path.iter().zip(&owner).all(|(a, b)| a.as_str() == *b);
+                let head = if under_owner { path.get(owner.len()) } else { path.first() };
+                head.is_some_and(|h| (under_owner || !own.contains(&h.as_str())) && own_constants.iter().any(|c| c == h.as_str()))
+            };
+            if let Some((constant, _)) = class.constants.iter().find(|(_, value)| const_paths(value).iter().any(|p| reads_owner(p))) {
+                return Err(IngestError::Unsupported {
+                    file: file.into(),
+                    message: format!(
+                        "constant `{}` of module `{}` in test class `{}` is set from the test class's constants, which a module hoisted out of the class cannot read",
+                        constant.as_str(),
+                        hoisted_modules.iter().find(|(_, h)| *h == class.name).map(|(w, _)| w.as_str()).unwrap_or_default(),
+                        name.0.as_str()
+                    ),
+                });
+            }
+        }
         for class in &mut inner_classes {
             let hook = hooks.contains(&&class.name);
             // The module's own constants shadow the test class's.
@@ -449,6 +470,20 @@ fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &Cl
     if params.len() > 1 || !extra_params.is_empty() {
         return Ok(None);
     }
+    // A numbered-parameter block (`{ _1.title = … }`) has no parameter
+    // list; `_1` is the record, as `|record|` is. `_2` and up are not
+    // passed by Rails.
+    let numbered = if params.is_empty() { numbered_reads(body) } else { Vec::new() };
+    if numbered.iter().any(|n| n != "_1") {
+        return Ok(None);
+    }
+    let mut params = params.clone();
+    let mut body = body.clone();
+    if !numbered.is_empty() {
+        // `_1` cannot be assigned: the record goes in a local of its own.
+        rename_numbered_one(&mut body);
+        params.push(Symbol::from("__record"));
+    }
     let syn = Span::synthetic();
     let mut exprs = vec![Expr::new(syn, ExprNode::Super { args: Some(Vec::new()) })];
     // `after_create { |record| … }` is handed the record: here, self.
@@ -464,7 +499,6 @@ fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &Cl
     // The block's own `next` leaves the callback; in the method, after
     // `super`, that is `return`. A `break`, `redo` or `return` of its own
     // raises LocalJumpError in Rails' proc callback: not modelled.
-    let mut body = body.clone();
     if !callback_exits_as_method(&mut body) {
         return Ok(None);
     }
@@ -520,6 +554,50 @@ fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &Cl
 /// bare name it would reopen an app module of that name.
 fn hoisted_module_name(owner: &ClassId, written: &Symbol) -> ClassId {
     ClassId(Symbol::from(format!("{}{}", owner.0.as_str().replace("::", ""), written.as_str())))
+}
+
+/// The numbered block parameters (`_1` … `_9`) `expr` reads outside any
+/// nested block, which has its own.
+fn numbered_reads(expr: &Expr) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(expr: &Expr, out: &mut Vec<String>) {
+        match &*expr.node {
+            ExprNode::Lambda { .. } => return,
+            ExprNode::Var { name, .. } => {
+                let n = name.as_str();
+                if n.len() == 2 && n.starts_with('_') && n.as_bytes()[1].is_ascii_digit() && n != "_0" && !out.iter().any(|o| o == n) {
+                    out.push(n.to_string());
+                }
+            }
+            _ => {}
+        }
+        expr.node.for_each_child(&mut |child| walk(child, out));
+    }
+    walk(expr, &mut out);
+    out
+}
+
+/// `_1` read outside any nested block, as `__record`.
+fn rename_numbered_one(expr: &mut Expr) {
+    match &mut *expr.node {
+        ExprNode::Lambda { .. } => return,
+        ExprNode::Var { name, .. } if name.as_str() == "_1" => *name = Symbol::from("__record"),
+        _ => {}
+    }
+    expr.node.for_each_child_mut(&mut |child| rename_numbered_one(child));
+}
+
+/// Every `Const` path `expr` reads.
+fn const_paths(expr: &Expr) -> Vec<Vec<Symbol>> {
+    let mut out = Vec::new();
+    fn walk(expr: &Expr, out: &mut Vec<Vec<Symbol>>) {
+        if let ExprNode::Const { path } = &*expr.node {
+            out.push(path.clone());
+        }
+        expr.node.for_each_child(&mut |child| walk(child, out));
+    }
+    walk(expr, &mut out);
+    out
 }
 
 /// `name`, or `name` numbered from 2, whichever no class or module the
@@ -1946,6 +2024,39 @@ class RoomMessagesViaStockTurboChannelTest < ActionCable::Channel::TestCase
   end
 end
 "#;
+
+    /// A hoisted module's constants are set before the test class exists:
+    /// one set from the class's constants is refused, not emitted to raise
+    /// NameError. Its own constants, and ones its methods read, are fine.
+    #[test]
+    fn a_hoisted_module_constant_set_from_the_test_class_is_refused() {
+        let src = |copy: &str| format!(r#"
+class HookTest < ActiveSupport::TestCase
+  TOKEN = "hooked"
+
+  module Hooks
+    OWN = "own"
+    COPY = {copy}
+
+    def after_create
+      self.title = TOKEN
+    end
+  end
+
+  Bid.prepend(Hooks)
+
+  test "x" do
+    assert true
+  end
+end
+"#);
+        for refused in ["HookTest::TOKEN", "TOKEN"] {
+            let err = ingest_test_files(src(refused).as_bytes(), "hook_test.rb").expect_err(refused);
+            assert!(format!("{err:?}").contains("constant `COPY` of module `Hooks`"), "{err:?}");
+        }
+        let tms = ingest_test_files(src("OWN").as_bytes(), "hook_test.rb").expect("own constant");
+        assert_eq!(tms[0].prepends.len(), 1);
+    }
 
     #[test]
     fn every_test_class_in_a_file_is_its_own_module() {

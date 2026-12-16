@@ -46,6 +46,8 @@ class ArticleConcurrencyTest < ActiveSupport::TestCase
   Article.after_create { Thread.current[:created]&.call(self) }
   Article.after_save { |article| Thread.current[:saved]&.call(article) }
 
+  Article.after_destroy { Thread.current[:destroyed]&.call(_1.title) }
+
   TOKEN = "hooked"
   Article.after_update do
     next if title == "Skip"
@@ -67,6 +69,7 @@ class ArticleConcurrencyTest < ActiveSupport::TestCase
     Thread.current[:saved] = nil
     Thread.current[:updated] = nil
     Thread.current[:token] = nil
+    Thread.current[:destroyed] = nil
   end
 
   def body
@@ -106,6 +109,11 @@ class ArticleConcurrencyTest < ActiveSupport::TestCase
     article.update!(title: "Skip")
     article.update!(title: "Second")
     assert_equal [ "hooked" ], tokens
+
+    destroyed = []
+    Thread.current[:destroyed] = ->(title) { destroyed << title }
+    article.destroy
+    assert_equal [ "Second" ], destroyed
   end
 
   test "a module the test class declares leaves the app's module of that name alone" do
