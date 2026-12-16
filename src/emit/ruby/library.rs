@@ -6693,19 +6693,57 @@ fn rewrite_layout_wrap(
     // content_type:, location:)` doesn't accept it, so it must never
     // survive to the call.
     let mut layout_kwarg: Option<Expr> = None;
-    for a in args.iter_mut().skip(1) {
-        if let ExprNode::Hash { entries, .. } = &mut *a.node {
-            entries.retain(|(k, v)| {
-                let is_layout = matches!(
-                    &*k.node,
-                    ExprNode::Lit { value: crate::expr::Literal::Sym { value } }
-                        if value.as_str() == "layout"
-                );
-                if is_layout {
-                    layout_kwarg = Some(v.clone());
+    fn strip_layout_from_hash(entries: &mut Vec<(Expr, Expr)>, layout_kwarg: &mut Option<Expr>) {
+        entries.retain(|(k, v)| {
+            let is_layout = matches!(
+                &*k.node,
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value } }
+                    if value.as_str() == "layout"
+            );
+            if is_layout {
+                *layout_kwarg = Some(v.clone());
+            }
+            !is_layout
+        });
+    }
+    fn strip_layout_from_merge(expr: &mut Expr, layout_kwarg: &mut Option<Expr>) {
+        let mut replace_with: Option<Expr> = None;
+        match &mut *expr.node {
+            ExprNode::Hash { entries, .. } => strip_layout_from_hash(entries, layout_kwarg),
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if method.as_str() == "merge" && args.len() == 1 =>
+            {
+                strip_layout_from_merge(recv, layout_kwarg);
+                strip_layout_from_merge(&mut args[0], layout_kwarg);
+                if matches!(&*recv.node, ExprNode::Hash { entries, .. } if entries.is_empty()) {
+                    replace_with = Some(args[0].clone());
+                } else if matches!(&*args[0].node, ExprNode::Hash { entries, .. } if entries.is_empty()) {
+                    replace_with = Some(recv.clone());
                 }
-                !is_layout
-            });
+            }
+            _ => {}
+        }
+        if let Some(mut next) = replace_with {
+            next.decisions |= expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+            *expr = next;
+        }
+    }
+    for a in args.iter_mut().skip(1) {
+        let is_erased = a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0;
+        let mut handled = false;
+        match &mut *a.node {
+            ExprNode::Hash { entries, .. } => {
+                handled = true;
+                strip_layout_from_hash(entries, &mut layout_kwarg);
+            }
+            ExprNode::KeywordSplat { value } => {
+                handled = true;
+                strip_layout_from_merge(value, &mut layout_kwarg);
+            }
+            _ => {}
+        }
+        if !handled && is_erased {
+            strip_layout_from_merge(a, &mut layout_kwarg);
         }
     }
     args.retain(|a| !matches!(&*a.node, ExprNode::Hash { entries, .. } if entries.is_empty()));

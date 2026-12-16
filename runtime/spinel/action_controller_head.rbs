@@ -1,7 +1,7 @@
 module ActionController
   class Base
     CONTENT_TYPE_HEADER: Regexp
-    RENDER_UNSET: String
+    RENDER_UNSET: Object
     def content_type=: [T] (T value) -> T
     def render: (String body, ?status: Symbol | Integer, ?content_type: (String | Symbol)?, ?location: String?) -> void
     def render_keyword_options: (?String? body, ?status: Symbol | Integer, ?content_type: (String | Symbol)?, ?location: String?, ?json: untyped, ?plain: untyped, ?html: untyped) -> void

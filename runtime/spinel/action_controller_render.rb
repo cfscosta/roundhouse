@@ -2,7 +2,7 @@
 # Rails 8.1.4 response charset inheritance, shared by Ruby, JRuby and Spinel.
 module ActionController
   class Base
-    RENDER_UNSET = "__roundhouse_render_unset__"
+    RENDER_UNSET = Object.new.freeze
 
     def json_render_escape
       Rails.application.action_controller_escape_json_responses

@@ -4,6 +4,11 @@
 //! 2. Non-partial template renders passing `locals: { ... }` (and templates
 //!    declaring `<%# locals: (...) %>`).
 
+#[path = "support/prerequisite.rs"]
+mod prerequisite;
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -149,10 +154,8 @@ end
     .into_iter()
     .collect();
 
-    let src_dir = std::env::temp_dir().join(format!("rh_render_locals_src_{}", std::process::id()));
-    let out_dir = std::env::temp_dir().join(format!("rh_render_locals_out_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&src_dir);
-    let _ = std::fs::remove_dir_all(&out_dir);
+    let src_dir = scratch::dir("rh_render_locals_src");
+    let out_dir = scratch::dir("rh_render_locals_out");
     for (rel, bytes) in &files {
         let full = src_dir.join(rel);
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
@@ -195,14 +198,14 @@ raise "restricted status=#{site.response.status} body=#{site.response.body.inspe
 puts "RENDER_OPTIONS_AND_TEMPLATE_LOCALS_OK"
 "##;
 
-    let out = std::process::Command::new("ruby")
-        .arg("-e")
-        .arg(script)
-        .current_dir(&out_dir)
-        .output()
-        .expect("run ruby");
-    let _ = std::fs::remove_dir_all(&src_dir);
-    let _ = std::fs::remove_dir_all(&out_dir);
+    let Some(out) = prerequisite::output_of(
+        std::process::Command::new("ruby")
+            .arg("-e")
+            .arg(script)
+            .current_dir(&out_dir),
+    ) else {
+        return;
+    };
     assert!(
         out.status.success(),
         "ruby script failed:\nstdout:\n{}\nstderr:\n{}",
@@ -269,16 +272,31 @@ fn html_escaping_collisions_eval_order_json_erb_and_root_fallback_run_end_to_end
             br#"Rails.application.routes.draw do
   get "/xss", to: "edge#xss"
   get "/safe_html", to: "edge#safe_html"
+  get "/sentinel_json", to: "edge#sentinel_json"
+  get "/splat_template", to: "edge#splat_template"
   get "/order", to: "edge#order"
+  get "/temp_collision", to: "edge#temp_collision"
+  get "/option_order", to: "edge#option_order"
   get "/keywords", to: "edge#keywords"
+  get "/hyphen_key", to: "edge#hyphen_key"
+  get "/omitted_extra", to: "edge#omitted_extra"
   get "/ivar_vs_local", to: "edge#ivar_vs_local"
+  get "/helper_parens", to: "edge#helper_parens"
   get "/io_local", to: "edge#io_local"
   get "/root_fallback", to: "edge#root_fallback"
+  get "/format_root", to: "edge#format_root"
   get "/notice_override", to: "edge#notice_override"
+  get "/headerless_notice_nil", to: "edge#headerless_notice_nil"
+  get "/headerless_notice_omitted", to: "edge#headerless_notice_omitted"
   get "/json_view", to: "edge#json_view"
+  get "/inherited_sub", to: "sub#show"
 end
 "#
             .to_vec(),
+        ),
+        (
+            PathBuf::from("app/helpers/application_helper.rb"),
+            b"module ApplicationHelper\n  def title\n    \"from-helper\"\n  end\nend\n".to_vec(),
         ),
         (
             PathBuf::from("app/views/edge/order.html.erb"),
@@ -289,28 +307,75 @@ end
             b"c1=<%= local_assigns[:class] %>,c2=<%= local_assigns[:class_] %>\n".to_vec(),
         ),
         (
+            PathBuf::from("app/views/edge/hyphen_key.html.erb"),
+            b"dn=<%= local_assigns[\"display-name\"] %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/edge/omitted_extra.html.erb"),
+            b"sub=<%= local_assigns[:subtitle] %>,title=<%= title %>\n".to_vec(),
+        ),
+        (
             PathBuf::from("app/views/edge/ivar_vs_local.html.erb"),
             b"ivar=<%= @title %>,local=<%= local_assigns[:title] %>\n".to_vec(),
         ),
         (
+            PathBuf::from("app/views/edge/helper_parens.html.erb"),
+            b"ivar=<%= @title %>,bare=<%= title %>,call=<%= title() %>\n".to_vec(),
+        ),
+        (
             PathBuf::from("app/views/edge/io_local.html.erb"),
-            b"<%# locals: (io:) -%>\nio=<%= io %>\n".to_vec(),
+            b"<%# locals: (io:) -%>\n<% _io = \"label\" %>io=<%= io %>,_io=<%= _io %>\n".to_vec(),
         ),
         (
             PathBuf::from("app/views/not_found.html.erb"),
             b"missing=<%= slug %>\n".to_vec(),
         ),
         (
+            PathBuf::from("app/views/edge/format_root.json.erb"),
+            b"{\"json\":true}\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/format_root.html.erb"),
+            b"root=<%= slug %>\n".to_vec(),
+        ),
+        (
             PathBuf::from("app/views/edge/notice_override.html.erb"),
             b"<%# locals: (notice:) -%>\nnotice=<%= notice %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/edge/headerless_notice.html.erb"),
+            b"notice=<%= notice.inspect %>\n".to_vec(),
         ),
         (
             PathBuf::from("app/views/edge/json_view.json.erb"),
             b"<%# locals: (slug:) -%>\n{\"slug\":\"<%= slug %>\"}\n".to_vec(),
         ),
         (
+            PathBuf::from("app/views/edge/splat_template.html.erb"),
+            b"splat=ok\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/sub/show.html.erb"),
+            b"<%# locals: (slug:) -%>\nsub=<%= slug %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/base_controller.rb"),
+            br#"class BaseController < ActionController::Base
+  def show
+    render :show, layout: false, locals: { slug: "from-base" }
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/sub_controller.rb"),
+            b"class SubController < BaseController\nend\n".to_vec(),
+        ),
+        (
             PathBuf::from("app/controllers/edge_controller.rb"),
-            br#"class EdgeController < ActionController::Base
+            br##"# frozen_string_literal: true
+class EdgeController < ActionController::Base
   def xss
     render_opts(html: "<script>alert(1)</script>")
   end
@@ -319,18 +384,52 @@ end
     render_opts(html: "<b>ok</b>".html_safe)
   end
 
+  def sentinel_json
+    render_opts(json: "__roundhouse_render_unset__")
+  end
+
+  def splat_template
+    opts = { status: :created }
+    render :splat_template, layout: false, **opts
+  end
+
   def order
     @seq = 0
     render :order, layout: false, locals: { z: next_val, a: next_val }
+  end
+
+  def temp_collision
+    @seq = 0
+    _rh_local_0 = "original"
+    body = render_to_string :order, locals: { z: next_val, a: _rh_local_0 }
+    render plain: "#{body.strip}|after=#{_rh_local_0}"
+  end
+
+  def option_order
+    @flag = false
+    render :order, layout: false, status: status_for_flag, locals: { z: set_flag, a: "ok" }
   end
 
   def keywords
     render :keywords, layout: false, locals: { class: "A", class_: "B" }
   end
 
+  def hyphen_key
+    render :hyphen_key, layout: false, locals: { "display-name" => "ok" }
+  end
+
+  def omitted_extra
+    render :omitted_extra, layout: false, locals: { title: "new" }
+  end
+
   def ivar_vs_local
     @title = "instance"
     render :ivar_vs_local, layout: false, locals: { title: "local" }
+  end
+
+  def helper_parens
+    @title = "instance"
+    render :helper_parens, layout: false, locals: { title: "local" }
   end
 
   def io_local
@@ -341,8 +440,22 @@ end
     render "not_found", layout: false, locals: { slug: "secret" }
   end
 
+  def format_root
+    render "format_root", layout: false, locals: { slug: "hit-root" }
+  end
+
   def notice_override
     render :notice_override, layout: false, locals: { notice: "local-notice" }
+  end
+
+  def headerless_notice_nil
+    flash[:notice] = "saved"
+    render :headerless_notice, layout: false, locals: { notice: nil }
+  end
+
+  def headerless_notice_omitted
+    flash[:notice] = "saved"
+    render :headerless_notice, layout: false
   end
 
   def json_view
@@ -358,18 +471,25 @@ end
   def next_val
     @seq += 1
   end
+
+  def status_for_flag
+    @flag ? :unprocessable_entity : :ok
+  end
+
+  def set_flag
+    @flag = true
+    "flagged"
+  end
 end
-"#
+"##
             .to_vec(),
         ),
     ]
     .into_iter()
     .collect();
 
-    let src_dir = std::env::temp_dir().join(format!("rh_render_edge_src_{}", std::process::id()));
-    let out_dir = std::env::temp_dir().join(format!("rh_render_edge_out_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&src_dir);
-    let _ = std::fs::remove_dir_all(&out_dir);
+    let src_dir = scratch::dir("rh_render_edge_src");
+    let out_dir = scratch::dir("rh_render_edge_out");
     for (rel, bytes) in &files {
         let full = src_dir.join(rel);
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
@@ -388,19 +508,32 @@ end
 require_relative "boot"
 require_relative "app/views/edge/order"
 require_relative "app/views/edge/keywords"
+require_relative "app/views/edge/hyphen_key"
+require_relative "app/views/edge/omitted_extra"
 require_relative "app/views/edge/ivar_vs_local"
+require_relative "app/views/edge/helper_parens"
 require_relative "app/views/edge/io_local"
 require_relative "app/views/not_found"
+require_relative "app/views/format_root"
 require_relative "app/views/edge/notice_override"
+require_relative "app/views/edge/headerless_notice"
 require_relative "app/views/edge/json_view_json"
+require_relative "app/views/edge/splat_template"
+require_relative "app/views/sub/show"
+require_relative "app/controllers/base_controller"
+require_relative "app/controllers/sub_controller"
 require_relative "app/controllers/edge_controller"
 
-def run(action)
+def run_resp(action)
   c = EdgeController.new
   c.request = ActionDispatch::Request.new({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/#{action}" }, {})
   c.params = {}
   c.process_action(action)
-  c.response.body.to_s.strip
+  c.response
+end
+
+def run(action)
+  run_resp(action).body.to_s.strip
 end
 
 xss = run(:xss)
@@ -409,38 +542,74 @@ raise "xss not escaped: #{xss.inspect}" unless xss == "&lt;script&gt;alert(1)&lt
 safe = run(:safe_html)
 raise "safe html escaped: #{safe.inspect}" unless safe == "<b>ok</b>"
 
+sj = run_resp(:sentinel_json)
+raise "sentinel_json wrong: status=#{sj.status} ct=#{sj.content_type.inspect} body=#{sj.body.inspect}" unless sj.status == 200 && sj.content_type.to_s.include?("application/json") && sj.body == "__roundhouse_render_unset__"
+
+sp = run_resp(:splat_template)
+raise "splat_template wrong: status=#{sp.status} body=#{sp.body.inspect}" unless sp.status == 201 && sp.body.to_s.strip == "splat=ok"
+
 order = run(:order)
 raise "eval order wrong: #{order.inspect}" unless order == "z=1,a=2"
+
+tc = run(:temp_collision)
+raise "temp_collision wrong: #{tc.inspect}" unless tc == "z=1,a=original|after=original"
+
+oo = run_resp(:option_order)
+raise "option_order wrong: status=#{oo.status} body=#{oo.body.inspect}" unless oo.status == 200 && oo.body.to_s.strip == "z=flagged,a=ok"
 
 kw = run(:keywords)
 raise "keywords wrong: #{kw.inspect}" unless kw == "c1=A,c2=B"
 
+hk = run(:hyphen_key)
+raise "hyphen_key wrong: #{hk.inspect}" unless hk == "dn=ok"
+
+oe = run(:omitted_extra)
+raise "omitted_extra wrong: #{oe.inspect}" unless oe == "sub=,title=new"
+
 iv = run(:ivar_vs_local)
 raise "ivar_vs_local wrong: #{iv.inspect}" unless iv == "ivar=instance,local=local"
 
+hp = run(:helper_parens)
+raise "helper_parens wrong: #{hp.inspect}" unless hp == "ivar=instance,bare=local,call=from-helper"
+
 io = run(:io_local)
-raise "io_local wrong: #{io.inspect}" unless io == "io=secret"
+raise "io_local wrong: #{io.inspect}" unless io == "io=secret,_io=label"
 
 root = run(:root_fallback)
 raise "root_fallback wrong: #{root.inspect}" unless root == "missing=secret"
 
+fr = run(:format_root)
+raise "format_root wrong: #{fr.inspect}" unless fr == "root=hit-root"
+
 nt = run(:notice_override)
 raise "notice_override wrong: #{nt.inspect}" unless nt == "notice=local-notice"
+
+hn_nil = run(:headerless_notice_nil)
+raise "headerless_notice_nil wrong: #{hn_nil.inspect}" unless hn_nil == "notice=nil"
+
+hn_omitted = run(:headerless_notice_omitted)
+raise "headerless_notice_omitted wrong: #{hn_omitted.inspect}" unless hn_omitted == 'notice=&quot;saved&quot;'
 
 js = run(:json_view)
 raise "json_view wrong: #{js.inspect}" unless js == '{"slug":"secret"}'
 
+sub = SubController.new
+sub.request = ActionDispatch::Request.new({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/inherited_sub" }, {})
+sub.params = {}
+sub.process_action(:show)
+raise "inherited_sub wrong: #{sub.response.body.inspect}" unless sub.response.body.to_s.strip == "sub=from-base"
+
 puts "ALL_EDGE_CASES_OK"
 "##;
 
-    let out = std::process::Command::new("ruby")
-        .arg("-e")
-        .arg(script)
-        .current_dir(&out_dir)
-        .output()
-        .expect("run ruby");
-    let _ = std::fs::remove_dir_all(&src_dir);
-    let _ = std::fs::remove_dir_all(&out_dir);
+    let Some(out) = prerequisite::output_of(
+        std::process::Command::new("ruby")
+            .arg("-e")
+            .arg(script)
+            .current_dir(&out_dir),
+    ) else {
+        return;
+    };
     assert!(
         out.status.success(),
         "ruby script failed:\nstdout:\n{}\nstderr:\n{}",
