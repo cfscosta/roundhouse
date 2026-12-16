@@ -115,6 +115,12 @@ module ActiveRecord
         args.size == 1 && (key.is_a?(Symbol) || key.is_a?(String)) ? @record.error_messages_for(key.to_s) : super
       end
 
+      def clear
+        super
+        @record.error_details.clear
+        self
+      end
+
       def messages
         ActiveSupport.errors_messages(@record.error_details)
       end

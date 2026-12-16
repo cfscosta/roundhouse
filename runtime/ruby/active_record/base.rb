@@ -504,6 +504,12 @@ module ActiveRecord
       raise NotImplementedError, "#{name}.schema_columns must be overridden"
     end
 
+    # Canonical column name for `name`, resolving `alias_attribute` declarations.
+    # Overridden by `lower::model_to_library::schema` on models that declare aliases.
+    def self._resolve_attribute_alias(name)
+      name
+    end
+
     # The column this model treats as its identity. Unlike its
     # neighbours this one does NOT raise unoverridden: Rails' default is
     # `id` and almost every model takes it, so the lowering emits an

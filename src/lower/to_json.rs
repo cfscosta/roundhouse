@@ -61,6 +61,10 @@ fn rewrite_with(expr: &mut Expr, defer: bool) {
     if method.as_str() != "to_json" || (!args.is_empty() && !escape_false) || block.is_some() {
         return;
     }
+    // Not yet: a value holding a record, Time or Date is `lower::as_json_poro`'s to write down, which falls back here when it cannot.
+    if defer && recv.as_ref().and_then(|r| r.ty.as_ref()).is_some_and(holds_object) {
+        return;
+    }
     let is_hash_or_array = recv
         .as_ref()
         .is_some_and(|r| matches!(r.ty.as_ref(), Some(Ty::Hash { .. } | Ty::Array { .. })));
@@ -70,7 +74,7 @@ fn rewrite_with(expr: &mut Expr, defer: bool) {
         // would otherwise miss both `as_json_poro` and this pass and hit
         // Ruby's `json` gem `to_json(escape: false)` (`ArgumentError: unknown
         // keyword: escape`). Route it through `ActiveSupport::JSON.encode_without_escape`,
-        // leaving Class/Relation receivers to `as_json_poro` / custom `to_json`.
+        // leaving Class/Relation/Date receivers to `as_json_poro` / custom `to_json`.
         let has_custom_class = recv
             .as_ref()
             .and_then(|r| r.ty.as_ref())
@@ -87,10 +91,6 @@ fn rewrite_with(expr: &mut Expr, defer: bool) {
             *parenthesized = true;
             expr.ty = Some(Ty::Str);
         }
-        return;
-    }
-    // Not yet: a value holding a record, Time or Date is `lower::as_json_poro`'s to write down, which falls back here when it cannot.
-    if defer && recv.as_ref().and_then(|r| r.ty.as_ref()).is_some_and(holds_object) {
         return;
     }
     if recv.as_ref().is_some_and(needs_runtime_float_walk) {
@@ -133,7 +133,7 @@ fn holds_object(ty: &Ty) -> bool {
 
 fn holds_custom_class(ty: &Ty) -> bool {
     match ty {
-        Ty::Class { .. } | Ty::Relation { .. } => true,
+        Ty::Class { .. } | Ty::Relation { .. } | Ty::Date => true,
         Ty::Array { elem } => holds_custom_class(elem),
         Ty::Hash { value, .. } => holds_custom_class(value),
         Ty::Union { variants } => variants.iter().any(holds_custom_class),

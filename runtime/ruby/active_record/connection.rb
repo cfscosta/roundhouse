@@ -1853,13 +1853,14 @@ module ActiveRecord
       columns = self.class.schema_columns
       attributes.each do |name, value|
         key = name.to_s
-        if key == "touch" && !columns.include?(:touch)
+        canonical = self.class._resolve_attribute_alias(key)
+        if key == "touch" && !columns.include?(canonical.to_sym)
           has_touch = true
           touch_opt = value
           next
         end
-        self[key.to_sym] = value
-        names.push(key)
+        self[canonical.to_sym] = value
+        names.push(canonical)
       end
       if has_touch && touch_opt
         touch_time = nil
@@ -1887,10 +1888,11 @@ module ActiveRecord
           end
         end
         extra_cols.each do |col|
-          col_sym = col.to_sym
-          if columns.include?(col_sym) && !names.include?(col)
+          canonical = self.class._resolve_attribute_alias(col)
+          col_sym = canonical.to_sym
+          if columns.include?(col_sym) && !names.include?(canonical)
             self[col_sym] = now
-            names.push(col)
+            names.push(canonical)
           end
         end
       end

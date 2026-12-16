@@ -425,18 +425,20 @@ module ActionDispatch
       elsif io.respond_to?(:read)
         seekable = false
         pos = nil
-        begin
-          pos = io.pos if io.respond_to?(:pos)
-          io.rewind if io.respond_to?(:rewind)
-          seekable = true
-        rescue Errno::ESPIPE, IOError
-          seekable = false
+        if io.respond_to?(:pos) && io.respond_to?(:pos=) && io.respond_to?(:rewind)
+          begin
+            pos = io.pos
+            io.rewind
+            seekable = true
+          rescue Errno::ESPIPE, IOError
+            seekable = false
+          end
         end
         if seekable
           begin
             io.read.to_s
           ensure
-            io.pos = pos if pos && io.respond_to?(:pos=)
+            io.pos = pos
           end
         else
           data = io.read.to_s

@@ -116,9 +116,16 @@ module ActiveSupport
 
       def invoke_custom_to_json(value)
         params = value.method(:to_json).parameters
-        accepts_escape = params.any? do |kind, name|
-          kind == :keyrest || kind == :rest || kind == :req || kind == :opt ||
-            ((kind == :key || kind == :keyreq) && name == :escape)
+        has_nokey = params.any? { |kind, _| kind == :nokey }
+        has_explicit_kw = params.any? { |kind, _| kind == :key || kind == :keyreq }
+        accepts_escape = if has_nokey
+          false
+        elsif params.any? { |kind, name| kind == :keyrest || ((kind == :key || kind == :keyreq) && name == :escape) }
+          true
+        elsif has_explicit_kw
+          false
+        else
+          params.any? { |kind, _| kind == :rest || kind == :req || kind == :opt }
         end
         accepts_escape ? value.to_json(escape: false) : value.to_json
       end
