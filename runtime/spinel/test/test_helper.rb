@@ -355,6 +355,78 @@ module Dom
     node
   end
 
+  # The node's text as Nokogiri reads it for assert_select's content
+  # check: the markup dropped, so a pattern spans inline elements
+  # (auction-rails' `/High bid 25 credits by Carol/` over
+  # `High bid <strong>25 credits</strong> by Carol`).
+  # Where a raw-text element's content ends: its `</name` end tag, the
+  # name compared case-insensitively and ending at a delimiter. Offsets are
+  # the original string's (a downcased copy can differ in length).
+  def self.raw_text_end(node, from, name)
+    n = node.length
+    k = node.index("</", from)
+    while !k.nil?
+      after = k + 2 + name.length
+      if node[k + 2, name.length].to_s.downcase == name && (after >= n || node[after, 1].to_s.match?(/[\s\/>]/))
+        return k
+      end
+      k = node.index("</", k + 2)
+    end
+    n
+  end
+
+  def self.inner_text(node)
+    out = +""
+    i = 0
+    n = node.length
+    while i < n
+      c = node[i, 1].to_s
+      after = node[i + 1, 1].to_s
+      if c == "<" && node[i, 4].to_s == "<!--"
+        # A comment is no text, through its `-->`.
+        close = node.index("-->", i + 4)
+        i = close.nil? ? n : close + 3
+      elsif c == "<" && after.match?(/[A-Za-z\/!?]/)
+        # A tag opens only where HTML's does: `<` before a letter, `/`, `!`
+        # or `?` (a bare `<`, `2 < 3`, is text). It runs to its `>`, past
+        # one inside a quoted attribute value.
+        name = +""
+        j = i + 1
+        while j < n && node[j, 1].to_s.match?(/[A-Za-z0-9]/)
+          name << node[j, 1].to_s.downcase
+          j += 1
+        end
+        # A whole name only (`<script-x>` is a custom element, not a script).
+        name = "" unless j >= n || node[j, 1].to_s.match?(/[\s\/>]/)
+        i += 1
+        quote = ""
+        while i < n
+          ch = node[i, 1].to_s
+          if quote != ""
+            quote = "" if ch == quote
+          elsif ch == "\"" || ch == "'"
+            quote = ch
+          elsif ch == ">"
+            break
+          end
+          i += 1
+        end
+        i += 1
+        # A raw-text element's content is text through its end tag, with
+        # no tags or comments inside (`<script>… "<!--" …</script>`).
+        if name == "script" || name == "style" || name == "textarea" || name == "title"
+          stop = Dom.raw_text_end(node, i, name)
+          out << node[i, stop - i].to_s
+          i = stop
+        end
+      else
+        out << c
+        i += 1
+      end
+    end
+    out
+  end
+
   # The text as the browser reads it (Rails compares Nokogiri's decoded
   # text): `&lt;rails&gt;` in the source is `<rails>`.
   def self.unescape(s)
@@ -771,10 +843,33 @@ module ActiveJob
     # the controller's freshly-loaded row would never be equal. A check
     # that fails for the wrong reason is worse than a narrower one that
     # says so. Recorded in docs/pipeline/runtime.md.
-    def assert_enqueued_with(job: "", args: nil, &block)
+    #
+    # `at:` IS checked, against the jobs the `:test` adapter holds: a job
+    # `set(wait:/wait_until:)` scheduled is held with its time, and one
+    # within a second of `at` matches, as Rails' `at_range` does. A job
+    # held without a time never matches an `at:`, as in Rails, where its
+    # `at` is nil. With a block, the holds the block made are read off the
+    # append-only log (a job the block runs leaves it, and may hold itself
+    # again); without one, the jobs held now, as Rails reads its adapter's
+    # `enqueued_jobs`, so a job already performed does not match.
+    def assert_enqueued_with(job: "", args: nil, at: nil, &block)
+      held_from = block ? ActiveJob::HOLD_LOG_AT.length : 0
       actual = capture_enqueued_jobs(job.empty? ? [] : [job], &block).length
-      return if actual > 0
-      raise("assert_enqueued_with failed: no #{job} was enqueued")
+      raise("assert_enqueued_with failed: no #{job} was enqueued") if actual == 0
+      return if at.nil?
+      want = at.to_f
+      names = block ? ActiveJob::HOLD_LOG_NAMES : ActiveJob::HELD_NAMES
+      times = block ? ActiveJob::HOLD_LOG_AT : ActiveJob::HELD_AT
+      i = held_from
+      while i < times.length
+        name = names[i]
+        scheduled = times[i]
+        if (job.empty? || name == job) && scheduled > 0.0 && scheduled >= want - 1.0 && scheduled <= want + 1.0
+          return
+        end
+        i += 1
+      end
+      raise("assert_enqueued_with failed: no #{job} was enqueued at #{at}")
     end
   end
 end
@@ -1165,6 +1260,7 @@ class TestBase
     # callbacks enqueue.
     if defined?(ActiveJob)
       ActiveJob.clear_held
+      ActiveJob.reset_hold_log
       @__jobs_from = ActiveJob.performed.length
     end
     # Rails' integration test clears the :test delivery log around every
@@ -2005,6 +2101,13 @@ module ActionView
   end
 end
 
+# `ActiveJob::TestCase` is `ActiveSupport::TestCase` with
+# `ActiveJob::TestHelper`, which TestBase already includes.
+module ActiveJob
+  class TestCase < TestBase
+  end
+end
+
 module ActionCable
   module Channel
     # `ActionCable::Channel::TestCase` — Rails' way of exercising a
@@ -2617,6 +2720,14 @@ module RequestDispatch
     nil
   end
 
+  # Does the request declare a form-urlencoded body (with or without a
+  # charset), under either spelling of the header?
+  def form_body?(headers)
+    type = +""
+    headers.each { |k, v| type = v.to_s if env_key(k.to_s) == "CONTENT_TYPE" }
+    type.split(";").first.to_s.strip.downcase == "application/x-www-form-urlencoded"
+  end
+
   def dispatch_request(method, path, params, headers = {}, as = nil)
     path = integration_request_path(path)
     require_relative "../config/routes"
@@ -2655,6 +2766,12 @@ module RequestDispatch
     wire_method = method
     if method == "POST" && params.is_a?(Hash)
       override = (params[:_method] || params["_method"]).to_s.upcase
+      method = override if override == "PUT" || override == "PATCH" || override == "DELETE"
+    elsif method == "POST" && params.is_a?(String) && form_body?(headers)
+      # The same override read from a form-encoded String body.
+      body_params = stringify_keys({})
+      CgiIo.parse_form_into(params.to_s, body_params)
+      override = body_params.fetch("_method", "").to_s.upcase
       method = override if override == "PUT" || override == "PATCH" || override == "DELETE"
     end
     # What a request constraint asks before its route is chosen (`RouteTable.match_asking`).
@@ -2754,6 +2871,10 @@ module RequestDispatch
     request_body = +""
     if params.is_a?(String)
       request_body = params.to_s
+      # Rack parses a form-urlencoded String body into the params, as
+      # it does a browser's form post: auction-rails' `submit_form`
+      # posts `URI.encode_www_form(pairs)` under that content type.
+      CgiIo.parse_form_into(request_body, from_caller) if form_body?(headers)
     else
       params.each do |k, v|
         if v.is_a?(Hash)
@@ -2856,6 +2977,9 @@ module RequestDispatch
       end
       controller.request.request_parameters = body_params
     end
+    # A form-encoded String body is the body's params too, as the
+    # production dispatcher records its parsed body (main.rb).
+    controller.request.request_parameters = from_caller if params.is_a?(String) && form_body?(headers)
     # The query string's params alone (`request.query_parameters`), by the
     # parser the merge above already used.
     CgiIo.parse_form_into(request_query, controller.request.query_parameters) unless request_query.empty?
@@ -3227,7 +3351,7 @@ module RequestDispatch
     content = content_or_opts.is_a?(Hash) ? nil : content_or_opts
     if content.is_a?(String)
       needle  = content
-      matched = nodes.any? { |n| Dom.text(n).include?(needle) || Dom.unescape(Dom.text(n)).include?(needle) }
+      matched = nodes.any? { |n| Dom.text(n).include?(needle) || Dom.unescape(Dom.text(n)).include?(needle) || Dom.unescape(Dom.inner_text(n)).include?(needle) }
       raise "expected #{selector.inspect} containing #{content.inspect} in response body" unless matched
     elsif content.is_a?(Regexp)
       # Rails' `assert_select "h1", /Upgrade…/`: the equality test is a
@@ -3241,7 +3365,7 @@ module RequestDispatch
       # bare `content` compiled to a NoMethodError. `.to_s` on the
       # text for the same reason on the other side of the call.
       pattern = Regexp.new(content.to_s)
-      matched = nodes.any? { |n| Dom.text(n).to_s.match?(pattern) }
+      matched = nodes.any? { |n| Dom.text(n).to_s.match?(pattern) || Dom.unescape(Dom.inner_text(n)).match?(pattern) }
       raise "expected #{selector.inspect} matching #{content.inspect} in response body" unless matched
     end
     yield if block

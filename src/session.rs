@@ -121,6 +121,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         app.native_library_keywords = true;
         app.partial_rows = true;
         app.native_data_super_keywords = matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby);
+        app.native_object_extend = matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby);
         app.pins_unresolved_params = true;
         for class in &mut app.library_classes {
             for method in &mut class.methods {
@@ -176,6 +177,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     if !target.has_runtime_relation() {
         refused.extend(crate::lower::untyped_subclass_diagnostics(app));
+        refused.extend(crate::lower::model_to_library::schema::temporal_attribute_default_diagnostics(app, target.as_str()));
     }
     refused.extend(analyze_and_lower_with_target(app, target));
     refused

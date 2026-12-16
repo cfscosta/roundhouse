@@ -2351,8 +2351,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         unique_keys: &unique_keys,
         // The Ruby family's attrs Hash holds a record (see the field).
         owner_objects: true,
+        controller_body: false,
         relation_params: Some(&app.relation_params),
     };
+    let controller_names: crate::det::HashSet<&crate::ident::ClassId> =
+        app.controllers.iter().map(|c| &c.name).collect();
     query_arguments.rewrite(lcs, &regs);
     let sole_includers = app.sole_includer_of_modules();
     // Concern → the models including it, for a concern two or more models
@@ -2371,6 +2374,9 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     for lc in lcs.iter_mut() {
         // Models gain their scope class methods (already chain-normalized).
         let is_model = model_named.contains_key(&lc.name);
+        // A controller's association builds are the controller lowering's
+        // (see `Registries::controller_body`).
+        let regs = crate::lower::scope_chain::Registries { controller_body: controller_names.contains(&lc.name), ..regs };
         // A model CONCERN is a model body too — the third family
         // `lower::for_each_model_body` names. `module User::Bannable`'s
         // instance methods run on a `User`, so a bare `bans.create!` in
@@ -5385,6 +5391,7 @@ fn is_framework_view_helper(name: &str) -> bool {
             | "content_tag"
             | "time_ago_in_words"
             | "distance_of_time_in_words"
+            | "distance_of_time_in_words_to_now"
             | "raw"
             | "link_to"
             // campfire's user page links the address with a bare
@@ -9971,13 +9978,13 @@ fn synthesize_module_lc(
 #[test]
 fn module_adapter_preserves_parameter_declaration_facts() {
     let source = crate::ingest::ingest_library_class(
-        b"class Probe; def self.call((a,b)); 7; end; end",
+        b"class Probe; def self.call(**nil); 7; end; end",
         "probe.rb",
     ).unwrap().unwrap();
     let functions = crate::lower::view_to_library::flatten_lcs_to_functions(&[source]);
     let restored = synthesize_module_lc(&functions);
     assert_eq!(restored.methods[0].unsupported_formals,
-        Some(crate::dialect::UnsupportedFormal::Destructured));
+        Some(crate::dialect::UnsupportedFormal::NoKeywords));
 }
 
 thread_local! {
@@ -13036,6 +13043,10 @@ fn require_path_for_body_const(
         // swapped for the gem on the ruby family. Anchored for the same
         // reason Zlib is: nothing else writes a require for it.
         "Concurrent" => Some("runtime/concurrent".to_string()),
+        // `Zip` — rubyzip's File/Entry/OutputStream/Error, ported over Zlib in
+        // `runtime/spinel/rubyzip.rb` for spinel and swapped for `require "zip"`
+        // on the ruby family.
+        "Zip" => Some("runtime/rubyzip".to_string()),
         // `Mime::Type` — actionpack's registry, ported into
         // `runtime/ruby/mime.rb`. Anchored for every target: the
         // constant is actionpack's, not the stdlib's, so no bare
@@ -13907,7 +13918,7 @@ fn writer_column(name: &Symbol) -> Symbol {
 /// `x` in the `ActiveRecord.enum_*(x.to_s, ...)` a write casts through.
 fn enum_cast_input(e: &Expr) -> Option<Expr> {
     if let ExprNode::Send { method, args, .. } = &*e.node
-        && matches!(method.as_str(), "enum_int" | "enum_int_or_nil" | "enum_str" | "enum_str_or_nil")
+        && matches!(method.as_str(), "enum_int" | "enum_int_or_nil" | "enum_str" | "enum_str_or_nil" | "enum_str_kept" | "enum_str_kept_or_nil")
         && let Some(first) = args.first()
     {
         // The text is `x.to_s`, or a String cast of `x`.

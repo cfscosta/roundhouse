@@ -2209,8 +2209,8 @@ impl Analyzer {
         for (partial, locals) in helper_sites {
             let entry = app.partial_local_types.entry(partial).or_default();
             for (k, ty) in locals {
-                if !ty.is_unknown() {
-                    entry.entry(k).or_insert(ty);
+                if !ty.is_unknown() && entry.get(&k).is_none_or(|prev| prev.is_unknown()) {
+                    entry.insert(k, ty);
                 }
             }
         }
@@ -4035,6 +4035,26 @@ impl Analyzer {
                     let mut queue: std::collections::VecDeque<(&Expr, &ClassId, usize)> =
                         std::collections::VecDeque::new();
                     queue.push_back((root_body, root_owner, 0));
+                    let callee = |method: &Symbol| -> Option<&Expr> {
+                        own_bodies.get(method).copied().or_else(|| chained_bodies.get(method).copied())
+                    };
+                    // The helpers every run of the action reaches, through calls no branch, block or earlier `return` can skip.
+                    let mut must: BTreeSet<Symbol> = BTreeSet::new();
+                    // Breadth first: a helper is expanded at its shallowest depth, which a deeper path seen first would cap.
+                    let mut must_queue: std::collections::VecDeque<(&Expr, usize)> = std::collections::VecDeque::from([(root_body, 0)]);
+                    while let Some((body, depth)) = must_queue.pop_front() {
+                        let mut calls: BTreeSet<Symbol> = BTreeSet::new();
+                        must_self_calls(body, &mut calls);
+                        for method in calls {
+                            if method == *root_name || !must.insert(method.clone()) || depth + 1 >= MAX_HELPER_CALL_DEPTH {
+                                continue;
+                            }
+                            if let Some(callee_body) = callee(&method) {
+                                must_queue.push_back((callee_body, depth + 1));
+                            }
+                        }
+                    }
+                    let mut assigned_on_every_run: BTreeSet<Symbol> = BTreeSet::new();
                     let mut helper_ivars: HashMap<Symbol, Ty> = HashMap::default();
                     while let Some((body, owner, depth)) = queue.pop_front() {
                         let mut sites: Vec<SendSite> = Vec::new();
@@ -4058,6 +4078,9 @@ impl Analyzer {
                                     if v.is_open() {
                                         continue;
                                     }
+                                    if must.contains(&method) {
+                                        assigned_on_every_run.insert(k.clone());
+                                    }
                                     let merged = match helper_ivars.remove(k) {
                                         Some(prev) => crate::analyze::body::union_of(prev, v.clone()),
                                         None => v.clone(),
@@ -4078,6 +4101,11 @@ impl Analyzer {
                         }
                     }
                     for (k, v) in helper_ivars {
+                        let v = if assigned_on_every_run.contains(&k) {
+                            v
+                        } else {
+                            crate::analyze::body::union_of(v, Ty::Nil)
+                        };
                         ivars.entry(k).or_insert(v);
                     }
                 };
@@ -5373,6 +5401,15 @@ impl Analyzer {
                     .entry(Symbol::from(binding.local.as_str()))
                     .or_insert(Ty::Class { id: binding.class.clone(), args: vec![].into() });
             }
+            // Strict locals (`<%# locals: (notice:, index: 0) -%>`) are always
+            // lexical locals inside the partial and shadow ActionView helpers
+            // (`notice`, `alert`, `request`, …) even when neither callers nor
+            // framework bindings typed them.
+            if let Some(strict) = &view.strict_locals {
+                for param in strict {
+                    view_ctx.local_bindings.entry(param.name.clone()).or_insert(Ty::Untyped);
+                }
+            }
             if let Some(ivars) = partial_ivars_by_name.get(&view.name) {
                 view_ctx.ivar_bindings = ivars.clone();
             }
@@ -5406,7 +5443,17 @@ impl Analyzer {
                     // out the `Array[Article]` a later round reads. A seed
                     // that is itself `Array[unknown]` (`items: []`) gives way
                     // to a known one; once known, a local is never refilled.
-                    if ty.mentions_unknown() || entry.get(&local).is_some_and(|prev| !prev.mentions_unknown()) {
+                    // Still bind an absent local as Untyped when a render site
+                    // passes it with an unknown type so it shadows ActionView
+                    // helpers of the same name (`alert`, `notice`, `request`).
+                    if ty.mentions_unknown() {
+                        if !entry.contains_key(&local) {
+                            entry.insert(local, Ty::Untyped);
+                            seeded.insert(partial.clone());
+                        }
+                        continue;
+                    }
+                    if entry.get(&local).is_some_and(|prev| !prev.mentions_unknown()) {
                         continue;
                     }
                     entry.insert(local, ty);
@@ -10516,23 +10563,95 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
             });
         }
     }
-    fn extensions<'a>(exprs: impl Iterator<Item = &'a Expr>, resolver: &ConstResolver) -> Vec<ClassId> {
+    enum MixinEvent {
+        Include(crate::span::Span, Vec<ClassId>),
+        Extend(crate::span::Span, Vec<ClassId>),
+    }
+    impl MixinEvent {
+        fn span(&self) -> crate::span::Span {
+            match self {
+                MixinEvent::Include(span, _) | MixinEvent::Extend(span, _) => *span,
+            }
+        }
+    }
+    fn extend_events<'a>(exprs: impl Iterator<Item = &'a Expr>, resolver: &ConstResolver) -> Vec<MixinEvent> {
         let mut out = Vec::new();
         for expr in exprs {
             let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
             if method.as_str() != "extend" { continue; }
-            // Ruby gives the first argument precedence within one call;
-            // later calls still outrank earlier calls in the LIFO lookup.
-            for arg in args.iter().rev() {
+            let mut mods = Vec::new();
+            for arg in args {
                 let ExprNode::Const { path } = &*arg.node else { continue };
-                out.push(resolver.namespace(arg.span, path).cloned().unwrap_or_else(|| mixin_path_id(path)));
+                mods.push(resolver.namespace(arg.span, path).cloned().unwrap_or_else(|| mixin_path_id(path)));
+            }
+            if !mods.is_empty() {
+                out.push(MixinEvent::Extend(expr.span, mods));
             }
         }
         out
     }
+    fn is_pure_guard_expr(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit { .. }
+            | ExprNode::Var { .. }
+            | ExprNode::Ivar { .. }
+            | ExprNode::Const { .. }
+            | ExprNode::SelfRef => true,
+            ExprNode::BoolOp { left, right, .. } => is_pure_guard_expr(left) && is_pure_guard_expr(right),
+            ExprNode::Defined { operand } => match &*operand.node {
+                ExprNode::Const { .. }
+                | ExprNode::Var { .. }
+                | ExprNode::Ivar { .. }
+                | ExprNode::SelfRef => true,
+                // `defined?(base::VERSION)` ingests as `Defined { operand: Send { recv: Some(base), method: "const_get", args: [Lit(Sym)] } }`.
+                // Ruby evaluates `recv` without calling the outer method; require pure `recv` and `args`.
+                ExprNode::Send { recv, args, block: None, .. } => {
+                    recv.as_ref().is_none_or(is_pure_guard_expr) && args.iter().all(is_pure_guard_expr)
+                }
+                _ => false,
+            },
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if matches!(
+                    method.as_str(),
+                    "!" | "==" | "!=" | "===" | "<" | "<=" | ">" | ">="
+                        | "nil?" | "is_a?" | "kind_of?" | "instance_of?"
+                        | "const_defined?" | "respond_to?" | "method_defined?"
+                        | "include?" | "ancestors" | "class" | "name"
+                ) =>
+            {
+                is_pure_guard_expr(recv) && args.iter().all(is_pure_guard_expr)
+            }
+            _ => false,
+        }
+    }
     // `extended` gathers the modules a hook `extend`s its argument with (version_gem's `base.extend(Api)`).
-    fn hook_methods(includes: &[ClassId], hook: &str, app: &App, by_name: &crate::ingest::LibraryClassesByName, resolver: &ConstResolver, seen: &mut crate::det::HashSet<(ClassId, String)>, extended: &mut Vec<ClassId>) -> crate::det::HashSet<Symbol> {
-        fn body(expr: &Expr, target: &Symbol, app: &App, by_name: &crate::ingest::LibraryClassesByName, resolver: &ConstResolver, seen: &mut crate::det::HashSet<(ClassId, String)>, extended: &mut Vec<ClassId>) -> Option<crate::det::HashSet<Symbol>> {
+    // `resolved` records hook methods whose entire effect is captured by static `extend`/`include`
+    // delegation (no `define_singleton_method`, no unmodeled statements), so ownership can look
+    // through `hook_extensions` instead of flagging them as an unknown class-side hook.
+    #[allow(clippy::too_many_arguments)]
+    fn hook_methods(
+        includes: &[ClassId],
+        hook: &str,
+        app: &App,
+        by_name: &crate::ingest::LibraryClassesByName,
+        resolver: &ConstResolver,
+        seen: &mut HashMap<(ClassId, String), Option<bool>>,
+        extended: &mut Vec<ClassId>,
+        hook_includes: &mut Vec<ClassId>,
+        resolved: &mut crate::det::HashSet<(ClassId, crate::span::Span)>,
+    ) -> (crate::det::HashSet<Symbol>, bool) {
+        #[allow(clippy::too_many_arguments)]
+        fn body(
+            expr: &Expr,
+            target: &Symbol,
+            app: &App,
+            by_name: &crate::ingest::LibraryClassesByName,
+            resolver: &ConstResolver,
+            seen: &mut HashMap<(ClassId, String), Option<bool>>,
+            extended: &mut Vec<ClassId>,
+            hook_includes: &mut Vec<ClassId>,
+            resolved: &mut crate::det::HashSet<(ClassId, crate::span::Span)>,
+        ) -> Option<(crate::det::HashSet<Symbol>, bool)> {
             fn raises_or_nothing(e: &Expr) -> bool {
                 match &*e.node {
                     ExprNode::Raise { .. } | ExprNode::Lit { value: crate::expr::Literal::Nil } => true,
@@ -10542,60 +10661,149 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
                 }
             }
             let mut methods = crate::det::HashSet::default();
+            let mut pure_mixin = true;
             match &*expr.node {
                 ExprNode::Seq { exprs } => for expr in exprs {
-                    methods.extend(body(expr, target, app, by_name, resolver, seen, extended)?);
+                    let (m, p) = body(expr, target, app, by_name, resolver, seen, extended, hook_includes, resolved)?;
+                    methods.extend(m);
+                    pure_mixin &= p;
                     if matches!(&*expr.node, ExprNode::Return { .. }) { break; }
                 },
-                ExprNode::Return { value } => return body(value, target, app, by_name, resolver, seen, extended),
+                ExprNode::Return { value } => return body(value, target, app, by_name, resolver, seen, extended, hook_includes, resolved),
                 ExprNode::Lit { .. } => {},
-                // `raise Error, "…" unless defined?(base::VERSION)`: a guard installs nothing on the paths that go on.
-                ExprNode::If { then_branch, else_branch, .. } if raises_or_nothing(then_branch) && raises_or_nothing(else_branch) => {},
+                // `raise Error, "…" unless defined?(base::VERSION)`: a guard installs nothing on the paths that go on,
+                // provided the predicate itself is side-effect-free.
+                ExprNode::If { cond, then_branch, else_branch }
+                    if raises_or_nothing(then_branch) && raises_or_nothing(else_branch) =>
+                {
+                    if !is_pure_guard_expr(cond) {
+                        return None;
+                    }
+                },
                 ExprNode::Send { recv: Some(recv), method, args, block, .. }
                     if matches!(&*recv.node, ExprNode::Var { name, .. } if name == target) => {
                     if method.as_str() == "define_singleton_method" && block.is_some() && args.len() == 1 {
                         let ExprNode::Lit { value: crate::expr::Literal::Sym { value } } = &*args[0].node else { return None };
                         methods.insert(value.clone());
+                        pure_mixin = false;
                     } else if matches!(method.as_str(), "include" | "extend") && block.is_none() {
                         let mut modules = Vec::new();
                         for arg in args {
                             let ExprNode::Const { path } = &*arg.node else { return None };
                             modules.push(resolver.namespace(arg.span, path).cloned().unwrap_or_else(|| mixin_path_id(path)));
                         }
-                        if method.as_str() == "extend" { extended.extend(modules.iter().cloned()); }
-                        methods.extend(hook_methods(&modules, if method.as_str() == "include" { "included" } else { "extended" }, app, by_name, resolver, seen, extended));
+                        // Ruby runs `extend A, B` and `include A, B` right-to-left (`B` first, then `A`),
+                        // so `A` ends up ahead of `B` in the singleton ancestor chain (last pushed wins LIFO).
+                        let sub_hook = if method.as_str() == "include" { "included" } else { "extended" };
+                        for module in modules.iter().rev() {
+                            if method.as_str() == "extend" {
+                                extended.push(module.clone());
+                            } else {
+                                hook_includes.push(module.clone());
+                            }
+                            let (m, p) = hook_methods(
+                                std::slice::from_ref(module),
+                                sub_hook,
+                                app,
+                                by_name,
+                                resolver,
+                                seen,
+                                extended,
+                                hook_includes,
+                                resolved,
+                            );
+                            methods.extend(m);
+                            pure_mixin &= p;
+                        }
                     } else { return None; }
                 },
                 _ => return None,
             }
-            Some(methods)
+            Some((methods, pure_mixin))
         }
         let mut methods = crate::det::HashSet::default();
+        let mut all_pure = true;
         for id in includes {
-            if !seen.insert((id.clone(), hook.to_owned())) { continue; }
+            let key = (id.clone(), hook.to_owned());
+            if let Some(prev) = seen.get(&key) {
+                if *prev != Some(true) {
+                    all_pure = false;
+                }
+                continue;
+            }
+            seen.insert(key.clone(), None);
             // A plain inclusion does not copy another module's singleton
             // hook. Follow only explicit registration on the hook target.
-            if let Some(method) = by_name.get(id).into_iter().flatten().rev()
-                .flat_map(|class| class.methods.iter().rev())
-                .find(|method| method.receiver == MethodReceiver::Class && method.name.as_str() == hook && method.params.len() == 1)
-            {
-                let mut found = Vec::new();
-                if let Some(installed) = body(&method.body, &method.params[0].name, app, by_name, resolver, seen, &mut found) {
-                    methods.extend(installed);
-                    extended.extend(found);
+            let Some(defs) = by_name.get(id) else {
+                // An unavailable module (e.g. `base.include External`) may define
+                // an `included`/`extended` hook installing class methods. Keep the
+                // enclosing hook unresolved unless it is an explicit inert SDK module.
+                let known_inert = matches!(id.0.as_str(), "Forwardable" | "T::Sig")
+                    && !resolver.has_source_namespace(id.0.as_str());
+                seen.insert(key, Some(known_inert));
+                if !known_inert {
+                    all_pure = false;
                 }
+                continue;
+            };
+            let matching: Vec<_> = defs.iter().rev()
+                .flat_map(|class| class.methods.iter().rev())
+                .filter(|method| method.receiver == MethodReceiver::Class && method.name.as_str() == hook)
+                .collect();
+            let Some(&method) = matching.first() else {
+                seen.insert(key, Some(true));
+                continue;
+            };
+            // Require a single positional, non-rest, non-keyword, non-forwarding target parameter:
+            // `def self.included(*base)` binds an Array, not the including class.
+            let positional_target = method.params.len() == 1
+                && !method.params[0].rest
+                && !method.params[0].keyword
+                && !method.params[0].forwarding
+                && !method.params[0].name.as_str().is_empty();
+            if positional_target {
+                let mut found = Vec::new();
+                let mut found_inc = Vec::new();
+                let mut sub_resolved = crate::det::HashSet::default();
+                if let Some((installed, body_pure)) = body(
+                    &method.body,
+                    &method.params[0].name,
+                    app,
+                    by_name,
+                    resolver,
+                    seen,
+                    &mut found,
+                    &mut found_inc,
+                    &mut sub_resolved,
+                ) {
+                    methods.extend(installed.iter().cloned());
+                    extended.extend(found);
+                    hook_includes.extend(found_inc);
+                    resolved.extend(sub_resolved);
+                    let simple_sig = matching.len() == 1
+                        && method.params[0].default.is_none()
+                        && method.block_param.is_none();
+                    let this_pure = body_pure && installed.is_empty() && simple_sig;
+                    seen.insert(key, Some(this_pure));
+                    if this_pure {
+                        resolved.insert((id.clone(), method.name_span));
+                    } else {
+                        all_pure = false;
+                    }
+                } else {
+                    seen.insert(key, Some(false));
+                    all_pure = false;
+                }
+            } else {
+                seen.insert(key, Some(false));
+                all_pure = false;
             }
         }
-        methods
+        (methods, all_pure)
     }
-    let declarations = app.models.iter().map(|model| {
-        let exprs = model.body.iter().filter_map(|item| match item { ModelBodyItem::Unknown { expr, .. } => Some(expr), _ => None });
-        (model.name.clone(), model_includes(model), extensions(exprs, resolver))
-    }).chain(app.library_classes.iter().map(|class|
-        (class.name.clone(), class.includes.clone(), extensions(class.unknown_calls.iter(), resolver))));
     // `Pinned::Version.extend(Pinned::Basic)` as a gem file loads (version_gem's pinning, its `class_eval` block
     // as calls): the receiver's own extension, as the statement in its body would be.
-    let mut loaded: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
+    let mut loaded: HashMap<ClassId, Vec<MixinEvent>> = HashMap::default();
     for program in &app.file_programs {
         for item in &program.items {
             let crate::app::ProgramItem::Statement(e) = item else { continue };
@@ -10603,29 +10811,256 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
             let ExprNode::Const { path } = &*recv.node else { continue };
             if method.as_str() != "extend" { continue; }
             let Some(owner) = resolver.namespace(recv.span, path).cloned() else { continue };
-            for arg in args.iter().rev() {
+            let mut mods = Vec::new();
+            for arg in args {
                 let ExprNode::Const { path } = &*arg.node else { continue };
-                loaded.entry(owner.clone()).or_default().push(resolver.namespace(arg.span, path).cloned().unwrap_or_else(|| mixin_path_id(path)));
+                mods.push(resolver.namespace(arg.span, path).cloned().unwrap_or_else(|| mixin_path_id(path)));
+            }
+            if !mods.is_empty() {
+                loaded.entry(owner).or_default().push(MixinEvent::Extend(e.span, mods));
             }
         }
     }
-    let declarations: Vec<_> = declarations.map(|(id, includes, mut extensions)| {
-        if let Some(more) = loaded.get(&id) { extensions.extend(more.iter().cloned()); }
-        (id, includes, extensions)
-    }).collect();
     let by_name = crate::ingest::library_classes_by_name(app);
-    for (id, mut includes, extensions) in declarations {
+    let push_unique = |list: &mut Vec<ClassId>, module: ClassId| {
+        if !list.contains(&module) {
+            list.push(module);
+        }
+    };
+    let replay_events = |events: &[MixinEvent],
+                         explicit: &mut Vec<ClassId>,
+                         hooked: &mut Vec<ClassId>,
+                         ordered: &mut Vec<ClassId>,
+                         hook_inc: &mut Vec<ClassId>,
+                         installed: &mut crate::det::HashSet<Symbol>,
+                         resolved: &mut crate::det::HashSet<(ClassId, crate::span::Span)>| {
+        let mut seen: HashMap<(ClassId, String), Option<bool>> = HashMap::default();
+        for event in events {
+            match event {
+                MixinEvent::Include(_, mods) => {
+                    for module in mods.iter().rev() {
+                        let mut step_hooked = Vec::new();
+                        let (m, _) = hook_methods(
+                            std::slice::from_ref(module),
+                            "included",
+                            app,
+                            &by_name,
+                            resolver,
+                            &mut seen,
+                            &mut step_hooked,
+                            hook_inc,
+                            resolved,
+                        );
+                        installed.extend(m);
+                        for ext in step_hooked {
+                            push_unique(hooked, ext.clone());
+                            push_unique(ordered, ext);
+                        }
+                    }
+                }
+                MixinEvent::Extend(_, mods) => {
+                    for module in mods.iter().rev() {
+                        explicit.push(module.clone());
+                        push_unique(ordered, module.clone());
+                        let mut step_hooked = Vec::new();
+                        let (m, _) = hook_methods(
+                            std::slice::from_ref(module),
+                            "extended",
+                            app,
+                            &by_name,
+                            resolver,
+                            &mut seen,
+                            &mut step_hooked,
+                            hook_inc,
+                            resolved,
+                        );
+                        installed.extend(m);
+                        for ext in step_hooked {
+                            push_unique(hooked, ext.clone());
+                            push_unique(ordered, ext);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Models: `model.body` carries `include` and `extend` statements in exact source execution order.
+    for model in &app.models {
+        let mut body_events = Vec::new();
+        let mut includes = Vec::new();
+        for item in &model.body {
+            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            if method.as_str() == "include" {
+                let mut mods = Vec::new();
+                for arg in args {
+                    let ExprNode::Const { path } = &*arg.node else { continue };
+                    let id = mixin_path_id(path);
+                    let segs: Vec<&str> = id.0.as_str().split("::").collect();
+                    if crate::ingest::util::is_active_model_marker_include(&segs)
+                        || crate::ingest::util::is_view_helper_marker_include(&segs)
+                    {
+                        continue;
+                    }
+                    let resolved_id = resolver.namespace(arg.span, path).cloned().unwrap_or(id);
+                    includes.push(resolved_id.clone());
+                    mods.push(resolved_id);
+                }
+                if !mods.is_empty() {
+                    body_events.push(MixinEvent::Include(expr.span, mods));
+                }
+            } else if method.as_str() == "extend" {
+                let mut mods = Vec::new();
+                for arg in args {
+                    let ExprNode::Const { path } = &*arg.node else { continue };
+                    mods.push(resolver.namespace(arg.span, path).cloned().unwrap_or_else(|| mixin_path_id(path)));
+                }
+                if !mods.is_empty() {
+                    body_events.push(MixinEvent::Extend(expr.span, mods));
+                }
+            }
+        }
+        let loaded_events = loaded.get(&model.name).map(|v| v.as_slice()).unwrap_or(&[]);
+        let mut explicit = Vec::new();
         let mut hooked = Vec::new();
-        let mut installed = hook_methods(&includes, "included", app, &by_name, resolver, &mut crate::det::HashSet::default(), &mut hooked);
-        installed.extend(hook_methods(&extensions, "extended", app, &by_name, resolver, &mut crate::det::HashSet::default(), &mut hooked));
-        includes.extend(extensions.iter().cloned());
-        let info = classes.entry(id).or_default();
-        info.class_method_extensions.extend(extensions);
+        let mut ordered = Vec::new();
+        let mut hook_inc = Vec::new();
+        let mut installed = crate::det::HashSet::default();
+        let mut resolved = crate::det::HashSet::default();
+        replay_events(&body_events, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
+        let body_had_hooks = !hooked.is_empty();
+        let mut order_unknown = false;
+        if !loaded_events.is_empty() {
+            if body_had_hooks {
+                let body_file = body_events.iter().map(MixinEvent::span).find(|s| !s.is_synthetic()).map(|s| s.file);
+                let last_body_start = body_events.iter().map(MixinEvent::span).filter(|s| !s.is_synthetic()).map(|s| s.start).max();
+                let loaded_after_body = body_file.is_some()
+                    && loaded_events.iter().all(|ev| {
+                        let s = ev.span();
+                        !s.is_synthetic() && Some(s.file) == body_file && last_body_start.is_some_and(|last| s.start > last)
+                    });
+                if !loaded_after_body {
+                    order_unknown = true;
+                }
+            }
+            replay_events(loaded_events, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
+        }
+        includes.extend(explicit.iter().cloned());
+        includes.extend(hooked.iter().cloned());
+        includes.extend(hook_inc.iter().cloned());
+        let info = classes.entry(model.name.clone()).or_default();
+        info.class_method_extensions.extend(explicit);
         for module in hooked {
-            if !info.hook_extensions.contains(&module) { info.hook_extensions.push(module); }
+            push_unique(&mut info.hook_extensions, module);
+        }
+        if order_unknown {
+            info.class_extension_order_unknown = true;
+        } else {
+            for module in ordered {
+                push_unique(&mut info.ordered_class_extensions, module);
+            }
         }
         info.class_side_hook_methods.extend(installed);
-        info.unknown_class_side_hook |= crate::ingest::unconsumed_class_side_hook(&includes, app, &by_name).is_some();
+        info.unknown_class_side_hook |= crate::ingest::unconsumed_class_side_hook_excluding(&includes, app, &by_name, &resolved).is_some();
+    }
+
+    // Library classes: group `includes` by statement span and merge with `unknown_calls` + `loaded` `extend`s.
+    for class in &app.library_classes {
+        let spans_complete = class.include_spans.len() == class.includes.len();
+        let has_stmt_ids = class.include_statements.len() == class.includes.len() && !class.include_statements.is_empty();
+        let mut include_events: Vec<MixinEvent> = Vec::new();
+        let mut i = 0;
+        while i < class.includes.len() {
+            let span = if spans_complete { class.include_spans[i] } else { crate::span::Span::synthetic() };
+            let mut mods = vec![class.includes[i].clone()];
+            let mut j = i + 1;
+            while j < class.includes.len() {
+                let same_stmt = if has_stmt_ids {
+                    class.include_statements[j] == class.include_statements[i]
+                } else if spans_complete && !span.is_synthetic() {
+                    class.include_spans[j] == span
+                } else {
+                    false
+                };
+                if !same_stmt { break; }
+                mods.push(class.includes[j].clone());
+                j += 1;
+            }
+            include_events.push(MixinEvent::Include(span, mods));
+            i = j;
+        }
+        let mut all_extends = extend_events(class.unknown_calls.iter(), resolver);
+        if let Some(more) = loaded.get(&class.name) {
+            for ev in more {
+                match ev {
+                    MixinEvent::Extend(span, mods) => all_extends.push(MixinEvent::Extend(*span, mods.clone())),
+                    MixinEvent::Include(_, _) => {}
+                }
+            }
+        }
+        let mut explicit = Vec::new();
+        let mut hooked = Vec::new();
+        let mut ordered = Vec::new();
+        let mut hook_inc = Vec::new();
+        let mut installed = crate::det::HashSet::default();
+        let mut resolved = crate::det::HashSet::default();
+        let mut order_unknown = false;
+        if all_extends.is_empty() {
+            replay_events(&include_events, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
+        } else if include_events.is_empty() {
+            replay_events(&all_extends, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
+        } else {
+            let can_order_by_span = spans_complete
+                && include_events.iter().chain(&all_extends).all(|ev| !ev.span().is_synthetic())
+                && {
+                    let first_file = include_events[0].span().file;
+                    include_events.iter().chain(&all_extends).all(|ev| ev.span().file == first_file)
+                }
+                && !include_events.iter().any(|inc| {
+                    all_extends.iter().any(|ext| inc.span().start == ext.span().start)
+                });
+            if can_order_by_span {
+                let mut merged: Vec<MixinEvent> = Vec::with_capacity(include_events.len() + all_extends.len());
+                merged.extend(include_events);
+                merged.extend(all_extends);
+                merged.sort_by_key(|ev| ev.span().start);
+                replay_events(&merged, &mut explicit, &mut hooked, &mut ordered, &mut hook_inc, &mut installed, &mut resolved);
+            } else {
+                let mut inc_hooked = Vec::new();
+                let mut inc_ordered = Vec::new();
+                replay_events(&include_events, &mut explicit, &mut inc_hooked, &mut inc_ordered, &mut hook_inc, &mut installed, &mut resolved);
+                let mut ext_hooked = Vec::new();
+                let mut ext_ordered = Vec::new();
+                replay_events(&all_extends, &mut explicit, &mut ext_hooked, &mut ext_ordered, &mut hook_inc, &mut installed, &mut resolved);
+                if inc_hooked.is_empty() {
+                    ordered = ext_ordered;
+                } else {
+                    order_unknown = true;
+                }
+                for m in inc_hooked.into_iter().chain(ext_hooked) {
+                    push_unique(&mut hooked, m);
+                }
+            }
+        }
+        let mut includes = class.includes.clone();
+        includes.extend(explicit.iter().cloned());
+        includes.extend(hooked.iter().cloned());
+        includes.extend(hook_inc.iter().cloned());
+        let info = classes.entry(class.name.clone()).or_default();
+        info.class_method_extensions.extend(explicit);
+        for module in hooked {
+            push_unique(&mut info.hook_extensions, module);
+        }
+        if order_unknown {
+            info.class_extension_order_unknown = true;
+        } else {
+            for module in ordered {
+                push_unique(&mut info.ordered_class_extensions, module);
+            }
+        }
+        info.class_side_hook_methods.extend(installed);
+        info.unknown_class_side_hook |= crate::ingest::unconsumed_class_side_hook_excluding(&includes, app, &by_name, &resolved).is_some();
     }
 }
 
@@ -13593,6 +14028,120 @@ mod keyword_splat_tests {
 }
 
 /// Does `body` call `super` anywhere (bare or with arguments)?
+/// The implicit-self calls `expr` makes on every run: not under a branch, a block, the right of `&&`/`||`, a
+/// `rescue`d body or past a statement that may `return`. A call both branches of an `if` make counts.
+fn must_self_calls(expr: &Expr, out: &mut BTreeSet<Symbol>) {
+    match &*expr.node {
+        // A `respond_to` arm runs on every render of its format's view: the view is rendered from that arm.
+        ExprNode::Send { recv: None, method, block: Some(block), .. } if method.as_str() == "respond_to" => {
+            if let ExprNode::Lambda { body, params, .. } = &*block.node {
+                for arm in format_arms(body, params.first()) {
+                    must_self_calls(arm, out);
+                }
+            }
+        }
+        ExprNode::Send { recv, method, args, .. } => {
+            match recv {
+                None => {
+                    out.insert(method.clone());
+                }
+                Some(r) if matches!(&*r.node, ExprNode::SelfRef) => {
+                    out.insert(method.clone());
+                }
+                Some(r) => must_self_calls(r, out),
+            }
+            must_in_order(args.iter(), out);
+        }
+        ExprNode::Seq { exprs } => {
+            for e in exprs {
+                must_self_calls(e, out);
+                if may_return(e) {
+                    break;
+                }
+            }
+        }
+        ExprNode::If { cond, then_branch, else_branch } => {
+            must_self_calls(cond, out);
+            let (mut then_calls, mut else_calls) = (BTreeSet::new(), BTreeSet::new());
+            must_self_calls(then_branch, &mut then_calls);
+            must_self_calls(else_branch, &mut else_calls);
+            out.extend(then_calls.intersection(&else_calls).cloned());
+        }
+        ExprNode::BoolOp { left, .. } => must_self_calls(left, out),
+        ExprNode::Assign { value, .. } | ExprNode::Return { value } | ExprNode::Cast { value, .. } => {
+            must_self_calls(value, out)
+        }
+        ExprNode::Let { value, body, .. } => {
+            must_self_calls(value, out);
+            if !may_return(value) {
+                must_self_calls(body, out);
+            }
+        }
+        ExprNode::Array { elements, .. } => must_in_order(elements.iter(), out),
+        ExprNode::Hash { entries, .. } => must_in_order(entries.iter().flat_map(|(k, v)| [k, v]), out),
+        ExprNode::StringInterp { parts } => must_in_order(
+            parts.iter().filter_map(|part| match part {
+                crate::expr::InterpPart::Expr { expr } => Some(expr),
+                _ => None,
+            }),
+            out,
+        ),
+        ExprNode::MultiAssign { value, .. } => must_self_calls(value, out),
+        ExprNode::OpAssign { op, value, .. }
+            if !matches!(op, crate::expr::OpAssignOp::OrOr | crate::expr::OpAssignOp::AndAnd) =>
+        {
+            must_self_calls(value, out)
+        }
+        _ => {}
+    }
+}
+
+/// Eagerly evaluated children, in order, up to one that may `return`: what follows it may not run.
+fn must_in_order<'a>(children: impl Iterator<Item = &'a Expr>, out: &mut BTreeSet<Symbol>) {
+    for child in children {
+        must_self_calls(child, out);
+        if may_return(child) {
+            break;
+        }
+    }
+}
+
+/// The bodies of a `respond_to` block's `format.<type> { … }` arms.
+fn format_arms<'a>(body: &'a Expr, collector: Option<&Symbol>) -> Vec<&'a Expr> {
+    let stmts: Vec<&Expr> = match &*body.node {
+        ExprNode::Seq { exprs } => exprs.iter().collect(),
+        _ => vec![body],
+    };
+    stmts
+        .into_iter()
+        .filter_map(|stmt| match &*stmt.node {
+            // Only the collector's own arms: another block in the respond_to body (`[].each { … }`) may never run.
+            ExprNode::Send { recv: Some(recv), block: Some(block), .. }
+                if matches!(&*recv.node, ExprNode::Var { name, .. } if Some(name) == collector) =>
+            {
+                match &*block.node {
+                    ExprNode::Lambda { body, .. } => Some(body),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `expr` holds a `return` outside any block or lambda, which may end the method before what follows it.
+fn may_return(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Return { .. } => true,
+        ExprNode::Lambda { .. } => false,
+        _ => {
+            let mut found = false;
+            expr.node.for_each_child(&mut |child| found = found || may_return(child));
+            found
+        }
+    }
+}
+
 fn expr_calls_super(body: &Expr) -> bool {
     let mut found = matches!(&*body.node, ExprNode::Super { .. });
     body.node.for_each_child(&mut |c| found = found || expr_calls_super(c));

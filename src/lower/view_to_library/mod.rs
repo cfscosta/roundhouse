@@ -1710,6 +1710,7 @@ pub(crate) fn insert_framework_stubs(
         "hidden_field",
         "render",
         "time_ago_in_words",
+        "distance_of_time_in_words_to_now",
         "number_to_currency",
         "number_to_human",
         "number_to_human_size",
@@ -5170,6 +5171,7 @@ pub(super) fn rewrite_ivars_to_locals(expr: &Expr, locals: &IvarLocals) -> Expr 
     out.decisions |= expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
     // Not a fresh, untyped node: the i18n lowering's `[]` names and values are typed `Array[String]`
     out.ty = expr.ty.clone();
+    out.set_hint(*expr.hint());
     out
 }
 
