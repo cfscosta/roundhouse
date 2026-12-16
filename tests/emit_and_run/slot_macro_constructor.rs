@@ -128,8 +128,9 @@ const RUNNER: &str = "class Runner\n  def initialize(target)\n    @target = targ
 fn an_iterator_on_a_receiver_handed_in_keeps_the_lookup_unknown() {
     let handed_in = PANEL.replace("  def self.counters(*names)\n    names.each do |name|", "  def self.counters(runner)\n    runner.each do |name|");
     refused(&format!("{RUNNER}{handed_in}"));
-    // Its `each` need not change lookup itself: one that keeps the block to call later is still not core's.
+    // Its `each` need not change lookup or call anything itself: one that keeps the block to run later is still not core's.
     refused(&format!("class Runner\n  def each(&block)\n    (@blocks ||= []) << block\n  end\nend\n{handed_in}"));
+    refused(&format!("class Runner\n  def each(&block)\n    @block = block\n  end\nend\n{handed_in}"));
     // A rest parameter written again holds what it was given.
     refused(&format!("{RUNNER}{}", PANEL.replace("  def self.counters(*names)\n    names.each do |name|", "  def self.counters(runner, *names)\n    names = runner\n    names.each do |name|")));
     // A block parameter of the rest parameter's name holds whatever that block is handed.

@@ -61,6 +61,13 @@ pub(super) fn index_unmodeled_lookup_mutations(app: &App, index: &mut SourceCont
         .filter(|method| !makes_no_call(method))
         .map(|method| method.name.clone())
         .collect();
+    // Not `app_methods`: an iterator that only stores its block makes no call, yet another method may run it on a singleton class.
+    let defined_methods: HashSet<Symbol> = super::classes(app)
+        .flat_map(|class| class.methods.iter())
+        .chain(app.models.iter().flat_map(|model| model.methods()))
+        .chain(app.test_modules.iter().flat_map(|module| module.helpers.iter()))
+        .map(|method| method.name.clone())
+        .collect();
     let class_side_methods: HashSet<Symbol> = super::classes(app)
         .flat_map(|class| class.methods.iter())
         .chain(app.models.iter().flat_map(|model| model.methods()))
@@ -141,7 +148,7 @@ pub(super) fn index_unmodeled_lookup_mutations(app: &App, index: &mut SourceCont
             modules_with_custom_initialize,
             known_modules: &known_module_names,
             app_methods: &lookup_changers,
-            defined_methods: &app_methods,
+            defined_methods: &defined_methods,
             modules_with_mutating_hooks: &modules_with_mutating_hooks,
             hook_targets: Some(&hook_targets),
             class_side_methods: Some(&class_side_methods),
