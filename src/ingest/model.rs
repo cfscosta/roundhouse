@@ -2241,8 +2241,47 @@ struct ConstTaint {
 /// changes is that element, never which keys the constant has.
 const ELEMENT_READ_METHODS: &[&str] = &["fetch", "[]", "dig"];
 
-/// Whether `node`'s receiver chain reaches its constant through an
-/// [`ELEMENT_READ_METHODS`] call made on the constant itself.
+/// Whether `call` reads one element of its receiver without any fallback that
+/// could hand back the receiver itself:
+/// - `[]` and `dig` without a block return only an element (or `nil`).
+/// - `fetch(key)` (one non-splat positional arg, no block) returns only an
+///   element or raises `KeyError`.
+/// - `fetch(key, default)` (two non-splat positional args, no block) is safe
+///   only when `default` is a fresh scalar literal (`list_atom`), never a
+///   fallback like `H.fetch(:missing, H)` or `H.fetch(:missing) { H }`.
+fn is_safe_element_read(call: &ruby_prism::CallNode<'_>) -> bool {
+    if call.block().is_some() {
+        return false;
+    }
+    let name = constant_id_str(&call.name());
+    if !ELEMENT_READ_METHODS.contains(&name.as_ref()) {
+        return false;
+    }
+    if name != "fetch" {
+        return true;
+    }
+    let Some(args) = call.arguments() else { return false };
+    let args: Vec<Node<'_>> = args.arguments().iter().collect();
+    if args.iter().any(|arg| {
+        arg.as_splat_node().is_some()
+            || arg.as_block_argument_node().is_some()
+            || arg.as_forwarding_arguments_node().is_some()
+    }) {
+        return false;
+    }
+    match args.as_slice() {
+        [_key] => true,
+        [_key, default] => match single_parenthesized(default) {
+            Some(inner) => list_atom(&inner).is_some(),
+            None => list_atom(default).is_some(),
+        },
+        _ => false,
+    }
+}
+
+/// Whether `node`'s receiver chain reaches its constant through a safe
+/// [`ELEMENT_READ_METHODS`] call made on the constant itself, without an outer
+/// block or `fetch` fallback that could hand back the constant.
 fn reads_an_element(node: &Node<'_>) -> bool {
     if let Some(paren) = node.as_parentheses_node() {
         return paren.body().is_some_and(|body| reads_an_element(&body));
@@ -2255,7 +2294,13 @@ fn reads_an_element(node: &Node<'_>) -> bool {
     let Some(call) = node.as_call_node() else { return false };
     let Some(recv) = call.receiver() else { return false };
     if recv.as_constant_read_node().is_some() || recv.as_constant_path_node().is_some() {
-        return ELEMENT_READ_METHODS.contains(&constant_id_str(&call.name()).as_ref());
+        return is_safe_element_read(&call);
+    }
+    if call.block().is_some() {
+        return false;
+    }
+    if constant_id_str(&call.name()) == "fetch" && !is_safe_element_read(&call) {
+        return false;
     }
     reads_an_element(&recv)
 }
@@ -2390,6 +2435,8 @@ pub(super) struct TreeTaint {
     pub(super) keys: crate::det::HashSet<String>,
     /// The [`REFLECTION_METHODS`] receivers.
     pub(super) reflected: crate::det::HashSet<String>,
+    /// `ALIAS = H` edges recorded in this file, for cross-file alias closure.
+    pub(super) aliases: Vec<(String, String)>,
     pub(super) snapshot_taint: crate::det::HashSet<String>,
     pub(super) snapshot_aliases: Vec<(String, String)>,
 }
@@ -2468,7 +2515,7 @@ impl ConstTaint {
         let mut snapshot_taint = tainted.clone();
         snapshot_taint.extend(named_writes);
         Self::alias_closure(&mut tainted, &aliases);
-        TreeTaint { tainted, keys, reflected, snapshot_taint, snapshot_aliases }
+        TreeTaint { tainted, keys, reflected, aliases, snapshot_taint, snapshot_aliases }
     }
 
     /// The names a source that runs at boot may leave with another value:
@@ -2817,6 +2864,10 @@ pub(super) struct ClassConsts {
     /// are never read. For `inclusion: { in: NAME.keys }` and
     /// `inclusion: { in: NAME }` (`Hash#include?` is `key?`).
     hash_keys: crate::det::HashMap<String, Vec<Literal>>,
+    /// Keys of Hash constants whose only local taint is an element read
+    /// (`label = H.fetch(k)`). Kept out of `hash_keys` until `import`
+    /// confirms app-wide key taint (and reflection / write counts) agrees.
+    element_hash_keys: crate::det::HashMap<String, Vec<Literal>>,
     /// An enum the class body declared so far, by the class method Rails
     /// names after it (`enum :status` → `statuses`): its labels, which
     /// `statuses.keys` answers. Only an enum whose every label is also the
@@ -2856,17 +2907,18 @@ impl ClassConsts {
             let Some(cw) = stmt.as_constant_write_node() else { continue };
             out.defined_names.insert(constant_id_str(&cw.name()).to_string());
             let name = constant_id_str(&cw.name()).to_string();
+            // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
+            let value = make_shareable_value(&cw.value()).unwrap_or_else(|| cw.value());
             if tainted.contains(&name) {
-                // Only an element left: the Hash's keys still fold.
+                // Only an element left: keep the Hash's keys aside until
+                // `import` / `owner_constant_keys` checks app-wide key taint.
                 if !keys_tainted.contains(&name)
-                    && let Some(keys) = out.hash_keys_of(&cw.value())
+                    && let Some(keys) = out.hash_keys_of(&value)
                 {
-                    out.hash_keys.insert(name, keys);
+                    out.element_hash_keys.insert(name, keys);
                 }
                 continue;
             }
-            // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
-            let value = make_shareable_value(&cw.value()).unwrap_or_else(|| cw.value());
             if let Some(truth) = out.truthiness(&value) {
                 out.truth_values.insert(name.clone(), truth);
             }
@@ -3115,6 +3167,7 @@ impl ClassConsts {
         self.regexes.extend(other.regexes);
         self.lists.extend(other.lists);
         self.hash_keys.extend(other.hash_keys);
+        self.element_hash_keys.extend(other.element_hash_keys);
         self.integers.extend(other.integers);
         self.from_union.extend(other.from_union);
     }
@@ -3160,10 +3213,14 @@ impl ClassConsts {
                 continue;
             }
             let Some((owner, member, table)) = constants.owner_constant(&key, owners) else {
-                // A constant only an element read lets out: its keys.
+                // A constant only an element read lets out: its keys, once
+                // app-wide key taint (and reflection / write counts) agrees.
                 if let Some((owner, member, table)) = constants.owner_constant_keys(&key, owners)
-                    && Some(owner.as_str()) != own
-                    && let Some(value) = table.hash_keys.get(&member)
+                    && (Some(owner.as_str()) != own || self.element_hash_keys.contains_key(&member))
+                    && let Some(value) = table
+                        .hash_keys
+                        .get(&member)
+                        .or_else(|| table.element_hash_keys.get(&member))
                 {
                     self.hash_keys.insert(key.clone(), value.clone());
                 }

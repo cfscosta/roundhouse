@@ -130,11 +130,11 @@ pub(in crate::ingest) struct EnumConstants {
     snapshot_taint: crate::det::HashSet<String>,
     snapshot_aliases: Vec<(String, String)>,
     snapshot_reflected: crate::det::HashSet<String>,
-    /// `ALIAS = KINDS` edges the boot sources write, across all of them:
-    /// closed over `foreign_taint` once they are all recorded, in
-    /// `finish`, so an alias one initializer writes and a later one
-    /// mutates through taints the original.
-    boot_aliases: Vec<(String, String)>,
+    /// `ALIAS = KINDS` edges across inputs and boot sources: closed over
+    /// `foreign_taint` and `foreign_key_taint` once all sources are recorded,
+    /// in `finish`, so an alias one file writes and another mutates through
+    /// taints the original.
+    taint_aliases: Vec<(String, String)>,
     /// Owner names a reflective call reaches (`Rule.const_set`,
     /// `Rule.send(:remove_const, …)`, `Kinds.const_get(:ALL) << x`,
     /// `"Kinds".constantize`, a receiverless `const_set` in the owner's

@@ -464,6 +464,7 @@ impl EnumConstants {
                     let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
                     self.foreign_taint.extend(scan.tainted);
                     self.foreign_key_taint.extend(scan.keys);
+                    self.taint_aliases.extend(scan.aliases);
                     self.reflected.extend(scan.reflected);
                     self.snapshot_taint.extend(scan.snapshot_taint);
                     self.snapshot_aliases.extend(scan.snapshot_aliases);
@@ -486,7 +487,7 @@ impl EnumConstants {
                     self.snapshot_aliases.extend(aliases.iter().cloned());
                     self.foreign_key_taint.extend(tainted.iter().cloned());
                     self.foreign_taint.extend(tainted);
-                    self.boot_aliases.extend(aliases);
+                    self.taint_aliases.extend(aliases);
                 }
                 SourceKind::Mutations => {
                     let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
