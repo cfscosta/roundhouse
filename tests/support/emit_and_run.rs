@@ -331,10 +331,10 @@ impl Overlay {
     #[allow(dead_code)]
     pub fn run_spinel_env(self, script: &str, env: &[(&str, &str)]) -> Run {
         let script = &to_completion(script);
+        let flags = self.rbs_flags();
         let (emitted, errors) = self.emit_tree(BuildTarget::Spinel);
         std::fs::write(emitted.join("contract.rb"), format!("require_relative \"boot\"\n{script}"))
             .expect("write native consumer");
-        let flags = self.rbs_flags();
         compile_and_run_contract_env(emitted, errors, flags, env).expecting_completion()
     }
 
@@ -369,6 +369,7 @@ impl Overlay {
     /// as warnings, and the second writes the tree (the observation is cached by then).
     #[allow(dead_code)]
     pub fn run_spinel_observed(self, script: &str) -> Run {
+        let flags = self.rbs_flags();
         let (scratch, source) = self.materialize();
         let build = |allow: bool, out: &Path| {
             let mut command = Command::new(env!("CARGO_BIN_EXE_roundhouse"));
@@ -388,7 +389,6 @@ impl Overlay {
         assert!(built.status.success(), "roundhouse --target spinel failed:\n{}", String::from_utf8_lossy(&built.stderr));
         std::fs::write(emitted.join("contract.rb"), format!("require_relative \"boot\"\n{}", to_completion(script)))
             .expect("write native consumer");
-        let flags = self.rbs_flags();
         compile_and_run_contract(emitted, errors, flags).expecting_completion()
     }
 
@@ -427,6 +427,7 @@ impl Overlay {
             })
             .collect();
         assert!(!written.is_empty(), "run_spinel_slim needs a written probe file");
+        let flags = self.rbs_flags();
         let (emitted, errors) = self.emit_tree(BuildTarget::Spinel);
         let mut requires = Vec::new();
         for entry in runtime {
@@ -444,7 +445,6 @@ impl Overlay {
             requires.iter().map(|r| format!("require_relative {r:?}\n")).collect();
         contract.push_str(&to_completion(script));
         std::fs::write(emitted.join("contract.rb"), contract).expect("write native consumer");
-        let flags = self.rbs_flags();
         compile_and_run_contract(emitted, errors, flags).expecting_completion()
     }
 }
