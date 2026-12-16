@@ -794,6 +794,10 @@ module ActiveRecord
       nil
     end
 
+    def attributes=(attributes)
+      assign_attributes(attributes)
+    end
+
     def _assign_mass_attribute(name, value)
       _unknown_mass_attribute(name)
     end

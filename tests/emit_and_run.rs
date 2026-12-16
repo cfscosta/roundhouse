@@ -684,6 +684,10 @@ mod action_mailer_smtp_app;
 mod after_commit_on_list;
 #[path = "support/after_commit_on_list_app.rs"]
 mod after_commit_on_list_app;
+#[path = "emit_and_run/attributes_writer.rs"]
+mod attributes_writer;
+#[path = "support/attributes_writer_app.rs"]
+mod attributes_writer_app;
 #[path = "emit_and_run/after_rollback.rs"]
 mod after_rollback;
 #[path = "support/after_rollback_app.rs"]
