@@ -54,8 +54,11 @@ use crate::lower::controller::body::{
 
 use self::params::{helper_spec_map, ParamsSpec, ParamsSpecs};
 use self::process_action::{
-    dispatcher_bodies, halt_if_performed, lower_dispatcher_bodies, synthesize_process_action,
-    wrap_user_process_action, PreambleStmt, RescueHandler,
+    dispatcher_bodies, halt_if_performed, lower_dispatcher_bodies, normalize_user_process_action,
+    pick_unique_method_name, synthesize_abstract_process_action_dispatcher,
+    synthesize_process_action, synthesize_process_action_entry, PreambleStmt,
+    ProcessActionSuperTarget, RescueHandler, INTERNAL_PROCESS_ACTION,
+    INTERNAL_PROCESS_ACTION_HOOK, ROUTED_ACTION,
 };
 use self::rewrites::{
     rewrite_assoc_through_parent_typed, rewrite_destroy_bang,
@@ -1486,7 +1489,18 @@ fn build_methods(
             &deferred_renders, &mut deferred_tails, responders_with_behavior,
         ));
     }
+    let has_user_pa = |c: &Controller| c.actions().any(|a| a.name.as_str() == "process_action");
+    let pa_ancestors = ancestor_chain(controller, all_controllers);
+    let ancestor_has_pa = pa_ancestors.iter().any(|c| has_user_pa(c));
+    let self_has_pa = has_user_pa(controller);
+    let has_descendants = all_controllers
+        .iter()
+        .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
+    let wrapped_pa = self_has_pa || ancestor_has_pa;
+    let chained_pa = wrapped_pa && (ancestor_has_pa || has_descendants);
+
     let mut has_dispatcher = false;
+    let mut dispatcher_reads_action_name = false;
     if let Some((mut preamble, mut wraps)) = pending_dispatcher {
         let mut rescues = collect_rescue_handlers(controller, all_controllers, format_breadth);
         lower_dispatcher_bodies(&mut preamble, &mut wraps, &mut rescues, |body| {
@@ -1507,6 +1521,7 @@ fn build_methods(
             view_ivars,
             partials,
         );
+        dispatcher_reads_action_name = reads;
         let mut dispatcher = synthesize_process_action(
             &preamble,
             &publics_inlined,
@@ -1518,6 +1533,7 @@ fn build_methods(
             reads,
             &missing,
             controller.csp_header,
+            /*emit_entry_guards=*/ !wrapped_pa,
         );
         // Assembly adds expressions after action lowering. Route-helper
         // rewriting is idempotent and must still cover the final dispatcher;
@@ -1554,20 +1570,130 @@ fn build_methods(
         ));
     }
 
-    // If the controller defines its own `def process_action(...)` override
-    // alongside our synthesized dispatcher, chain the override in front of
-    // `_roundhouse_process_action` so there is only one `process_action`
-    // method on the class and `super` dispatches to the action.
-    if has_dispatcher {
-        if let Some(user_idx) = methods.iter().enumerate().position(|(idx, m)| {
-            idx != dispatcher_at
-                && m.receiver == MethodReceiver::Instance
-                && m.name.as_str() == "process_action"
-        }) {
-            let user_method = methods.remove(user_idx);
-            let disp_idx = if user_idx < dispatcher_at { dispatcher_at - 1 } else { dispatcher_at };
-            let wrapped = wrap_user_process_action(&mut methods[disp_idx], user_method);
-            methods.insert(disp_idx, wrapped);
+    // If this controller or an ancestor defines a user `def process_action(...)`
+    // hook, wire the final source-order override(s) in front of a collision-free
+    // internal dispatcher so:
+    // - duplicate definitions collapse to the final source definition (no duplicate RBS),
+    // - missing actions fail with ActionNotFound and `action_name` is initialized
+    //   before any hook runs (without being overwritten by `super(:other)`),
+    // - ancestor hooks run in superclass order and enter the concrete controller's
+    //   dispatcher once at the end of the chain.
+    if wrapped_pa && (has_dispatcher || chained_pa) {
+        let family_root = pa_ancestors.first().copied().unwrap_or(controller).name.clone();
+        let mut family_names: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        for c in all_controllers {
+            let c_root = ancestor_chain(c, all_controllers)
+                .first()
+                .copied()
+                .unwrap_or(c);
+            if c_root.name == family_root {
+                for a in c.actions() {
+                    family_names.insert(a.name.clone());
+                }
+            }
+        }
+        for m in &methods {
+            if m.receiver == MethodReceiver::Instance {
+                family_names.insert(m.name.clone());
+            }
+        }
+        let disp_name = pick_unique_method_name(INTERNAL_PROCESS_ACTION, &family_names);
+        family_names.insert(Symbol::from(disp_name.as_str()));
+        let hook_name = pick_unique_method_name(INTERNAL_PROCESS_ACTION_HOOK, &family_names);
+
+        let last_source_span = controller
+            .actions()
+            .filter(|a| a.name.as_str() == "process_action")
+            .map(|a| a.name_span)
+            .last();
+        let mut disp_idx_opt = has_dispatcher.then_some(dispatcher_at);
+        let mut user_candidates: Vec<MethodDef> = Vec::new();
+        let mut idx = 0usize;
+        while idx < methods.len() {
+            let is_disp = disp_idx_opt == Some(idx);
+            if !is_disp
+                && methods[idx].receiver == MethodReceiver::Instance
+                && methods[idx].name.as_str() == "process_action"
+            {
+                user_candidates.push(methods.remove(idx));
+                if let Some(d) = disp_idx_opt.as_mut() {
+                    if idx < *d {
+                        *d -= 1;
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        let user_method = last_source_span
+            .and_then(|span| {
+                user_candidates
+                    .iter()
+                    .rposition(|m| m.name_span == span)
+                    .map(|pos| user_candidates.remove(pos))
+            })
+            .or_else(|| user_candidates.pop());
+
+        if !chained_pa {
+            if let (Some(disp_idx), Some(user_method)) = (disp_idx_opt, user_method) {
+                methods[disp_idx].name = Symbol::from(disp_name.as_str());
+                let disp_param = methods[disp_idx]
+                    .params
+                    .first()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| Symbol::from("action_name"));
+                let disp_mutates = methods[disp_idx].mutates_self;
+                let wrapped = normalize_user_process_action(
+                    user_method,
+                    "process_action",
+                    ProcessActionSuperTarget::Dispatcher(disp_name.as_str()),
+                    &disp_param,
+                    Some((&missing, &controller.name.0, dispatcher_reads_action_name)),
+                    disp_mutates,
+                );
+                methods.insert(disp_idx, wrapped);
+            }
+        } else {
+            let disp_mutates = disp_idx_opt.is_some_and(|i| methods[i].mutates_self);
+            if let Some(disp_idx) = disp_idx_opt {
+                methods[disp_idx].name = Symbol::from(disp_name.as_str());
+                let entry = synthesize_process_action_entry(
+                    controller.name.0.clone(),
+                    hook_name.as_str(),
+                    &missing,
+                    dispatcher_reads_action_name,
+                );
+                methods.insert(disp_idx, entry);
+            }
+            if let Some(user_method) = user_method {
+                let hook_reads = dispatcher_reads_action_name
+                    || body_calls_method(&user_method.body, &Symbol::from("action_name"));
+                let default_param = if hook_reads {
+                    Symbol::from(ROUTED_ACTION)
+                } else {
+                    Symbol::from("action_name")
+                };
+                let super_target = if ancestor_has_pa {
+                    ProcessActionSuperTarget::ParentHook
+                } else {
+                    ProcessActionSuperTarget::Dispatcher(disp_name.as_str())
+                };
+                let hook = normalize_user_process_action(
+                    user_method,
+                    hook_name.as_str(),
+                    super_target,
+                    &default_param,
+                    None,
+                    disp_mutates,
+                );
+                methods.push(hook);
+                if !has_dispatcher && !ancestor_has_pa {
+                    methods.push(synthesize_abstract_process_action_dispatcher(
+                        controller.name.0.clone(),
+                        disp_name.as_str(),
+                    ));
+                }
+            }
         }
     }
 

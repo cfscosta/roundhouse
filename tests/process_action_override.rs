@@ -3,6 +3,11 @@
 //! `request.set_header` before dispatch) must chain into Roundhouse's
 //! synthesized dispatcher rather than colliding with it.
 
+#[path = "support/prerequisite.rs"]
+mod prerequisite;
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -240,10 +245,9 @@ end
     .into_iter()
     .collect();
 
-    let src_dir = std::env::temp_dir().join(format!("rh_proc_action_edge_src_{}", std::process::id()));
-    let out_dir = std::env::temp_dir().join(format!("rh_proc_action_edge_out_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&src_dir);
-    let _ = std::fs::remove_dir_all(&out_dir);
+    let root = scratch::dir("rh_proc_action_edge");
+    let src_dir = root.join("src");
+    let out_dir = root.join("out");
     for (rel, bytes) in &files {
         let full = src_dir.join(rel);
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
@@ -296,14 +300,11 @@ raise "tail splat failed: #{tail.inspect}" unless tail == "tail:index"
 puts "ALL_EDGE_CASES_OK"
 "##;
 
-    let out = std::process::Command::new("ruby")
-        .arg("-e")
-        .arg(script)
-        .current_dir(&out_dir)
-        .output()
-        .expect("run ruby");
-    let _ = std::fs::remove_dir_all(&src_dir);
-    let _ = std::fs::remove_dir_all(&out_dir);
+    let mut cmd = std::process::Command::new("ruby");
+    cmd.arg("-e").arg(script).current_dir(&out_dir);
+    let Some(out) = prerequisite::output_of(&mut cmd) else {
+        return;
+    };
     assert!(
         out.status.success(),
         "ruby edge-case script failed:\nstdout:\n{}\nstderr:\n{}",
@@ -353,10 +354,9 @@ end
     .into_iter()
     .collect();
 
-    let src_dir = std::env::temp_dir().join(format!("rh_proc_action_src_{}", std::process::id()));
-    let out_dir = std::env::temp_dir().join(format!("rh_proc_action_out_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&src_dir);
-    let _ = std::fs::remove_dir_all(&out_dir);
+    let root = scratch::dir("rh_proc_action_e2e");
+    let src_dir = root.join("src");
+    let out_dir = root.join("out");
     for (rel, bytes) in &files {
         let full = src_dir.join(rel);
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
@@ -381,19 +381,17 @@ c.request = req
 c.params = { "secret" => "top-secret" }
 c.process_action(:handle)
 raise "unexpected body: #{c.response.body.inspect}" unless c.response.body == "[FILTERED]|yes"
+raise "set_header must return value" unless req.set_header("custom.ret", "rv") == "rv"
 raise "delete_header failed" unless req.delete_header("custom.seen") == "yes"
 raise "header still present" unless req.get_header("custom.seen").nil?
 puts "PROCESS_ACTION_OVERRIDE_OK"
 "##;
 
-    let out = std::process::Command::new("ruby")
-        .arg("-e")
-        .arg(script)
-        .current_dir(&out_dir)
-        .output()
-        .expect("run ruby");
-    let _ = std::fs::remove_dir_all(&src_dir);
-    let _ = std::fs::remove_dir_all(&out_dir);
+    let mut cmd = std::process::Command::new("ruby");
+    cmd.arg("-e").arg(script).current_dir(&out_dir);
+    let Some(out) = prerequisite::output_of(&mut cmd) else {
+        return;
+    };
     assert!(
         out.status.success(),
         "ruby script failed:\nstdout:\n{}\nstderr:\n{}",
@@ -401,4 +399,421 @@ puts "PROCESS_ACTION_OVERRIDE_OK"
         String::from_utf8_lossy(&out.stderr),
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("PROCESS_ACTION_OVERRIDE_OK"));
+}
+
+#[test]
+fn process_action_review_regressions_run_end_to_end() {
+    let files: HashMap<PathBuf, Vec<u8>> = [
+        (
+            PathBuf::from("db/schema.rb"),
+            b"ActiveRecord::Schema.define do\n  create_table \"posts\", force: :cascade do |t|\n    t.string \"body\", null: false\n  end\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/models/post.rb"),
+            b"class Post < ApplicationRecord\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("config/routes.rb"),
+            br#"Rails.application.routes.draw do
+  get "/dup", to: "dup_defs#index"
+  get "/chain", to: "child_hook#index"
+  get "/inherit", to: "inherit_only#index"
+  get "/actname", to: "act_name#index"
+  get "/actname_show", to: "act_name#show"
+  get "/missing", to: "missing_guard#nope"
+  get "/missing_ok", to: "missing_guard#index"
+  get "/collide", to: "collide_helper#index"
+  get "/defsuper", to: "default_super#index"
+  get "/fwdcall", to: "forward_call#index"
+  get "/shadow", to: "block_shadow#index"
+  get "/shadow_show", to: "block_shadow#show"
+  get "/shadow_exp", to: "block_shadow_explicit#index"
+  get "/shadow_exp_show", to: "block_shadow_explicit#show"
+  get "/baresplat", to: "bare_mut_splat#index"
+  get "/baresplat_show", to: "bare_mut_splat#show"
+  get "/opassign", to: "op_assign_rest#index"
+end
+"#
+            .to_vec(),
+        ),
+        // 1. Duplicate process_action definitions: last source def wins, no duplicate RBS.
+        (
+            PathBuf::from("app/controllers/dup_defs_controller.rb"),
+            br#"class DupDefsController < ActionController::API
+  def index
+    render plain: request.get_header("dup.which").to_s
+  end
+
+  def process_action(name)
+    request.set_header("dup.which", "first")
+    super
+  end
+
+  def process_action(name)
+    request.set_header("dup.which", "second")
+    super
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // 2. Parent + child process_action hook chain, plus sibling inheriting parent hook.
+        (
+            PathBuf::from("app/controllers/application_controller.rb"),
+            br##"class ApplicationController < ActionController::API
+  private
+
+  def process_action(...)
+    prev = request.get_header("chain.log").to_s
+    request.set_header("chain.log", "#{prev}parent(#{action_name})>")
+    super
+  end
+end
+"##
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/child_hook_controller.rb"),
+            br##"class ChildHookController < ApplicationController
+  def index
+    render plain: "#{request.get_header("chain.log")}action(#{action_name})"
+  end
+
+  private
+
+  def process_action(name)
+    request.set_header("chain.log", "child(#{action_name})>")
+    super
+  end
+end
+"##
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/inherit_only_controller.rb"),
+            br##"class InheritOnlyController < ApplicationController
+  def index
+    render plain: "#{request.get_header("chain.log")}inherit(#{action_name})"
+  end
+end
+"##
+            .to_vec(),
+        ),
+        // 3. action_name set from route before hook, and preserved across super(:show).
+        (
+            PathBuf::from("app/controllers/act_name_controller.rb"),
+            br##"class ActNameController < ActionController::API
+  def index
+    render plain: "wrong"
+  end
+
+  def show
+    render plain: "#{request.get_header("an.before")}|#{action_name}"
+  end
+
+  private
+
+  def process_action(name)
+    request.set_header("an.before", action_name)
+    super(:show)
+    request.set_header("an.after", action_name)
+  end
+end
+"##
+            .to_vec(),
+        ),
+        // 4. Missing routed action rejected with ActionNotFound before hook responds.
+        (
+            PathBuf::from("app/controllers/missing_guard_controller.rb"),
+            br#"class MissingGuardController < ActionController::API
+  def index
+    render plain: "ok"
+  end
+
+  private
+
+  def process_action(_name)
+    head :ok
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // 5. Existing private _roundhouse_process_action helper does not collide with dispatcher.
+        (
+            PathBuf::from("app/controllers/collide_helper_controller.rb"),
+            br#"class CollideHelperController < ActionController::API
+  def index
+    render plain: "helper:#{_roundhouse_process_action}"
+  end
+
+  private
+
+  def _roundhouse_process_action
+    "user-helper"
+  end
+
+  def process_action(...)
+    super
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // 6. super inside materialized optional default is rewritten.
+        (
+            PathBuf::from("app/controllers/default_super_controller.rb"),
+            br#"class DefaultSuperController < ActionController::API
+  def index
+    render plain: "from-default-super"
+  end
+
+  private
+
+  def process_action(name, result = super(name))
+    result
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // 7. Forwarding `audit(...)` rewritten when forwarding formal is normalized.
+        (
+            PathBuf::from("app/controllers/forward_call_controller.rb"),
+            br##"class ForwardCallController < ActionController::API
+  def index
+    render plain: "audited:#{request.get_header("fwd.audit")}"
+  end
+
+  private
+
+  def audit(name)
+    request.set_header("fwd.audit", name.to_s)
+  end
+
+  def process_action(...)
+    audit(...)
+    super
+  end
+end
+"##
+            .to_vec(),
+        ),
+        // 8a. Block param shadowing `name` keeps bare `super` bound to method param `:index`.
+        (
+            PathBuf::from("app/controllers/block_shadow_controller.rb"),
+            br#"class BlockShadowController < ActionController::API
+  def index
+    render plain: "shadow-bare:index"
+  end
+
+  def show
+    render plain: "shadow-bare:show"
+  end
+
+  private
+
+  def process_action(name)
+    [:show].each { |name| super }
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // 8b. Explicit `super(name)` inside block intentionally reads block param `:show`.
+        (
+            PathBuf::from("app/controllers/block_shadow_explicit_controller.rb"),
+            br#"class BlockShadowExplicitController < ActionController::API
+  def index
+    render plain: "shadow-exp:index"
+  end
+
+  def show
+    render plain: "shadow-exp:show"
+  end
+
+  private
+
+  def process_action(name)
+    [:show].each { |name| super(name) }
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // 9. Bare `super` after mutating `*args` forwards `:show`.
+        (
+            PathBuf::from("app/controllers/bare_mut_splat_controller.rb"),
+            br#"class BareMutSplatController < ActionController::API
+  def index
+    render plain: "bare-mut:index"
+  end
+
+  def show
+    render plain: "bare-mut:show"
+  end
+
+  private
+
+  def process_action(*args)
+    args[0] = :show
+    super
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // 10. OpAssign `args ||= mark` counts as a read of `*args` so `mark` is skipped.
+        (
+            PathBuf::from("app/controllers/op_assign_rest_controller.rb"),
+            br##"class OpAssignRestController < ActionController::API
+  def index
+    render plain: "marked:#{request.get_header("op.marked") || "no"}"
+  end
+
+  private
+
+  def mark
+    request.set_header("op.marked", "yes")
+    [:index]
+  end
+
+  def process_action(*args)
+    args ||= mark
+    super
+  end
+end
+"##
+            .to_vec(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let root = scratch::dir("rh_proc_action_regressions");
+    let src_dir = root.join("src");
+    let out_dir = root.join("out");
+    for (rel, bytes) in &files {
+        let full = src_dir.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, bytes).unwrap();
+    }
+
+    let mut app = ingest_app_from_tree(files).expect("ingest");
+    roundhouse::session::analyze_and_lower(&mut app);
+
+    let (emitted_res, diags) = roundhouse::emit::diagnostics::scope(|| {
+        roundhouse::project::target_files(&app, &src_dir, roundhouse::project::BuildTarget::Ruby)
+    });
+    let errors: Vec<_> = diags
+        .into_iter()
+        .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert!(errors.is_empty(), "unexpected emit errors: {errors:?}");
+    let emitted = emitted_res.expect("target_files");
+    roundhouse::project::write_to_dir(&emitted, &out_dir).expect("write_to_dir");
+
+    // Verify Spinel RBS has no duplicate declarations on DupDefsController or CollideHelperController.
+    let spinel_emitted = ruby::emit_spinel(&app);
+    for (file_suffix, expected_name) in [
+        ("dup_defs_controller.rbs", "def process_action:"),
+        ("collide_helper_controller.rbs", "def _roundhouse_process_action:"),
+    ] {
+        let rbs = spinel_emitted
+            .iter()
+            .find(|f| f.path.to_string_lossy().ends_with(file_suffix))
+            .map(|f| f.content.as_str())
+            .unwrap_or_else(|| panic!("missing {file_suffix}"));
+        assert_eq!(
+            rbs.matches(expected_name).count(),
+            1,
+            "expected single `{expected_name}` in {file_suffix}:\n{rbs}"
+        );
+    }
+
+    let script = r##"
+require_relative "runtime/action_controller"
+require_relative "runtime/action_dispatch_request"
+require_relative "app/controllers/application_controller"
+require_relative "app/controllers/dup_defs_controller"
+require_relative "app/controllers/child_hook_controller"
+require_relative "app/controllers/inherit_only_controller"
+require_relative "app/controllers/act_name_controller"
+require_relative "app/controllers/missing_guard_controller"
+require_relative "app/controllers/collide_helper_controller"
+require_relative "app/controllers/default_super_controller"
+require_relative "app/controllers/forward_call_controller"
+require_relative "app/controllers/block_shadow_controller"
+require_relative "app/controllers/block_shadow_explicit_controller"
+require_relative "app/controllers/bare_mut_splat_controller"
+require_relative "app/controllers/op_assign_rest_controller"
+
+def run(klass, action)
+  c = klass.new
+  c.request = ActionDispatch::Request.new({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/" }, {})
+  c.params = {}
+  c.process_action(action)
+  c
+end
+
+c = run(DupDefsController, :index)
+raise "dup_defs: #{c.response.body.inspect}" unless c.response.body == "second"
+
+c = run(ChildHookController, :index)
+raise "child_hook: #{c.response.body.inspect}" unless c.response.body == "child(index)>parent(index)>action(index)"
+
+c = run(InheritOnlyController, :index)
+raise "inherit_only: #{c.response.body.inspect}" unless c.response.body == "parent(index)>inherit(index)"
+
+c = run(ActNameController, :index)
+raise "act_name body: #{c.response.body.inspect}" unless c.response.body == "index|index"
+raise "act_name after: #{c.request.get_header("an.after").inspect}" unless c.request.get_header("an.after") == "index"
+
+raised_not_found = false
+begin
+  run(MissingGuardController, :nope)
+rescue AbstractController::ActionNotFound
+  raised_not_found = true
+end
+raise "expected ActionNotFound before hook runs" unless raised_not_found
+c = run(MissingGuardController, :index)
+raise "valid action without super should still respond 200: #{c.response.status}" unless c.response.status == 200
+
+c = run(CollideHelperController, :index)
+raise "collide_helper: #{c.response.body.inspect}" unless c.response.body == "helper:user-helper"
+
+c = run(DefaultSuperController, :index)
+raise "default_super: #{c.response.body.inspect}" unless c.response.body == "from-default-super"
+
+c = run(ForwardCallController, :index)
+raise "forward_call: #{c.response.body.inspect}" unless c.response.body == "audited:index"
+
+c = run(BlockShadowController, :index)
+raise "block_shadow bare: #{c.response.body.inspect}" unless c.response.body == "shadow-bare:index"
+
+c = run(BlockShadowExplicitController, :index)
+raise "block_shadow explicit: #{c.response.body.inspect}" unless c.response.body == "shadow-exp:show"
+
+c = run(BareMutSplatController, :index)
+raise "bare_mut_splat: #{c.response.body.inspect}" unless c.response.body == "bare-mut:show"
+
+c = run(OpAssignRestController, :index)
+raise "op_assign_rest: #{c.response.body.inspect}" unless c.response.body == "marked:no"
+
+puts "ALL_REGRESSIONS_OK"
+"##;
+
+    let mut cmd = std::process::Command::new("ruby");
+    cmd.arg("-e").arg(script).current_dir(&out_dir);
+    let Some(out) = prerequisite::output_of(&mut cmd) else {
+        return;
+    };
+    assert!(
+        out.status.success(),
+        "ruby regressions script failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ALL_REGRESSIONS_OK"));
 }

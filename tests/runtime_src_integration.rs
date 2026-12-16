@@ -1562,7 +1562,8 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1229 with an Array inside a Hash value (`article[tag_ids][]`, +3 in action_view/view_helpers.rb):
     // its elements are as mixed as the Hash's values. The ceiling is the measure.
     // MEASURED 1231 on merging origin/main (71487ab0f).
-    const CEILING: usize = 1231;
+    // MEASURED 1233 with ActionDispatch::Request#set_header ending in a value read (+2 in action_dispatch/request.rb: Seq + trailing untyped value).
+    const CEILING: usize = 1233;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
