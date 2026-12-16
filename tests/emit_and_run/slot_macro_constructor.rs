@@ -108,12 +108,24 @@ fn a_local_rewritten_in_place_keeps_the_lookup_unknown() {
             &format!("    label = +\"other\"\n    {rewrite}\n    define_method(label) {{ 0 }}\n    names.each do |name|\n      define_method(:\"#{{name}}_count\")"),
         ));
     }
+    // A parameter default runs before the body, when the caller leaves that argument out.
+    refused(&PANEL.replace(
+        "  def self.counters(*names)\n",
+        "  def self.counters(unused = (label = :initialize), *names)\n    label = :other if unused == 1\n    define_method(label) { 0 }\n",
+    ));
 }
 
 /// Only a core receiver's `each` is known to yield without rebinding `self`; an app's own may `instance_exec` the block.
 #[test]
 fn an_iterator_on_a_receiver_handed_in_keeps_the_lookup_unknown() {
     refused(&PANEL.replace("  def self.counters(*names)\n    names.each do |name|", "  def self.counters(runner)\n    runner.each do |name|"));
+    // A rest parameter written again holds what it was given.
+    refused(&PANEL.replace("  def self.counters(*names)\n    names.each do |name|", "  def self.counters(runner, *names)\n    names = runner\n    names.each do |name|"));
+    // A block parameter of the rest parameter's name holds whatever that block is handed.
+    refused(&PANEL.replace(
+        "  def self.counters(*names)\n    names.each do |name|",
+        "  def self.counters(runner, *names)\n    [runner].each do |names|\n    names.each do |name|",
+    ).replace("      define_method(:\"#{name}_count\") { @slots.fetch(name, []).size }\n    end\n", "      define_method(:\"#{name}_count\") { @slots.fetch(name, []).size }\n    end\n    end\n"));
 }
 
 #[test]
