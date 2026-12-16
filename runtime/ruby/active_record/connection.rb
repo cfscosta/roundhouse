@@ -2592,8 +2592,12 @@ module ActiveRecord
         _adapter_delete
         @persisted = false
         @destroyed = true
-        after_destroy
+        # Enlisted before after_destroy, as Rails adds the record to the
+        # transaction before its callbacks: a raise (or a killed thread)
+        # in the callback rolls back, and the rollback restores this
+        # record's persisted state with the row.
         _destroy_committed
+        after_destroy
       end
       halted ? false : self
     end
@@ -2623,8 +2627,9 @@ module ActiveRecord
         fill_timestamps(false)
         _adapter_touch
         _note_touched
-        after_touch
+        # Enlisted ahead of after_touch, as destroy is ahead of after_destroy.
         _save_committed(false)
+        after_touch
       end
       true
     end

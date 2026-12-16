@@ -14,7 +14,7 @@ fn concurrency() -> emit_and_run::Overlay {
         .edit(
             "app/models/article.rb",
             "  validates :body, presence: true, length: { minimum: 10 }\n",
-            "  validates :body, presence: true, length: { minimum: 10 }\n  validate :title_not_reserved\n\n  private\n    def title_not_reserved\n      errors.add(:title, \"is reserved\") if title == \"Reserved\"\n    end\n",
+            "  validates :body, presence: true, length: { minimum: 10 }\n  validate :title_not_reserved\n\n  def badge\n    Badges.label\n  end\n\n  private\n    def title_not_reserved\n      errors.add(:title, \"is reserved\") if title == \"Reserved\"\n    end\n",
         )
         // Six threads below each hold a connection at once; the generated
         // file's pool is `RAILS_MAX_THREADS` (5).
@@ -23,6 +23,7 @@ fn concurrency() -> emit_and_run::Overlay {
             "test:\n  <<: *default\n  database: storage/test.sqlite3\n",
             "test:\n  <<: *default\n  database: storage/test.sqlite3\n  max_connections: 10\n",
         )
+        .write("app/models/badges.rb", "module Badges\n  def self.label\n    \"app\"\n  end\nend\n")
         .write(
             FILE,
             r##"require "test_helper"
@@ -41,10 +42,24 @@ class ArticleConcurrencyTest < ActiveSupport::TestCase
   Article.after_create { Thread.current[:created]&.call(self) }
   Article.after_save { |article| Thread.current[:saved]&.call(article) }
 
+  TOKEN = "hooked"
+  Article.after_update do
+    next if title == "Skip"
+    Thread.current[:updated]&.call(TOKEN)
+  end
+
+  # Named like the app's module: the test's own, not a reopening of it.
+  module Badges
+    def self.label
+      "test"
+    end
+  end
+
   teardown do
     Thread.current[:checked] = nil
     Thread.current[:created] = nil
     Thread.current[:saved] = nil
+    Thread.current[:updated] = nil
   end
 
   def body
@@ -68,6 +83,20 @@ class ArticleConcurrencyTest < ActiveSupport::TestCase
     Thread.current[:created] = ->(_) { raise IOError, "client went away" }
     assert_raises(IOError) { Article.create!(title: "Doomed", body: body) }
     assert_equal 0, Article.where(title: "Doomed").count
+  end
+
+  test "a block callback reads the test class's constants and leaves early with next" do
+    article = Article.create!(title: "First", body: body)
+    tokens = []
+    Thread.current[:updated] = ->(token) { tokens << token }
+    article.update!(title: "Skip")
+    article.update!(title: "Second")
+    assert_equal [ "hooked" ], tokens
+  end
+
+  test "a module the test class declares leaves the app's module of that name alone" do
+    assert_equal "test", Badges.label
+    assert_equal "app", Article.new.badge
   end
 
   test "a thread killed inside its transaction leaves no row and releases the write lock" do

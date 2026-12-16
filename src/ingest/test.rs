@@ -176,7 +176,40 @@ fn ingest_test_class(
             }
         }
     }
-    let ClassBody { tests, setup, mut inner_classes, mut helpers, constants, includes, teardowns, target, prepends, .. } = acc;
+    let ClassBody { mut tests, mut setup, mut inner_classes, mut helpers, mut constants, includes, mut teardowns, target, prepends, hoisted_modules, .. } = acc;
+    // A hoisted module is read by its file-scope name everywhere the class
+    // body could name it, and a hook module, now outside the test class,
+    // reads the class's own constants through the class.
+    if !hoisted_modules.is_empty() || !prepends.is_empty() {
+        let owner: Vec<&str> = name.0.as_str().split("::").collect();
+        let own_constants: Vec<String> = constants.iter().map(|(c, _)| c.as_str().to_string()).collect();
+        let renamed = |leaf: &str| {
+            hoisted_modules.iter().find(|(w, _)| w.as_str() == leaf).map(|(_, h)| vec![h.0.clone()])
+        };
+        let qualified = |leaf: &str| {
+            renamed(leaf).or_else(|| {
+                own_constants.iter().any(|c| c == leaf).then(|| {
+                    owner.iter().map(|s| Symbol::from(*s)).chain(std::iter::once(Symbol::from(leaf))).collect()
+                })
+            })
+        };
+        let hooks: Vec<&ClassId> = prepends.iter().map(|(_, m, _)| m).collect();
+        for test in &mut tests {
+            rewrite_const_reads(&mut test.body, &owner, &renamed);
+        }
+        for body in setup.iter_mut().chain(teardowns.iter_mut()).chain(constants.iter_mut().map(|(_, v)| v)) {
+            rewrite_const_reads(body, &owner, &renamed);
+        }
+        for method in &mut helpers {
+            rewrite_const_reads(&mut method.body, &owner, &renamed);
+        }
+        for class in &mut inner_classes {
+            let hook = hooks.contains(&&class.name);
+            for method in &mut class.methods {
+                rewrite_const_reads(&mut method.body, &owner, if hook { &qualified } else { &renamed });
+            }
+        }
+    }
     let body_classes = inner_classes.iter().map(|c| c.name.clone()).collect();
 
     // ActiveSupport runs `teardown do … end` blocks after every test,
@@ -393,11 +426,12 @@ fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &Cl
         if call.block().is_some() {
             return Ok(None);
         }
-        let Some(module) = constant_path_of(arg) else { return Ok(None) };
-        let module = ClassId(Symbol::from(module.join("::")));
-        if !acc.inner_classes.iter().any(|c| c.is_module && c.name == module) {
+        let Some(written) = constant_path_of(arg) else { return Ok(None) };
+        let own = written.len() == 1 || (written.len() == 2 && written[0] == name.0.as_str());
+        let Some((_, module)) = acc.hoisted_modules.iter().find(|(w, _)| own && w.as_str() == written[written.len() - 1]) else {
             return Ok(None);
-        }
+        };
+        let module = module.clone();
         acc.prepends.push((model, module, span));
         return Ok(Some(true));
     }
@@ -424,7 +458,14 @@ fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &Cl
             },
         ));
     }
-    exprs.push(body.clone());
+    // The block's own `next` leaves the callback; in the method, after
+    // `super`, that is `return`. A `break`, `redo` or `return` of its own
+    // raises LocalJumpError in Rails' proc callback: not modelled.
+    let mut body = body.clone();
+    if !callback_exits_as_method(&mut body) {
+        return Ok(None);
+    }
+    exprs.push(body);
     // `ConcurrencyTestBidAfterCreate`, numbered from the second of its kind.
     let base = format!(
         "{}{}{}",
@@ -470,6 +511,53 @@ fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &Cl
     acc.inner_classes.push(lc);
     acc.prepends.push((model, module, span));
     Ok(Some(true))
+}
+
+/// A module declared in test class `owner`'s body, hoisted to file scope
+/// under the owner's name (`ConcurrencyTest` + `BidHooks`): under its own
+/// bare name it would reopen an app module of that name.
+fn hoisted_module_name(owner: &ClassId, written: &Symbol) -> ClassId {
+    ClassId(Symbol::from(format!("{}{}", owner.0.as_str().replace("::", ""), written.as_str())))
+}
+
+/// Rewrites a callback block's own `next` (one in no nested block or
+/// loop) to `return`. False when the block has a `break`, `redo` or
+/// `return` of its own.
+fn callback_exits_as_method(expr: &mut Expr) -> bool {
+    match &mut *expr.node {
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => return true,
+        ExprNode::Break { .. } | ExprNode::Redo | ExprNode::Return { .. } => return false,
+        ExprNode::Next { value } => {
+            let value = value.take().unwrap_or_else(|| Expr::new(expr.span, ExprNode::Lit { value: Literal::Nil }));
+            *expr.node = ExprNode::Return { value };
+        }
+        _ => {}
+    }
+    let mut ok = true;
+    expr.node.for_each_child_mut(&mut |child| {
+        if !callback_exits_as_method(child) {
+            ok = false;
+        }
+    });
+    ok
+}
+
+/// Each `Const` read naming one of `names` as the test class body would
+/// see it (bare, or under the test class), rewritten to `to(name)`.
+fn rewrite_const_reads(expr: &mut Expr, owner: &[&str], to: &dyn Fn(&str) -> Option<Vec<Symbol>>) {
+    if let ExprNode::Const { path } = &mut *expr.node {
+        let leaf = if path.len() == 1 {
+            Some(path[0].as_str().to_string())
+        } else if path.len() == owner.len() + 1 && path.iter().zip(owner).all(|(a, b)| a.as_str() == *b) {
+            Some(path[owner.len()].as_str().to_string())
+        } else {
+            None
+        };
+        if let Some(new) = leaf.and_then(|leaf| to(&leaf)) {
+            *path = new;
+        }
+    }
+    expr.node.for_each_child_mut(&mut |child| rewrite_const_reads(child, owner, to));
 }
 
 /// `after_create` → `AfterCreate`, for a synthesized module's name.
@@ -797,6 +885,9 @@ struct ClassBody {
     target: Option<ClassId>,
     /// `Model.prepend(Hooks)` statements, see [`TestModule::prepends`].
     prepends: Vec<(ClassId, ClassId, Span)>,
+    /// Modules declared in the body, by the name the source gives and the
+    /// file-scope name they are hoisted under (see `hoisted_module_name`).
+    hoisted_modules: Vec<(Symbol, ClassId)>,
     /// Concerns whose `included` block already ran on this class: Ruby
     /// includes a module once, so a second `include` runs nothing.
     applied: Vec<String>,
@@ -870,13 +961,19 @@ fn class_body_statement(
     if depth == 0
         && let Some(module) = stmt.as_module_node()
     {
-        let lc = super::library_class::library_class_from_module_node_with_scope(&module, &[], file)?;
-        if acc.inner_classes.iter().any(|c| c.name == lc.name) {
+        let mut lc = super::library_class::library_class_from_module_node_with_scope(&module, &[], file)?;
+        if acc.hoisted_modules.iter().any(|(written, _)| *written == lc.name.0) {
             return Err(IngestError::Unsupported {
                 file: file.into(),
                 message: format!("module `{}` is defined twice in the test class", lc.name.0),
             });
         }
+        let hoisted = hoisted_module_name(name, &lc.name.0);
+        acc.hoisted_modules.push((lc.name.0.clone(), hoisted.clone()));
+        for method in &mut lc.methods {
+            method.enclosing_class = Some(hoisted.0.clone());
+        }
+        lc.name = hoisted;
         acc.inner_classes.push(lc);
         return Ok(true);
     }

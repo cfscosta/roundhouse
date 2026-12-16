@@ -158,5 +158,9 @@ module Db
   def self.identifier_end: (String sql, Integer i) -> Integer
   def self.space_byte?: (Integer b) -> bool
   def self.sql_trace?: () -> bool
+  # `exec` logs the statement, runs it, then publishes it (after, as Rails does).
+  def self.exec_statement: (String sql) -> void
+  def self.log_query: (String sql) -> nil
+  def self.publish_query: (String sql) -> void
   def self.escape_bool: (bool b) -> String
 end

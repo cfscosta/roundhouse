@@ -115,7 +115,10 @@ module ActiveSupport
 
     def self.publish(name, start, finish, payload)
       wall = Time.now.to_f - monotonic_now
-      list = subscribers
+      # A copy: another thread leaving its `subscribed` block deletes from
+      # the list while this walk is in a callback, and the walk would then
+      # skip the subscriber after the one removed.
+      list = subscribers.dup
       i = 0
       while i < list.length
         entry = list[i]

@@ -546,8 +546,20 @@ module Db
     nil
   end
 
+  # The statement runs first and is published after, in an ensure, as
+  # Rails' `instrument` publishes `sql.active_record`: a subscriber that
+  # raises cannot keep a ROLLBACK (or COMMIT) from reaching the database.
+  # The capture log takes it first, in the order the statements ran.
   def self.exec(sql)
-    record_query(sql)
+    log_query(sql)
+    begin
+      exec_statement(sql)
+    ensure
+      publish_query(sql)
+    end
+  end
+
+  def self.exec_statement(sql)
     # Any exec is (per the Db contract) DDL or a write — Rails
     # invalidates the whole query cache on write; so do we.
     complete_before_write(sql)
@@ -1396,8 +1408,18 @@ module Db
   LOGGED_TRANSACTION_SQL = { "BEGIN" => "BEGIN immediate TRANSACTION", "COMMIT" => "COMMIT TRANSACTION", "ROLLBACK" => "ROLLBACK TRANSACTION" }.freeze
 
   def self.record_query(sql)
+    log_query(sql)
+    publish_query(sql)
+  end
+
+  def self.log_query(sql)
     sql = LOGGED_TRANSACTION_SQL.fetch(sql, sql)
     @query_log.push(sql) unless @query_log.nil?
+    nil
+  end
+
+  def self.publish_query(sql)
+    sql = LOGGED_TRANSACTION_SQL.fetch(sql, sql)
     if defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
       ActiveSupport::Notifications.sql(sql)
     end

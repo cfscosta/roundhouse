@@ -689,16 +689,18 @@ pub fn database_pragmas(vfs: &dyn Vfs, dir: &Path) -> Vec<(String, Vec<String>)>
     parse(&text)
 }
 
-/// Each environment's primary configuration, with ERB read as empty scalars
-/// and merge keys applied: the flat (`adapter:` at the top) form, or the
-/// one named `primary` of a three-tier environment.
+/// Each environment's primary configuration, chosen as
+/// [`database_configurations`] chooses it: in a three-tier environment
+/// (every value a mapping) the one named `primary`, else the first; any
+/// other environment is its own primary, `url:` or not. ERB output tags
+/// read as [`ERB_VALUE`], so a value they computed is known to be one,
+/// and a control tag, which can change what exists, leaves out all.
 fn env_primaries(text: &str) -> Vec<(String, serde_yaml_ng::Mapping)> {
     use serde_yaml_ng::Value;
-    // ERB is evaluated before the YAML is read. Values it produces are
-    // not ours to know, so each tag reads as an empty scalar; a value
-    // that was ERB is then dropped by its reader.
-    let text = strip_erb(text);
-    let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(&text) else { return Vec::new() };
+    if control_tag(text).is_some() {
+        return Vec::new();
+    }
+    let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(&erb_as_values(text)) else { return Vec::new() };
     if doc.apply_merge().is_err() {
         return Vec::new();
     }
@@ -707,13 +709,17 @@ fn env_primaries(text: &str) -> Vec<(String, serde_yaml_ng::Mapping)> {
     for (env, config) in envs {
         let Value::String(env) = env else { continue };
         let Value::Mapping(config) = config else { continue };
-        let primary = if config.contains_key("adapter") || config.contains_key("database") {
-            Some(config)
-        } else {
+        let three_tier = !config.is_empty() && config.values().all(|value| matches!(value, Value::Mapping(_)));
+        let primary = if three_tier {
             match config.get("primary") {
                 Some(Value::Mapping(m)) => Some(m.clone()),
-                _ => None,
+                _ => config.values().find_map(|value| match value {
+                    Value::Mapping(m) => Some(m.clone()),
+                    _ => None,
+                }),
             }
+        } else {
+            Some(config)
         };
         if let Some(primary) = primary {
             out.push((env, primary));
@@ -730,7 +736,7 @@ fn parse(text: &str) -> Vec<(String, Vec<String>)> {
         let mut statements = Vec::new();
         for (name, value) in pragmas {
             let Value::String(name) = name else { continue };
-            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.is_empty() {
+            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.is_empty() || name.contains(ERB_VALUE) {
                 continue;
             }
             let Some(value) = sql_value(value) else { continue };
@@ -776,30 +782,11 @@ fn sql_value(value: &serde_yaml_ng::Value) -> Option<String> {
         Value::Number(n) if n.is_i64() || n.is_u64() => Some(n.to_string()),
         Value::Bool(true) => Some("ON".to_string()),
         Value::Bool(false) => Some("OFF".to_string()),
-        Value::String(s) if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+        Value::String(s) if !s.is_empty() && !s.contains(ERB_VALUE) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
             Some(s.clone())
         }
         _ => None,
     }
-}
-
-fn strip_erb(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("<%") {
-        out.push_str(&rest[..start]);
-        match rest[start..].find("%>") {
-            Some(end) => {
-                out.push_str("\"\"");
-                rest = &rest[start + end + 2..];
-            }
-            None => {
-                rest = "";
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 #[cfg(test)]
@@ -1078,5 +1065,45 @@ production:
     max_connections: 0
 "#;
         assert_eq!(pool_sizes(yml), vec![("staging".to_string(), 7), ("test".to_string(), 20)]);
+    }
+
+    /// The primary as the configurations read it: a three-tier
+    /// environment's first configuration when none is named `primary`, and
+    /// a flat one with only a `url:`.
+    #[test]
+    fn the_pool_size_is_read_from_the_primary_the_configurations_choose() {
+        let yml = r#"
+test:
+  main:
+    adapter: sqlite3
+    database: storage/test.sqlite3
+    pool: 20
+  cache:
+    adapter: sqlite3
+    database: storage/test_cache.sqlite3
+    pool: 2
+production:
+  url: sqlite3:storage/production.sqlite3
+  max_connections: 12
+"#;
+        assert_eq!(pool_sizes(yml), vec![("production".to_string(), 12), ("test".to_string(), 20)]);
+    }
+
+    /// ERB in a quoted value no longer breaks the YAML, and the value it
+    /// computed is not taken as a literal.
+    #[test]
+    fn a_computed_value_is_left_to_the_shim() {
+        let yml = r#"
+test:
+  adapter: sqlite3
+  database: "storage/<%= ENV["SHARD"] %>.sqlite3"
+  max_connections: "<%= ENV["POOL"] %>"
+  pragmas:
+    journal_mode: "<%= ENV["MODE"] %>"
+    synchronous: "N<%= 1 %>RMAL"
+    cache_size: 2000
+"#;
+        assert_eq!(pool_sizes(yml), vec![]);
+        assert_eq!(parse(yml), vec![("test".to_string(), vec!["PRAGMA cache_size = 2000".to_string()])]);
     }
 }
