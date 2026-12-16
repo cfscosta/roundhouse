@@ -96,6 +96,8 @@ pub struct ClassMethodFactoryFallback {
     pub base: ClassId,
     pub method: Symbol,
     pub receiver: crate::dialect::MethodReceiver,
+    #[serde(default, skip_serializing_if = "crate::span::Span::is_synthetic")]
+    pub name_span: crate::span::Span,
     pub original_body: crate::expr::Expr,
 }
 

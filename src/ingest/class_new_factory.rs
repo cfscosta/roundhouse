@@ -207,7 +207,9 @@ fn class_body_statement(stmt: &ruby_prism::Node<'_>) -> bool {
 
 struct ClassMethodFactorySpec {
     base: ClassId,
+    base_opening_idx: usize,
     factory_method: Symbol,
+    method_name_span: Span,
     param_name: Symbol,
     attrs: Vec<Symbol>,
 }
@@ -230,6 +232,13 @@ struct ConstIndex {
     known_bindings: HashSet<String>,
     ancestors: HashMap<String, Vec<String>>,
     const_write_counts: HashMap<(ClassId, Symbol), usize>,
+    /// Qualified names of constants assigned via `C = ...`, `const_set`, or `remove_const`.
+    assigned_const_paths: HashSet<String>,
+    /// Simple leaf names of constants mutated/removed inside executable expressions
+    /// (methods, class body calls, conditional defs, models, controllers, jobs, mailers).
+    mutated_simple_consts: HashSet<String>,
+    /// True if the app declares or reopens `Class` with `self.new`, `initialize`, or unknown calls.
+    app_redefines_class_factory: bool,
 }
 
 fn add_binding_with_prefixes(bindings: &mut HashSet<String>, qualified: &str) {
@@ -248,27 +257,68 @@ fn add_binding_with_prefixes(bindings: &mut HashSet<String>, qualified: &str) {
     }
 }
 
+fn record_const_path_write(
+    path: &[Symbol],
+    owner: &ClassId,
+    counts: &mut HashMap<(ClassId, Symbol), usize>,
+    assigned_const_paths: &mut HashSet<String>,
+    mutated_simple_consts: &mut HashSet<String>,
+) {
+    let parts: Vec<&str> = path
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(&leaf) = parts.last() else {
+        return;
+    };
+    mutated_simple_consts.insert(leaf.to_string());
+    let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
+    if !rooted && parts.len() == 1 {
+        *counts.entry((owner.clone(), Symbol::from(leaf))).or_insert(0) += 1;
+        if owner.0.as_str().is_empty() {
+            assigned_const_paths.insert(leaf.to_string());
+        } else {
+            assigned_const_paths.insert(format!("{}::{leaf}", owner.0.as_str()));
+        }
+    } else {
+        let joined = parts.join("::");
+        assigned_const_paths.insert(joined.clone());
+        if !rooted && !owner.0.as_str().is_empty() {
+            assigned_const_paths.insert(format!("{}::{joined}", owner.0.as_str()));
+        }
+    }
+}
+
 fn count_const_writes_in_expr(
     e: &Expr,
     owner: &ClassId,
     counts: &mut HashMap<(ClassId, Symbol), usize>,
+    assigned_const_paths: &mut HashSet<String>,
+    mutated_simple_consts: &mut HashSet<String>,
 ) {
     match &*e.node {
         ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
-            if let LValue::Const { path } = target
-                && let [name] = path.as_slice()
-                && !name.as_str().is_empty()
-            {
-                *counts.entry((owner.clone(), name.clone())).or_insert(0) += 1;
+            if let LValue::Const { path } = target {
+                record_const_path_write(
+                    path,
+                    owner,
+                    counts,
+                    assigned_const_paths,
+                    mutated_simple_consts,
+                );
             }
         }
         ExprNode::MultiAssign { targets, .. } => {
             for target in targets {
-                if let LValue::Const { path } = target
-                    && let [name] = path.as_slice()
-                    && !name.as_str().is_empty()
-                {
-                    *counts.entry((owner.clone(), name.clone())).or_insert(0) += 1;
+                if let LValue::Const { path } = target {
+                    record_const_path_write(
+                        path,
+                        owner,
+                        counts,
+                        assigned_const_paths,
+                        mutated_simple_consts,
+                    );
                 }
             }
         }
@@ -277,33 +327,49 @@ fn count_const_writes_in_expr(
             method,
             args,
             ..
-        } if method.as_str() == "const_set"
-            && recv
-                .as_ref()
-                .is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) =>
-        {
-            if let Some(first) = args.first() {
-                match &*first.node {
-                    ExprNode::Lit {
-                        value: Literal::Sym { value },
-                    } => {
-                        *counts.entry((owner.clone(), value.clone())).or_insert(0) += 1;
+        } if matches!(method.as_str(), "const_set" | "remove_const") => {
+            let name_str = args.first().and_then(|first| match &*first.node {
+                ExprNode::Lit {
+                    value: Literal::Sym { value },
+                } => Some(value.as_str().to_string()),
+                ExprNode::Lit {
+                    value: Literal::Str { value },
+                } => Some(value.clone()),
+                _ => None,
+            });
+            if let Some(name) = name_str {
+                mutated_simple_consts.insert(name.clone());
+                if recv
+                    .as_ref()
+                    .is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+                {
+                    *counts
+                        .entry((owner.clone(), Symbol::from(name.as_str())))
+                        .or_insert(0) += 1;
+                    if owner.0.as_str().is_empty() {
+                        assigned_const_paths.insert(name);
+                    } else {
+                        assigned_const_paths.insert(format!("{}::{name}", owner.0.as_str()));
                     }
-                    ExprNode::Lit {
-                        value: Literal::Str { value },
-                    } => {
-                        *counts
-                            .entry((owner.clone(), Symbol::from(value.as_str())))
-                            .or_insert(0) += 1;
+                } else if let Some(r) = recv
+                    && let ExprNode::Const { path } = &*r.node
+                {
+                    let prefix: Vec<&str> = path
+                        .iter()
+                        .map(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !prefix.is_empty() {
+                        assigned_const_paths.insert(format!("{}::{name}", prefix.join("::")));
                     }
-                    _ => {}
                 }
             }
         }
         _ => {}
     }
-    e.node
-        .for_each_child(&mut |c| count_const_writes_in_expr(c, owner, counts));
+    e.node.for_each_child(&mut |c| {
+        count_const_writes_in_expr(c, owner, counts, assigned_const_paths, mutated_simple_consts)
+    });
 }
 
 fn collect_const_index(app: &App) -> ConstIndex {
@@ -311,11 +377,24 @@ fn collect_const_index(app: &App) -> ConstIndex {
     let mut known_bindings = HashSet::default();
     let mut ancestors: HashMap<String, Vec<String>> = HashMap::default();
     let mut const_write_counts: HashMap<(ClassId, Symbol), usize> = HashMap::default();
+    let mut assigned_const_paths: HashSet<String> = HashSet::default();
+    let mut mutated_simple_consts: HashSet<String> = HashSet::default();
+    let mut app_redefines_class_factory = false;
 
     for lc in &app.library_classes {
         let name = lc.name.0.as_str();
         known_classes.insert(name.to_string());
         add_binding_with_prefixes(&mut known_bindings, name);
+        if name.trim_start_matches("::") == "Class"
+            && (!lc.unknown_calls.is_empty()
+                || lc.methods.iter().any(|m| {
+                    (m.receiver == MethodReceiver::Class && m.name.as_str() == "new")
+                        || (m.receiver == MethodReceiver::Instance
+                            && m.name.as_str() == "initialize")
+                }))
+        {
+            app_redefines_class_factory = true;
+        }
         let entry = ancestors.entry(name.to_string()).or_default();
         for inc in lc.includes.iter().rev() {
             entry.push(inc.0.as_str().trim_start_matches("::").to_string());
@@ -323,39 +402,91 @@ fn collect_const_index(app: &App) -> ConstIndex {
         if let Some(parent) = &lc.parent {
             entry.push(parent.0.as_str().trim_start_matches("::").to_string());
         }
-        for (cname, _) in &lc.constants {
+        for (cname, cexpr) in &lc.constants {
             let qualified = format!("{name}::{}", cname.as_str());
             add_binding_with_prefixes(&mut known_bindings, &qualified);
+            assigned_const_paths.insert(qualified);
             *const_write_counts
                 .entry((lc.name.clone(), cname.clone()))
                 .or_insert(0) += 1;
+            count_const_writes_in_expr(
+                cexpr,
+                &lc.name,
+                &mut const_write_counts,
+                &mut assigned_const_paths,
+                &mut mutated_simple_consts,
+            );
         }
         for call in &lc.unknown_calls {
-            count_const_writes_in_expr(call, &lc.name, &mut const_write_counts);
+            count_const_writes_in_expr(
+                call,
+                &lc.name,
+                &mut const_write_counts,
+                &mut assigned_const_paths,
+                &mut mutated_simple_consts,
+            );
         }
         for init in &lc.class_ivar_initializers {
-            count_const_writes_in_expr(init, &lc.name, &mut const_write_counts);
+            count_const_writes_in_expr(
+                init,
+                &lc.name,
+                &mut const_write_counts,
+                &mut assigned_const_paths,
+                &mut mutated_simple_consts,
+            );
         }
         fn count_cond_defs(
             defs: &[crate::dialect::ConditionalDefinitions],
             owner: &ClassId,
             counts: &mut HashMap<(ClassId, Symbol), usize>,
+            assigned_const_paths: &mut HashSet<String>,
+            mutated_simple_consts: &mut HashSet<String>,
         ) {
             for cd in defs {
                 for arm in &cd.arms {
                     if let Some(cond) = &arm.condition {
-                        count_const_writes_in_expr(cond, owner, counts);
+                        count_const_writes_in_expr(
+                            cond,
+                            owner,
+                            counts,
+                            assigned_const_paths,
+                            mutated_simple_consts,
+                        );
                     }
                     for stmt in &arm.statements {
-                        count_const_writes_in_expr(stmt, owner, counts);
+                        count_const_writes_in_expr(
+                            stmt,
+                            owner,
+                            counts,
+                            assigned_const_paths,
+                            mutated_simple_consts,
+                        );
                     }
-                    count_cond_defs(&arm.nested, owner, counts);
+                    count_cond_defs(
+                        &arm.nested,
+                        owner,
+                        counts,
+                        assigned_const_paths,
+                        mutated_simple_consts,
+                    );
                 }
             }
         }
-        count_cond_defs(&lc.conditional_definitions, &lc.name, &mut const_write_counts);
+        count_cond_defs(
+            &lc.conditional_definitions,
+            &lc.name,
+            &mut const_write_counts,
+            &mut assigned_const_paths,
+            &mut mutated_simple_consts,
+        );
         for m in &lc.methods {
-            count_const_writes_in_expr(&m.body, &lc.name, &mut const_write_counts);
+            count_const_writes_in_expr(
+                &m.body,
+                &lc.name,
+                &mut const_write_counts,
+                &mut assigned_const_paths,
+                &mut mutated_simple_consts,
+            );
         }
     }
     for m in &app.models {
@@ -367,18 +498,38 @@ fn collect_const_index(app: &App) -> ConstIndex {
             entry.push(parent.0.as_str().trim_start_matches("::").to_string());
         }
         for item in &m.body {
-            if let ModelBodyItem::Unknown { expr, .. } = item
-                && let ExprNode::Assign {
-                    target: LValue::Const { path },
-                    ..
-                } = &*expr.node
-                && let [cname] = path.as_slice()
-                && !cname.as_str().is_empty()
-            {
-                add_binding_with_prefixes(
-                    &mut known_bindings,
-                    &format!("{name}::{}", cname.as_str()),
-                );
+            match item {
+                ModelBodyItem::Unknown { expr, .. } => {
+                    if let ExprNode::Assign {
+                        target: LValue::Const { path },
+                        ..
+                    } = &*expr.node
+                        && let [cname] = path.as_slice()
+                        && !cname.as_str().is_empty()
+                    {
+                        add_binding_with_prefixes(
+                            &mut known_bindings,
+                            &format!("{name}::{}", cname.as_str()),
+                        );
+                    }
+                    count_const_writes_in_expr(
+                        expr,
+                        &m.name,
+                        &mut const_write_counts,
+                        &mut assigned_const_paths,
+                        &mut mutated_simple_consts,
+                    );
+                }
+                ModelBodyItem::Method { method, .. } => {
+                    count_const_writes_in_expr(
+                        &method.body,
+                        &m.name,
+                        &mut const_write_counts,
+                        &mut assigned_const_paths,
+                        &mut mutated_simple_consts,
+                    );
+                }
+                _ => {}
             }
         }
     }
@@ -391,18 +542,47 @@ fn collect_const_index(app: &App) -> ConstIndex {
             entry.push(parent.0.as_str().trim_start_matches("::").to_string());
         }
         for item in &c.body {
-            if let ControllerBodyItem::Unknown { expr, .. } = item
-                && let ExprNode::Assign {
-                    target: LValue::Const { path },
-                    ..
-                } = &*expr.node
-                && let [cname] = path.as_slice()
-                && !cname.as_str().is_empty()
-            {
-                add_binding_with_prefixes(
-                    &mut known_bindings,
-                    &format!("{name}::{}", cname.as_str()),
-                );
+            match item {
+                ControllerBodyItem::Unknown { expr, .. } => {
+                    if let ExprNode::Assign {
+                        target: LValue::Const { path },
+                        ..
+                    } = &*expr.node
+                        && let [cname] = path.as_slice()
+                        && !cname.as_str().is_empty()
+                    {
+                        add_binding_with_prefixes(
+                            &mut known_bindings,
+                            &format!("{name}::{}", cname.as_str()),
+                        );
+                    }
+                    count_const_writes_in_expr(
+                        expr,
+                        &c.name,
+                        &mut const_write_counts,
+                        &mut assigned_const_paths,
+                        &mut mutated_simple_consts,
+                    );
+                }
+                ControllerBodyItem::Action { action, .. } => {
+                    count_const_writes_in_expr(
+                        &action.body,
+                        &c.name,
+                        &mut const_write_counts,
+                        &mut assigned_const_paths,
+                        &mut mutated_simple_consts,
+                    );
+                }
+                ControllerBodyItem::ClassMethod { method, .. } => {
+                    count_const_writes_in_expr(
+                        &method.body,
+                        &c.name,
+                        &mut const_write_counts,
+                        &mut assigned_const_paths,
+                        &mut mutated_simple_consts,
+                    );
+                }
+                _ => {}
             }
         }
     }
@@ -412,6 +592,9 @@ fn collect_const_index(app: &App) -> ConstIndex {
         known_bindings,
         ancestors,
         const_write_counts,
+        assigned_const_paths,
+        mutated_simple_consts,
+        app_redefines_class_factory,
     }
 }
 
@@ -475,14 +658,34 @@ pub(super) fn expand_class_method_factories(
 
     let index = collect_const_index(app);
 
+    let mut class_method_def_counts: HashMap<(ClassId, Symbol), usize> = HashMap::default();
+    for lc in &app.library_classes {
+        if lc.is_module {
+            continue;
+        }
+        for m in &lc.methods {
+            if m.receiver == MethodReceiver::Class {
+                *class_method_def_counts
+                    .entry((lc.name.clone(), m.name.clone()))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+
+    let index_ref = &index;
     let specs: Vec<ClassMethodFactorySpec> = app
         .library_classes
         .iter()
-        .filter(|lc| !lc.is_module)
-        .flat_map(|lc| {
-            lc.methods
-                .iter()
-                .filter_map(|m| extract_factory_spec(lc, m, &index, resolver))
+        .enumerate()
+        .filter(|(_, lc)| !lc.is_module)
+        .flat_map(|(lc_idx, lc)| {
+            let counts = &class_method_def_counts;
+            lc.methods.iter().filter_map(move |m| {
+                if counts.get(&(lc.name.clone(), m.name.clone())) != Some(&1) {
+                    return None;
+                }
+                extract_factory_spec(lc, lc_idx, m, index_ref, resolver)
+            })
         })
         .collect();
     if specs.is_empty() {
@@ -554,11 +757,114 @@ pub(super) fn expand_class_method_factories(
         }
         sites.sort_by(|a, b| a.sub_id.0.as_str().cmp(b.sub_id.0.as_str()));
 
+        // Locate the exact defining opening and factory MethodDef before committing
+        // any materialized subclasses or removing constant initializers.
+        let Some(base_lc) = app.library_classes.get(spec.base_opening_idx) else {
+            continue;
+        };
+        if base_lc.is_module || base_lc.name != spec.base {
+            continue;
+        }
+        let Some(factory_method_idx) = base_lc.methods.iter().position(|m| {
+            m.receiver == MethodReceiver::Class
+                && m.name == spec.factory_method
+                && m.name_span == spec.method_name_span
+        }) else {
+            continue;
+        };
+
         for attr in &spec.attrs {
             base_preexisting_attrs
                 .entry((spec.base.clone(), attr.clone()))
                 .or_insert_with(|| base_defines_class_method(app, &spec.base, attr));
         }
+
+        let base_span = app.library_classes[spec.base_opening_idx].methods[factory_method_idx]
+            .name_span;
+
+        for attr in &spec.attrs {
+            let already = base_preexisting_attrs
+                .get(&(spec.base.clone(), attr.clone()))
+                .copied()
+                .unwrap_or(false);
+            if !already && aot_attrs_seen.insert((spec.base.clone(), attr.clone())) {
+                app.class_method_factory_aot_attrs.push((
+                    spec.base.clone(),
+                    attr.clone(),
+                    base_span,
+                ));
+            }
+        }
+
+        // Rewrite `Base.factory(param)` in the exact opening that defines it to
+        // static AOT dispatch over the materialized subclasses, saving the original
+        // factory body so Ruby/JRuby targets keep dynamic Class.new(self) freshness.
+        let fm = &mut app.library_classes[spec.base_opening_idx].methods[factory_method_idx];
+        let original_body = fm.body.clone();
+        let span = fm.body.span;
+        let mut branch = build_not_implemented_raise(
+            span,
+            format!(
+                "dynamic {}.{} subclass factory is not supported",
+                spec.base.0.as_str(),
+                spec.factory_method.as_str()
+            ),
+        );
+        for site in sites.iter().rev() {
+            let self_matches_base = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(span, ExprNode::SelfRef)),
+                    method: Symbol::from("equal?"),
+                    args: vec![const_path_expr(span, spec.base.0.as_str())],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            let param_matches_arg = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        span,
+                        ExprNode::Var {
+                            id: VarId(0),
+                            name: spec.param_name.clone(),
+                        },
+                    )),
+                    method: Symbol::from("equal?"),
+                    args: vec![generated_const(span, site.arg_path.clone())],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            let cond = Expr::new(
+                span,
+                ExprNode::BoolOp {
+                    op: BoolOpKind::And,
+                    surface: BoolOpSurface::Symbol,
+                    left: self_matches_base,
+                    right: param_matches_arg,
+                },
+            );
+            let then_branch = const_path_expr(span, site.sub_id.0.as_str());
+            branch = Expr::new(
+                span,
+                ExprNode::If {
+                    cond,
+                    then_branch,
+                    else_branch: branch,
+                },
+            );
+        }
+        fm.body = branch;
+        app.class_method_factory_fallbacks
+            .push(ClassMethodFactoryFallback {
+                base: spec.base.clone(),
+                method: spec.factory_method.clone(),
+                receiver: MethodReceiver::Class,
+                name_span: spec.method_name_span,
+                original_body,
+            });
 
         for site in &sites {
             removed_consts.insert((site.owner.clone(), site.const_name.clone(), site.span));
@@ -611,115 +917,19 @@ pub(super) fn expand_class_method_factories(
                 class_ivar_initializers: Vec::new(),
             });
         }
-
-        if let Some(base_lc) = app
-            .library_classes
-            .iter_mut()
-            .find(|lc| !lc.is_module && lc.name == spec.base)
-        {
-            let base_span = base_lc
-                .methods
-                .iter()
-                .find(|m| m.receiver == MethodReceiver::Class && m.name == spec.factory_method)
-                .map_or(Span::synthetic(), |m| m.name_span);
-
-            for attr in &spec.attrs {
-                let already = base_preexisting_attrs
-                    .get(&(spec.base.clone(), attr.clone()))
-                    .copied()
-                    .unwrap_or(false);
-                if !already && aot_attrs_seen.insert((spec.base.clone(), attr.clone())) {
-                    app.class_method_factory_aot_attrs.push((
-                        spec.base.clone(),
-                        attr.clone(),
-                        base_span,
-                    ));
-                }
-            }
-
-            // Rewrite `Base.factory(param)` to static dispatch over the materialized subclasses,
-            // saving the original factory body for Ruby/JRuby targets.
-            if let Some(fm) = base_lc
-                .methods
-                .iter_mut()
-                .find(|m| m.receiver == MethodReceiver::Class && m.name == spec.factory_method)
-            {
-                let original_body = fm.body.clone();
-                let span = fm.body.span;
-                let mut branch = build_not_implemented_raise(
-                    span,
-                    format!(
-                        "dynamic {}.{} subclass factory is not supported",
-                        spec.base.0.as_str(),
-                        spec.factory_method.as_str()
-                    ),
-                );
-                for site in sites.iter().rev() {
-                    let self_matches_base = Expr::new(
-                        span,
-                        ExprNode::Send {
-                            recv: Some(Expr::new(span, ExprNode::SelfRef)),
-                            method: Symbol::from("equal?"),
-                            args: vec![const_path_expr(span, spec.base.0.as_str())],
-                            block: None,
-                            parenthesized: true,
-                        },
-                    );
-                    let param_matches_arg = Expr::new(
-                        span,
-                        ExprNode::Send {
-                            recv: Some(Expr::new(
-                                span,
-                                ExprNode::Var {
-                                    id: VarId(0),
-                                    name: spec.param_name.clone(),
-                                },
-                            )),
-                            method: Symbol::from("equal?"),
-                            args: vec![generated_const(span, site.arg_path.clone())],
-                            block: None,
-                            parenthesized: true,
-                        },
-                    );
-                    let cond = Expr::new(
-                        span,
-                        ExprNode::BoolOp {
-                            op: BoolOpKind::And,
-                            surface: BoolOpSurface::Symbol,
-                            left: self_matches_base,
-                            right: param_matches_arg,
-                        },
-                    );
-                    let then_branch = const_path_expr(span, site.sub_id.0.as_str());
-                    branch = Expr::new(
-                        span,
-                        ExprNode::If {
-                            cond,
-                            then_branch,
-                            else_branch: branch,
-                        },
-                    );
-                }
-                fm.body = branch;
-                app.class_method_factory_fallbacks
-                    .push(ClassMethodFactoryFallback {
-                        base: spec.base.clone(),
-                        method: spec.factory_method.clone(),
-                        receiver: MethodReceiver::Class,
-                        original_body,
-                    });
-            }
-        }
     }
 
-    // Specialize Base instance methods once per base, across all factories on
-    // that base, using exact-class `self.instance_of?(::Sub)` checks and
-    // preserving the original body for plain base instances and descendants.
+    // Specialize Base instance methods across all openings of each base,
+    // using exact-class `self.instance_of?(::Sub)` checks for materialized
+    // subclasses and any descendants whose inherited getter ownership is proven.
     let mut base_entries: Vec<(ClassId, Vec<BaseSubSpecialization>)> =
         sites_by_base.into_iter().collect();
     base_entries.sort_by(|a, b| a.0.0.as_str().cmp(b.0.0.as_str()));
 
     for (base, mut sub_sites) in base_entries {
+        let descendant_sites =
+            collect_proven_descendants(&app.library_classes, &sub_sites, &index, resolver);
+        sub_sites.extend(descendant_sites);
         sub_sites.sort_by(|a, b| a.sub_id.0.as_str().cmp(b.sub_id.0.as_str()));
         let mut all_base_attrs: Vec<Symbol> = Vec::new();
         for site in &sub_sites {
@@ -730,99 +940,102 @@ pub(super) fn expand_class_method_factories(
             }
         }
 
-        let Some(base_lc) = app
+        let mut new_fallbacks: Vec<ClassMethodFactoryFallback> = Vec::new();
+        for base_lc in app
             .library_classes
             .iter_mut()
-            .find(|lc| !lc.is_module && lc.name == base)
-        else {
-            continue;
-        };
-
-        for im in &mut base_lc.methods {
-            if im.receiver != MethodReceiver::Instance {
-                continue;
-            }
-            let used_attrs = collect_used_self_class_attrs(&im.body, &all_base_attrs);
-            if used_attrs.is_empty() {
-                continue;
-            }
-            let relevant_sites: Vec<&BaseSubSpecialization> = sub_sites
-                .iter()
-                .filter(|site| used_attrs.iter().any(|a| site.attr_values.contains_key(a)))
-                .collect();
-            if relevant_sites.is_empty() {
-                continue;
-            }
-
-            let original_body = im.body.clone();
-            let span = original_body.span;
-            let base_has_all_used_attrs = used_attrs.iter().all(|a| {
-                base_preexisting_attrs
-                    .get(&(base.clone(), a.clone()))
-                    .copied()
-                    .unwrap_or(false)
-            });
-
-            let mut dispatch = if base_has_all_used_attrs {
-                original_body.clone()
-            } else {
-                app.class_method_factory_fallbacks
-                    .push(ClassMethodFactoryFallback {
-                        base: base.clone(),
-                        method: im.name.clone(),
-                        receiver: MethodReceiver::Instance,
-                        original_body: original_body.clone(),
-                    });
-                build_not_implemented_raise(
-                    span,
-                    format!(
-                        "{}#{} requires a subclass created by a {} factory",
-                        base.0.as_str(),
-                        im.name.as_str(),
-                        base.0.as_str(),
-                    ),
-                )
-            };
-
-            for site in relevant_sites.iter().rev() {
-                let site_attr_map: HashMap<Symbol, Vec<Symbol>> = used_attrs
+            .filter(|lc| !lc.is_module && lc.name == base)
+        {
+            for im in &mut base_lc.methods {
+                if im.receiver != MethodReceiver::Instance {
+                    continue;
+                }
+                let used_attrs = collect_used_self_class_attrs(&im.body, &all_base_attrs);
+                if used_attrs.is_empty() {
+                    continue;
+                }
+                let relevant_sites: Vec<&BaseSubSpecialization> = sub_sites
                     .iter()
-                    .filter_map(|a| {
-                        site.attr_values
-                            .get(a)
-                            .map(|path| (a.clone(), path.clone()))
-                    })
+                    .filter(|site| used_attrs.iter().any(|a| site.attr_values.contains_key(a)))
                     .collect();
-                let attr_locals =
-                    collect_dominating_attr_locals(&original_body, im, &site_attr_map);
-                let mut cloned = original_body.clone();
-                substitute_attr_reads(
-                    &mut cloned,
-                    &attr_locals,
-                    &site_attr_map,
-                    &HashSet::default(),
-                );
-                let cond = Expr::new(
-                    span,
-                    ExprNode::Send {
-                        recv: Some(Expr::new(span, ExprNode::SelfRef)),
-                        method: Symbol::from("instance_of?"),
-                        args: vec![const_path_expr(span, site.sub_id.0.as_str())],
-                        block: None,
-                        parenthesized: true,
-                    },
-                );
-                dispatch = Expr::new(
-                    span,
-                    ExprNode::If {
-                        cond,
-                        then_branch: cloned,
-                        else_branch: dispatch,
-                    },
-                );
+                if relevant_sites.is_empty() {
+                    continue;
+                }
+
+                let original_body = im.body.clone();
+                let span = original_body.span;
+                let base_has_all_used_attrs = used_attrs.iter().all(|a| {
+                    base_preexisting_attrs
+                        .get(&(base.clone(), a.clone()))
+                        .copied()
+                        .unwrap_or(false)
+                });
+
+                // Record original body so Ruby/JRuby targets restore native dispatch.
+                new_fallbacks.push(ClassMethodFactoryFallback {
+                    base: base.clone(),
+                    method: im.name.clone(),
+                    receiver: MethodReceiver::Instance,
+                    name_span: im.name_span,
+                    original_body: original_body.clone(),
+                });
+
+                let mut dispatch = if base_has_all_used_attrs {
+                    original_body.clone()
+                } else {
+                    build_not_implemented_raise(
+                        span,
+                        format!(
+                            "{}#{} requires a subclass created by a {} factory",
+                            base.0.as_str(),
+                            im.name.as_str(),
+                            base.0.as_str(),
+                        ),
+                    )
+                };
+
+                for site in relevant_sites.iter().rev() {
+                    let site_attr_map: HashMap<Symbol, Vec<Symbol>> = used_attrs
+                        .iter()
+                        .filter_map(|a| {
+                            site.attr_values
+                                .get(a)
+                                .map(|path| (a.clone(), path.clone()))
+                        })
+                        .collect();
+                    let attr_locals =
+                        collect_dominating_attr_locals(&original_body, im, &site_attr_map);
+                    let mut cloned = original_body.clone();
+                    substitute_attr_reads(
+                        &mut cloned,
+                        &attr_locals,
+                        &site_attr_map,
+                        &HashSet::default(),
+                        true,
+                    );
+                    let cond = Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(Expr::new(span, ExprNode::SelfRef)),
+                            method: Symbol::from("instance_of?"),
+                            args: vec![const_path_expr(span, site.sub_id.0.as_str())],
+                            block: None,
+                            parenthesized: true,
+                        },
+                    );
+                    dispatch = Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond,
+                            then_branch: cloned,
+                            else_branch: dispatch,
+                        },
+                    );
+                }
+                im.body = dispatch;
             }
-            im.body = dispatch;
         }
+        app.class_method_factory_fallbacks.extend(new_fallbacks);
     }
 
     if !removed_consts.is_empty() {
@@ -834,6 +1047,137 @@ pub(super) fn expand_class_method_factories(
         }
     }
     app.library_classes.extend(new_classes);
+}
+
+/// Find declared subclasses inheriting from a materialized factory subclass whose
+/// getter ownership is statically proven (no override, unknown calls, conditional
+/// defs, or dynamic include hooks along the chain down to the materialized subclass).
+fn collect_proven_descendants(
+    library_classes: &[LibraryClass],
+    materialized: &[BaseSubSpecialization],
+    index: &ConstIndex,
+    resolver: &crate::analyze::ConstResolver,
+) -> Vec<BaseSubSpecialization> {
+    let mut openings_by_name: HashMap<String, Vec<&LibraryClass>> = HashMap::default();
+    let mut parent_by_name: HashMap<String, String> = HashMap::default();
+    for lc in library_classes {
+        let cname = lc.name.0.as_str().trim_start_matches("::").to_string();
+        openings_by_name.entry(cname.clone()).or_default().push(lc);
+        if !lc.is_module
+            && let Some(parent) = &lc.parent
+            && !parent_by_name.contains_key(&cname)
+        {
+            let owner = cname.rsplit_once("::").map_or("", |(outer, _)| outer);
+            let pstr = parent.0.as_str();
+            let resolved = if !lc.parent_span.is_synthetic() {
+                let path: Vec<Symbol> = if pstr.starts_with("::") {
+                    let mut segs = vec![Symbol::from("")];
+                    segs.extend(pstr.trim_start_matches("::").split("::").map(Symbol::from));
+                    segs
+                } else {
+                    pstr.split("::").map(Symbol::from).collect()
+                };
+                resolver
+                    .namespace(lc.parent_span, &path)
+                    .map(|id| id.0.as_str().trim_start_matches("::").to_string())
+                    .or_else(|| {
+                        resolve_const_name(owner, &path, index)
+                            .map(|s| s.trim_start_matches("::").to_string())
+                    })
+                    .unwrap_or_else(|| pstr.trim_start_matches("::").to_string())
+            } else {
+                pstr.trim_start_matches("::").to_string()
+            };
+            parent_by_name.insert(cname, resolved);
+        }
+    }
+
+    let mat_by_name: HashMap<String, &BaseSubSpecialization> = materialized
+        .iter()
+        .map(|s| (s.sub_id.0.as_str().trim_start_matches("::").to_string(), s))
+        .collect();
+
+    let module_has_class_hooks = |mod_name: &str| -> bool {
+        let Some(openings) = openings_by_name.get(mod_name) else {
+            return true;
+        };
+        openings.iter().any(|m| {
+            !m.unknown_calls.is_empty()
+                || !m.conditional_definitions.is_empty()
+                || m.methods.iter().any(|md| {
+                    md.receiver == MethodReceiver::Class
+                        && matches!(md.name.as_str(), "included" | "prepended" | "extended")
+                })
+        })
+    };
+
+    let class_preserves_attr = |cls_name: &str, attr: &Symbol| -> bool {
+        let Some(openings) = openings_by_name.get(cls_name) else {
+            return false;
+        };
+        for lc in openings {
+            if !lc.unknown_calls.is_empty() || !lc.conditional_definitions.is_empty() {
+                return false;
+            }
+            if lc
+                .methods
+                .iter()
+                .any(|m| m.receiver == MethodReceiver::Class && m.name == *attr)
+            {
+                return false;
+            }
+            for inc in &lc.includes {
+                let inc_name = inc.0.as_str().trim_start_matches("::");
+                if module_has_class_hooks(inc_name) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    let mut seen_desc: HashSet<String> = HashSet::default();
+    let mut out: Vec<BaseSubSpecialization> = Vec::new();
+    for lc in library_classes {
+        if lc.is_module {
+            continue;
+        }
+        let desc_name = lc.name.0.as_str().trim_start_matches("::").to_string();
+        if mat_by_name.contains_key(&desc_name) || !seen_desc.insert(desc_name.clone()) {
+            continue;
+        }
+        let mut chain: Vec<String> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::default();
+        let mut cur = desc_name.clone();
+        let mut mat_ancestor: Option<&BaseSubSpecialization> = None;
+        while visited.insert(cur.clone()) {
+            chain.push(cur.clone());
+            let Some(parent) = parent_by_name.get(&cur) else {
+                break;
+            };
+            if let Some(site) = mat_by_name.get(parent) {
+                mat_ancestor = Some(*site);
+                break;
+            }
+            cur = parent.clone();
+        }
+        let Some(site) = mat_ancestor else {
+            continue;
+        };
+        let mut inherited_attrs: HashMap<Symbol, Vec<Symbol>> = HashMap::default();
+        for (attr, path) in &site.attr_values {
+            if chain.iter().all(|c| class_preserves_attr(c, attr)) {
+                inherited_attrs.insert(attr.clone(), path.clone());
+            }
+        }
+        if !inherited_attrs.is_empty() {
+            out.push(BaseSubSpecialization {
+                sub_id: ClassId(Symbol::from(desc_name.as_str())),
+                attr_values: inherited_attrs,
+            });
+        }
+    }
+    out
 }
 
 /// Add base `def self.<attr>; nil; end` stubs only on AOT targets that need
@@ -872,61 +1216,49 @@ pub(crate) fn install_aot_base_attrs(app: &mut App) {
     }
 }
 
-/// Restore original dynamic factory and base instance-method bodies into the
-/// trailing `else` branches for targets that execute them natively (Ruby/JRuby).
+/// Restore original dynamic factory and base instance-method bodies for targets
+/// that execute them natively (Ruby/JRuby). Restoring the whole factory body keeps
+/// ordinary Ruby/JRuby `Base.factory(...)` calls returning fresh classes, while
+/// materialized `Owner::Sub` constants remain real subclasses with static getters.
 pub(crate) fn restore_runtime_fallbacks(app: &mut App, target: BuildTarget) {
     let fallbacks = std::mem::take(&mut app.class_method_factory_fallbacks);
     if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby) {
         return;
     }
     for fb in fallbacks {
-        let Some(base_lc) = app
+        let mut restored = false;
+        for base_lc in app
             .library_classes
             .iter_mut()
-            .find(|lc| !lc.is_module && lc.name == fb.base)
-        else {
-            continue;
-        };
-        let Some(m) = base_lc
-            .methods
-            .iter_mut()
-            .find(|m| m.receiver == fb.receiver && m.name == fb.method)
-        else {
-            continue;
-        };
-        replace_trailing_not_implemented(&mut m.body, fb.original_body);
-    }
-}
-
-fn replace_trailing_not_implemented(expr: &mut Expr, replacement: Expr) {
-    if matches!(&*expr.node, ExprNode::If { .. }) {
-        if let ExprNode::If { else_branch, .. } = &mut *expr.node {
-            replace_trailing_not_implemented(else_branch, replacement);
+            .filter(|lc| !lc.is_module && lc.name == fb.base)
+        {
+            if let Some(m) = base_lc.methods.iter_mut().find(|m| {
+                m.receiver == fb.receiver
+                    && m.name == fb.method
+                    && (fb.name_span.is_synthetic() || m.name_span == fb.name_span)
+            }) {
+                m.body = fb.original_body.clone();
+                restored = true;
+                break;
+            }
         }
-    } else if is_not_implemented_raise(expr) {
-        *expr = replacement;
+        if !restored && !fb.name_span.is_synthetic() {
+            for base_lc in app
+                .library_classes
+                .iter_mut()
+                .filter(|lc| !lc.is_module && lc.name == fb.base)
+            {
+                if let Some(m) = base_lc
+                    .methods
+                    .iter_mut()
+                    .find(|m| m.receiver == fb.receiver && m.name == fb.method)
+                {
+                    m.body = fb.original_body.clone();
+                    break;
+                }
+            }
+        }
     }
-}
-
-fn is_not_implemented_raise(e: &Expr) -> bool {
-    let ExprNode::Send {
-        recv: None,
-        method,
-        args,
-        block: None,
-        ..
-    } = &*e.node
-    else {
-        return false;
-    };
-    method.as_str() == "raise"
-        && args.first().is_some_and(|a| {
-            matches!(
-                &*a.node,
-                ExprNode::Const { path }
-                    if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["NotImplementedError"])
-            )
-        })
 }
 
 fn unwrap_single_seq(mut e: &Expr) -> &Expr {
@@ -959,6 +1291,7 @@ fn looks_like_factory_method_shape(m: &MethodDef) -> bool {
 
 fn extract_factory_spec(
     lc: &LibraryClass,
+    base_opening_idx: usize,
     m: &MethodDef,
     index: &ConstIndex,
     resolver: &crate::analyze::ConstResolver,
@@ -993,7 +1326,14 @@ fn extract_factory_spec(
     }
     let is_class_const = matches!(
         &*recv.node,
-        ExprNode::Const { path } if path.iter().filter(|s| !s.as_str().is_empty()).map(|s| s.as_str()).eq(["Class"])
+        ExprNode::Const { path }
+            if path.iter().filter(|s| !s.as_str().is_empty()).map(|s| s.as_str()).eq(["Class"])
+                && !index.app_redefines_class_factory
+                && if !recv.span.is_synthetic() {
+                    resolver.is_runtime_class(recv.span, path, "Class")
+                } else {
+                    resolve_const_name(lc.name.0.as_str(), path, index).is_none()
+                }
     );
     if !is_class_const {
         return None;
@@ -1094,7 +1434,9 @@ fn extract_factory_spec(
 
     Some(ClassMethodFactorySpec {
         base: lc.name.clone(),
+        base_opening_idx,
         factory_method: m.name.clone(),
+        method_name_span: m.name_span,
         param_name,
         attrs,
     })
@@ -1206,6 +1548,15 @@ fn rooted_const_path(qualified: &str) -> Vec<Symbol> {
     out
 }
 
+fn is_immutable_namespace_binding(qualified: &str, index: &ConstIndex) -> bool {
+    let clean = qualified.trim_start_matches("::");
+    if clean.is_empty() {
+        return false;
+    }
+    let leaf = clean.rsplit("::").next().unwrap_or(clean);
+    !index.assigned_const_paths.contains(clean) && !index.mutated_simple_consts.contains(leaf)
+}
+
 fn resolve_arg_const_path(
     owner: &str,
     arg: &Expr,
@@ -1213,28 +1564,70 @@ fn resolve_arg_const_path(
     resolver: &crate::analyze::ConstResolver,
 ) -> Option<Vec<Symbol>> {
     match &*arg.node {
-        ExprNode::SelfRef => Some(rooted_const_path(owner)),
+        ExprNode::SelfRef => {
+            let clean = owner.trim_start_matches("::");
+            (index.known_classes.contains(clean) && is_immutable_namespace_binding(clean, index))
+                .then(|| rooted_const_path(clean))
+        }
         ExprNode::Const { path } => {
-            if !arg.span.is_synthetic() {
-                if let Some(resolved) = resolver.resolved_name(arg.span, path) {
-                    return Some(rooted_const_path(resolved));
-                }
-                // Explicit top-level reference (`::String`, `::SomeGem::Const`)
-                // whose identity is already absolute at root: preserve the root marker.
-                if path.first().is_some_and(|s| s.as_str().is_empty()) {
-                    let mut out = vec![Symbol::from("")];
-                    out.extend(path.iter().filter(|s| !s.as_str().is_empty()).cloned());
-                    return (out.len() > 1).then_some(out);
-                }
+            // Decline if the written constant itself is an assigned value/alias constant
+            // (e.g. `ARG = String` or `ARG = 42`), which can be rebound after boot.
+            let written_clean: String = path
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("::");
+            if written_clean.is_empty() {
                 return None;
             }
-            if path.first().is_some_and(|s| s.as_str().is_empty()) {
-                let mut out = vec![Symbol::from("")];
-                out.extend(path.iter().filter(|s| !s.as_str().is_empty()).cloned());
-                (out.len() > 1).then_some(out)
-            } else {
-                resolve_const_name(owner, path, index).map(|resolved| rooted_const_path(&resolved))
+            if let Some(leaf) = written_clean.rsplit("::").next()
+                && index.mutated_simple_consts.contains(leaf)
+            {
+                return None;
             }
+            if let Some(written_resolved) = resolve_const_name(owner, path, index)
+                && index.assigned_const_paths.contains(written_resolved.trim_start_matches("::"))
+            {
+                return None;
+            }
+            if path.first().is_some_and(|s| s.as_str().is_empty())
+                && index.assigned_const_paths.contains(&written_clean)
+            {
+                return None;
+            }
+
+            let resolved: String = if !arg.span.is_synthetic() {
+                if let Some(ns) = resolver.namespace(arg.span, path) {
+                    ns.0.as_str().trim_start_matches("::").to_string()
+                } else if path.first().is_some_and(|s| s.as_str().is_empty())
+                    && crate::analyze::is_core_runtime_namespace(&written_clean)
+                {
+                    written_clean.clone()
+                } else {
+                    return None;
+                }
+            } else if path.first().is_some_and(|s| s.as_str().is_empty()) {
+                if index.known_classes.contains(&written_clean)
+                    || crate::analyze::is_core_runtime_namespace(&written_clean)
+                {
+                    written_clean.clone()
+                } else {
+                    return None;
+                }
+            } else {
+                let candidate = resolve_const_name(owner, path, index)?;
+                let clean = candidate.trim_start_matches("::").to_string();
+                if index.known_classes.contains(&clean)
+                    || crate::analyze::is_core_runtime_namespace(&clean)
+                {
+                    clean
+                } else {
+                    return None;
+                }
+            };
+            is_immutable_namespace_binding(&resolved, index)
+                .then(|| rooted_const_path(&resolved))
         }
         _ => None,
     }
@@ -1340,13 +1733,138 @@ fn is_self_class_attr_in_map<'a>(
     Some(replacement)
 }
 
+fn is_defined_expr(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Defined { .. })
+        || matches!(
+            &*e.node,
+            ExprNode::Send {
+                recv: None,
+                method,
+                block: None,
+                ..
+            } if method.as_str() == "defined?"
+        )
+}
+
+/// True only for block-taking calls whose block is proven to execute with the
+/// enclosing method's `self` unchanged (not `Other.new.instance_eval { ... }`
+/// or an arbitrary helper that may `instance_exec` the block on another receiver).
+fn block_preserves_self(recv: Option<&Expr>, method: &Symbol) -> bool {
+    match recv {
+        None => matches!(
+            method.as_str(),
+            "instance_eval" | "instance_exec" | "tap" | "then" | "yield_self" | "loop"
+        ),
+        Some(r) if matches!(&*r.node, ExprNode::SelfRef) => matches!(
+            method.as_str(),
+            "instance_eval" | "instance_exec" | "tap" | "then" | "yield_self"
+        ),
+        Some(r)
+            if matches!(
+                &*r.node,
+                ExprNode::Array { .. }
+                    | ExprNode::Hash { .. }
+                    | ExprNode::Range { .. }
+                    | ExprNode::Lit {
+                        value: Literal::Int { .. }
+                    }
+            ) =>
+        {
+            matches!(
+                method.as_str(),
+                "each"
+                    | "each_with_index"
+                    | "each_with_object"
+                    | "map"
+                    | "collect"
+                    | "select"
+                    | "filter"
+                    | "reject"
+                    | "find"
+                    | "detect"
+                    | "any?"
+                    | "all?"
+                    | "none?"
+                    | "one?"
+                    | "count"
+                    | "inject"
+                    | "reduce"
+                    | "flat_map"
+                    | "collect_concat"
+                    | "sort_by"
+                    | "group_by"
+                    | "times"
+                    | "upto"
+                    | "downto"
+                    | "step"
+                    | "tap"
+                    | "then"
+                    | "yield_self"
+            )
+        }
+        _ => false,
+    }
+}
+
 fn collect_used_self_class_attrs(root: &Expr, attrs: &[Symbol]) -> Vec<Symbol> {
     fn walk(e: &Expr, attrs: &[Symbol], out: &mut Vec<Symbol>) {
+        if is_defined_expr(e) {
+            return;
+        }
         if let Some(attr) = is_self_class_attr(e, attrs) {
             if !out.contains(&attr) {
                 out.push(attr);
             }
             return;
+        }
+        match &*e.node {
+            ExprNode::Send {
+                recv,
+                method,
+                args,
+                block: Some(block),
+                ..
+            } => {
+                if let Some(r) = recv {
+                    walk(r, attrs, out);
+                }
+                for a in args {
+                    walk(a, attrs, out);
+                }
+                if block_preserves_self(recv.as_ref(), method) {
+                    if let ExprNode::Lambda {
+                        extra_params, body, ..
+                    } = &*block.node
+                    {
+                        for p in extra_params {
+                            if let Some(d) = &p.default {
+                                walk(d, attrs, out);
+                            }
+                        }
+                        walk(body, attrs, out);
+                    } else {
+                        walk(block, attrs, out);
+                    }
+                } else if let ExprNode::Lambda { extra_params, .. } = &*block.node {
+                    for p in extra_params {
+                        if let Some(d) = &p.default {
+                            walk(d, attrs, out);
+                        }
+                    }
+                }
+                return;
+            }
+            ExprNode::Lambda { extra_params, .. } => {
+                // Standalone proc/lambda values can be passed to `instance_exec`
+                // on another receiver; only inspect their default expressions.
+                for p in extra_params {
+                    if let Some(d) = &p.default {
+                        walk(d, attrs, out);
+                    }
+                }
+                return;
+            }
+            _ => {}
         }
         e.node.for_each_child(&mut |c| walk(c, attrs, out));
     }
@@ -1665,8 +2183,10 @@ fn count_reads_and_writes(
 }
 
 /// Collect locals `x` whose sole write is a direct statement `x = self.class.<attr>`
-/// inside a `Seq` and whose every read occurs in strictly later statements of that
-/// same `Seq`, proving the assignment executes before every replaced read.
+/// inside a `Seq` (with unchanged `self`) and whose every read occurs in strictly
+/// later statements of that same `Seq`, proving the assignment executes before every
+/// replaced read. Locals queried by `defined?(x)` are excluded so `defined?(x)`
+/// continues returning `"local-variable"` instead of `"constant"`.
 fn collect_dominating_attr_locals(
     root: &Expr,
     method: &MethodDef,
@@ -1685,24 +2205,93 @@ fn collect_dominating_attr_locals(
     let mut total_writes: HashMap<Symbol, usize> = Default::default();
     count_reads_and_writes(root, &empty, &mut total_reads, &mut total_writes);
 
+    let mut defined_locals: HashSet<Symbol> = HashSet::default();
+    fn collect_defined_locals(
+        e: &Expr,
+        shadowed: &HashSet<Symbol>,
+        out: &mut HashSet<Symbol>,
+    ) {
+        match &*e.node {
+            ExprNode::Send {
+                recv: None,
+                method,
+                args,
+                block: None,
+                ..
+            } if method.as_str() == "defined?" => {
+                for a in args {
+                    if let ExprNode::Var { name, .. } = &*a.node
+                        && !shadowed.contains(name)
+                    {
+                        out.insert(name.clone());
+                    }
+                }
+                return;
+            }
+            ExprNode::Let { name, value, body, .. } => {
+                collect_defined_locals(value, shadowed, out);
+                let mut inner = shadowed.clone();
+                inner.insert(name.clone());
+                collect_defined_locals(body, &inner, out);
+                return;
+            }
+            ExprNode::Lambda {
+                params,
+                extra_params,
+                rest_param,
+                block_param,
+                block_locals,
+                body,
+                ..
+            } => {
+                for p in extra_params {
+                    if let Some(d) = &p.default {
+                        collect_defined_locals(d, shadowed, out);
+                    }
+                }
+                let inner = lambda_shadowed(
+                    shadowed,
+                    params,
+                    extra_params,
+                    rest_param,
+                    block_param,
+                    block_locals,
+                );
+                collect_defined_locals(body, &inner, out);
+                return;
+            }
+            _ => {}
+        }
+        e.node
+            .for_each_child(&mut |c| collect_defined_locals(c, shadowed, out));
+    }
+    collect_defined_locals(root, &empty, &mut defined_locals);
+
     fn walk_seqs(
         e: &Expr,
         shadowed: &HashSet<Symbol>,
         param_names: &HashSet<Symbol>,
+        defined_locals: &HashSet<Symbol>,
         total_reads: &HashMap<Symbol, usize>,
         total_writes: &HashMap<Symbol, usize>,
         attr_map: &HashMap<Symbol, Vec<Symbol>>,
+        same_self: bool,
         out: &mut HashMap<Symbol, Vec<Symbol>>,
     ) {
+        if is_defined_expr(e) {
+            return;
+        }
         match &*e.node {
             ExprNode::Seq { exprs } => {
                 for (idx, stmt) in exprs.iter().enumerate() {
-                    if let ExprNode::Assign {
-                        target: LValue::Var { name, .. },
-                        value,
-                    } = &*stmt.node
+                    if same_self
+                        && let ExprNode::Assign {
+                            target: LValue::Var { name, .. },
+                            value,
+                        } = &*stmt.node
                         && !shadowed.contains(name)
                         && !param_names.contains(name)
+                        && !defined_locals.contains(name)
                         && total_writes.get(name) == Some(&1)
                         && let Some(replacement) = is_self_class_attr_in_map(value, attr_map)
                     {
@@ -1726,9 +2315,103 @@ fn collect_dominating_attr_locals(
                         stmt,
                         shadowed,
                         param_names,
+                        defined_locals,
                         total_reads,
                         total_writes,
                         attr_map,
+                        same_self,
+                        out,
+                    );
+                }
+            }
+            ExprNode::Send {
+                recv,
+                method,
+                args,
+                block: Some(block),
+                ..
+            } => {
+                if let Some(r) = recv {
+                    walk_seqs(
+                        r,
+                        shadowed,
+                        param_names,
+                        defined_locals,
+                        total_reads,
+                        total_writes,
+                        attr_map,
+                        same_self,
+                        out,
+                    );
+                }
+                for a in args {
+                    walk_seqs(
+                        a,
+                        shadowed,
+                        param_names,
+                        defined_locals,
+                        total_reads,
+                        total_writes,
+                        attr_map,
+                        same_self,
+                        out,
+                    );
+                }
+                let block_same_self = same_self && block_preserves_self(recv.as_ref(), method);
+                if let ExprNode::Lambda {
+                    params,
+                    extra_params,
+                    rest_param,
+                    block_param,
+                    block_locals,
+                    body,
+                    ..
+                } = &*block.node
+                {
+                    for p in extra_params {
+                        if let Some(d) = &p.default {
+                            walk_seqs(
+                                d,
+                                shadowed,
+                                param_names,
+                                defined_locals,
+                                total_reads,
+                                total_writes,
+                                attr_map,
+                                same_self,
+                                out,
+                            );
+                        }
+                    }
+                    let inner = lambda_shadowed(
+                        shadowed,
+                        params,
+                        extra_params,
+                        rest_param,
+                        block_param,
+                        block_locals,
+                    );
+                    walk_seqs(
+                        body,
+                        &inner,
+                        param_names,
+                        defined_locals,
+                        total_reads,
+                        total_writes,
+                        attr_map,
+                        block_same_self,
+                        out,
+                    );
+                } else {
+                    walk_seqs(
+                        block,
+                        shadowed,
+                        param_names,
+                        defined_locals,
+                        total_reads,
+                        total_writes,
+                        attr_map,
+                        block_same_self,
                         out,
                     );
                 }
@@ -1738,9 +2421,11 @@ fn collect_dominating_attr_locals(
                     value,
                     shadowed,
                     param_names,
+                    defined_locals,
                     total_reads,
                     total_writes,
                     attr_map,
+                    same_self,
                     out,
                 );
                 let mut inner = shadowed.clone();
@@ -1749,9 +2434,11 @@ fn collect_dominating_attr_locals(
                     body,
                     &inner,
                     param_names,
+                    defined_locals,
                     total_reads,
                     total_writes,
                     attr_map,
+                    same_self,
                     out,
                 );
             }
@@ -1770,9 +2457,11 @@ fn collect_dominating_attr_locals(
                             d,
                             shadowed,
                             param_names,
+                            defined_locals,
                             total_reads,
                             total_writes,
                             attr_map,
+                            same_self,
                             out,
                         );
                     }
@@ -1789,9 +2478,11 @@ fn collect_dominating_attr_locals(
                     body,
                     &inner,
                     param_names,
+                    defined_locals,
                     total_reads,
                     total_writes,
                     attr_map,
+                    false,
                     out,
                 );
             }
@@ -1801,9 +2492,11 @@ fn collect_dominating_attr_locals(
                         c,
                         shadowed,
                         param_names,
+                        defined_locals,
                         total_reads,
                         total_writes,
                         attr_map,
+                        same_self,
                         out,
                     )
                 });
@@ -1816,9 +2509,11 @@ fn collect_dominating_attr_locals(
         root,
         &empty,
         &param_names,
+        &defined_locals,
         &total_reads,
         &total_writes,
         attr_map,
+        true,
         &mut out,
     );
     out
@@ -1829,8 +2524,14 @@ fn substitute_attr_reads(
     attr_locals: &HashMap<Symbol, Vec<Symbol>>,
     attr_map: &HashMap<Symbol, Vec<Symbol>>,
     shadowed: &HashSet<Symbol>,
+    same_self: bool,
 ) {
-    if let Some(replacement) = is_self_class_attr_in_map(e, attr_map) {
+    if is_defined_expr(e) {
+        return;
+    }
+    if same_self
+        && let Some(replacement) = is_self_class_attr_in_map(e, attr_map)
+    {
         let span = e.span;
         *e = generated_const(span, replacement.clone());
         return;
@@ -1848,14 +2549,18 @@ fn substitute_attr_reads(
             let last_idx = exprs.len().saturating_sub(1);
             let mut updated = Vec::with_capacity(exprs.len());
             for (idx, mut stmt) in std::mem::take(exprs).into_iter().enumerate() {
-                let hoisted_replacement = match &*stmt.node {
-                    ExprNode::Assign {
-                        target: LValue::Var { name, .. },
-                        value,
-                    } if attr_locals.contains_key(name) && !shadowed.contains(name) => {
-                        is_self_class_attr_in_map(value, attr_map).cloned()
+                let hoisted_replacement = if same_self {
+                    match &*stmt.node {
+                        ExprNode::Assign {
+                            target: LValue::Var { name, .. },
+                            value,
+                        } if attr_locals.contains_key(name) && !shadowed.contains(name) => {
+                            is_self_class_attr_in_map(value, attr_map).cloned()
+                        }
+                        _ => None,
                     }
-                    _ => None,
+                } else {
+                    None
                 };
                 if let Some(replacement) = hoisted_replacement {
                     // Preserve value-position assignments by evaluating to the
@@ -1865,17 +2570,59 @@ fn substitute_attr_reads(
                         updated.push(generated_const(stmt.span, replacement));
                     }
                 } else {
-                    substitute_attr_reads(&mut stmt, attr_locals, attr_map, shadowed);
+                    substitute_attr_reads(&mut stmt, attr_locals, attr_map, shadowed, same_self);
                     updated.push(stmt);
                 }
             }
             *exprs = updated;
         }
+        ExprNode::Send {
+            recv,
+            method,
+            args,
+            block: Some(block),
+            ..
+        } => {
+            let block_same_self = same_self && block_preserves_self(recv.as_ref(), method);
+            if let Some(r) = recv {
+                substitute_attr_reads(r, attr_locals, attr_map, shadowed, same_self);
+            }
+            for a in args.iter_mut() {
+                substitute_attr_reads(a, attr_locals, attr_map, shadowed, same_self);
+            }
+            if let ExprNode::Lambda {
+                params,
+                extra_params,
+                rest_param,
+                block_param,
+                block_locals,
+                body,
+                ..
+            } = &mut *block.node
+            {
+                for p in extra_params.iter_mut() {
+                    if let Some(d) = &mut p.default {
+                        substitute_attr_reads(d, attr_locals, attr_map, shadowed, same_self);
+                    }
+                }
+                let inner = lambda_shadowed(
+                    shadowed,
+                    params,
+                    extra_params,
+                    rest_param,
+                    block_param,
+                    block_locals,
+                );
+                substitute_attr_reads(body, attr_locals, attr_map, &inner, block_same_self);
+            } else {
+                substitute_attr_reads(block, attr_locals, attr_map, shadowed, block_same_self);
+            }
+        }
         ExprNode::Let { name, value, body, .. } => {
-            substitute_attr_reads(value, attr_locals, attr_map, shadowed);
+            substitute_attr_reads(value, attr_locals, attr_map, shadowed, same_self);
             let mut inner = shadowed.clone();
             inner.insert(name.clone());
-            substitute_attr_reads(body, attr_locals, attr_map, &inner);
+            substitute_attr_reads(body, attr_locals, attr_map, &inner, same_self);
         }
         ExprNode::Lambda {
             params,
@@ -1888,7 +2635,7 @@ fn substitute_attr_reads(
         } => {
             for p in extra_params.iter_mut() {
                 if let Some(d) = &mut p.default {
-                    substitute_attr_reads(d, attr_locals, attr_map, shadowed);
+                    substitute_attr_reads(d, attr_locals, attr_map, shadowed, same_self);
                 }
             }
             let inner = lambda_shadowed(
@@ -1899,11 +2646,11 @@ fn substitute_attr_reads(
                 block_param,
                 block_locals,
             );
-            substitute_attr_reads(body, attr_locals, attr_map, &inner);
+            substitute_attr_reads(body, attr_locals, attr_map, &inner, false);
         }
         _ => {
             e.node.for_each_child_mut(&mut |c| {
-                substitute_attr_reads(c, attr_locals, attr_map, shadowed)
+                substitute_attr_reads(c, attr_locals, attr_map, shadowed, same_self)
             });
         }
     }

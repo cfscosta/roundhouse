@@ -3,13 +3,18 @@
 //! { define_singleton_method(:log) { log } }`) and `Net::HTTP.start`
 //! instantiating the subclass (`new(...)` instead of `HTTP.new(...)`).
 
+#[path = "support/class_new_self_subclass_factory_app.rs"]
+mod class_new_self_subclass_factory_app;
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
+#[path = "support/prerequisite.rs"]
+mod prerequisite;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
+use class_new_self_subclass_factory_app::{subclass_factory_overlay, SUBCLASS_START_SCRIPT};
 use roundhouse::project::BuildTarget;
 
 #[test]
@@ -131,55 +136,6 @@ end
     );
 }
 
-fn subclass_factory_overlay() -> emit_and_run::Overlay {
-    emit_and_run::empty_app()
-        .write(
-            "app/services/log_line.rb",
-            r#"
-require "net/http"
-
-module LogLine
-  class Connection < Net::HTTP
-    def self.for(log) = Class.new(self) { define_singleton_method(:log) { log } }
-
-    def tag_name
-      log = self.class.log
-      log.label
-    end
-  end
-end
-"#,
-        )
-        .write(
-            "app/services/alpha.rb",
-            r#"
-module Alpha
-  module CallLog
-    Connection = LogLine::Connection.for(self)
-
-    def self.label
-      "alpha"
-    end
-  end
-end
-"#,
-        )
-        .write(
-            "app/services/beta.rb",
-            r#"
-module Beta
-  module CallLog
-    Connection = LogLine::Connection.for(self)
-
-    def self.label
-      "beta"
-    end
-  end
-end
-"#,
-        )
-}
-
 #[test]
 fn class_method_subclass_factory_runs_under_ruby_overlay() {
     let run = subclass_factory_overlay().run_ruby(
@@ -190,8 +146,13 @@ raise "a tag" unless a.tag_name == "alpha"
 raise "b tag" unless b.tag_name == "beta"
 raise "a log" unless Alpha::CallLog::Connection.log == Alpha::CallLog
 raise "b log" unless Beta::CallLog::Connection.log == Beta::CallLog
-raise "for alpha" unless LogLine::Connection.for(Alpha::CallLog) == Alpha::CallLog::Connection
-raise "for beta" unless LogLine::Connection.for(Beta::CallLog) == Beta::CallLog::Connection
+# Ordinary Ruby factory calls return fresh distinct subclasses.
+fresh1 = LogLine::Connection.for(Alpha::CallLog)
+fresh2 = LogLine::Connection.for(Alpha::CallLog)
+raise "fresh1 should not alias materialized" if fresh1.equal?(Alpha::CallLog::Connection)
+raise "fresh calls should be distinct" if fresh1.equal?(fresh2)
+raise "fresh1 log" unless fresh1.log == Alpha::CallLog
+raise "fresh1 tag" unless fresh1.new("example.com", 80).tag_name == "alpha"
 raise "is_a" unless a.is_a?(LogLine::Connection) && a.is_a?(Net::HTTP)
 puts "OK"
 "#,
@@ -199,41 +160,6 @@ puts "OK"
     run.assert_passes();
     assert_eq!(run.stdout, "OK\n", "stderr:\n{}", run.stderr);
 }
-
-const SUBCLASS_START_SCRIPT: &str = r#"
-alpha_init = Alpha::CallLog::Connection.new("example.com", 80)
-alpha_seen = alpha_init
-alpha_started_inside = false
-alpha_res = Alpha::CallLog::Connection.start("example.com", 80) do |http|
-  alpha_seen = http
-  alpha_started_inside = http.started?
-  raise "alpha class: #{http.class}" unless http.instance_of?(Alpha::CallLog::Connection)
-  raise "alpha is_a" unless http.is_a?(LogLine::Connection) && http.is_a?(Net::HTTP)
-  raise "alpha tag: #{http.tag_name.inspect}" unless http.tag_name == "alpha"
-  http.tag_name
-end
-raise "alpha result: #{alpha_res.inspect}" unless alpha_res == "alpha"
-raise "alpha block did not assign seen" if alpha_seen.equal?(alpha_init)
-raise "alpha started inside" unless alpha_started_inside
-raise "alpha finished after" if alpha_seen.started?
-
-beta_init = Beta::CallLog::Connection.new("example.com", 80)
-beta_seen = beta_init
-beta_started_inside = false
-beta_res = Beta::CallLog::Connection.start("example.com", 80) do |http|
-  beta_seen = http
-  beta_started_inside = http.started?
-  raise "beta class: #{http.class}" unless http.instance_of?(Beta::CallLog::Connection)
-  raise "beta tag: #{http.tag_name.inspect}" unless http.tag_name == "beta"
-  http.tag_name
-end
-raise "beta result: #{beta_res.inspect}" unless beta_res == "beta"
-raise "beta block did not assign seen" if beta_seen.equal?(beta_init)
-raise "beta started inside" unless beta_started_inside
-raise "beta finished after" if beta_seen.started?
-
-puts "START_OK"
-"#;
 
 #[test]
 fn class_method_subclass_factory_start_runs_spinel_emitted_runtime_under_ruby() {
@@ -249,30 +175,21 @@ require_relative "app/models/alpha/call_log/connection"
 require_relative "app/models/beta/call_log/connection"
 {SUBCLASS_START_SCRIPT}"#
     );
-    let output = Command::new("ruby")
-        .args(["-e", &script])
-        .current_dir(&emitted)
-        .env_remove("BUNDLE_GEMFILE")
-        .env_remove("RUBYOPT")
-        .output()
-        .expect("run ruby against emitted Spinel runtime");
+    let Some(output) = prerequisite::output_of(
+        Command::new("ruby")
+            .args(["-e", &script])
+            .current_dir(&emitted)
+            .env_remove("BUNDLE_GEMFILE")
+            .env_remove("RUBYOPT"),
+    ) else {
+        return;
+    };
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout) == "START_OK\n",
         "emitted Spinel runtime failed under Ruby:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[test]
-#[ignore = "requires the Spinel toolchain"]
-fn class_method_subclass_factory_start_runs_natively_on_spinel() {
-    let run = subclass_factory_overlay().run_spinel_slim(
-        &["runtime/net_http"],
-        SUBCLASS_START_SCRIPT,
-    );
-    run.assert_passes();
-    assert_eq!(run.stdout, "START_OK\n", "stderr:\n{}", run.stderr);
 }
 
 #[test]
@@ -306,8 +223,23 @@ class Base
     x = self.class.setting
   end
 
+  def probe_other
+    OtherTarget.new.instance_eval { self.class.setting }
+  end
+
+  def defined_local
+    x = self.class.setting
+    [defined?(x), x]
+  end
+
   def seen?
     @seen == true
+  end
+end
+
+class OtherTarget
+  def self.setting
+    :other
   end
 end
 
@@ -320,10 +252,14 @@ module BetaVal
 end
 
 module Owner
-  ARG = 42
+  ARG = ::String
+  module Target
+    def self.tag = :owner_target
+  end
   One = ::Base.first(AlphaVal)
   Two = ::Base.second(BetaVal)
   WithOwnerArg = ::Base.first(ARG)
+  WithOwnerTarget = ::Base.first(Target)
   WithRootedString = ::Base.first(::String)
   DynamicCustom = ::Base.first("custom")
   Overwritten = ::Base.first(AlphaVal)
@@ -347,6 +283,50 @@ end
 
 module NestOwner
   FromTop = Nest::Base.make_top(AlphaVal)
+end
+
+module ShadowNest
+  class Class
+    def self.new(x)
+      x
+    end
+  end
+
+  class Base
+    def self.make(val)
+      Class.new(self) { define_singleton_method(:setting) { val } }
+    end
+  end
+end
+
+module ShadowOwner
+  Sub = ShadowNest::Base.make(::String)
+end
+"#,
+        )
+        .write(
+            "app/services/split_base_first.rb",
+            r#"
+class SplitBase
+  def marker
+    :first_opening
+  end
+end
+"#,
+        )
+        .write(
+            "app/services/split_base_second.rb",
+            r#"
+class SplitBase
+  def self.make(val) = Class.new(self) { define_singleton_method(:setting) { val } }
+
+  def fetch
+    self.class.setting
+  end
+end
+
+module SplitOwner
+  Sub = SplitBase.make(AlphaVal)
 end
 "#,
         )
@@ -373,24 +353,168 @@ raise "overwritten should be nil" unless Owner::Overwritten.nil?
 # 6. Class.new(::Base) inside Nest::Base inherits from ::Base, not Nest::Base.
 raise "nest top superclass" unless NestOwner::FromTop.superclass == ::Base
 
-# 7. Constant argument resolves in Owner scope and preserves :: root marker.
-raise "owner arg" unless Owner::WithOwnerArg.new.value == 42
+# 7. Value constant captures value once even if rebound; declared module & ::String resolve properly.
+raise "owner arg before rebind" unless Owner::WithOwnerArg.setting == ::String
+Owner.send(:remove_const, :ARG)
+Owner.const_set(:ARG, ::Integer)
+raise "owner arg after rebind" unless Owner::WithOwnerArg.setting == ::String
+raise "owner arg value after rebind" unless Owner::WithOwnerArg.new.value == ::String
+raise "owner target" unless Owner::WithOwnerTarget.new.value == Owner::Target
 raise "rooted string" unless Owner::WithRootedString.new.value == ::String
 
-# 8. Conditional local assignment returns nil when condition is false.
+# 8. Ordinary Ruby factory calls return fresh distinct classes.
+f1 = ::Base.first(::String)
+f2 = ::Base.first(::String)
+raise "f1 aliased WithRootedString" if f1.equal?(Owner::WithRootedString)
+raise "f1 aliased f2" if f1.equal?(f2)
+raise "f1 setting" unless f1.setting == ::String
+
+# 9. Conditional local assignment returns nil when condition is false.
 one = Owner::One.new
 raise "cond false" unless one.conditional_local(false).nil?
 raise "cond true" unless one.conditional_local(true) == AlphaVal
 
-# 9. Tail assignment preserves the assigned value instead of dropping the statement.
+# 10. Tail assignment preserves the assigned value instead of dropping the statement.
 raise "tail assign" unless one.tail_assign == AlphaVal
 raise "tail seen" unless one.seen?
+
+# 11. Shadowed ShadowNest::Class.new(self) is not treated as built-in Class.new.
+raise "shadowed Class.new" unless ShadowOwner::Sub == ShadowNest::Base
+
+# 12. instance_eval on another object does not specialize outer self's getter.
+raise "probe_other" unless one.probe_other == :other
+
+# 13. defined?(x) keeps local variable semantics ("local-variable", not "constant").
+raise "defined_local" unless one.defined_local == ["local-variable", AlphaVal]
+
+# 14. Multi-opening SplitBase rewrites & restores factory in its defining opening.
+raise "split sub" unless SplitOwner::Sub.new.fetch == AlphaVal
+raise "split marker" unless SplitOwner::Sub.new.marker == :first_opening
+raise "split dynamic" unless SplitBase.make("dyn").new.fetch == "dyn"
 
 puts "ALL_OK"
 "#,
         );
     run.assert_passes();
     assert_eq!(run.stdout, "ALL_OK\n", "stderr:\n{}", run.stderr);
+}
+
+#[test]
+fn class_method_factory_spinel_descendants_split_openings_self_change_and_defined() {
+    let files: Vec<(&str, &str)> = vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/services/split_a.rb",
+            r#"
+class Base
+  def marker
+    :first
+  end
+end
+"#,
+        ),
+        (
+            "app/services/split_b.rb",
+            r#"
+class Other
+  def self.setting
+    :other
+  end
+end
+
+class Base
+  def self.make(val) = Class.new(self) { define_singleton_method(:setting) { val } }
+
+  def value
+    self.class.setting
+  end
+
+  def probe_other
+    Other.new.instance_eval { self.class.setting }
+  end
+
+  def defined_local
+    x = self.class.setting
+    defined?(x)
+  end
+end
+
+module A
+  def self.tag = :a
+end
+
+module Holder
+  One = Base.make(A)
+end
+
+class PlainChild < Holder::One
+end
+
+class GrandChild < PlainChild
+end
+
+class ChildOverride < Holder::One
+  def self.setting
+    :override
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ];
+
+    let tree: HashMap<PathBuf, Vec<u8>> = files
+        .into_iter()
+        .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+    let diags = roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Spinel);
+    let errors: Vec<_> = diags
+        .iter()
+        .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "unexpected errors: {errors:#?}");
+
+    let emitted = roundhouse::emit::ruby::emit_library(&app);
+    let base = emitted
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("base.rb"))
+        .expect("base.rb");
+    assert!(
+        !base.content.contains("Class.new") && !base.content.contains("define_singleton_method"),
+        "expected factory in second opening to be rewritten:\n{}",
+        base.content
+    );
+    assert!(
+        base.content.contains("instance_of?(::Holder::One)")
+            && base.content.contains("instance_of?(::PlainChild)")
+            && base.content.contains("instance_of?(::GrandChild)"),
+        "expected AOT dispatch for materialized class and proven descendants:\n{}",
+        base.content
+    );
+    assert!(
+        !base.content.contains("instance_of?(::ChildOverride)"),
+        "must not hijack descendant that overrides self.setting:\n{}",
+        base.content
+    );
+    let probe_idx = base.content.find("def probe_other").expect("def probe_other");
+    let defined_idx = base.content.find("def defined_local").expect("def defined_local");
+    let probe_body = &base.content[probe_idx..defined_idx];
+    assert!(
+        !probe_body.contains("::A") && probe_body.contains("self.class.setting"),
+        "probe_other must not specialize getter across instance_eval:\n{probe_body}"
+    );
+    let defined_body = &base.content[defined_idx..];
+    assert!(
+        defined_body.contains("defined?(x)") && !defined_body.contains("defined?(::A)"),
+        "defined_local must keep local operand for defined?(x):\n{defined_body}"
+    );
 }
 
 #[test]
