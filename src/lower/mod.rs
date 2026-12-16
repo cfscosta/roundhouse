@@ -138,6 +138,7 @@ pub mod method_missing_calls;
 pub mod dynamic_try;
 pub mod primary_key_send;
 pub(crate) mod active_record_instance_methods;
+pub(crate) mod active_support_instance_methods;
 pub mod route_param_recall;
 pub mod expect_string_key;
 pub mod defined_ivar_memo;
