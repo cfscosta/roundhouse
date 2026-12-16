@@ -99,6 +99,23 @@ fn a_computed_name_that_may_spell_initialize_keeps_the_lookup_unknown() {
     ));
 }
 
+/// A local written other than by plain assignment is not followed: each of these leaves it `:initialize`.
+#[test]
+fn a_local_rewritten_in_place_keeps_the_lookup_unknown() {
+    for rewrite in ["label, unused = :initialize, nil", "label &&= :initialize", "label.replace(\"initialize\")"] {
+        refused(&PANEL.replace(
+            "    names.each do |name|\n      define_method(:\"#{name}_count\")",
+            &format!("    label = +\"other\"\n    {rewrite}\n    define_method(label) {{ 0 }}\n    names.each do |name|\n      define_method(:\"#{{name}}_count\")"),
+        ));
+    }
+}
+
+/// Only a core receiver's `each` is known to yield without rebinding `self`; an app's own may `instance_exec` the block.
+#[test]
+fn an_iterator_on_a_receiver_handed_in_keeps_the_lookup_unknown() {
+    refused(&PANEL.replace("  def self.counters(*names)\n    names.each do |name|", "  def self.counters(runner)\n    runner.each do |name|"));
+}
+
 #[test]
 fn a_computed_name_a_subclass_may_run_as_initialize_keeps_the_lookup_unknown() {
     let inherited = PANEL.replace(ANY_NAME.0, ANY_NAME.1).replacen("class Panel\n", "class BasePanel\n", 1) + "class Panel < BasePanel\nend\n";

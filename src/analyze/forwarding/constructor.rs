@@ -349,6 +349,20 @@ fn may_name_initialize(name: &Expr, method: &MethodDef, depth: u8) -> bool {
     fn assigned<'e>(expr: &'e Expr, local: &Symbol, out: &mut Vec<&'e Expr>, bound: &mut bool) {
         match &*expr.node {
             ExprNode::Assign { target: LValue::Var { name, .. }, value } if name == local => out.push(value),
+            // Not followed as values: a destructured, `&&=` or in-place write may still produce `initialize`.
+            ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } if name == local => *bound = true,
+            ExprNode::MultiAssign { targets, .. }
+                if targets.iter().any(|target| matches!(target, LValue::Var { name, .. } if name == local)) =>
+            {
+                *bound = true
+            }
+            ExprNode::Send { recv: Some(recv), method: called, .. }
+                if matches!(&*recv.node, ExprNode::Var { name, .. } if name == local)
+                    && (called.as_str().ends_with('!')
+                        || matches!(called.as_str(), "replace" | "<<" | "concat" | "insert" | "prepend" | "[]=" | "clear" | "setbyte")) =>
+            {
+                *bound = true
+            }
             ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. }
                 if params.contains(local)
                     || rest_param.as_ref() == Some(local)
@@ -411,6 +425,15 @@ const KEEPS_SELF: &[&str] = &[
 /// the class itself. And what a delegator declares is checked on its own
 /// (`delegator_may_replace_constructor`): any declaration in the class
 /// that may define `new`, `allocate` or `initialize` refuses it anyway.
+fn core_receiver(recv: &Expr, rest_params: &[&Symbol]) -> bool {
+    match &*recv.node {
+        ExprNode::Array { .. } | ExprNode::Hash { .. } | ExprNode::Range { .. } => true,
+        ExprNode::Lit { value: crate::expr::Literal::Int { .. } } => true,
+        ExprNode::Var { name, .. } => rest_params.contains(&name),
+        _ => false,
+    }
+}
+
 const EXTENDS_WITHOUT_CONSTRUCTOR_HOOK: &[&str] = &["Forwardable"];
 
 /// `extend Forwardable` (a catalog module) written in a class body, not
@@ -581,7 +604,7 @@ fn resolve_mutating_hook_modules(
                     &context,
                     method.receiver == MethodReceiver::Class,
                     Some(callback_receiver),
-                    false,
+                    None,
                 );
                 if scan.owner_mutated {
                     modules_with_mutating_hooks.insert(class.name.clone());
@@ -610,8 +633,8 @@ fn collect_app_lookup_mutations(
                               owner: Option<&ClassId>,
                               class_receiver: bool,
                               callback_receiver: Option<&Symbol>,
-                              self_is_class: bool| {
-        let scan = scan_constructor_mutations(expr, context, class_receiver, callback_receiver, self_is_class);
+                              class_method: Option<&MethodDef>| {
+        let scan = scan_constructor_mutations(expr, context, class_receiver, callback_receiver, class_method);
         findings
             .explicit_mutation_targets
             .extend(scan.explicit_targets);
@@ -632,7 +655,7 @@ fn collect_app_lookup_mutations(
             if forwardable_extend(expr, context.known_modules) {
                 continue;
             }
-            scan_mutations(expr, Some(&class.name), true, None, false);
+            scan_mutations(expr, Some(&class.name), true, None, None);
         }
         for method in &class.methods {
             let callback_receiver = matches!(
@@ -648,7 +671,7 @@ fn collect_app_lookup_mutations(
                 Some(&class.name),
                 method.receiver == MethodReceiver::Class,
                 callback_receiver,
-                self_is_class,
+                self_is_class.then_some(method),
             );
             for default in method
                 .params
@@ -660,7 +683,7 @@ fn collect_app_lookup_mutations(
                     Some(&class.name),
                     method.receiver == MethodReceiver::Class,
                     callback_receiver,
-                    false,
+                    None,
                 );
             }
         }
@@ -668,7 +691,7 @@ fn collect_app_lookup_mutations(
     for model in &app.models {
         for item in &model.body {
             if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item {
-                scan_mutations(expr, Some(&model.name), true, None, false);
+                scan_mutations(expr, Some(&model.name), true, None, None);
             }
         }
         for method in model.methods() {
@@ -677,17 +700,17 @@ fn collect_app_lookup_mutations(
                 Some(&model.name),
                 method.receiver == MethodReceiver::Class,
                 None,
-                method.receiver == MethodReceiver::Class,
+                (method.receiver == MethodReceiver::Class).then_some(method),
             );
             scan_method_defaults(method, &mut scan_mutations, Some(&model.name));
         }
     }
     for test_module in &app.test_modules {
         if let Some(setup) = &test_module.setup {
-            scan_mutations(setup, None, false, None, false);
+            scan_mutations(setup, None, false, None, None);
         }
         for test in &test_module.tests {
-            scan_mutations(&test.body, None, false, None, false);
+            scan_mutations(&test.body, None, false, None, None);
         }
         for method in &test_module.helpers {
             scan_mutations(
@@ -695,7 +718,7 @@ fn collect_app_lookup_mutations(
                 None,
                 method.receiver == MethodReceiver::Class,
                 None,
-                false,
+                None,
             );
             scan_method_defaults(method, &mut scan_mutations, None);
         }
@@ -725,7 +748,7 @@ fn defines_constructor_lookup_callback(name: &str) -> bool {
 
 fn scan_method_defaults(
     method: &MethodDef,
-    scan_mutations: &mut impl FnMut(&Expr, Option<&ClassId>, bool, Option<&Symbol>, bool),
+    scan_mutations: &mut impl FnMut(&Expr, Option<&ClassId>, bool, Option<&Symbol>, Option<&MethodDef>),
     owner: Option<&ClassId>,
 ) {
     for default in method
@@ -738,7 +761,7 @@ fn scan_method_defaults(
             owner,
             method.receiver == MethodReceiver::Class,
             None,
-            false,
+            None,
         );
     }
 }
@@ -841,7 +864,7 @@ pub(super) fn scan_constructor_mutations(
     context: &ConstructorMutationContext<'_>,
     owner_is_class_receiver: bool,
     callback_receiver: Option<&Symbol>,
-    self_is_class: bool,
+    class_method: Option<&MethodDef>,
 ) -> ConstructorMutationScan {
     fn receiver_uses_callback(receiver: &Expr, callback_receiver: &Symbol) -> bool {
         match &*receiver.node {
@@ -881,6 +904,7 @@ pub(super) fn scan_constructor_mutations(
         callback_receiver: Option<&Symbol>,
         self_is_class: bool,
         kept_block: bool,
+        rest_params: &[&Symbol],
         result: &mut ConstructorMutationScan,
     ) {
         // Not any block: one its receiver may `instance_exec` (or a lambda run later) can make `self` a singleton class.
@@ -972,8 +996,13 @@ pub(super) fn scan_constructor_mutations(
                 }
             }
         }
+        // Not any receiver's `each`: an app's own may `instance_exec` the block on a singleton class.
         let kept = match &*expr.node {
-            ExprNode::Send { method, block: Some(block), .. } if KEEPS_SELF.contains(&method.as_str()) => Some(block),
+            ExprNode::Send { recv: Some(recv), method, block: Some(block), .. }
+                if KEEPS_SELF.contains(&method.as_str()) && core_receiver(recv, rest_params) =>
+            {
+                Some(block)
+            }
             _ => None,
         };
         expr.node.for_each_child(&mut |child| {
@@ -984,18 +1013,22 @@ pub(super) fn scan_constructor_mutations(
                 callback_receiver,
                 self_is_class,
                 kept.is_some_and(|block| std::ptr::eq(block, child)),
+                rest_params,
                 result,
             )
         });
     }
+    let rest_params: Vec<&Symbol> =
+        class_method.map(|method| method.params.iter().filter(|param| param.rest).map(|param| &param.name).collect()).unwrap_or_default();
     let mut result = ConstructorMutationScan::default();
     visit(
         expr,
         context,
         owner_is_class_receiver,
         callback_receiver,
-        self_is_class,
+        class_method.is_some(),
         false,
+        &rest_params,
         &mut result,
     );
     result
