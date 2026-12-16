@@ -25,6 +25,7 @@ const THREAD_DECLS: &[&str] = &[
 pub(super) fn splice(
     app: &mut App,
     hook_include_origins: &crate::det::HashMap<(usize, usize), (Span, usize, usize)>,
+    concerns: &crate::det::HashSet<ClassId>,
 ) {
     // The defs each class writes itself, before this splice copies any hook
     // def onto one of its openings: an earlier opening's copy is not the
@@ -184,6 +185,7 @@ pub(super) fn splice(
         let mut marker_order: Vec<(Option<Span>, Expr)> = Vec::new();
         {
             let has_spans = direct.include_spans.len() == direct.includes.len();
+            let stmt_first = super::included_hook_includes::include_stmt_first_indices(direct);
             let mut direct_exec: Vec<(ClassId, Option<Span>)> = Vec::new();
             let mut seen_direct: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
             // For a module mentioned more than once, its first execution point wins.
@@ -191,14 +193,14 @@ pub(super) fn splice(
             ordered_indices.sort_by_key(|&idx| {
                 if let Some(&(trigger_span, trigger_idx, seq)) = hook_include_origins.get(&(i, idx)) {
                     if !trigger_span.is_synthetic() {
-                        (0u8, trigger_span.start, std::cmp::Reverse(trigger_idx), 1 + seq)
+                        (0u8, trigger_span.start, stmt_first[trigger_idx], std::cmp::Reverse(trigger_idx), 1 + seq)
                     } else {
-                        (1u8, trigger_idx as u32, std::cmp::Reverse(0usize), 1 + seq)
+                        (1u8, trigger_idx as u32, 0usize, std::cmp::Reverse(0usize), 1 + seq)
                     }
                 } else if has_spans && !direct.include_spans[idx].is_synthetic() {
-                    (0u8, direct.include_spans[idx].start, std::cmp::Reverse(idx), 0usize)
+                    (0u8, direct.include_spans[idx].start, stmt_first[idx], std::cmp::Reverse(idx), 0usize)
                 } else {
-                    (2u8, u32::MAX, std::cmp::Reverse(0usize), idx)
+                    (2u8, u32::MAX, idx, std::cmp::Reverse(0usize), 0usize)
                 }
             });
             for idx in ordered_indices {
@@ -220,6 +222,7 @@ pub(super) fn splice(
                 app: &App,
                 module: &ClassId,
                 exec_span: Option<Span>,
+                concerns: &crate::det::HashSet<ClassId>,
                 inherited: &crate::det::HashSet<ClassId>,
                 earlier: &crate::det::HashSet<ClassId>,
                 ran_hooks: &mut crate::det::HashSet<ClassId>,
@@ -228,31 +231,23 @@ pub(super) fn splice(
                 if inherited.contains(module) || earlier.contains(module) || !ran_hooks.insert(module.clone()) {
                     return;
                 }
-                // Visit resolved module-body dependencies before this module's
-                // own hook (ActiveSupport::Concern runs `@_dependencies` first).
-                let mut deps: Vec<ClassId> = Vec::new();
-                for opening in app.library_classes.iter().filter(|o| o.is_module && o.name == *module) {
-                    let has_spans = opening.include_spans.len() == opening.includes.len();
-                    let mut dep_order: Vec<usize> = (0..opening.includes.len()).collect();
-                    if has_spans {
-                        dep_order.sort_by_key(|&idx| {
-                            let s = opening.include_spans[idx];
-                            if s.is_synthetic() {
-                                (1u8, u32::MAX, std::cmp::Reverse(0usize), idx)
-                            } else {
-                                (0u8, s.start, std::cmp::Reverse(idx), idx)
+                // Visit resolved deferred Concern dependencies before this
+                // Concern's own hook (`ActiveSupport::Concern` only defers
+                // Concern includes into `@_dependencies`; a plain module runs
+                // any included Concern's hook on itself, not on its includers).
+                if concerns.contains(module) {
+                    let mut deps: Vec<ClassId> = Vec::new();
+                    for opening in app.library_classes.iter().filter(|o| o.is_module && o.name == *module) {
+                        for idx in super::included_hook_includes::include_exec_order(opening) {
+                            let dep = resolve_module_ref(app, module, opening.includes[idx].0.as_str());
+                            if dep != *module && concerns.contains(&dep) && !deps.contains(&dep) {
+                                deps.push(dep);
                             }
-                        });
-                    }
-                    for idx in dep_order {
-                        let dep = resolve_module_ref(app, module, opening.includes[idx].0.as_str());
-                        if dep != *module && !deps.contains(&dep) {
-                            deps.push(dep);
                         }
                     }
-                }
-                for dep in deps {
-                    walk_hook_markers(app, &dep, exec_span, inherited, earlier, ran_hooks, out);
+                    for dep in deps {
+                        walk_hook_markers(app, &dep, exec_span, concerns, inherited, earlier, ran_hooks, out);
+                    }
                 }
                 let Some(items) = app.concern_model_items.get(module) else { return };
                 for item in items {
@@ -274,13 +269,13 @@ pub(super) fn splice(
                                 continue;
                             }
                             let id = resolve_module_ref(app, module, &segs.join("::"));
-                            walk_hook_markers(app, &id, exec_span, inherited, earlier, ran_hooks, out);
+                            walk_hook_markers(app, &id, exec_span, concerns, inherited, earlier, ran_hooks, out);
                         }
                     }
                 }
             }
             for (module, span) in direct_exec {
-                walk_hook_markers(app, &module, span, &inherited, &earlier, &mut ran_hooks, &mut marker_order);
+                walk_hook_markers(app, &module, span, concerns, &inherited, &earlier, &mut ran_hooks, &mut marker_order);
             }
         }
         let lc = &mut app.library_classes[i];

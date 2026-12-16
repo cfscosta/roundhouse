@@ -51,6 +51,7 @@ pub(crate) use self::associations::{ThroughWriterJoin, fk_sentinel, through_writ
 pub(crate) use self::associations::model_defines_instance_method;
 pub(crate) use self::markers::attribute_api_decls;
 pub(crate) use self::markers::block_callback_shape;
+pub(crate) use self::markers::body_item_accessor_methods;
 
 /// Push a synthesized instance method unless the model body defines the
 /// name (custom methods win — `push_user_methods` runs after the
@@ -964,6 +965,11 @@ fn apply_inherited_visibility(model: &Model, methods: &mut [MethodDef]) -> Vec<E
                     {
                         Some(method.name_span)
                     }
+                    _ if side == MethodReceiver::Instance
+                        && markers::body_item_accessor_methods(model, later).iter().any(|n| n == name) =>
+                    {
+                        Some(crate::span::Span::synthetic())
+                    }
                     _ => None,
                 })
                 .collect();
@@ -1028,7 +1034,8 @@ pub(crate) fn inherited_visibility(model: &Model) -> Vec<(bool, &str, crate::dia
                     later,
                     crate::dialect::ModelBodyItem::Method { method, .. }
                         if method.receiver == side && method.name.as_str() == name
-                )
+                ) || (side == MethodReceiver::Instance
+                    && markers::body_item_accessor_methods(model, later).iter().any(|n| n == name))
             });
             if !redefined_later {
                 out.push((class_side, name, visibility));

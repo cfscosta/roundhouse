@@ -295,7 +295,9 @@ fn included_do_visibility_review_regressions() {
 end
 "#;
 
-    // 1. Association constant assigned AFTER has_many must not resolve to :spares.
+    // 1. Association constant assigned AFTER has_many must bind to the earlier
+    // enclosing Catalog::ASSOCIATION_NAME (:parts), not the later local :spares,
+    // and without an enclosing binding must remain unbound.
     let late_const = ingest_app_from_tree(tree(&[
         ("db/schema.rb", schema),
         ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n"),
@@ -303,12 +305,25 @@ end
             "app/models/gadget.rb",
             "module Catalog\n  ASSOCIATION_NAME = :parts\n\n  class Gadget < ApplicationRecord\n    has_many ASSOCIATION_NAME\n    ASSOCIATION_NAME = :spares\n  end\nend\n",
         ),
+        (
+            "app/models/orphan_gadget.rb",
+            "class OrphanGadget < ApplicationRecord\n  self.table_name = \"gadgets\"\n  has_many ASSOCIATION_NAME\n  ASSOCIATION_NAME = :spares\nend\n",
+        ),
     ]))
     .expect("ingest late const");
     let gadget = late_const.models.iter().find(|m| m.name.0.as_str() == "Catalog::Gadget").unwrap();
     assert!(
+        gadget.associations().any(|a| a.name().as_str() == "parts"),
+        "has_many must bind to enclosing Catalog::ASSOCIATION_NAME (:parts)"
+    );
+    assert!(
         !gadget.associations().any(|a| a.name().as_str() == "spares"),
         "later constant assignment must not bind has_many to :spares"
+    );
+    let orphan = late_const.models.iter().find(|m| m.name.0.as_str() == "OrphanGadget").unwrap();
+    assert!(
+        !orphan.associations().any(|a| a.name().as_str() == "spares"),
+        "later constant assignment with no enclosing binding must not bind has_many"
     );
 
     // 2. Repeated include, include A, B hook order, concern-only target,
@@ -476,7 +491,7 @@ end
         // [14] Reopened subclass: superclass already included HideToken
         (
             "app/lib/parent_tool.rb",
-            "class ParentTool\n  include HideToken\nend\n",
+            "class ParentTool\n  def token\n    \"parent\"\n  end\n  include HideToken\nend\n",
         ),
         (
             "app/lib/a_reopened_child.rb",
@@ -599,7 +614,10 @@ end
             .iter()
             .find(|f| f.path.to_string_lossy().ends_with(suffix))
             .map(|f| f.content.clone())
-            .unwrap_or_else(|| panic!("missing emitted file {suffix}"))
+            .unwrap_or_else(|| {
+                let paths: Vec<_> = files.iter().map(|f| f.path.display().to_string()).collect();
+                panic!("missing emitted file {suffix}; have: {paths:?}")
+            })
     };
     let ovr_m_rb = find_file(&model_files, "app/models/override_model.rb");
     assert!(!ovr_m_rb.contains("private :token"), "[9] emitted OverrideModel must keep token public:\n{ovr_m_rb}");
@@ -621,4 +639,246 @@ end
         before_pos < priv_pos && priv_pos < has_build_pos,
         "[10] private_class_method :build must sit between BEFORE and HAS_BUILD:\n{sub_builder_rb}"
     );
+}
+
+#[test]
+fn included_do_visibility_third_round_regressions() {
+    use roundhouse::analyze::{diagnose, Analyzer, DiagnosticKind};
+    use roundhouse::emit::ruby;
+
+    let schema = r#"ActiveRecord::Schema.define do
+  create_table "gadgets", force: :cascade do |t|
+  end
+  create_table "parts", force: :cascade do |t|
+    t.integer "gadget_id"
+  end
+end
+"#;
+
+    let app_tree = tree(&[
+        ("db/schema.rb", schema),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n"),
+        ("app/models/part.rb", "class Part < ApplicationRecord\n  belongs_to :gadget\nend\n"),
+        (
+            "app/lib/hide_token.rb",
+            "module HideToken\n  extend ActiveSupport::Concern\n  included do\n    private :token\n  end\nend\n",
+        ),
+        (
+            "app/lib/show_token.rb",
+            "module ShowToken\n  extend ActiveSupport::Concern\n  included do\n    public :token\n  end\nend\n",
+        ),
+        (
+            "app/lib/hide_token_writer.rb",
+            "module HideTokenWriter\n  extend ActiveSupport::Concern\n  included do\n    private :token=\n  end\nend\n",
+        ),
+        (
+            "app/lib/hide_parts.rb",
+            "module HideParts\n  extend ActiveSupport::Concern\n  included do\n    private :parts\n  end\nend\n",
+        ),
+        (
+            "app/lib/hide_build.rb",
+            "module HideBuild\n  extend ActiveSupport::Concern\n  included do\n    private_class_method :build\n  end\nend\n",
+        ),
+        // [CR#9] Concern defines class_methods { def build } + included { private_class_method :build }
+        (
+            "app/lib/builder_concern.rb",
+            "module BuilderConcern\n  extend ActiveSupport::Concern\n  class_methods do\n    def build\n      1\n    end\n  end\n  included do\n    private_class_method :build\n  end\nend\n",
+        ),
+        (
+            "app/lib/copied_builder_tool.rb",
+            "class CopiedBuilderTool\n  include BuilderConcern\nend\n",
+        ),
+        // [CR#10] Class extends Provider before including HideBuild; module singleton methods on plain include do NOT satisfy private_class_method
+        (
+            "app/lib/provider.rb",
+            "module Provider\n  def build\n    1\n  end\nend\n",
+        ),
+        (
+            "app/lib/extended_builder_tool.rb",
+            "class ExtendedBuilderTool\n  extend Provider\n  include HideBuild\nend\n",
+        ),
+        (
+            "app/lib/singleton_only_mod.rb",
+            "module SingletonOnlyMod\n  def self.build\n    1\n  end\nend\n",
+        ),
+        (
+            "app/lib/non_extended_tool.rb",
+            "class NonExtendedTool\n  include SingletonOnlyMod\n  include HideBuild\nend\n",
+        ),
+        // [CR#11] Inherited association method `parts` hidden by concern on model subclass and library subclass
+        (
+            "app/models/parent_gadget.rb",
+            "class ParentGadget < ApplicationRecord\n  self.abstract_class = true\n  has_many :parts, foreign_key: :gadget_id\n  def token\n    \"p\"\n  end\n  def token=(v)\n    @token = v\n  end\nend\n",
+        ),
+        (
+            "app/models/hidden_parts_model.rb",
+            "class HiddenPartsModel < ParentGadget\n  self.table_name = \"gadgets\"\n  include HideParts\nend\n",
+        ),
+        (
+            "app/models/concrete_gadget.rb",
+            "class ConcreteGadget < ApplicationRecord\n  self.table_name = \"gadgets\"\n  has_many :parts, foreign_key: :gadget_id\nend\n",
+        ),
+        (
+            "app/lib/hidden_parts_lib.rb",
+            "class HiddenPartsLib < ConcreteGadget\n  include HideParts\nend\n",
+        ),
+        // [CR#12] Nested model hook before resuming calling hook: A depends on C (public), B runs include C; private :token
+        (
+            "app/models/concerns/dep_a.rb",
+            "module DepA\n  extend ActiveSupport::Concern\n  include ShowToken\nend\n",
+        ),
+        (
+            "app/models/concerns/hook_b.rb",
+            "module HookB\n  extend ActiveSupport::Concern\n  included do\n    include ShowToken\n    private :token\n  end\nend\n",
+        ),
+        (
+            "app/models/nested_hook_model.rb",
+            "class NestedHookModel < ParentGadget\n  self.table_name = \"gadgets\"\n  include DepA, HookB\nend\n",
+        ),
+        // [CR#13] Equal-span class_eval loop orders separate statements forward
+        (
+            "app/lib/hide_loader.rb",
+            "module HideLoader\n  def self.included(base)\n    base.include(HideToken)\n  end\nend\n",
+        ),
+        (
+            "app/lib/show_loader.rb",
+            "module ShowLoader\n  def self.included(base)\n    base.include(ShowToken)\n  end\nend\n",
+        ),
+        (
+            "app/lib/loop_order_tool.rb",
+            "class LoopOrderTool\n  def token\n    \"l\"\n  end\n  %w[HideLoader ShowLoader].each { |m| class_eval(\"include #{m}\") }\nend\n",
+        ),
+        // [CR#14] Hook origin recorded even when a later direct include names HideToken
+        (
+            "app/lib/early_hook_tool.rb",
+            "class EarlyHookTool\n  def token\n    \"e\"\n  end\n  include HideLoader\n  public :token\n  include HideToken\nend\n",
+        ),
+        // [CR#15] Class-variable initializer alongside captured local `private :token`
+        (
+            "app/lib/cvar_marker_tool.rb",
+            "class CvarMarkerTool\n  @@cache = nil\n  def token\n    1\n  end\n  private :token\nend\n",
+        ),
+        // [CR#16] Plain wrapper module's dependency hook does NOT replay onto including class
+        (
+            "app/lib/concern_owned.rb",
+            "module ConcernOwned\n  extend ActiveSupport::Concern\n  included do\n    private :secret_helper\n  end\n  def secret_helper\n    \"shh\"\n  end\nend\n",
+        ),
+        (
+            "app/lib/plain_wrapper.rb",
+            "module PlainWrapper\n  include ConcernOwned\nend\n",
+        ),
+        (
+            "app/lib/wrapped_tool.rb",
+            "class WrappedTool\n  def secret_helper\n    \"public\"\n  end\n  include PlainWrapper\nend\n",
+        ),
+        // [CR#17] Later model attr_reader / attr_writer stays public; earlier one becomes private
+        (
+            "app/models/attr_after_model.rb",
+            "class AttrAfterModel < ParentGadget\n  self.table_name = \"gadgets\"\n  include HideToken\n  include HideTokenWriter\n  attr_reader :token\n  attr_writer :token\nend\n",
+        ),
+        (
+            "app/models/attr_before_model.rb",
+            "class AttrBeforeModel < ParentGadget\n  self.table_name = \"gadgets\"\n  attr_reader :token\n  attr_writer :token\n  include HideToken\n  include HideTokenWriter\nend\n",
+        ),
+        (
+            "app/lib/probe3.rb",
+            concat!(
+                "class Probe3\n",
+                "  #: (NestedHookModel, LoopOrderTool, EarlyHookTool, CvarMarkerTool, WrappedTool, AttrAfterModel, AttrBeforeModel) -> void\n",
+                "  def check(nested_m, loop_t, early_t, cvar_t, wrapped_t, attr_after, attr_before)\n",
+                "    nested_m.token\n",
+                "    loop_t.token\n",
+                "    early_t.token\n",
+                "    cvar_t.token\n",
+                "    wrapped_t.secret_helper\n",
+                "    attr_after.token\n",
+                "    attr_after.token = \"x\"\n",
+                "    attr_before.token\n",
+                "    attr_before.token = \"x\"\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+    ]);
+
+    let mut app = ingest_app_from_tree(app_tree).expect("ingest third-round regressions");
+    Analyzer::new(&app).analyze(&mut app);
+    let diags = diagnose(&app);
+    let priv_error = |class: &str, method: &str| {
+        diags.iter().any(|d| {
+            matches!(&d.kind, DiagnosticKind::SendDispatchFailed { method: m, .. } if m.as_str() == method)
+                && d.message.contains("private method")
+                && d.message.contains(class)
+        })
+    };
+
+    assert!(priv_error("NestedHookModel", "token"), "[CR#12] NestedHookModel#token must end private: {diags:#?}");
+    assert!(!priv_error("LoopOrderTool", "token"), "[CR#13] class_eval loop HideLoader then ShowLoader must end public: {diags:#?}");
+    assert!(!priv_error("EarlyHookTool", "token"), "[CR#14] HideLoader ran before public :token; later include HideToken must not rerun: {diags:#?}");
+    assert!(priv_error("CvarMarkerTool", "token"), "[CR#15] CvarMarkerTool#token must be private: {diags:#?}");
+    assert!(!priv_error("WrappedTool", "secret_helper"), "[CR#16] plain PlainWrapper must not replay ConcernOwned hook onto WrappedTool: {diags:#?}");
+    assert!(!priv_error("AttrAfterModel", "token"), "[CR#17] later attr_reader :token must stay public: {diags:#?}");
+    assert!(!priv_error("AttrAfterModel", "token="), "[CR#17] later attr_writer :token must stay public: {diags:#?}");
+    assert!(priv_error("AttrBeforeModel", "token"), "[CR#17] earlier attr_reader :token must become private: {diags:#?}");
+    assert!(priv_error("AttrBeforeModel", "token="), "[CR#17] earlier attr_writer :token must become private: {diags:#?}");
+
+    let model_files = ruby::emit_lowered_models(&app);
+    let lib_files = ruby::emit_library(&app);
+    let find_file = |files: &[roundhouse::emit::EmittedFile], suffix: &str| -> String {
+        files
+            .iter()
+            .find(|f| f.path.to_string_lossy().ends_with(suffix))
+            .map(|f| f.content.clone())
+            .unwrap_or_else(|| {
+                let paths: Vec<_> = files.iter().map(|f| f.path.display().to_string()).collect();
+                panic!("missing emitted file {suffix}; have: {paths:?}")
+            })
+    };
+
+    // [CR#9] Copied concern class method must be defined BEFORE private_class_method :build
+    let copied_rb = find_file(&lib_files, "copied_builder_tool.rb");
+    let def_pos = copied_rb.find("def self.build").expect("def self.build in copied_builder_tool.rb");
+    let priv_pos = copied_rb.find("private_class_method :build").expect("private_class_method :build in copied_builder_tool.rb");
+    assert!(
+        def_pos < priv_pos,
+        "[CR#9] def self.build must precede private_class_method :build:\n{copied_rb}"
+    );
+    assert_eq!(
+        copied_rb.matches("def self.build").count(),
+        1,
+        "[CR#9] def self.build must not be emitted twice:\n{copied_rb}"
+    );
+
+    // [CR#10] Extended module method must be kept and follow `extend Provider`; plain include singleton method must be dropped
+    let ext_rb = find_file(&lib_files, "extended_builder_tool.rb");
+    let ext_pos = ext_rb.find("extend Provider").expect("extend Provider in extended_builder_tool.rb");
+    let ext_priv_pos = ext_rb.find("private_class_method :build").expect("private_class_method :build in extended_builder_tool.rb");
+    assert!(
+        ext_pos < ext_priv_pos,
+        "[CR#10] extend Provider must precede private_class_method :build:\n{ext_rb}"
+    );
+    let non_ext_rb = find_file(&lib_files, "non_extended_tool.rb");
+    assert!(
+        !non_ext_rb.contains("private_class_method :build"),
+        "[CR#10] ordinary include's singleton method must not satisfy private_class_method :build:\n{non_ext_rb}"
+    );
+
+    // [CR#11] Inherited association `parts` stays carried on both model and library subclasses
+    let hidden_model_rb = find_file(&model_files, "app/models/hidden_parts_model.rb");
+    assert!(
+        hidden_model_rb.contains("private :parts"),
+        "[CR#11] model subclass must emit private :parts for inherited association:\n{hidden_model_rb}"
+    );
+    let hidden_lib_rb = find_file(&lib_files, "hidden_parts_lib.rb");
+    assert!(
+        hidden_lib_rb.contains("private :parts"),
+        "[CR#11] library subclass must emit private :parts for inherited association:\n{hidden_lib_rb}"
+    );
+
+    // [CR#17] Emitted AttrAfterModel keeps token/token= public; AttrBeforeModel marks both private
+    let attr_after_rb = find_file(&model_files, "app/models/attr_after_model.rb");
+    assert!(!attr_after_rb.contains("private :token"), "[CR#17] emitted AttrAfterModel must keep token/token= public:\n{attr_after_rb}");
+    let attr_before_rb = find_file(&model_files, "app/models/attr_before_model.rb");
+    assert!(attr_before_rb.contains("private :token\n"), "[CR#17] emitted AttrBeforeModel must mark token private:\n{attr_before_rb}");
+    assert!(attr_before_rb.contains("private :token="), "[CR#17] emitted AttrBeforeModel must mark token= private:\n{attr_before_rb}");
 }

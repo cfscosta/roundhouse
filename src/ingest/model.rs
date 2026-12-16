@@ -2214,6 +2214,11 @@ struct ConstTaint {
     /// define. A call on one, or a variable holding one, is not a change
     /// to a constant (`Gadget.count`); see [`ConstTaint::names_boot_namespace`].
     boot_namespaces: Option<crate::det::HashSet<String>>,
+    /// True during single-owner [`ConstTaint::scan_with_proven_reads`]: bare
+    /// `NAME = …` inside a nested `class`/`module` defines on that nested owner,
+    /// not the outer owner being collected.
+    ignore_nested_writes: bool,
+    nested_scope_depth: usize,
 }
 
 /// Calls on an owner that can write or remove its constants, run code in
@@ -2357,6 +2362,8 @@ impl ConstTaint {
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            ignore_nested_writes: true,
+            nested_scope_depth: 0,
         };
         for stmt in stmts {
             ruby_prism::Visit::visit(&mut scan, stmt);
@@ -2387,6 +2394,8 @@ impl ConstTaint {
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            ignore_nested_writes: false,
+            nested_scope_depth: 0,
         };
         ruby_prism::Visit::visit(&mut scan, root);
         let ConstTaint { mut tainted, aliases, snapshot_aliases, reflected, named_writes, .. } = scan;
@@ -2417,6 +2426,8 @@ impl ConstTaint {
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: Some(namespaces),
+            ignore_nested_writes: false,
+            nested_scope_depth: 0,
         };
         ruby_prism::Visit::visit(&mut scan, root);
         let ConstTaint { mut tainted, aliases, named_writes, .. } = scan;
@@ -2487,7 +2498,31 @@ impl ConstTaint {
 }
 
 impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        if self.ignore_nested_writes {
+            self.nested_scope_depth += 1;
+            ruby_prism::visit_class_node(self, node);
+            self.nested_scope_depth -= 1;
+        } else {
+            ruby_prism::visit_class_node(self, node);
+        }
+    }
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        if self.ignore_nested_writes {
+            self.nested_scope_depth += 1;
+            ruby_prism::visit_module_node(self, node);
+            self.nested_scope_depth -= 1;
+        } else {
+            ruby_prism::visit_module_node(self, node);
+        }
+    }
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+        if self.ignore_nested_writes && self.nested_scope_depth > 0 {
+            let value = make_shareable_value(&node.value()).unwrap_or_else(|| node.value());
+            self.escape(&value);
+            ruby_prism::visit_constant_write_node(self, node);
+            return;
+        }
         let name = constant_id_str(&node.name()).to_string();
         if self.top_level.contains(&node.location().start_offset()) {
             // `NAME = Ractor.make_shareable(value)` is `value`, frozen: it aliases what `value` reads, not `Ractor`.
@@ -2750,6 +2785,10 @@ pub(super) struct ClassConsts {
     /// body, so macros that resolve a constant name check declaration order
     /// rather than reading an assignment that runs later in the body.
     local_written_at: crate::det::HashMap<String, usize>,
+    /// Scalar values inherited from enclosing scopes for bare constant names
+    /// that this class body also writes locally — used by [`Self::scalar_at`]
+    /// when a declaration runs above the class's own later write.
+    enclosing_scalars: crate::det::HashMap<String, Literal>,
 }
 
 /// The operators [`ClassConsts::int_expr`] folds.
@@ -3071,6 +3110,13 @@ impl ClassConsts {
         }
         let own = owners.first().map(String::as_str);
         for key in reads.0 {
+            if self.local_written_at.contains_key(&key) && !key.contains("::") && owners.len() > 1 {
+                if let Some((_, member, table)) = constants.owner_constant(&key, &owners[1..])
+                    && let Some(value) = table.scalars.get(&member)
+                {
+                    self.enclosing_scalars.insert(key.clone(), value.clone());
+                }
+            }
             if self.scalars.contains_key(&key)
                 || self.lists.contains_key(&key)
                 || self.hash_keys.contains_key(&key)
@@ -3298,12 +3344,26 @@ impl ClassConsts {
         self
     }
 
-    /// Like [`Self::scalar`], but refuses any constant whose local assignment
-    /// in this class body appears after `before_offset` (so `has_many NAME`
-    /// above `NAME = :spares` does not resolve from the later write).
+    /// Like [`Self::scalar`], but when a constant's local assignment in this
+    /// class body appears after `before_offset` (`has_many NAME` above
+    /// `NAME = :spares`), falls back to any enclosing lexical binding instead
+    /// of reading the later local write.
     fn scalar_at(&self, node: &Node<'_>, before_offset: usize) -> Option<Literal> {
         if self.deferred {
             return self.scalar(node);
+        }
+        if let Some(call) = node.as_call_node()
+            && constant_id_str(&call.name()) == "freeze"
+            && call.arguments().is_none()
+        {
+            return self.scalar_at(&call.receiver()?, before_offset);
+        }
+        if let Some(cr) = node.as_constant_read_node() {
+            let name = constant_id_str(&cr.name());
+            if self.local_written_at.get(name).is_some_and(|&at| at > before_offset) {
+                return self.enclosing_scalars.get(name).cloned();
+            }
+            return self.scalars.get(name).cloned();
         }
         struct Later<'a> {
             written_at: &'a crate::det::HashMap<String, usize>,

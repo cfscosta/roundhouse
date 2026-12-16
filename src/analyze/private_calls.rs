@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::det::HashMap;
 
 use crate::App;
@@ -9,7 +11,7 @@ use crate::ty::Ty;
 
 struct Owners<'a> {
     parents: HashMap<&'a ClassId, &'a ClassId>,
-    defined: HashMap<(&'a ClassId, bool, &'a str), MethodVisibility>,
+    defined: HashMap<(&'a ClassId, bool, Cow<'a, str>), MethodVisibility>,
 }
 
 impl<'a> Owners<'a> {
@@ -18,11 +20,11 @@ impl<'a> Owners<'a> {
         for model in &app.models {
             // Walk model.body in source order so a marker (`private :foo`)
             // changes visibility for earlier/synthesized/inherited methods,
-            // while a later `def foo` replaces it with its own visibility.
+            // while a later `def foo` or `attr_*` replaces it with its own visibility.
             for item in &model.body {
                 match item {
                     crate::dialect::ModelBodyItem::Method { method, .. } => {
-                        let key = (&model.name, method.receiver == MethodReceiver::Class, method.name.as_str());
+                        let key = (&model.name, method.receiver == MethodReceiver::Class, Cow::Borrowed(method.name.as_str()));
                         out.defined.insert(key, method.visibility);
                     }
                     crate::dialect::ModelBodyItem::Unknown { expr, .. }
@@ -41,8 +43,13 @@ impl<'a> Owners<'a> {
                                     ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
                                     _ => continue,
                                 };
-                                out.defined.insert((&model.name, class_side, name), visibility);
+                                out.defined.insert((&model.name, class_side, Cow::Borrowed(name)), visibility);
                             }
+                        }
+                    }
+                    crate::dialect::ModelBodyItem::Unknown { .. } => {
+                        for name in crate::lower::model_to_library::body_item_accessor_methods(model, item) {
+                            out.defined.insert((&model.name, false, Cow::Owned(name)), MethodVisibility::Public);
                         }
                     }
                     _ => {}
@@ -52,7 +59,7 @@ impl<'a> Owners<'a> {
         for lc in &app.library_classes {
             // Not a module's instance side: whether an includer's call reaches it depends on the includer.
             for m in lc.methods.iter().filter(|m| !lc.is_module || m.receiver == MethodReceiver::Class) {
-                let key = (&lc.name, m.receiver == MethodReceiver::Class, m.name.as_str());
+                let key = (&lc.name, m.receiver == MethodReceiver::Class, Cow::Borrowed(m.name.as_str()));
                 // Not the first definition: Ruby keeps the later one, visibility included.
                 out.defined.insert(key, m.visibility);
             }
@@ -71,7 +78,7 @@ impl<'a> Owners<'a> {
                                 ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
                                 _ => continue,
                             };
-                            out.defined.insert((&lc.name, class_side, name), visibility);
+                            out.defined.insert((&lc.name, class_side, Cow::Borrowed(name)), visibility);
                         }
                     }
                 }
@@ -94,7 +101,7 @@ impl<'a> Owners<'a> {
         let mut cur = Some(class);
         for _ in 0..32 {
             let Some(id) = cur else { return false };
-            if let Some(visibility) = self.defined.get(&(id, class_side, name)) {
+            if let Some(visibility) = self.defined.get(&(id, class_side, Cow::Borrowed(name))) {
                 return *visibility == MethodVisibility::Private;
             }
             cur = self.parents.get(id).copied();
