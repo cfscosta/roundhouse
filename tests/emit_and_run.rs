@@ -99,6 +99,8 @@ mod time_zone_tzinfo;
 
 #[path = "support/singleton_url_options_app.rs"]
 mod singleton_url_options_app;
+#[path = "emit_and_run/slot_macro_constructor.rs"]
+mod slot_macro_constructor;
 #[path = "emit_and_run/singleton_url_options.rs"]
 mod singleton_url_options;
 #[path = "support/layout_controller_name_app.rs"]

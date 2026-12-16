@@ -211,6 +211,7 @@ fn shadows_supplied_initialize(app: &App) -> HashSet<ClassId> {
         if !defs.is_empty()
             && defs.iter().all(|m| plain(name, m))
             && !parts.iter().any(|class| class.unknown_calls.iter().any(prepends))
+            && !parts.iter().any(|class| may_define_initialize(class.methods.iter()))
             && !prepended_elsewhere(name)
         {
             out.insert((*name).clone());
@@ -238,6 +239,7 @@ fn shadows_supplied_initialize(app: &App) -> HashSet<ClassId> {
             && parts.iter().all(|class| class.parent.as_ref().is_none_or(|parent| out.contains(parent)))
             && parts.iter().any(|class| class.parent.is_some())
             && !parts.iter().any(|class| class.includes.iter().any(&brings_initialize) || class.unknown_calls.iter().any(prepends))
+            && !parts.iter().any(|class| may_define_initialize(class.methods.iter()))
             && !prepended_elsewhere(name)
     };
     loop {
@@ -257,7 +259,12 @@ fn shadows_supplied_initialize(app: &App) -> HashSet<ClassId> {
         let prepended = model.body.iter().any(|item| {
             matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. } if prepends(expr))
         });
-        if !defs.is_empty() && defs.iter().all(|m| plain(&model.name, m)) && !prepended && !prepended_elsewhere(&model.name) {
+        if !defs.is_empty()
+            && defs.iter().all(|m| plain(&model.name, m))
+            && !prepended
+            && !may_define_initialize(model.methods())
+            && !prepended_elsewhere(&model.name)
+        {
             out.insert(model.name.clone());
         }
     }
@@ -314,6 +321,81 @@ const MIXINS_WITHOUT_CONSTRUCTOR_HOOK: &[(&str, bool)] = &[
     ("Sidekiq::Worker", false),
     ("Enumerable", false),
     ("Comparable", false),
+    // Included by view_component 4's `ViewComponent::Base`: each defines `html_escape` and its aliases only (Ruby 4.0.9, Rails 8.1).
+    ("ERB::Escape", false),
+    ("ActiveSupport::CoreExt::ERBUtil", false),
+];
+
+/// Not exempt like other instance-method `define_method`s: one named `initialize` replaces the owner's own `def initialize`.
+fn may_define_initialize<'m>(mut methods: impl Iterator<Item = &'m MethodDef>) -> bool {
+    fn names_initialize(expr: &Expr, method: &MethodDef) -> bool {
+        if let ExprNode::Send { recv, method: called, args, .. } = &*expr.node
+            && called.as_str() == "define_method"
+            && recv.as_ref().is_none_or(|recv| matches!(&*recv.node, ExprNode::SelfRef))
+            && args.first().is_none_or(|arg| may_name_initialize(arg, method, 0))
+        {
+            return true;
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |child| found = found || names_initialize(child, method));
+        found
+    }
+    methods.any(|method| method.receiver == MethodReceiver::Class && names_initialize(&method.body, method))
+}
+
+/// Not every computed name is unknown: text `initialize` cannot hold (`:"with_#{slot}"`) rules it out.
+fn may_name_initialize(name: &Expr, method: &MethodDef, depth: u8) -> bool {
+    // A block parameter by the same name binds whatever the block is handed, so it counts as unknown.
+    fn assigned<'e>(expr: &'e Expr, local: &Symbol, out: &mut Vec<&'e Expr>, bound: &mut bool) {
+        match &*expr.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } if name == local => out.push(value),
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. }
+                if params.contains(local)
+                    || rest_param.as_ref() == Some(local)
+                    || extra_params.iter().any(|param| &param.name == local)
+                    || block_param.as_ref() == Some(local)
+                    || block_locals.contains(local) =>
+            {
+                *bound = true
+            }
+            _ => {}
+        }
+        expr.node.for_each_child(&mut |child| assigned(child, local, out, bound));
+    }
+    const INITIALIZE: &str = "initialize";
+    if depth > 4 {
+        return true;
+    }
+    if let Some(literal) = literal_method_name(name) {
+        return literal == INITIALIZE;
+    }
+    match &*name.node {
+        ExprNode::StringInterp { parts } => parts.iter().all(|part| match part {
+            crate::expr::InterpPart::Text { value } => INITIALIZE.contains(value.as_str()),
+            crate::expr::InterpPart::Expr { .. } => true,
+        }),
+        ExprNode::Send { recv: Some(recv), method: conversion, args, block: None, .. }
+            if args.is_empty() && matches!(conversion.as_str(), "to_sym" | "intern" | "to_s") =>
+        {
+            may_name_initialize(recv, method, depth + 1)
+        }
+        ExprNode::Var { name: local, .. } => {
+            // Not a parameter's: the caller hands it in, so it may be anything.
+            if method.params.iter().any(|param| &param.name == local) {
+                return true;
+            }
+            let (mut values, mut bound) = (Vec::new(), false);
+            assigned(&method.body, local, &mut values, &mut bound);
+            bound || values.is_empty() || values.iter().any(|value| may_name_initialize(value, method, depth + 1))
+        }
+        _ => true,
+    }
+}
+
+/// Core iterators that yield without rebinding `self`, so a bare `define_method` in their block still lands on the class.
+const KEEPS_SELF: &[&str] = &[
+    "each", "each_with_object", "each_with_index", "each_pair", "each_key", "each_value", "map", "flat_map",
+    "filter_map", "select", "reject", "times", "tap",
 ];
 
 /// Core and standard-library modules verified not to replace `Klass.new`
@@ -499,6 +581,7 @@ fn resolve_mutating_hook_modules(
                     &context,
                     method.receiver == MethodReceiver::Class,
                     Some(callback_receiver),
+                    false,
                 );
                 if scan.owner_mutated {
                     modules_with_mutating_hooks.insert(class.name.clone());
@@ -526,8 +609,9 @@ fn collect_app_lookup_mutations(
     let mut scan_mutations = |expr: &Expr,
                               owner: Option<&ClassId>,
                               class_receiver: bool,
-                              callback_receiver: Option<&Symbol>| {
-        let scan = scan_constructor_mutations(expr, context, class_receiver, callback_receiver);
+                              callback_receiver: Option<&Symbol>,
+                              self_is_class: bool| {
+        let scan = scan_constructor_mutations(expr, context, class_receiver, callback_receiver, self_is_class);
         findings
             .explicit_mutation_targets
             .extend(scan.explicit_targets);
@@ -548,7 +632,7 @@ fn collect_app_lookup_mutations(
             if forwardable_extend(expr, context.known_modules) {
                 continue;
             }
-            scan_mutations(expr, Some(&class.name), true, None);
+            scan_mutations(expr, Some(&class.name), true, None, false);
         }
         for method in &class.methods {
             let callback_receiver = matches!(
@@ -557,11 +641,14 @@ fn collect_app_lookup_mutations(
             )
             .then(|| method.params.first().map(|param| &param.name))
             .flatten();
+            // Not a module's: its instance methods become a class's singleton ones when it is extended.
+            let self_is_class = method.receiver == MethodReceiver::Class && !class.is_module;
             scan_mutations(
                 &method.body,
                 Some(&class.name),
                 method.receiver == MethodReceiver::Class,
                 callback_receiver,
+                self_is_class,
             );
             for default in method
                 .params
@@ -573,6 +660,7 @@ fn collect_app_lookup_mutations(
                     Some(&class.name),
                     method.receiver == MethodReceiver::Class,
                     callback_receiver,
+                    false,
                 );
             }
         }
@@ -580,7 +668,7 @@ fn collect_app_lookup_mutations(
     for model in &app.models {
         for item in &model.body {
             if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item {
-                scan_mutations(expr, Some(&model.name), true, None);
+                scan_mutations(expr, Some(&model.name), true, None, false);
             }
         }
         for method in model.methods() {
@@ -589,16 +677,17 @@ fn collect_app_lookup_mutations(
                 Some(&model.name),
                 method.receiver == MethodReceiver::Class,
                 None,
+                method.receiver == MethodReceiver::Class,
             );
             scan_method_defaults(method, &mut scan_mutations, Some(&model.name));
         }
     }
     for test_module in &app.test_modules {
         if let Some(setup) = &test_module.setup {
-            scan_mutations(setup, None, false, None);
+            scan_mutations(setup, None, false, None, false);
         }
         for test in &test_module.tests {
-            scan_mutations(&test.body, None, false, None);
+            scan_mutations(&test.body, None, false, None, false);
         }
         for method in &test_module.helpers {
             scan_mutations(
@@ -606,6 +695,7 @@ fn collect_app_lookup_mutations(
                 None,
                 method.receiver == MethodReceiver::Class,
                 None,
+                false,
             );
             scan_method_defaults(method, &mut scan_mutations, None);
         }
@@ -635,7 +725,7 @@ fn defines_constructor_lookup_callback(name: &str) -> bool {
 
 fn scan_method_defaults(
     method: &MethodDef,
-    scan_mutations: &mut impl FnMut(&Expr, Option<&ClassId>, bool, Option<&Symbol>),
+    scan_mutations: &mut impl FnMut(&Expr, Option<&ClassId>, bool, Option<&Symbol>, bool),
     owner: Option<&ClassId>,
 ) {
     for default in method
@@ -648,6 +738,7 @@ fn scan_method_defaults(
             owner,
             method.receiver == MethodReceiver::Class,
             None,
+            false,
         );
     }
 }
@@ -750,6 +841,7 @@ pub(super) fn scan_constructor_mutations(
     context: &ConstructorMutationContext<'_>,
     owner_is_class_receiver: bool,
     callback_receiver: Option<&Symbol>,
+    self_is_class: bool,
 ) -> ConstructorMutationScan {
     fn receiver_uses_callback(receiver: &Expr, callback_receiver: &Symbol) -> bool {
         match &*receiver.node {
@@ -781,18 +873,27 @@ pub(super) fn scan_constructor_mutations(
         found
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn visit(
         expr: &Expr,
         context: &ConstructorMutationContext<'_>,
         owner_is_class_receiver: bool,
         callback_receiver: Option<&Symbol>,
+        self_is_class: bool,
+        kept_block: bool,
         result: &mut ConstructorMutationScan,
     ) {
+        // Not any block: one its receiver may `instance_exec` (or a lambda run later) can make `self` a singleton class.
+        let self_is_class = self_is_class && (kept_block || !matches!(&*expr.node, ExprNode::Lambda { .. }));
         if let ExprNode::Send {
             recv, method, args, block, ..
         } = &*expr.node
         {
-            let mutates_lookup = !callback_receiver.is_some_and(|callback_receiver| {
+            let defines_instance_method = context.question == Question::New
+                && self_is_class
+                && method.as_str() == "define_method"
+                && recv.as_ref().is_none_or(|recv| matches!(&*recv.node, ExprNode::SelfRef));
+            let mutates_lookup = !defines_instance_method && !callback_receiver.is_some_and(|callback_receiver| {
                 eval_only_registers_filters(
                     recv.as_ref(),
                     method,
@@ -841,6 +942,15 @@ pub(super) fn scan_constructor_mutations(
                     {
                         result.owner_mutated = true;
                     }
+                    // `singleton_class.define_method` / `.class_exec` change the owner's own singleton, where `new` lives.
+                    Some(ExprNode::Send { recv: inner, method: singleton, args: singleton_args, .. })
+                        if owner_is_class_receiver
+                            && singleton.as_str() == "singleton_class"
+                            && singleton_args.is_empty()
+                            && inner.as_ref().is_none_or(|inner| matches!(&*inner.node, ExprNode::SelfRef)) =>
+                    {
+                        result.owner_mutated = true;
+                    }
                     Some(ExprNode::Send { .. })
                         if owner_is_class_receiver && mutates_callback_receiver =>
                     {
@@ -862,12 +972,18 @@ pub(super) fn scan_constructor_mutations(
                 }
             }
         }
+        let kept = match &*expr.node {
+            ExprNode::Send { method, block: Some(block), .. } if KEEPS_SELF.contains(&method.as_str()) => Some(block),
+            _ => None,
+        };
         expr.node.for_each_child(&mut |child| {
             visit(
                 child,
                 context,
                 owner_is_class_receiver,
                 callback_receiver,
+                self_is_class,
+                kept.is_some_and(|block| std::ptr::eq(block, child)),
                 result,
             )
         });
@@ -878,6 +994,8 @@ pub(super) fn scan_constructor_mutations(
         context,
         owner_is_class_receiver,
         callback_receiver,
+        self_is_class,
+        false,
         &mut result,
     );
     result
