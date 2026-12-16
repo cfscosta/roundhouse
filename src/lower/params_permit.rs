@@ -300,12 +300,18 @@ fn is_parameters(ty: Option<&Ty>) -> bool {
 /// params and a Symbol-keyed Hash): which one a read meets is the run time's.
 /// Parameters among other values: only Parameters answer `permit`.
 fn holds_parameters(ty: Option<&Ty>) -> bool {
-    matches!(ty, Some(Ty::Union { variants }) if variants.iter().any(|v| is_parameters(Some(v))))
+    matches!(ty, Some(Ty::Union { variants }) if variants.iter().any(|v| is_parameters(Some(v)) || holds_parameters(Some(v))))
 }
 
 fn may_be_parameters(ty: Option<&Ty>) -> bool {
-    matches!(ty, Some(Ty::Union { variants }) if variants.iter().any(|v| is_parameters(Some(v)))
-        && variants.iter().all(|v| is_parameters(Some(v)) || matches!(v, Ty::Hash { .. } | Ty::Nil)))
+    fn all_hash_or_params(ty: &Ty) -> bool {
+        match ty {
+            Ty::Union { variants } => variants.iter().all(all_hash_or_params),
+            Ty::Hash { .. } | Ty::Nil => true,
+            other => is_parameters(Some(other)),
+        }
+    }
+    holds_parameters(ty) && ty.is_some_and(all_hash_or_params)
 }
 
 /// A request's own params, read through `params` (Warden's strategies' `request.params`), which Rails reads by a
@@ -596,7 +602,14 @@ fn rewrite(expr: &mut Expr, lists: &HelperLists) {
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else { return };
     let nested = is_param_value(r.ty.as_ref());
     let replacement = match (method.as_str(), args.as_slice()) {
-        ("permit!" | "to_unsafe_h" | "to_unsafe_hash", []) if is_non_nil_parameters(r.ty.as_ref()) || is_request_params(r) => Some(r.clone()),
+        ("permit!", []) if is_non_nil_parameters(r.ty.as_ref()) || is_request_params(r) => Some(r.clone()),
+        ("to_unsafe_h" | "to_unsafe_hash", []) if is_non_nil_parameters(r.ty.as_ref()) || is_request_params(r) => {
+            let active_support = Expr::new(
+                expr.span,
+                ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] },
+            );
+            Some(send(expr.span, Some(active_support), "indifferent", vec![r.clone()]))
+        }
         ("permit", keys) if nested && !keys.is_empty() => match filter_names(keys) {
             // The all-Symbol spelling, as main lowers it.
             Some(names) if keys.iter().all(|k| sym_name(k).is_some()) => {
@@ -1160,9 +1173,12 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
     let may_be_sym_key = |k: &Expr| {
         !matches!(
             &*k.node,
-            ExprNode::Lit {
-                value: Literal::Str { .. } | Literal::Int { .. } | Literal::Float { .. } | Literal::Bool { .. } | Literal::Nil
-            }
+            ExprNode::Splat { .. }
+                | ExprNode::ForwardArgs
+                | ExprNode::KeywordSplat { .. }
+                | ExprNode::Lit {
+                    value: Literal::Str { .. } | Literal::Int { .. } | Literal::Float { .. } | Literal::Bool { .. } | Literal::Nil
+                }
         ) && !matches!(k.ty, Some(Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Nil))
     };
     let symbol_read = matches!(method.as_str(), "[]" | "delete")

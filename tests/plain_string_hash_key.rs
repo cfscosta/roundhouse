@@ -366,3 +366,239 @@ puts controller.response_body
         r#"{"raw_label":"hi","has_int_key":false,"has_str_key":true,"from_params":"from_req","from_sym_hash":"sym","degree_enabled":{"editor":true,"reader":false}}"#
     );
 }
+
+#[test]
+fn coderabbit_params_and_opening_order_regressions_run_under_ruby() {
+    let run = emit_and_run::empty_app()
+        .write("config/environments/development.rb", CONFIG)
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "db/schema.rb",
+            "ActiveRecord::Schema.define do\n  create_table \"widgets\" do |t|\n    t.string \"name\"\n  end\nend\n",
+        )
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  post \"/checks\", to: \"checks#create\"\nend\n",
+        )
+        .write(
+            "app/services/param_edge_service.rb",
+            r#"class ParamEdgeService
+  #: (Hash[String, untyped], untyped) -> untyped
+  def self.read_named_params(params, key)
+    params[key]
+  end
+
+  def self.copy_unsafe
+    raw = ActionController::Parameters.new({ "x" => "a", "nested" => { "arr" => [1] } })
+    copy = raw.to_unsafe_hash
+    copy[:x] = "b"
+    copy[:nested][:arr] << 2
+    [raw[:x], copy[:x], raw[:nested][:arr].length, copy[:nested][:arr].length]
+  end
+
+  def self.dynamic_nil_read(flag, key)
+    raw = flag ? ActionController::Parameters.new({ "x" => "a" }) : (flag == false ? nil : "abc")
+    raw[key]
+  end
+
+  def self.dynamic_nil_delete(flag, key)
+    raw = flag ? ActionController::Parameters.new({ "x" => "a" }) : (flag == false ? nil : "abc")
+    raw.delete(key)
+  end
+
+  def self.splat_on_union(flag, keys)
+    raw = flag ? ActionController::Parameters.new({ "x" => "a" }) : "abc"
+    raw[*keys]
+  end
+
+  def self.cond_recv_key(flag)
+    raw = ActionController::Parameters.new({ "x" => "a" })
+    (raw if flag).key?("x")
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/checks_controller.rb",
+            r#"class ChecksController < ApplicationController
+  def create
+    s = params[:str_val]
+    keys = [0, 1]
+    sliced = (params[:use_nil] == "1" ? nil : s)[*keys]
+    render plain: sliced.to_s
+  end
+end
+"#,
+        )
+        .write(
+            "app/services/a_rel_owner.rb",
+            "class RelOwner\n  Options = ::Math\nend\n",
+        )
+        .write(
+            "app/services/rel_owner.rb",
+            "class RelOwner\n  VALUE = Options::PI\nend\n",
+        )
+        .write(
+            "app/services/a_probe_owner.rb",
+            "class ProbeOwner\n  Object = 7\nend\n",
+        )
+        .write(
+            "app/services/probe_owner.rb",
+            "class ProbeOwner\n  VALUE = defined?(::Object) ? Object : nil\nend\n",
+        )
+        .write(
+            "app/services/a_lambda_owner.rb",
+            "class LambdaOwner\n  SEED = 3\nend\n",
+        )
+        .write(
+            "app/services/lambda_owner.rb",
+            "class LambdaOwner\n  @ready = true\n  V1 = (->(x = LATER) { x }).call(1)\n  V2 = (->(x) { SEED + x }).===(2)\nend\n",
+        )
+        .write(
+            "app/services/zz_lambda_owner.rb",
+            "class LambdaOwner\n  LATER = 99\n  READY_AT_LOAD = @ready\nend\n",
+        )
+        .write(
+            "app/services/a_nested_owner.rb",
+            "class NestedOwner\n  X = 9\nend\n",
+        )
+        .write(
+            "app/services/nested_owner.rb",
+            "class NestedOwner\n  class Log\n    def self.val\n      X\n    end\n  end\n  @value = Log.val\n  def self.value = @value\nend\n",
+        )
+        .write(
+            "app/services/a_init_owner.rb",
+            "class InitOwner\n  SEED = 11\nend\n",
+        )
+        .write(
+            "app/services/init_owner.rb",
+            "class InitOwner\n  def self.new(flag)\n    super()\n  end\n  def initialize(x = SEED)\n    @x = x\n  end\n  def x = @x\n  INSTANCE = new(true)\nend\n",
+        )
+        .write(
+            "app/services/a_guard_owner.rb",
+            "class GuardOwner\n  X = 13\nend\n",
+        )
+        .write(
+            "app/services/guard_owner.rb",
+            "class GuardOwner\n  def self.read\n    X\n  end\n  @before = defined?(X) ? read() : 0\n  @after = read()\n  def self.after = @after\nend\n",
+        )
+        .write(
+            "app/services/a_stall_owner.rb",
+            "class StallOwner\n  X = 4\n  def self.enabled? = false\n  @unused = enabled? && Y\nend\n",
+        )
+        .write(
+            "app/services/stall_owner.rb",
+            "class StallOwner\n  @result = X\n  Y = 2\n  def self.result = @result\nend\n",
+        )
+        .write(
+            "app/services/a_ivar_owner.rb",
+            "class IvarOwner\n  @seed = 4\nend\n",
+        )
+        .write(
+            "app/services/ivar_owner.rb",
+            "class IvarOwner\n  VALUE = @seed\nend\n",
+        )
+        .write(
+            "app/services/a_block_owner.rb",
+            "class BlockOwner\n  SEED = 3\nend\n",
+        )
+        .write(
+            "app/services/block_owner.rb",
+            "class BlockOwner\n  @value = [1].map { |x, y = SEED| y }\n  def self.value = @value\nend\n",
+        )
+        .write(
+            "app/services/a_sup_owner.rb",
+            "class SupOwner < String\nend\n",
+        )
+        .write(
+            "app/services/sup_owner.rb",
+            "class SupOwner\n  TAG = :ok\nend\n",
+        )
+        .write(
+            "app/services/a_mode_owner.rb",
+            "class ModeOwner\n  MODE = 1\nend\n",
+        )
+        .write(
+            "app/services/mode_owner.rb",
+            "class ModeOwner\n  MODE = 2\nend\n",
+        )
+        .write(
+            "app/services/a_cb_owner.rb",
+            "class CbOwner\n  SEED = 3\nend\n",
+        )
+        .write(
+            "app/services/cb_owner.rb",
+            "class CbOwner\n  def self.singleton_method_added(name)\n    @seen = SEED if name == :ready\n  end\n  def self.ready\n    true\n  end\n  def self.seen = @seen\nend\n",
+        )
+        .write(
+            "app/services/a_cd_owner.rb",
+            "class CdOwner\n  SEED = 3\nend\n",
+        )
+        .write(
+            "app/services/cd_owner.rb",
+            "class CdOwner\n  def self.const_defined?(name)\n    SEED > 0\n  end\n  @val = const_defined?(:X) ? 1 : 0\n  def self.val = @val\nend\n",
+        )
+        .write(
+            "app/services/kw_owner.rb",
+            "class KwOwner\n  def self.ready = true\n  def self.build(x = SEED)\n    x\n  end\n  GOT = build(**{ key: 1 })\nend\n",
+        )
+        .write(
+            "app/services/zz_kw_owner.rb",
+            "class KwOwner\n  SEED = 99\n  READY_AT_LOAD = respond_to?(:ready)\nend\n",
+        )
+        .run_ruby(
+            r#"
+require_relative "app/controllers/checks_controller"
+
+# Part A regressions
+raise "named params local broken" unless ParamEdgeService.read_named_params({ "x" => 1, x: 2 }, :x) == 2
+raise "to_unsafe_hash aliased" unless ParamEdgeService.copy_unsafe == ["a", "b", 1, 2]
+raise "splat on union broken" unless ParamEdgeService.splat_on_union(false, [0, 1]) == "a"
+raise "cond recv key? broken" unless ParamEdgeService.cond_recv_key(true) == true
+
+nil_read_raised = false
+begin
+  ParamEdgeService.dynamic_nil_read(false, :x)
+rescue NoMethodError
+  nil_read_raised = true
+end
+raise "nil dynamic read should raise" unless nil_read_raised
+
+nil_del_raised = false
+begin
+  ParamEdgeService.dynamic_nil_delete(false, :x)
+rescue NoMethodError
+  nil_del_raised = true
+end
+raise "nil dynamic delete should raise" unless nil_del_raised
+
+ctrl = ChecksController.new
+ctrl.params = { "str_val" => "abc" }
+ctrl.create
+raise "controller splat index broken: #{ctrl.response_body.inspect}" unless ctrl.response_body == "a"
+
+# Part B regressions
+raise "rel path broken" unless RelOwner::VALUE == ::Math::PI
+raise "probe root vs lexical broken" unless ProbeOwner::VALUE == 7
+raise "lambda defaults / === broken" unless LambdaOwner::V1 == 1 && LambdaOwner::V2 == 5 && LambdaOwner::READY_AT_LOAD == true
+raise "nested class load call broken" unless NestedOwner.value == 9
+raise "init super() forwarding broken" unless InitOwner::INSTANCE.x == 11
+raise "guard revisit broken" unless GuardOwner.after == 13
+raise "stall fallback broken" unless StallOwner.result == 4
+raise "class ivar order broken" unless IvarOwner::VALUE == 4
+raise "block default broken" unless BlockOwner.value == [3]
+raise "superclass opening order broken" unless SupOwner.superclass == String && SupOwner::TAG == :ok
+raise "same const write order broken" unless ModeOwner::MODE == 2
+raise "callback dep broken" unless CbOwner.seen == 3
+raise "overridden const_defined? broken" unless CdOwner.val == 1
+raise "nonempty kw splat positional broken" unless KwOwner::GOT == { key: 1 } && KwOwner::READY_AT_LOAD == true
+
+puts "ALL_2645_REGRESSIONS_OK"
+"#,
+        );
+    run.assert_passes();
+    assert_eq!(run.stdout, "ALL_2645_REGRESSIONS_OK\n", "stderr:\n{}", run.stderr);
+}

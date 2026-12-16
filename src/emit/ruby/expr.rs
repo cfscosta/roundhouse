@@ -1344,10 +1344,6 @@ fn is_indifferent_params(recv: &Expr) -> bool {
             Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
             other => is_param_ty(other),
         },
-        ExprNode::Var { name, .. } if name.as_str() == "params" => match ty {
-            Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
-            other => is_param_ty(other),
-        },
         // Unlowered controller `params` call (e.g. Futamura specialization) is
         // Rails' native ActionController::Parameters and keeps symbol keys.
         ExprNode::Send { recv: None, method, args, block: None, .. }
@@ -1410,7 +1406,7 @@ fn coerce_str_sym_key(key: &Expr) -> String {
 /// normalized here at the single emit chokepoint (covering the dynamic
 /// `h[x]` → `h[x.to_s]` case a literal-only pre-pass could not).
 fn emit_str_hash_access(recv: &Expr, method: &str, args: &[Expr]) -> Option<String> {
-    let recv_s = emit_expr(recv);
+    let recv_s = emit_postfix_recv(recv);
     let indifferent = is_indifferent_params(recv);
     let param_value = matches!(
         recv.ty.as_ref().map(Ty::peel_nilable),
@@ -1419,6 +1415,9 @@ fn emit_str_hash_access(recv: &Expr, method: &str, args: &[Expr]) -> Option<Stri
     match method {
         "[]" if args.len() == 1 => {
             let key = &args[0];
+            if matches!(&*key.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs) {
+                return Some(format!("{recv_s}[{}]", emit_arg(key)));
+            }
             let string_key = matches!(&*key.node,
                 ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } })
                 || key.ty.as_ref().is_some_and(Ty::is_stringish);
@@ -1429,11 +1428,14 @@ fn emit_str_hash_access(recv: &Expr, method: &str, args: &[Expr]) -> Option<Stri
             };
             Some(format!("{recv_s}[{key_s}]"))
         }
-        "[]=" if args.len() == 2 => Some(format!(
-            "{recv_s}[{}] = {}",
-            coerce_str_key(&args[0], indifferent),
-            emit_arg(&args[1])
-        )),
+        "[]=" if args.len() == 2 => {
+            let key_s = if matches!(&*args[0].node, ExprNode::Splat { .. } | ExprNode::ForwardArgs) {
+                emit_arg(&args[0])
+            } else {
+                coerce_str_key(&args[0], indifferent)
+            };
+            Some(format!("{recv_s}[{key_s}] = {}", emit_arg(&args[1])))
+        }
         "fetch" | "key?" | "has_key?" | "include?" | "delete" if !args.is_empty() => {
             let first = if matches!(&*args[0].node, ExprNode::Splat { .. }) {
                 emit_arg(&args[0])
