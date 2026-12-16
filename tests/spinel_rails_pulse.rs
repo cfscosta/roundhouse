@@ -113,3 +113,113 @@ fn ruby_target_loads_rails_pulse_when_referenced_and_skips_it_otherwise() {
         "expected unused app not to require rails_pulse:\n{facades_unused}"
     );
 }
+
+#[test]
+fn sql_redactor_redacts_double_quoted_values_and_sender_splits_oversized_batches() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+module Rails
+  def self.env
+    "test"
+  end
+end
+module RequestHooks
+  class Hook; end
+  def self.register(*); end
+end
+require_relative "runtime/gems/rails_pulse/rails_pulse"
+
+# 1. ActiveRecord double-quoted identifiers stay preserved; SQLite DQS values are redacted.
+cases = [
+  [
+    'SELECT "users".* FROM "users" WHERE "users"."email" = \'alice@example.com\' LIMIT 1',
+    'SELECT "users".* FROM "users" WHERE "users"."email" = ? LIMIT ?',
+  ],
+  [
+    'SELECT * FROM users WHERE email = "secret"',
+    'SELECT * FROM users WHERE email = ?',
+  ],
+  [
+    'SELECT * FROM "users" WHERE "users"."email" = "alice@example.com"',
+    'SELECT * FROM "users" WHERE "users"."email" = ?',
+  ],
+  [
+    'SELECT * FROM "users" WHERE "email" = "secret" AND "age" > 18',
+    'SELECT * FROM "users" WHERE "email" = ? AND "age" > ?',
+  ],
+  [
+    'INSERT INTO "users" ("email", "name") VALUES ("alice", "bob")',
+    'INSERT INTO "users" ("email", "name") VALUES (?, ?)',
+  ],
+  [
+    'INSERT INTO "main"."users" ("email") VALUES ("alice")',
+    'INSERT INTO "main"."users" ("email") VALUES (?)',
+  ],
+  [
+    'UPDATE "users" SET "email" = "alice@example.com", "name" = "Alice" WHERE "id" = 1',
+    'UPDATE "users" SET "email" = ?, "name" = ? WHERE "id" = ?',
+  ],
+  [
+    'SELECT * FROM "users" WHERE "role" IN ("admin", "staff")',
+    'SELECT * FROM "users" WHERE "role" IN (?, ?)',
+  ],
+  [
+    'SELECT "secret_val" FROM "users"',
+    'SELECT ? FROM "users"',
+  ],
+  [
+    'SELECT * FROM "posts" INNER JOIN "users" ON "users"."id" = "posts"."user_id" ORDER BY "posts"."created_at" DESC',
+    'SELECT * FROM "posts" INNER JOIN "users" ON "users"."id" = "posts"."user_id" ORDER BY "posts"."created_at" DESC',
+  ],
+]
+cases.each do |input, expected|
+  got = RailsPulse::SqlRedactor.redact(input)
+  raise "redact mismatch for #{input.inspect}:\n  got:      #{got.inspect}\n  expected: #{expected.inspect}" unless got == expected
+end
+
+# 2. Collector body limit constant and Sender batch splitting + single-item oversize isolation.
+raise "expected 8 MiB limit" unless RailsPulse::Remote::MAX_INFLATED_BATCH_BYTES == 8 * 1024 * 1024
+
+require "json"
+sent_envelopes = []
+fake_client = Object.new
+fake_client.define_singleton_method(:post) do |gz_body|
+  inflated = Zlib.gunzip(gz_body)
+  sent_envelopes << inflated
+  RailsPulse::Remote::PostResult.new(202, "", 0.0, "")
+end
+
+limit = 700
+sender = RailsPulse::Remote::Sender.new(limit)
+sender.instance_variable_set(:@client, fake_client)
+
+small1 = "{\"type\":\"request\",\"id\":1,\"pad\":\"#{"a" * 180}\"}"
+small2 = "{\"type\":\"request\",\"id\":2,\"pad\":\"#{"b" * 180}\"}"
+small3 = "{\"type\":\"request\",\"id\":3,\"pad\":\"#{"c" * 180}\"}"
+huge   = "{\"type\":\"request\",\"id\":99,\"pad\":\"#{"x" * 700}\"}"
+
+accepted = sender.deliver([small1, huge, small2, small3])
+raise "expected 2 split batches accepted, got #{accepted} (#{sent_envelopes.length} sent)" unless accepted == 2 && sent_envelopes.length == 2
+sent_envelopes.each_with_index do |raw, idx|
+  raise "batch #{idx} exceeded limit: #{raw.bytesize} > #{limit}" if raw.bytesize > limit
+end
+parsed_ids = sent_envelopes.flat_map { |raw| JSON.parse(raw)["items"].map { |it| it["id"] } }
+raise "expected neighboring items [1, 2, 3] delivered intact, got #{parsed_ids.inspect}" unless parsed_ids == [1, 2, 3]
+since, total = sender.take_dropped_sample
+raise "expected exactly 1 dropped oversized item, got since=#{since} total=#{total}" unless since == 1 && total == 1
+
+puts "ALL OK"
+"##;
+    let out = std::process::Command::new("ruby")
+        .arg("-e")
+        .arg(script)
+        .current_dir(root)
+        .output()
+        .expect("ruby is on PATH");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("ALL OK"),
+        "rails_pulse redactor/batch test failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

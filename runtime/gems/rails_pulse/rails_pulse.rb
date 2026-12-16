@@ -346,11 +346,25 @@ module RailsPulse
 
   # Redacts literal values (quoted strings, hex/blob/dollar-quoted literals,
   # numbers, and SQL comments) before remote export so inlined column values
-  # are never sent to central. Returns "" (serialized as `actual_sql: null`)
-  # if a literal or comment is unterminated and cannot be reliably separated.
+  # are never sent to central. Double-quoted tokens are preserved only when
+  # both shaped like a simple SQL identifier and placed in an unambiguous
+  # identifier position (dot-qualified, table/alias/column keyword context,
+  # INSERT column list, or LHS of a comparison/assignment), so SQLite's
+  # default double-quoted-string (DQS) fallback cannot leak values such as
+  # `WHERE email = "secret"` to central. Returns "" (serialized as
+  # `actual_sql: null`) if a literal or comment is unterminated and cannot
+  # be reliably separated.
   module SqlRedactor
     def self.ident_byte?(b)
       (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 36
+    end
+
+    def self.ident_start_byte?(b)
+      (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+    end
+
+    def self.ws_byte?(b)
+      b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
     end
 
     def self.digit_byte?(b)
@@ -361,6 +375,77 @@ module RailsPulse
       (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
     end
 
+    def self.simple_ident_bytes?(raw, start_i, end_i)
+      inner_start = start_i + 1
+      inner_len = end_i - start_i - 2
+      return false if inner_len < 1 || inner_len > 64
+      return false unless ident_start_byte?(raw.getbyte(inner_start))
+      k = inner_start + 1
+      limit = end_i - 1
+      while k < limit
+        return false unless ident_byte?(raw.getbyte(k))
+        k += 1
+      end
+      true
+    end
+
+    def self.prev_non_ws_byte(out)
+      k = out.bytesize - 1
+      k -= 1 while k >= 0 && ws_byte?(out.getbyte(k))
+      k >= 0 ? out.getbyte(k) : 0
+    end
+
+    def self.prev_word_upper(out)
+      k = out.bytesize - 1
+      k -= 1 while k >= 0 && ws_byte?(out.getbyte(k))
+      return "" if k < 0 || !ident_byte?(out.getbyte(k))
+      end_k = k + 1
+      k -= 1 while k >= 0 && ident_byte?(out.getbyte(k))
+      out.byteslice(k + 1, end_k - (k + 1)).to_s.upcase
+    end
+
+    def self.next_non_ws_byte(raw, pos, n)
+      k = pos
+      k += 1 while k < n && ws_byte?(raw.getbyte(k))
+      k < n ? raw.getbyte(k) : 0
+    end
+
+    def self.next_word_upper(raw, pos, n)
+      k = pos
+      k += 1 while k < n && ws_byte?(raw.getbyte(k))
+      return "" if k >= n || !ident_start_byte?(raw.getbyte(k))
+      start_k = k
+      k += 1 while k < n && ident_byte?(raw.getbyte(k))
+      raw.byteslice(start_k, k - start_k).to_s.upcase
+    end
+
+    def self.preserve_double_quoted_ident?(raw, start_i, end_i, n, out, in_insert_cols)
+      return false unless simple_ident_bytes?(raw, start_i, end_i)
+      pb = prev_non_ws_byte(out)
+      nb = next_non_ws_byte(raw, end_i, n)
+      # Dot-qualified (`"table"."col"`, `"schema"."table"`) is never a SQLite DQS literal.
+      return true if pb == 0x2E || nb == 0x2E
+      return true if in_insert_cols
+      pw = prev_word_upper(out)
+      if pw == "FROM" || pw == "JOIN" || pw == "INTO" || pw == "UPDATE" ||
+         pw == "TABLE" || pw == "INDEX" || pw == "VIEW" || pw == "TRIGGER" ||
+         pw == "AS" || pw == "BY" || pw == "SET" || pw == "PRAGMA" || pw == "DESCRIBE"
+        return true
+      end
+      # Value-operator or value-keyword immediately before means RHS value position: redact.
+      return false if pb == 0x3D || pb == 0x21 || pb == 0x3C || pb == 0x3E ||
+                      pb == 0x2B || pb == 0x2D || pb == 0x2A || pb == 0x2F || pb == 0x7C
+      return false if pw == "LIKE" || pw == "ILIKE" || pw == "GLOB" || pw == "MATCH" ||
+                      pw == "REGEXP" || pw == "IS" || pw == "IN" || pw == "VALUES" ||
+                      pw == "THEN" || pw == "ELSE" || pw == "DEFAULT" || pw == "BETWEEN"
+      # LHS of a comparison/assignment or ORDER BY direction (`WHERE "email" = ?`, `SET "a" = ?`).
+      return true if nb == 0x3D || nb == 0x21 || nb == 0x3C || nb == 0x3E
+      nw = next_word_upper(raw, end_i, n)
+      nw == "IS" || nw == "IN" || nw == "NOT" || nw == "LIKE" || nw == "ILIKE" ||
+        nw == "GLOB" || nw == "MATCH" || nw == "REGEXP" || nw == "BETWEEN" ||
+        nw == "ASC" || nw == "DESC"
+    end
+
     def self.redact(sql)
       return "" if sql.empty?
       raw = sql.dup
@@ -369,6 +454,12 @@ module RailsPulse
       out.force_encoding("ASCII-8BIT")
       i = 0
       n = raw.bytesize
+      # Track `INSERT INTO <table_name> (<col1>, <col2>)` so double-quoted
+      # column names inside the target column list stay preserved while
+      # double-quoted values inside `VALUES (...)` are redacted.
+      after_into = 0
+      in_insert_cols = false
+      insert_cols_depth = 0
       while i < n
         b = raw.getbyte(i)
         # Line comment: -- ... \n
@@ -477,7 +568,8 @@ module RailsPulse
             next
           end
         end
-        # Double-quoted identifier: "..." — preserve identifier name
+        # Double-quoted token: "..." — preserve only unambiguous simple
+        # SQL identifiers so SQLite's DQS fallback cannot leak string values.
         if b == 0x22
           start_i = i
           i += 1
@@ -495,7 +587,16 @@ module RailsPulse
             i += 1
           end
           return "" unless closed
-          out << raw.byteslice(start_i, i - start_i)
+          if preserve_double_quoted_ident?(raw, start_i, i, n, out, in_insert_cols)
+            out << raw.byteslice(start_i, i - start_i)
+          else
+            out << "?"
+          end
+          if after_into == 1
+            after_into = next_non_ws_byte(raw, i, n) == 0x2E ? 1 : 2
+          elsif after_into == 2
+            after_into = 0
+          end
           next
         end
         # Backtick-quoted identifier: `...` — preserve identifier name
@@ -542,6 +643,38 @@ module RailsPulse
           end
           out << "?"
           next
+        end
+        if ident_start_byte?(b)
+          start_i = i
+          i += 1
+          i += 1 while i < n && ident_byte?(raw.getbyte(i))
+          word = raw.byteslice(start_i, i - start_i)
+          out << word
+          up = word.upcase
+          if up == "INTO"
+            after_into = 1
+          elsif after_into == 1
+            after_into = next_non_ws_byte(raw, i, n) == 0x2E ? 1 : 2
+          elsif after_into == 2
+            after_into = 0
+          end
+          next
+        end
+        if b == 0x28
+          if in_insert_cols
+            insert_cols_depth += 1
+          elsif after_into == 2
+            in_insert_cols = true
+            insert_cols_depth = 1
+            after_into = 0
+          end
+        elsif b == 0x29
+          if in_insert_cols
+            insert_cols_depth -= 1
+            in_insert_cols = false if insert_cols_depth <= 0
+          end
+        elsif !ws_byte?(b) && b != 0x2E && after_into == 2
+          after_into = 0
         end
         out << raw.byteslice(i, 1)
         i += 1
@@ -624,6 +757,8 @@ module RailsPulse
 
     MAX_PENDING_BATCHES = 100
     MAX_PENDING_BYTES = 10 * 1024 * 1024
+    # Contract-v1 collector rejects inflated request bodies over 8 MiB (HTTP 413).
+    MAX_INFLATED_BATCH_BYTES = 8 * 1024 * 1024
     MAX_ATTEMPTS = 10
     MAX_SENDS_PER_CALL = 50
     BACKOFF_START = 5.0
@@ -766,8 +901,9 @@ module RailsPulse
     end
 
     class Sender
-      def initialize
+      def initialize(max_inflated_bytes = MAX_INFLATED_BATCH_BYTES)
         @client = Client.new
+        @max_inflated_bytes = max_inflated_bytes
         @lock = Mutex.new
         @pid = Process.pid
         @pending = [PendingBatch.new("", "", 0)]
@@ -785,12 +921,7 @@ module RailsPulse
       def deliver(items_json)
         @lock.synchronize do
           reset_if_forked
-          unless items_json.empty?
-            batch_id = SecureRandom.uuid
-            raw = Remote.build_envelope(batch_id, items_json)
-            gz = Zlib.gzip(raw)
-            hold(PendingBatch.new(batch_id, gz, items_json.length))
-          end
+          enqueue_batches(items_json) unless items_json.empty?
           send_due
         end
       rescue StandardError => e
@@ -823,6 +954,50 @@ module RailsPulse
         @dropped_at_last_take = 0
         @drop_notice_count = 0
         @drop_noticed_at = 0.0
+        nil
+      end
+
+      def enqueue_batches(items_json)
+        empty_items = [""]
+        empty_items.pop
+        overhead = Remote.build_envelope(SecureRandom.uuid, empty_items).bytesize
+        chunk = [""]
+        chunk.pop
+        chunk_bytes = overhead
+        items_json.each do |item|
+          item_bytes = item.bytesize
+          if overhead + item_bytes > @max_inflated_bytes
+            drop(1, "item exceeds collector body limit")
+            next
+          end
+          if !chunk.empty? && chunk_bytes + 1 + item_bytes > @max_inflated_bytes
+            enqueue_chunk(chunk)
+            chunk = [""]
+            chunk.pop
+            chunk_bytes = overhead
+          end
+          chunk.push(item)
+          chunk_bytes += (chunk.length == 1 ? item_bytes : 1 + item_bytes)
+        end
+        enqueue_chunk(chunk) unless chunk.empty?
+        nil
+      end
+
+      def enqueue_chunk(chunk)
+        batch_id = SecureRandom.uuid
+        raw = Remote.build_envelope(batch_id, chunk)
+        if raw.bytesize > @max_inflated_bytes
+          if chunk.length == 1
+            drop(1, "item exceeds collector body limit")
+            return nil
+          end
+          mid = chunk.length / 2
+          enqueue_chunk(chunk[0, mid])
+          enqueue_chunk(chunk[mid, chunk.length - mid])
+          return nil
+        end
+        gz = Zlib.gzip(raw)
+        hold(PendingBatch.new(batch_id, gz, chunk.length))
         nil
       end
 
