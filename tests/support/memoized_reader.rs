@@ -8,7 +8,7 @@
 //! its own name). A reader counts when every definition of its name, in any class, is declared that way or proves
 //! itself by its body. Nothing is inferred over the memo's assignments: with no declaration the link is escaped.
 
-use crate::emit_and_run;
+use super::emit_and_run;
 
 /// The hand-written base, declared.
 pub const DECLARED: &str = "declared";
@@ -26,6 +26,11 @@ pub const SHIPPED_SIG_APP_WINS: &str = "shipped_sig_app_wins";
 pub const SHIPPED_SIG_WRONG_TYPE: &str = "shipped_sig_wrong_type";
 /// The gem ships the declaration; the presenter defines `h` itself and declares nothing.
 pub const SHIPPED_SIG_OVERRIDE: &str = "shipped_sig_override";
+/// The app declares the base's readers, and `def self.h` (the class side) of the presenter, which defines an instance
+/// `h` itself, answering an app object.
+pub const SINGLETON_DECLARED: &str = "singleton_declared";
+/// The same, the class-side declaration shipped by the gem.
+pub const SHIPPED_SIG_SINGLETON: &str = "shipped_sig_singleton";
 /// Declared on the base; the presenter defines `h` itself, answering an app object, and declares nothing.
 pub const OVERRIDE_UNDECLARED: &str = "override_undeclared";
 
@@ -42,10 +47,19 @@ fn sig(namespace: &str, ret: &str) -> String {
     format!("module {namespace}\n  class Base\n    def view_context: () -> {ret}\n    def h: () -> {ret}\n  end\nend\n")
 }
 
+/// The presenter's CLASS-side `h`: not a declaration of the instance `h` it defines.
+const CLASS_SIDE_H: &str = "class UserPresenter\n  def self.h: () -> ActionView::Base\nend\n";
+
 fn source_gem(variant: &str) -> bool {
     matches!(
         variant,
-        SOURCE_GEM | SOURCE_GEM_UNDECLARED | SHIPPED_SIG | SHIPPED_SIG_APP_WINS | SHIPPED_SIG_WRONG_TYPE | SHIPPED_SIG_OVERRIDE
+        SOURCE_GEM
+            | SOURCE_GEM_UNDECLARED
+            | SHIPPED_SIG
+            | SHIPPED_SIG_APP_WINS
+            | SHIPPED_SIG_WRONG_TYPE
+            | SHIPPED_SIG_OVERRIDE
+            | SHIPPED_SIG_SINGLETON
     )
 }
 
@@ -54,6 +68,7 @@ fn shipped_sig(variant: &str) -> Option<String> {
     match variant {
         SHIPPED_SIG | SHIPPED_SIG_APP_WINS | SHIPPED_SIG_OVERRIDE => Some(sig("LulalalaPresenter", "ActionView::Base")),
         SHIPPED_SIG_WRONG_TYPE => Some(sig("LulalalaPresenter", "Linker2")),
+        SHIPPED_SIG_SINGLETON => Some(sig("LulalalaPresenter", "ActionView::Base") + CLASS_SIDE_H),
         _ => None,
     }
 }
@@ -62,6 +77,7 @@ fn shipped_sig(variant: &str) -> Option<String> {
 fn declaration(variant: &str) -> Option<String> {
     match variant {
         DECLARED | OVERRIDE_UNDECLARED => Some(sig("GemPresenter", "ActionView::Base")),
+        SINGLETON_DECLARED => Some(sig("GemPresenter", "ActionView::Base") + CLASS_SIDE_H),
         SOURCE_GEM => Some(sig("LulalalaPresenter", "ActionView::Base")),
         SHIPPED_SIG_APP_WINS => Some(sig("LulalalaPresenter", "Linker2")),
         WRONG_TYPE => Some(sig("GemPresenter", "Linker2")),
@@ -71,7 +87,7 @@ fn declaration(variant: &str) -> Option<String> {
 
 fn presenter(variant: &str) -> String {
     let superclass = if source_gem(variant) { "LulalalaPresenter::Base" } else { "GemPresenter::Base" };
-    let own_reader = if variant == OVERRIDE_UNDECLARED || variant == SHIPPED_SIG_OVERRIDE { "  def h\n    Linker2.new\n  end\n\n" } else { "" };
+    let own_reader = if matches!(variant, OVERRIDE_UNDECLARED | SHIPPED_SIG_OVERRIDE | SINGLETON_DECLARED | SHIPPED_SIG_SINGLETON) { "  def h\n    Linker2.new\n  end\n\n" } else { "" };
     format!(
         "class UserPresenter < {superclass}\n{own_reader}  def link\n    h.link_to(\"<m>\", \"/m\")\n  end\n\n  def shout\n    h.truncate(\"<s>\")\n  end\n\n  def own\n    Linker2.new.link_to(\"<o>\")\n  end\nend\n"
     )
@@ -127,7 +143,7 @@ pub fn expectations(variant: &str) -> (Vec<&'static str>, Vec<&'static str>) {
         // The real helper builds the link; with no mark its markup is shown as text.
         UNDECLARED | SOURCE_GEM_UNDECLARED | WRONG_TYPE | SHIPPED_SIG_APP_WINS | SHIPPED_SIG_WRONG_TYPE => (vec!["g1:&lt;a href=&quot;/m&quot;&gt;"], vec!["g1:<a"]),
         // `Linker2#link_to` answers its label as it is: `<m>` raw would be the leak.
-        OVERRIDE_UNDECLARED | SHIPPED_SIG_OVERRIDE => (vec!["g1:&lt;m&gt;"], vec!["g1:<m>", "g1:<a"]),
+        OVERRIDE_UNDECLARED | SHIPPED_SIG_OVERRIDE | SINGLETON_DECLARED | SHIPPED_SIG_SINGLETON => (vec!["g1:&lt;m&gt;"], vec!["g1:<m>", "g1:<a"]),
         other => panic!("unknown variant {other}"),
     }
 }

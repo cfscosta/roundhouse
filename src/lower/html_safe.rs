@@ -283,8 +283,8 @@ fn readers(app: &App) -> (OwnMethods<'_>, OwnMethods<'_>) {
     for (owner, m) in methods {
         let singleton = m.receiver == crate::dialect::MethodReceiver::Class;
         let into = if singleton { &mut class } else { &mut instance };
-        // The sidecar keys a class's methods without telling an instance method from a singleton one, so only an
-        // instance method's declaration is read.
+        // The sidecar keys a class's methods by name alone: an instance method trusts a declaration only if it was
+        // declared as an instance method (`declares_view_context`), and a class-side one trusts none.
         let declared = !singleton && declares_view_context(app, owner, &m.name);
         into.defs.entry(m.name.as_str()).or_default().push(Def { body: &m.body, bare: m.params.is_empty(), declared });
     }
@@ -364,12 +364,18 @@ fn is_view_context(e: &Expr, own: &OwnMethods, depth: usize) -> bool {
     }
 }
 
-/// Does a `sig/` declare this instance method `-> ActionView::Base`, the view context? A sidecar is the one place an
+/// Does a `sig/` declare this instance method `-> ActionView::Base`, the view context? Only an instance declaration
+/// counts: the signature table keys a class's methods by name alone, so `def self.h` would otherwise vouch for `def h`
+/// (`App::rbs_instance_methods` says which side it was).
+/// A sidecar is the one place an
 /// author can say what a reader answers that its body cannot show, such as a memo (`@v ||= …`), which anything in the
 /// program may set. The app's own and a source gem's are merged into one table (`ingest::app::read_source_gem_sigs`),
 /// the app's winning. It is the author's claim, as an explicit `.html_safe` is.
 fn declares_view_context(app: &App, owner: &crate::ident::ClassId, name: &Symbol) -> bool {
     use crate::ty::Ty;
+    if !app.rbs_instance_methods.get(owner).is_some_and(|names| names.contains(name)) {
+        return false;
+    }
     let Some(Ty::Fn(f)) = app.rbs_signatures.get(owner).and_then(|methods| methods.get(name)) else {
         return false;
     };

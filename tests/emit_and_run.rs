@@ -24195,6 +24195,10 @@ gem_reader!(an_apps_sig_wins_over_a_gems_shipped_sig, memoized_reader::SHIPPED_S
 /// A gem's declaration counts only as `ActionView::Base`, and an undeclared override still fails the name.
 gem_reader!(a_gems_shipped_sig_of_an_app_class_is_not_trusted, memoized_reader::SHIPPED_SIG_WRONG_TYPE);
 gem_reader!(an_undeclared_override_of_a_gems_shipped_reader_is_not_trusted, memoized_reader::SHIPPED_SIG_OVERRIDE);
+/// A `def self.h` declaration is the class's, not the instance `h` the presenter defines: the signature table keys both
+/// by name, and only an instance declaration counts. The app's own `sig/`, and the gem's.
+gem_reader!(a_class_side_declaration_does_not_vouch_for_an_instance_reader, memoized_reader::SINGLETON_DECLARED);
+gem_reader!(a_gems_class_side_declaration_does_not_vouch_for_an_instance_reader, memoized_reader::SHIPPED_SIG_SINGLETON);
 
 #[test]
 #[ignore = "requires the Spinel toolchain"]
