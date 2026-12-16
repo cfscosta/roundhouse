@@ -200,9 +200,16 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "fortnights", "fortnight", "months", "month", "years", "year",
     ];
     let class_side: Vec<(&str, Ty)> = units.iter().map(|u| (*u, duration_ty())).collect();
+    let int_or_float = || Ty::Union { variants: vec![Ty::Int, Ty::Float].into() };
     register_stdlib_class(classes, "ActiveSupport::Duration", &class_side, &[
         ("ago", time_ty()), ("until", time_ty()), ("from_now", time_ty()), ("since", time_ty()),
-        ("to_i", Ty::Int), ("seconds", Ty::Int), ("to_f", Ty::Float), ("to_s", Ty::Str),
+        ("to_i", Ty::Int), ("seconds", int_or_float()), ("value", int_or_float()), ("to_f", Ty::Float), ("to_s", Ty::Str),
+        ("zero?", Ty::Bool), ("positive?", Ty::Bool), ("negative?", Ty::Bool),
+        ("in_milliseconds", int_or_float()), ("in_seconds", int_or_float()),
+        ("in_minutes", Ty::Float), ("in_hours", Ty::Float), ("in_days", Ty::Float),
+        ("in_weeks", Ty::Float), ("in_months", Ty::Float), ("in_years", Ty::Float),
+        ("+", duration_ty()), ("-", duration_ty()), ("*", duration_ty()), ("-@", duration_ty()),
+        ("/", Ty::Untyped),
         ("==", Ty::Bool), ("<", Ty::Bool), ("<=", Ty::Bool), (">", Ty::Bool), (">=", Ty::Bool),
         // Integer `<=>` answers nil for an incomparable operand; Duration
         // forwards there after unwrapping another Duration.
@@ -1515,6 +1522,108 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         // Only argument-free reads are admitted by the body typer.
         ("read", Ty::Str),
     ]);
+    // `Zip` (`rubyzip`): `runtime/spinel/rubyzip.rb` over Zlib on Spinel,
+    // `require "zip"` (the real gem) on the Ruby family.
+    {
+        let yielding = |ret: Ty, yielded: Ty| -> Ty {
+            Ty::Fn(Box::new(crate::ty::FnTy {
+                params: Vec::new().into(),
+                ret: std::sync::Arc::new(ret),
+                block: Some(std::sync::Arc::new(yielded)),
+                effects: Default::default(),
+            }))
+        };
+        let zip_file = Ty::Class { id: ClassId(Symbol::from("Zip::File")), args: vec![].into() };
+        let zip_entry = Ty::Class { id: ClassId(Symbol::from("Zip::Entry")), args: vec![].into() };
+        let zip_in = Ty::Class { id: ClassId(Symbol::from("Zip::EntryInputStream")), args: vec![].into() };
+        let zip_input = Ty::Class { id: ClassId(Symbol::from("Zip::InputStream")), args: vec![].into() };
+        let zip_buf = Ty::Class { id: ClassId(Symbol::from("Zip::BufferIO")), args: vec![].into() };
+        let zip_out = Ty::Class { id: ClassId(Symbol::from("Zip::OutputStream")), args: vec![].into() };
+        let str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+
+        register_stdlib_class(classes, "Zip", &[], &[]);
+        classes.entry(ClassId(Symbol::from("Zip"))).or_default().is_module = true;
+
+        for exc in ["Zip::Error", "Zip::CompressionMethodError", "Zip::EntryNameError"] {
+            register_stdlib_class(classes, exc, &[], &exception_surface);
+            if exc != "Zip::Error" {
+                classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
+                    Some(ClassId(Symbol::from("Zip::Error")));
+            }
+        }
+
+        register_stdlib_class(classes, "Zip::BufferIO", &[
+            ("new", zip_buf.clone()),
+        ], &[
+            ("write", Ty::Int),
+            ("<<", zip_buf.clone()),
+            ("string", Ty::Str),
+            ("bytesize", Ty::Int),
+            ("size", Ty::Int),
+            ("pos", Ty::Int),
+            ("pos=", Ty::Int),
+            ("rewind", Ty::Int),
+            ("eof?", Ty::Bool),
+            ("read", str_or_nil.clone()),
+            ("close", Ty::Nil),
+            ("closed?", Ty::Bool),
+        ]);
+
+        register_stdlib_class(classes, "Zip::EntryInputStream", &[], &[
+            ("read", str_or_nil.clone()),
+            ("eof?", Ty::Bool),
+            ("close", Ty::Nil),
+            ("closed?", Ty::Bool),
+        ]);
+
+        register_stdlib_class(classes, "Zip::InputStream", &[
+            ("new", zip_input.clone()),
+            ("open", yielding(Ty::Untyped, zip_input.clone())),
+            ("open_buffer", yielding(Ty::Untyped, zip_input.clone())),
+        ], &[
+            ("get_next_entry", Ty::Union { variants: vec![zip_entry.clone(), Ty::Nil].into() }),
+            ("read", str_or_nil.clone()),
+            ("eof?", Ty::Bool),
+            ("rewind", Ty::Int),
+            ("close", Ty::Nil),
+            ("closed?", Ty::Bool),
+        ]);
+
+        register_stdlib_class(classes, "Zip::Entry", &[], &[
+            ("name", Ty::Str),
+            ("size", Ty::Int),
+            ("compressed_size", Ty::Int),
+            ("crc", Ty::Int),
+            ("compression_method", Ty::Int),
+            ("ftype", Ty::Sym),
+            ("directory?", Ty::Bool),
+            ("file?", Ty::Bool),
+            ("symlink?", Ty::Bool),
+            ("get_input_stream", yielding(Ty::Untyped, zip_in)),
+        ]);
+
+        register_stdlib_class(classes, "Zip::File", &[
+            ("new", zip_file.clone()),
+            ("open", yielding(Ty::Untyped, zip_file.clone())),
+        ], &[
+            ("entries", Ty::Array { elem: std::sync::Arc::new(zip_entry.clone()) }),
+            ("each", yielding(zip_file, zip_entry.clone())),
+            ("find_entry", Ty::Union { variants: vec![zip_entry, Ty::Nil].into() }),
+            ("read", Ty::Str),
+            ("close", Ty::Nil),
+        ]);
+
+        register_stdlib_class(classes, "Zip::OutputStream", &[
+            ("new", zip_out.clone()),
+            ("open", yielding(Ty::Untyped, zip_out.clone())),
+            ("write_buffer", yielding(zip_buf, zip_out.clone())),
+        ], &[
+            ("put_next_entry", Ty::Nil),
+            ("write", Ty::Int),
+            ("<<", zip_out),
+            ("close", Ty::Nil),
+        ]);
+    }
     // `IO` / `Process` / `Timeout` — Campfire tip names these as Consts
     // in indexed app source (`time_limited_video_previewer`, web-push
     // connection pool, unfurl deadline). They were listed in

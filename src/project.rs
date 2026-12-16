@@ -1496,7 +1496,7 @@ fn report_roda_form_fields(app: &App, target: BuildTarget) {
             return;
         }
         if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
-            && matches!(method.as_str(), "color_field" | "datetime_local_field")
+            && matches!(method.as_str(), "color_field" | "datetime_local_field" | "datetime_field")
             && names_builder(recv, builders)
             && !e.span.is_synthetic()
         {
@@ -3602,10 +3602,15 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
     let carried = crate::gems::native_extension_gem_namespaces(app);
     let unknown: crate::det::HashSet<&str> = census
         .unknown()
-        .filter(|gem| !lock.is_from_git(&gem.name) && !app.extensions.is_rails_dependent(&gem.name))
-        .filter(|gem| !carried.contains(&crate::gems::namespace_of(&gem.name)))
-        .filter(|gem| !app.extension_gems.contains(&gem.name))
         .map(|gem| gem.name.as_str())
+        .chain(
+            lock.direct_and_in_repo_dependencies()
+                .into_iter()
+                .filter(|dep| !lock.is_in_repo(dep) && !lock.is_source(dep) && matches!(crate::gems::fate_of(dep), crate::gems::GemFate::Unknown)),
+        )
+        .filter(|gem| !lock.is_from_git(gem) && !app.extensions.is_rails_dependent(gem))
+        .filter(|gem| !carried.contains(&crate::gems::namespace_of(gem)))
+        .filter(|gem| !app.extension_gems.iter().any(|e| e == *gem))
         .collect();
     if unknown.is_empty() {
         return;
@@ -5401,6 +5406,8 @@ end
 
 module MochaBridge
   CONST_NAME = /\A[A-Z]\w*(::[A-Z]\w*)*\z/
+  # Not CONST_NAME for `raises`: a String it is given may be a message that starts with `::`.
+  CLASS_OPERAND = /\A(::)?[A-Z]\w*(::[A-Z]\w*)*\z/
 
   def self.chain(konst, kind, meth, ops, &blk)
     # A head spelled `Const.reader` (`ActionCable.server`) is the object
@@ -5453,6 +5460,11 @@ module MochaBridge
     # `Mocha::ParameterMatchers::Methods` is where mocha 3 keeps the
     # matcher methods; `Mocha::API` includes it into a test class.
     extend Mocha::ParameterMatchers::Methods unless singleton_class.include?(Mocha::ParameterMatchers::Methods)
+    # The lowering hands a class operand over by its name (`instance_of(Integer)` as "Integer"); mocha's
+    # `instance_of?`/`kind_of?` test needs the class itself.
+    if %w[instance_of kind_of is_a].include?(name.to_s) && arg.is_a?(String) && arg.match?(CLASS_OPERAND) && Object.const_defined?(arg)
+      arg = Object.const_get(arg)
+    end
     arg.nil? ? public_send(name) : public_send(name, arg)
   end
 end
@@ -6122,6 +6134,15 @@ fn ruby_family_runtime_files(
                         # The port at runtime/spinel/concurrent.rb exists for spinel,\n\
                         # which has threads but no gem; this tree has the gem.\n\
                         require \"concurrent\"\n"
+                .to_string();
+        }
+        // `Zip` (`rubyzip`): the gem on the ruby family, the pure-Ruby Zlib
+        // port at `runtime/spinel/rubyzip.rb` on spinel.
+        if path == "runtime/rubyzip.rb" {
+            *content = "# The rubyzip gem's own — see `project::ruby_runtime_files`.\n\
+                        # The port at runtime/spinel/rubyzip.rb exists for spinel;\n\
+                        # this tree loads the real gem.\n\
+                        require \"zip\"\n"
                 .to_string();
         }
     }
@@ -10404,6 +10425,10 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // Ported for spinel (`runtime/ruby/rack_utils.rb`), the gem's own on
         // the ruby family; no strict target loads either.
         | "Rack::Utils" | "Rack::BodyProxy"
+        // `runtime/spinel/rubyzip.rb` on spinel, the rubyzip gem on the ruby family.
+        | "Zip" | "Zip::File" | "Zip::Entry" | "Zip::EntryInputStream" | "Zip::InputStream"
+        | "Zip::BufferIO" | "Zip::OutputStream"
+        | "Zip::Error" | "Zip::CompressionMethodError" | "Zip::EntryNameError"
         // `runtime/ruby/active_support_ext.rb` ships to the ruby family
         // and spinel only.
         | "ActiveSupport::JSON" | "ActiveSupport::Deprecation" | "ActiveSupport::Deprecation::DeprecatedConstantAccessor"
@@ -10497,6 +10522,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "deep_transform_values!"),
     ("ActiveSupport", "deep_transform_keys"),
     ("ActiveSupport", "deep_transform_keys!"),
+    ("ActiveSupport", "hash_extract!"),
     ("ActiveSupport", "deep_walk_shell"),
     ("ActiveSupport", "deep_walk_source"),
     ("ActiveSupport", "deep_walk_children"),
@@ -13187,7 +13213,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 7] = [
+    const TEST_GEMS: [(Marker, &str, &str); 8] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -13210,6 +13236,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
         (Marker::Constant("JWT"), "jwt", "jwt"),
         (Marker::Constant("RestClient"), "rest-client", "rest-client"),
         (Marker::Constant("WebAuthn"), "webauthn", "webauthn"),
+        (Marker::Constant("Zip"), "rubyzip", "zip"),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
@@ -13742,15 +13769,23 @@ fn apply_runtime_gem_wiring(files: &mut Vec<(String, String)>, app: &App) -> Res
     if needed.is_empty() && gated.is_empty() {
         return Ok(());
     }
+    let mut pinned_from_lock = false;
     if let Some((_, gemfile)) = files.iter_mut().find(|(path, _)| path == "Gemfile") {
         for gem in &needed {
-            let declaration = runtime_gem_declaration(app.gem_lock.as_ref(), gem, false)?;
+            let pin = *gem == "rubyzip";
+            let declaration = runtime_gem_declaration(app.gem_lock.as_ref(), gem, pin)?;
             if app.gem_lock.as_ref().is_some_and(|lock| lock.is_from_git(gem)) {
                 ensure_runtime_gem_declaration(gemfile, gem, &declaration);
             } else if !gemfile_declares_outside_test_group(gemfile, gem) {
                 ensure_runtime_gem_declaration(gemfile, gem, &declaration);
+                if pin && app.gem_lock.as_ref().and_then(|lock| lock.version_of(gem)).is_some() {
+                    pinned_from_lock = true;
+                }
             }
         }
+    }
+    if pinned_from_lock {
+        files.retain(|(path, _)| path != "Gemfile.lock");
     }
     for row in gated {
         if !needed.contains(&row.gem.as_str()) {
@@ -13792,6 +13827,10 @@ fn apply_net_smtp_gem(files: &mut Vec<(String, String)>) {
         return;
     }
     let Some((_, gemfile)) = files.iter_mut().find(|(p, _)| p == "Gemfile") else { return };
+    // Not rewritten when the app names net-smtp itself: its version constraint is the app's.
+    if gemfile_declares_outside_test_group(gemfile, "net-smtp") {
+        return;
+    }
     let before = gemfile.clone();
     ensure_runtime_gem_declaration(gemfile, "net-smtp", DECLARATION);
     if *gemfile != before {
@@ -13910,18 +13949,43 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
     for class in app.gem_middlewares.iter().chain(&app.app_outermost_middlewares) {
         owned.extend(ownership.owners(class).into_iter().map(str::to_string));
     }
-    // Not only direct gems: a gem compiled from source no longer requires its own dependencies, so the real ones it names come in here (fugit's raabro and et-orbi).
+    // Not only direct gems: a gem compiled from source — or an in-repo PATH
+    // engine whose code compiles directly into the app tree — no longer loads
+    // its own gemspec, so the real unknown gems it names come in here (fugit's
+    // raabro and et-orbi, or an engine's direct gemspec dependency).
+    // Keep engine dependencies separate from `source_deps`: the eager
+    // bare-name require fallback below applies only to source-gem deps, not
+    // engine deps like `rubyzip` whose entry file (`zip.rb`) differs from the
+    // gem name.
+    let mut seen_source: crate::det::HashSet<&str> = crate::det::HashSet::default();
     let source_deps: Vec<crate::gems::GemEntry> = lock
         .source
         .iter()
         .flat_map(|g| lock.spec_deps.get(g).into_iter().flatten())
-        .filter(|dep| !lock.source.contains(dep) && !census.gems.iter().any(|g| &g.name == *dep))
+        .map(String::as_str)
+        .filter(|dep| !lock.is_in_repo(dep) && !lock.is_source(dep) && !census.gems.iter().any(|g| g.name == *dep))
         .filter(|dep| matches!(crate::gems::fate_of(dep), crate::gems::GemFate::Unknown))
-        .map(|dep| crate::gems::GemEntry { name: dep.clone(), version: lock.version_of(dep).map(str::to_string), fate: crate::gems::GemFate::Unknown })
+        .filter(|dep| seen_source.insert(*dep))
+        .map(|dep| crate::gems::GemEntry { name: dep.to_string(), version: lock.version_of(dep).map(str::to_string), fate: crate::gems::GemFate::Unknown })
+        .collect();
+    let mut seen_engine: crate::det::HashSet<&str> = crate::det::HashSet::default();
+    let engine_deps: Vec<crate::gems::GemEntry> = lock
+        .direct_and_in_repo_dependencies()
+        .into_iter()
+        .filter(|dep| {
+            !lock.is_in_repo(dep)
+                && !lock.is_source(dep)
+                && !census.gems.iter().any(|g| g.name == *dep)
+                && !source_deps.iter().any(|g| g.name == *dep)
+        })
+        .filter(|dep| matches!(crate::gems::fate_of(dep), crate::gems::GemFate::Unknown))
+        .filter(|dep| seen_engine.insert(*dep))
+        .map(|dep| crate::gems::GemEntry { name: dep.to_string(), version: lock.version_of(dep).map(str::to_string), fate: crate::gems::GemFate::Unknown })
         .collect();
     let candidates: Vec<_> = census
         .unknown()
         .chain(source_deps.iter())
+        .chain(engine_deps.iter())
         .filter(|gem| {
             // Fail-closed: a GIT-sourced unknown must not be rewritten as a
             // rubygems.org name/version pin.
@@ -14014,8 +14078,12 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
             "\n# Required by emitted application constants.\n{pinned}\n"
         ));
     }
-    // Not only the gems the app names: a real gem can load a bundled one the app's own Gemfile lists for it (lobsters' rexml for svg-graph).
-    for dep in lock.dependencies.iter().filter(|dep| crate::gems::fate_of(dep) == crate::gems::GemFate::Stdlib) {
+    // Not only the gems the app names: a real gem or in-repo engine can load a bundled one the Gemfile or engine gemspec lists for it (lobsters' rexml for svg-graph).
+    for dep in lock
+        .direct_and_in_repo_dependencies()
+        .into_iter()
+        .filter(|dep| crate::gems::fate_of(dep) == crate::gems::GemFate::Stdlib)
+    {
         if !gemfile.contains(&format!("gem {dep:?}")) {
             gemfile.push_str(&format!("gem {dep:?}\n"));
         }
@@ -16220,11 +16288,12 @@ fn lane_test_class(line: &str) -> Option<String> {
     // The parents `emit::ruby` leaves on a test class: `TestBase` is
     // what `ActiveSupport::TestCase` becomes; the rest are the
     // harness's own subclasses of it (runtime/spinel/test/test_helper.rb).
-    const LANE_PARENTS: [&str; 6] = [
+    const LANE_PARENTS: [&str; 7] = [
         "< TestBase",
         "< ActionDispatch::IntegrationTest",
         "< ActionController::TestCase",
         "< ActionView::TestCase",
+        "< ActiveJob::TestCase",
         "< ActionCable::Channel::TestCase",
         "< ActionCable::Connection::TestCase",
     ];
@@ -17056,6 +17125,19 @@ fn walk_ruby(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_app_s_own_net_smtp_declaration_keeps_its_version() {
+        let mailer = ("app/mailers/notice_mailer.rb".to_string(), "class NoticeMailer < ApplicationMailer\nend\n".to_string());
+        let gemfile = "source \"https://rubygems.org\"\ngem \"rails\"\ngem \"net-smtp\", \"~> 0.5\"\n";
+        let mut files = vec![("Gemfile".to_string(), gemfile.to_string()), ("Gemfile.lock".to_string(), "x".to_string()), mailer.clone()];
+        super::apply_net_smtp_gem(&mut files);
+        assert_eq!(files[0].1, gemfile);
+        assert!(files.iter().any(|(p, _)| p == "Gemfile.lock"));
+        let mut bare = vec![("Gemfile".to_string(), "gem \"rails\"\n".to_string()), mailer];
+        super::apply_net_smtp_gem(&mut bare);
+        assert_eq!(bare[0].1, "gem \"rails\"\ngem \"net-smtp\"\n");
+    }
+
+    #[test]
     fn untype_string_returns_rewrites_only_the_named_single_returns() {
         let methods: crate::det::HashSet<(String, bool, String)> = [
             ("Ui::Button".to_string(), false, "call".to_string()),
@@ -17742,12 +17824,13 @@ mod tests {
     /// and requires it.
     #[test]
     fn a_test_body_naming_a_ruby_family_gem_declares_it() {
-        for (body, gem) in [
-            ("Retryable.retryable(tries: 2) { 1 }", "retryable"),
-            ("JWT.encode({ a: 1 }, \"k\", \"HS256\")", "jwt"),
-            ("RestClient.get(\"http://example.test\")", "rest-client"),
-            ("client = ::RestClient", "rest-client"),
-            ("WebAuthn.generate_user_id", "webauthn"),
+        for (body, gem, entry) in [
+            ("Retryable.retryable(tries: 2) { 1 }", "retryable", "retryable"),
+            ("JWT.encode({ a: 1 }, \"k\", \"HS256\")", "jwt", "jwt"),
+            ("RestClient.get(\"http://example.test\")", "rest-client", "rest-client"),
+            ("client = ::RestClient", "rest-client", "rest-client"),
+            ("WebAuthn.generate_user_id", "webauthn", "webauthn"),
+            ("Zip::File.open(\"a.zip\") { |z| z }", "rubyzip", "zip"),
         ] {
             let mut files = vec![
                 ("test/test_helper.rb".to_string(), "require_relative \"../boot\"\n".to_string()),
@@ -17761,7 +17844,7 @@ mod tests {
             let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
             assert!(gemfile.contains(&format!("{gem:?}")), "{gem}: {gemfile}");
             let helper = &files.iter().find(|(p, _)| p == "test/test_helper.rb").unwrap().1;
-            assert!(helper.contains(&format!("require {gem:?}")), "{gem}: {helper}");
+            assert!(helper.contains(&format!("require {entry:?}")), "{gem}: {helper}");
         }
     }
 
