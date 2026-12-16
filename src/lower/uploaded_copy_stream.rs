@@ -35,6 +35,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     }
     if let ExprNode::Const { path } = &mut *r.node {
         *path = vec![
+            Symbol::from(""),
             Symbol::from("ActionDispatch"),
             Symbol::from("Http"),
             Symbol::from("UploadedFile"),

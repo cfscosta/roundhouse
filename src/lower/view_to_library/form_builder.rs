@@ -2556,86 +2556,120 @@ fn emit_valueless_input_field(
         // as an HTML attribute). `multiple_file_field_include_hidden` defaults to
         // false in Rails 8.1, so only an explicit truthy `include_hidden:` alongside
         // truthy `multiple:` prepends the empty hidden input.
-        let mut include_hidden: Option<Expr> = None;
-        opts.retain(|(k, v)| {
-            let is_include_hidden = match &*k.node {
-                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == "include_hidden",
-                ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == "include_hidden",
+        fn is_key(k: &Expr, target: &str) -> bool {
+            match &*k.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == target,
+                ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == target,
                 _ => false,
-            };
-            if is_include_hidden {
-                include_hidden = Some(v.clone());
-                false
-            } else {
-                true
             }
-        });
-        let is_key = |k: &Expr, target: &str| match &*k.node {
-            ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == target,
-            ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == target,
-            _ => false,
-        };
+        }
+        fn last_opt<'a>(opts: &'a [(Expr, Expr)], key: &str) -> Option<&'a Expr> {
+            opts.iter().rev().find(|(k, _)| is_key(k, key)).map(|(_, v)| v)
+        }
         let is_lit_falsy = |e: &Expr| {
             matches!(&*e.node, ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil })
         };
-        // Evaluate dynamic `multiple:` once so the rendered `multiple` attribute,
-        // the `[]` name suffix, and the companion hidden input all agree.
-        let mult_pos = opts.iter().position(|(k, _)| is_key(k, "multiple"));
-        let mult_cond: Option<Option<Expr>> = match mult_pos {
-            None => None,
-            Some(idx) => {
-                let v = opts[idx].1.clone();
-                if is_lit_falsy(&v) {
-                    None
-                } else if matches!(&*v.node, ExprNode::Lit { .. }) {
-                    Some(None) // statically truthy
-                } else if matches!(&*v.node, ExprNode::Var { .. }) {
-                    Some(Some(v))
-                } else {
-                    let tmp = Symbol::from(format!("__rh_ff_mult_{}", v.span.start));
-                    let var_expr = Expr::new(
-                        Span::synthetic(),
-                        ExprNode::Var { id: VarId(0), name: tmp.clone() },
+        let is_pure_val = |e: &Expr| matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. });
+        let has_dynamic_include_hidden = opts
+            .iter()
+            .any(|(k, v)| is_key(k, "include_hidden") && !is_pure_val(v));
+        let mult_last = last_opt(&opts, "multiple");
+        let has_dynamic_mult = mult_last.is_some_and(|v| !is_pure_val(v));
+        let may_emit_hidden = mult_last.is_some_and(|v| !is_lit_falsy(v))
+            && last_opt(&opts, "include_hidden").is_some_and(|v| !is_lit_falsy(v));
+        let has_dynamic_shared_opt = may_emit_hidden
+            && (last_opt(&opts, "name").is_some_and(|v| !is_pure_val(v))
+                || last_opt(&opts, "disabled").is_some_and(|v| !is_pure_val(v)));
+        let needs_source_order_bind =
+            has_dynamic_include_hidden || has_dynamic_mult || has_dynamic_shared_opt;
+        // Evaluate non-trivial option values once in source order whenever a
+        // consumed (`include_hidden`) or multi-consumer (`multiple`, `name`,
+        // `disabled`) option would otherwise be skipped, reordered, or
+        // evaluated twice.
+        let mut include_hidden: Option<Expr> = None;
+        if needs_source_order_bind {
+            fn rewrite_opt_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
+                super::predicates::rewrite_predicates(
+                    &super::walker::rewrite_helpers_in_expr(e, ctx),
+                    &ctx.nullable_locals,
+                    &ctx.reference_reads,
+                    &ctx.nilable_scalar_reads,
+                )
+            }
+            fn bind_opt_val(
+                e: Expr,
+                out: &mut Vec<Expr>,
+                counter: &mut usize,
+                ctx: &ViewCtx,
+            ) -> Expr {
+                if let ExprNode::Hash { entries, kwargs } = &*e.node {
+                    let new_entries = entries
+                        .iter()
+                        .map(|(k, v)| (k.clone(), bind_opt_val(v.clone(), out, counter, ctx)))
+                        .collect();
+                    return Expr::new(
+                        e.span,
+                        ExprNode::Hash { entries: new_entries, kwargs: *kwargs },
                     );
-                    out.push(Expr::new(
-                        Span::synthetic(),
-                        ExprNode::Assign {
-                            target: LValue::Var { id: VarId(0), name: tmp },
-                            value: v,
-                        },
-                    ));
-                    opts[idx].1 = var_expr.clone();
-                    Some(Some(var_expr))
+                }
+                if matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
+                    return e;
+                }
+                let idx = *counter;
+                *counter += 1;
+                let tmp = Symbol::from(format!("__rh_ff_opt_{}_{idx}", e.span.start));
+                out.push(Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Assign {
+                        target: LValue::Var { id: VarId(0), name: tmp.clone() },
+                        value: rewrite_opt_expr(&e, ctx),
+                    },
+                ));
+                Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: tmp })
+            }
+            let mut counter = 0usize;
+            let mut kept = Vec::with_capacity(opts.len());
+            for (k, v) in opts {
+                if is_key(&k, "include_hidden") {
+                    if may_emit_hidden {
+                        include_hidden = Some(bind_opt_val(v, &mut out, &mut counter, ctx));
+                    } else if !is_pure_val(&v) {
+                        out.push(rewrite_opt_expr(&v, ctx));
+                        include_hidden = Some(Expr::new(
+                            Span::synthetic(),
+                            ExprNode::Lit { value: Literal::Bool { value: false } },
+                        ));
+                    } else {
+                        include_hidden = Some(v);
+                    }
+                } else {
+                    let bound = bind_opt_val(v, &mut out, &mut counter, ctx);
+                    kept.push((k, bound));
                 }
             }
+            opts = kept;
+        } else {
+            opts.retain(|(k, v)| {
+                if is_key(k, "include_hidden") {
+                    include_hidden = Some(v.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let mult_cond: Option<Option<Expr>> = match last_opt(&opts, "multiple") {
+            None => None,
+            Some(v) if is_lit_falsy(v) => None,
+            Some(v) if matches!(&*v.node, ExprNode::Lit { .. }) => Some(None),
+            Some(v) => Some(Some(v.clone())),
         };
         if let Some(mult_dyn) = mult_cond
             && let Some(flag) = include_hidden
             && !is_lit_falsy(&flag)
         {
-            // Bind any dynamic explicit `name:` once so the hidden input and
-            // the file input share the exact same evaluated value.
-            let name_pos = opts.iter().position(|(k, _)| is_key(k, "name"));
-            let name = if let Some(idx) = name_pos {
-                let given = opts[idx].1.clone();
-                if matches!(&*given.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
-                    Some(given)
-                } else {
-                    let tmp = Symbol::from(format!("__rh_ff_name_{}", given.span.start));
-                    let var_expr = Expr::new(
-                        Span::synthetic(),
-                        ExprNode::Var { id: VarId(0), name: tmp.clone() },
-                    );
-                    out.push(Expr::new(
-                        Span::synthetic(),
-                        ExprNode::Assign {
-                            target: LValue::Var { id: VarId(0), name: tmp },
-                            value: given,
-                        },
-                    ));
-                    opts[idx].1 = var_expr.clone();
-                    Some(var_expr)
-                }
+            let name = if let Some(given) = last_opt(&opts, "name") {
+                Some(given.clone())
             } else {
                 let name_id = name_id_attrs_for(binding, field_sym.as_str(), &opts);
                 name_id.find(" name=\"").map(|start| {
@@ -2645,7 +2679,10 @@ fn emit_valueless_input_field(
             };
             if let Some(name) = name {
                 let sym = |s: &str| lit_sym(Symbol::from(s));
-                let mut hidden_opts: Vec<(Expr, Expr)> = opt_value(&opts, "disabled").map(|d| (sym("disabled"), d)).into_iter().collect();
+                let mut hidden_opts: Vec<(Expr, Expr)> = last_opt(&opts, "disabled")
+                    .map(|d| (sym("disabled"), d.clone()))
+                    .into_iter()
+                    .collect();
                 hidden_opts.push((sym("name"), name));
                 hidden_opts.push((sym("type"), lit_str("hidden".to_string())));
                 hidden_opts.push((sym("value"), lit_str(String::new())));

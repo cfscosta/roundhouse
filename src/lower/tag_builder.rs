@@ -739,47 +739,23 @@ fn rewrite_button_to_block(expr: &mut Expr) -> bool {
     let block = block.clone();
     let (prelude, mut parts, suffix) =
         crate::lower::view_to_library::helpers::button_to_wrapper_markup(url.clone(), opts, true);
+    // Rails treats what the block yields as the button's HTML content,
+    // so it is CAPTURED, not escaped — campfire's blocks are an
+    // `image_tag` plus a `<span>`, already markup.
+    parts.push(InterpPart::Expr { expr: capture_call(block, span) });
+    parts.extend(suffix);
+    let mut built = string_interp(parts);
+    qualify_view_helpers(&mut built);
+    let rendered = html_safe(built, span);
     if prelude.is_empty() {
-        // Rails treats what the block yields as the button's HTML content,
-        // so it is CAPTURED, not escaped — campfire's blocks are an
-        // `image_tag` plus a `<span>`, already markup.
-        parts.push(InterpPart::Expr { expr: capture_call(block, span) });
-        parts.extend(suffix);
-        let mut built = string_interp(parts);
-        qualify_view_helpers(&mut built);
-        *expr = html_safe(built, span);
+        *expr = rendered;
     } else {
-        let mut seq = Vec::new();
-        let prefix_tmp = Symbol::from(format!("__rh_bt_pre_{}", span.start));
-        let mut pre_expr = string_interp(parts);
-        qualify_view_helpers(&mut pre_expr);
-        seq.push(Expr::new(
-            span,
-            ExprNode::Assign {
-                target: crate::expr::LValue::Var {
-                    id: crate::ident::VarId(0),
-                    name: prefix_tmp.clone(),
-                },
-                value: pre_expr,
-            },
-        ));
+        let mut seq = Vec::with_capacity(prelude.len() + 1);
         for mut stmt in prelude {
             qualify_view_helpers(&mut stmt);
             seq.push(stmt);
         }
-        let mut combined = vec![
-            InterpPart::Expr {
-                expr: Expr::new(
-                    span,
-                    ExprNode::Var { id: crate::ident::VarId(0), name: prefix_tmp },
-                ),
-            },
-            InterpPart::Expr { expr: capture_call(block, span) },
-        ];
-        combined.extend(suffix);
-        let mut built = string_interp(combined);
-        qualify_view_helpers(&mut built);
-        seq.push(html_safe(built, span));
+        seq.push(rendered);
         *expr = Expr::new(span, ExprNode::Seq { exprs: seq });
     }
     true

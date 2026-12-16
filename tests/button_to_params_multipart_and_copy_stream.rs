@@ -206,3 +206,163 @@ fn io_copy_stream_expression_round_trip_keeps_io_receiver() {
         "emit_expr must keep IO.copy_stream untouched for round-trip IR stability"
     );
 }
+
+#[test]
+fn coderabbit_button_to_form_multipart_and_copy_stream_edge_cases() {
+    let app = emit_and_run::empty_app()
+        .write("db/schema.rb", "ActiveRecord::Schema[8.0].define(version: 1) do\nend\n")
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/edges\", to: \"edges#show\"\nend\n",
+        )
+        .write(
+            "app/models/spy_builder.rb",
+            r#"class SpyBuilder < ActionView::Helpers::FormBuilder
+  def spy_tag
+    "spy:#{@options[:multipart]}"
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/shadowed_copier.rb",
+            r#"class ShadowedCopier
+  module ActionDispatch
+  end
+
+  def self.copy(src, dst)
+    IO.copy_stream(src, dst)
+  end
+end
+"#,
+        )
+        .write(
+            "app/helpers/edges_helper.rb",
+            r#"module EdgesHelper
+  def ordered_helper_opts(queue)
+    button_to("/x", params: { id: queue.shift }, title: queue.shift) { "Go" }
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/edges_controller.rb",
+            r#"class EdgesController < ApplicationController
+  def show
+    @bt_queue = ["id", "title"]
+    @ih_queue = ["consumed_ih", "remaining_ih"]
+    @dm_queue = [true, false]
+    @dis_queue = [false, true]
+    @mp_flags = [true, false]
+    @enc_static = ["text/plain", "next_static"]
+    @enc_dyn = ["text/plain", "next_dyn"]
+    @token = "present"
+  end
+end
+"#,
+        )
+        .write(
+            "app/views/edges/show.html.erb",
+            r#"<%= button_to("/x", params: { id: @bt_queue.shift }, title: @bt_queue.shift) do %>Go<% end %>
+<%= form_with url: "/ff" do |f| %>
+  <%= f.file_field :ih_only, multiple: false, include_hidden: @ih_queue.shift %>
+  <%= f.file_field :dm_order, disabled: @dm_queue.shift, multiple: @dm_queue.shift %>
+  <%= f.file_field :dis_once, multiple: true, include_hidden: true, disabled: @dis_queue.shift %>
+<% end %>
+<span id="ih-left"><%= @ih_queue.first %></span>
+<span id="dis-left"><%= @dis_queue.first %></span>
+<%= form_with url: "/cb", builder: SpyBuilder, multipart: @mp_flags.shift do |f| %>
+  <%= f.spy_tag %>
+<% end %>
+<span id="mp-left"><%= @mp_flags.first %></span>
+<%= form_with url: "/pred", multipart: @token.present? do |f| %>
+  <%= f.text_field :note %>
+<% end %>
+<%= form_with url: "/dup", html: { multipart: false, multipart: true } do |f| %>
+  <%= f.text_field :note %>
+<% end %>
+<%= form_with url: "/enc-static", multipart: true, html: { enctype: @enc_static.shift } do |f| %>
+  <%= f.text_field :note %>
+<% end %>
+<span id="enc-static-left"><%= @enc_static.first %></span>
+<%= form_with url: "/enc-dyn", multipart: @token.present?, html: { enctype: @enc_dyn.shift } do |f| %>
+  <%= f.text_field :note %>
+<% end %>
+<span id="enc-dyn-left"><%= @enc_dyn.first %></span>
+"#,
+        );
+
+    let run = app.run_ruby(
+        r#"
+require "tmpdir"
+
+html = Views::Edges.show(
+  ["id", "title"],
+  [false, true],
+  [true, false],
+  ["text/plain", "next_dyn"],
+  ["text/plain", "next_static"],
+  ["consumed_ih", "remaining_ih"],
+  [true, false],
+  "present"
+)
+
+# #2: template + helper block button_to evaluate params: before title:
+raise "template button_to order wrong: #{html}" unless html.include?('title="title"') && html.include?('<input type="hidden" name="id" value="id">')
+hq = ["id", "title"]
+hbtn = EdgesHelper.ordered_helper_opts(hq)
+raise "helper button_to order wrong: #{hbtn}" unless hbtn.include?('title="title"') && hbtn.include?('<input type="hidden" name="id" value="id">')
+
+# #4: include_hidden evaluated even when multiple: false
+raise "include_hidden not evaluated: #{html}" unless html.include?('<span id="ih-left">remaining_ih</span>')
+raise "include_hidden leaked attr: #{html}" if html.include?('include_hidden=')
+
+# #5: disabled: queue.shift, multiple: queue.shift with [true, false] -> disabled, singular
+raise "dm_order wrong: #{html}" unless html.include?('<input disabled="disabled" type="file" name="dm_order" id="dm_order" />')
+
+# #6: disabled: evaluated once for both hidden and file inputs (queue [false, true] -> enabled, true left)
+raise "dis_once evaluated twice: #{html}" unless html.include?('<span id="dis-left">true</span>')
+raise "dis_once should not disable hidden: #{html}" unless html.include?('<input name="dis_once[]" type="hidden" value="" />')
+raise "dis_once should not disable file: #{html}" unless html.include?('<input multiple="multiple" type="file" name="dis_once[]" id="dis_once" />')
+
+# #7: dynamic multipart: evaluated once and shared with custom builder
+raise "cb form missing multipart: #{html}" unless html.include?('enctype="multipart/form-data" action="/cb"')
+raise "cb builder saw wrong multipart: #{html}" unless html.include?('spy:true')
+raise "cb evaluated multipart twice: #{html}" unless html.include?('<span id="mp-left">false</span>')
+
+# #8 & #10: dynamic predicate multipart and duplicate html: { multipart: false, multipart: true }
+raise "pred form missing multipart: #{html}" unless html.include?('enctype="multipart/form-data" action="/pred"')
+raise "dup form missing multipart: #{html}" unless html.include?('enctype="multipart/form-data" action="/dup"')
+
+# #11: supplied enctype evaluated once in both static and dynamic multipart branches without duplicate enctype attr
+raise "static enctype side effect lost: #{html}" unless html.include?('<span id="enc-static-left">next_static</span>')
+raise "dyn enctype side effect lost: #{html}" unless html.include?('<span id="enc-dyn-left">next_dyn</span>')
+raise "static enctype duplicated: #{html}" if html.include?('text/plain')
+
+# #1, #3, #9: path-like to_path destination, shadowed ActionDispatch constant, and UTF-16LE byte preservation
+Dir.mktmpdir do |dir|
+  upload = ActionDispatch::Http::UploadedFile.new("ABC".b, "a.bin", "application/octet-stream")
+
+  path_like = Rails::AppPath.new(File.join(dir, "via_app_path.bin"))
+  n1 = ShadowedCopier.copy(upload, path_like)
+  raise "path-like copy count wrong: #{n1}" unless n1 == 3
+  raise "path-like bytes wrong" unless File.binread(path_like.to_path).bytes == [65, 66, 67]
+
+  enc_path = File.join(dir, "enc.bin")
+  n2 = File.open(enc_path, "wb:UTF-16LE") { |f| ShadowedCopier.copy(upload, f) }
+  raise "encoded IO copy count wrong: #{n2}" unless n2 == 3
+  raise "encoded IO transcoded bytes: #{File.binread(enc_path).bytes.inspect}" unless File.binread(enc_path).bytes == [65, 66, 67]
+end
+
+puts "OK"
+"#,
+    );
+    run.assert_passes();
+    assert_eq!(run.stdout, "OK\n", "stderr:\n{}", run.stderr);
+    let view_src = std::fs::read_to_string(run.emitted.join("app/views/edges/show.rb"))
+        .expect("emitted edges view file");
+    assert!(
+        !view_src.contains(".present?"),
+        "dynamic multipart predicate must rewrite .present? for Spinel:\n{view_src}"
+    );
+}

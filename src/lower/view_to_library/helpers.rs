@@ -933,8 +933,8 @@ pub(super) fn emit_inline_helper_block(
         }
         _ => return None,
     };
-    let mut out = vec![super::accumulator_append_call(string_interp(prefix), ctx)];
-    out.extend(prelude);
+    let mut out = prelude;
+    out.push(super::accumulator_append_call(string_interp(prefix), ctx));
     let inner_ctx = ctx.with_locals(block_params.iter().map(|p| p.as_str().to_string()));
     out.extend(super::walker::walk_body(body, &inner_ctx));
     out.push(super::accumulator_append_call(string_interp(suffix), ctx));
@@ -966,10 +966,76 @@ fn button_to_wrapper_parts(
 /// the markup, so a `<form>` shape measured against Rails once cannot
 /// drift between the two spellings.
 pub(crate) fn button_to_wrapper_markup(
-    url_expr: Expr,
+    mut url_expr: Expr,
     mut opts_entries: Vec<(Expr, Expr)>,
     bind_params_before_block: bool,
 ) -> (Vec<Expr>, Vec<InterpPart>, Vec<InterpPart>) {
+    fn is_trivial(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit { .. } | ExprNode::Var { .. } => true,
+            ExprNode::Hash { entries, .. } => {
+                entries.iter().all(|(k, v)| is_trivial(k) && is_trivial(v))
+            }
+            _ => false,
+        }
+    }
+    fn bind_in_order(
+        e: Expr,
+        prelude: &mut Vec<Expr>,
+        counter: &mut usize,
+        recurse_hash: bool,
+    ) -> Expr {
+        if recurse_hash && let ExprNode::Hash { entries, kwargs } = &*e.node {
+            let new_entries = entries
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        bind_in_order(k.clone(), prelude, counter, false),
+                        bind_in_order(v.clone(), prelude, counter, true),
+                    )
+                })
+                .collect();
+            return Expr::new(e.span, ExprNode::Hash { entries: new_entries, kwargs: *kwargs });
+        }
+        if matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
+            return e;
+        }
+        let idx = *counter;
+        *counter += 1;
+        let tmp = Symbol::from(format!("__rh_bt_opt_{}_{idx}", e.span.start));
+        prelude.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: tmp.clone() },
+                value: e,
+            },
+        ));
+        Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: tmp })
+    }
+
+    let mut prelude = Vec::new();
+    let has_params = opts_entries.iter().any(|(k, _)| {
+        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "params")
+    });
+    let non_trivial_count = usize::from(!is_trivial(&url_expr))
+        + opts_entries.iter().filter(|(_, v)| !is_trivial(v)).count();
+    if bind_params_before_block && ((has_params && non_trivial_count > 0) || non_trivial_count > 1)
+    {
+        let mut counter = 0usize;
+        url_expr = bind_in_order(url_expr, &mut prelude, &mut counter, false);
+        for (k, v) in &mut opts_entries {
+            let is_params = matches!(
+                &*k.node,
+                ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "params"
+            );
+            let orig = std::mem::replace(
+                v,
+                Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+            );
+            *v = bind_in_order(orig, &mut prelude, &mut counter, !is_params);
+        }
+    }
+
     let method_expr = take_opt(&mut opts_entries, "method").unwrap_or_else(default_method_sym);
     // `form:` — the `<form>`'s own attributes (`form: { data: { turbo:
     // false } }`); a `class:` among them is the form's class, and then
@@ -1040,27 +1106,10 @@ pub(crate) fn button_to_wrapper_markup(
         suffix.push(InterpPart::Expr { expr: token_input });
     }
     // Hidden `<input>` fields from `button_to ..., params: { ... }`, matching
-    // Rails' `UrlHelper#to_form_params`. For block forms, bind `params:` into a
-    // temporary before the block runs so Ruby call-argument order is preserved.
-    let mut prelude = Vec::new();
+    // Rails' `UrlHelper#to_form_params`.
     if let Some(params_expr) = params_expr {
-        let params_arg = if bind_params_before_block
-            && !matches!(&*params_expr.node, ExprNode::Lit { .. } | ExprNode::Var { .. })
-        {
-            let tmp = Symbol::from(format!("__rh_bt_params_{}", params_expr.span.start));
-            prelude.push(Expr::new(
-                Span::synthetic(),
-                ExprNode::Assign {
-                    target: LValue::Var { id: VarId(0), name: tmp.clone() },
-                    value: params_expr,
-                },
-            ));
-            Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: tmp })
-        } else {
-            params_expr
-        };
         suffix.push(InterpPart::Expr {
-            expr: view_helpers_call("button_to_params", vec![params_arg]),
+            expr: view_helpers_call("button_to_params", vec![params_expr]),
         });
     }
     suffix.push(InterpPart::Text { value: "</form>".to_string() });

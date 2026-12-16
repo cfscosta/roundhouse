@@ -86,7 +86,7 @@ pub(super) fn emit_form_tag_inline(args: &[Expr], block: &Expr, ctx: &ViewCtx) -
     let mut out: Vec<Expr> = Vec::new();
     let comps = bind_action(&mut out, comps, "tag_form_action_rh");
     let multipart = explicit_multipart(&comps.opts_entries);
-    out.push(emit_open_form_tag(&comps, ctx, multipart));
+    emit_open_form_tag(&mut out, &comps, ctx, multipart);
     out.push(accumulator_append_call(csrf_token_input_for(&comps.action, &comps.method), ctx));
     out.extend(walk_body(body, &ctx.inlined()));
     out.push(accumulator_append_call(lit_str("</form>".to_string()), ctx));
@@ -187,7 +187,7 @@ pub(super) fn emit_form_with_blockless(args: &[Expr], ctx: &ViewCtx) -> Option<V
     let mut out: Vec<Expr> = form_with_entry(ctx).into_iter().collect();
     let comps = bind_action(&mut out, comps, "form_action_rh");
     let multipart = explicit_multipart(&comps.opts_entries);
-    out.push(emit_open_form_tag(&comps, ctx, multipart));
+    emit_open_form_tag(&mut out, &comps, ctx, multipart);
     if !is_get(&comps.method) {
         // (bound once: the override and the token read one evaluation of `method:`)
         let method_var = Symbol::from("form_method_rh");
@@ -343,14 +343,53 @@ fn emit_form_inline(
     //    accept-charset, method. The HTML
     //    `method` attribute is "post" for resource forms (PATCH/DELETE
     //    flow through `_method` override below), "get" for a GET form.
+    let overridden = custom_builder(args)
+        .and_then(|b| match &*b.node {
+            ExprNode::Const { path } => {
+                let key = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+                ctx.builder_overrides.get(key.trim_start_matches("::")).cloned()
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    let has_custom_builder =
+        custom_builder(args).is_some() && calls_unexpanded(body, form_param_str, &overridden);
     let comps = bind_action(&mut out, comps, &format!("{form_param_str}_action"));
     let lead = form_for.map(|html| form_for_lead(&comps, &record_var, html)).unwrap_or_default();
+    let mut bound_multipart: Option<(bool, Expr)> = None;
     let multipart = if block_has_file_field(body, form_param_str, ctx) {
         MultipartAttr::True
     } else {
-        explicit_multipart(&comps.opts_entries)
+        match explicit_multipart(&comps.opts_entries) {
+            MultipartAttr::Dynamic(cond)
+                if has_custom_builder && !matches!(&*cond.node, ExprNode::Var { .. }) =>
+            {
+                let multipart_var = Symbol::from(format!("{form_param_str}_multipart"));
+                let rewritten = super::predicates::rewrite_predicates(
+                    &rewrite_helpers_in_expr(&cond, ctx),
+                    &ctx.nullable_locals,
+                    &ctx.reference_reads,
+                    &ctx.nilable_scalar_reads,
+                );
+                out.push(Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Assign {
+                        target: LValue::Var { id: VarId(0), name: multipart_var.clone() },
+                        value: rewritten,
+                    },
+                ));
+                let var_ref = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Var { id: VarId(0), name: multipart_var },
+                );
+                let from_html = tag_option_in_html(&comps.opts_entries, "multipart").is_some();
+                bound_multipart = Some((from_html, var_ref.clone()));
+                MultipartAttr::Dynamic(var_ref)
+            }
+            other => other,
+        }
     };
-    out.push(emit_open_form_tag_led(&comps, ctx, multipart, &lead));
+    emit_open_form_tag_led(&mut out, &comps, ctx, multipart, &lead);
 
     // 2. Method override: `<input type="hidden" name="_method"
     //    value="patch">` for non-get/post methods, empty string
@@ -380,24 +419,15 @@ fn emit_form_inline(
     //    to `<label>...`/`<input>...` HTML.
     // A builder of another class (`builder: MoneyFormBuilder`) whose own methods the body calls: Rails' object, at
     // request time, for those calls (`form.money_field :title`), as the lowering expands only the stock fields.
-    let overridden = custom_builder(args)
-        .and_then(|b| match &*b.node {
-            ExprNode::Const { path } => {
-                let key = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
-                ctx.builder_overrides.get(key.trim_start_matches("::")).cloned()
-            }
-            _ => None,
-        })
-        .unwrap_or_default();
     if let Some(builder) = custom_builder(args)
-        && calls_unexpanded(body, form_param_str, &overridden)
+        && has_custom_builder
     {
         // Rails' object name is the model's `param_key`, a String.
         let object_name = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: comps.model_name.clone() } });
         let template = send(Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("Base")] })), "new", Vec::new(), None, false);
         let record = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: record_var.clone() });
         // The form's own options, which Rails hands the builder (`layout: :horizontal` a builder reads).
-        let entries: Vec<(Expr, Expr)> = args
+        let mut entries: Vec<(Expr, Expr)> = args
             .iter()
             .filter_map(|arg| match &*arg.node {
                 ExprNode::Hash { entries, .. } => Some(entries.iter()),
@@ -407,6 +437,24 @@ fn emit_form_inline(
             .filter(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "builder"))
             .map(|(k, v)| (k.clone(), rewrite_helpers_in_expr(v, ctx)))
             .collect();
+        if let Some((from_html, ref var_ref)) = bound_multipart {
+            let is_sym = |k: &Expr, want: &str| {
+                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == want)
+            };
+            if from_html {
+                if let Some((_, html_val)) = entries.iter_mut().rev().find(|(k, _)| is_sym(k, "html"))
+                    && let ExprNode::Hash { entries: html_entries, .. } = &mut *html_val.node
+                    && let Some((_, mp_val)) =
+                        html_entries.iter_mut().rev().find(|(k, _)| is_sym(k, "multipart"))
+                {
+                    *mp_val = var_ref.clone();
+                }
+            } else if let Some((_, mp_val)) =
+                entries.iter_mut().rev().find(|(k, _)| is_sym(k, "multipart"))
+            {
+                *mp_val = var_ref.clone();
+            }
+        }
         let options = Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: false });
         out.push(Expr::new(
             Span::synthetic(),
@@ -543,14 +591,19 @@ pub(super) fn is_get(method: &Expr) -> bool {
     str_or_sym_literal(method).is_some_and(|m| m.eq_ignore_ascii_case("get"))
 }
 
+fn tag_option_in_html(entries: &[(Expr, Expr)], name: &str) -> Option<Expr> {
+    let key_is = |k: &Expr, want: &str| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == want);
+    entries.iter().rev().find(|(k, _)| key_is(k, "html")).and_then(|(_, v)| match &*v.node {
+        ExprNode::Hash { entries, .. } => entries.iter().rev().find(|(k, _)| key_is(k, name)).map(|(_, v)| v.clone()),
+        _ => None,
+    })
+}
+
 /// A `<form>` option as Rails takes it: `html:`'s entry over the top-level one (`options.slice(...).merge!(html)`).
 fn tag_option(entries: &[(Expr, Expr)], name: &str) -> Option<Expr> {
     let key_is = |k: &Expr, want: &str| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == want);
-    let html = entries.iter().find(|(k, _)| key_is(k, "html")).and_then(|(_, v)| match &*v.node {
-        ExprNode::Hash { entries, .. } => entries.iter().find(|(k, _)| key_is(k, name)).map(|(_, v)| v.clone()),
-        _ => None,
-    });
-    html.or_else(|| entries.iter().find(|(k, _)| key_is(k, name)).map(|(_, v)| v.clone()))
+    tag_option_in_html(entries, name)
+        .or_else(|| entries.iter().rev().find(|(k, _)| key_is(k, name)).map(|(_, v)| v.clone()))
 }
 
 /// `authenticity_token: false` drops Rails' token input (a form posting to another site).
@@ -600,17 +653,32 @@ fn explicit_multipart(entries: &[(Expr, Expr)]) -> MultipartAttr {
     }
 }
 
-fn emit_open_form_tag(comps: &FormWithComponents, ctx: &ViewCtx, multipart: MultipartAttr) -> Expr {
-    emit_open_form_tag_led(comps, ctx, multipart, &[])
+fn emit_open_form_tag(
+    out: &mut Vec<Expr>,
+    comps: &FormWithComponents,
+    ctx: &ViewCtx,
+    multipart: MultipartAttr,
+) {
+    emit_open_form_tag_led(out, comps, ctx, multipart, &[]);
 }
 
 /// `lead` renders before `action`: form_for's html options, which Rails merges its defaults under.
 fn emit_open_form_tag_led(
+    out: &mut Vec<Expr>,
     comps: &FormWithComponents,
     ctx: &ViewCtx,
     multipart: MultipartAttr,
     lead: &[(Expr, Expr)],
-) -> Expr {
+) {
+    let multipart = match multipart {
+        MultipartAttr::Dynamic(cond) => MultipartAttr::Dynamic(super::predicates::rewrite_predicates(
+            &rewrite_helpers_in_expr(&cond, ctx),
+            &ctx.nullable_locals,
+            &ctx.reference_reads,
+            &ctx.nilable_scalar_reads,
+        )),
+        other => other,
+    };
     let mut parts: Vec<InterpPart> = vec![InterpPart::Text { value: "<form".to_string() }];
     // The user's opts go through the SHARED attribute renderer — the
     // one link_to, button_to, the tag builder and the form builder all
@@ -640,6 +708,7 @@ fn emit_open_form_tag_led(
     let (mut placed_action, mut placed_enctype, mut placed_charset) = (false, false, false);
     let attrs = form_tag_attributes(&comps.opts_entries);
     let is_static_multipart = matches!(multipart, MultipartAttr::True);
+    let mut enctype_idx = 0usize;
     for (k, v) in lead.iter().chain(attrs.iter()) {
         // Not a second attribute: Rails assigns these into the caller's Hash, so a named key keeps its slot and loses its value.
         match key_of(k).as_deref() {
@@ -653,13 +722,30 @@ fn emit_open_form_tag_led(
             }
             Some("enctype") if is_static_multipart && !placed_enctype => {
                 placed_enctype = true;
+                if !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
+                    out.push(rewrite_helpers_in_expr(v, ctx));
+                }
                 parts.push(InterpPart::Text { value: enctype.to_string() });
             }
             Some("enctype") if !placed_enctype && matches!(multipart, MultipartAttr::Dynamic(_)) => {
                 if let MultipartAttr::Dynamic(ref cond) = multipart {
                     placed_enctype = true;
+                    let enctype_val = if matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
+                        v.clone()
+                    } else {
+                        let tmp = Symbol::from(format!("__rh_form_enctype_{}_{enctype_idx}", v.span.start));
+                        enctype_idx += 1;
+                        out.push(Expr::new(
+                            Span::synthetic(),
+                            ExprNode::Assign {
+                                target: LValue::Var { id: VarId(0), name: tmp.clone() },
+                                value: rewrite_helpers_in_expr(v, ctx),
+                            },
+                        ));
+                        Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: tmp })
+                    };
                     let mut fallback = Vec::new();
-                    append_attr_parts(&mut fallback, std::slice::from_ref(&(k.clone(), v.clone())));
+                    append_attr_parts(&mut fallback, std::slice::from_ref(&(k.clone(), enctype_val)));
                     let else_branch = if fallback.is_empty() {
                         lit_str(String::new())
                     } else {
@@ -678,7 +764,11 @@ fn emit_open_form_tag_led(
                 }
             }
             Some("action" | "accept-charset") => {}
-            Some("enctype") if !matches!(multipart, MultipartAttr::False) => {}
+            Some("enctype") if !matches!(multipart, MultipartAttr::False) => {
+                if !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
+                    out.push(rewrite_helpers_in_expr(v, ctx));
+                }
+            }
             _ => append_attr_parts(&mut parts, std::slice::from_ref(&(k.clone(), v.clone()))),
         }
     }
@@ -712,10 +802,10 @@ fn emit_open_form_tag_led(
     parts.push(InterpPart::Text {
         value: ">".to_string(),
     });
-    accumulator_append_call(
+    out.push(accumulator_append_call(
         Expr::new(Span::synthetic(), ExprNode::StringInterp { parts }),
         ctx,
-    )
+    ));
 }
 
 /// Simplify a single opts entry's value at lower time. Today only
