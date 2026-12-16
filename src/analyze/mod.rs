@@ -8212,22 +8212,21 @@ impl Analyzer {
                     );
                     // The splat merges over the literal, so each literal
                     // key may take the splat's value too.
+                    // Not left uninferred: a packet whose keys are unknown may carry any value (`token: nil`), and a named keyword left at `Var` takes its default's type alone, which the `.rbs` then declares.
                     let (keys, splat) = match args.last().map(|a| &*a.node) {
-                        Some(ExprNode::KeywordSplat { value }) => keyword_splat(value)
-                            .map_or((keys, None), |(pairs, v)| {
+                        Some(ExprNode::KeywordSplat { value }) => match keyword_splat(value) {
+                            Some((pairs, v)) => {
                                 let v = at_caller(v);
                                 let joined = pairs
                                     .into_iter()
                                     .map(|(k, t)| (k, union_of(at_caller(t), v.clone())))
                                     .collect();
                                 (joined, Some(v))
-                            }),
-                        Some(ExprNode::ForwardKeywordsWithPairs { .. }) => {
-                            // The opaque forwarded packet merges after the
-                            // literal entries and can override each key.
-                            // Its values are unavailable, so the signature
-                            // binder leaves named parameters uninferred.
-                            (Vec::new(), None)
+                            }
+                            None => (keys, Some(at_caller(packet_values(value.ty.as_ref())))),
+                        },
+                        Some(ExprNode::ForwardKeywords | ExprNode::ForwardKeywordsWithPairs { .. }) => {
+                            (Vec::new(), Some(Ty::Untyped))
                         }
                         _ => (keys, None),
                     };
@@ -11555,6 +11554,15 @@ fn stored_target(scope: &ClassId, written: &ClassId, classes: &HashMap<ClassId, 
         written.clone()
     } else {
         body::lexical_class(written, scope.0.as_str(), classes).unwrap_or_else(|| written.clone())
+    }
+}
+
+/// What each key of a bare `**h` may hold: `V` of a `Hash[Symbol, V]`, nothing yet while `h` is pending, anything otherwise.
+fn packet_values(ty: Option<&Ty>) -> Ty {
+    match ty {
+        Some(Ty::Hash { key, value }) if matches!(**key, Ty::Sym) => (**value).clone(),
+        None | Some(Ty::Var { .. }) => Ty::Var { var: crate::ident::TyVar(0) },
+        Some(_) => Ty::Untyped,
     }
 }
 
