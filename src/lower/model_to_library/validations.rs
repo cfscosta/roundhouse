@@ -1080,12 +1080,30 @@ fn inline_uniqueness_check(
                 },
             )
         };
-        let scoped = rewrite_uniqueness_conditions(&cond.body, cond.param.as_ref(), &rel_name);
-        let check = seq(vec![
-            assign_rel(relation),
-            assign_rel(scoped),
-            if_with_nil_else(send(rel_var, "exists?", vec![]), push_err),
-        ]);
+        let mut stmts = vec![assign_rel(relation)];
+        let param_local = cond.param.as_ref().map(|p| {
+            let local = Symbol::from(format!("__uniqueness_param_{}", p.as_str()));
+            stmts.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: local.clone() },
+                    value: Expr::new(Span::synthetic(), ExprNode::SelfRef),
+                },
+            ));
+            (p, local)
+        });
+        let param_map = param_local.as_ref().map(|(orig, renamed)| (*orig, renamed));
+        let scoped = rewrite_uniqueness_conditions(&cond.body, param_map, &rel_name);
+        if let ExprNode::Seq { mut exprs } = *scoped.node {
+            if let Some(last) = exprs.pop() {
+                stmts.extend(exprs);
+                stmts.push(assign_rel(last));
+            }
+        } else {
+            stmts.push(assign_rel(scoped));
+        }
+        stmts.push(if_with_nil_else(send(rel_var, "exists?", vec![]), push_err));
+        let check = seq(stmts);
         return match skip_guard {
             Some(guard) => if_with_nil_else(guard, check),
             None => check,
@@ -1100,65 +1118,131 @@ fn inline_uniqueness_check(
 
 /// Rewrite the body of `uniqueness: { conditions: -> { … } }` / `->(record) { … }`
 /// so implicit-self calls and `self` run on `rel_var` (the uniqueness
-/// `ActiveRecord::Relation`) while `param` (if any) refers to `self` (the
-/// validated record).
-fn rewrite_uniqueness_conditions(body: &Expr, param: Option<&Symbol>, rel_var: &Symbol) -> Expr {
+/// `ActiveRecord::Relation`) while `param` (if any) is renamed to its local
+/// binding initialized from `self` (so reassignments of `param` work faithfully),
+/// and self-rebinding blocks (`instance_exec`, `instance_eval`, `class_eval`,
+/// `module_eval`, etc.) preserve their nested receiver.
+fn rewrite_uniqueness_conditions(
+    body: &Expr,
+    param_map: Option<(&Symbol, &Symbol)>,
+    rel_var: &Symbol,
+) -> Expr {
     const KERNEL_HELPERS: &[&str] = &[
         "Array", "Complex", "Float", "Hash", "Integer", "Rational", "String",
         "format", "sprintf", "raise", "fail", "puts", "p", "print", "warn",
         "lambda", "proc", "rand", "sleep",
     ];
-    fn walk(e: &mut Expr, param: Option<&Symbol>, rel_var: &Symbol) {
+    const SELF_REBINDING_METHODS: &[&str] = &[
+        "instance_eval",
+        "instance_exec",
+        "class_eval",
+        "class_exec",
+        "module_eval",
+        "module_exec",
+        "define_method",
+        "define_singleton_method",
+    ];
+    fn walk_lvalue(
+        lv: &mut crate::expr::LValue,
+        param_map: Option<(&Symbol, &Symbol)>,
+        rel_var: Option<&Symbol>,
+    ) {
+        match lv {
+            crate::expr::LValue::Var { name, .. } => {
+                if let Some((orig, renamed)) = param_map {
+                    if name == orig {
+                        *name = renamed.clone();
+                    }
+                }
+            }
+            crate::expr::LValue::Attr { recv, .. } => walk(recv, param_map, rel_var),
+            crate::expr::LValue::Index { recv, index } => {
+                walk(recv, param_map, rel_var);
+                walk(index, param_map, rel_var);
+            }
+            crate::expr::LValue::Ivar { .. } | crate::expr::LValue::Const { .. } => {}
+        }
+    }
+    fn walk(e: &mut Expr, param_map: Option<(&Symbol, &Symbol)>, rel_var: Option<&Symbol>) {
         match &mut *e.node {
             ExprNode::SelfRef => {
-                *e = Expr::new(
-                    e.span,
-                    ExprNode::Var { id: crate::ident::VarId(0), name: rel_var.clone() },
-                );
+                if let Some(rv) = rel_var {
+                    *e = Expr::new(
+                        e.span,
+                        ExprNode::Var { id: crate::ident::VarId(0), name: rv.clone() },
+                    );
+                }
             }
-            ExprNode::Var { name, .. } if param == Some(&*name) => {
-                *e = Expr::new(e.span, ExprNode::SelfRef);
+            ExprNode::Var { name, .. } => {
+                if let Some((orig, renamed)) = param_map {
+                    if name == orig {
+                        *name = renamed.clone();
+                    }
+                }
+            }
+            ExprNode::Assign { target, value } => {
+                walk_lvalue(target, param_map, rel_var);
+                walk(value, param_map, rel_var);
+            }
+            ExprNode::OpAssign { target, value, .. } => {
+                walk_lvalue(target, param_map, rel_var);
+                walk(value, param_map, rel_var);
+            }
+            ExprNode::MultiAssign { targets, value } => {
+                for target in targets.iter_mut() {
+                    walk_lvalue(target, param_map, rel_var);
+                }
+                walk(value, param_map, rel_var);
             }
             ExprNode::Send { recv, method, args, block, .. } => {
                 if let Some(r) = recv {
-                    walk(r, param, rel_var);
+                    walk(r, param_map, rel_var);
                 }
                 for a in args.iter_mut() {
-                    walk(a, param, rel_var);
+                    walk(a, param_map, rel_var);
                 }
                 if let Some(b) = block {
-                    walk(b, param, rel_var);
+                    if SELF_REBINDING_METHODS.contains(&method.as_str())
+                        && matches!(&*b.node, ExprNode::Lambda { .. })
+                    {
+                        walk(b, param_map, None);
+                    } else {
+                        walk(b, param_map, rel_var);
+                    }
                 }
-                if recv.is_none() && !KERNEL_HELPERS.contains(&method.as_str()) {
+                if recv.is_none()
+                    && !KERNEL_HELPERS.contains(&method.as_str())
+                    && let Some(rv) = rel_var
+                {
                     *recv = Some(Expr::new(
                         e.span,
-                        ExprNode::Var { id: crate::ident::VarId(0), name: rel_var.clone() },
+                        ExprNode::Var { id: crate::ident::VarId(0), name: rv.clone() },
                     ));
                 }
             }
             ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
-                let shadowed = param.is_some_and(|p| {
+                let shadowed = param_map.is_some_and(|(p, _)| {
                     params.contains(p)
                         || rest_param.as_ref() == Some(p)
                         || extra_params.iter().any(|ep| &ep.name == p)
                         || block_param.as_ref() == Some(p)
                         || block_locals.contains(p)
                 });
-                let inner_param = if shadowed { None } else { param };
+                let inner_param = if shadowed { None } else { param_map };
                 for ep in extra_params.iter_mut() {
                     if let Some(d) = &mut ep.default {
-                        walk(d, param, rel_var);
+                        walk(d, param_map, rel_var);
                     }
                 }
                 walk(body, inner_param, rel_var);
             }
             _ => {
-                e.node.for_each_child_mut(&mut |c| walk(c, param, rel_var));
+                e.node.for_each_child_mut(&mut |c| walk(c, param_map, rel_var));
             }
         }
     }
     let mut out = body.clone();
-    walk(&mut out, param, rel_var);
+    walk(&mut out, param_map, Some(rel_var));
     out
 }
 

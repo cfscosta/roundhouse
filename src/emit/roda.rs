@@ -438,7 +438,7 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                                     guards.push("!__val.nil?".to_string());
                                 }
                                 if *allow_blank == Some(true) {
-                                    guards.push("!(__val.nil? || __val.to_s.strip.empty?)".to_string());
+                                    guards.push("!blank_object?(__val)".to_string());
                                 }
                                 guards.push(format!("/{body}/{flags}.match?(__val.to_s)"));
                                 validate_lines.push(format!(

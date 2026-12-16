@@ -14,6 +14,8 @@ const SCHEMA: &str = r#"ActiveRecord::Schema[8.0].define(version: 1) do
     t.string "slug"
     t.string "kind"
     t.string "token"
+    t.string "reassigned_key"
+    t.string "exec_key"
     t.integer "account_id"
     t.datetime "revoked_at"
     t.datetime "archived_at"
@@ -30,6 +32,8 @@ const MODEL: &str = r#"class Item < ApplicationRecord
   validates :name, uniqueness: { conditions: -> { active } }, allow_nil: true
   validates :email, uniqueness: { conditions: -> { where(archived_at: nil) }, case_sensitive: false }, allow_nil: true
   validates :slug, uniqueness: { conditions: ->(record) { where(kind: record.kind) } }, allow_nil: true
+  validates :reassigned_key, uniqueness: { conditions: ->(r) { r = r.kind; where(kind: r) } }, allow_nil: true
+  validates :exec_key, uniqueness: { conditions: ->(r) { where(kind: r.instance_exec { kind }) } }, allow_nil: true
   validates :token, uniqueness: { scope: :account_id, conditions: -> { active }, allow_nil: true }
 end
 "#;
@@ -47,6 +51,10 @@ fn format_without_and_uniqueness_conditions_ingest_and_reject_invalid_forms() {
   validates :ok_param, uniqueness: { conditions: ->(r) { where(kind: r.kind) } }
   validates :bad_arity, uniqueness: { conditions: ->(a, b) { active } }
   validates :bad_ivar, uniqueness: { conditions: -> { where(x: @y) } }
+  validates :bad_ivar_assign, uniqueness: { conditions: -> { @name = "changed"; where(kind: "a") } }
+  validates :bad_ivar_op_assign, uniqueness: { conditions: -> { @name ||= "changed"; where(kind: "a") } }
+  validates :bad_ivar_multi_assign, uniqueness: { conditions: -> { @name, k = ["x", "a"]; where(kind: k) } }
+  validates :bad_survey_class, uniqueness: { conditions: -> { where(kind: (class Tag; "a"; end)) } }
   validates :bad_return, uniqueness: { conditions: -> { return active } }
   validates :bad_non_lambda, uniqueness: { conditions: :active }
 end
@@ -83,7 +91,18 @@ end
         );
     }
 
-    for attr in ["bad_both", "bad_macro_both", "bad_arity", "bad_ivar", "bad_return", "bad_non_lambda"] {
+    for attr in [
+        "bad_both",
+        "bad_macro_both",
+        "bad_arity",
+        "bad_ivar",
+        "bad_ivar_assign",
+        "bad_ivar_op_assign",
+        "bad_ivar_multi_assign",
+        "bad_survey_class",
+        "bad_return",
+        "bad_non_lambda",
+    ] {
         assert!(!has_rule(attr), "{attr} should stay a gap, not lower");
         assert!(
             warnings.iter().any(|w| w.contains(&format!(":{attr},"))),
@@ -163,6 +182,20 @@ raise "other account must not collide: #{t_other_acct.errors.full_messages}" unl
 t_same_acct = Item.new(label: "t4", token: "tok", account_id: 1)
 raise "same account active token must collide" if t_same_acct.valid?
 
+# 6. Parameter reassignment inside conditions lambda: ->(r) { r = r.kind; where(kind: r) }
+Item.create!(label: "ra1", reassigned_key: "rk", kind: "alpha")
+ra_other = Item.new(label: "ra2", reassigned_key: "rk", kind: "beta")
+raise "different kind must not collide on reassigned param: #{ra_other.errors.full_messages}" unless ra_other.valid?
+ra_same = Item.new(label: "ra3", reassigned_key: "rk", kind: "alpha")
+raise "same kind must collide on reassigned param" if ra_same.valid?
+
+# 7. Self-rebinding instance_exec inside conditions lambda: ->(r) { where(kind: r.instance_exec { kind }) }
+Item.create!(label: "ex1", exec_key: "ek", kind: "alpha")
+ex_other = Item.new(label: "ex2", exec_key: "ek", kind: "beta")
+raise "different kind must not collide on instance_exec: #{ex_other.errors.full_messages}" unless ex_other.valid?
+ex_same = Item.new(label: "ex3", exec_key: "ek", kind: "alpha")
+raise "same kind must collide on instance_exec" if ex_same.valid?
+
 puts "OK"
 "#;
 
@@ -170,4 +203,54 @@ puts "OK"
     assert!(run.errors.is_empty(), "emit errors: {:#?}", run.errors);
     run.assert_passes();
     assert_eq!(run.stdout.trim(), "OK", "stderr: {}", run.stderr);
+}
+
+#[test]
+fn strict_target_uniqueness_conditions_gap_identifies_conditions_and_roda_uses_blank_object() {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let mut tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    tree.insert(PathBuf::from("db/schema.rb"), SCHEMA.as_bytes().to_vec());
+    tree.insert(
+        PathBuf::from("app/models/application_record.rb"),
+        b"class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n".to_vec(),
+    );
+    tree.insert(
+        PathBuf::from("app/models/item.rb"),
+        r#"class Item < ApplicationRecord
+  validates :code, format: { without: /[[:space:]]/, allow_blank: true }
+  validates :name, uniqueness: { conditions: -> { where(archived_at: nil) } }
+end
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+    roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
+
+    let gaps = roundhouse::lower::relation_residue::uniqueness_gaps_for_target(
+        &app,
+        roundhouse::build_target::BuildTarget::Rust,
+    );
+    let cond_gap = gaps
+        .iter()
+        .find(|d| d.message.contains("validates :name, uniqueness:"))
+        .expect("expected strict-target uniqueness gap for :name");
+    assert!(
+        cond_gap.message.contains("conditions:"),
+        "expected gap message to identify conditions:, got: {}",
+        cond_gap.message
+    );
+
+    let roda_files = roundhouse::emit::roda::emit(&app);
+    let item_rb = roda_files
+        .iter()
+        .find(|f| f.path.ends_with("item.rb"))
+        .map(|f| f.content.as_str())
+        .expect("expected emitted roda item.rb");
+    assert!(
+        item_rb.contains("!blank_object?(__val)"),
+        "expected Roda without + allow_blank to use blank_object?, got:\n{item_rb}"
+    );
 }
