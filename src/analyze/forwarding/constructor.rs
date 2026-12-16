@@ -343,17 +343,10 @@ fn may_define_initialize<'m>(mut methods: impl Iterator<Item = &'m MethodDef>) -
     methods.any(|method| method.receiver == MethodReceiver::Class && names_initialize(&method.body, method))
 }
 
-// A block parameter by the same name binds whatever the block is handed, so it counts as unknown.
+// Not followed as values: any binding but a plain assignment (block, pattern, rescue, `&&=`, destructuring, in-place) may hold `initialize`.
 fn assigned<'e>(expr: &'e Expr, local: &Symbol, out: &mut Vec<&'e Expr>, bound: &mut bool) {
     match &*expr.node {
         ExprNode::Assign { target: LValue::Var { name, .. }, value } if name == local => out.push(value),
-        // Not followed as values: a destructured, `&&=` or in-place write may still produce `initialize`.
-        ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } if name == local => *bound = true,
-        ExprNode::MultiAssign { targets, .. }
-            if targets.iter().any(|target| matches!(target, LValue::Var { name, .. } if name == local)) =>
-        {
-            *bound = true
-        }
         ExprNode::Send { recv: Some(recv), method: called, .. }
             if matches!(&*recv.node, ExprNode::Var { name, .. } if name == local)
                 && (called.as_str().ends_with('!')
@@ -361,16 +354,12 @@ fn assigned<'e>(expr: &'e Expr, local: &Symbol, out: &mut Vec<&'e Expr>, bound: 
         {
             *bound = true
         }
-        ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. }
-            if params.contains(local)
-                || rest_param.as_ref() == Some(local)
-                || extra_params.iter().any(|param| &param.name == local)
-                || block_param.as_ref() == Some(local)
-                || block_locals.contains(local) =>
-        {
-            *bound = true
+        ExprNode::Lambda { block_locals, .. } if block_locals.contains(local) => *bound = true,
+        _ => {
+            let mut names = Vec::new();
+            crate::analyze::body::rebound_names(expr, &mut names);
+            *bound |= names.contains(local);
         }
-        _ => {}
     }
     expr.node.for_each_child(&mut |child| assigned(child, local, out, bound));
 }

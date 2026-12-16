@@ -102,7 +102,13 @@ fn a_computed_name_that_may_spell_initialize_keeps_the_lookup_unknown() {
 /// A local written other than by plain assignment is not followed: each of these leaves it `:initialize`.
 #[test]
 fn a_local_rewritten_in_place_keeps_the_lookup_unknown() {
-    for rewrite in ["label, unused = :initialize, nil", "label &&= :initialize", "label.replace(\"initialize\")"] {
+    for rewrite in [
+        "label, unused = :initialize, nil",
+        "label &&= :initialize",
+        "label.replace(\"initialize\")",
+        ":initialize => label",
+        "begin\n      raise ArgumentError\n    rescue ArgumentError => label\n    end",
+    ] {
         refused(&PANEL.replace(
             "    names.each do |name|\n      define_method(:\"#{name}_count\")",
             &format!("    label = +\"other\"\n    {rewrite}\n    define_method(label) {{ 0 }}\n    names.each do |name|\n      define_method(:\"#{{name}}_count\")"),
