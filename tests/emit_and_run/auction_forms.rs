@@ -49,7 +49,7 @@ fn app() -> emit_and_run::Overlay {
         )
         .write(
             "app/views/drafts/new.html.erb",
-            "<%= render \"form\", article: @article %>\n<%= button_to \"Quick draft\", drafts_path, params: { article: { title: \"Quick\", body: \"Quick body text\", tag_ids: [ 2, 1 ] } }, form: { data: { turbo: false }, class: \"quick\" } %>\n",
+            "<%= render \"form\", article: @article %>\n<%= button_to \"Quick draft\", drafts_path, params: { article: { title: \"Quick\", body: \"Quick body text\", tag_ids: [ 2, 1 ] } }, form: { data: { turbo: false }, class: \"quick\" } %>\n<img\nsrc=\"/install-edge.png\" alt=\"edge\">\n<span data-disabled=\"1\">x</span>\n",
         )
         .write(
             "app/views/drafts/_form.html.erb",
@@ -93,6 +93,9 @@ class DraftsControllerTest < ActionDispatch::IntegrationTest
     assert_match(/name="article\[tag_ids\]\[\]" value="2".*name="article\[tag_ids\]\[\]" value="1"/m, response.body)
     assert_select "[action$='/drafts']"
     assert_select "form.quick[action$='/drafts']"
+    # A name after any whitespace, and only a whole one.
+    assert_select "[src*='install-edge']"
+    assert_select "[disabled]", 0
     assert_select "form.quick button[params]", 0
   end
 

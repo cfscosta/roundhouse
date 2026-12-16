@@ -15835,6 +15835,26 @@ fn setting_program(source: &[u8], file: &str, wanted: &[String]) -> Option<Strin
                 if here || touches_local(&stmt) {
                     out.push_str(&format!("if {}\n{inner}else\n{other}end\n", text(src, &branch.predicate(), wanted)));
                 }
+            } else if let Some(branch) = stmt.as_case_node() {
+                // `case`/`when`, kept whole as `if` is: each arm's assignments under its own conditions.
+                let mut here = false;
+                let mut arms = String::new();
+                for when in branch.conditions().iter() {
+                    let Some(when) = when.as_when_node() else { continue };
+                    let mut inner = String::new();
+                    emit(body_of(when.statements()), src, wanted, &mut inner, &mut here);
+                    let conditions: Vec<String> = when.conditions().iter().map(|c| text(src, &c, wanted)).collect();
+                    arms.push_str(&format!("when {}\n{inner}", conditions.join(", ")));
+                }
+                let mut other = String::new();
+                if let Some(e) = branch.else_clause() {
+                    emit(body_of(e.statements()), src, wanted, &mut other, &mut here);
+                }
+                *assigns |= here;
+                if here || touches_local(&stmt) {
+                    let subject = branch.predicate().map(|p| text(src, &p, wanted)).unwrap_or_default();
+                    out.push_str(&format!("case {subject}\n{arms}else\n{other}end\n"));
+                }
             } else if let Some(branch) = stmt.as_unless_node() {
                 let mut inner = String::new();
                 let mut here = false;
@@ -19592,6 +19612,12 @@ mod show_exceptions_tests {
         let rescuable = method.find("__value = (:rescuable)").unwrap();
         assert!(start < none && none < rescuable, "{method}");
         assert_eq!(read("  config.cache_classes = false\n"), None);
+    }
+
+    #[test]
+    fn a_case_arm_keeps_its_condition() {
+        let method = read("  config.action_dispatch.show_exceptions = :none\n  case ENV[\"RESCUE\"]\n  when \"1\"\n    config.action_dispatch.show_exceptions = :rescuable\n  end\n").unwrap();
+        assert!(method.contains("case ENV[\"RESCUE\"]\nwhen \"1\"\n__value = (:rescuable)"), "{method}");
     }
 
     #[test]

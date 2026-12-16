@@ -1591,8 +1591,9 @@ module ActionView
     def self.button_to_param_entry(name, position, value)
       value_attr = value.nil? ? "" : %( value="#{html_escape(value.to_s)}")
       # A NUL in the name would split the sort prefix early; the prefix
-      # drops it (the attribute keeps it, escaped).
-      "#{name.delete("\u0000")}\u0000#{position.to_s.rjust(9, "0")}\u0000<input type=\"hidden\" name=\"#{html_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
+      # drops it (the attribute keeps it, escaped). `split`/`join`, not
+      # `delete`, which not every target maps.
+      "#{name.split("\u0000").join}\u0000#{position.to_s.rjust(9, "0")}\u0000<input type=\"hidden\" name=\"#{html_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
     end
 
     def self.csrf_token_hidden_input_for(action, method)

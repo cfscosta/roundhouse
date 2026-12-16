@@ -609,13 +609,9 @@ module Dom
     ["*=", "^=", "$="].each do |op|
       at = pred.index(op)
       next if at.nil? || pred.include?("=\"")
-      name = pred[0, at].to_s
+      value = attr_value(tag, pred[0, at].to_s)
+      return false if value.nil?
       want = pred[at + 2, pred.length].to_s
-      start = tag.index(" #{name}=\"")
-      return false if start.nil?
-      rest = tag[start + name.length + 3, tag.length].to_s
-      close = rest.index("\"")
-      value = close.nil? ? rest : rest[0, close].to_s
       escaped = want.gsub(">", "&gt;").gsub("<", "&lt;")
       return case op
              when "*=" then value.include?(want) || value.include?(escaped)
@@ -623,15 +619,50 @@ module Dom
              else value.end_with?(want) || value.end_with?(escaped)
              end
     end
-    tag.include?(pred) || tag.include?(pred.gsub(">", "&gt;").gsub("<", "&lt;").gsub("'", "&#39;"))
+    eq = pred.index("=\"")
+    return !attr_value(tag, pred).nil? if eq.nil?
+    value = attr_value(tag, pred[0, eq].to_s)
+    return false if value.nil?
+    want = pred[eq + 2, pred.length - eq - 3].to_s
+    value == want || value == want.gsub(">", "&gt;").gsub("<", "&lt;").gsub("'", "&#39;")
   end
 
-  # Whether a start tag carries the attribute a predicate names: a
-  # `name="value"` predicate is matched whole, a bare name at a word
-  # boundary, so `checked` does not hold on `data-checked-by`.
+  # Whether a start tag carries the attribute a predicate names, with the
+  # value it names if any, so `checked` does not hold on `data-checked-by`.
   def self.attr_present?(tag, pred)
-    return tag.include?(pred) if pred.include?("=")
-    [" #{pred}=", " #{pred} ", " #{pred}>", " #{pred}/"].any? { |form| tag.include?(form) }
+    attr_matches?(tag, pred)
+  end
+
+  # The value of attribute `name` in a start tag: "" for a bare one, nil
+  # when absent. The name counts only whole, after HTML whitespace and
+  # before `=`, whitespace, `>` or `/` (`disabled` is not in
+  # `data-disabled`, and `src` may follow a newline).
+  def self.attr_value(tag, name)
+    return nil if name == ""
+    from = 0
+    while (at = tag.index(name, from))
+      before = at == 0 ? "" : tag[at - 1, 1].to_s
+      after = tag[at + name.length, 1].to_s
+      if (before == " " || before == "\n" || before == "\t" || before == "\r") &&
+         (after == "=" || after == " " || after == "\n" || after == "\t" || after == "\r" || after == ">" || after == "/" || after == "")
+        return "" unless after == "="
+        quote = tag[at + name.length + 1, 1].to_s
+        rest = tag[at + name.length + 2, tag.length].to_s
+        if quote == "\"" || quote == "'"
+          close = rest.index(quote)
+          return close.nil? ? rest : rest[0, close].to_s
+        end
+        raw = tag[at + name.length + 1, tag.length].to_s
+        stop = raw.length
+        [" ", ">", "\n", "\t"].each do |c|
+          k = raw.index(c)
+          stop = k if !k.nil? && k < stop
+        end
+        return raw[0, stop].to_s
+      end
+      from = at + 1
+    end
+    nil
   end
 
   def self.selector_attrs(chunk)
