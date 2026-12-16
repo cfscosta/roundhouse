@@ -813,10 +813,18 @@ module ActiveStorage
     # the row exists — campfire's `attachment&.analyze` in its create
     # path then has nothing left to do. The analyzer itself is a
     # per-target seam (it reads bytes; see `ImageAnalyzer`).
+    # Per-target checksum seam: the ruby family (`runtime/spinel/active_storage_disk.rb`)
+    # reopens this with `Digest::MD5.base64digest(data)`, matching Rails' ActiveStorage
+    # MD5 base64 checksums stored by fixture and direct uploads.
+    def self.compute_checksum(data)
+      ""
+    end
+
     def self.create_and_upload!(data, filename, content_type)
       key = generate_key(filename, data.length)
       dims = ImageAnalyzer.dimensions(data, content_type)
       metadata = BlobMetadata.new(dims[0], dims[1])
+      checksum = compute_checksum(data)
       service.upload(key, data)
       id = ActiveRecord.adapter.insert("active_storage_blobs", {
         "key" => key,
@@ -825,10 +833,10 @@ module ActiveStorage
         "metadata" => metadata.to_json,
         "service_name" => "local",
         "byte_size" => data.length,
-        "checksum" => "",
+        "checksum" => checksum,
         "created_at" => ActiveSupport.db_now,
       })
-      Blob.new(id, key, filename, content_type, data.length, metadata, "")
+      Blob.new(id, key, filename, content_type, data.length, metadata, checksum)
     end
 
     # Rails' `create_before_direct_upload!`: the ROW ONLY. A direct
