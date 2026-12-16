@@ -29,13 +29,17 @@ module ActionView
     type select_selected_value = select_scalar | Array[select_scalar]
     type select_selected_hash = Hash[Symbol | String, select_selected_value]
     type select_selected = select_selected_value | select_selected_hash | Array[select_scalar | select_selected_hash]
-    class SafeOptionTags < String
+    class SafeOptionTags
+      @html: String
+      def initialize: (String html) -> void
       def html_safe?: () -> bool
       def html_safe: () -> SafeOptionTags
-      def to_s: () -> SafeOptionTags
+      def to_s: () -> String
+      def +: (String | SafeOptionTags other) -> String
+      def ==: (Object other) -> bool
     end
     def self.mark_option_tags: (String | SafeOptionTags html) -> (String | SafeOptionTags)
-    def self.options_for_select: (String | Array[select_option_element] | Hash[select_scalar, select_scalar] | nil container, ?select_selected selected) -> (String | SafeOptionTags)
+    def self.options_for_select: (String | SafeOptionTags | Array[select_option_element] | Hash[select_scalar, select_scalar] | nil container, ?select_selected selected) -> (String | SafeOptionTags)
     def self.select_tag: (String | Symbol name, ?(String | SafeOptionTags | select_attr_hash | nil) option_tags, ?select_attr_hash opts) -> (String | SafeOptionTags)
     def self.select_tag_html: (String | Symbol name, ?(String | SafeOptionTags | select_attr_hash | nil) option_tags, ?select_attr_hash opts) -> (String | SafeOptionTags)
     def self.build_select_tag: (String | Symbol name, (String | SafeOptionTags | select_attr_hash | nil) option_tags, select_attr_hash opts, bool trusted_options) -> (String | SafeOptionTags)

@@ -259,8 +259,14 @@ module ActionView
     # Marks generated option markup as trusted across value boundaries even on
     # runtimes without the CRuby `SafeString` overlay, so
     # `opts = options_for_select(...); select_tag("x", opts)` renders `<option>`
-    # tags unescaped while ordinary Strings stay escaped.
-    class SafeOptionTags < String
+    # tags unescaped while ordinary Strings stay escaped. Uses a plain wrapper
+    # rather than subclassing `String` to keep the shared runtime free of
+    # built-in subclasses.
+    class SafeOptionTags
+      def initialize(html)
+        @html = html.to_s
+      end
+
       def html_safe?
         true
       end
@@ -270,14 +276,22 @@ module ActionView
       end
 
       def to_s
-        self
+        @html
+      end
+
+      def +(other)
+        @html + other.to_s
+      end
+
+      def ==(other)
+        other.is_a?(SafeOptionTags) ? @html == other.to_s : @html == other.to_s
       end
     end
 
     def self.mark_option_tags(html)
       return html if html.is_a?(SafeOptionTags)
       marked = raw(html)
-      return marked unless marked.class == String
+      return marked.freeze unless marked.class == String
       SafeOptionTags.new(html).freeze
     end
 
@@ -288,6 +302,7 @@ module ActionView
     # the result is marked safe so a subsequent `select_tag` does not escape
     # entities a second time.
     def self.options_for_select(container, selected = nil)
+      return container if container.is_a?(SafeOptionTags)
       return mark_option_tags(html_escape(container)) if container.is_a?(String)
       return mark_option_tags("") if container.nil?
 
@@ -367,7 +382,7 @@ module ActionView
             has_prompt = true
             prompt = v
           else
-            multiple = true if sym == :multiple && v
+            multiple = v ? true : false if sym == :multiple
             has_custom_name = true if sym == :name
             attrs[sym] = v
           end
@@ -383,7 +398,7 @@ module ActionView
             has_prompt = true
             prompt = v
           else
-            multiple = true if sym == :multiple && v
+            multiple = v ? true : false if sym == :multiple
             has_custom_name = true if sym == :name
             attrs[sym] = v
           end
