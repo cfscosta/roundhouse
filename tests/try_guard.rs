@@ -461,3 +461,11 @@ fn a_union_of_core_values_keeps_the_nil_guard_only_if_every_variant_answers() {
     assert!(!src.contains("x && x.squish"), "an Integer answers no `squish`:\n{src}");
     assert!(src.contains("x.squish if x.is_a?(Stack)"), "{src}");
 }
+
+/// ...and the core variants that do answer are tested beside the app's definers: an Array in `Array | Integer` still
+/// pushes, where the app-only narrowing answered nil for it.
+#[test]
+fn a_union_tests_its_answering_core_variant_beside_the_app_definers() {
+    let src = probe("    x = other ? [1] : 7\n    x.try(:push, 2)\n");
+    assert!(src.contains("x.is_a?(Array)") && src.contains("x.is_a?(Stack)"), "{src}");
+}

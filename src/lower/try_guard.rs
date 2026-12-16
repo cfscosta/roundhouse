@@ -137,6 +137,20 @@ pub(crate) fn rewrite_node(
         }
         other => other,
     };
+    // Not the app's definers alone on a union some of whose core values answer: `Array | Integer` with `push` would
+    // answer nil for the Array, where Rails pushes.
+    let arms = match (arms, recv.ty.as_ref()) {
+        (Some(mut arms), Some(Ty::Union { variants })) if !arms.is_empty() => {
+            for class in variants.iter().filter_map(core_class_of).filter(|class| answerers.contains(class)) {
+                let class = Symbol::from(class);
+                if !arms.contains(&class) {
+                    arms.push(class);
+                }
+            }
+            (arms.len() <= MAX_ARMS).then_some(arms)
+        }
+        (other, _) => other,
+    };
     let mut replaced = match arms {
         // Nothing in the tree defines it and it is not `try!`: the only
         // answer `try` can give is nil. Folding rather than emitting a
@@ -247,6 +261,18 @@ fn core_value_answerers(name: &str) -> Vec<&'static str> {
 /// one of Ruby's own classes defines the name. ActiveSupport's additions do not count there: the nil guard calls the
 /// name on whatever arrives, and the emitted runtime does not hold every one of them (`String#squish` is a lowering
 /// that needs the String's type), so `other.try(:squish)` would raise where it answers nil today.
+fn core_class_of(ty: &Ty) -> Option<&'static str> {
+    match ty {
+        Ty::Str => Some("String"),
+        Ty::Sym => Some("Symbol"),
+        Ty::Int => Some("Integer"),
+        Ty::Float => Some("Float"),
+        Ty::Array { .. } | Ty::Tuple { .. } => Some("Array"),
+        Ty::Hash { .. } | Ty::Record { .. } => Some("Hash"),
+        _ => None,
+    }
+}
+
 fn may_hold_one_of(ty: &Ty, answerers: &[&'static str], unknown: bool) -> bool {
     let is = |class: &str| answerers.contains(&class);
     match ty {
