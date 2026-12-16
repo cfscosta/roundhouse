@@ -484,7 +484,9 @@ pub(super) fn push_schema_methods(
             // false/nil on those lanes anyway.
             let demanded = demanded.get_or_insert_with(|| demanded_names(models));
             for (name, runtime, ret) in pending_change_methods(col) {
+                // Not over a column of that name (`foo_change` beside `foo`): its reader answers it.
                 if demanded.contains(&name)
+                    && !table.columns.iter().any(|c| c.name == name)
                     && !super::associations::model_defines_instance_method(model, &name)
                 {
                     methods.push(synth_column_delegate(owner, col, name, runtime, ret));
@@ -2900,6 +2902,10 @@ pub(crate) fn is_pending_change_spelling(name: &str) -> bool {
         || (name.starts_with("clear_") && name.ends_with("_change"))
         || (name.starts_with("restore_") && name.ends_with('!'))
         || name.ends_with("_will_change!")
+        || name.ends_with("_change")
+        || name.ends_with("_in_database")
+        || name.starts_with("saved_change_to_")
+        || name.ends_with("_before_last_save")
 }
 
 fn pending_change_methods(col: &Column) -> Vec<(Symbol, &'static str, Ty)> {
@@ -2916,6 +2922,12 @@ fn pending_change_methods(col: &Column) -> Vec<(Symbol, &'static str, Ty)> {
         // `<col>_will_change!`: marks the column pending, so the next
         // save writes it even when its value is unchanged.
         (Symbol::from(format!("{n}_will_change!")), "attribute_will_change!", Ty::Untyped),
+        // `<col>_change`, `<col>_in_database`, `saved_change_to_<col>` and `<col>_before_last_save`: the pair pending,
+        // the stored value, the last save's pair and the value before it.
+        (Symbol::from(format!("{n}_change")), "attribute_change", Ty::Untyped),
+        (Symbol::from(format!("{n}_in_database")), "attribute_in_database", Ty::Untyped),
+        (Symbol::from(format!("saved_change_to_{n}")), "saved_change_to_attribute", Ty::Untyped),
+        (Symbol::from(format!("{n}_before_last_save")), "attribute_before_last_save", Ty::Untyped),
     ]
 }
 
@@ -3377,7 +3389,12 @@ fn synth_initialize(
                 Expr::new(Span::synthetic(), ExprNode::Lit { value: l.clone() }),
                 ty_of_column(&col.col_type),
             )),
-            None => column_default_literal(model, col),
+            // Not the column's default: `attribute :col, default:` replaces it for a new record (`Model::attribute_defaults`).
+            // A temporal column's is a Time the raw slot can't take: the temporal branch below formats it instead.
+            None => match model.attribute_defaults.get(&col.name).filter(|_| !ColumnSlot::classify(col, model).is_temporal()) {
+                Some(default) => Some(with_ty(default.clone(), ty_of_column(&col.col_type))),
+                None => column_default_literal(model, col),
+            },
         };
         let has_default = schema_default.is_some();
         let nullable = matches!(super::ty_of_column_slot(col), Ty::Union { .. })
@@ -3512,6 +3529,41 @@ fn synth_initialize(
                 },
             );
             stmts.push(guard_unless_nil(lookup, raw_assign));
+            // `attribute :placed_at, :datetime, default: -> { Time.current }`: a
+            // record not given the attribute starts at the default, formatted as
+            // a given value is, and evaluated only then, as Rails' lazy default
+            // is. Ruby-family only: a strict target reports it
+            // (`temporal_attribute_default_diagnostics`).
+            // Not under a static `default_scope { where(col: v) }`: its value
+            // (nil too) is what Rails seeds `new` with, over the default.
+            if runtime_relation == super::RuntimeRelation::Present
+                && scoped.is_none()
+                && let Some(attr_default) = model.attribute_defaults.get(&col.name)
+            {
+                let given = Expr::new(Span::synthetic(), ExprNode::Send {
+                    recv: Some(var_ref(attrs.clone())),
+                    method: Symbol::from("key?"),
+                    args: vec![lit_sym(col.name.clone())],
+                    block: None,
+                    parenthesized: false,
+                });
+                // Lifted from the class body before the post-analyze lowerings
+                // ran: the calendar reads (`Date.current`, `Time.zone.now`) and
+                // `Time.current` are grounded here (`ActiveSupport.now`, the
+                // zoned, travelled clock this branch's targets carry), as they
+                // are in a method body. No app `to_fs` formats are in reach.
+                let mut attr_default = attr_default.clone();
+                crate::lower::fused::walk_postorder(&mut attr_default, &mut |e| crate::lower::time_calendar::rewrite_node(e));
+                crate::lower::time_current::rewrite_time_current(&mut attr_default, &Default::default(), true);
+                let assign = Expr::new(Span::synthetic(), ExprNode::Send {
+                    recv: Some(self_ref()),
+                    method: col_storage_setter(col),
+                    args: vec![column.format_cast(attr_default).expect("temporal format")],
+                    block: None,
+                    parenthesized: false,
+                });
+                stmts.push(Expr::new(Span::synthetic(), ExprNode::If { cond: given, then_branch: nil_lit(), else_branch: assign }));
+            }
         } else {
             // A has_json column: `new(settings: { … })` is Rails'
             // `settings=`, the per-key cast-and-merge — through the
@@ -4434,6 +4486,25 @@ fn attribute_storage_read(model: &Model, name: &Symbol) -> Expr {
     }
 }
 
+
+/// Arms for each `alias_attribute :new, :column` of the model: the column's own arm under the alias's name, so a
+/// record's `[]`/`[]=` resolves an alias as Rails' `attribute_aliases` does, whatever the caller knew of its type.
+fn alias_arms(model: &Model, table: &Table, arms: &[crate::expr::Arm]) -> Vec<crate::expr::Arm> {
+    let mut out = Vec::new();
+    for (new, old) in crate::ingest::alias_attribute::aliases_over(model, &table.columns) {
+        let found = arms.iter().find(|a| matches!(&a.pattern, crate::expr::Pattern::Lit { value: Literal::Str { value } } if value == old.as_str())
+            || matches!(&a.pattern, crate::expr::Pattern::Lit { value: Literal::Sym { value } } if *value == old));
+        let Some(arm) = found else { continue };
+        let mut arm = arm.clone();
+        arm.pattern = match &arm.pattern {
+            crate::expr::Pattern::Lit { value: Literal::Str { .. } } => crate::expr::Pattern::Lit { value: Literal::Str { value: new.as_str().to_string() } },
+            _ => crate::expr::Pattern::Lit { value: Literal::Sym { value: new.clone() } },
+        };
+        out.push(arm);
+    }
+    out
+}
+
 fn synth_index_read(owner: &ClassId, table: &Table, model: &Model, runtime_relation: super::RuntimeRelation) -> MethodDef {
     let name = Symbol::from("name");
     let ruby_family = runtime_relation == super::RuntimeRelation::Present;
@@ -4489,6 +4560,8 @@ fn synth_index_read(owner: &ClassId, table: &Table, model: &Model, runtime_relat
             }),
         })
         .collect();
+    let aliased = alias_arms(model, table, &arms);
+    arms.extend(aliased);
 
     if ruby_family {
         // #1556 hydrates these declared aliases through their casting
@@ -5172,9 +5245,14 @@ fn enum_int_call(model: &Model, col: &Column, text: Expr) -> Option<Expr> {
 fn enum_int_call_as(model: &Model, col: &Column, text: Expr, nullable: bool) -> Option<Expr> {
     let (_, values, value_ty) = enum_arrays(model, col)?;
     let text_for_nil = text.clone();
+    // `validate: true`: an unknown value is kept for the enum's inclusion
+    // validation to reject (ingest refuses it on an Integer mapping).
+    let kept = model.enum_validated.contains(&col.name);
     let method = match (&value_ty, nullable) {
         (Ty::Int, false) => "enum_int",
         (Ty::Int, true) => "enum_int_or_nil",
+        (_, false) if kept => "enum_str_kept",
+        (_, true) if kept => "enum_str_kept_or_nil",
         (_, false) => "enum_str",
         (_, true) => "enum_str_or_nil",
     };
@@ -5241,7 +5319,7 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
     // `try_into`) bridge the dispatch. Ruby/Spinel emit unwraps Cast
     // as the inner value (no cast operator); TS no-ops or emits
     // `(value as T)` depending on width.
-    let arms: Vec<crate::expr::Arm> = table
+    let mut arms: Vec<crate::expr::Arm> = table
         .columns
         .iter()
         .map(|c| {
@@ -5307,6 +5385,8 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
             }
         })
         .collect();
+    let aliased = alias_arms(model, table, &arms);
+    arms.extend(aliased);
 
     // Same armless-`case` gap as the reader right above (empty
     // `table.columns`): nothing to assign, so the natural no-op body is
@@ -6573,4 +6653,28 @@ fn synth_update_hash(
             mutates_self: false,
             block_param: None,
     }
+}
+
+/// `attribute :col, default:` over a temporal column is lowered by the
+/// Ruby-family constructor only (`RuntimeRelation::Present`): a strict
+/// target's constructor has no formatted-default route yet, so the
+/// declaration is reported rather than dropped.
+pub(crate) fn temporal_attribute_default_diagnostics(app: &crate::App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
+    let mut out = Vec::new();
+    for model in &app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        for (name, default) in &model.attribute_defaults {
+            let Some(col) = table.columns.iter().find(|c| &c.name == name) else { continue };
+            if !ColumnSlot::classify(col, model).is_temporal() {
+                continue;
+            }
+            out.push(crate::diagnostic::Diagnostic::unsupported(
+                default.span,
+                Some(Symbol::from(target)),
+                "attribute",
+                format!("`attribute :{name}, default:` over a date/time column is lowered for the Ruby-family targets only"),
+            ));
+        }
+    }
+    out
 }
