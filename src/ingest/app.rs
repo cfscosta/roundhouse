@@ -3616,6 +3616,9 @@ end
         }
     }
 
+    // The `sig/**/*.rbs` a gem compiled from source ships, under what the app declares itself.
+    read_source_gem_sigs(vfs, dir, auto_source_gems, &mut app);
+
     // Façade typing contracts, merged the same way an app's own `sig/`
     // sidecars are. A façade's `.rbs` is written to describe the REAL
     // shapes consumers chain on, and until now it was applied only at
@@ -4461,6 +4464,70 @@ fn collect_binary_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
     // Deterministic order: the emit is byte-compared across runs, and
     // `read_dir` order is explicitly unspecified by the trait.
     app.binary_assets.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+/// The `sig/**/*.rbs` of each gem compiled from source, merged into `app.rbs_signatures` as the app's own `sig/` is.
+///
+/// A source gem's classes are compiled with the app and typed as its own are, so its RBS says what its methods answer
+/// where its bodies cannot (a memoized reader, `@v ||= …`, which anything in the program may set). What the app
+/// declares itself wins: a method the app's `sig/` already declares keeps that, and the gem's earlier name wins over a
+/// later one. A gem's RBS the parser cannot read is skipped whole, which only leaves its methods undeclared. Only a
+/// gem compiled from source is read: for one that is not, its RBS would describe a class the app does not compile.
+fn read_source_gem_sigs<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[String], app: &mut App) {
+    /// Not an unbounded walk: a gem's `sig/` is small, and a link loop would not end.
+    const LIMIT: usize = 512;
+    let Some(lock) = app.gem_lock.clone() else { return };
+    let roots = crate::i18n::gems::gem_roots(vfs, dir);
+    let mut names: Vec<&String> = lock.source.iter().chain(auto_source_gems.iter()).collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        let Some(version) = lock.version_of(name) else { continue };
+        let Some(installed) = crate::i18n::gems::installed_gem_locked(vfs, &roots, &lock, name, version) else { continue };
+        let sig = installed.join("sig");
+        if vfs.is_symlink(&sig) || !vfs.is_dir(&sig) {
+            continue;
+        }
+        let mut files = Vec::new();
+        let mut stack = vec![sig];
+        let mut walked = 0;
+        while let Some(current) = stack.pop() {
+            walked += 1;
+            if walked > LIMIT {
+                break;
+            }
+            let Ok(mut entries) = vfs.read_dir(&current) else { continue };
+            entries.sort();
+            for entry in entries {
+                if vfs.is_symlink(&entry) {
+                    continue;
+                }
+                if vfs.is_dir(&entry) {
+                    stack.push(entry);
+                } else if entry.extension().is_some_and(|e| e == "rbs") {
+                    files.push(entry);
+                }
+            }
+        }
+        files.sort();
+        for file in files {
+            let Ok(source) = vfs.read_to_string(&file) else { continue };
+            let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_app_signatures(&source));
+            let Ok(signatures) = parsed else { continue };
+            for (class_id, methods) in signatures {
+                let declared = app.rbs_signatures.entry(class_id).or_default();
+                for (method, ty) in methods {
+                    declared.entry(method).or_insert(ty);
+                }
+            }
+            for (class_id, methods) in spellings {
+                let spelled = app.rbs_spellings.entry(class_id).or_default();
+                for (method, how) in methods {
+                    spelled.entry(method).or_insert(how);
+                }
+            }
+        }
+    }
 }
 
 /// A gem compiled from source reads its own files by a path from its code (lucide-rails' `GEM_ROOT.join("icons/

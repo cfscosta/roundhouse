@@ -24156,3 +24156,55 @@ mod filter_ivar_type_app;
 mod filter_ivar_type;
 #[path = "emit_and_run/ractor_shareable.rs"]
 mod ractor_shareable;
+
+#[path = "support/memoized_reader.rs"]
+mod memoized_reader;
+
+macro_rules! gem_reader {
+    ($name:ident, $variant:expr) => {
+        #[test]
+        fn $name() {
+            memoized_reader::app($variant)
+                .write("test/controllers/gem_probes_controller_test.rb", &memoized_reader::integration_test($variant))
+                .run_test("test/controllers/gem_probes_controller_test.rb")
+                .assert_passes();
+        }
+    };
+}
+
+/// A presenter reader written as the `lulalala_presenter` gem writes it (a superclass's memoized, aliased reader) is a
+/// view context once the app declares it `-> ActionView::Base` in its `sig/` (`view_context` and `h` each), so the link
+/// it builds is written as it is. The memo itself is not read.
+gem_reader!(a_declared_reader_in_a_superclass_is_trusted, memoized_reader::DECLARED);
+/// The same from the real gem, ingested as a source gem next to its own `ActiveDecorator::ViewContext` (whose `current`
+/// is `view_context_stack.last`: the framework's own definition, not an app's).
+gem_reader!(a_source_gems_declared_reader_is_trusted, memoized_reader::SOURCE_GEM);
+/// With no declaration nothing says what the memo holds, so the link is escaped.
+gem_reader!(an_undeclared_memoized_reader_is_not_trusted, memoized_reader::UNDECLARED);
+gem_reader!(an_undeclared_source_gem_reader_is_not_trusted, memoized_reader::SOURCE_GEM_UNDECLARED);
+/// A declaration counts only as `ActionView::Base`.
+gem_reader!(a_reader_declared_as_an_app_class_is_not_trusted, memoized_reader::WRONG_TYPE);
+/// Every definition of the name has to be declared or prove itself: a presenter that defines `h` itself, undeclared,
+/// takes the base's declaration with it.
+gem_reader!(an_undeclared_override_of_a_declared_reader_is_not_trusted, memoized_reader::OVERRIDE_UNDECLARED);
+/// The gem ships its own `sig/lulalala_presenter.rbs`, and the app declares nothing: a source gem's RBS is read as the
+/// app's own is.
+gem_reader!(a_source_gems_shipped_sig_declares_its_reader, memoized_reader::SHIPPED_SIG);
+/// What the app declares wins over what the gem ships.
+gem_reader!(an_apps_sig_wins_over_a_gems_shipped_sig, memoized_reader::SHIPPED_SIG_APP_WINS);
+/// A gem's declaration counts only as `ActionView::Base`, and an undeclared override still fails the name.
+gem_reader!(a_gems_shipped_sig_of_an_app_class_is_not_trusted, memoized_reader::SHIPPED_SIG_WRONG_TYPE);
+gem_reader!(an_undeclared_override_of_a_gems_shipped_reader_is_not_trusted, memoized_reader::SHIPPED_SIG_OVERRIDE);
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_declared_reader_in_a_superclass_is_trusted_on_spinel() {
+    memoized_reader::app(memoized_reader::DECLARED).run_spinel(&memoized_reader::render_script(memoized_reader::DECLARED)).assert_passes();
+}
+
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_source_gems_shipped_sig_declares_its_reader_on_spinel() {
+    memoized_reader::app(memoized_reader::SHIPPED_SIG).run_spinel(&memoized_reader::render_script(memoized_reader::SHIPPED_SIG)).assert_passes();
+}

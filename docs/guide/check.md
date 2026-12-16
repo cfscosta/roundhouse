@@ -151,6 +151,18 @@ same table:
   (`def self.instance: () -> instance`) instead of one line per
   subclass. Declare a namespaced class with nested `module` blocks —
   a declaration written `class A::B` is currently keyed as `B`.
+  A gem compiled from source (`source_gems`) is read the same way: the
+  `sig/**/*.rbs` in its own install directory is merged under the app's, so the
+  app's declaration of a method wins over the gem's. A gem's file the reader
+  cannot parse (an overload, a type alias, an interface type) is skipped
+  whole, which leaves its methods undeclared and nothing else. A gem that is
+  not compiled from source is not read this way.
+  A presenter's view-context reader written as a memo (`@v ||= …`) proves
+  nothing by its body, since anything in the program may set `@v`: declare it
+  `-> ActionView::Base` (the reader and each alias of it), in the app's `sig/`
+  or the gem's, and `h.link_to …` through it is written as the html-safe value
+  it is. A name counts only if every definition of it is declared or proves
+  itself by its body.
 - **Sorbet `sig` blocks** — annotations an app on sorbet-runtime has
   already written, read in place from `app/` and `lib/`. A
   `sig { params(user: User).returns(T.nilable(String)) }` above a `def`
