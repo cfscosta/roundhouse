@@ -469,3 +469,15 @@ fn a_union_tests_its_answering_core_variant_beside_the_app_definers() {
     let src = probe("    x = other ? [1] : 7\n    x.try(:push, 2)\n");
     assert!(src.contains("x.is_a?(Array)") && src.contains("x.is_a?(Stack)"), "{src}");
 }
+
+/// Past the arm bound the core arms still go in: with three app definers of `push` and an Array variant, the nil
+/// guard the bound fell back to would call `push` on the Integer.
+#[test]
+fn a_union_core_arm_is_kept_past_the_arm_bound() {
+    let extra = "class Pile\n  def push(x)\n    x\n  end\nend\n\nclass Heap\n  def push(x)\n    x\n  end\nend\n";
+    let stack = "class Stack\n  def push(x)\n    x\n  end\nend\n";
+    let user = "class User < ApplicationRecord\n  def probe(other)\n    x = other ? [1] : 7\n    x.try(:push, 2)\n  end\nend\n";
+    let src = emit(&[("app/models/stack.rb", stack), ("app/models/extra.rb", extra), ("app/models/user.rb", user)]);
+    assert!(!src.contains("x && x.push(2)"), "{src}");
+    assert!(src.contains("x.is_a?(Array)"), "{src}");
+}

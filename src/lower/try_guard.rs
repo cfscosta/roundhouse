@@ -139,17 +139,24 @@ pub(crate) fn rewrite_node(
     };
     // Not the app's definers alone on a union some of whose core values answer: `Array | Integer` with `push` would
     // answer nil for the Array, where Rails pushes.
-    let arms = match (arms, recv.ty.as_ref()) {
-        (Some(mut arms), Some(Ty::Union { variants })) if !arms.is_empty() => {
-            for class in variants.iter().filter_map(core_class_of).filter(|class| answerers.contains(class)) {
+    // Not capped at MAX_ARMS: the core arms are a handful at most, and the nil guard a cap fell back to would call
+    // the name on the variant that does not answer.
+    let arms = match arms {
+        Some(mut arms) if !arms.is_empty() => {
+            let core: Vec<&'static str> = match recv.ty.as_ref() {
+                Some(Ty::Union { variants }) => variants.iter().flat_map(core_classes_of).collect(),
+                Some(ty) => core_classes_of(ty),
+                None => Vec::new(),
+            };
+            for class in core.into_iter().filter(|class| answerers.contains(class)) {
                 let class = Symbol::from(class);
                 if !arms.contains(&class) {
                     arms.push(class);
                 }
             }
-            (arms.len() <= MAX_ARMS).then_some(arms)
+            Some(arms)
         }
-        (other, _) => other,
+        other => other,
     };
     let mut replaced = match arms {
         // Nothing in the tree defines it and it is not `try!`: the only
@@ -261,15 +268,16 @@ fn core_value_answerers(name: &str) -> Vec<&'static str> {
 /// one of Ruby's own classes defines the name. ActiveSupport's additions do not count there: the nil guard calls the
 /// name on whatever arrives, and the emitted runtime does not hold every one of them (`String#squish` is a lowering
 /// that needs the String's type), so `other.try(:squish)` would raise where it answers nil today.
-fn core_class_of(ty: &Ty) -> Option<&'static str> {
+fn core_classes_of(ty: &Ty) -> Vec<&'static str> {
     match ty {
-        Ty::Str => Some("String"),
-        Ty::Sym => Some("Symbol"),
-        Ty::Int => Some("Integer"),
-        Ty::Float => Some("Float"),
-        Ty::Array { .. } | Ty::Tuple { .. } => Some("Array"),
-        Ty::Hash { .. } | Ty::Record { .. } => Some("Hash"),
-        _ => None,
+        Ty::Str => vec!["String"],
+        Ty::Sym => vec!["Symbol"],
+        Ty::Int => vec!["Integer"],
+        Ty::Float => vec!["Float"],
+        Ty::Array { .. } | Ty::Tuple { .. } => vec!["Array"],
+        Ty::Hash { .. } | Ty::Record { .. } => vec!["Hash"],
+        Ty::Class { id, .. } if id.0.as_str() == "Numeric" => vec!["Integer", "Float"],
+        _ => Vec::new(),
     }
 }
 
