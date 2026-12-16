@@ -174,6 +174,7 @@ pub(super) fn ingest_model_with_enum_constants(
     let mut body_shadows: Vec<Symbol> = Vec::new();
     let mut enums: IndexMap<Symbol, Vec<(String, Literal)>> = IndexMap::new();
     let mut enum_defaults: IndexMap<Symbol, Literal> = IndexMap::new();
+    let mut enum_validated: Vec<Symbol> = Vec::new();
     let mut class_attr_defaults: IndexMap<Symbol, Expr> = IndexMap::new();
     let mut primary_key: Option<Symbol> = None;
     // A model body's load-time conditional definitions are not carried
@@ -378,6 +379,9 @@ pub(super) fn ingest_model_with_enum_constants(
                     Ok(Some(ClassBodyExpansion::Enum(expanded))) => {
                         if let Some(d) = expanded.default {
                             enum_defaults.insert(expanded.column.clone(), d);
+                        }
+                        if expanded.validated {
+                            enum_validated.push(expanded.column.clone());
                         }
                         if let Some(mapping) = expanded.mapping {
                             if mapping
@@ -681,6 +685,7 @@ pub(super) fn ingest_model_with_enum_constants(
         body,
         enums,
         enum_defaults,
+        enum_validated,
         attribute_defaults: IndexMap::new(),
         class_attr_defaults,
         lexical_shadows: {
@@ -1680,6 +1685,8 @@ pub(super) struct EnumExpansion {
     pub mapping: Option<Vec<(String, Literal)>>,
     pub default: Option<Literal>,
     pub items: Vec<ModelBodyItem>,
+    /// `validate: true`: see `Model::enum_validated`.
+    pub validated: bool,
 }
 
 /// Table payload of [`EnumExpansion`] without the generated items.
@@ -1690,6 +1697,7 @@ pub struct ConcernEnumDecl {
     pub column: Symbol,
     pub mapping: Vec<(String, Literal)>,
     pub default: Option<Literal>,
+    pub validated: bool,
 }
 
 /// One class-body DSL expansion — `delegated_type` then `enum`. Both
@@ -1737,6 +1745,7 @@ struct EnumDeclaration<'pr> {
     /// fields so a new option cannot vanish the way `default:` did.
     scopes: bool,
     instance_methods: bool,
+    validate: EnumValidate,
 }
 
 fn enum_declaration<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<EnumDeclaration<'pr>> {
@@ -1751,7 +1760,7 @@ fn enum_declaration<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<EnumDeclara
     // Two spellings: `enum :status, <mapping>, **opts` (Rails 7) and the
     // older `enum status: <mapping>, **opts`, where the column and its
     // mapping are the first pair of one keyword hash.
-    let (column, mapping_node, prefix, suffix, default_label, scopes, instance_methods) =
+    let (column, mapping_node, prefix, suffix, default_label, scopes, instance_methods, validate) =
         match symbol_value(&first) {
             Some(col) => {
                 let column: String = col;
@@ -1768,9 +1777,10 @@ fn enum_declaration<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<EnumDeclara
                             enum_default_label(&kh.elements()),
                             enum_bool_option(&kh.elements(), "scopes", true),
                             enum_bool_option(&kh.elements(), "instance_methods", true),
+                            enum_validate_option(&kh.elements()),
                         )
                     }
-                    None => (column, mapping, String::new(), String::new(), None, true, true),
+                    None => (column, mapping, String::new(), String::new(), None, true, true, EnumValidate::No),
                 }
             }
             None => {
@@ -1787,6 +1797,7 @@ fn enum_declaration<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<EnumDeclara
                     enum_default_label(&elements),
                     enum_bool_option(&elements, "scopes", true),
                     enum_bool_option(&elements, "instance_methods", true),
+                    enum_validate_option(&elements),
                 )
             }
         };
@@ -1798,6 +1809,7 @@ fn enum_declaration<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<EnumDeclara
         default_label,
         scopes,
         instance_methods,
+        validate,
     })
 }
 
@@ -1919,6 +1931,7 @@ pub(super) fn expand_enum_decl(
         default_label,
         scopes,
         instance_methods,
+        validate,
     }) = enum_declaration(call)
     else {
         return Ok(None)
@@ -2159,7 +2172,49 @@ pub(super) fn expand_enum_decl(
             leading_blank_line: false,
         }),
     );
-    Ok(Some(EnumExpansion { column: Symbol::from(column.as_str()), mapping, default, items }))
+    // `validate: true` (Rails 7.1): `validates_inclusion_of column, in:
+    // labels`, and the writer keeps an unknown value for it to reject
+    // (`Model::enum_validated`). A stored value that is an Integer can't
+    // hold the unknown String, so that form stays unsupported, as does
+    // `validate:` with options (`allow_nil:`).
+    let validated = match validate {
+        EnumValidate::No => false,
+        EnumValidate::Unsupported => {
+            return Err(IngestError::Unsupported {
+                file: file.into(),
+                message: format!("enum :{column}'s `validate:` with options (allow_nil:) is not modeled; only `validate: true` is"),
+            })
+        }
+        EnumValidate::Yes => {
+            let strings = mapping.as_ref().is_some_and(|m| m.iter().all(|(_, v)| matches!(v, Literal::Str { .. })));
+            if !strings {
+                return Err(IngestError::Unsupported {
+                    file: file.into(),
+                    message: format!("enum :{column}'s `validate: true` is modeled only for String-valued mappings"),
+                });
+            }
+            items.push(ModelBodyItem::Validation {
+                validation: crate::dialect::Validation {
+                    prepend: false,
+                    attribute: Symbol::from(column.as_str()),
+                    // The STORED values: the record holds `"O"` for `open:` in
+                    // `{ open: "O" }`, and a kept unknown is its raw text.
+                    rules: vec![crate::dialect::ValidationRule::Inclusion {
+                        values: mapping.iter().flatten().map(|(_, v)| v.clone()).collect(),
+                        range: None,
+                    }],
+                    if_cond: None,
+                    unless_cond: None,
+                    message: None,
+                },
+                leading_comments: Vec::new(),
+                leading_blank_line: false,
+                span: Span::synthetic(),
+            });
+            true
+        }
+    };
+    Ok(Some(EnumExpansion { column: Symbol::from(column.as_str()), mapping, default, items, validated }))
 }
 
 /// The stored value of one enum label. A literal is what Rails' own
@@ -3699,6 +3754,36 @@ fn enum_bool_option(elements: &ruby_prism::NodeList<'_>, name: &str, default: bo
     default
 }
 
+/// Rails 7.1's `validate:` on `enum`: absent or false is `No`, `true`
+/// is `Yes`, and anything else (`validate: { allow_nil: true }`, a
+/// computed value) is `Unsupported`.
+#[derive(Clone, Copy, PartialEq)]
+enum EnumValidate {
+    No,
+    Yes,
+    Unsupported,
+}
+
+/// The LAST `validate:` wins, as a repeated Ruby keyword does.
+fn enum_validate_option(elements: &ruby_prism::NodeList<'_>) -> EnumValidate {
+    let mut found = EnumValidate::No;
+    for el in elements.iter() {
+        let Some(assoc) = el.as_assoc_node() else { continue };
+        if symbol_value(&assoc.key()).as_deref() != Some("validate") {
+            continue;
+        }
+        let value = assoc.value();
+        found = if value.as_true_node().is_some() {
+            EnumValidate::Yes
+        } else if value.as_false_node().is_some() || value.as_nil_node().is_some() {
+            EnumValidate::No
+        } else {
+            EnumValidate::Unsupported
+        };
+    }
+    found
+}
+
 // `_default:` is the pre-Rails-7 spelling, as `_prefix:` is.
 fn enum_default_label(elements: &ruby_prism::NodeList<'_>) -> Option<String> {
     elements.iter().find_map(|el| {
@@ -3789,11 +3874,18 @@ pub(super) fn ingest_method(
                 params.push(crate::dialect::Param::positional(Symbol::from(
                     constant_id_str(&rp.name()),
                 )));
+            } else if formals.unsupported.is_none()
+                && let Some(tmp) = super::expr::destructured_param_temp(&req)
+            {
+                params.push(crate::dialect::Param::positional(tmp));
             }
         }
         for opt in pn.optionals().iter() {
             if let Some(op) = opt.as_optional_parameter_node() {
-                let default = ingest_expr(&op.value(), file)?;
+                let mut default = ingest_expr(&op.value(), file)?;
+                if formals.unsupported.is_none() {
+                    default = super::expr::bind_destructured_locals_in_default(&pn, default);
+                }
                 params.push(crate::dialect::Param::with_default(
                     Symbol::from(constant_id_str(&op.name())),
                     default,
@@ -3820,6 +3912,10 @@ pub(super) fn ingest_method(
                 params.push(crate::dialect::Param::positional(Symbol::from(
                     constant_id_str(&pp.name()),
                 )));
+            } else if formals.unsupported.is_none()
+                && let Some(tmp) = super::expr::destructured_param_temp(&post)
+            {
+                params.push(crate::dialect::Param::positional(tmp));
             }
         }
         // Keyword params (`def recent_threads(amount, for_user: nil)`),
@@ -3828,7 +3924,10 @@ pub(super) fn ingest_method(
         // `for_user` — an ArgumentError at every kwarg call site.
         for kw in pn.keywords().iter() {
             if let Some(okw) = kw.as_optional_keyword_parameter_node() {
-                let default = ingest_expr(&okw.value(), file)?;
+                let mut default = ingest_expr(&okw.value(), file)?;
+                if formals.unsupported.is_none() {
+                    default = super::expr::bind_destructured_locals_in_default(&pn, default);
+                }
                 params.push(crate::dialect::Param::keyword(
                     Symbol::from(constant_id_str(&okw.name())),
                     Some(default),
@@ -3914,6 +4013,12 @@ pub(super) fn ingest_method(
     let body = match def.body() {
         Some(b) => super::expr::with_block_param(super::expr::def_block_param(block_param.as_ref().map(|p| p.name.clone()), Some(&b)), || ingest_expr(&b, file))?,
         None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
+    };
+    let body = match def.parameters() {
+        Some(pn) if formals.unsupported.is_none() => {
+            super::expr::destructure_method_params(&pn, body, file)?
+        }
+        _ => body,
     };
 
     Ok(MethodDef {
