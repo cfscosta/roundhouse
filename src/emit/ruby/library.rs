@@ -9454,6 +9454,16 @@ pub(crate) fn apply_constant_rooting(
         .map(|m| m.name.0.as_str().to_string())
         .chain(app.library_classes.iter().map(|c| c.name.0.as_str().to_string()))
         .chain(lcs.iter().map(|c| c.name.0.as_str().to_string()))
+        // …and every namespace the view emit opens on the way to a view
+        // module. `app/views/api/v1/audit/events/` makes the module
+        // `Views::Api::V1::Audit` though no template is named after it,
+        // and inside `Views::Api::V1::Widgets` Ruby's lexical lookup of
+        // `Audit` stops there all the same (#2494).
+        .chain(lcs.iter().flat_map(|c| {
+            let segs: Vec<&str> = c.name.0.as_str().split("::").collect();
+            let view = segs.first() == Some(&"Views");
+            (2..segs.len()).filter(move |_| view).map(move |i| segs[..i].join("::"))
+        }))
         .collect();
     let known = |n: &str| class_names.contains(n);
     for lc in lcs.iter_mut() {
@@ -9562,8 +9572,15 @@ fn root_shadowed_constants(
     // … or an ENCLOSING namespace defines it and the full path under
     // that namespace does not exist, which is the nesting the emit
     // introduced. See the prefix note at the call site.
+    //
+    // A view roots it even when the inner path DOES exist, if the
+    // top-level reading has a target too: `Audit::Events` in a template
+    // means the top-level class, never the `Views::…::Audit::Events`
+    // view module a sibling directory happens to create. A template has
+    // no lexical scope of its own, so the top level always wins there.
     let by_enclosing = prefixes.iter().map(String::as_str).chain(view.then_some(own)).any(|p| {
-        known(&format!("{p}::{}", head.as_str())) && !known(&format!("{p}::{joined}"))
+        known(&format!("{p}::{}", head.as_str()))
+            && (!known(&format!("{p}::{joined}")) || (view && known(&joined)))
     });
     if !by_own_segment && !by_enclosing {
         return;
