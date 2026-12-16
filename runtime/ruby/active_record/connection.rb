@@ -787,15 +787,20 @@ module ActiveRecord
     end
 
     def assign_attributes(attributes)
+      _assign_attributes_hash(attributes)
+    end
+
+    # Not a call to `assign_attributes`: Rails' alias keeps the original body when a model overrides it.
+    def attributes=(attributes)
+      _assign_attributes_hash(attributes)
+    end
+
+    def _assign_attributes_hash(attributes)
       unless attributes.is_a?(Hash)
         raise ArgumentError, "assign_attributes requires an attribute Hash"
       end
       attributes.each { |name, value| _assign_mass_attribute(name.to_s, value) }
       nil
-    end
-
-    def attributes=(attributes)
-      assign_attributes(attributes)
     end
 
     def _assign_mass_attribute(name, value)
