@@ -45,9 +45,16 @@ module ActiveSupport
       elsif receiver.is_a?(Integer) || receiver.is_a?(Float)
         receiver - duration.value
       elsif receiver.is_a?(ActiveSupport::Duration)
+        # Keep to_i/to_f on the poly receiver for Spinel compatibility;
+        # compare `i.to_f == f` (not `f == i`) so Integers above 2**53 keep
+        # exact integer subtraction while fractional Floats still take `f`.
         f = receiver.to_f
         i = receiver.to_i
-        new((f == i ? i : f) - duration.value)
+        if i.to_f == f
+          new(i - duration.value)
+        else
+          new(f - duration.value)
+        end
       else
         raise TypeError, "cannot subtract ActiveSupport::Duration from #{receiver.class}"
       end

@@ -242,6 +242,18 @@ ctrl2.request = req2
 ctrl2.request_format = :json
 raise "overlay ctrl2 format" unless ctrl2.request_format == :json
 raise "overlay req2 format" unless req2.format.to_sym.to_s == "json"
+
+# Endpoint setup (`assign_request_format`) seeds controller format without
+# clobbering a retained request's incoming non-JSON format such as `:xml`.
+ctrl3 = ActionController::Base.new
+req3 = ActionDispatch::Request.for({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/feed.xml" })
+req3.format = "xml"
+ctrl3.request = req3
+ctrl3.assign_request_format(:html)
+raise "endpoint ctrl3 format" unless ctrl3.request_format == :html
+raise "endpoint req3 format clobbered: #{req3.format.to_sym}" unless req3.format.to_sym == :xml
+ctrl3.request_format = :json
+raise "explicit set after endpoint seed" unless ctrl3.request_format == :json && req3.format.to_sym == :json
 puts "ALL OK"
 "#;
     let out = std::process::Command::new("ruby")
@@ -253,6 +265,120 @@ puts "ALL OK"
     assert!(
         out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ALL OK"),
         "request_format= sync check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn mixed_receiver_untyped_operand_and_float_union_and_spinel_duration_sub_precision() {
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/services/mixed_duration.rb",
+            r#"
+class CustomClock
+  def +(other)
+    other
+  end
+
+  def -(other)
+    other
+  end
+end
+
+module MixedDuration
+  OFFSET = 5.minutes
+
+  def self.shift_mixed_untyped(flag, bag)
+    recv = flag ? Time.current : CustomClock.new
+    recv - bag[:offset]
+  end
+
+  def self.shift_time_or_float(flag)
+    (flag ? Time.current : 1000.0) - OFFSET
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    _a = MixedDuration.shift_mixed_untyped(true, { offset: 5.minutes })\n    _b = MixedDuration.shift_time_or_float(false)\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ]
+    .into_iter()
+    .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+    .collect();
+
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest tree");
+    roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Spinel);
+
+    // `shift_time_or_float` must NOT force the `(Time | Float) - OFFSET` result type to `Ty::Time`.
+    let mixed_cls = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "MixedDuration")
+        .expect("MixedDuration class");
+    let tof = mixed_cls
+        .methods
+        .iter()
+        .find(|m| m.name.as_str() == "shift_time_or_float")
+        .expect("shift_time_or_float method");
+    assert_ne!(
+        tof.body.ty,
+        Some(roundhouse::ty::Ty::Time),
+        "Time | Float receiver must not be forced to Ty::Time: {:?}",
+        tof.body.ty
+    );
+
+    let ctrl_lcs: Vec<_> = app
+        .controllers
+        .iter()
+        .map(roundhouse::lower::lower_controller_to_library_class)
+        .collect();
+    app.library_classes.extend(ctrl_lcs);
+    let emitted: HashMap<String, String> = roundhouse::emit::ruby::emit_library(&app)
+        .into_iter()
+        .map(|f| (f.path.to_string_lossy().into_owned(), f.content))
+        .collect();
+    let mixed_rb = emitted
+        .iter()
+        .find(|(p, _)| p.ends_with("mixed_duration.rb"))
+        .map(|(_, c)| c.as_str())
+        .expect("mixed_duration.rb emitted");
+    assert!(
+        mixed_rb.contains("recv.is_a?(Time)")
+            && mixed_rb.contains("ActiveSupport::Duration.time_operand(bag[:offset])")
+            && !mixed_rb.contains("ActiveSupport::Duration.sub(recv"),
+        "expected runtime Time guard for mixed receiver with untyped operand:\n{mixed_rb}"
+    );
+
+    // Verify Spinel runtime `ActiveSupport::Duration.sub` keeps exact precision > 2**53.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = r#"
+require_relative "runtime/spinel/active_support_duration"
+
+big = ActiveSupport::Duration.seconds(9007199254740993)
+one = ActiveSupport::Duration.seconds(1)
+diff = ActiveSupport::Duration.sub(big, one)
+raise "expected exact Integer 9007199254740992, got #{diff.seconds.inspect} (#{diff.seconds.class})" unless diff.seconds == 9007199254740992 && diff.seconds.is_a?(Integer)
+
+frac = ActiveSupport::Duration.sub(ActiveSupport::Duration.seconds(5.5), one)
+raise "expected Float 4.5, got #{frac.seconds.inspect}" unless frac.seconds == 4.5 && frac.seconds.is_a?(Float)
+puts "ALL OK"
+"#;
+    let out = std::process::Command::new("ruby")
+        .arg("-e")
+        .arg(script)
+        .current_dir(root)
+        .output()
+        .expect("ruby is on PATH");
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ALL OK"),
+        "Spinel Duration.sub precision check failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );

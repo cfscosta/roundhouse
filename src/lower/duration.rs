@@ -366,6 +366,17 @@ fn is_time_only_ty(ty: &Ty) -> bool {
     }
 }
 
+fn is_definitely_time_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::Time => true,
+        Ty::Union { variants } => {
+            variants.iter().any(|v| matches!(v, Ty::Time))
+                && variants.iter().all(|v| matches!(v, Ty::Time | Ty::Nil))
+        }
+        _ => false,
+    }
+}
+
 /// `<t> - <dur>` / `<t> + <dur>` → the Duration's seconds, which is
 /// what the CRuby overlay's `Time#-` reopen unwraps to before calling
 /// through. `Time ± Numeric` is a `Time` on every ruby-family runtime
@@ -389,7 +400,10 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
     );
     if is_static_time_arith {
         let ExprNode::Send { recv, args, .. } = &mut *expr.node else { unreachable!() };
-        let recv_is_time = recv.as_ref().and_then(|r| r.ty.as_ref()).is_some_and(is_time_only_ty);
+        let recv_is_definitely_time = recv
+            .as_ref()
+            .and_then(|r| r.ty.as_ref())
+            .is_some_and(is_definitely_time_ty);
         let dur = take(&mut args[0]);
         let span = dur.span;
         args[0] = Expr::new(
@@ -403,7 +417,7 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
             },
         );
         args[0].ty = Some(Ty::Union { variants: vec![Ty::Int, Ty::Float].into() });
-        if recv_is_time {
+        if recv_is_definitely_time {
             expr.ty = Some(Ty::Time);
         }
         return;
@@ -475,6 +489,7 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
     {
         return;
     }
+    let recv_is_time_only = recv.ty.as_ref().is_some_and(is_time_only_ty);
     let operand = take(&mut args[0]);
     let span = operand.span;
     let mut duration = Expr::new(
@@ -487,17 +502,85 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
         id: ClassId(Symbol::from("ActiveSupport::Duration")),
         args: vec![].into(),
     });
-    args[0] = Expr::new(
+    let mut wrapped_operand = Expr::new(
         span,
         ExprNode::Send {
             recv: Some(duration),
             method: Symbol::from("time_operand"),
-            args: vec![operand],
+            args: vec![operand.clone()],
             block: None,
             parenthesized: true,
         },
     );
-    args[0].ty = Some(Ty::Untyped);
+    wrapped_operand.ty = Some(Ty::Untyped);
+    if recv_is_time_only {
+        args[0] = wrapped_operand;
+        return;
+    }
+
+    // Mixed receiver (e.g. `Time | CustomClock`) with an untyped operand:
+    // unwrap Duration operands only when the receiver is a `Time` at runtime,
+    // leaving custom `+`/`-` operators in control for non-`Time` receivers.
+    let expr_span = expr.span;
+    let expr_ty = expr.ty.clone();
+    let op = method.clone();
+    let receiver = take(recv);
+    let (tested, recv_ref) = if matches!(
+        &*receiver.node,
+        ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. }
+    ) {
+        (receiver.clone(), receiver)
+    } else {
+        let name = Symbol::from(format!("_time_recv_{}", expr_span.start));
+        let mut read = Expr::new(receiver.span, ExprNode::Var { id: VarId(0), name: name.clone() });
+        read.ty = receiver.ty.clone();
+        let mut assign = Expr::new(
+            expr_span,
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name },
+                value: receiver,
+            },
+        );
+        assign.ty = read.ty.clone();
+        (assign, read)
+    };
+    let mut time_const = Expr::new(expr_span, ExprNode::Const { path: vec![Symbol::from("Time")] });
+    time_const.ty = Some(Ty::Time);
+    let mut cond = Expr::new(
+        expr_span,
+        ExprNode::Send {
+            recv: Some(tested),
+            method: Symbol::from("is_a?"),
+            args: vec![time_const],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    cond.ty = Some(Ty::Bool);
+    let mut then_branch = Expr::new(
+        expr_span,
+        ExprNode::Send {
+            recv: Some(recv_ref.clone()),
+            method: op.clone(),
+            args: vec![wrapped_operand],
+            block: None,
+            parenthesized: false,
+        },
+    );
+    then_branch.ty = expr_ty.clone();
+    let mut else_branch = Expr::new(
+        expr_span,
+        ExprNode::Send {
+            recv: Some(recv_ref),
+            method: op,
+            args: vec![operand],
+            block: None,
+            parenthesized: false,
+        },
+    );
+    else_branch.ty = expr_ty.clone();
+    *expr = Expr::new(expr_span, ExprNode::If { cond, then_branch, else_branch });
+    expr.ty = expr_ty;
 }
 
 fn is_typed_duration(expr: &Expr) -> bool {

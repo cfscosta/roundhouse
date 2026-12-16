@@ -28,6 +28,14 @@ module ActionController
       value
     end
 
+    # Seed the controller's `request_format` without rewriting the retained
+    # `request.format` (used by `Main.run_endpoint`, which maps non-JSON
+    # controller formats to `:html` while the request keeps its incoming format
+    # such as `:xml`, `:rss`, `:js`, or `:turbo_stream`).
+    def assign_request_format(value)
+      @request_format = value
+    end
+
     def request_host_for_redirect
       r = @request
       return "" if r.nil?
