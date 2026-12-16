@@ -73,6 +73,8 @@ class ActiveSupportInflectionsTest < Minitest::Test
     end
     assert_raises(NoMethodError) { ActiveSupport.upcase_first(nil) }
     assert_raises(NoMethodError) { ActiveSupport.downcase_first(nil) }
+    refute ActiveSupport.upcase_first("".freeze).frozen?, "upcase_first('') should return an unfrozen copy"
+    refute ActiveSupport.downcase_first("".freeze).frozen?, "downcase_first('') should return an unfrozen copy"
   end
 
   def test_ordinalize_matches_rails_integer_rules

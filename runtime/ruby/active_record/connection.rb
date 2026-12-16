@@ -3339,6 +3339,14 @@ module ActiveRecord
             remaining.push(name)
           end
         end
+        # Keep any unloaded-write markers added by a custom writer during restoration
+        # for columns outside the restored set.
+        live = @__unloaded_writes
+        unless live.nil?
+          live.each do |name|
+            remaining.push(name) unless remaining.include?(name) || restored.include?(name)
+          end
+        end
         @__unloaded_columns = unloaded
         @__unloaded_writes = remaining.empty? ? nil : remaining
       end

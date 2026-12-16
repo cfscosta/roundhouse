@@ -3241,7 +3241,7 @@ fn ingest_namespace_route(
     let (mut path, mut module, mut as_prefix) =
         (Some(name.clone()), Some(name.clone()), Some(name));
     let mut defaults: IndexMap<Symbol, (String, Span)> = IndexMap::new();
-    let mut format_false = false;
+    let mut format_disabled: Option<&str> = None;
     if let Some(args) = call.arguments() {
         for arg in args.arguments().iter() {
             let Some(kh) = arg.as_keyword_hash_node() else { continue };
@@ -3251,10 +3251,11 @@ fn ingest_namespace_route(
                 let value = assoc.value();
                 note_required_format(call, file, cx, key.as_str(), &value, &mut defaults);
                 if key == "format" && value.as_false_node().is_some() {
-                    format_false = true;
+                    format_disabled = Some("true");
                     continue;
                 }
                 if key == "format" && note_scope_format(&value, file, &mut defaults) {
+                    format_disabled = Some("false");
                     continue;
                 }
                 if key == "defaults" {
@@ -3274,11 +3275,11 @@ fn ingest_namespace_route(
         }
     }
     let mut entries = cx.with_scope_constraints(None, || block_entries(call, file, None, cx))?;
-    if format_false {
+    if let Some(disabled) = format_disabled {
         let mut outer = IndexMap::new();
         outer.insert(
             Symbol::from(crate::dialect::FORMAT_DISABLED),
-            "true".to_string(),
+            disabled.to_string(),
         );
         merge_outer_constraints(&mut entries, &outer);
     }
@@ -3324,7 +3325,7 @@ fn ingest_scope_route(
     let mut frame: IndexMap<Symbol, Option<String>> = IndexMap::new();
     let mut seen_keys: HashSet<String> = HashSet::default();
     let mut mask_all = false;
-    let mut format_false = false;
+    let mut format_disabled: Option<&str> = None;
     let mut constrained_format: Option<String> = None;
     let guard = request_guard(call, file)?;
     if let Some(args) = call.arguments() {
@@ -3371,9 +3372,11 @@ fn ingest_scope_route(
                         None => mask_all = true,
                     }
                     "format" if value.as_false_node().is_some() => {
-                        format_false = true;
+                        format_disabled = Some("true");
                     }
-                    "format" if note_scope_format(&value, file, &mut defaults) => {}
+                    "format" if note_scope_format(&value, file, &mut defaults) => {
+                        format_disabled = Some("false");
+                    }
                     // `format:` stays on `note_required_format`; router/lowering internal keys and other scope options are not segment requirements.
                     "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::dialect::FORMAT_DISABLED | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "shallow" | "shallow_path" | "shallow_prefix" | "path_names" | "action" | "to" | "via" | "blocks" | "options" => {}
                     _ if !key.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&key.as_str()) => {
@@ -3395,11 +3398,11 @@ fn ingest_scope_route(
         Some(controller) => cx.with_scope_controller(Some(controller), || block_entries(call, file, None, cx)),
         None => block_entries(call, file, None, cx),
     })?;
-    if format_false {
+    if let Some(disabled) = format_disabled {
         let mut outer = IndexMap::new();
         outer.insert(
             Symbol::from(crate::dialect::FORMAT_DISABLED),
-            "true".to_string(),
+            disabled.to_string(),
         );
         merge_outer_constraints(&mut entries, &outer);
     }

@@ -312,7 +312,22 @@ end
         )
         .write(
             "app/models/site.rb",
-            "class Site < ApplicationRecord\nend\n",
+            r##"
+class Site < ApplicationRecord
+  def token=(val)
+    self.title = nil if val.nil? && slug == "s-custom"
+    super
+  end
+
+  def self.upcase_empty
+    "".freeze.upcase_first
+  end
+
+  def self.downcase_empty
+    "".freeze.downcase_first
+  end
+end
+"##,
         )
         .write(
             "app/controllers/application_controller.rb",
@@ -325,6 +340,20 @@ module Api
   class SitesController < ApplicationController
     def index
       render plain: "api-root"
+    end
+  end
+end
+"##,
+        )
+        .write(
+            "app/controllers/api/v1/sites_controller.rb",
+            r##"
+module Api
+  module V1
+    class SitesController < ApplicationController
+      def index
+        render plain: "api-v1-ping"
+      end
     end
   end
 end
@@ -356,6 +385,15 @@ Rails.application.routes.draw do
   namespace :api, format: false do
     root "sites#index"
     get "ping", to: "sites#index", constraints: { format: /json/ }
+    scope format: "json" do
+      get "json_ping", to: "sites#index"
+    end
+    namespace :v1, format: "json" do
+      get "ping", to: "sites#index"
+    end
+    scope constraints: { format: /json/ } do
+      get "rx_ping", to: "sites#index"
+    end
   end
   scope "/v2", format: false do
     root "sites#index"
@@ -390,6 +428,16 @@ partial.save!
 reloaded = Site.find_by!(slug: "s1")
 raise "expected token nil after restore+nil write, got #{reloaded.token.inspect}" unless reloaded.token.nil?
 raise "expected unselected title write to persist, got #{reloaded.title.inspect}" unless reloaded.title == "keep"
+
+# 1b. Custom writer assigning nil to another unloaded column during restore_attributes persists
+Site.create!(slug: "s-custom", token: "orig-tok", title: "orig-title")
+partial_c = Site.select(:id, :slug).find_by!(slug: "s-custom")
+partial_c.token = "draft"
+partial_c.restore_attributes([:token])
+partial_c.save!
+reloaded_c = Site.find_by!(slug: "s-custom")
+raise "expected custom writer's nil write to unloaded title to persist, got #{reloaded_c.title.inspect}" unless reloaded_c.title.nil?
+raise "expected restored token to remain unchanged in DB, got #{reloaded_c.token.inspect}" unless reloaded_c.token == "orig-tok"
 
 # 2. Partial record 0-arg restore_attributes re-unloads written columns too
 partial2 = Site.select(:id, :slug).find_by!(slug: "s1")
@@ -435,6 +483,23 @@ s_feed_ok, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/site
 raise "expected 200 for /sites/feed.json with explicit format: 'json', got #{s_feed_ok}" unless s_feed_ok == 200
 s_feed_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/sites/feed.xml", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
 raise "expected 404 for /sites/feed.xml, got #{s_feed_rej}" unless s_feed_rej == 404
+
+# 6. Child string format: "json" on scope/namespace re-enables format inside format: false,
+#    while child regex scope constraint does not.
+s_js_ok, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api/json_ping.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /api/json_ping.json, got #{s_js_ok}" unless s_js_ok == 200
+s_js_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api/json_ping.xml", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /api/json_ping.xml, got #{s_js_rej}" unless s_js_rej == 404
+s_ns_ok, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api/v1/ping.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 200 for /api/v1/ping.json, got #{s_ns_ok}" unless s_ns_ok == 200
+s_rx_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api/rx_ping.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+raise "expected 404 for /api/rx_ping.json under format: false, got #{s_rx_rej}" unless s_rx_rej == 404
+
+# 7. Frozen empty string returns unfrozen copy in upcase_first / downcase_first
+raise "Site.upcase_empty should not be frozen" if Site.upcase_empty.frozen?
+raise "Site.downcase_empty should not be frozen" if Site.downcase_empty.frozen?
+raise "Inflector.upcase_first('') should not be frozen" if ActiveSupport::Inflector.upcase_first("".freeze).frozen?
+raise "Inflector.downcase_first('') should not be frozen" if ActiveSupport::Inflector.downcase_first("".freeze).frozen?
 
 puts "PASS"
 "##,
