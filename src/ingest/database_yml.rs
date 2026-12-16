@@ -689,11 +689,14 @@ pub fn database_pragmas(vfs: &dyn Vfs, dir: &Path) -> Vec<(String, Vec<String>)>
     parse(&text)
 }
 
-fn parse(text: &str) -> Vec<(String, Vec<String>)> {
+/// Each environment's primary configuration, with ERB read as empty scalars
+/// and merge keys applied: the flat (`adapter:` at the top) form, or the
+/// one named `primary` of a three-tier environment.
+fn env_primaries(text: &str) -> Vec<(String, serde_yaml_ng::Mapping)> {
     use serde_yaml_ng::Value;
     // ERB is evaluated before the YAML is read. Values it produces are
-    // not ours to know, so each tag reads as an empty scalar; a pragma
-    // whose value was ERB is then dropped by `sql_value`.
+    // not ours to know, so each tag reads as an empty scalar; a value
+    // that was ERB is then dropped by its reader.
     let text = strip_erb(text);
     let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(&text) else { return Vec::new() };
     if doc.apply_merge().is_err() {
@@ -704,7 +707,6 @@ fn parse(text: &str) -> Vec<(String, Vec<String>)> {
     for (env, config) in envs {
         let Value::String(env) = env else { continue };
         let Value::Mapping(config) = config else { continue };
-        // Flat (`adapter:` at the top) or one level of named databases.
         let primary = if config.contains_key("adapter") || config.contains_key("database") {
             Some(config)
         } else {
@@ -713,7 +715,17 @@ fn parse(text: &str) -> Vec<(String, Vec<String>)> {
                 _ => None,
             }
         };
-        let Some(primary) = primary else { continue };
+        if let Some(primary) = primary {
+            out.push((env, primary));
+        }
+    }
+    out
+}
+
+fn parse(text: &str) -> Vec<(String, Vec<String>)> {
+    use serde_yaml_ng::Value;
+    let mut out = Vec::new();
+    for (env, primary) in env_primaries(text) {
         let Some(Value::Mapping(pragmas)) = primary.get("pragmas") else { continue };
         let mut statements = Vec::new();
         for (name, value) in pragmas {
@@ -727,6 +739,32 @@ fn parse(text: &str) -> Vec<(String, Vec<String>)> {
         if !statements.is_empty() {
             out.push((env.clone(), statements));
         }
+    }
+    out.sort();
+    out
+}
+
+/// Each environment's connection pool size for its primary database:
+/// `max_connections:`, or `pool:`, the name Rails read before 8.1 and
+/// still takes when `max_connections` is absent. Only a positive integer
+/// literal; a computed one (`<%= ENV.fetch("RAILS_MAX_THREADS") { 5 } %>`,
+/// the generated file's) is left to the Db shim's own default, which
+/// reads the same variable.
+pub fn database_pool_sizes(vfs: &dyn Vfs, dir: &Path) -> Vec<(String, u32)> {
+    let path = dir.join("config/database.yml");
+    let Ok(bytes) = vfs.read(&path) else { return Vec::new() };
+    let Ok(text) = String::from_utf8(bytes) else { return Vec::new() };
+    pool_sizes(&text)
+}
+
+fn pool_sizes(text: &str) -> Vec<(String, u32)> {
+    use serde_yaml_ng::Value;
+    let mut out = Vec::new();
+    for (env, primary) in env_primaries(text) {
+        let value = primary.get("max_connections").or_else(|| primary.get("pool"));
+        let Some(Value::Number(n)) = value else { continue };
+        let Some(size) = n.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0) else { continue };
+        out.push((env, size));
     }
     out.sort();
     out
@@ -766,7 +804,7 @@ fn strip_erb(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{database_configurations, parse};
+    use super::{database_configurations, parse, pool_sizes};
     use crate::database::DatabaseAdapter;
     use crate::span::FileId;
 
@@ -1007,5 +1045,38 @@ test:
                 vec!["PRAGMA journal_mode = wal".to_string(), "PRAGMA foreign_keys = ON".to_string()]
             )]
         );
+    }
+
+    /// auction-rails: the `default:` anchor's pool is ERB, and the test
+    /// environment states its own for the threads its tests start.
+    #[test]
+    fn a_literal_pool_size_is_read_per_environment() {
+        let yml = r#"
+default: &default
+  adapter: sqlite3
+  max_connections: <%= ENV.fetch("RAILS_MAX_THREADS") { 5 } %>
+  timeout: 5000
+
+development:
+  <<: *default
+  database: storage/development.sqlite3
+
+test:
+  <<: *default
+  database: storage/test.sqlite3
+  max_connections: 20
+
+staging:
+  adapter: sqlite3
+  database: storage/staging.sqlite3
+  pool: 7
+
+production:
+  primary:
+    <<: *default
+    database: storage/production.sqlite3
+    max_connections: 0
+"#;
+        assert_eq!(pool_sizes(yml), vec![("staging".to_string(), 7), ("test".to_string(), 20)]);
     }
 }

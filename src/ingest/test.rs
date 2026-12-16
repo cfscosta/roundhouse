@@ -176,7 +176,7 @@ fn ingest_test_class(
             }
         }
     }
-    let ClassBody { tests, setup, mut inner_classes, mut helpers, constants, includes, teardowns, target, .. } = acc;
+    let ClassBody { tests, setup, mut inner_classes, mut helpers, constants, includes, teardowns, target, prepends, .. } = acc;
     let body_classes = inner_classes.iter().map(|c| c.name.clone()).collect();
 
     // ActiveSupport runs `teardown do … end` blocks after every test,
@@ -359,8 +359,128 @@ fn ingest_test_class(
         helpers,
         constants,
         includes,
+        prepends,
         unharnessed: unharnessed_base.map(|b| ClassId(Symbol::from(b.as_str()))),
     })
+}
+
+/// The record callbacks a test class body may add to a model with a
+/// block (`Bid.after_create { … }`): each is the base class's no-op hook
+/// method of the same name, which the model's own callbacks override, so
+/// the block runs after them as Rails runs a callback registered later.
+const TEST_BODY_RECORD_CALLBACKS: &[&str] =
+    &["after_validation", "after_save", "after_create", "after_update", "after_destroy"];
+
+/// `Model.prepend(Hooks)`, Hooks a module this test class body declared,
+/// and `Model.after_create { … }`, which becomes such a module of its
+/// own: a method of the callback's name that runs the model's callbacks
+/// (`super`) and then the block, with the record as `self`. Ruby runs
+/// both as the class body loads, so the model carries them for every
+/// test after; so does the emitted file. `None` when the statement is
+/// neither.
+fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &ClassId) -> IngestResult<Option<bool>> {
+    let Some(call) = stmt.as_call_node() else { return Ok(None) };
+    let method = constant_id_str(&call.name()).to_string();
+    if method != "prepend" && !TEST_BODY_RECORD_CALLBACKS.contains(&method.as_str()) {
+        return Ok(None);
+    }
+    let Some(model) = call.receiver().as_ref().and_then(constant_path_of) else { return Ok(None) };
+    let model = ClassId(Symbol::from(model.join("::")));
+    let span = super::util::node_span(stmt, file);
+    if method == "prepend" {
+        let args: Vec<Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+        let [arg] = args.as_slice() else { return Ok(None) };
+        if call.block().is_some() {
+            return Ok(None);
+        }
+        let Some(module) = constant_path_of(arg) else { return Ok(None) };
+        let module = ClassId(Symbol::from(module.join("::")));
+        if !acc.inner_classes.iter().any(|c| c.is_module && c.name == module) {
+            return Ok(None);
+        }
+        acc.prepends.push((model, module, span));
+        return Ok(Some(true));
+    }
+    if call.arguments().is_some() {
+        return Ok(None);
+    }
+    let expr = ingest_expr(stmt, file)?;
+    let ExprNode::Send { block: Some(block), .. } = &*expr.node else { return Ok(None) };
+    let ExprNode::Lambda { params, rest_param: None, block_param: None, body, extra_params, .. } = &*block.node else {
+        return Ok(None);
+    };
+    if params.len() > 1 || !extra_params.is_empty() {
+        return Ok(None);
+    }
+    let syn = Span::synthetic();
+    let mut exprs = vec![Expr::new(syn, ExprNode::Super { args: Some(Vec::new()) })];
+    // `after_create { |record| … }` is handed the record: here, self.
+    if let Some(param) = params.first() {
+        exprs.push(Expr::new(
+            syn,
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: param.clone() },
+                value: Expr::new(syn, ExprNode::SelfRef),
+            },
+        ));
+    }
+    exprs.push(body.clone());
+    // `ConcurrencyTestBidAfterCreate`, numbered from the second of its kind.
+    let base = format!(
+        "{}{}{}",
+        name.0.as_str().replace("::", ""),
+        model.0.as_str().replace("::", ""),
+        camelize_callback(&method),
+    );
+    let taken = acc.inner_classes.iter().filter(|c| c.name.0.as_str().starts_with(base.as_str())).count();
+    let module = ClassId(Symbol::from(if taken == 0 { base } else { format!("{base}{}", taken + 1) }));
+    let hook = MethodDef {
+        name_span: span,
+        name: Symbol::from(method.as_str()),
+        receiver: MethodReceiver::Instance,
+        visibility: MethodVisibility::Public,
+        params: Vec::new(),
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        body: Expr::new(span, ExprNode::Seq { exprs }),
+        signature: None,
+        effects: EffectSet::default(),
+        enclosing_class: Some(module.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    };
+    let lc = LibraryClass {
+        name: module.clone(),
+        is_module: true,
+        parent: None,
+        parent_span: Span::synthetic(),
+        includes: Vec::new(),
+        include_spans: Vec::new(),
+        include_statements: Vec::new(),
+        methods: vec![hook],
+        nullable_columns: Vec::new(),
+        origin: None,
+        constants: Vec::new(),
+        conditional_definitions: Vec::new(),
+        unknown_calls: Vec::new(),
+        class_ivar_initializers: Vec::new(),
+    };
+    acc.inner_classes.push(lc);
+    acc.prepends.push((model, module, span));
+    Ok(Some(true))
+}
+
+/// `after_create` → `AfterCreate`, for a synthesized module's name.
+fn camelize_callback(method: &str) -> String {
+    method
+        .split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            chars.next().map(|c| c.to_ascii_uppercase().to_string() + chars.as_str()).unwrap_or_default()
+        })
+        .collect()
 }
 
 /// A test class body statement the ingest does not model, ledgered by
@@ -675,6 +795,8 @@ struct ClassBody {
     includes: Vec<ClassId>,
     teardowns: Vec<Expr>,
     target: Option<ClassId>,
+    /// `Model.prepend(Hooks)` statements, see [`TestModule::prepends`].
+    prepends: Vec<(ClassId, ClassId, Span)>,
     /// Concerns whose `included` block already ran on this class: Ruby
     /// includes a module once, so a second `include` runs nothing.
     applied: Vec<String>,
@@ -741,6 +863,27 @@ fn class_body_statement(
         }
         acc.inner_classes.push(lc);
         return Ok(true);
+    }
+    // A module declared in the test class body, for a `prepend` below it
+    // (`module BidHooks … end` then `Bid.prepend(BidHooks)`). Hoisted to
+    // file scope beside the inner classes.
+    if depth == 0
+        && let Some(module) = stmt.as_module_node()
+    {
+        let lc = super::library_class::library_class_from_module_node_with_scope(&module, &[], file)?;
+        if acc.inner_classes.iter().any(|c| c.name == lc.name) {
+            return Err(IngestError::Unsupported {
+                file: file.into(),
+                message: format!("module `{}` is defined twice in the test class", lc.name.0),
+            });
+        }
+        acc.inner_classes.push(lc);
+        return Ok(true);
+    }
+    if depth == 0
+        && let Some(taken) = test_body_prepend(stmt, file, acc, name)?
+    {
+        return Ok(taken);
     }
     // Non-test, non-setup `def` — instance helper method
     // (e.g. `setup_adapter_with_stub_row(id)`). Capture as

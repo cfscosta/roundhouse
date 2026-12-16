@@ -1383,6 +1383,19 @@ module ActiveRecord
         ensure
           if rolled_back
             nil
+          elsif Db.thread_aborting?
+            # A thread killed inside the block (Thread#kill runs its
+            # ensure clauses, and no rescue): Rails' `within_new_transaction`
+            # rolls back, so writes the block never finished do not land.
+            Db._txn_depth = 0
+            begin
+              Db.exec("ROLLBACK")
+            rescue StandardError
+              # Already ended by SQLite; nothing left to undo.
+            end
+            ActiveRecord::Base._drop_after_commits_from(0)
+            ActiveRecord::TransactionHooks.rolled_back
+            ActiveRecord::Base._rollback_enlisted(0)
           else
             Db._txn_depth = 0
             begin

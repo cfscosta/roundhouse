@@ -7,7 +7,9 @@
 # `Db.record_query` calls `sql` (or, on the Spinel SQLite shim, the timed
 # `sql_open` of runtime/spinel/active_support_instrumentation.rb), so a
 # `subscribe("sql.active_record")` hears each statement. `subscribed` for
-# that name still drains `Db.capture_sql` after the block. The payload
+# that name drains `Db.capture_sql` after the block here, for the strict
+# targets, whose Db publishes nothing; the ruby family and Spinel replace
+# it with a live subscription (runtime/spinel/active_support_instrumentation.rb). The payload
 # carries `:sql` and `:name` (`"SQL"`), and `cached: true` for a query-cache hit.
 module ActiveSupport
   module Notifications
