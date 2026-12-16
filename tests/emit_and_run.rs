@@ -133,6 +133,8 @@ mod cookie_jar_each;
 mod create_block;
 #[path = "emit_and_run/active_model_attribute_alias.rs"]
 mod active_model_attribute_alias;
+#[path = "emit_and_run/frozen_view_literals.rs"]
+mod frozen_view_literals;
 #[path = "emit_and_run/active_model_attributes.rs"]
 mod active_model_attributes;
 #[path = "emit_and_run/active_model_attributes_form.rs"]
@@ -147,6 +149,8 @@ mod splatted_accessor_params;
 mod active_model_superclass;
 #[path = "emit_and_run/arel_nodes.rs"]
 mod arel_nodes;
+#[path = "emit_and_run/destructured_params.rs"]
+mod destructured_params;
 #[path = "emit_and_run/permit_private_writer.rs"]
 mod permit_private_writer;
 #[path = "emit_and_run/database_tasks.rs"]
@@ -708,6 +712,8 @@ mod through_source_class;
 mod assoc_pluck_typed;
 #[path = "emit_and_run/action_controller_head.rs"]
 mod action_controller_head;
+#[path = "emit_and_run/render_body_option.rs"]
+mod render_body_option;
 #[path = "support/conditional_get.rs"]
 mod conditional_get_contract;
 #[path = "emit_and_run/conditional_get.rs"]
@@ -23816,6 +23822,10 @@ mod url_class_side_options;
 mod enumerable_many;
 #[path = "emit_and_run/validate_blocks.rs"]
 mod validate_blocks;
+#[path = "support/auction_runtime_app.rs"]
+mod auction_runtime_app;
+#[path = "emit_and_run/auction_runtime.rs"]
+mod auction_runtime;
 #[path = "support/column_attribute_default_app.rs"]
 mod column_attribute_default_app;
 #[path = "emit_and_run/column_attribute_default.rs"]
@@ -23828,6 +23838,18 @@ mod module_conditional_constant_app;
 mod module_conditional_constant;
 #[path = "emit_and_run/serialize_yaml.rs"]
 mod serialize_yaml;
+#[path = "support/loaded_framework_branch_app.rs"]
+mod loaded_framework_branch_app;
+#[path = "emit_and_run/loaded_framework_branch.rs"]
+mod loaded_framework_branch;
+#[path = "support/alias_delegated_method_app.rs"]
+mod alias_delegated_method_app;
+#[path = "emit_and_run/alias_delegated_method.rs"]
+mod alias_delegated_method;
+#[path = "support/class_variable_beside_class_attribute_app.rs"]
+mod class_variable_beside_class_attribute_app;
+#[path = "emit_and_run/class_variable_beside_class_attribute.rs"]
+mod class_variable_beside_class_attribute;
 #[path = "support/route_files.rs"]
 mod route_files_contract;
 #[path = "emit_and_run/route_files.rs"]
