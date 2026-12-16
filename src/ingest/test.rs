@@ -205,8 +205,11 @@ fn ingest_test_class(
         }
         for class in &mut inner_classes {
             let hook = hooks.contains(&&class.name);
+            // The module's own constants shadow the test class's.
+            let own: Vec<String> = class.constants.iter().map(|(c, _)| c.as_str().to_string()).collect();
+            let in_hook = |leaf: &str| if own.iter().any(|c| c == leaf) { renamed(leaf) } else { qualified(leaf) };
             for method in &mut class.methods {
-                rewrite_const_reads(&mut method.body, &owner, if hook { &qualified } else { &renamed });
+                rewrite_const_reads(&mut method.body, &owner, if hook { &in_hook } else { &renamed });
             }
         }
     }
@@ -473,8 +476,7 @@ fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &Cl
         model.0.as_str().replace("::", ""),
         camelize_callback(&method),
     );
-    let taken = acc.inner_classes.iter().filter(|c| c.name.0.as_str().starts_with(base.as_str())).count();
-    let module = ClassId(Symbol::from(if taken == 0 { base } else { format!("{base}{}", taken + 1) }));
+    let module = unique_module_name(ClassId(Symbol::from(base)), &acc.inner_classes);
     let hook = MethodDef {
         name_span: span,
         name: Symbol::from(method.as_str()),
@@ -520,12 +522,38 @@ fn hoisted_module_name(owner: &ClassId, written: &Symbol) -> ClassId {
     ClassId(Symbol::from(format!("{}{}", owner.0.as_str().replace("::", ""), written.as_str())))
 }
 
+/// `name`, or `name` numbered from 2, whichever no class or module the
+/// test file hoists already has: a declared module and a synthesized
+/// callback module must not merge.
+fn unique_module_name(name: ClassId, hoisted: &[LibraryClass]) -> ClassId {
+    let taken = |candidate: &str| hoisted.iter().any(|c| c.name.0.as_str() == candidate);
+    if !taken(name.0.as_str()) {
+        return name;
+    }
+    let mut n = 2;
+    while taken(&format!("{}{n}", name.0.as_str())) {
+        n += 1;
+    }
+    ClassId(Symbol::from(format!("{}{n}", name.0.as_str())))
+}
+
+/// Whether `expr` holds a `return` anywhere, in nested blocks and loops too:
+/// in a block callback each is a LocalJumpError in Rails.
+fn holds_return(expr: &Expr) -> bool {
+    if matches!(&*expr.node, ExprNode::Return { .. }) {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |child| found = found || holds_return(child));
+    found
+}
+
 /// Rewrites a callback block's own `next` (one in no nested block or
-/// loop) to `return`. False when the block has a `break`, `redo` or
-/// `return` of its own.
+/// loop) to `return`. False when the block has a `break` or `redo` of its
+/// own, or a `return` anywhere.
 fn callback_exits_as_method(expr: &mut Expr) -> bool {
     match &mut *expr.node {
-        ExprNode::Lambda { .. } | ExprNode::While { .. } => return true,
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => return !holds_return(expr),
         ExprNode::Break { .. } | ExprNode::Redo | ExprNode::Return { .. } => return false,
         ExprNode::Next { value } => {
             let value = value.take().unwrap_or_else(|| Expr::new(expr.span, ExprNode::Lit { value: Literal::Nil }));
@@ -542,19 +570,19 @@ fn callback_exits_as_method(expr: &mut Expr) -> bool {
     ok
 }
 
-/// Each `Const` read naming one of `names` as the test class body would
-/// see it (bare, or under the test class), rewritten to `to(name)`.
+/// Each `Const` read whose first name, as the test class body would see
+/// it (bare, or under the test class), `to` maps: that name is replaced by
+/// `to`'s path and the rest of the path kept (`Hooks::TOKEN` →
+/// `ConcurrencyTestHooks::TOKEN`).
 fn rewrite_const_reads(expr: &mut Expr, owner: &[&str], to: &dyn Fn(&str) -> Option<Vec<Symbol>>) {
     if let ExprNode::Const { path } = &mut *expr.node {
-        let leaf = if path.len() == 1 {
-            Some(path[0].as_str().to_string())
-        } else if path.len() == owner.len() + 1 && path.iter().zip(owner).all(|(a, b)| a.as_str() == *b) {
-            Some(path[owner.len()].as_str().to_string())
-        } else {
-            None
-        };
-        if let Some(new) = leaf.and_then(|leaf| to(&leaf)) {
-            *path = new;
+        let under_owner = path.len() > owner.len() && path.iter().zip(owner).all(|(a, b)| a.as_str() == *b);
+        let at = if under_owner { owner.len() } else { 0 };
+        if let Some(head) = path.get(at).filter(|head| !head.as_str().is_empty())
+            && let Some(new) = to(head.as_str())
+        {
+            let rest: Vec<Symbol> = path[at + 1..].to_vec();
+            *path = new.into_iter().chain(rest).collect();
         }
     }
     expr.node.for_each_child_mut(&mut |child| rewrite_const_reads(child, owner, to));
@@ -968,7 +996,7 @@ fn class_body_statement(
                 message: format!("module `{}` is defined twice in the test class", lc.name.0),
             });
         }
-        let hoisted = hoisted_module_name(name, &lc.name.0);
+        let hoisted = unique_module_name(hoisted_module_name(name, &lc.name.0), &acc.inner_classes);
         acc.hoisted_modules.push((lc.name.0.clone(), hoisted.clone()));
         for method in &mut lc.methods {
             method.enclosing_class = Some(hoisted.0.clone());

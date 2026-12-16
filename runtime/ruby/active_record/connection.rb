@@ -2595,9 +2595,13 @@ module ActiveRecord
         # Enlisted before after_destroy, as Rails adds the record to the
         # transaction before its callbacks: a raise (or a killed thread)
         # in the callback rolls back, and the rollback restores this
-        # record's persisted state with the row.
-        _destroy_committed
+        # record's persisted state with the row. In a transaction opened
+        # beneath ActiveRecord (depth 0) nothing is enlisted and the commit
+        # callbacks run at once, so there they still wait for after_destroy.
+        owned = Db._txn_depth > 0
+        _destroy_committed if owned
         after_destroy
+        _destroy_committed unless owned
       end
       halted ? false : self
     end
@@ -2628,8 +2632,10 @@ module ActiveRecord
         _adapter_touch
         _note_touched
         # Enlisted ahead of after_touch, as destroy is ahead of after_destroy.
-        _save_committed(false)
+        owned = Db._txn_depth > 0
+        _save_committed(false) if owned
         after_touch
+        _save_committed(false) unless owned
       end
       true
     end

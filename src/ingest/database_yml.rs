@@ -704,7 +704,14 @@ fn env_primaries(text: &str) -> Vec<(String, serde_yaml_ng::Mapping)> {
     if doc.apply_merge().is_err() {
         return Vec::new();
     }
-    let Value::Mapping(envs) = doc else { return Vec::new() };
+    let Value::Mapping(mut envs) = doc else { return Vec::new() };
+    // Rails fills each configuration's missing keys from a top-level
+    // `shared:` block (a null or `false` one fills nothing); it is not an
+    // environment of its own.
+    let shared = match envs.remove("shared") {
+        Some(Value::Mapping(shared)) => shared,
+        _ => serde_yaml_ng::Mapping::new(),
+    };
     let mut out = Vec::new();
     for (env, config) in envs {
         let Value::String(env) = env else { continue };
@@ -721,7 +728,12 @@ fn env_primaries(text: &str) -> Vec<(String, serde_yaml_ng::Mapping)> {
         } else {
             Some(config)
         };
-        if let Some(primary) = primary {
+        if let Some(mut primary) = primary {
+            for (key, value) in &shared {
+                if !primary.contains_key(key) {
+                    primary.insert(key.clone(), value.clone());
+                }
+            }
             out.push((env, primary));
         }
     }
@@ -1087,6 +1099,24 @@ production:
   max_connections: 12
 "#;
         assert_eq!(pool_sizes(yml), vec![("production".to_string(), 12), ("test".to_string(), 20)]);
+    }
+
+    /// A `shared:` block fills each environment's missing keys, and is not an
+    /// environment itself.
+    #[test]
+    fn a_shared_pool_reaches_each_environment_without_its_own() {
+        let yml = r#"
+shared:
+  pool: 20
+test:
+  adapter: sqlite3
+  database: storage/test.sqlite3
+development:
+  adapter: sqlite3
+  database: storage/development.sqlite3
+  pool: 4
+"#;
+        assert_eq!(pool_sizes(yml), vec![("development".to_string(), 4), ("test".to_string(), 20)]);
     }
 
     /// ERB in a quoted value no longer breaks the YAML, and the value it

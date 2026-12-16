@@ -32,10 +32,14 @@ class ArticleConcurrencyTest < ActiveSupport::TestCase
   self.use_transactional_tests = false
 
   module TitleHooks
+    # Shadows the test class's TOKEN inside the module.
+    TOKEN = "module"
+
     private
       def title_not_reserved
         super
         Thread.current[:checked]&.call(self)
+        Thread.current[:token]&.call(TOKEN)
       end
   end
   Article.prepend(TitleHooks)
@@ -50,6 +54,8 @@ class ArticleConcurrencyTest < ActiveSupport::TestCase
 
   # Named like the app's module: the test's own, not a reopening of it.
   module Badges
+    KIND = "test badge"
+
     def self.label
       "test"
     end
@@ -60,6 +66,7 @@ class ArticleConcurrencyTest < ActiveSupport::TestCase
     Thread.current[:created] = nil
     Thread.current[:saved] = nil
     Thread.current[:updated] = nil
+    Thread.current[:token] = nil
   end
 
   def body
@@ -72,6 +79,13 @@ class ArticleConcurrencyTest < ActiveSupport::TestCase
     Article.create!(title: "Hooked", body: body)
     assert_equal [ "Hooked" ], seen
     assert_not Article.new(title: "Reserved", body: body).valid?
+  end
+
+  test "a hook module reads its own constant over the test class's" do
+    tokens = []
+    Thread.current[:token] = ->(token) { tokens << token }
+    Article.new(title: "Any", body: body).valid?
+    assert_equal [ "module" ], tokens
   end
 
   test "block callbacks run with the record, and a raise in after_create rolls the insert back" do
@@ -96,6 +110,8 @@ class ArticleConcurrencyTest < ActiveSupport::TestCase
 
   test "a module the test class declares leaves the app's module of that name alone" do
     assert_equal "test", Badges.label
+    assert_equal "test badge", Badges::KIND
+    assert_equal "test badge", ArticleConcurrencyTest::Badges::KIND
     assert_equal "app", Article.new.badge
   end
 
