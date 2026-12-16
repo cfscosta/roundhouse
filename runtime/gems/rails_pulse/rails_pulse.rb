@@ -86,7 +86,7 @@ module RailsPulse
     end
   end
 
-  class Config
+  class Configuration
     attr_accessor :mount_dashboard, :track_jobs, :track_exceptions, :async, :mount_path
     attr_reader :remote, :ignored_routes
 
@@ -126,7 +126,7 @@ module RailsPulse
     end
   end
 
-  CONFIG = Config.new
+  CONFIG = Configuration.new
 
   def self.configuration
     CONFIG
@@ -620,24 +620,67 @@ module RailsPulse
           out << raw.byteslice(start_i, i - start_i)
           next
         end
-        # Numeric literal (integer, float, scientific, 0x hex) outside an identifier
+        # Numeric literal (integer, float, scientific, 0x hex; allows SQLite `_`
+        # digit separators between digits) outside an identifier.
         if (digit_byte?(b) || (b == 0x2E && i + 1 < n && digit_byte?(raw.getbyte(i + 1)))) &&
            (i == 0 || !ident_byte?(raw.getbyte(i - 1)))
           if b == 0x30 && i + 2 < n && (raw.getbyte(i + 1) == 0x78 || raw.getbyte(i + 1) == 0x58) && hex_byte?(raw.getbyte(i + 2))
-            i += 2
-            i += 1 while i < n && hex_byte?(raw.getbyte(i))
+            i += 3
+            while i < n
+              cb = raw.getbyte(i)
+              if hex_byte?(cb)
+                i += 1
+              elsif cb == 0x5F && i + 1 < n && hex_byte?(raw.getbyte(i + 1))
+                i += 2
+              else
+                break
+              end
+            end
           else
-            i += 1 while i < n && digit_byte?(raw.getbyte(i))
+            if digit_byte?(b)
+              i += 1
+              while i < n
+                cb = raw.getbyte(i)
+                if digit_byte?(cb)
+                  i += 1
+                elsif cb == 0x5F && i + 1 < n && digit_byte?(raw.getbyte(i + 1))
+                  i += 2
+                else
+                  break
+                end
+              end
+            end
             if i < n && raw.getbyte(i) == 0x2E
               i += 1
-              i += 1 while i < n && digit_byte?(raw.getbyte(i))
+              if i < n && digit_byte?(raw.getbyte(i))
+                i += 1
+                while i < n
+                  cb = raw.getbyte(i)
+                  if digit_byte?(cb)
+                    i += 1
+                  elsif cb == 0x5F && i + 1 < n && digit_byte?(raw.getbyte(i + 1))
+                    i += 2
+                  else
+                    break
+                  end
+                end
+              end
             end
             if i < n && (raw.getbyte(i) == 0x65 || raw.getbyte(i) == 0x45)
               k = i + 1
               k += 1 if k < n && (raw.getbyte(k) == 0x2B || raw.getbyte(k) == 0x2D)
               if k < n && digit_byte?(raw.getbyte(k))
                 i = k + 1
-                i += 1 while i < n && digit_byte?(raw.getbyte(i))
+                while i < n
+                  cb = raw.getbyte(i)
+                  if digit_byte?(cb)
+                    i += 1
+                  elsif cb == 0x5F && i + 1 < n && digit_byte?(raw.getbyte(i + 1))
+                    i += 2
+                  else
+                    break
+                  end
+                end
               end
             end
           end
@@ -888,7 +931,12 @@ module RailsPulse
         req["User-Agent"] = Remote.user_agent
         req.body = body
 
-        http = Net::HTTP.new(host, port)
+        connect_host = host
+        if connect_host.start_with?("[") && connect_host.end_with?("]")
+          connect_host = connect_host[1, connect_host.length - 2].to_s
+        end
+
+        http = Net::HTTP.new(connect_host, port)
         http.use_ssl = use_ssl
         http.open_timeout = OPEN_TIMEOUT
         http.read_timeout = READ_TIMEOUT
@@ -922,6 +970,7 @@ module RailsPulse
         @lock.synchronize do
           reset_if_forked
           enqueue_batches(items_json) unless items_json.empty?
+          return 0 unless RailsPulse.enabled?
           send_due
         end
       rescue StandardError => e
@@ -1017,6 +1066,7 @@ module RailsPulse
         accepted = 0
         sent = 0
         while sent < MAX_SENDS_PER_CALL && !@pending.empty?
+          break unless RailsPulse.enabled?
           now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           break if @retry_at > 0.0 && now < @retry_at
           pending = @pending[0]
@@ -1152,7 +1202,12 @@ module RailsPulse
           end
         end
         if start_thread
-          Thread.new { run_loop }
+          begin
+            Thread.new { run_loop }
+          rescue StandardError
+            @lock.synchronize { @running = false }
+            raise
+          end
         end
         accepted
       rescue StandardError
@@ -1160,6 +1215,7 @@ module RailsPulse
       end
 
       def flush!
+        return 0 unless RailsPulse.enabled?
         batch = drain_batch(QUEUE_SIZE, true)
         @sender.deliver(batch)
         batch.length
@@ -1168,6 +1224,10 @@ module RailsPulse
       def run_loop
         while true
           begin
+            unless RailsPulse.enabled?
+              sleep(FLUSH_INTERVAL)
+              next
+            end
             batch = drain_batch(BATCH_SIZE, false)
             if batch.empty?
               @sender.deliver(batch)
@@ -1274,62 +1334,79 @@ module RailsPulse
       return nil if @subscribed
       LOCK.synchronize do
         return nil if @subscribed
+        subs = []
+        begin
+          subs << ActiveSupport::Notifications.monotonic_subscribe("start_processing.action_controller") do |_name, _start, _finish, _id, payload|
+            ctx = Thread.current[:rails_pulse_ctx]
+            unless ctx.nil?
+              ctrl = payload[:controller].to_s
+              act = payload[:action].to_s
+              ctx.controller_action = PathNormalizer.controller_action(ctrl, act)
+              rp = payload[:route_pattern]
+              ctx.route_pattern = rp.to_s unless rp.nil?
+            end
+          end
+          subs << ActiveSupport::Notifications.monotonic_subscribe("process_action.action_controller") do |_name, start, finish, _id, payload|
+            ctx = Thread.current[:rails_pulse_ctx]
+            unless ctx.nil?
+              label = PathNormalizer.controller_action(payload[:controller].to_s, payload[:action].to_s)
+              unless label.empty?
+                epoch = ctx.wall_offset + start
+                epoch = 0.0 if epoch < 0.0
+                ctx.add_operation(Operation.new("controller", label, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
+              end
+            end
+          end
+          subs << ActiveSupport::Notifications.monotonic_subscribe("sql.active_record") do |_name, start, finish, _id, payload|
+            ctx = Thread.current[:rails_pulse_ctx]
+            unless ctx.nil?
+              sql = payload[:sql].to_s
+              unless sql.empty? || sql.include?("rails_pulse_")
+                redacted = SqlRedactor.redact(sql)
+                epoch = ctx.wall_offset + start
+                epoch = 0.0 if epoch < 0.0
+                ctx.add_operation(Operation.new("sql", "", redacted, (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), payload[:cached] == true))
+              end
+            end
+          end
+          subs << ActiveSupport::Notifications.monotonic_subscribe("render_template.action_view") do |_name, start, finish, _id, payload|
+            ctx = Thread.current[:rails_pulse_ctx]
+            unless ctx.nil?
+              ident = payload[:identifier].to_s
+              unless ident.empty?
+                epoch = ctx.wall_offset + start
+                epoch = 0.0 if epoch < 0.0
+                ctx.add_operation(Operation.new("template", ident, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
+              end
+            end
+          end
+          subs << ActiveSupport::Notifications.monotonic_subscribe("render_partial.action_view") do |_name, start, finish, _id, payload|
+            ctx = Thread.current[:rails_pulse_ctx]
+            unless ctx.nil?
+              ident = payload[:identifier].to_s
+              unless ident.empty?
+                epoch = ctx.wall_offset + start
+                epoch = 0.0 if epoch < 0.0
+                ctx.add_operation(Operation.new("partial", ident, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
+              end
+            end
+          end
+          subs << ActiveSupport::Notifications.monotonic_subscribe("render_collection.action_view") do |_name, start, finish, _id, payload|
+            ctx = Thread.current[:rails_pulse_ctx]
+            unless ctx.nil?
+              ident = payload[:identifier].to_s
+              unless ident.empty?
+                epoch = ctx.wall_offset + start
+                epoch = 0.0 if epoch < 0.0
+                ctx.add_operation(Operation.new("collection", ident, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
+              end
+            end
+          end
+        rescue StandardError
+          subs.each { |sub| ActiveSupport::Notifications.unsubscribe(sub) }
+          raise
+        end
         @subscribed = true
-        ActiveSupport::Notifications.monotonic_subscribe("start_processing.action_controller") do |_name, _start, _finish, _id, payload|
-          ctx = Thread.current[:rails_pulse_ctx]
-          unless ctx.nil?
-            ctrl = payload[:controller].to_s
-            act = payload[:action].to_s
-            ctx.controller_action = PathNormalizer.controller_action(ctrl, act)
-            rp = payload[:route_pattern]
-            ctx.route_pattern = rp.to_s unless rp.nil?
-          end
-        end
-        ActiveSupport::Notifications.monotonic_subscribe("process_action.action_controller") do |_name, start, finish, _id, payload|
-          ctx = Thread.current[:rails_pulse_ctx]
-          unless ctx.nil?
-            label = PathNormalizer.controller_action(payload[:controller].to_s, payload[:action].to_s)
-            unless label.empty?
-              epoch = ctx.wall_offset + start
-              epoch = 0.0 if epoch < 0.0
-              ctx.add_operation(Operation.new("controller", label, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
-            end
-          end
-        end
-        ActiveSupport::Notifications.monotonic_subscribe("sql.active_record") do |_name, start, finish, _id, payload|
-          ctx = Thread.current[:rails_pulse_ctx]
-          unless ctx.nil?
-            sql = payload[:sql].to_s
-            unless sql.empty? || sql.include?("rails_pulse_")
-              redacted = SqlRedactor.redact(sql)
-              epoch = ctx.wall_offset + start
-              epoch = 0.0 if epoch < 0.0
-              ctx.add_operation(Operation.new("sql", "", redacted, (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), payload[:cached] == true))
-            end
-          end
-        end
-        ActiveSupport::Notifications.monotonic_subscribe("render_template.action_view") do |_name, start, finish, _id, payload|
-          ctx = Thread.current[:rails_pulse_ctx]
-          unless ctx.nil?
-            ident = payload[:identifier].to_s
-            unless ident.empty?
-              epoch = ctx.wall_offset + start
-              epoch = 0.0 if epoch < 0.0
-              ctx.add_operation(Operation.new("template", ident, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
-            end
-          end
-        end
-        ActiveSupport::Notifications.monotonic_subscribe("render_partial.action_view") do |_name, start, finish, _id, payload|
-          ctx = Thread.current[:rails_pulse_ctx]
-          unless ctx.nil?
-            ident = payload[:identifier].to_s
-            unless ident.empty?
-              epoch = ctx.wall_offset + start
-              epoch = 0.0 if epoch < 0.0
-              ctx.add_operation(Operation.new("partial", ident, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
-            end
-          end
-        end
       end
       nil
     end
@@ -1369,8 +1446,7 @@ module RailsPulse
       duration = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - ctx.start_mono) * 1000.0
       status = res.status.to_i
       status = 200 if status <= 0
-      req_id = res.headers.fetch("X-Request-Id", "")
-      req_id = ctx.request_uuid if req_id.empty?
+      req_id = ctx.request_uuid
       size = response_size(res)
       route_pattern = ctx.route_pattern
       if route_pattern.empty? && !matched_pattern.nil?

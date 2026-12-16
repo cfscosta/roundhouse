@@ -95,7 +95,7 @@ fn ruby_target_loads_rails_pulse_when_referenced_and_skips_it_otherwise() {
     let (with_ref, errors) = app(true)
         .write(
             "app/controllers/health_controller.rb",
-            "class HealthController < ApplicationController\n  def show\n    render plain: RailsPulse.enabled?.to_s\n  end\nend\n",
+            "class HealthController < ApplicationController\n  def show\n    render plain: RailsPulse.configuration.enabled.to_s\n  end\nend\n",
         )
         .write("config/routes.rb", "Rails.application.routes.draw { get '/health', to: 'health#show' }\n")
         .emit(BuildTarget::Ruby);
@@ -171,6 +171,10 @@ cases = [
     'SELECT * FROM "posts" INNER JOIN "users" ON "users"."id" = "posts"."user_id" ORDER BY "posts"."created_at" DESC',
     'SELECT * FROM "posts" INNER JOIN "users" ON "users"."id" = "posts"."user_id" ORDER BY "posts"."created_at" DESC',
   ],
+  [
+    'SELECT * FROM "users" WHERE "score" = 12_345 AND "ratio" = 1_2.3_4e+5_6 AND "mask" = 0x1a_2b',
+    'SELECT * FROM "users" WHERE "score" = ? AND "ratio" = ? AND "mask" = ?',
+  ],
 ]
 cases.each do |input, expected|
   got = RailsPulse::SqlRedactor.redact(input)
@@ -179,6 +183,12 @@ end
 
 # 2. Collector body limit constant and Sender batch splitting + single-item oversize isolation.
 raise "expected 8 MiB limit" unless RailsPulse::Remote::MAX_INFLATED_BATCH_BYTES == 8 * 1024 * 1024
+
+RailsPulse.configure do |c|
+  c.enabled = true
+  c.remote.url = "https://pulse.example.com"
+  c.remote.token = "tok-test"
+end
 
 require "json"
 sent_envelopes = []
@@ -207,6 +217,101 @@ parsed_ids = sent_envelopes.flat_map { |raw| JSON.parse(raw)["items"].map { |it|
 raise "expected neighboring items [1, 2, 3] delivered intact, got #{parsed_ids.inspect}" unless parsed_ids == [1, 2, 3]
 since, total = sender.take_dropped_sample
 raise "expected exactly 1 dropped oversized item, got since=#{since} total=#{total}" unless since == 1 && total == 1
+
+# 3. Disabling collection stops delivery while preserving pending items across re-enable.
+sent_envelopes.clear
+RailsPulse.configuration.enabled = false
+raise "expected 0 accepted while disabled" unless sender.deliver([small1]) == 0
+raise "expected no HTTP sends while disabled" unless sent_envelopes.empty?
+writer = RailsPulse::Remote::Writer.new
+writer.instance_variable_set(:@sender, sender)
+writer.instance_variable_get(:@queue).push(small2)
+raise "expected flush! to return 0 while disabled" unless writer.flush! == 0
+raise "expected queue preserved while disabled" unless writer.instance_variable_get(:@queue).length == 1
+RailsPulse.configuration.enabled = true
+raise "expected flush! to drain and deliver once re-enabled" unless writer.flush! == 1
+resumed_ids = sent_envelopes.flat_map { |raw| JSON.parse(raw)["items"].map { |it| it["id"] } }
+raise "expected both pending and queued items delivered on re-enable, got #{resumed_ids.inspect}" unless resumed_ids == [1, 2]
+
+# 4. Failed Thread.new clears @running so a later enqueue can start the writer.
+writer2 = RailsPulse::Remote::Writer.new
+orig_thread_new = Thread.method(:new)
+Thread.define_singleton_method(:new) { |*| raise ThreadError, "cannot create thread" }
+begin
+  enq_res = writer2.enqueue(small1)
+  raise "expected enqueue to return false when Thread.new fails" unless enq_res == false
+  raise "expected @running reset to false after failed start" if writer2.instance_variable_get(:@running)
+ensure
+  Thread.define_singleton_method(:new, orig_thread_new)
+end
+
+# 5. Subscribers rollback on partial failure and record render_collection.action_view.
+require_relative "runtime/ruby/active_support_notifications"
+sub_calls = 0
+orig_mono = ActiveSupport::Notifications.method(:monotonic_subscribe)
+ActiveSupport::Notifications.define_singleton_method(:monotonic_subscribe) do |pattern, &blk|
+  sub_calls += 1
+  raise "boom" if sub_calls == 3
+  orig_mono.call(pattern, &blk)
+end
+begin
+  raised = false
+  begin
+    RailsPulse::Subscribers.ensure_subscribed!
+  rescue RuntimeError
+    raised = true
+  end
+  raise "expected ensure_subscribed! to propagate subscribe failure" unless raised
+  raise "expected @subscribed to stay false after failure" if RailsPulse::Subscribers.instance_variable_get(:@subscribed)
+  raise "expected partial subscriptions rolled back" unless ActiveSupport::Notifications::SUBSCRIBERS.empty?
+ensure
+  ActiveSupport::Notifications.define_singleton_method(:monotonic_subscribe, orig_mono)
+end
+
+RailsPulse::Subscribers.ensure_subscribed!
+raise "expected @subscribed to be true after full registration" unless RailsPulse::Subscribers.instance_variable_get(:@subscribed)
+ctx = RailsPulse::RequestContext.new(Process.clock_gettime(Process::CLOCK_MONOTONIC), Time.now.to_f)
+Thread.current[:rails_pulse_ctx] = ctx
+begin
+  ActiveSupport::Notifications.publish("render_collection.action_view", 1.0, 1.05, { identifier: "posts/_post.html.erb", count: 3 })
+ensure
+  Thread.current[:rails_pulse_ctx] = nil
+end
+col_op = ctx.operations.find { |op| op.operation_type == "collection" }
+raise "expected collection operation to be recorded" if col_op.nil? || col_op.label != "posts/_post.html.erb"
+
+# 6. RequestHook exports ctx.request_uuid rather than duplicating client X-Request-Id.
+captured_items = []
+orig_enqueue = RailsPulse::Remote.writer.method(:enqueue)
+RailsPulse::Remote.writer.define_singleton_method(:enqueue) { |item| captured_items << item; true }
+begin
+  req = Struct.new(:verb, :path).new("GET", "/items")
+  res = Struct.new(:status, :headers, :body, :file_path, :upgrading_ws).new(200, { "X-Request-Id" => "shared-client-id" }, "ok", "", false)
+  hook = RailsPulse::RequestHook.new
+  hook.request_begin(req, res)
+  hook.request_end(req, res)
+  hook.request_begin(req, res)
+  hook.request_end(req, res)
+  uuids = captured_items.map { |it| JSON.parse(it)["request_uuid"] }
+  raise "expected unique request_uuids distinct from shared X-Request-Id, got #{uuids.inspect}" unless uuids.length == 2 && uuids[0] != uuids[1] && !uuids.include?("shared-client-id")
+ensure
+  RailsPulse::Remote.writer.define_singleton_method(:enqueue, orig_enqueue)
+end
+
+# 7. Remote::Client#post unbrackets IPv6 collector hosts before calling Net::HTTP.new.
+RailsPulse.configuration.remote.url = "http://[::1]:3000"
+seen_host = nil
+orig_http_new = Net::HTTP.method(:new)
+Net::HTTP.define_singleton_method(:new) do |h, p|
+  seen_host = [h, p]
+  raise "stop-before-connect"
+end
+begin
+  RailsPulse::Remote::Client.new.post("gz")
+ensure
+  Net::HTTP.define_singleton_method(:new, orig_http_new)
+end
+raise "expected unbracketed ::1 host for IPv6 collector, got #{seen_host.inspect}" unless seen_host == ["::1", 3000]
 
 puts "ALL OK"
 "##;
