@@ -1554,9 +1554,21 @@ module ActiveStorage
       Preview.new(blob, find_variation(transformations))
     end
 
-    # `url_for(attachment)` / `polymorphic_url(attachment)`: the blob's
-    # own route, inline.
+    # Rails' `Attached::One` delegates `url` to its attachment with
+    # `allow_nil: true`, so with nothing attached `record.image.url`
+    # (and `record.image&.url`, the proxy itself is never nil) answers
+    # nil and a jbuilder `json.image record.image&.url` renders null.
     def url
+      b = blob
+      b.nil? ? nil : b.redirect_url("")
+    end
+
+    # `url_for(attachment)` / `image_tag(attachment)` /
+    # `polymorphic_url(attachment)`: the blob's own route, inline. A URL
+    # position takes a String, so `lower::attached_url` and the spinel
+    # `polymorphic_url` reopen call this reader rather than `url`; with
+    # nothing attached it answers "" (Rails raises there).
+    def route_url
       b = blob
       b.nil? ? "" : b.redirect_url("")
     end

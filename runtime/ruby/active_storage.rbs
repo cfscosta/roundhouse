@@ -284,7 +284,10 @@ module ActiveStorage
     def representation: (Symbol | Hash[Symbol, untyped] transformations) -> ActiveStorage::VariantWithRecord
     def find_variation: (Symbol | Hash[Symbol, untyped] | ActiveStorage::Variation | nil transformations) -> ActiveStorage::Variation?
     def preview: (Symbol | ActiveStorage::Variation | nil transformations) -> ActiveStorage::Preview
-    def url: () -> String
+    # nil when nothing is attached, as Rails' delegate does.
+    def url: () -> String?
+    # The String a URL position (`image_tag`, `url_for`) takes.
+    def route_url: () -> String
     def attach_blob: (ActiveStorage::Blob blob) -> nil
     def attach: (String data, String filename, String content_type) -> nil
     def purge: () -> nil

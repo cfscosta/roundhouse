@@ -371,7 +371,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("variant", class_ty(&variant_id)),
             ("representation", class_ty(&variant_id)),
             ("preview", class_ty(&variant_id)),
-            ("url", Ty::Str),
+            ("url", nilable_str.clone()),
+            ("route_url", Ty::Str),
             ("attach_blob", Ty::Nil),
             ("attach", Ty::Nil),
             ("purge", Ty::Nil),
@@ -474,7 +475,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("audio?", Ty::Bool),
             ("variable?", Ty::Bool),
             ("url", Ty::Str),
-            // Attachment#url and Attached#url call `redirect_url`;
+            // Attachment#url and Attached#route_url call `redirect_url`;
             // register it beside `url` so synthesized helpers type.
             ("redirect_url", Ty::Str),
             // Action Text's `_blob` partial: a previewable or variable
