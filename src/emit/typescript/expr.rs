@@ -749,14 +749,14 @@ fn with_array(span: Span, recv: &Expr, body: impl FnOnce(Js) -> Js) -> Js {
     Js::call(span, arrow1("__a", body(synth_ident("__a"))), vec![js_expr(recv)])
 }
 
-/// `<a>.reduce((s, x) => s + x, 0)` — Ruby's `sum` of an empty Array is 0.
-fn array_sum(a: Js) -> Js {
+/// `<a>.reduce((s, x) => s + x, init)` — Ruby's `sum` of an empty Array is 0 (or `init`).
+fn array_sum(a: Js, init: Js) -> Js {
     let add = Js::synth(JsExpr::Arrow {
         params: vec![js_param("__s"), js_param("__x")],
         body: ArrowBody::Expr(Js::binary(Span::synthetic(), "+", synth_ident("__s"), synth_ident("__x"))),
         is_async: false,
     });
-    Js::method_call(Span::synthetic(), a, "reduce", vec![add, Js::num(Span::synthetic(), "0")])
+    Js::method_call(Span::synthetic(), a, "reduce", vec![add, init])
 }
 
 fn js_param(name: impl Into<String>) -> JsParam {
@@ -3399,11 +3399,16 @@ fn js_send_inner(
                 // Each below reads the receiver once through `__a`, and a
                 // block reaches JS as the arrow it already emits as.
                 "sum" if args.is_empty() => {
-                    return with_array(span, r, |a| array_sum(a));
+                    return with_array(span, r, |a| array_sum(a, Js::num(Span::synthetic(), "0")));
                 }
                 "sum" if args.len() == 1 && is_block(&args[0]) => {
                     let f = js_expr(&args[0]);
-                    return with_array(span, r, |a| array_sum(Js::method_call(Span::synthetic(), a, "map", vec![f])));
+                    return with_array(span, r, |a| array_sum(Js::method_call(Span::synthetic(), a, "map", vec![f]), Js::num(Span::synthetic(), "0")));
+                }
+                "sum" if args.len() == 2 && is_block(&args[1]) => {
+                    let init = js_expr(&args[0]);
+                    let f = js_expr(&args[1]);
+                    return with_array(span, r, |a| array_sum(Js::method_call(Span::synthetic(), a, "map", vec![f]), init));
                 }
                 "select" | "filter" | "find_all" if args.len() == 1 && is_block(&args[0]) => {
                     return Js::method_call(span, js_expr(r), "filter", vec![js_expr(&args[0])]);

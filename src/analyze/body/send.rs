@@ -501,16 +501,15 @@ impl<'a> BodyTyper<'a> {
             expr
         };
         let unquoted = if stripped.len() >= 2 && stripped.starts_with('"') && stripped.ends_with('"') {
-            stripped[1..stripped.len() - 1].replace("\"\"", "\"")
+            let inner = &stripped[1..stripped.len() - 1];
+            if inner.replace("\"\"", "").contains('"') {
+                return None;
+            }
+            inner.replace("\"\"", "\"")
         } else {
             stripped.to_string()
         };
-        let mut chars = unquoted.chars();
-        let first = chars.next()?;
-        if !(first.is_ascii_alphabetic() || first == '_') {
-            return None;
-        }
-        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if unquoted.is_empty() {
             return None;
         }
         Some(Symbol::from(unquoted.as_str()))

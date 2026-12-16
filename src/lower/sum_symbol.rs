@@ -75,12 +75,23 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
             block_style: crate::expr::BlockStyle::Brace,
         },
     );
+    // A Float-typed sum (float or decimal column) must return 0.0 on an empty
+    // collection rather than Ruby's default integer 0, matching the inferred
+    // Float return type and Relation#sum.
+    let init_args = if matches!(expr.ty, Some(crate::ty::Ty::Float)) {
+        let mut zero = Expr::new(span, ExprNode::Lit { value: Literal::Float { value: 0.0 } });
+        zero.ty = Some(crate::ty::Ty::Float);
+        vec![zero]
+    } else {
+        vec![]
+    };
+    let parenthesized = !init_args.is_empty();
     *expr.node = ExprNode::Send {
         recv: Some(to_a),
         method: Symbol::from("sum"),
-        args: vec![],
+        args: init_args,
         block: Some(lambda),
-        parenthesized: false,
+        parenthesized,
     };
     expr.ty = Some(crate::ty::Ty::Untyped);
 }

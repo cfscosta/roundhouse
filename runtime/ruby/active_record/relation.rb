@@ -3126,10 +3126,12 @@ module ActiveRecord
         end
       end
       column = expression if column.nil?
-      if column.start_with?("\"") && column.end_with?("\"")
-        column = column[1...-1].gsub("\"\"", "\"")
+      if column.length >= 2 && column.start_with?("\"") && column.end_with?("\"")
+        inner = column[1...-1]
+        return nil if inner.nil? || inner.gsub("\"\"", "").include?("\"")
+        column = inner.gsub("\"\"", "\"")
       end
-      return nil unless column.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
+      return nil if column.empty?
       candidate = column.to_sym
       @model.schema_columns.include?(candidate) ? candidate : nil
     end

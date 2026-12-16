@@ -13,6 +13,14 @@ end
 "##)
         .write("app/models/orchard.rb", r##"class Orchard < ApplicationRecord
   has_many :trees
+
+  def total_fruit
+    trees.sum(:fruit)
+  end
+
+  def total_weight
+    trees.sum(:weight)
+  end
 end
 "##)
         .write("app/models/tree.rb", r##"class Tree < ApplicationRecord
@@ -53,14 +61,27 @@ end
     check("none integer sum", none_fruit == 0 && none_fruit.is_a?(Integer))
 
     o = Orchard.create!(name: "east")
-    Tree.create!(orchard: o, kind: "pear", fruit: 30, total_bytes: 2048, weight: 1.5)
-    Tree.create!(orchard: o, kind: "apple", fruit: 12, total_bytes: 1024, weight: 2.0)
-    Tree.create!(orchard: o, kind: "apple", fruit: 20, total_bytes: 512, weight: 0.5)
+    # Empty association: sum_symbol rewrite must match Relation#sum types.
+    empty_assoc_fruit = o.total_fruit
+    empty_assoc_weight = o.total_weight
+    check("empty assoc integer sum", empty_assoc_fruit == 0 && empty_assoc_fruit.is_a?(Integer))
+    check("empty assoc float sum", empty_assoc_weight == 0.0 && empty_assoc_weight.is_a?(Float))
+    # Empty non-ASCII integer column: Symbol, bare String, and quoted String all stay Integer.
+    check("empty non-ascii sym sum", Tree.sum(:récolte) == 0 && Tree.sum(:récolte).is_a?(Integer))
+    check("empty non-ascii str sum", Tree.sum("récolte") == 0 && Tree.sum("récolte").is_a?(Integer))
+    check("empty non-ascii quoted sum", Tree.sum("\"récolte\"") == 0 && Tree.sum("\"récolte\"").is_a?(Integer))
+
+    Tree.create!(orchard: o, kind: "pear", fruit: 30, total_bytes: 2048, weight: 1.5, récolte: 7)
+    Tree.create!(orchard: o, kind: "apple", fruit: 12, total_bytes: 1024, weight: 2.0, récolte: 5)
+    Tree.create!(orchard: o, kind: "apple", fruit: 20, total_bytes: 512, weight: 0.5, récolte: 3)
     # Rails: 62, Integer
     total = Tree.sum(:fruit)
     check("relation sum", total == 62 && total.is_a?(Integer))
     check("model method class sum", Tree.total_fruit == 62 && Tree.total_fruit.is_a?(Integer))
     check("string column sum", Tree.sum("fruit") == 62 && Tree.sum("fruit").is_a?(Integer))
+    check("non-ascii sym sum", Tree.sum(:récolte) == 15 && Tree.sum(:récolte).is_a?(Integer))
+    check("non-ascii str sum", Tree.sum("récolte") == 15 && Tree.sum("récolte").is_a?(Integer))
+    check("non-ascii quoted sum", Tree.sum("\"récolte\"") == 15 && Tree.sum("\"récolte\"").is_a?(Integer))
     qualified = Tree.sum("trees.fruit")
     quoted = Tree.sum("\"trees\".\"fruit\"")
     check("qualified integer sum", qualified == 62 && qualified.even?)
@@ -73,11 +94,18 @@ end
     # Rails: 4.0, Float
     weight = Tree.sum(:weight)
     check("float sum", weight == 4.0 && weight.is_a?(Float))
+    check("assoc float sum", o.total_weight == 4.0 && o.total_weight.is_a?(Float))
     # Rails: 32, Integer
     apples = o.trees.where(kind: "apple").sum(:fruit)
     check("association sum", apples == 32 && apples.is_a?(Integer))
     # Rails: "62 fruit"
     check("interpolated", "#{total} fruit" == "62 fruit")
+    # 64-bit SQLite sum past 2^31.
+    big = Orchard.create!(name: "giant")
+    Tree.create!(orchard: big, kind: "oak", fruit: 1_500_000_000, total_bytes: 0, weight: 1.0, récolte: 0)
+    Tree.create!(orchard: big, kind: "oak", fruit: 1_500_000_000, total_bytes: 0, weight: 1.0, récolte: 0)
+    big_sum = Tree.where(orchard_id: big.id).sum(:fruit)
+    check("64-bit integer sum", big_sum == 3_000_000_000 && big_sum.is_a?(Integer))
   end
 end
 "##)
@@ -91,12 +119,22 @@ end
     t.integer "fruit"
     t.bigint "total_bytes", default: 0, null: false
     t.float "weight", default: 0.0, null: false
+    t.integer "récolte", default: 0, null: false
   end
 end
 "##)
 }
 
-const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
+const SCRIPT: &str = r#"Probe.run
+Db.query_cache_begin
+big_id = Orchard.where(name: "giant").first.id
+cached1 = Tree.where(orchard_id: big_id).sum(:fruit)
+cached2 = Tree.where(orchard_id: big_id).sum(:fruit)
+Db.query_cache_end
+Probe.check("64-bit cached integer sum 1", cached1 == 3_000_000_000 && cached1.is_a?(Integer))
+Probe.check("64-bit cached integer sum 2", cached2 == 3_000_000_000 && cached2.is_a?(Integer))
+puts "probe passed"
+"#;
 
 #[test]
 fn the_sum_of_an_integer_column_is_an_integer() {
