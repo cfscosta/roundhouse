@@ -62,4 +62,12 @@ class ActiveStorageAttachedTest < Minitest::Test
     assert_equal blob.redirect_url(""), attached.url
     assert_equal blob.redirect_url(""), attached.route_url
   end
+
+  # A Blob reached by a reader's name answers `route_url` too: Rails'
+  # `image_tag(blob)` is the blob's redirect route.
+  def test_blob_route_url_is_its_redirect_route
+    blob = ActiveStorage::Blob.new(7, "abc123", "a.txt", "text/plain", 5,
+                                   ActiveStorage::BlobMetadata.parse(""))
+    assert_equal blob.redirect_url(""), blob.route_url
+  end
 end

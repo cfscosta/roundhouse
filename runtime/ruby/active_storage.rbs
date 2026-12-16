@@ -99,6 +99,7 @@ module ActiveStorage
     def content_type_for_serving: () -> String
     def forced_disposition_for_serving: () -> String
     def url: (?String disposition) -> String
+    def route_url: () -> String
   end
 
   def self.content_types_to_serve_as_binary: () -> Array[String]
@@ -201,6 +202,7 @@ module ActiveStorage
     def key: () -> String
     def filename: () -> String
     def url: () -> String
+    def route_url: () -> String
   end
 
   class Processor
@@ -243,6 +245,7 @@ module ActiveStorage
     def key: () -> String
     def filename: () -> String
     def url: () -> String
+    def route_url: () -> String
   end
 
   class Attached
@@ -308,6 +311,7 @@ module ActiveStorage
     def filename: () -> ActiveStorage::Filename?
     def content_type: () -> String?
     def url: () -> String
+    def route_url: () -> String
   end
 
   # `has_many_attached` proxy — always non-nil; `attach_blob` appends.

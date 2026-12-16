@@ -414,6 +414,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
                 },
             );
             many_row.instance_methods.insert(Symbol::from("url"), Ty::Str);
+            many_row.instance_methods.insert(Symbol::from("route_url"), Ty::Str);
             classes.insert(many_row_id.clone(), many_row);
 
             let many_id = ClassId(Symbol::from("ActiveStorage::AttachedMany"));
@@ -475,6 +476,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("audio?", Ty::Bool),
             ("variable?", Ty::Bool),
             ("url", Ty::Str),
+            // `lower::attached_url`'s String reader, on every `url` shape.
+            ("route_url", Ty::Str),
             // Attachment#url and Attached#route_url call `redirect_url`;
             // register it beside `url` so synthesized helpers type.
             ("redirect_url", Ty::Str),
@@ -526,6 +529,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("key", Ty::Str),
             ("filename", Ty::Str),
             ("url", Ty::Str),
+            ("route_url", Ty::Str),
         ] {
             variant.instance_methods.insert(Symbol::from(m), ty);
         }

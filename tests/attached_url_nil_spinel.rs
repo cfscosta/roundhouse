@@ -64,6 +64,17 @@ end
         .write("app/controllers/widgets_controller.rb", "class WidgetsController < ApplicationController\n  def show\n    @widget = Widget.find(params[:id])\n  end\nend\n")
         .write("app/views/widgets/show.json.jbuilder", "json.name @widget.name\njson.image @widget.image&.url\n")
         .write("app/views/widgets/_card.html.erb", "<%= image_tag(widget.image) %>\n")
+        .write("app/models/widget_card.rb", r#"class WidgetCard
+  def initialize(widget)
+    @widget = widget
+  end
+
+  def image
+    @widget.image.blob
+  end
+end
+"#)
+        .write("app/views/widget_cards/_widget_card.html.erb", "<%= image_tag(widget_card.image) %>\n")
         .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :widgets, only: [:show]\nend\n")
 }
 
@@ -90,6 +101,37 @@ card = Views::Widgets.card(full)
 raise "card: #{card}" unless card.include?("src=\"" + route + "\"")
 puts "attached url passed"
 "#;
+
+/// `image_tag(widget_card.image)`: `image` is a `has_one_attached`
+/// reader's name, but here it is a presenter method that answers the
+/// Blob. The URL-position lowering picks the reader by name, so the
+/// Blob answers `route_url` too. Rails 8.1.4 renders the blob's redirect
+/// route, as for the attachment itself.
+const BLOB_SCRIPT: &str = r#"
+full = Widget.create!(name: "full")
+full.image.attach("png-bytes", "a.png", "image/png")
+route = "/rails/active_storage/blobs/redirect/" + full.image.blob.signed_id + "/a.png"
+card = Views::WidgetCards.widget_card(WidgetCard.new(full))
+raise "blob card: #{card}" unless card.include?("src=\"" + route + "\"")
+puts "blob by reader name passed"
+"#;
+
+#[test]
+fn a_blob_under_a_reader_name_in_image_tag_is_its_route_on_cruby() {
+    app()
+        .run_ruby(&format!("require_relative \"app/models/widget\"\nrequire_relative \"app/models/widget_card\"\n{BLOB_SCRIPT}"))
+        .assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_blob_under_a_reader_name_in_image_tag_is_its_route_on_spinel() {
+    app()
+        .run_spinel_with_rbs(&format!(
+            "Db.configure(\":memory:\")\nSchema.statements.each {{ |sql| Db.exec(sql) }}\nActiveRecord.adapter = SqliteAdapter\n{BLOB_SCRIPT}"
+        ))
+        .assert_passes();
+}
 
 #[test]
 fn attached_url_is_nil_when_nothing_is_attached_on_cruby() {
