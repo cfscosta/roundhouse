@@ -246,3 +246,51 @@ puts "ALL OK"
     );
     assert!(out.status.success(), "driver exited {:?}", out.status.code());
 }
+
+#[test]
+fn overlay_memory_store_preserves_fractional_expires_in_for_unless_exist() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = r##"
+require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/rails_cache"
+
+store = Rails::MemoryStore.new
+now = 1000.0
+store.define_singleton_method(:monotonic_now) { now }
+
+# Sub-second expires_in: 0.5 holds until 0.5s elapses, then expires.
+raise "frac acquire" unless store.write("lock/frac", "1", unless_exist: true, expires_in: 0.5) == true
+now += 0.25
+raise "frac should block" unless store.write("lock/frac", "2", unless_exist: true, expires_in: 0.5) == false
+raise "frac still readable" unless store.read("lock/frac") == "1"
+now += 0.25
+raise "frac should expire at deadline" unless store.read("lock/frac").nil?
+raise "frac reacquire" unless store.write("lock/frac", "3", unless_exist: true, expires_in: 10) == true
+raise "frac updated" unless store.read("lock/frac") == "3"
+
+# Explicit expires_in: 0 expires immediately.
+store.write("lock/zero", "1", expires_in: 0)
+raise "zero should expire" unless store.read("lock/zero").nil?
+raise "zero reacquire" unless store.write("lock/zero", "2", unless_exist: true, expires_in: 10) == true
+
+# Omitted expires_in stays permanent.
+raise "perm acquire" unless store.write("lock/perm", "1", unless_exist: true) == true
+now += 100_000.0
+raise "perm should block" unless store.write("lock/perm", "2", unless_exist: true) == false
+raise "perm still readable" unless store.read("lock/perm") == "1"
+
+puts "ALL OK"
+"##;
+    let out = Command::new("ruby")
+        .arg("-e")
+        .arg(script)
+        .current_dir(root)
+        .output()
+        .expect("ruby is on PATH");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("ALL OK"),
+        "overlay fractional expires_in failed\n=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}"
+    );
+    assert!(out.status.success(), "driver exited {:?}", out.status.code());
+}
