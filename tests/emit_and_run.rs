@@ -24199,6 +24199,10 @@ gem_reader!(an_undeclared_override_of_a_gems_shipped_reader_is_not_trusted, memo
 /// by name, and only an instance declaration counts. The app's own `sig/`, and the gem's.
 gem_reader!(a_class_side_declaration_does_not_vouch_for_an_instance_reader, memoized_reader::SINGLETON_DECLARED);
 gem_reader!(a_gems_class_side_declaration_does_not_vouch_for_an_instance_reader, memoized_reader::SHIPPED_SIG_SINGLETON);
+/// A declaration doesn't outrank a body that says otherwise: a typable body wins at dispatch, so the html-safe mark
+/// follows it too. The presenter's own `h` answers an app object, declared `ActionView::Base` or not.
+gem_reader!(a_declaration_the_body_contradicts_is_not_trusted, memoized_reader::DECLARED_CONTRADICTED);
+gem_reader!(a_gems_declaration_the_body_contradicts_is_not_trusted, memoized_reader::SHIPPED_SIG_CONTRADICTED);
 
 #[test]
 #[ignore = "requires the Spinel toolchain"]

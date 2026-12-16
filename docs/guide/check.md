@@ -162,7 +162,9 @@ same table:
   `-> ActionView::Base` (the reader and each alias of it), in the app's `sig/`
   or the gem's, and `h.link_to …` through it is written as the html-safe value
   it is. A name counts only if every definition of it is declared or proves
-  itself by its body.
+  itself by its body. A declaration doesn't outrank a body whose type is
+  known and isn't the view context: a method that answers an app object stays
+  escaped, as at dispatch, where a typable body wins over the sidecar.
 - **Sorbet `sig` blocks** — annotations an app on sorbet-runtime has
   already written, read in place from `app/` and `lib/`. A
   `sig { params(user: User).returns(T.nilable(String)) }` above a `def`

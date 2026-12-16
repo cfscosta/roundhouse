@@ -245,7 +245,8 @@ const SAFE_BUFFER_HELPERS: &[&str] = &[
 /// kept, not the enclosing class's: a subclass that overrides `h` answers the inherited method's `h.link_to` with its
 /// own, so a name counts only if each definition of it does. A definition counts if a `sig/` declares it to return
 /// `ActionView::Base` (the app's, or one a gem compiled from source ships: what a memoized reader, which can hold
-/// anything, needs, as the memo is not read), or if its body proves it. A definition that takes parameters is kept too,
+/// anything, needs, as the memo is not read) and no return of its body is known to be anything else, or if its body
+/// proves it. A definition that takes parameters is kept too,
 /// flagged: `def h(_x = nil)` is answered by a call with none, and what it returns isn't read, so unless it is declared
 /// it fails the name.
 /// The proof of a name is cached by `(name, depth)`: a chain of readers each with many definitions would otherwise be
@@ -345,7 +346,7 @@ fn const_is(e: &Expr, want: &[&str]) -> bool {
 /// those; or a bare call to a zero-argument method of the same class (a presenter's `h`) every return of which is
 /// one, or that a `sig/` declares `-> ActionView::Base` (`declares_view_context`): a memoized reader (`@v ||= …`) can
 /// hold whatever anything in the program sets, so its body proves nothing and the declaration is the author's word for
-/// it. A reader reached through `alias_method` is declared under its own name. A method named `helpers` or `view_context` is not special: if the class defines it, it is read like any
+/// it, unless a return of the body is known to be something else (`known_other`). A reader reached through `alias_method` is declared under its own name. A method named `helpers` or `view_context` is not special: if the class defines it, it is read like any
 /// other, and if it doesn't, nothing here says what it answers. Anything else, an untyped receiver included, is
 /// not: a mark taken on a guess is a mark on text a user wrote.
 fn is_view_context(e: &Expr, own: &OwnMethods, depth: usize) -> bool {
@@ -382,6 +383,20 @@ fn declares_view_context(app: &App, owner: &crate::ident::ClassId, name: &Symbol
     matches!(&*f.ret, Ty::Class { id, .. } if id.0.as_str() == "ActionView::Base")
 }
 
+/// Is this a type the analyzer knows, and not the view context? A memo's body answers `untyped`, which is no word
+/// either way; a body that answers an app object says what it is, and a declaration doesn't outrank it (a typable
+/// body wins at dispatch, whichever source declared the method). `nil` is no view context but is no value to call
+/// a helper on either.
+fn known_other(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    match ty {
+        Ty::Untyped | Ty::Var { .. } | Ty::Nil => false,
+        Ty::Class { id, .. } => id.0.as_str() != "ActionView::Base",
+        Ty::Union { variants } => variants.iter().any(known_other),
+        _ => true,
+    }
+}
+
 fn reads_view_context(name: &str, own: &OwnMethods, depth: usize) -> bool {
     if depth >= 3 {
         return false;
@@ -394,7 +409,10 @@ fn reads_view_context(name: &str, own: &OwnMethods, depth: usize) -> bool {
         .defs
         .get(name)
         .is_some_and(|defs| {
-            defs.iter().all(|d| d.declared || (d.bare && every_return(d.body, &|l| is_view_context(l, own, depth + 1))))
+            defs.iter().all(|d| {
+                (d.declared && every_return(d.body, &|l| !l.ty.as_ref().is_some_and(known_other)))
+                    || (d.bare && every_return(d.body, &|l| is_view_context(l, own, depth + 1)))
+            })
         });
     own.proved.borrow_mut().insert(key, proved);
     proved
