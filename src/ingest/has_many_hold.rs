@@ -226,6 +226,8 @@ pub(crate) fn expand(app: &mut App) {
                 && used.contains(name.as_str())
                 && snapshot.iter().any(|m| &m.name == target)
                 && !model.methods().any(|m| m.name.as_str() == format!("__staged_{name}_valid"))
+                // Not an earlier declaration of a name declared again: Rails keeps the last, and its scope decides.
+                && !model.body[index + 1..].iter().any(|later| matches!(later, ModelBodyItem::Association { assoc: a, .. } if a.name() == name))
             {
                 let n = name.as_str();
                 // `owner.<name>.build(attrs)`: the owner stages the record, validates it with itself and, after its own

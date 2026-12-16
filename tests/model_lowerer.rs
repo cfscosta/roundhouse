@@ -638,6 +638,9 @@ fn assert_not_self_persisted(cond: &roundhouse::Expr) {
 fn self_call_name(e: &roundhouse::Expr) -> &str {
     match &*e.node {
         roundhouse::ExprNode::Send { recv: None, method, .. } => method.as_str(),
+        roundhouse::ExprNode::Send { recv: Some(recv), method, .. } if matches!(&*recv.node, roundhouse::ExprNode::SelfRef) => {
+            method.as_str()
+        }
         other => panic!("expected self-call; got {other:?}"),
     }
 }
@@ -797,8 +800,10 @@ end
         .expect("after_create_commit");
     assert_eq!(
         body_stmts(acc).iter().map(self_call_name).collect::<Vec<_>>(),
-        vec!["recreate_links"]
+        vec!["__commit_callback_user_0"]
     );
+    let block = lc.methods.iter().find(|m| m.name.as_str() == "__commit_callback_user_0").expect("the block's method");
+    assert_eq!(body_stmts(block).iter().map(self_call_name).collect::<Vec<_>>(), vec!["recreate_links"]);
     assert!(!names.contains(&"after_commit"), "{names:?}");
 
     // Optionless block form is unchanged by this path.
