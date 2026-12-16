@@ -213,3 +213,58 @@ end
         );
     }
 }
+
+#[test]
+fn condition_lambda_defined_record_or_outer_stays_declined_while_defined_method_substitutes() {
+    let schema = r#"ActiveRecord::Schema[8.0].define(version: 1) do
+  create_table "defined_conds" do |t|
+    t.string "name"
+  end
+end
+"#;
+    let (_, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", schema)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write(
+            "app/models/defined_cond.rb",
+            r#"class DefinedCond < ApplicationRecord
+  outer = true
+  before_save(if: ->(r) { defined?(r) }) { self.name = "x" }
+  after_save(if: -> { defined?(outer) }) { self.name = "y" }
+end
+"#,
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    for hook in ["before_save", "after_save"] {
+        assert!(
+            errors.iter().any(|e| e.contains(&format!("`{hook}`"))),
+            "expected `{hook}` with defined?(record/outer) to stay declined; got: {errors:#?}"
+        );
+    }
+
+    let app = emit_and_run::empty_app()
+        .write("db/schema.rb", schema)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write(
+            "app/models/defined_cond.rb",
+            r#"class DefinedCond < ApplicationRecord
+  before_save(if: ->(r) { defined?(r.name) && r.name == "go" }) { self.name = "ran" }
+end
+"#,
+        );
+    let probe = r#"
+rec = DefinedCond.create!(name: "go")
+raise "expected callback to fire, got #{rec.name.inspect}" unless rec.name == "ran"
+puts "OK"
+"#;
+    let run = app.run_ruby(probe);
+    assert!(run.errors.is_empty(), "emit errors: {:#?}", run.errors);
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), "OK", "stderr: {}", run.stderr);
+}

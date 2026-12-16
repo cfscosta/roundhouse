@@ -2296,7 +2296,7 @@ fn block_callback_on_value(value: &Expr, hook: &str) -> Option<BlockCallbackOn> 
 }
 
 fn block_callback_condition_expr(value: &Expr) -> Option<Expr> {
-    fn has_escape_or_jump(e: &Expr, bound: &mut Vec<Symbol>) -> bool {
+    fn has_escape_or_jump(e: &Expr, bound: &mut Vec<Symbol>, record: Option<&Symbol>) -> bool {
         match &*e.node {
             ExprNode::Return { .. }
             | ExprNode::Next { .. }
@@ -2304,6 +2304,29 @@ fn block_callback_condition_expr(value: &Expr) -> Option<Expr> {
             | ExprNode::Redo
             | ExprNode::Retry => return true,
             ExprNode::Var { name, .. } => return !bound.iter().any(|b| b == name),
+            ExprNode::Defined { operand } => {
+                // `defined?(r)` evaluates to `"local-variable"` in the parameterized
+                // lambda (vs `"self"` if rewritten to `self`, or `nil` if left as `r`),
+                // so decline bare record-parameter `defined?` and still inspect the
+                // operand for outer-local captures (`defined?(outer)`).
+                if let Some(rec) = record
+                    && matches!(&*operand.node, ExprNode::Var { name, .. } if name == rec)
+                {
+                    return true;
+                }
+                return has_escape_or_jump(operand, bound, record);
+            }
+            ExprNode::Send { recv: None, method, args, block: None, .. }
+                if method.as_str() == "defined?" && args.len() == 1 =>
+            {
+                let operand = &args[0];
+                if let Some(rec) = record
+                    && matches!(&*operand.node, ExprNode::Var { name, .. } if name == rec)
+                {
+                    return true;
+                }
+                return has_escape_or_jump(operand, bound, record);
+            }
             ExprNode::Assign { target: LValue::Var { .. }, .. }
             | ExprNode::OpAssign { target: LValue::Var { .. }, .. } => return true,
             ExprNode::MultiAssign { targets, .. }
@@ -2331,7 +2354,7 @@ fn block_callback_condition_expr(value: &Expr) -> Option<Expr> {
             } => {
                 for p in extra_params {
                     if let Some(d) = &p.default
-                        && has_escape_or_jump(d, bound)
+                        && has_escape_or_jump(d, bound, record)
                     {
                         return true;
                     }
@@ -2346,7 +2369,9 @@ fn block_callback_condition_expr(value: &Expr) -> Option<Expr> {
                     bound.push(b.clone());
                 }
                 bound.extend(block_locals.iter().cloned());
-                let bad = has_escape_or_jump(body, bound);
+                let shadowed = record.is_some_and(|rec| bound[mark..].iter().any(|b| b == rec));
+                let inner_record = if shadowed { None } else { record };
+                let bad = has_escape_or_jump(body, bound, inner_record);
                 bound.truncate(mark);
                 return bad;
             }
@@ -2354,7 +2379,7 @@ fn block_callback_condition_expr(value: &Expr) -> Option<Expr> {
         }
         let mut bad = false;
         e.node.for_each_child(&mut |c| {
-            if !bad && has_escape_or_jump(c, bound) {
+            if !bad && has_escape_or_jump(c, bound, record) {
                 bad = true;
             }
         });
@@ -2377,11 +2402,12 @@ fn block_callback_condition_expr(value: &Expr) -> Option<Expr> {
             match params.as_slice() {
                 [] => {
                     let mut bound = Vec::new();
-                    (!has_escape_or_jump(body, &mut bound)).then(|| body.clone())
+                    (!has_escape_or_jump(body, &mut bound, None)).then(|| body.clone())
                 }
                 [record] if !rebinds(body, record) => {
                     let mut bound = vec![record.clone()];
-                    (!has_escape_or_jump(body, &mut bound)).then(|| record_as_self(body, record))
+                    (!has_escape_or_jump(body, &mut bound, Some(record)))
+                        .then(|| record_as_self(body, record))
                 }
                 _ => None,
             }
@@ -2607,11 +2633,13 @@ fn rebinds(expr: &Expr, name: &Symbol) -> bool {
 /// The body with each read of the record parameter as `self`.
 fn record_as_self(body: &Expr, record: &Symbol) -> Expr {
     fn swap(e: &mut Expr, record: &Symbol) {
-        if matches!(&*e.node, ExprNode::Var { name, .. } if name == record) {
-            *e.node = ExprNode::SelfRef;
-            return;
+        match &mut *e.node {
+            ExprNode::Var { name, .. } if name == record => {
+                *e.node = ExprNode::SelfRef;
+            }
+            ExprNode::Defined { operand } => swap(operand, record),
+            _ => e.node.for_each_child_mut(&mut |c| swap(c, record)),
         }
-        e.node.for_each_child_mut(&mut |c| swap(c, record));
     }
     let mut out = body.clone();
     swap(&mut out, record);
