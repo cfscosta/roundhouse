@@ -141,6 +141,7 @@ pub(super) fn index_unmodeled_lookup_mutations(app: &App, index: &mut SourceCont
             modules_with_custom_initialize,
             known_modules: &known_module_names,
             app_methods: &lookup_changers,
+            defined_methods: &app_methods,
             modules_with_mutating_hooks: &modules_with_mutating_hooks,
             hook_targets: Some(&hook_targets),
             class_side_methods: Some(&class_side_methods),
@@ -592,6 +593,7 @@ fn resolve_mutating_hook_modules(
                     modules_with_custom_initialize,
                     known_modules,
                     app_methods,
+                    defined_methods: app_methods,
                     modules_with_mutating_hooks,
                     hook_targets: None,
                     class_side_methods: None,
@@ -998,7 +1000,7 @@ pub(super) fn scan_constructor_mutations(
         let kept = match &*expr.node {
             ExprNode::Send { recv: Some(recv), method, block: Some(block), .. }
                 if KEEPS_SELF.contains(&method.as_str())
-                    && (!context.app_methods.contains(method) || core_receiver(recv, rest_params)) =>
+                    && (!context.defined_methods.contains(method) || core_receiver(recv, rest_params)) =>
             {
                 Some(block)
             }
@@ -1052,6 +1054,8 @@ pub(super) struct ConstructorMutationContext<'a> {
     pub(super) known_modules: &'a KnownModules,
     /// Every method name the app defines (`index_unmodeled_lookup_mutations`).
     pub(super) app_methods: &'a HashSet<Symbol>,
+    /// Every method name the app defines, whether or not it changes lookup.
+    pub(super) defined_methods: &'a HashSet<Symbol>,
     pub(super) modules_with_mutating_hooks: &'a HashSet<ClassId>,
     /// The module sets above, probed by spelling: once they are final.
     pub(super) hook_targets: Option<&'a HookTargets>,
