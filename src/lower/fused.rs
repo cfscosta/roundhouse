@@ -96,7 +96,8 @@ pub fn apply_fused_late_rewrites(app: &mut App) {
 /// new children the sequential order never walked. `attribute_aliases`
 /// still runs after this walk for that reason.
 pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool) {
-    let formats = std::mem::take(&mut app.time_formats);
+    let taken = super::time_current::TakenFormats::take(app);
+    let formats = taken.formats();
     let mut gid_models: BTreeSet<Symbol> = BTreeSet::new();
     let mut gid_signed: BTreeSet<Symbol> = BTreeSet::new();
     let materialized = super::assoc_pluck::materialized_assoc_names(app);
@@ -184,7 +185,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool) {
         });
     }
 
-    app.time_formats = formats;
+    taken.restore(app);
     app.global_id_locate_models.extend(gid_models);
     app.global_id_locate_signed_models.extend(gid_signed);
 }
@@ -619,6 +620,7 @@ fn rewrite_test_node(e: &mut Expr, full_messages: &super::errors_full_messages::
     super::ruby2_keywords_hash::rewrite_node(e);
     super::dirty_predicate_kwargs::rewrite_node(e);
     super::errors_full_messages::rewrite_node(e, full_messages);
+    super::time_calendar::rewrite_find_zone(e);
 }
 
 fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool) {

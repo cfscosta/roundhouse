@@ -2626,6 +2626,13 @@ module ActiveRecord
       to_a.sort_by { |x| yield x }
     end
 
+    # `sort` — Rails delegates it to the loaded records, ordered by their
+    # `<=>` (AR core compares ids, in the Ruby-family overlays). The
+    # block form is not here yet.
+    def sort
+      to_a.sort
+    end
+
     # `inject(initial) { |acc, x| ... }` — the accumulator form the
     # corpus uses (vote-hash batchers). The no-initial and Symbol forms
     # aren't modeled; callers pass an explicit seed.
@@ -3433,10 +3440,17 @@ module ActiveRecord
     # `Arel.sql` fragment in parentheses, as its Grouping writes it, and a
     # column with its table and name each quoted, as the target is);
     # String form (`update_all("hits = hits + 1")`) is trusted verbatim,
-    # same as Rails. Returns the affected-row count.
+    # same as Rails; Array form (`update_all(["credits = credits - ?", n])`)
+    # is that String with its binds escaped in, as Rails'
+    # `sanitize_sql_for_assignment` writes it: `?` (an Array as its list)
+    # or `:name` from a Hash. Returns the affected-row count.
     def update_all(updates)
       return 0 if @null
-      set_sql = if updates.is_a?(Hash)
+      set_sql = if updates.is_a?(Array)
+        # The binds `where` substitutes: positional `?` (an Array bind as
+        # its quoted list) and named `:name` from a trailing Hash.
+        substitute_binds(updates[0].to_s, updates.drop(1))
+      elsif updates.is_a?(Hash)
         parts = []
         updates.each do |key, val|
           written = if val.is_a?(Arel::Nodes::SqlLiteral)
@@ -4781,7 +4795,8 @@ module ActiveRecord
           key = name.to_sym
           if binds.key?(key)
             value = binds[key]
-            out = out + (value.is_a?(Array) ? escape_list(value) : bound_text(value))
+            # An empty list is NULL, as Rails' `quote_bound_value` writes it (and the positional `bound_list`).
+            out = out + (value.is_a?(Array) ? (value.empty? ? "NULL" : escape_list(value)) : bound_text(value))
             i = j
             next
           end

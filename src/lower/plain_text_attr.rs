@@ -148,6 +148,7 @@ pub fn synthesize_record_model(app: &mut App) {
         leading_blank_line: false,
         span: Span::synthetic(),
     }];
+    let commit_callbacks_reversed = app.models.iter().any(|m| m.commit_callbacks_reversed);
     app.models.push(Model {
         sti_subclass_names: Vec::new(),
         mixin_sends: Vec::new(),
@@ -164,9 +165,12 @@ pub fn synthesize_record_model(app: &mut App) {
         span: Span::synthetic(),
         enums: indexmap::IndexMap::new(),
         enum_defaults: indexmap::IndexMap::new(),
+        enum_validated: Default::default(),
+        attribute_defaults: indexmap::IndexMap::new(),
         class_attr_defaults: indexmap::IndexMap::new(),
         lexical_shadows: Vec::new(),
         shares_attributes_with_clones: false,
+        commit_callbacks_reversed,
         singleton_coders: Vec::new(),
     });
 }
