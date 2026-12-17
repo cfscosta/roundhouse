@@ -10643,7 +10643,7 @@ seen.clear
 titles = rel.last_n(2).map(&:title)
 raise "tail in relation order: #{titles.inspect}" unless titles == ["tail-d", "tail-e"]
 raise "last_n poisoned the chain: #{rel.to_sql}" unless rel.to_sql == prior
-sql = seen.find { |s| s.include?("FROM articles") && s.include?("LIMIT") }
+sql = seen.find { |s| s.include?(%(FROM "articles")) && s.include?("LIMIT") }
 raise "last_n did not LIMIT in SQL: #{seen.inspect}" if sql.nil?
 raise "reversed order missing: #{sql}" unless sql.upcase.include?("TITLE DESC")
 raise "LIMIT 2 missing: #{sql}" unless sql.include?("LIMIT 2")
@@ -10656,7 +10656,7 @@ rel.to_a
 seen.clear
 loaded = rel.last_n(2).map(&:title)
 raise "loaded tail: #{loaded.inspect}" unless loaded == ["tail-d", "tail-e"]
-raise "loaded last_n re-queried: #{seen.inspect}" if seen.any? { |s| s.include?("FROM articles") && s.include?("LIMIT") }
+raise "loaded last_n re-queried: #{seen.inspect}" if seen.any? { |s| s.include?(%(FROM "articles")) && s.include?("LIMIT") }
 
 off = ActiveRecord::Relation.new(Article).where("title LIKE 'tail-%'").order(:title).offset(1)
 raise "offset tail" unless off.last_n(2).map(&:title) == ["tail-d", "tail-e"]
