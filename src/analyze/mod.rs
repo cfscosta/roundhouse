@@ -848,6 +848,9 @@ impl Analyzer {
                     .entry(Symbol::from("url"))
                     .or_insert(Ty::Str);
                 cls.instance_methods
+                    .entry(Symbol::from("route_url"))
+                    .or_insert(Ty::Str);
+                cls.instance_methods
                     .entry(Symbol::from("filename"))
                     .or_insert(nilable(filename));
                 cls.instance_methods
