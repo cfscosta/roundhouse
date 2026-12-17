@@ -33,7 +33,9 @@ fn a_dup_under_a_parent_model_clears_the_parents_association_natively() {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn a_dup_leaves_clone_peers_and_rollback_state_and_clears_the_declared_key_natively() {
-    let run = edges_app().run_spinel_with_db(EDGES_SCRIPT);
+    let run = edges_app()
+        .without_rbs("Spinel drops every poly arm of `_restore_kinds` for the general Array `_kinds_of` answers into its seeded `Array[Integer]`; remove once matz/spinel#16131 is merged")
+        .run_spinel_with_db(EDGES_SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("dup edges passed"), "{}", run.stdout);
 }
