@@ -646,7 +646,8 @@ fn is_date_const(e: &Expr) -> bool {
         && path.iter().rev().skip(1).all(|s| s.as_str().is_empty()))
 }
 
-/// Every `tz.tzinfo` and `Time.zone.tzinfo` the app makes, in its views,
+/// Every `tz.tzinfo`, `Time.zone.tzinfo` and zone lookup by name
+/// (`Time.find_zone(…)`, `ActiveSupport::TimeZone[…]`) the app makes, in its views,
 /// controllers, models and library classes. `ActiveSupport::TimeZone`
 /// and `TimeZoneInfo` are ruby-family runtime classes, so
 /// `project::report_tzinfo_reads` refuses these on the other targets.
@@ -659,6 +660,10 @@ pub(crate) fn tzinfo_reads(app: &App) -> Vec<Span> {
                     // A lookup's zone-or-nil too (`Time.find_zone(…)`).
                     || matches!(r.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveSupport::TimeZone")))
                 // `Time.zone.tzinfo` as this pass grounds it, which keeps the call's span.
+                // A zone looked up by name (`Time.find_zone(…)`, `TimeZone[…]`, as this pass grounds them).
+                || (matches!(method.as_str(), "lookup" | "find_zone" | "[]")
+                    && args.len() == 1
+                    && (is_time_zone_class(r) || (method.as_str() == "find_zone" && is_root_time_const(r))))
                 || (method.as_str() == "current_tzinfo"
                     && args.is_empty()
                     && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport")))
