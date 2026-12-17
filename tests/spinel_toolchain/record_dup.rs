@@ -5,7 +5,9 @@ use super::record_dup_app::{CALLBACK_SCRIPT, EDGES_SCRIPT, SCRIPT, STI_SCRIPT, a
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn a_records_dup_is_a_new_record_without_its_key_timestamps_or_associations_natively() {
-    let run = app().run_spinel_with_db(SCRIPT);
+    let run = app()
+        .without_rbs("Spinel drops every poly arm of `_rolled_back` for the general Array `_kinds_of` answers into its seeded `Array[Integer]`; remove once matz/spinel#16131 is merged")
+        .run_spinel_with_db(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("dup passed"), "{}", run.stdout);
 }
@@ -13,7 +15,9 @@ fn a_records_dup_is_a_new_record_without_its_key_timestamps_or_associations_nati
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn an_after_initialize_push_lands_on_the_copy_natively() {
-    let run = callback_app().run_spinel_with_db(CALLBACK_SCRIPT);
+    let run = callback_app()
+        .without_rbs("Spinel drops every poly arm of `_rolled_back` for the general Array `_kinds_of` answers into its seeded `Array[Integer]`; remove once matz/spinel#16131 is merged")
+        .run_spinel_with_db(CALLBACK_SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("dup callback passed"), "{}", run.stdout);
 }
