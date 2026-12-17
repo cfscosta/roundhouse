@@ -3050,8 +3050,11 @@ module ActiveRecord
     end
 
     def sum_sql(expr)
-      term = expr.is_a?(Symbol) ? aggregate_column(expr.to_s) : expr.to_s
-      sql = "#{cte_prefix}SELECT SUM(#{term}) AS n FROM #{from_source}"
+      name = expr.to_s
+      term = expr.is_a?(Symbol) ? aggregate_column(name) : name
+      # A distinct relation sums distinct values, as Rails writes `SUM(DISTINCT …)`; not twice when the String says it.
+      dist = @distinct && !(expr.is_a?(String) && name.match?(/\bdistinct[\s(]/i)) ? "DISTINCT " : ""
+      sql = "#{cte_prefix}SELECT SUM(#{dist}#{term}) AS n FROM #{from_source}"
       joins = rendered_joins
       sql = "#{sql} #{joins.join(" ")}" if joins.length > 0
       sql = "#{sql} WHERE #{@wheres.join(" AND ")}" if @wheres.length > 0
@@ -5178,9 +5181,10 @@ module ActiveRecord
           name = sql_ident(col)
           quoted = if name.include?(".")
             quote_qualified_ident(name)
-          elsif @model.schema_columns.include?(name.to_sym)
+          elsif from_names_table? && @model.schema_columns.include?(name.to_sym)
             # A column of this table is qualified by it, as Rails'
-            # `arel_column` writes `order(amount: :desc)`.
+            # `arel_column` writes `order(amount: :desc)`, when the FROM
+            # source is that table (not a `from("(…) AS ranked")`).
             "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(name)}"
           else
             ActiveRecord.adapter.quote_column_name(name)
