@@ -432,6 +432,12 @@ fn process_action_review_regressions_run_end_to_end() {
   get "/baresplat", to: "bare_mut_splat#index"
   get "/baresplat_show", to: "bare_mut_splat#show"
   get "/opassign", to: "op_assign_rest#index"
+  get "/defactname", to: "default_act_name#index"
+  get "/childattr", to: "child_attr_collide#index"
+  get "/blockdef", to: "block_default_shadow#index"
+  get "/blockdef_show", to: "block_default_shadow#show"
+  get "/trailshadow", to: "trailing_rest_shadow#index"
+  get "/trailshadow_show", to: "trailing_rest_shadow#show"
 end
 "#
             .to_vec(),
@@ -533,7 +539,7 @@ end
   private
 
   def process_action(_name)
-    head :ok
+    render plain: "stopped-in-hook"
   end
 end
 "#
@@ -686,6 +692,82 @@ end
 "##
             .to_vec(),
         ),
+        // 13. Formal default reading `action_name` triggers action_name initialization.
+        (
+            PathBuf::from("app/controllers/default_act_name_controller.rb"),
+            br##"class DefaultActNameController < ActionController::API
+  def index
+    render plain: request.get_header("dan.marker").to_s
+  end
+
+  private
+
+  def process_action(name, marker = action_name)
+    request.set_header("dan.marker", marker.to_s)
+    super(name)
+  end
+end
+"##
+            .to_vec(),
+        ),
+        // 14. Child declaring attr_reader with internal hook/dispatcher names does not hijack parent chain.
+        (
+            PathBuf::from("app/controllers/child_attr_collide_controller.rb"),
+            br##"class ChildAttrCollideController < ApplicationController
+  attr_reader :_roundhouse_process_action_hook, :_roundhouse_process_action
+
+  def index
+    render plain: "#{request.get_header("chain.log")}attr-ok"
+  end
+end
+"##
+            .to_vec(),
+        ),
+        // 15. Block parameter default referencing earlier block param stays bound to block param when outer param is renamed.
+        (
+            PathBuf::from("app/controllers/block_default_shadow_controller.rb"),
+            br##"class BlockDefaultShadowController < ActionController::API
+  def index
+    render plain: "idx:#{request.get_header("bds.sel")}"
+  end
+
+  def show
+    render plain: "show:#{request.get_header("bds.sel")}"
+  end
+
+  private
+
+  def process_action(name)
+    [:show].each do |name, selected = name|
+      request.set_header("bds.sel", selected.to_s)
+      super
+    end
+  end
+end
+"##
+            .to_vec(),
+        ),
+        // 16. Shadowed trailing `*args` inside block forwards explicit block argument on `super(*args)`.
+        (
+            PathBuf::from("app/controllers/trailing_rest_shadow_controller.rb"),
+            br##"class TrailingRestShadowController < ActionController::API
+  def index
+    render plain: "trail:index"
+  end
+
+  def show
+    render plain: "trail:show"
+  end
+
+  private
+
+  def process_action(name, *args)
+    [[:show]].each { |args| super(*args) }
+  end
+end
+"##
+            .to_vec(),
+        ),
     ]
     .into_iter()
     .collect();
@@ -748,6 +830,10 @@ require_relative "app/controllers/block_shadow_controller"
 require_relative "app/controllers/block_shadow_explicit_controller"
 require_relative "app/controllers/bare_mut_splat_controller"
 require_relative "app/controllers/op_assign_rest_controller"
+require_relative "app/controllers/default_act_name_controller"
+require_relative "app/controllers/child_attr_collide_controller"
+require_relative "app/controllers/block_default_shadow_controller"
+require_relative "app/controllers/trailing_rest_shadow_controller"
 
 def run(klass, action)
   c = klass.new
@@ -778,7 +864,7 @@ rescue AbstractController::ActionNotFound
 end
 raise "expected ActionNotFound before hook runs" unless raised_not_found
 c = run(MissingGuardController, :index)
-raise "valid action without super should still respond 200: #{c.response.status}" unless c.response.status == 200
+raise "valid action without super should stop in hook: #{c.response.status} #{c.response.body.inspect}" unless c.response.status == 200 && c.response.body == "stopped-in-hook"
 
 c = run(CollideHelperController, :index)
 raise "collide_helper: #{c.response.body.inspect}" unless c.response.body == "helper:user-helper"
@@ -801,6 +887,18 @@ raise "bare_mut_splat: #{c.response.body.inspect}" unless c.response.body == "ba
 c = run(OpAssignRestController, :index)
 raise "op_assign_rest: #{c.response.body.inspect}" unless c.response.body == "marked:no"
 
+c = run(DefaultActNameController, :index)
+raise "default_act_name: #{c.response.body.inspect}" unless c.response.body == "index"
+
+c = run(ChildAttrCollideController, :index)
+raise "child_attr_collide: #{c.response.body.inspect}" unless c.response.body == "parent(index)>attr-ok"
+
+c = run(BlockDefaultShadowController, :index)
+raise "block_default_shadow: #{c.response.body.inspect}" unless c.response.body == "idx:show"
+
+c = run(TrailingRestShadowController, :index)
+raise "trailing_rest_shadow: #{c.response.body.inspect}" unless c.response.body == "trail:show"
+
 puts "ALL_REGRESSIONS_OK"
 "##;
 
@@ -816,4 +914,73 @@ puts "ALL_REGRESSIONS_OK"
         String::from_utf8_lossy(&out.stderr),
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("ALL_REGRESSIONS_OK"));
+}
+
+#[test]
+fn explicit_extra_super_args_between_hooks_reports_unsupported_error() {
+    let files: HashMap<PathBuf, Vec<u8>> = [
+        (
+            PathBuf::from("config/routes.rb"),
+            br#"Rails.application.routes.draw do
+  get "/extra", to: "extra_child#index"
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/extra_parent_controller.rb"),
+            br#"class ExtraParentController < ActionController::API
+  private
+
+  def process_action(name, marker = "default")
+    request.set_header("extra.marker", marker.to_s)
+    super(name)
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/extra_child_controller.rb"),
+            br#"class ExtraChildController < ExtraParentController
+  def index
+    render plain: request.get_header("extra.marker").to_s
+  end
+
+  private
+
+  def process_action(name)
+    super(name, "child")
+  end
+end
+"#
+            .to_vec(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let root = scratch::dir("rh_proc_action_extra_super");
+    let src_dir = root.join("src");
+    for (rel, bytes) in &files {
+        let full = src_dir.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, bytes).unwrap();
+    }
+    let mut app = ingest_app_from_tree(files).expect("ingest");
+    roundhouse::session::analyze_and_lower(&mut app);
+    let (_, diags) = roundhouse::emit::diagnostics::scope(|| {
+        let _ = roundhouse::project::target_files(
+            &app,
+            &src_dir,
+            roundhouse::project::BuildTarget::Ruby,
+        );
+    });
+    assert!(
+        diags.iter().any(|d| {
+            d.severity == roundhouse::diagnostic::Severity::Error
+                && d.message.contains("explicit extra arguments")
+        }),
+        "expected Unsupported error for super(name, \"child\"), got: {diags:#?}"
+    );
 }

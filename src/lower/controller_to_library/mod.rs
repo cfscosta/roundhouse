@@ -840,6 +840,68 @@ fn collect_delegate_calls(controller: &Controller) -> Vec<Expr> {
     out
 }
 
+/// Pure, side-effect-free extraction of instance method names that `delegate`
+/// declarations on `controller` will synthesize, used to reserve collision-free
+/// internal helper names across a controller inheritance family.
+fn collect_delegate_method_names(controller: &Controller) -> Vec<Symbol> {
+    use crate::expr::Literal;
+    let sym_or_str = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for call in collect_delegate_calls(controller) {
+        let ExprNode::Send { args, .. } = &*call.node else { continue };
+        let Some(ExprNode::Hash { entries, .. }) = args.last().map(|a| &*a.node) else {
+            continue;
+        };
+        let mut target: Option<String> = None;
+        let mut prefix_target = false;
+        let mut prefix_explicit: Option<String> = None;
+        for (k, v) in entries {
+            match sym_or_str(k).as_deref() {
+                Some("to") => target = sym_or_str(v),
+                Some("prefix") => match &*v.node {
+                    ExprNode::Lit { value: Literal::Bool { value: true } } => {
+                        prefix_target = true;
+                        prefix_explicit = None;
+                    }
+                    ExprNode::Lit { value: Literal::Sym { value } } => {
+                        prefix_target = false;
+                        prefix_explicit = Some(value.as_str().to_string());
+                    }
+                    ExprNode::Lit { value: Literal::Str { value } } => {
+                        prefix_target = false;
+                        prefix_explicit = Some(value.clone());
+                    }
+                    _ => {
+                        prefix_target = false;
+                        prefix_explicit = None;
+                    }
+                },
+                _ => {}
+            }
+        }
+        let prefix = if let Some(p) = prefix_explicit {
+            Some(p)
+        } else if prefix_target {
+            target.clone()
+        } else {
+            None
+        };
+        for arg in &args[..args.len().saturating_sub(1)] {
+            let Some(method) = sym_or_str(arg) else { continue };
+            let name = match &prefix {
+                Some(p) => format!("{p}_{method}"),
+                None => method,
+            };
+            out.push(Symbol::from(name.as_str()));
+        }
+    }
+    out
+}
+
 /// `attr_reader`/`attr_writer`/`attr_accessor` calls from a controller
 /// body → synthesized accessor `MethodDef`s — the exact treatment
 /// `ingest::library_class::walk_decl_body` gives them for models and
@@ -1589,6 +1651,17 @@ fn build_methods(
             if c_root.name == family_root {
                 for a in c.actions() {
                     family_names.insert(a.name.clone());
+                }
+                for m in collect_attr_accessor_methods(c) {
+                    if m.receiver == MethodReceiver::Instance {
+                        family_names.insert(m.name);
+                    }
+                }
+                for (new_name, _) in alias_method_pairs(c) {
+                    family_names.insert(new_name);
+                }
+                for name in collect_delegate_method_names(c) {
+                    family_names.insert(name);
                 }
             }
         }
@@ -3094,7 +3167,11 @@ fn reads_action_name(
         || LAYOUT_READS_ACTION_NAME.with(|c| c.get())
         || chain.iter().any(|c| {
             c.actions().any(|a| {
-                reads(&a.body) || renders_partial(&a.body) || renders_with_action_name(c, &a.body)
+                reads(&a.body)
+                    || a.opt_params.iter().any(|(_, d)| reads(d))
+                    || a.kw_params.iter().filter_map(|(_, d)| d.as_ref()).any(reads)
+                    || renders_partial(&a.body)
+                    || renders_with_action_name(c, &a.body)
             })
                 || c.filters().any(|f| {
                     [&f.block, &f.if_cond_expr, &f.unless_cond_expr]

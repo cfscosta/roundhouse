@@ -719,10 +719,16 @@ pub(super) fn normalize_user_process_action(
     };
 
     let rest_ref = rest_binding.as_ref().map(|(n, inc)| (n, *inc, materialize_leading_rest));
+    let kwrest_name = tail_params
+        .iter()
+        .find(|p| p.rest && p.keyword && !p.name.as_str().is_empty())
+        .map(|p| p.name.clone());
     rewrite_process_action_super(
         &mut user.body,
         &param_name,
         rest_ref,
+        rest_ref,
+        kwrest_name.as_ref(),
         super_target,
         forwarding_includes_action,
     );
@@ -792,6 +798,8 @@ pub(super) fn normalize_user_process_action(
                     &mut rewritten_default,
                     &param_name,
                     rest_ref,
+                    rest_ref,
+                    kwrest_name.as_ref(),
                     super_target,
                     forwarding_includes_action,
                 );
@@ -1040,15 +1048,40 @@ fn rename_unshadowed_local(expr: &mut Expr, from: &Symbol, to: &Symbol) {
             body,
             ..
         } => {
-            let shadowed = params.contains(from)
-                || rest_param.as_ref() == Some(from)
-                || extra_params.iter().any(|ep| &ep.name == from)
-                || block_param.as_ref() == Some(from)
-                || block_locals.contains(from);
+            // Match Ruby's left-to-right parameter scope: required positionals,
+            // then optional positionals, then `*rest`, then keywords, then `&block`
+            // and `; block_locals`. A default referencing an earlier parameter of
+            // the same block must stay bound to the block parameter.
+            let mut shadowed = params.contains(from);
             for ep in extra_params.iter_mut() {
-                if let Some(d) = &mut ep.default {
-                    rename_unshadowed_local(d, from, to);
+                if !ep.keyword {
+                    if !shadowed {
+                        if let Some(d) = &mut ep.default {
+                            rename_unshadowed_local(d, from, to);
+                        }
+                    }
+                    if &ep.name == from {
+                        shadowed = true;
+                    }
                 }
+            }
+            if rest_param.as_ref() == Some(from) {
+                shadowed = true;
+            }
+            for ep in extra_params.iter_mut() {
+                if ep.keyword {
+                    if !shadowed {
+                        if let Some(d) = &mut ep.default {
+                            rename_unshadowed_local(d, from, to);
+                        }
+                    }
+                    if &ep.name == from {
+                        shadowed = true;
+                    }
+                }
+            }
+            if block_param.as_ref() == Some(from) || block_locals.contains(from) {
+                shadowed = true;
             }
             if !shadowed {
                 rename_unshadowed_local(body, from, to);
@@ -1127,15 +1160,95 @@ fn expr_writes_local(expr: &Expr, target: &Symbol) -> bool {
 fn rewrite_process_action_super(
     expr: &mut Expr,
     param_name: &Symbol,
-    rest_binding: Option<(&Symbol, bool, bool)>,
+    bare_super_rest: Option<(&Symbol, bool, bool)>,
+    splat_rest: Option<(&Symbol, bool, bool)>,
+    kwrest_name: Option<&Symbol>,
     super_target: ProcessActionSuperTarget<'_>,
     forwarding_includes_action: bool,
 ) {
+    if let ExprNode::Lambda {
+        params,
+        rest_param,
+        extra_params,
+        block_param,
+        block_locals,
+        body,
+        ..
+    } = &mut *expr.node
+    {
+        let mut active_splat_rest = splat_rest;
+        let mut active_kwrest = kwrest_name;
+        let shadow_name = |name: &Symbol, sr: &mut Option<(&Symbol, bool, bool)>, kr: &mut Option<&Symbol>| {
+            if sr.is_some_and(|(rn, _, _)| rn == name) {
+                *sr = None;
+            }
+            if *kr == Some(name) {
+                *kr = None;
+            }
+        };
+        for p in params.iter() {
+            shadow_name(p, &mut active_splat_rest, &mut active_kwrest);
+        }
+        for ep in extra_params.iter_mut() {
+            if !ep.keyword {
+                if let Some(d) = &mut ep.default {
+                    rewrite_process_action_super(
+                        d,
+                        param_name,
+                        bare_super_rest,
+                        active_splat_rest,
+                        active_kwrest,
+                        super_target,
+                        forwarding_includes_action,
+                    );
+                }
+                shadow_name(&ep.name, &mut active_splat_rest, &mut active_kwrest);
+            }
+        }
+        if let Some(r) = rest_param.as_ref() {
+            shadow_name(r, &mut active_splat_rest, &mut active_kwrest);
+        }
+        for ep in extra_params.iter_mut() {
+            if ep.keyword {
+                if let Some(d) = &mut ep.default {
+                    rewrite_process_action_super(
+                        d,
+                        param_name,
+                        bare_super_rest,
+                        active_splat_rest,
+                        active_kwrest,
+                        super_target,
+                        forwarding_includes_action,
+                    );
+                }
+                shadow_name(&ep.name, &mut active_splat_rest, &mut active_kwrest);
+            }
+        }
+        if let Some(bp) = block_param.as_ref() {
+            shadow_name(bp, &mut active_splat_rest, &mut active_kwrest);
+        }
+        for bl in block_locals.iter() {
+            shadow_name(bl, &mut active_splat_rest, &mut active_kwrest);
+        }
+        rewrite_process_action_super(
+            body,
+            param_name,
+            bare_super_rest,
+            active_splat_rest,
+            active_kwrest,
+            super_target,
+            forwarding_includes_action,
+        );
+        return;
+    }
+
     expr.node.for_each_child_mut(&mut |child| {
         rewrite_process_action_super(
             child,
             param_name,
-            rest_binding,
+            bare_super_rest,
+            splat_rest,
+            kwrest_name,
             super_target,
             forwarding_includes_action,
         );
@@ -1165,17 +1278,49 @@ fn rewrite_process_action_super(
             *args = rewritten;
         }
         ExprNode::Super { args } => {
-            let rest_first = |rest_name: &Symbol| {
+            let call_first = |target: Expr| {
                 syn(ExprNode::Send {
-                    recv: Some(var_ref(rest_name.as_str())),
+                    recv: Some(target),
                     method: Symbol::from("first"),
                     args: vec![],
                     block: None,
                     parenthesized: false,
                 })
             };
+            let rest_first = |rest_name: &Symbol| call_first(var_ref(rest_name.as_str()));
+            let is_empty_forwarded_extra = |arg: &Expr| -> bool {
+                match &*arg.node {
+                    ExprNode::ForwardArgs | ExprNode::ForwardKeywords => true,
+                    ExprNode::Splat { value } => matches!(
+                        &*value.node,
+                        ExprNode::Var { name, .. }
+                            if splat_rest.is_some_and(|(rn, includes_action, _)| !includes_action && rn == name)
+                    ),
+                    ExprNode::KeywordSplat { value } => matches!(
+                        &*value.node,
+                        ExprNode::Var { name, .. } if kwrest_name == Some(name)
+                    ),
+                    _ => false,
+                }
+            };
+            if let Some(list) = args.as_ref()
+                && list.len() > 1
+                && list[1..].iter().any(|a| !is_empty_forwarded_extra(a))
+            {
+                let kind = crate::diagnostic::DiagnosticKind::Unsupported {
+                    construct: Symbol::from("process_action"),
+                    detail: "process_action `super` call passes explicit extra arguments beyond the routed action name".to_string(),
+                    target: None,
+                };
+                crate::emit::diagnostics::push(crate::diagnostic::Diagnostic {
+                    span: expr.span,
+                    severity: crate::diagnostic::Severity::Error,
+                    message: "unsupported process_action override: `super` with explicit extra arguments beyond the action name cannot be forwarded through the single-argument hook".to_string(),
+                    kind,
+                });
+            }
             let call_arg = match args {
-                None => match rest_binding {
+                None => match bare_super_rest {
                     Some((rest_name, true, true)) => rest_first(rest_name),
                     _ => var_ref(param_name.as_str()),
                 },
@@ -1185,16 +1330,20 @@ fn rewrite_process_action_super(
                     ExprNode::Splat { value }
                         if matches!(
                             &*value.node,
-                            ExprNode::Var { name, .. } if rest_binding.is_some_and(|(rn, _, _)| rn == name)
+                            ExprNode::Var { name, .. } if splat_rest.is_some_and(|(rn, _, _)| rn == name)
                         ) =>
                     {
-                        let (rest_name, includes_action, _) = rest_binding.expect("matched above");
+                        let (rest_name, includes_action, _) = splat_rest.expect("matched above");
                         if includes_action {
                             rest_first(rest_name)
                         } else {
                             var_ref(param_name.as_str())
                         }
                     }
+                    // Explicit splat of a non-rest or block-shadowed local
+                    // (e.g. `[[:show]].each { |args| super(*args) }`): pass
+                    // its first element rather than substituting `param_name`.
+                    ExprNode::Splat { value } => call_first(value.clone()),
                     _ => list[0].clone(),
                 },
             };
