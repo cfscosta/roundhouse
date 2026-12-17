@@ -1041,31 +1041,54 @@ fn subclass_template_hooks(
             collect(&m.body, &controller.name, &mut hooks);
         }
     }
-    for (definer, stem, call_span, passes_locals) in hooks {
-        let hook = rewrites::subclass_template_hook_name(&stem);
-        // `show_json` → (`show`, `format: :json`); `show` → (`show`, none).
-        let (template, format) = if let Some(t) = stem.strip_suffix("_turbo_stream") {
-            (t.to_string(), Some("turbo_stream".to_string()))
-        } else if let Some((t, f)) = stem.rsplit_once('_')
-            && matches!(f, "json" | "svg" | "md" | "css" | "js" | "rss" | "atom" | "xml")
-        {
-            (t.to_string(), Some(f.to_string()))
-        } else {
-            (stem.clone(), None)
-        };
-        for (methods, controller) in all_methods.iter_mut() {
-            let is_definer = controller.name == definer;
-            let inherits = ancestor_chain(controller, controllers).iter().any(|p| p.name == definer);
+    // Aggregate reachable hooks per concrete controller and emitted hook stem
+    // before generating methods so multi-level inheritance chains (e.g.
+    // Base#a passing locals + Middle#b passing none + Leaf owning the view)
+    // emit a single arity-compatible `__template_<stem>` per controller.
+    for (methods, controller) in all_methods.iter_mut() {
+        let Some(module) = views_module_name(controller) else { continue };
+        let ancestors = ancestor_chain(controller, controllers);
+        // (stem, is_definer, definer_call_span, any_passes_locals)
+        let mut merged: Vec<(String, bool, Option<Span>, bool)> = Vec::new();
+        for (definer, stem, call_span, passes_locals) in &hooks {
+            let is_definer = controller.name == *definer;
+            let inherits = ancestors.iter().any(|p| p.name == *definer);
             if !is_definer && !inherits {
                 continue;
             }
-            let Some(module) = views_module_name(controller) else { continue };
+            if let Some(entry) = merged.iter_mut().find(|(s, _, _, _)| s == stem) {
+                entry.1 |= is_definer;
+                if is_definer && entry.2.is_none() {
+                    entry.2 = Some(*call_span);
+                }
+                entry.3 |= *passes_locals;
+            } else {
+                merged.push((
+                    stem.clone(),
+                    is_definer,
+                    is_definer.then_some(*call_span),
+                    *passes_locals,
+                ));
+            }
+        }
+        for (stem, is_definer, definer_span, passes_locals) in merged {
+            let hook = rewrites::subclass_template_hook_name(&stem);
+            // `show_json` → (`show`, `format: :json`); `show` → (`show`, none).
+            let (template, format) = if let Some(t) = stem.strip_suffix("_turbo_stream") {
+                (t.to_string(), Some("turbo_stream".to_string()))
+            } else if let Some((t, f)) = stem.rsplit_once('_')
+                && matches!(f, "json" | "svg" | "md" | "css" | "js" | "rss" | "atom" | "xml")
+            {
+                (t.to_string(), Some(f.to_string()))
+            } else {
+                (stem.clone(), None)
+            };
             let has_template = view_ivars.contains_key(&(module.clone(), stem.clone()));
             let body = if is_definer || !has_template {
                 if !is_definer {
                     continue;
                 }
-                let span = call_span;
+                let span = definer_span.unwrap_or_else(Span::synthetic);
                 Expr::new(
                     span,
                     ExprNode::Raise {

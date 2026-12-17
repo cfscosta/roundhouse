@@ -78,8 +78,11 @@ end
         "locals: kwarg must be consumed into the view call, not leaked to render:\n{ctrl}"
     );
     assert!(
-        ctrl.contains("Views::StaticSites.restricted(@flash[:notice], @flash[:alert], \"user@example.com\", @params[\"slug\"])"),
-        "expected sorted template locals passed to Views::StaticSites.restricted:\n{ctrl}"
+        ctrl.contains("_rh_local_0 = @params[\"slug\"]")
+            && ctrl.contains(
+                "Views::StaticSites.restricted(@flash[:notice], @flash[:alert], \"user@example.com\", _rh_local_0)"
+            ),
+        "expected computed template local hoisted before view args:\n{ctrl}"
     );
     assert!(
         view_rb.contains("def self.restricted(notice = nil, alert = nil, email = nil, slug = nil)"),
@@ -617,4 +620,368 @@ puts "ALL_EDGE_CASES_OK"
         String::from_utf8_lossy(&out.stderr),
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("ALL_EDGE_CASES_OK"));
+}
+
+#[test]
+fn pass2_forwarded_options_splat_locals_inheritance_and_json_targets_run_end_to_end() {
+    let files: HashMap<PathBuf, Vec<u8>> = [
+        (
+            PathBuf::from("db/schema.rb"),
+            b"ActiveRecord::Schema.define do\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("config/routes.rb"),
+            br#"Rails.application.routes.draw do
+  get "/layout_false_plain", to: "pass2#layout_false_plain"
+  get "/layout_named_plain", to: "pass2#layout_named_plain"
+  get "/jsonp_default", to: "pass2#jsonp_default"
+  get "/jsonp_charset", to: "pass2#jsonp_charset"
+  get "/jsonp_blank", to: "pass2#jsonp_blank"
+  get "/callback_without_json", to: "pass2#callback_without_json"
+  get "/plain_nil", to: "pass2#plain_nil"
+  get "/html_nil", to: "pass2#html_nil"
+  get "/opts_layout_override", to: "pass2#opts_layout_override"
+  get "/anon_fwd_layout", to: "pass2#anon_fwd_layout"
+  get "/splat_with_locals", to: "pass2#splat_with_locals"
+  get "/template_splat_with_locals", to: "pass2#template_splat_with_locals"
+  get "/anon_fwd_with_locals", to: "pass2#anon_fwd_with_locals"
+  get "/computed_local_mutates_ivar", to: "pass2#computed_local_mutates_ivar"
+  get "/binding_collision", to: "pass2#binding_collision"
+  get "/presence_binding_collision", to: "pass2#presence_binding_collision"
+  get "/json_only_locals", to: "pass2#json_only_locals"
+  get "/dual_fmt", to: "pass2#dual_fmt"
+  get "/chain_leaf_base", to: "chain_leaf#from_base"
+  get "/chain_leaf_middle", to: "chain_leaf#from_middle"
+  get "/chain_middle_base", to: "chain_middle#from_base"
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/layouts/application.html.erb"),
+            b"LAYOUT[<%= yield %>]\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/pass2/plain_tpl.html.erb"),
+            b"plain-tpl\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/pass2/splat_locals.html.erb"),
+            b"slug=<%= slug %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/pass2/computed_state.html.erb"),
+            b"title=<%= @title %>,slug=<%= slug %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/pass2/binding_collision.html.erb"),
+            b"<% title_ = \"scratch\" %>ivar=<%= @title %>,local=<%= local_assigns[:title] %>,scratch=<%= title_ %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/pass2/presence_collision.html.erb"),
+            b"<% __rh_has_notice_ = \"flag\" %>n=<%= notice.inspect %>,f=<%= __rh_has_notice_ %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/pass2/json_only.json.erb"),
+            b"{\"slug\":\"<%= slug %>\"}\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/pass2/dual_fmt.html.erb"),
+            b"html=<%= slug %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/pass2/dual_fmt.json.erb"),
+            b"{\"slug\":\"<%= slug %>\"}\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/chain_leaf/show.html.erb"),
+            b"<%# locals: (slug: nil) -%>\nleaf=<%= slug.inspect %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/chain_base_controller.rb"),
+            br#"class ChainBaseController < ActionController::Base
+  def from_base
+    render :show, layout: false, locals: { slug: "base" }
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/chain_middle_controller.rb"),
+            br#"class ChainMiddleController < ChainBaseController
+  def from_middle
+    render :show, layout: false
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/chain_leaf_controller.rb"),
+            b"class ChainLeafController < ChainMiddleController\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/pass2_controller.rb"),
+            br##"# frozen_string_literal: true
+class Pass2Controller < ActionController::Base
+  def layout_false_plain
+    render_opts(plain: "ok", layout: false)
+  end
+
+  def layout_named_plain
+    render_opts(plain: "ok", layout: "application")
+  end
+
+  def jsonp_default
+    render_opts(json: { ok: true, tag: "<a>" }, callback: "cb")
+  end
+
+  def jsonp_charset
+    render_opts(json: { ok: true }, callback: "cb", content_type: "application/json; charset=iso-8859-1")
+  end
+
+  def jsonp_blank
+    render_opts(json: { ok: true }, callback: "   ")
+  end
+
+  def callback_without_json
+    render_opts(plain: "ok", callback: "cb")
+  end
+
+  def plain_nil
+    render_opts(plain: nil)
+  end
+
+  def html_nil
+    render_opts(html: nil)
+  end
+
+  def opts_layout_override
+    opts = { status: :created, layout: "other" }
+    render :plain_tpl, **opts, layout: false
+  end
+
+  def anon_fwd_layout
+    display_plain(status: :created)
+  end
+
+  def splat_with_locals
+    opts = { status: :created }
+    render :splat_locals, layout: false, locals: { slug: "from-splat" }, **opts
+  end
+
+  def template_splat_with_locals
+    opts = { status: :accepted }
+    render template: "pass2/splat_locals", layout: false, locals: { slug: "from-tpl-splat" }, **opts
+  end
+
+  def anon_fwd_with_locals
+    display_locals(status: :created)
+  end
+
+  def computed_local_mutates_ivar
+    @title = "old"
+    render :computed_state, layout: false, locals: { slug: update_title }
+  end
+
+  def binding_collision
+    @title = "instance"
+    render :binding_collision, layout: false, locals: { title: "local" }
+  end
+
+  def presence_binding_collision
+    flash[:notice] = "saved"
+    render :presence_collision, layout: false, locals: { notice: nil }
+  end
+
+  def json_only_locals
+    render :json_only, layout: false, locals: { slug: "solo-json" }
+  end
+
+  def dual_fmt
+    respond_to do |format|
+      format.html { render :dual_fmt, layout: false, locals: { slug: "html-val" } }
+      format.json { render :dual_fmt, layout: false, locals: { slug: "json-val" } }
+    end
+  end
+
+  private
+
+  def render_opts(**options)
+    render(**options)
+  end
+
+  def display_plain(**)
+    render :plain_tpl, layout: false, **
+  end
+
+  def display_locals(**)
+    render :splat_locals, layout: false, locals: { slug: "from-anon-fwd" }, **
+  end
+
+  def update_title
+    @title = "new"
+    "slug-ok"
+  end
+end
+"##
+            .to_vec(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let src_dir = scratch::dir("rh_render_pass2_src");
+    let out_dir = scratch::dir("rh_render_pass2_out");
+    for (rel, bytes) in &files {
+        let full = src_dir.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, bytes).unwrap();
+    }
+
+    let mut app = ingest_app_from_tree(files).expect("ingest");
+    roundhouse::session::analyze_and_lower(&mut app);
+
+    let emitted =
+        roundhouse::project::target_files(&app, &src_dir, roundhouse::project::BuildTarget::Ruby)
+            .expect("target_files");
+    roundhouse::project::write_to_dir(&emitted, &out_dir).expect("write_to_dir");
+
+    let script = r##"
+require_relative "boot"
+require_relative "app/views/layouts/application"
+require_relative "app/views/pass2/plain_tpl"
+require_relative "app/views/pass2/splat_locals"
+require_relative "app/views/pass2/computed_state"
+require_relative "app/views/pass2/binding_collision"
+require_relative "app/views/pass2/presence_collision"
+require_relative "app/views/pass2/json_only_json"
+require_relative "app/views/pass2/dual_fmt"
+require_relative "app/views/pass2/dual_fmt_json"
+require_relative "app/views/chain_leaf/show"
+require_relative "app/controllers/chain_base_controller"
+require_relative "app/controllers/chain_middle_controller"
+require_relative "app/controllers/chain_leaf_controller"
+require_relative "app/controllers/pass2_controller"
+
+def run_resp(action, path = "/#{action}", fmt = nil)
+  c = Pass2Controller.new
+  env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => path }
+  env["HTTP_ACCEPT"] = "application/json" if fmt == :json
+  c.request = ActionDispatch::Request.new(env, {})
+  c.request_format = fmt unless fmt.nil?
+  c.params = {}
+  c.process_action(action)
+  c.response
+end
+
+r = run_resp(:layout_false_plain)
+raise "layout_false_plain: #{r.status} #{r.content_type.inspect} #{r.body.inspect}" unless r.status == 200 && r.content_type.to_s.start_with?("text/plain") && r.body == "ok"
+
+raised = false
+begin
+  run_resp(:layout_named_plain)
+rescue ArgumentError
+  raised = true
+end
+raise "layout_named_plain should raise ArgumentError" unless raised
+
+r = run_resp(:jsonp_default)
+raise "jsonp_default: ct=#{r.content_type.inspect} body=#{r.body.inspect}" unless r.content_type.to_s.start_with?("text/javascript") && r.body == '/**/cb({"ok":true,"tag":"\u003ca\u003e"})'
+
+r = run_resp(:jsonp_charset)
+raise "jsonp_charset: ct=#{r.content_type.inspect} body=#{r.body.inspect}" unless r.content_type == "text/javascript; charset=iso-8859-1" && r.body == '/**/cb({"ok":true})'
+
+r = run_resp(:jsonp_blank)
+raise "jsonp_blank: ct=#{r.content_type.inspect} body=#{r.body.inspect}" unless r.content_type.to_s.start_with?("application/json") && r.body == '{"ok":true}'
+
+raised_cb = false
+begin
+  run_resp(:callback_without_json)
+rescue ArgumentError
+  raised_cb = true
+end
+raise "callback_without_json should raise ArgumentError" unless raised_cb
+
+r = run_resp(:plain_nil)
+raise "plain_nil: ct=#{r.content_type.inspect} body=#{r.body.inspect}" unless r.content_type.to_s.start_with?("text/plain") && r.body == ""
+
+r = run_resp(:html_nil)
+raise "html_nil: ct=#{r.content_type.inspect} body=#{r.body.inspect}" unless r.content_type.to_s.start_with?("text/html") && r.body == ""
+
+r = run_resp(:opts_layout_override)
+raise "opts_layout_override: status=#{r.status} body=#{r.body.inspect}" unless r.status == 201 && r.body.to_s.strip == "plain-tpl"
+
+r = run_resp(:anon_fwd_layout)
+raise "anon_fwd_layout: status=#{r.status} body=#{r.body.inspect}" unless r.status == 201 && r.body.to_s.strip == "plain-tpl"
+
+r = run_resp(:splat_with_locals)
+raise "splat_with_locals: status=#{r.status} body=#{r.body.inspect}" unless r.status == 201 && r.body.to_s.strip == "slug=from-splat"
+
+r = run_resp(:template_splat_with_locals)
+raise "template_splat_with_locals: status=#{r.status} body=#{r.body.inspect}" unless r.status == 202 && r.body.to_s.strip == "slug=from-tpl-splat"
+
+r = run_resp(:anon_fwd_with_locals)
+raise "anon_fwd_with_locals: status=#{r.status} body=#{r.body.inspect}" unless r.status == 201 && r.body.to_s.strip == "slug=from-anon-fwd"
+
+r = run_resp(:computed_local_mutates_ivar)
+raise "computed_local_mutates_ivar: body=#{r.body.inspect}" unless r.body.to_s.strip == "title=new,slug=slug-ok"
+
+r = run_resp(:binding_collision)
+raise "binding_collision: body=#{r.body.inspect}" unless r.body.to_s.strip == "ivar=instance,local=local,scratch=scratch"
+
+r = run_resp(:presence_binding_collision)
+raise "presence_binding_collision: body=#{r.body.inspect}" unless r.body.to_s.strip == "n=nil,f=flag"
+
+r = run_resp(:json_only_locals)
+raise "json_only_locals: ct=#{r.content_type.inspect} body=#{r.body.inspect}" unless r.content_type.to_s.start_with?("application/json") && r.body.to_s.strip == '{"slug":"solo-json"}'
+
+r_html = run_resp(:dual_fmt, "/dual_fmt")
+raise "dual_fmt html: body=#{r_html.body.inspect}" unless r_html.body.to_s.strip == "html=html-val"
+
+r_json = run_resp(:dual_fmt, "/dual_fmt.json", :json)
+raise "dual_fmt json: ct=#{r_json.content_type.inspect} body=#{r_json.body.inspect}" unless r_json.content_type.to_s.start_with?("application/json") && r_json.body.to_s.strip == '{"slug":"json-val"}'
+
+leaf_a = ChainLeafController.new
+leaf_a.request = ActionDispatch::Request.new({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/chain_leaf_base" }, {})
+leaf_a.params = {}
+leaf_a.process_action(:from_base)
+raise "chain_leaf from_base: #{leaf_a.response.body.inspect}" unless leaf_a.response.body.to_s.strip == 'leaf=&quot;base&quot;'
+
+leaf_b = ChainLeafController.new
+leaf_b.request = ActionDispatch::Request.new({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/chain_leaf_middle" }, {})
+leaf_b.params = {}
+leaf_b.process_action(:from_middle)
+raise "chain_leaf from_middle: #{leaf_b.response.body.inspect}" unless leaf_b.response.body.to_s.strip == "leaf=nil"
+
+mid_missing = false
+begin
+  mid = ChainMiddleController.new
+  mid.request = ActionDispatch::Request.new({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/chain_middle_base" }, {})
+  mid.params = {}
+  mid.process_action(:from_base)
+rescue ActionView::MissingTemplate
+  mid_missing = true
+end
+raise "chain_middle from_base should raise MissingTemplate" unless mid_missing
+
+puts "PASS2_EDGE_CASES_OK"
+"##;
+
+    let Some(out) = prerequisite::output_of(
+        std::process::Command::new("ruby")
+            .arg("-e")
+            .arg(script)
+            .current_dir(&out_dir),
+    ) else {
+        return;
+    };
+    assert!(
+        out.status.success(),
+        "ruby script failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("PASS2_EDGE_CASES_OK"));
 }

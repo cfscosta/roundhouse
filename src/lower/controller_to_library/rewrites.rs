@@ -242,6 +242,36 @@ pub(super) fn rewrite_render_to_views(
                             if matches!(value.as_str(), "action" | "template" | "partial")
                     )
                 }),
+                ExprNode::KeywordSplat { .. } | ExprNode::ForwardKeywordsWithPairs { .. } => {
+                    let mut found = false;
+                    visit_render_kwarg_entries(&args[0], &mut |entries| {
+                        if entries.iter().any(|(k, v)| {
+                            matches!(
+                                &*k.node,
+                                ExprNode::Lit { value: Literal::Sym { value } }
+                                    if matches!(value.as_str(), "action" | "template")
+                            ) && render_target_symbol(v).is_some()
+                        }) {
+                            found = true;
+                        }
+                    });
+                    found
+                }
+                _ if args[0].decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => {
+                    let mut found = false;
+                    visit_render_kwarg_entries(&args[0], &mut |entries| {
+                        if entries.iter().any(|(k, v)| {
+                            matches!(
+                                &*k.node,
+                                ExprNode::Lit { value: Literal::Sym { value } }
+                                    if matches!(value.as_str(), "action" | "template")
+                            ) && render_target_symbol(v).is_some()
+                        }) {
+                            found = true;
+                        }
+                    });
+                    found
+                }
                 _ => false,
             };
             if method.as_str() == "render"
@@ -537,6 +567,169 @@ pub(super) fn rewrite_render_to_views(
                     }
                 }
             }
+            fn decompose_kwarg_entries(
+                entries: &[(Expr, Expr)],
+                arg_idx: usize,
+                strip_target: bool,
+                found_target: &mut Option<Symbol>,
+                template_locals: &mut Vec<(Symbol, Expr)>,
+                source_items: &mut Vec<RenderSourceItem>,
+                dynamic_locals_span: &mut Option<Span>,
+            ) {
+                for (k, v) in entries {
+                    let key = match &*k.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                        _ => "",
+                    };
+                    match key {
+                        "action" | "template" if strip_target => {
+                            if let Some(sym) = render_target_symbol(v) {
+                                *found_target = Some(sym);
+                            }
+                        }
+                        "format" => {}
+                        "locals" => {
+                            extract_template_locals_value(
+                                v,
+                                template_locals,
+                                source_items,
+                                dynamic_locals_span,
+                            );
+                        }
+                        _ => source_items.push(RenderSourceItem::OptionEntry {
+                            arg_idx,
+                            key: k.clone(),
+                            val: v.clone(),
+                        }),
+                    }
+                }
+            }
+            fn decompose_splat_merge(
+                expr: &Expr,
+                arg_idx: usize,
+                is_erased: bool,
+                strip_target: bool,
+                found_target: &mut Option<Symbol>,
+                template_locals: &mut Vec<(Symbol, Expr)>,
+                source_items: &mut Vec<RenderSourceItem>,
+                dynamic_locals_span: &mut Option<Span>,
+            ) {
+                match &*expr.node {
+                    ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                        if method.as_str() == "merge" && args.len() == 1 =>
+                    {
+                        decompose_splat_merge(
+                            recv,
+                            arg_idx,
+                            is_erased,
+                            strip_target,
+                            found_target,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                        decompose_splat_merge(
+                            &args[0],
+                            arg_idx,
+                            is_erased,
+                            strip_target,
+                            found_target,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                    }
+                    ExprNode::Hash { entries, .. } => {
+                        decompose_kwarg_entries(
+                            entries,
+                            arg_idx,
+                            strip_target,
+                            found_target,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                    }
+                    _ => {
+                        let splat = if is_erased {
+                            let mut e = expr.clone();
+                            e.decisions |= crate::expr::ERASED_KEYWORD_SPLAT;
+                            e
+                        } else {
+                            Expr::new(
+                                expr.span,
+                                ExprNode::KeywordSplat { value: expr.clone() },
+                            )
+                        };
+                        source_items.push(RenderSourceItem::TrailingArg { expr: splat });
+                    }
+                }
+            }
+            fn decompose_render_arg(
+                a: &Expr,
+                arg_idx: usize,
+                strip_target: bool,
+                found_target: &mut Option<Symbol>,
+                template_locals: &mut Vec<(Symbol, Expr)>,
+                source_items: &mut Vec<RenderSourceItem>,
+                dynamic_locals_span: &mut Option<Span>,
+            ) {
+                let is_erased = a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0;
+                match &*a.node {
+                    ExprNode::Hash { entries, kwargs: true } => {
+                        decompose_kwarg_entries(
+                            entries,
+                            arg_idx,
+                            strip_target,
+                            found_target,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                    }
+                    ExprNode::ForwardKeywordsWithPairs { entries } => {
+                        decompose_kwarg_entries(
+                            entries,
+                            arg_idx,
+                            strip_target,
+                            found_target,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                        source_items.push(RenderSourceItem::TrailingArg {
+                            expr: Expr::new(a.span, ExprNode::ForwardKeywords),
+                        });
+                    }
+                    ExprNode::KeywordSplat { value } => {
+                        decompose_splat_merge(
+                            value,
+                            arg_idx,
+                            false,
+                            strip_target,
+                            found_target,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                    }
+                    _ if is_erased => {
+                        decompose_splat_merge(
+                            a,
+                            arg_idx,
+                            true,
+                            strip_target,
+                            found_target,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                    }
+                    _ => {
+                        source_items.push(RenderSourceItem::TrailingArg { expr: a.clone() });
+                    }
+                }
+            }
             let (view_method, module_override): (Symbol, Option<String>) = match &*args[0].node {
                 ExprNode::Lit { value: Literal::Sym { value } } => (value.clone(), None),
                 ExprNode::Lit { value: Literal::Str { value } } => {
@@ -788,6 +981,47 @@ pub(super) fn rewrite_render_to_views(
                     let Some(n) = name else { return None };
                     // A slashed name names another module's view, as
                     // the slashed String form below does.
+                    match n.as_str().rsplit_once('/') {
+                        Some((dir, stem)) => (
+                            Symbol::from(stem),
+                            Some(crate::naming::camelize_path(&crate::naming::snake_case(dir))),
+                        ),
+                        None => (n, None),
+                    }
+                }
+                ExprNode::KeywordSplat { .. }
+                | ExprNode::ForwardKeywordsWithPairs { .. } => {
+                    let mut name: Option<Symbol> = None;
+                    decompose_render_arg(
+                        &args[0],
+                        0,
+                        true,
+                        &mut name,
+                        &mut template_locals,
+                        &mut source_items,
+                        &mut dynamic_locals_span,
+                    );
+                    let Some(n) = name else { return None };
+                    match n.as_str().rsplit_once('/') {
+                        Some((dir, stem)) => (
+                            Symbol::from(stem),
+                            Some(crate::naming::camelize_path(&crate::naming::snake_case(dir))),
+                        ),
+                        None => (n, None),
+                    }
+                }
+                _ if args[0].decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => {
+                    let mut name: Option<Symbol> = None;
+                    decompose_render_arg(
+                        &args[0],
+                        0,
+                        true,
+                        &mut name,
+                        &mut template_locals,
+                        &mut source_items,
+                        &mut dynamic_locals_span,
+                    );
+                    let Some(n) = name else { return None };
                     match n.as_str().rsplit_once('/') {
                         Some((dir, stem)) => (
                             Symbol::from(stem),
@@ -1083,32 +1317,16 @@ pub(super) fn rewrite_render_to_views(
             // response options (`status:`, `location:`, `**opts`) and `locals:`.
             for (offset, a) in args.iter().skip(1).enumerate() {
                 let arg_idx = offset + 1;
-                if let ExprNode::Hash { entries, kwargs: true } = &*a.node {
-                    for (k, v) in entries {
-                        let key = match &*k.node {
-                            ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
-                            _ => "",
-                        };
-                        match key {
-                            "format" => {}
-                            "locals" => {
-                                extract_template_locals_value(
-                                    v,
-                                    &mut template_locals,
-                                    &mut source_items,
-                                    &mut dynamic_locals_span,
-                                );
-                            }
-                            _ => source_items.push(RenderSourceItem::OptionEntry {
-                                arg_idx,
-                                key: k.clone(),
-                                val: v.clone(),
-                            }),
-                        }
-                    }
-                } else {
-                    source_items.push(RenderSourceItem::TrailingArg { expr: a.clone() });
-                }
+                let mut ignored_target = None;
+                decompose_render_arg(
+                    a,
+                    arg_idx,
+                    false,
+                    &mut ignored_target,
+                    &mut template_locals,
+                    &mut source_items,
+                    &mut dynamic_locals_span,
+                );
             }
             if let Some(span) = dynamic_locals_span {
                 let mut d = crate::lower::residue_diagnostic(
@@ -1214,7 +1432,14 @@ pub(super) fn rewrite_render_to_views(
                         },
                         RenderSourceItem::Local(_) => false,
                     });
+                let has_computed_local = template_locals.iter().any(|(_, v)| {
+                    !matches!(
+                        &*v.node,
+                        ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. }
+                    )
+                });
                 let needs_hoist = local_order_changed
+                    || has_computed_local
                     || (has_non_lit_option && !non_lit_source.is_empty());
                 if needs_hoist {
                     for item in &mut source_items {
@@ -1520,15 +1745,51 @@ fn render_target_symbol(v: &Expr) -> Option<Symbol> {
 /// True when render's args have a trailing kwarg-Hash whose `format:`
 /// entry is `:<fmt>`. The marker is planted by the respond_to
 /// flattener for the json branch only — html renders never have it.
+/// Visit every literal keyword-entry slice reachable inside a `render`
+/// keyword argument (`Hash { kwargs: true }`, `ForwardKeywordsWithPairs`,
+/// or a `KeywordSplat` / erased splat `.merge(...)` tree) in source order.
+fn visit_render_kwarg_entries<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a [(Expr, Expr)])) {
+    fn walk_merge<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a [(Expr, Expr)])) {
+        match &*expr.node {
+            ExprNode::Hash { entries, .. } => f(entries),
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if method.as_str() == "merge" && args.len() == 1 =>
+            {
+                walk_merge(recv, f);
+                walk_merge(&args[0], f);
+            }
+            _ => {}
+        }
+    }
+    match &*expr.node {
+        ExprNode::Hash { entries, kwargs: true }
+        | ExprNode::ForwardKeywordsWithPairs { entries } => f(entries),
+        ExprNode::KeywordSplat { value } => walk_merge(value, f),
+        _ if expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => walk_merge(expr, f),
+        _ => {}
+    }
+}
+
 fn render_kwargs_have_format(args: &[Expr], fmt: &str) -> bool {
-    let Some(last) = args.last() else { return false };
-    let ExprNode::Hash { entries, kwargs: true } = &*last.node else {
-        return false;
-    };
-    entries.iter().any(|(k, v)| {
-        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "format")
-            && matches!(&*v.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == fmt)
-    })
+    let mut last_fmt: Option<&str> = None;
+    for arg in args {
+        visit_render_kwarg_entries(arg, &mut |entries| {
+            for (k, v) in entries {
+                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "format") {
+                    match &*v.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => {
+                            last_fmt = Some(value.as_str());
+                        }
+                        ExprNode::Lit { value: Literal::Str { value } } => {
+                            last_fmt = Some(value.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+    }
+    last_fmt == Some(fmt)
 }
 
 /// Collect every local variable name read or bound inside `expr` so
@@ -1889,27 +2150,57 @@ fn merge_or_append_kwarg(args: &mut Vec<Expr>, key: &str, value: &str, span: Spa
             },
         },
     );
-    if let Some(last) = args.last_mut() {
-        if let ExprNode::Hash { entries, kwargs: true } = &*last.node {
-            let already_set = entries.iter().any(|(k, _)| {
+    let mut already_set = false;
+    for arg in args.iter() {
+        visit_render_kwarg_entries(arg, &mut |entries| {
+            if entries.iter().any(|(k, _)| {
                 matches!(
                     &*k.node,
                     ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key
                 )
-            });
-            if already_set {
+            }) {
+                already_set = true;
+            }
+        });
+    }
+    if already_set {
+        return;
+    }
+    if let Some(last) = args.last_mut() {
+        match &*last.node {
+            ExprNode::Hash { entries, kwargs: true } => {
+                let mut new_entries = entries.clone();
+                new_entries.push((key_node, val_node));
+                *last = Expr::new(
+                    last.span,
+                    ExprNode::Hash {
+                        entries: new_entries,
+                        kwargs: true,
+                    },
+                );
                 return;
             }
-            let mut new_entries = entries.clone();
-            new_entries.push((key_node, val_node));
-            *last = Expr::new(
-                last.span,
-                ExprNode::Hash {
-                    entries: new_entries,
-                    kwargs: true,
-                },
-            );
-            return;
+            ExprNode::ForwardKeywords => {
+                *last = Expr::new(
+                    last.span,
+                    ExprNode::ForwardKeywordsWithPairs {
+                        entries: vec![(key_node, val_node)],
+                    },
+                );
+                return;
+            }
+            ExprNode::ForwardKeywordsWithPairs { entries } => {
+                let mut new_entries = entries.clone();
+                new_entries.push((key_node, val_node));
+                *last = Expr::new(
+                    last.span,
+                    ExprNode::ForwardKeywordsWithPairs {
+                        entries: new_entries,
+                    },
+                );
+                return;
+            }
+            _ => {}
         }
     }
     args.push(Expr::new(

@@ -763,6 +763,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                 discovered_extras.push(n);
             }
         }
+        let template_bound_locals = collect_view_local_bindings(&rewritten);
         let mut used_params: crate::det::HashSet<String> = typed
             .iter()
             .map(|(n, _)| n.clone())
@@ -778,7 +779,9 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         for raw in &raw_keys {
             let mut ident = valid_local_ident(raw);
             while used_params.contains(&ident)
-                || (ident != *raw && raw_keys.iter().any(|other| other == &ident))
+                || (ident != *raw
+                    && (raw_keys.iter().any(|other| other == &ident)
+                        || template_bound_locals.contains(&ident)))
             {
                 ident.push('_');
             }
@@ -794,7 +797,10 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             };
             let presence_ident = if implicit_slot.is_some() && !strict_names.contains(raw.as_str()) {
                 let mut pres = format!("__rh_has_{ident}");
-                while used_params.contains(&pres) {
+                while used_params.contains(&pres)
+                    || template_bound_locals.contains(&pres)
+                    || raw_keys.iter().any(|other| other == &pres)
+                {
                     pres.push('_');
                 }
                 used_params.insert(pres.clone());
@@ -3698,21 +3704,46 @@ fn action_template_locals_keys(
         }
     }
 
-    fn extract_format_kwarg(entries: &[(Expr, Expr)]) -> Option<String> {
-        for (k, v) in entries {
-            if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "format") {
-                match &*v.node {
-                    ExprNode::Lit { value: Literal::Sym { value } } => {
-                        return Some(value.as_str().to_string());
-                    }
-                    ExprNode::Lit { value: Literal::Str { value } } => {
-                        return Some(value.clone());
-                    }
-                    _ => {}
+    fn visit_kwarg_entries(expr: &Expr, f: &mut impl FnMut(&[(Expr, Expr)])) {
+        fn walk_merge(expr: &Expr, f: &mut impl FnMut(&[(Expr, Expr)])) {
+            match &*expr.node {
+                ExprNode::Hash { entries, .. } => f(entries),
+                ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                    if method.as_str() == "merge" && args.len() == 1 =>
+                {
+                    walk_merge(recv, f);
+                    walk_merge(&args[0], f);
                 }
+                _ => {}
             }
         }
-        None
+        match &*expr.node {
+            ExprNode::Hash { entries, kwargs: true }
+            | ExprNode::ForwardKeywordsWithPairs { entries } => f(entries),
+            ExprNode::KeywordSplat { value } => walk_merge(value, f),
+            _ if expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => walk_merge(expr, f),
+            _ => {}
+        }
+    }
+
+    fn extract_format_from_expr(expr: &Expr) -> Option<String> {
+        let mut last: Option<String> = None;
+        visit_kwarg_entries(expr, &mut |entries| {
+            for (k, v) in entries {
+                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "format") {
+                    match &*v.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => {
+                            last = Some(value.as_str().to_string());
+                        }
+                        ExprNode::Lit { value: Literal::Str { value } } => {
+                            last = Some(value.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        last
     }
 
     fn resolve_targets(
@@ -3723,13 +3754,24 @@ fn action_template_locals_keys(
         allow_root_fallback: bool,
         existing_views: &crate::det::HashSet<(String, String)>,
     ) -> Vec<(String, String)> {
+        let allow_json_only = matches!(format_opt, None | Some("html"));
         if let Some((dir, stem)) = target.rsplit_once('/') {
             if stem.starts_with('_') {
                 return Vec::new();
             }
             let module = camelize_path(&snake_case(dir));
             let qstem = format_qualified_stem(&module, stem, format_opt, existing_views);
-            vec![(module, qstem)]
+            let primary = (module.clone(), qstem);
+            if existing_views.contains(&primary) {
+                return vec![primary];
+            }
+            if allow_json_only {
+                let json_key = (module, format!("{stem}_json"));
+                if existing_views.contains(&json_key) {
+                    return vec![json_key];
+                }
+            }
+            vec![primary]
         } else if target.starts_with('_') {
             Vec::new()
         } else {
@@ -3746,6 +3788,12 @@ fn action_template_locals_keys(
                     return vec![root];
                 }
             }
+            if allow_json_only {
+                let own_json = (own_mod.clone(), format!("{target}_json"));
+                if existing_views.contains(&own_json) {
+                    return vec![own_json];
+                }
+            }
             if !inheritor_modules.is_empty() {
                 let mut matched: Vec<(String, String)> = Vec::new();
                 for inh in inheritor_modules {
@@ -3758,31 +3806,71 @@ fn action_template_locals_keys(
                 if !matched.is_empty() {
                     return matched;
                 }
+                if allow_json_only {
+                    for inh in inheritor_modules {
+                        let key = (inh.clone(), format!("{target}_json"));
+                        if existing_views.contains(&key) && !matched.contains(&key) {
+                            matched.push(key);
+                        }
+                    }
+                    if !matched.is_empty() {
+                        return matched;
+                    }
+                }
             }
             vec![scoped]
         }
     }
 
-    fn extract_locals_keys(entries: &[(Expr, Expr)]) -> Vec<String> {
+    fn extract_locals_from_expr(expr: &Expr) -> Vec<String> {
         let mut keys = Vec::new();
-        for (k, v) in entries {
-            if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "locals") {
-                if let ExprNode::Hash { entries: le, .. } = &*v.node {
-                    for (lk, _) in le {
-                        match &*lk.node {
-                            ExprNode::Lit { value: Literal::Sym { value } } => {
-                                keys.push(value.as_str().to_string());
+        visit_kwarg_entries(expr, &mut |entries| {
+            for (k, v) in entries {
+                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "locals") {
+                    if let ExprNode::Hash { entries: le, .. } = &*v.node {
+                        for (lk, _) in le {
+                            match &*lk.node {
+                                ExprNode::Lit { value: Literal::Sym { value } } => {
+                                    keys.push(value.as_str().to_string());
+                                }
+                                ExprNode::Lit { value: Literal::Str { value } } => {
+                                    keys.push(value.clone());
+                                }
+                                _ => {}
                             }
-                            ExprNode::Lit { value: Literal::Str { value } } => {
-                                keys.push(value.clone());
-                            }
-                            _ => {}
                         }
                     }
                 }
             }
-        }
+        });
         keys
+    }
+
+    fn extract_render_target_from_expr(expr: &Expr) -> (Option<String>, bool) {
+        let mut target: Option<String> = None;
+        let mut has_partial = false;
+        visit_kwarg_entries(expr, &mut |entries| {
+            for (k, v) in entries {
+                let key = match &*k.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                    _ => "",
+                };
+                match key {
+                    "partial" => has_partial = true,
+                    "template" | "action" => match &*v.node {
+                        ExprNode::Lit { value: Literal::Str { value } } => {
+                            target = Some(value.clone());
+                        }
+                        ExprNode::Lit { value: Literal::Sym { value } } => {
+                            target = Some(value.as_str().to_string());
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        });
+        (target, has_partial)
     }
 
     fn scan(
@@ -3790,106 +3878,178 @@ fn action_template_locals_keys(
         own_module: Option<&str>,
         inheritor_modules: &[String],
         existing_views: &crate::det::HashSet<(String, String)>,
+        active_format: Option<&str>,
+        format_var: Option<&str>,
         acc: &mut crate::det::HashMap<(String, String), BTreeSet<String>>,
     ) {
+        // Mirror `lower::controller::body` `respond_to` format marking so
+        // renders inside `format.json { ... }`, `format.turbo_stream { ... }`,
+        // `format.any(:json, ...) { ... }`, etc. collect locals for the exact
+        // format-qualified template that controller dispatch will render.
+        if let ExprNode::Send { recv: None, method, args, block: Some(block_expr), .. } = &*e.node
+            && method.as_str() == "respond_to"
+            && args.is_empty()
+        {
+            if let ExprNode::Lambda { params, body, .. } = &*block_expr.node {
+                let fv = params.first().map(|s| s.as_str()).or(Some("format"));
+                scan(body, own_module, inheritor_modules, existing_views, None, fv, acc);
+                return;
+            }
+        }
+        if let ExprNode::Send { recv: Some(recv), method, args, block: Some(block_expr), .. } =
+            &*e.node
+            && let ExprNode::Var { name, .. } = &*recv.node
+            && (format_var.is_some_and(|fv| fv == name.as_str()) || name.as_str() == "format")
+        {
+            let arm_body = match &*block_expr.node {
+                ExprNode::Lambda { body, .. } => body,
+                _ => block_expr,
+            };
+            if matches!(method.as_str(), "any" | "all") && !args.is_empty() {
+                let mut literal_fmts: Vec<&str> = Vec::new();
+                for a in args {
+                    match &*a.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => {
+                            literal_fmts.push(value.as_str());
+                        }
+                        ExprNode::Lit { value: Literal::Str { value } } => {
+                            literal_fmts.push(value.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+                if literal_fmts.is_empty() {
+                    scan(arm_body, own_module, inheritor_modules, existing_views, None, format_var, acc);
+                } else {
+                    for fmt_name in literal_fmts {
+                        let next_fmt = match fmt_name {
+                            "html" | "any" | "all" => None,
+                            other => Some(other),
+                        };
+                        scan(arm_body, own_module, inheritor_modules, existing_views, next_fmt, format_var, acc);
+                    }
+                }
+            } else {
+                let next_fmt = match method.as_str() {
+                    "html" | "any" | "all" => None,
+                    other => Some(other),
+                };
+                scan(arm_body, own_module, inheritor_modules, existing_views, next_fmt, format_var, acc);
+            }
+            return;
+        }
         if let ExprNode::Send { recv: None, method, args, .. } = &*e.node {
             if (method.as_str() == "render" || method.as_str() == "render_to_string")
                 && !args.is_empty()
             {
-                let trailing_format: Option<String> = args[1..]
-                    .iter()
-                    .find_map(|a| match &*a.node {
-                        ExprNode::Hash { entries, kwargs: true } => extract_format_kwarg(entries),
-                        _ => None,
-                    });
-                match &*args[0].node {
-                    ExprNode::Hash { entries, kwargs: true } => {
-                        let mut target: Option<String> = None;
-                        let mut has_partial = false;
-                        for (k, v) in entries {
-                            let key = match &*k.node {
-                                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
-                                _ => "",
-                            };
-                            match key {
-                                "partial" => has_partial = true,
-                                "template" | "action" => match &*v.node {
-                                    ExprNode::Lit { value: Literal::Str { value } } => {
-                                        target = Some(value.clone());
-                                    }
-                                    ExprNode::Lit { value: Literal::Sym { value } } => {
-                                        target = Some(value.as_str().to_string());
-                                    }
-                                    _ => {}
-                                },
-                                _ => {}
-                            }
-                        }
-                        if !has_partial {
-                            let fmt = extract_format_kwarg(entries).or(trailing_format);
-                            let keys = extract_locals_keys(entries);
-                            if !keys.is_empty() {
-                                if let Some(t) = target.as_deref() {
-                                    for key in resolve_targets(
-                                        t,
-                                        fmt.as_deref(),
-                                        own_module,
-                                        inheritor_modules,
-                                        false,
-                                        existing_views,
-                                    ) {
-                                        acc.entry(key).or_default().extend(keys.iter().cloned());
-                                    }
-                                }
-                            }
-                        }
+                let mut trailing_format: Option<String> = None;
+                for a in &args[1..] {
+                    if let Some(f) = extract_format_from_expr(a) {
+                        trailing_format = Some(f);
                     }
+                }
+                match &*args[0].node {
                     ExprNode::Lit { value: Literal::Sym { value } } => {
                         let target = value.as_str();
+                        let fmt = trailing_format.as_deref().or(active_format);
+                        let mut keys = Vec::new();
                         for a in &args[1..] {
-                            if let ExprNode::Hash { entries, kwargs: true } = &*a.node {
-                                let keys = extract_locals_keys(entries);
-                                if !keys.is_empty() {
-                                    for key in resolve_targets(
-                                        target,
-                                        trailing_format.as_deref(),
-                                        own_module,
-                                        inheritor_modules,
-                                        false,
-                                        existing_views,
-                                    ) {
-                                        acc.entry(key).or_default().extend(keys.iter().cloned());
-                                    }
-                                }
+                            keys.extend(extract_locals_from_expr(a));
+                        }
+                        if !keys.is_empty() {
+                            for key in resolve_targets(
+                                target,
+                                fmt,
+                                own_module,
+                                inheritor_modules,
+                                false,
+                                existing_views,
+                            ) {
+                                acc.entry(key).or_default().extend(keys.iter().cloned());
                             }
                         }
                     }
                     ExprNode::Lit { value: Literal::Str { value } } => {
+                        // `mark_render_format` does not tag String targets with
+                        // negotiated formats — only explicit `format:` applies.
+                        let mut keys = Vec::new();
                         for a in &args[1..] {
-                            if let ExprNode::Hash { entries, kwargs: true } = &*a.node {
-                                let keys = extract_locals_keys(entries);
-                                if !keys.is_empty() {
-                                    for key in resolve_targets(
-                                        value,
-                                        trailing_format.as_deref(),
-                                        own_module,
-                                        inheritor_modules,
-                                        true,
-                                        existing_views,
-                                    ) {
-                                        acc.entry(key).or_default().extend(keys.iter().cloned());
-                                    }
+                            keys.extend(extract_locals_from_expr(a));
+                        }
+                        if !keys.is_empty() {
+                            for key in resolve_targets(
+                                value,
+                                trailing_format.as_deref(),
+                                own_module,
+                                inheritor_modules,
+                                true,
+                                existing_views,
+                            ) {
+                                acc.entry(key).or_default().extend(keys.iter().cloned());
+                            }
+                        }
+                    }
+                    _ => {
+                        let (target, has_partial) = extract_render_target_from_expr(&args[0]);
+                        if !has_partial {
+                            let fmt_owned = trailing_format
+                                .or_else(|| extract_format_from_expr(&args[0]));
+                            let fmt = fmt_owned.as_deref().or(active_format);
+                            let mut keys = extract_locals_from_expr(&args[0]);
+                            for a in &args[1..] {
+                                keys.extend(extract_locals_from_expr(a));
+                            }
+                            if !keys.is_empty()
+                                && let Some(t) = target.as_deref()
+                            {
+                                for key in resolve_targets(
+                                    t,
+                                    fmt,
+                                    own_module,
+                                    inheritor_modules,
+                                    false,
+                                    existing_views,
+                                ) {
+                                    acc.entry(key).or_default().extend(keys.iter().cloned());
                                 }
                             }
                         }
                     }
-                    _ => {}
                 }
             }
         }
-        e.node.for_each_child(&mut |c| {
-            scan(c, own_module, inheritor_modules, existing_views, acc)
-        });
+        // Propagate `active_format` with the exact reach of `mark_render_format`
+        // (`src/lower/controller/body.rs`): `Seq` and `If` branches for every
+        // format, and all descendants for feed formats (`rss`/`atom`/`xml`).
+        if let Some(fmt) = active_format {
+            if matches!(fmt, "rss" | "atom" | "xml") {
+                e.node.for_each_child(&mut |c| {
+                    scan(c, own_module, inheritor_modules, existing_views, active_format, format_var, acc)
+                });
+            } else {
+                match &*e.node {
+                    ExprNode::Seq { exprs } => {
+                        for c in exprs {
+                            scan(c, own_module, inheritor_modules, existing_views, active_format, format_var, acc);
+                        }
+                    }
+                    ExprNode::If { cond, then_branch, else_branch } => {
+                        scan(cond, own_module, inheritor_modules, existing_views, None, format_var, acc);
+                        scan(then_branch, own_module, inheritor_modules, existing_views, active_format, format_var, acc);
+                        scan(else_branch, own_module, inheritor_modules, existing_views, active_format, format_var, acc);
+                    }
+                    _ => {
+                        e.node.for_each_child(&mut |c| {
+                            scan(c, own_module, inheritor_modules, existing_views, None, format_var, acc)
+                        });
+                    }
+                }
+            }
+        } else {
+            e.node.for_each_child(&mut |c| {
+                scan(c, own_module, inheritor_modules, existing_views, None, format_var, acc)
+            });
+        }
     }
 
     let controller_mod = |c: &crate::dialect::Controller| -> Option<String> {
@@ -3925,7 +4085,7 @@ fn action_template_locals_keys(
             .filter_map(controller_mod)
             .collect();
         for a in c.actions() {
-            scan(&a.body, own_mod.as_deref(), &inheritors, &existing_views, &mut acc);
+            scan(&a.body, own_mod.as_deref(), &inheritors, &existing_views, None, None, &mut acc);
         }
     }
 
