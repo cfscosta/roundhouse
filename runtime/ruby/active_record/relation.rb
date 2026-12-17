@@ -854,7 +854,16 @@ module ActiveRecord
         substitute_binds(condition.to_s, args)
       end
       return false if sql == ""
-      clause = negate ? "NOT (#{sql})" : "(#{sql})"
+      # Rails writes a hash condition's predicates bare and puts a SQL
+      # fragment in parentheses. Each predicate that holds an OR groups it
+      # itself, and `or` groups each side, so the bare form binds the same.
+      clause = if negate
+        "NOT (#{sql})"
+      elsif condition.is_a?(Hash)
+        sql
+      else
+        "(#{sql})"
+      end
       empty_in = !negate && condition.is_a?(Hash) && hash_has_empty_in?(condition)
       push_where_cols(clause, @hash_columns, empty_in)
       # Empty IN is NullRelation only on a lasting positive where — never
@@ -1713,7 +1722,8 @@ module ActiveRecord
       return @joins if @includes.length == 0
       out = copy_string_list(@joins)
       # Not every name the SQL qualifies by: only a hash condition (`"name".`) or `references(:name)` joins in Rails.
-      named = @wheres.join(" ")
+      # The model's own table qualifies its hash conditions; that names no association.
+      named = @wheres.join(" ").gsub("#{quoted_table}.", "")
       @references.each { |name| named = named + " \"" + name + "\"." }
       copy_string_list(@model._eager_load_joins(@includes, named, @joins.join(" "))).each do |join|
         out << join unless out.include?(join)
@@ -3021,20 +3031,33 @@ module ActiveRecord
       words.length == 2 ? "#{@table}.#{col} #{words[1]}" : "#{@table}.#{col}"
     end
 
-    # `sum(:col)` / `sum("<sql expr>")` — SQL SUM over the relation.
-    # Returns Float: both corpus consumers are float arithmetic
-    # (lobsters' hotness math); an Integer-column caller would want
-    # column typing here, ledgered when one appears.
+    # `sum(:col)` / `sum("<sql expr>")` — SQL SUM over the relation, as
+    # Rails writes it (`SELECT SUM("bids"."amount") FROM "bids" …`). No
+    # rows sum to NULL, which reads as 0, as Rails casts it.
+    # Returns Float: lobsters' hotness math is float arithmetic. On an
+    # integer column the lowering calls `sum_integer` instead.
     def sum(expr)
       return 0.0 if @null
+      rows = ActiveRecord.adapter.select_rows(sum_sql(expr))
+      rows.length == 0 ? 0.0 : rows[0]["n"].to_f
+    end
+
+    # `sum(:col)` on an integer column, which Rails answers as an Integer.
+    def sum_integer(expr)
+      return 0 if @null
+      rows = ActiveRecord.adapter.select_rows(sum_sql(expr))
+      rows.length == 0 ? 0 : rows[0]["n"].to_i
+    end
+
+    def sum_sql(expr)
       term = expr.is_a?(Symbol) ? aggregate_column(expr.to_s) : expr.to_s
-      sql = "#{cte_prefix}SELECT COALESCE(SUM(#{term}), 0) AS n FROM #{from_source}"
+      sql = "#{cte_prefix}SELECT SUM(#{term}) AS n FROM #{from_source}"
       joins = rendered_joins
       sql = "#{sql} #{joins.join(" ")}" if joins.length > 0
       sql = "#{sql} WHERE #{@wheres.join(" AND ")}" if @wheres.length > 0
-      rows = ActiveRecord.adapter.select_rows(sql)
-      rows.length == 0 ? 0.0 : rows[0]["n"].to_f
+      sql
     end
+    private :sum_sql
 
     # `minimum(:column)` / `maximum(:column)` — SQL extrema over the
     # current relation. The aggregate replaces the projection and ordering,
@@ -4278,7 +4301,15 @@ module ActiveRecord
     # The FROM source: `from(...)`'s, else this model's table.
     def from_source
       src = @from
-      src.nil? ? @table : src
+      src.nil? ? quoted_table : src
+    end
+
+    # This model's table, quoted as Rails writes it in FROM and in the
+    # qualified columns of a hash condition (`"bids"."auction_id"`).
+    # `@table` is the model's `_table_sql`, already quoted when its name
+    # needs it (`"order"`).
+    def quoted_table
+      @table.start_with?("\"") ? @table : ActiveRecord.adapter.quote_column_name(@table)
     end
 
     # A calculation's column, as Rails' `aggregate_column` writes it: on
@@ -4287,7 +4318,7 @@ module ActiveRecord
     # aggregates its own column.
     def aggregate_column(column)
       quoted = ActiveRecord.adapter.quote_column_name(column)
-      from_names_table? ? "#{@table}.#{quoted}" : quoted
+      from_names_table? ? "#{quoted_table}.#{quoted}" : quoted
     end
 
     # Rails' `table_name_matches?(from)`: the source names this table, as
@@ -4362,7 +4393,7 @@ module ActiveRecord
     # keyword (`index`, `order`) is a syntax error bare.
     def column_predicate(col, val)
       col = sql_ident(col)
-      qcol = col.include?(".") ? quote_qualified_ident(col) : "#{@table}.#{ActiveRecord.adapter.quote_column_name(col)}"
+      qcol = col.include?(".") ? quote_qualified_ident(col) : "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(col)}"
       # A coded column's value, or each of an Array's (an `IN` list), is what the coder dumps, as Rails' serialized type
       # casts it for the database.
       coded = own_column_name(col)
@@ -5132,9 +5163,11 @@ module ActiveRecord
     # `col` interpolations blow the Bar B ceiling.
     # Names are quoted, as Rails quotes them: a column named after an SQL
     # keyword (`index`, `order`) is a syntax error bare, and a `table.col`
-    # key quoted whole is one (unknown) name. A flat key stays
-    # unqualified, so under a JOIN it still resolves to the output alias
-    # `_columns_sql` gives every column; `order_column` reads it back.
+    # key quoted whole is one (unknown) name. A flat key naming one of
+    # this table's columns is qualified by the table, as Rails writes it
+    # (`"bids"."amount" DESC`), so a JOIN cannot make it ambiguous; any
+    # other flat key (a select alias) stays bare. `order_column` reads
+    # both back.
     def format_order_hash(h)
       parts = []
       h.each do |col, dir|
@@ -5143,7 +5176,15 @@ module ActiveRecord
           parts << "#{quote_qualified_ident("#{sql_ident(col)}.#{sql_ident(inner_col)}")} #{order_direction(dir[inner_col])}"
         else
           name = sql_ident(col)
-          quoted = name.include?(".") ? quote_qualified_ident(name) : ActiveRecord.adapter.quote_column_name(name)
+          quoted = if name.include?(".")
+            quote_qualified_ident(name)
+          elsif @model.schema_columns.include?(name.to_sym)
+            # A column of this table is qualified by it, as Rails'
+            # `arel_column` writes `order(amount: :desc)`.
+            "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(name)}"
+          else
+            ActiveRecord.adapter.quote_column_name(name)
+          end
           parts << "#{quoted} #{order_direction(dir)}"
         end
       end
