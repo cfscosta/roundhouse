@@ -366,3 +366,95 @@ puts "OK"
         "dynamic multipart predicate must rewrite .present? for Spinel:\n{view_src}"
     );
 }
+
+#[test]
+fn button_to_class_and_local_capture_file_field_string_keys_form_order_and_ts_params() {
+    let app = emit_and_run::empty_app()
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "app/controllers/pass2_controller.rb",
+            "class Pass2Controller < ApplicationController\n  def show\n    @dyn_id = 99\n    @ff_choices = [true]\n    @id_vals = [\"first_id\", \"second_enc\"]\n    @mp_flags = [true, false]\n  end\nend\n",
+        )
+        .write(
+            "app/views/pass2/show.html.erb",
+            r#"<% title = "old" %>
+<%= button_to "/mut", title: title, params: { id: (title = "new") } do %>Go<% end %>
+<% payload = { id: 1 } %>
+<%= button_to "/pay", params: payload do %><% payload = { id: 2 } %>Go<% end %>
+<%= button_to "/cls", class: ["btn", "primary"], params: { id: @dyn_id } do %>Go<% end %>
+<%= form_with url: "/ff" do |f| %>
+  <%= f.file_field :files, { "name" => "uploads[]", "multiple" => true, "disabled" => true, include_hidden: true } %>
+  <%= f.file_field :pics, class: ["upload", "compact"], multiple: @ff_choices.shift %>
+<% end %>
+<%= form_with url: "/mp-order", multipart: @mp_flags.shift, html: { enctype: @mp_flags.shift } do |f| %>
+  <%= f.text_field :note %>
+<% end %>
+<%= form_with url: "/id-order", multipart: true, html: { id: @id_vals.shift, enctype: @id_vals.shift } do |f| %>
+  <%= f.text_field :note %>
+<% end %>
+"#,
+        );
+
+    let run = app.run_ruby(
+        r#"
+html = Views::Pass2.show(99, [true], ["first_id", "second_enc"], [true, false])
+
+# Local read `title` captured before later `params:` reassigns it:
+raise "title capture failed: #{html}" unless html.include?('action="/mut"') && html.include?('title="old"') && html.include?('<input type="hidden" name="id" value="new">')
+
+# Bare `params: payload` captured before block reassigns `payload`:
+raise "payload capture failed: #{html}" unless html.include?('action="/pay"') && html.include?('<input type="hidden" name="id" value="1">')
+
+# Class array preserved when binding button_to options:
+raise "button_to class array failed: #{html}" unless html.include?('class="btn primary"')
+
+# File field string keys apply identically to hidden companion and file input:
+raise "string-keyed hidden companion mismatch: #{html}" unless html.include?('<input disabled="disabled" name="uploads[]" type="hidden" value="" />')
+raise "string-keyed file input mismatch: #{html}" unless html.include?('<input name="uploads[]" multiple="multiple" disabled="disabled" type="file" id="files" />')
+
+# File field class array preserved through dynamic multiple binding:
+raise "file_field class array failed: #{html}" unless html.include?('class="upload compact"')
+
+# Dynamic multipart + html enctype evaluated in source order ([true, false] -> multipart wins):
+raise "multipart/enctype order failed: #{html}" unless html.include?('<form enctype="multipart/form-data" action="/mp-order"')
+
+# Static multipart + html { id:, enctype: } evaluated in source order (["first_id", "second_enc"] -> id="first_id"):
+raise "id/enctype order failed: #{html}" unless html.include?('<form id="first_id" enctype="multipart/form-data" action="/id-order"')
+
+puts "OK"
+"#,
+    );
+    run.assert_passes();
+    assert_eq!(run.stdout, "OK\n", "stderr:\n{}", run.stderr);
+
+    // TypeScript emit of `button_to ..., params: { id: 42 }` must not call ruby-family-only `ActiveSupport.to_param`.
+    let ts_app = emit_and_run::empty_app()
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "app/controllers/btns_controller.rb",
+            "class BtnsController < ApplicationController\n  def show\n  end\nend\n",
+        )
+        .write(
+            "app/views/btns/show.html.erb",
+            "<%= button_to \"Go\", \"/x\", params: { id: 42 } %>\n",
+        );
+    let (emitted, errors) = ts_app.emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "TypeScript emit failed: {errors:?}");
+    let vh_path = emitted.join("src/view_helpers.ts");
+    let content = std::fs::read_to_string(&vh_path)
+        .unwrap_or_else(|e| panic!("expected src/view_helpers.ts at {}: {e}", vh_path.display()));
+    assert!(
+        content.contains("button_to_param_entry") || content.contains("buttonToParamEntry"),
+        "expected button_to_param_entry in src/view_helpers.ts"
+    );
+    assert!(
+        !content.contains("ActiveSupport.to_param") && !content.contains("ActiveSupport.toParam"),
+        "src/view_helpers.ts must not reference ruby-family ActiveSupport.to_param:\n{content}"
+    );
+}

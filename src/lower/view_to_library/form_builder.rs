@@ -2552,16 +2552,24 @@ fn emit_valueless_input_field(
     }
     let mut out = Vec::new();
     if ty == "file" {
+        // Normalize string keys to symbol keys once so every lookup
+        // (`include_hidden`, `multiple`, `name`, `disabled`) and the attribute
+        // renderer (`name_id_attrs_for`, `append_attr_parts`, `push_input_tail`)
+        // see the exact same keys on both the hidden companion and file input.
+        for (k, _) in &mut opts {
+            if let ExprNode::Lit { value: Literal::Str { value } } = &*k.node {
+                *k = Expr::new(
+                    k.span,
+                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from(value.as_str()) } },
+                );
+            }
+        }
         // Action View 8.1 consumes `include_hidden` on `file_field` (never emits it
         // as an HTML attribute). `multiple_file_field_include_hidden` defaults to
         // false in Rails 8.1, so only an explicit truthy `include_hidden:` alongside
         // truthy `multiple:` prepends the empty hidden input.
         fn is_key(k: &Expr, target: &str) -> bool {
-            match &*k.node {
-                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == target,
-                ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == target,
-                _ => false,
-            }
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == target)
         }
         fn last_opt<'a>(opts: &'a [(Expr, Expr)], key: &str) -> Option<&'a Expr> {
             opts.iter().rev().find(|(k, _)| is_key(k, key)).map(|(_, v)| v)
@@ -2569,20 +2577,20 @@ fn emit_valueless_input_field(
         let is_lit_falsy = |e: &Expr| {
             matches!(&*e.node, ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil })
         };
-        let is_pure_val = |e: &Expr| matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. });
+        let is_lit_val = |e: &Expr| matches!(&*e.node, ExprNode::Lit { .. });
         let has_dynamic_include_hidden = opts
             .iter()
-            .any(|(k, v)| is_key(k, "include_hidden") && !is_pure_val(v));
+            .any(|(k, v)| is_key(k, "include_hidden") && !is_lit_val(v));
         let mult_last = last_opt(&opts, "multiple");
-        let has_dynamic_mult = mult_last.is_some_and(|v| !is_pure_val(v));
+        let has_dynamic_mult = mult_last.is_some_and(|v| !is_lit_val(v));
         let may_emit_hidden = mult_last.is_some_and(|v| !is_lit_falsy(v))
             && last_opt(&opts, "include_hidden").is_some_and(|v| !is_lit_falsy(v));
         let has_dynamic_shared_opt = may_emit_hidden
-            && (last_opt(&opts, "name").is_some_and(|v| !is_pure_val(v))
-                || last_opt(&opts, "disabled").is_some_and(|v| !is_pure_val(v)));
+            && (last_opt(&opts, "name").is_some_and(|v| !is_lit_val(v))
+                || last_opt(&opts, "disabled").is_some_and(|v| !is_lit_val(v)));
         let needs_source_order_bind =
             has_dynamic_include_hidden || has_dynamic_mult || has_dynamic_shared_opt;
-        // Evaluate non-trivial option values once in source order whenever a
+        // Evaluate non-literal option values once in source order whenever a
         // consumed (`include_hidden`) or multi-consumer (`multiple`, `name`,
         // `disabled`) option would otherwise be skipped, reordered, or
         // evaluated twice.
@@ -2601,18 +2609,37 @@ fn emit_valueless_input_field(
                 out: &mut Vec<Expr>,
                 counter: &mut usize,
                 ctx: &ViewCtx,
+                preserve_array: bool,
             ) -> Expr {
+                if preserve_array && let ExprNode::Array { elements, style } = &*e.node {
+                    let new_elements = elements
+                        .iter()
+                        .map(|el| match &*el.node {
+                            ExprNode::Splat { value } => Expr::new(
+                                el.span,
+                                ExprNode::Splat {
+                                    value: bind_opt_val(value.clone(), out, counter, ctx, false),
+                                },
+                            ),
+                            _ => bind_opt_val(el.clone(), out, counter, ctx, true),
+                        })
+                        .collect();
+                    return Expr::new(
+                        e.span,
+                        ExprNode::Array { elements: new_elements, style: *style },
+                    );
+                }
                 if let ExprNode::Hash { entries, kwargs } = &*e.node {
                     let new_entries = entries
                         .iter()
-                        .map(|(k, v)| (k.clone(), bind_opt_val(v.clone(), out, counter, ctx)))
+                        .map(|(k, v)| (k.clone(), bind_opt_val(v.clone(), out, counter, ctx, false)))
                         .collect();
                     return Expr::new(
                         e.span,
                         ExprNode::Hash { entries: new_entries, kwargs: *kwargs },
                     );
                 }
-                if matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
+                if matches!(&*e.node, ExprNode::Lit { .. }) {
                     return e;
                 }
                 let idx = *counter;
@@ -2632,8 +2659,8 @@ fn emit_valueless_input_field(
             for (k, v) in opts {
                 if is_key(&k, "include_hidden") {
                     if may_emit_hidden {
-                        include_hidden = Some(bind_opt_val(v, &mut out, &mut counter, ctx));
-                    } else if !is_pure_val(&v) {
+                        include_hidden = Some(bind_opt_val(v, &mut out, &mut counter, ctx, false));
+                    } else if !is_lit_val(&v) {
                         out.push(rewrite_opt_expr(&v, ctx));
                         include_hidden = Some(Expr::new(
                             Span::synthetic(),
@@ -2643,7 +2670,8 @@ fn emit_valueless_input_field(
                         include_hidden = Some(v);
                     }
                 } else {
-                    let bound = bind_opt_val(v, &mut out, &mut counter, ctx);
+                    let is_class = is_key(&k, "class");
+                    let bound = bind_opt_val(v, &mut out, &mut counter, ctx, is_class);
                     kept.push((k, bound));
                 }
             }
@@ -3049,7 +3077,7 @@ fn push_input_tail(
         _ => false,
     });
     let mult_val = (ty == "file" && !has_explicit_name).then(|| {
-        opts.iter().find_map(|(k, v)| {
+        opts.iter().rev().find_map(|(k, v)| {
             let is_mult = match &*k.node {
                 ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == "multiple",
                 ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == "multiple",

@@ -1608,8 +1608,11 @@ module ActionView
       entries.sort.map { |entry| entry.split("\u0000", 3).last.to_s }.join
     end
 
+    # Shared scalar rendering for strict targets (TypeScript, Go, Rust, …) that
+    # do not include the ruby-family ActiveSupport extensions; `runtime/spinel/hash_to_query.rb`
+    # reopens this on CRuby/JRuby/Spinel to dispatch `to_param`.
     def self.button_to_param_entry(name, position, value)
-      value_attr = value.nil? ? "" : %( value="#{button_to_attr_escape(ActiveSupport.to_param(value))}")
+      value_attr = value.nil? ? "" : %( value="#{button_to_attr_escape(value.to_s)}")
       # A NUL in the name would split the sort prefix early; the prefix
       # drops it (the attribute keeps it, escaped). `split`/`join`, not
       # `delete`, which not every target maps.

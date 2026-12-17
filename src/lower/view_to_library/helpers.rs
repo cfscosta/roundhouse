@@ -970,34 +970,65 @@ pub(crate) fn button_to_wrapper_markup(
     mut opts_entries: Vec<(Expr, Expr)>,
     bind_params_before_block: bool,
 ) -> (Vec<Expr>, Vec<InterpPart>, Vec<InterpPart>) {
-    fn is_trivial(e: &Expr) -> bool {
+    fn is_lit_only(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit { .. } => true,
+            ExprNode::Hash { entries, .. } => {
+                entries.iter().all(|(k, v)| is_lit_only(k) && is_lit_only(v))
+            }
+            ExprNode::Array { elements, .. } => elements.iter().all(is_lit_only),
+            _ => false,
+        }
+    }
+    fn is_lit_or_var(e: &Expr) -> bool {
         match &*e.node {
             ExprNode::Lit { .. } | ExprNode::Var { .. } => true,
             ExprNode::Hash { entries, .. } => {
-                entries.iter().all(|(k, v)| is_trivial(k) && is_trivial(v))
+                entries.iter().all(|(k, v)| is_lit_or_var(k) && is_lit_or_var(v))
             }
+            ExprNode::Array { elements, .. } => elements.iter().all(is_lit_or_var),
             _ => false,
         }
+    }
+    fn is_sym_key(k: &Expr, want: &str) -> bool {
+        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == want)
     }
     fn bind_in_order(
         e: Expr,
         prelude: &mut Vec<Expr>,
         counter: &mut usize,
         recurse_hash: bool,
+        preserve_array: bool,
     ) -> Expr {
+        if preserve_array && let ExprNode::Array { elements, style } = &*e.node {
+            let new_elements = elements
+                .iter()
+                .map(|el| match &*el.node {
+                    ExprNode::Splat { value } => Expr::new(
+                        el.span,
+                        ExprNode::Splat {
+                            value: bind_in_order(value.clone(), prelude, counter, false, false),
+                        },
+                    ),
+                    _ => bind_in_order(el.clone(), prelude, counter, true, true),
+                })
+                .collect();
+            return Expr::new(e.span, ExprNode::Array { elements: new_elements, style: *style });
+        }
         if recurse_hash && let ExprNode::Hash { entries, kwargs } = &*e.node {
             let new_entries = entries
                 .iter()
                 .map(|(k, v)| {
+                    let is_class = is_sym_key(k, "class");
                     (
-                        bind_in_order(k.clone(), prelude, counter, false),
-                        bind_in_order(v.clone(), prelude, counter, true),
+                        bind_in_order(k.clone(), prelude, counter, false, false),
+                        bind_in_order(v.clone(), prelude, counter, true, is_class),
                     )
                 })
                 .collect();
             return Expr::new(e.span, ExprNode::Hash { entries: new_entries, kwargs: *kwargs });
         }
-        if matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
+        if matches!(&*e.node, ExprNode::Lit { .. }) {
             return e;
         }
         let idx = *counter;
@@ -1014,25 +1045,24 @@ pub(crate) fn button_to_wrapper_markup(
     }
 
     let mut prelude = Vec::new();
-    let has_params = opts_entries.iter().any(|(k, _)| {
-        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "params")
-    });
-    let non_trivial_count = usize::from(!is_trivial(&url_expr))
-        + opts_entries.iter().filter(|(_, v)| !is_trivial(v)).count();
-    if bind_params_before_block && ((has_params && non_trivial_count > 0) || non_trivial_count > 1)
-    {
+    let has_non_lit_params = opts_entries
+        .iter()
+        .any(|(k, v)| is_sym_key(k, "params") && !is_lit_only(v));
+    let non_lit_count = usize::from(!is_lit_only(&url_expr))
+        + opts_entries.iter().filter(|(_, v)| !is_lit_only(v)).count();
+    let has_impure_arg = !is_lit_or_var(&url_expr)
+        || opts_entries.iter().any(|(_, v)| !is_lit_or_var(v));
+    if bind_params_before_block && (has_non_lit_params || (has_impure_arg && non_lit_count > 1)) {
         let mut counter = 0usize;
-        url_expr = bind_in_order(url_expr, &mut prelude, &mut counter, false);
+        url_expr = bind_in_order(url_expr, &mut prelude, &mut counter, false, false);
         for (k, v) in &mut opts_entries {
-            let is_params = matches!(
-                &*k.node,
-                ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "params"
-            );
+            let is_params = is_sym_key(k, "params");
+            let is_class = is_sym_key(k, "class");
             let orig = std::mem::replace(
                 v,
                 Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
             );
-            *v = bind_in_order(orig, &mut prelude, &mut counter, !is_params);
+            *v = bind_in_order(orig, &mut prelude, &mut counter, !is_params, is_class);
         }
     }
 

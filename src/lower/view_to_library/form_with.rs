@@ -84,7 +84,9 @@ pub(super) fn emit_form_tag_inline(args: &[Expr], block: &Expr, ctx: &ViewCtx) -
         id_prefix: String::new(),
     };
     let mut out: Vec<Expr> = Vec::new();
-    let comps = bind_action(&mut out, comps, "tag_form_action_rh");
+    let mut comps = bind_action(&mut out, comps, "tag_form_action_rh");
+    let mut empty_lead: Vec<(Expr, Expr)> = Vec::new();
+    bind_form_options_if_needed(&mut out, &mut comps.opts_entries, &mut empty_lead, false, ctx);
     let multipart = explicit_multipart(&comps.opts_entries);
     emit_open_form_tag(&mut out, &comps, ctx, multipart);
     out.push(accumulator_append_call(csrf_token_input_for(&comps.action, &comps.method), ctx));
@@ -185,7 +187,9 @@ pub(super) fn emit_form_with_blockless(args: &[Expr], ctx: &ViewCtx) -> Option<V
         id_prefix: String::new(),
     };
     let mut out: Vec<Expr> = form_with_entry(ctx).into_iter().collect();
-    let comps = bind_action(&mut out, comps, "form_action_rh");
+    let mut comps = bind_action(&mut out, comps, "form_action_rh");
+    let mut empty_lead: Vec<(Expr, Expr)> = Vec::new();
+    bind_form_options_if_needed(&mut out, &mut comps.opts_entries, &mut empty_lead, false, ctx);
     let multipart = explicit_multipart(&comps.opts_entries);
     emit_open_form_tag(&mut out, &comps, ctx, multipart);
     if !is_get(&comps.method) {
@@ -354,37 +358,19 @@ fn emit_form_inline(
         .unwrap_or_default();
     let has_custom_builder =
         custom_builder(args).is_some() && calls_unexpanded(body, form_param_str, &overridden);
-    let comps = bind_action(&mut out, comps, &format!("{form_param_str}_action"));
-    let lead = form_for.map(|html| form_for_lead(&comps, &record_var, html)).unwrap_or_default();
+    let mut comps = bind_action(&mut out, comps, &format!("{form_param_str}_action"));
+    let mut lead = form_for.map(|html| form_for_lead(&comps, &record_var, html)).unwrap_or_default();
+    let has_file_field = block_has_file_field(body, form_param_str, ctx);
+    bind_form_options_if_needed(&mut out, &mut comps.opts_entries, &mut lead, has_file_field, ctx);
     let mut bound_multipart: Option<(bool, Expr)> = None;
-    let multipart = if block_has_file_field(body, form_param_str, ctx) {
+    let multipart = if has_file_field {
         MultipartAttr::True
     } else {
         match explicit_multipart(&comps.opts_entries) {
-            MultipartAttr::Dynamic(cond)
-                if has_custom_builder && !matches!(&*cond.node, ExprNode::Var { .. }) =>
-            {
-                let multipart_var = Symbol::from(format!("{form_param_str}_multipart"));
-                let rewritten = super::predicates::rewrite_predicates(
-                    &rewrite_helpers_in_expr(&cond, ctx),
-                    &ctx.nullable_locals,
-                    &ctx.reference_reads,
-                    &ctx.nilable_scalar_reads,
-                );
-                out.push(Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Assign {
-                        target: LValue::Var { id: VarId(0), name: multipart_var.clone() },
-                        value: rewritten,
-                    },
-                ));
-                let var_ref = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Var { id: VarId(0), name: multipart_var },
-                );
+            MultipartAttr::Dynamic(cond) if has_custom_builder => {
                 let from_html = tag_option_in_html(&comps.opts_entries, "multipart").is_some();
-                bound_multipart = Some((from_html, var_ref.clone()));
-                MultipartAttr::Dynamic(var_ref)
+                bound_multipart = Some((from_html, cond.clone()));
+                MultipartAttr::Dynamic(cond)
             }
             other => other,
         }
@@ -653,6 +639,131 @@ fn explicit_multipart(entries: &[(Expr, Expr)]) -> MultipartAttr {
     }
 }
 
+/// Bind non-literal form tag option values (and dynamic `multipart:`) in source
+/// evaluation order before rendering the open `<form>` tag whenever `multipart`
+/// is dynamic or overrides an explicit `enctype:`. Keeps `Hash` and `class`
+/// `Array` containers intact so attribute flattening and `simplify_class_array`
+/// still see their literal structure.
+fn bind_form_options_if_needed(
+    out: &mut Vec<Expr>,
+    opts_entries: &mut [(Expr, Expr)],
+    lead: &mut [(Expr, Expr)],
+    has_file_field: bool,
+    ctx: &ViewCtx,
+) {
+    let key_is = |k: &Expr, want: &str| {
+        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == want)
+    };
+    let raw_multipart = if has_file_field {
+        MultipartAttr::True
+    } else {
+        explicit_multipart(opts_entries)
+    };
+    let has_enctype = lead.iter().any(|(k, _)| key_is(k, "enctype"))
+        || form_tag_attributes(opts_entries).iter().any(|(k, _)| key_is(k, "enctype"));
+    let needs_bind = matches!(raw_multipart, MultipartAttr::Dynamic(_))
+        || (!matches!(raw_multipart, MultipartAttr::False) && has_enctype);
+    if !needs_bind {
+        return;
+    }
+
+    fn rewrite_opt(e: &Expr, ctx: &ViewCtx) -> Expr {
+        super::predicates::rewrite_predicates(
+            &rewrite_helpers_in_expr(e, ctx),
+            &ctx.nullable_locals,
+            &ctx.reference_reads,
+            &ctx.nilable_scalar_reads,
+        )
+    }
+    fn bind_val(
+        e: Expr,
+        out: &mut Vec<Expr>,
+        counter: &mut usize,
+        ctx: &ViewCtx,
+        preserve_hash: bool,
+        preserve_array: bool,
+    ) -> Expr {
+        if preserve_array && let ExprNode::Array { elements, style } = &*e.node {
+            let new_elements = elements
+                .iter()
+                .map(|el| match &*el.node {
+                    ExprNode::Splat { value } => Expr::new(
+                        el.span,
+                        ExprNode::Splat {
+                            value: bind_val(value.clone(), out, counter, ctx, false, false),
+                        },
+                    ),
+                    _ => bind_val(el.clone(), out, counter, ctx, true, true),
+                })
+                .collect();
+            return Expr::new(e.span, ExprNode::Array { elements: new_elements, style: *style });
+        }
+        if preserve_hash && let ExprNode::Hash { entries, kwargs } = &*e.node {
+            let new_entries = entries
+                .iter()
+                .map(|(k, v)| (k.clone(), bind_val(v.clone(), out, counter, ctx, true, false)))
+                .collect();
+            return Expr::new(e.span, ExprNode::Hash { entries: new_entries, kwargs: *kwargs });
+        }
+        if matches!(&*e.node, ExprNode::Lit { .. }) {
+            return e;
+        }
+        let idx = *counter;
+        *counter += 1;
+        let tmp = Symbol::from(format!("__rh_form_opt_{}_{idx}", e.span.start));
+        out.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: tmp.clone() },
+                value: rewrite_opt(&e, ctx),
+            },
+        ));
+        Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: tmp })
+    }
+
+    let mut counter = 0usize;
+    for (k, v) in lead.iter_mut() {
+        let is_class = key_is(k, "class");
+        let is_hash = key_is(k, "data") || key_is(k, "aria");
+        let orig = std::mem::replace(v, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
+        *v = bind_val(orig, out, &mut counter, ctx, is_hash, is_class);
+    }
+    for (k, v) in opts_entries.iter_mut() {
+        let key_name = match &*k.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+            _ => None,
+        };
+        match key_name {
+            Some("id" | "multipart") => {
+                let orig = std::mem::replace(v, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
+                *v = bind_val(orig, out, &mut counter, ctx, false, false);
+            }
+            Some("class") => {
+                let orig = std::mem::replace(v, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
+                *v = bind_val(orig, out, &mut counter, ctx, true, true);
+            }
+            Some("data") => {
+                let orig = std::mem::replace(v, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
+                *v = bind_val(orig, out, &mut counter, ctx, true, false);
+            }
+            Some("html") => {
+                if let ExprNode::Hash { entries, .. } = &mut *v.node {
+                    for (hk, hv) in entries.iter_mut() {
+                        if key_is(hk, "method") || key_is(hk, "authenticity_token") {
+                            continue;
+                        }
+                        let is_class = key_is(hk, "class");
+                        let is_hash = key_is(hk, "data") || key_is(hk, "aria");
+                        let orig = std::mem::replace(hv, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
+                        *hv = bind_val(orig, out, &mut counter, ctx, is_hash, is_class);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn emit_open_form_tag(
     out: &mut Vec<Expr>,
     comps: &FormWithComponents,
@@ -708,7 +819,6 @@ fn emit_open_form_tag_led(
     let (mut placed_action, mut placed_enctype, mut placed_charset) = (false, false, false);
     let attrs = form_tag_attributes(&comps.opts_entries);
     let is_static_multipart = matches!(multipart, MultipartAttr::True);
-    let mut enctype_idx = 0usize;
     for (k, v) in lead.iter().chain(attrs.iter()) {
         // Not a second attribute: Rails assigns these into the caller's Hash, so a named key keeps its slot and loses its value.
         match key_of(k).as_deref() {
@@ -722,30 +832,13 @@ fn emit_open_form_tag_led(
             }
             Some("enctype") if is_static_multipart && !placed_enctype => {
                 placed_enctype = true;
-                if !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
-                    out.push(rewrite_helpers_in_expr(v, ctx));
-                }
                 parts.push(InterpPart::Text { value: enctype.to_string() });
             }
             Some("enctype") if !placed_enctype && matches!(multipart, MultipartAttr::Dynamic(_)) => {
                 if let MultipartAttr::Dynamic(ref cond) = multipart {
                     placed_enctype = true;
-                    let enctype_val = if matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
-                        v.clone()
-                    } else {
-                        let tmp = Symbol::from(format!("__rh_form_enctype_{}_{enctype_idx}", v.span.start));
-                        enctype_idx += 1;
-                        out.push(Expr::new(
-                            Span::synthetic(),
-                            ExprNode::Assign {
-                                target: LValue::Var { id: VarId(0), name: tmp.clone() },
-                                value: rewrite_helpers_in_expr(v, ctx),
-                            },
-                        ));
-                        Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: tmp })
-                    };
                     let mut fallback = Vec::new();
-                    append_attr_parts(&mut fallback, std::slice::from_ref(&(k.clone(), enctype_val)));
+                    append_attr_parts(&mut fallback, std::slice::from_ref(&(k.clone(), v.clone())));
                     let else_branch = if fallback.is_empty() {
                         lit_str(String::new())
                     } else {
@@ -764,11 +857,7 @@ fn emit_open_form_tag_led(
                 }
             }
             Some("action" | "accept-charset") => {}
-            Some("enctype") if !matches!(multipart, MultipartAttr::False) => {
-                if !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. }) {
-                    out.push(rewrite_helpers_in_expr(v, ctx));
-                }
-            }
+            Some("enctype") if !matches!(multipart, MultipartAttr::False) => {}
             _ => append_attr_parts(&mut parts, std::slice::from_ref(&(k.clone(), v.clone()))),
         }
     }
