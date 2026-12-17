@@ -804,7 +804,10 @@ fn untyped_subexpressions_baseline() {
     // `Db.thread_aborting?` (+1), and destroy and touch each read `Db._txn_depth > 0` into `owned` and test it
     // twice (+11), `Db` results that read as untyped on this RBS-less probe, as the others do (all in
     // active_record/connection.rb); the RBS-paired gate stays fully typed.
-    const CEILING: usize = 1645;
+    // MEASURED 1660 on `validate: true` over an Integer mapping (1645): `enum_int_kept` / `enum_int_kept_or_nil` read their
+    // unseeded `text`, `labels`, `values` and `texts` as `enum_int` does (+15, in active_record/base.rb); base.rbs types
+    // them for the RBS-paired gate.
+    const CEILING: usize = 1660;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

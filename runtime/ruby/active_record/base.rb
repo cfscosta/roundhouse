@@ -95,6 +95,16 @@ module ActiveRecord
     text == "" ? nil : enum_str_kept(text, labels, values, attr)
   end
 
+  # The Integer mapping's form: no String fits the column's slot, so an
+  # unknown value is nil, which the inclusion validation rejects.
+  def self.enum_int_kept(text, labels, values, texts, attr)
+    labels.include?(text) || texts.include?(text) ? enum_int(text, labels, values, texts, attr) : nil
+  end
+
+  def self.enum_int_kept_or_nil(text, labels, values, texts, attr)
+    text == "" ? nil : enum_int_kept(text, labels, values, texts, attr)
+  end
+
   def self.enum_label_str(value, labels, values)
     found = -1
     i = 0

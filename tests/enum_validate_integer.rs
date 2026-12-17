@@ -1,14 +1,14 @@
-//! `enum …, validate: true` over an Integer mapping, and `validate:` with
-//! options, keep the enum.
+//! `enum …, validate: true` over an Integer mapping keeps the enum, and so
+//! does `validate:` with options.
 //!
-//! `validate: true` is modeled for String-valued mappings only (an
-//! Integer column can't hold the unknown label the writer keeps for the
-//! inclusion check). Any other `validate:` used to fail the whole enum
-//! declaration, so the model lost its reader, predicates, scopes and the
-//! plural class method (`Ticket.priorities`), and a call site such as
-//! `Ticket.priorities.key(n)` stopped compiling. The enum is emitted as it
-//! was before `validate:` was modeled, and the option is reported as a
-//! warning. The Spinel side is `tests/enum_validate_integer_spinel.rs`.
+//! An Integer mapping's writer keeps nil for an unknown value, which the
+//! inclusion validation rejects. `validate:` with options is not modeled:
+//! it used to fail the whole enum declaration, so the model lost its
+//! reader, predicates, scopes and the plural class method
+//! (`Ticket.priorities`), and a call site such as `Ticket.priorities.key(n)`
+//! stopped compiling. The enum is emitted without the option, which is
+//! reported as a warning. The Spinel side is
+//! `tests/enum_validate_integer_spinel.rs`.
 
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
