@@ -71,7 +71,8 @@ fn a_method_the_family_may_answer_with_still_refuses() {
     assert!(missed.is_empty(), "not refused: {missed:#?}");
 }
 
-/// An `extend` on a value is refused where it is written, so the family never gets the module.
+/// An `extend` on a value is refused where it is written, so the family never gets the module. Checked on Spinel: the
+/// Ruby target keeps `Object#extend` native.
 #[test]
 fn an_extend_on_a_value_is_refused_itself() {
     let hooked = PLUGIN.replace("class Plugin\n", "class Plugin\n  include Hooked\n\n");
@@ -79,7 +80,7 @@ fn an_extend_on_a_value_is_refused_itself() {
         (PLUGIN, "class Other\n  def self.fill(klass)\n    klass.extend(Parcel)\n  end\nend\n"),
         (hooked.as_str(), "module Hooked\n  def self.included(base)\n    base.extend(Parcel)\n  end\nend\n"),
     ] {
-        let (_, errors) = app(plugin, "module Parcel", other).emit(roundhouse::project::BuildTarget::Ruby);
+        let (_, errors) = app(plugin, "module Parcel", other).emit(roundhouse::project::BuildTarget::Spinel);
         assert!(errors.iter().any(|e| e.contains("Object#extend not supported")), "{other}\n{errors:#?}");
     }
 }
