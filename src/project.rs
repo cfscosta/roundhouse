@@ -6220,6 +6220,7 @@ fn ruby_family_runtime_files(
                 format!("{TIME_PARSING_REQUIRE}{db_jruby}"),
             ));
             apply_database_pragmas(&mut files, app);
+            apply_database_pool_sizes(&mut files, app);
             apply_jruby_gemfile(&mut files)?;
         }
     }
@@ -8507,6 +8508,40 @@ fn apply_database_pragmas(files: &mut [(String, String)], app: &App) {
     }
 }
 
+/// `config/database.yml`'s literal pool sizes (`App::database_pool_sizes`,
+/// see `ingest::database_yml`) into the threaded Db shims'
+/// `configured_pool_size`, the pool `configure` opens when not given one:
+/// one arm per environment, keyed on the parked `Rails.env_name` as the
+/// pragmas are. An environment without one keeps the shim's default.
+fn apply_database_pool_sizes(files: &mut [(String, String)], app: &App) {
+    const MARK: &str = "# >>> generated: database-pool-size\n";
+    const TAIL_MARK: &str = "# <<< generated: database-pool-size\n";
+    if app.database_pool_sizes.is_empty() {
+        return;
+    }
+    for (path, content) in files.iter_mut() {
+        if !path.starts_with("runtime/db") || !path.ends_with(".rb") {
+            continue;
+        }
+        let Some(mark) = content.find(MARK) else { continue };
+        let line_start = content[..mark].rfind('\n').map_or(0, |i| i + 1);
+        let indent = content[line_start..mark].to_string();
+        let Some(rel_end) = content[mark..].find(TAIL_MARK) else { continue };
+        let end = mark + rel_end + TAIL_MARK.len();
+        let mut generated = format!("{MARK}{indent}case Rails.env_name.to_s\n");
+        for (env, size) in &app.database_pool_sizes {
+            let names = if env == "development" {
+                format!("{}, \"\"", crate::emit::ruby::expr::ruby_str_literal(env))
+            } else {
+                crate::emit::ruby::expr::ruby_str_literal(env)
+            };
+            generated.push_str(&format!("{indent}when {names}\n{indent}  size = {size}\n"));
+        }
+        generated.push_str(&format!("{indent}end\n{indent}{TAIL_MARK}"));
+        content.replace_range(mark..end, &generated);
+    }
+}
+
 /// `App::database_routes` into the Spinel SQLite shim's `Db.configure`:
 /// one `route` per shard and role, under an arm per environment whose
 /// configurations the runtime can open (`Database::routable`). The
@@ -10514,6 +10549,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "cast_boolean"),
     ("ActiveSupport", "cast_datetime"),
     ("ActiveSupport", "change_time_usec"),
+    ("ActiveSupport", "change_time"),
     ("ActiveSupport", "deep_stringify_keys"),
     ("ActiveSupport", "deep_stringify_keys_value"),
     ("ActiveSupport", "deep_symbolize_keys"),
@@ -10552,7 +10588,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
 /// `attributes_before_type_cast` is a Hash of every column's raw stored
 /// value, one value type per column, which a strict target's Hash cannot
 /// hold.
-const RUBY_SPINEL_ONLY_INSTANCE_METHODS: &[&str] = &["attributes_before_type_cast", "assign_attributes"];
+const RUBY_SPINEL_ONLY_INSTANCE_METHODS: &[&str] = &["attributes_before_type_cast", "assign_attributes", "attributes="];
 
 /// True only for an application model instance (including nullable model
 /// unions) that does not define its own method with this spelling.
@@ -10810,6 +10846,28 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                     target.as_str(),
                     "builtin subclass",
                     format!("`{}` subclasses {}, which the {} emit has no class to extend", lc.name.0.as_str(), parent.0.as_str(), target.as_str()),
+                );
+            }
+        }
+    }
+    // A test class body's `Model.prepend(Hooks)` (or block callback, which
+    // becomes one): the ruby family writes the statement after the hoisted
+    // module and CRuby runs it. Nothing else has been run with a model
+    // reopened from a test; the source-walking targets keep the statement.
+    if !matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Roda | BuildTarget::Futamura) {
+        for module in &app.test_modules {
+            for (model, hooks, span) in &module.prepends {
+                emit::diagnostics::report_unsupported(
+                    *span,
+                    target.as_str(),
+                    "test prepend",
+                    format!(
+                        "`{}` prepends `{}` onto `{}` from a test class body; the {} emit has not been run with a model reopened from a test",
+                        module.name.0.as_str(),
+                        hooks.0.as_str(),
+                        model.0.as_str(),
+                        target.as_str()
+                    ),
                 );
             }
         }
@@ -12825,6 +12883,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // Every SQLite shim in the base set (db.rb, db_cruby.rb); the JDBC one
     // is read in later, by `ruby_family_runtime_files`.
     apply_database_pragmas(&mut files, app);
+    apply_database_pool_sizes(&mut files, app);
     apply_database_routes(&mut files, app);
     apply_attachable_locate(&mut files, app);
     // Same reason: both lanes require `runtime/job_registry.rb`.

@@ -1702,8 +1702,15 @@ pub(super) fn rewrite_assoc_through_parent_typed(
         if !inner_args.is_empty() {
             return None;
         }
-        let ExprNode::Ivar { name: parent_name } = &*inner_recv.node else {
-            return None;
+        // The owner is an ivar (`@article.comments`) or, for `build`, a
+        // helper the action calls bare (`current_user.auctions.build`):
+        // the expansion captures the owner once, before the attributes,
+        // so the call runs once as Rails' does. Create/Find/FindBy name
+        // the owner again in their expansion, so they keep to ivars.
+        let parent_name = match &*inner_recv.node {
+            ExprNode::Ivar { name } => name,
+            ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() && matches!(kind, AssocKind::Build) => method,
+            _ => return None,
         };
         // The class and foreign key come from the declaration
         // (`class_name:`, `foreign_key:`) the parent's analyzed class
