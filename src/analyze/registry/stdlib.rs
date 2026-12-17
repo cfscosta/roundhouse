@@ -1262,7 +1262,6 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         register_stdlib_class(classes, "ActiveSupport::TimeZone", &[
             ("all", Ty::Array { elem: std::sync::Arc::new(zone()) }),
             ("lookup", Ty::Union { variants: vec![zone(), Ty::Nil].into() }),
-            ("fetch", zone()),
         ], &[
             ("name", Ty::Str), ("utc_offset", Ty::Int), ("formatted_offset", Ty::Str),
             ("to_s", Ty::Str), ("now", Ty::Time), ("iso8601", Ty::Time), ("tzinfo", tzinfo()),

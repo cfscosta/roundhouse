@@ -3266,10 +3266,13 @@ impl<'a> BodyTyper<'a> {
                     None => ctx.self_ty.clone(),
                 };
                 // `Time.find_zone("UTC").iso8601(…)`: a lookup by a literal Rails zone name, called on
-                // directly, reads the zone; `lower::time_calendar` makes it raise the NoMethodError
-                // Rails raises where no zone resolves. Elsewhere it stays zone-or-nil.
+                // directly with a method only a zone answers, dispatches on the zone. Where no zone
+                // file resolves, the call is on nil and raises the NoMethodError Rails raises, after
+                // its arguments, as CRuby and Spinel both dispatch it. A method nil answers too
+                // (`to_s`, `nil?`, `presence`), and the lookup anywhere else, stays zone-or-nil.
                 let recv_ty = match recv.as_mut() {
-                    Some(r) if crate::lower::time_calendar::literal_zone_lookup(r) => {
+                    Some(r) if crate::lower::time_calendar::zone_only_method(method.as_str())
+                        && crate::lower::time_calendar::literal_zone_lookup(r) => {
                         let zone = Ty::Class { id: ClassId(Symbol::from("ActiveSupport::TimeZone")), args: vec![].into() };
                         r.ty = Some(zone.clone());
                         Some(zone)

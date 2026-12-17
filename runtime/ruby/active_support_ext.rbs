@@ -235,7 +235,6 @@ module ActiveSupport
     def name: () -> String
     def initialize: (String name, TimeZoneData data) -> void
     def self.lookup: (String? name) -> TimeZone?
-    def self.fetch: (String name) -> TimeZone
     def self.all: () -> Array[TimeZone]
     def compare: (TimeZone other) -> Integer
     def utc_offset: () -> Integer
