@@ -31,6 +31,7 @@ pub fn app() -> emit_and_run::Overlay {
   enum :visibility, { public: "public", private: "private" }, prefix: true, default: :public, validate: true
   enum :grade, { high: "H", low: "L" }, validate: true
   enum :stage, { draft: 0, listed: 1 }, validate: true
+  enum :tier, { basic: 0, gold: 1 }, validate: true
 
   def close(user)
     update!(state: "closed", winner: user)
@@ -77,6 +78,8 @@ end
     check("integer enum round trip", Lot.find(staged.id).stage == "listed" && Lot.find(staged.id).listed?)
     check("integer enum update unknown refused", !staged.update(stage: "bogus") && Lot.find(staged.id).stage == "listed")
     check("integer enum unknown predicate false", !Lot.new(stage: "bogus").listed?)
+    check("nullable integer enum known", Lot.new(tier: :gold).valid? && Lot.new(tier: 1).valid?)
+    check("nullable integer enum unknown", !Lot.new(tier: "bogus").valid? && !Lot.new(tier: "").valid?)
     check("integer enum update known", staged.update(stage: :draft) && Lot.find(staged.id).draft?)
 
     alice = User.create!(credits: 50)
@@ -133,6 +136,7 @@ end
     t.string "visibility", default: "public", null: false
     t.string "grade", default: "H", null: false
     t.integer "stage", default: 0, null: false
+    t.integer "tier", default: 0
     t.datetime "placed_at", null: false
   end
 end

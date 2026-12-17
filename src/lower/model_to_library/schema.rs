@@ -5249,8 +5249,7 @@ fn enum_int_call_as(model: &Model, col: &Column, text: Expr, nullable: bool) -> 
     // validation to reject: the String itself, or nil on an Integer mapping.
     let kept = model.enum_validated.contains(&col.name);
     let method = match (&value_ty, nullable) {
-        (Ty::Int, false) if kept => "enum_int_kept",
-        (Ty::Int, true) if kept => "enum_int_kept_or_nil",
+        (Ty::Int, _) if kept => "enum_int_kept",
         (Ty::Int, false) => "enum_int",
         (Ty::Int, true) => "enum_int_or_nil",
         (_, false) if kept => "enum_str_kept",
