@@ -12,6 +12,22 @@ use crate::ty::Ty;
 /// runtime port's zone-or-nil. Test bodies take this one rewrite too
 /// (`fused::rewrite_test_node`): a test reads a zone as the app does.
 pub(crate) fn rewrite_find_zone(expr: &mut Expr) -> bool {
+    // `Time.find_zone("UTC").iso8601(…)`: a lookup by a literal Rails
+    // zone name that is called on directly reads the zone, as the
+    // analyzer types it (`literal_zone_lookup`). Where no zone file
+    // resolves, Rails calls the method on nil; `fetch` raises that
+    // NoMethodError at the lookup instead of answering nil.
+    if let ExprNode::Send { recv: Some(r), .. } = &mut *expr.node
+        && literal_zone_lookup(r)
+        && let ExprNode::Send { recv: Some(c), method, .. } = &mut *r.node
+    {
+        *c = Expr::new(c.span, ExprNode::Const {
+            path: vec![Symbol::from("ActiveSupport"), Symbol::from("TimeZone")],
+        });
+        *method = Symbol::from("fetch");
+        r.ty = Some(zone_ty());
+        return false;
+    }
     if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node {
         let time_class = matches!(&*r.node, ExprNode::Const { path }
             if path.last().is_some_and(|s| s.as_str() == "Time")
@@ -661,7 +677,7 @@ pub(crate) fn tzinfo_reads(app: &App) -> Vec<Span> {
                     || matches!(r.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveSupport::TimeZone")))
                 // `Time.zone.tzinfo` as this pass grounds it, which keeps the call's span.
                 // A zone looked up by name (`Time.find_zone(…)`, `TimeZone[…]`, as this pass grounds them).
-                || (matches!(method.as_str(), "lookup" | "find_zone" | "[]")
+                || (matches!(method.as_str(), "lookup" | "fetch" | "find_zone" | "[]")
                     && args.len() == 1
                     && (is_time_zone_class(r) || (method.as_str() == "find_zone" && is_root_time_const(r))))
                 || (method.as_str() == "current_tzinfo"
@@ -742,4 +758,43 @@ fn is_int_value(e: &Expr) -> bool {
         Some(t) => is_int(t),
         None => false,
     }
+}
+
+fn zone_ty() -> Ty {
+    Ty::Class { id: ClassId(Symbol::from("ActiveSupport::TimeZone")), args: vec![].into() }
+}
+
+/// `Time.find_zone("<name>")` (or the `TimeZone.lookup` this pass
+/// grounds it to) with a String literal that Rails' MAPPING names, or the
+/// IANA identifier it maps one to. Only such a lookup that is called on
+/// directly is read as a zone (`fetch`): elsewhere it stays the
+/// zone-or-nil it is in Rails, which answers nil where the host has no
+/// zone file for the name.
+pub(crate) fn literal_zone_lookup(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+        if ((method.as_str() == "find_zone" && is_root_time_const(r))
+            || (method.as_str() == "lookup" && is_time_zone_class(r)))
+            && matches!(args.as_slice(), [name] if matches!(&*name.node,
+                ExprNode::Lit { value: Literal::Str { value } } if rails_zone_name(value))))
+}
+
+/// A name Rails' `ActiveSupport::TimeZone::MAPPING` lists, or the IANA
+/// identifier it maps one to. Read from the runtime's own table
+/// (`ZONE_NAMES` in runtime/ruby/active_support_ext.rb), so the two
+/// cannot drift.
+pub(crate) fn rails_zone_name(name: &str) -> bool {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            let src = include_str!("../../runtime/ruby/active_support_ext.rb");
+            let start = src.find("ZONE_NAMES = {").expect("ZONE_NAMES table");
+            let end = start + src[start..].find("}.freeze").expect("end of ZONE_NAMES");
+            src[start..end]
+                .lines()
+                .filter_map(|line| line.trim().strip_suffix(',').unwrap_or(line.trim()).split_once(" => "))
+                .flat_map(|(k, v)| [k, v])
+                .map(|q| q.trim().trim_matches('"').to_string())
+                .collect()
+        })
+        .contains(name)
 }

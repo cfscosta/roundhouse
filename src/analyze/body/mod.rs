@@ -3265,6 +3265,17 @@ impl<'a> BodyTyper<'a> {
                     Some(r) => Some(self.analyze_receiver(r, ctx)),
                     None => ctx.self_ty.clone(),
                 };
+                // `Time.find_zone("UTC").iso8601(…)`: a lookup by a literal Rails zone name, called on
+                // directly, reads the zone; `lower::time_calendar` makes it raise the NoMethodError
+                // Rails raises where no zone resolves. Elsewhere it stays zone-or-nil.
+                let recv_ty = match recv.as_mut() {
+                    Some(r) if crate::lower::time_calendar::literal_zone_lookup(r) => {
+                        let zone = Ty::Class { id: ClassId(Symbol::from("ActiveSupport::TimeZone")), args: vec![].into() };
+                        r.ty = Some(zone.clone());
+                        Some(zone)
+                    }
+                    _ => recv_ty,
+                };
                 // `t("term.js").to_json`: the Hash a key naming a node of Strings answers, written as JSON, which `lower::i18n_translate` folds to its text.
                 if method.as_str() == "to_json" && args.is_empty() && block.is_none()
                     && let Some(r) = recv.as_mut()

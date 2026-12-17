@@ -2409,6 +2409,14 @@ module ActiveSupport
       end
     end
 
+    # `Time.find_zone("<name>").x`, called on directly (`lower::time_calendar`):
+    # where no zone resolves, Rails calls `x` on nil, which raises NoMethodError.
+    def self.fetch(name)
+      zone = lookup(name)
+      raise NoMethodError, "undefined method for nil: no time zone #{name}" if zone.nil?
+      zone
+    end
+
     # Rails' `zones_map` (`activesupport/lib/active_support/values/time_zone.rb`)
     # builds this by calling `self[name]` per mapped name and keeping only
     # the ones that resolve; `[]` itself rescues `TZInfo::InvalidTimezoneIdentifier`

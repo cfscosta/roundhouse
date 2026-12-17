@@ -2466,17 +2466,6 @@ impl<'a> BodyTyper<'a> {
                 // The compiler interprets every one of these in
                 // `lower::jbuilder_to_library`; the analyzer's answer is
                 // the value Jbuilder itself returns.
-                // `Time.find_zone("UTC")`: a literal Rails zone name always
-                // resolves, as it does in Rails; any other argument stays
-                // the zone-or-nil the registry declares.
-                if !instance_receiver
-                    && id.0.as_str() == "Time"
-                    && method.as_str() == "find_zone"
-                    && matches!(call_args, [name] if matches!(&*name.node,
-                        ExprNode::Lit { value: crate::expr::Literal::Str { value } } if rails_zone_name(value)))
-                {
-                    return Ty::Class { id: ClassId(Symbol::from("ActiveSupport::TimeZone")), args: vec![].into() };
-                }
                 if id.0.as_str() == "BigDecimal" {
                     return bigdecimal_method(method, call_args).unwrap_or_else(unknown);
                 }
@@ -5521,23 +5510,3 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
     })
 }
 
-/// A name Rails' `ActiveSupport::TimeZone::MAPPING` lists, or the IANA
-/// identifier it maps one to: `Time.find_zone` answers a zone for it on
-/// any install. Read from the runtime's own table (`ZONE_NAMES` in
-/// runtime/ruby/active_support_ext.rb), so the two cannot drift.
-fn rails_zone_name(name: &str) -> bool {
-    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
-    NAMES
-        .get_or_init(|| {
-            let src = include_str!("../../../runtime/ruby/active_support_ext.rb");
-            let start = src.find("ZONE_NAMES = {").expect("ZONE_NAMES table");
-            let end = start + src[start..].find("}.freeze").expect("end of ZONE_NAMES");
-            src[start..end]
-                .lines()
-                .filter_map(|line| line.trim().strip_suffix(',').unwrap_or(line.trim()).split_once(" => "))
-                .flat_map(|(k, v)| [k, v])
-                .map(|q| q.trim().trim_matches('"').to_string())
-                .collect()
-        })
-        .contains(name)
-}
