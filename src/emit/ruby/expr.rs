@@ -1382,7 +1382,7 @@ fn coerce_str_key(key: &Expr, indifferent: bool) -> String {
                 Some(Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Nil)
             ) =>
         {
-            emit_expr(key)
+            emit_arg(key)
         }
         _ => format!("ActiveSupport.indifferent_key({})", emit_arg(key)),
     }

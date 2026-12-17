@@ -602,3 +602,156 @@ puts "ALL_2645_REGRESSIONS_OK"
     run.assert_passes();
     assert_eq!(run.stdout, "ALL_2645_REGRESSIONS_OK\n", "stderr:\n{}", run.stderr);
 }
+
+#[test]
+fn coderabbit_pass2_openings_and_params_regressions() {
+    // Build a 14-level cyclic double-call graph (2^14 = 16,384 paths if exponential)
+    // to prove opening analysis bounds traversal per (method, guard) instead of blowing up.
+    let mut cyc_src = String::from("class CycOwner\n");
+    for i in 0..14 {
+        cyc_src.push_str(&format!(
+            "  def self.m{i}(flag)\n    m{n}(flag) if flag\n    m{n}(flag) if flag\n  end\n",
+            n = i + 1
+        ));
+    }
+    cyc_src.push_str("  def self.m14(flag)\n    m0(false) if flag\n    SEED\n  end\n  VALUE = m0(false) || SEED\nend\n");
+
+    let run = emit_and_run::empty_app()
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "app/controllers/pass2_params_controller.rb",
+            r#"class Pass2ParamsController < ApplicationController
+  def index
+    render plain: "ok"
+  end
+
+  def check_fetch
+    render plain: params.fetch((identity "k"), "fallback").to_s
+  end
+
+  def check_unsafe
+    val = params[:item]
+    h = val.to_unsafe_h
+    render plain: h[:a].to_s
+  end
+
+  private
+
+  def identity(s)
+    s
+  end
+end
+"#,
+        )
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/p2\", to: \"pass2_params#index\"\n  get \"/p2_fetch\", to: \"pass2_params#check_fetch\"\n  get \"/p2_unsafe\", to: \"pass2_params#check_unsafe\"\nend\n",
+        )
+        // [32] Method redefinition order across openings
+        .write("app/services/a_mdef_owner.rb", "class MdefOwner\n  def self.mode = 1\nend\n")
+        .write("app/services/mdef_owner.rb", "class MdefOwner\n  def self.mode = 2\nend\n")
+        // [33] Include hook running at load time
+        .write("app/services/a_inc_owner.rb", "class IncOwner\n  SEED = 3\nend\n")
+        .write(
+            "app/services/inc_owner.rb",
+            "class IncOwner\n  module Hook\n    def self.included(base)\n      @seen = SEED\n    end\n    def self.seen = @seen\n  end\n  include Hook\nend\n",
+        )
+        // [34] Nested opening constant read
+        .write("app/services/a_cfg_owner.rb", "class CfgOwner\n  module Config\n    SEED = 3\n  end\nend\n")
+        .write("app/services/cfg_owner.rb", "class CfgOwner\n  module Config\n    VALUE = SEED\n  end\nend\n")
+        // [36] Reconsider canonical opening immediately once prerequisite is placed
+        .write("app/services/a_prio_owner.rb", "class PrioOwner\n  SEED = 1\nend\n")
+        .write("app/services/prio_owner.rb", "class PrioOwner\n  USED = SEED\n  def self.ready = true\nend\n")
+        .write("app/services/zz_prio_owner.rb", "class PrioOwner\n  READY_AT_LOAD = respond_to?(:ready)\nend\n")
+        // [37] Absolute const_defined?("::Integer") does not suppress lexical AbsOwner::Integer
+        .write("app/services/a_abs_owner.rb", "class AbsOwner\n  Integer = 7\nend\n")
+        .write("app/services/abs_owner.rb", "class AbsOwner\n  VALUE = AbsOwner.const_defined?(\"::Integer\") ? Integer : nil\nend\n")
+        // [38] App-defined self.tap without yielded arg runs default reading SEED
+        .write("app/services/a_tap_owner.rb", "class TapOwner\n  SEED = 3\nend\n")
+        .write("app/services/tap_owner.rb", "class TapOwner\n  def self.tap\n    yield\n  end\n  VALUE = tap { |x = SEED| x }\nend\n")
+        // [39] Cyclic branching call graph bounded
+        .write("app/services/a_cyc_owner.rb", "class CycOwner\n  SEED = 5\nend\n")
+        .write("app/services/cyc_owner.rb", &cyc_src)
+        // [40] Two synthetic-span proc defaults do not alias each other
+        .write("app/services/a_proc_owner.rb", "class ProcOwner\n  SEED = 3\nend\n")
+        .write("app/services/proc_owner.rb", "class ProcOwner\n  VALUE = proc { |x = 0| x }.call + proc { |x = SEED| x }.call\nend\n")
+        .run_ruby(
+            r#"
+require_relative "app/controllers/pass2_params_controller"
+
+# [31] Parenthesized scalar-typed key expression in fetch
+c1 = Pass2ParamsController.new
+c1.params = { "k" => "found" }
+c1.check_fetch
+raise "fetch grouping broken: #{c1.response_body.inspect}" unless c1.response_body == "found"
+
+# [41] ParamValue.to_unsafe_h keeps Hash indifferent and raises NoMethodError on Array
+c2 = Pass2ParamsController.new
+c2.params = { "item" => { "a" => "ok" } }
+c2.check_unsafe
+raise "hash to_unsafe_h broken: #{c2.response_body.inspect}" unless c2.response_body == "ok"
+
+arr_raised = false
+begin
+  c3 = Pass2ParamsController.new
+  c3.params = { "item" => ["a", "b"] }
+  c3.check_unsafe
+rescue NoMethodError
+  arr_raised = true
+end
+raise "array to_unsafe_h should raise NoMethodError" unless arr_raised
+
+# [32]-[40] Opening order regressions
+raise "mdef order broken: #{MdefOwner.mode.inspect}" unless MdefOwner.mode == 2
+raise "include hook dep broken: #{IncOwner::Hook.seen.inspect}" unless IncOwner::Hook.seen == 3
+raise "nested config const broken: #{CfgOwner::Config::VALUE.inspect}" unless CfgOwner::Config::VALUE == 3
+raise "canonical priority broken: #{PrioOwner::READY_AT_LOAD.inspect}" unless PrioOwner::READY_AT_LOAD == true
+raise "abs const_defined? broken: #{AbsOwner::VALUE.inspect}" unless AbsOwner::VALUE == 7
+raise "app-defined tap broken: #{TapOwner::VALUE.inspect}" unless TapOwner::VALUE == 3
+raise "cyclic call graph broken: #{CycOwner::VALUE.inspect}" unless CycOwner::VALUE == 5
+raise "distinct proc defaults broken: #{ProcOwner::VALUE.inspect}" unless ProcOwner::VALUE == 3
+
+puts "ALL_2645_PASS2_OK"
+"#,
+        );
+    run.assert_passes();
+    assert_eq!(run.stdout, "ALL_2645_PASS2_OK\n", "stderr:\n{}", run.stderr);
+
+    // [35] Load-time `const_set(:SEED, 3)` provider must precede `VALUE = SEED` reader
+    // (tested directly via `emit_library` since static analysis flags dynamic-only constants).
+    let mut cs_tree = std::collections::HashMap::new();
+    cs_tree.insert(
+        std::path::PathBuf::from("app/services/a_cs_owner.rb"),
+        b"class CsOwner\n  DECLARED = const_set(:SEED, 3)\nend\n".to_vec(),
+    );
+    cs_tree.insert(
+        std::path::PathBuf::from("app/services/cs_owner.rb"),
+        b"class CsOwner\n  VALUE = SEED\nend\n".to_vec(),
+    );
+    let cs_app = roundhouse::ingest::ingest_app_from_tree(cs_tree).expect("ingest cs_owner");
+    let cs_files = roundhouse::emit::ruby::emit_library(&cs_app);
+    let cs_rb = cs_files
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("cs_owner.rb"))
+        .map(|f| f.content.as_str())
+        .expect("cs_owner.rb emitted");
+    let decl_pos = cs_rb.find("const_set").expect("const_set emitted");
+    let val_pos = cs_rb.find("VALUE = SEED").expect("VALUE = SEED emitted");
+    assert!(
+        decl_pos < val_pos,
+        "const_set provider must be emitted ahead of VALUE = SEED reader:\n{cs_rb}"
+    );
+    let out = std::process::Command::new("ruby")
+        .arg("-e")
+        .arg(format!("{cs_rb}\nraise unless CsOwner::VALUE == 3"))
+        .output()
+        .expect("run ruby on cs_owner");
+    assert!(
+        out.status.success(),
+        "cs_owner ruby check failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

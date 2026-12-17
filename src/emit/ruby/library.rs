@@ -386,6 +386,8 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
         let mut method_owners: HashMap<(String, String, MethodReceiver), BTreeSet<usize>> = HashMap::default();
         // Short constant/child names owned by each class in the group for identity resolution.
         let mut known_consts_by_class: HashMap<String, BTreeSet<String>> = HashMap::default();
+        // All openings in the group by class name (for resolving `include` hooks).
+        let mut group_classes: HashMap<String, Vec<&LibraryClass>> = HashMap::default();
         let record_writer = |cls: &str, cname: &str, u: usize, writers: &mut HashMap<(String, String), Vec<usize>>, known: &mut HashMap<String, BTreeSet<String>>| {
             let list = writers.entry((cls.to_string(), cname.to_string())).or_default();
             if list.last().copied() != Some(u) && !list.contains(&u) {
@@ -399,6 +401,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
             let mut kid_has_parent: HashMap<&str, bool> = HashMap::default();
             for &at in slots {
                 let (lc, kids) = &roots[at];
+                group_classes.entry(lc.name.0.as_str().to_string()).or_default().push(*lc);
                 if !lc.is_module {
                     root_is_class = true;
                     if lc.parent.is_some() {
@@ -407,7 +410,14 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                 }
                 for kid in kids {
                     let kname = kid.name.0.as_str();
+                    group_classes.entry(kname.to_string()).or_default().push(*kid);
                     kid_owner.entry(kname).or_insert(unit_idx);
+                    if let Some((parent_cls, child_short)) = kname.rsplit_once("::") {
+                        known_consts_by_class
+                            .entry(parent_cls.to_string())
+                            .or_default()
+                            .insert(child_short.to_string());
+                    }
                     if let Some(short) = kname.strip_prefix(&format!("{name}::")).and_then(|r| r.split("::").next()) {
                         known_consts_by_class.entry(name.to_string()).or_default().insert(short.to_string());
                     }
@@ -453,26 +463,12 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                 }
             }
         }
-        let owner_prefix = format!("{name}::");
-        let const_dep = |path: &[String]| -> Option<usize> {
-            let rooted = path.first().is_some_and(String::is_empty);
-            let trimmed: Vec<&str> = path.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
-            let &first_seg = trimmed.first()?;
-            if !rooted {
-                if let Some(&owner_u) = const_owner.get(first_seg) {
-                    return Some(owner_u);
-                }
-            }
-            let joined = trimmed.join("::");
-            joined.strip_prefix(&owner_prefix).and_then(|rest| {
-                let first = rest.split("::").next()?;
-                const_owner.get(first).copied()
-            })
-        };
+        let _ = &const_owner;
         let mut deps_by_unit: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); units.len()];
         let mut ivar_reads_by_unit: Vec<BTreeSet<(String, Symbol)>> = vec![BTreeSet::new(); units.len()];
         let mut ivar_writes_by_unit: Vec<BTreeSet<(String, Symbol)>> = vec![BTreeSet::new(); units.len()];
         let mut dynamic_const_writes_by_unit: Vec<BTreeSet<(String, String)>> = vec![BTreeSet::new(); units.len()];
+        let mut read_const_paths_by_unit: Vec<BTreeSet<(String, Vec<String>)>> = vec![BTreeSet::new(); units.len()];
 
         // Preserve superclass-defining openings ahead of bare reopens (root and nested classes).
         for (cls_name, &def_unit) in &superclass_definer {
@@ -481,6 +477,15 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                     if reopen_u != def_unit {
                         deps_by_unit[reopen_u].insert(def_unit);
                     }
+                }
+            }
+        }
+        // Preserve original order of units that redefine the same method on the same class/receiver side.
+        for owners in method_owners.values() {
+            let ordered_owners: Vec<usize> = owners.iter().copied().collect();
+            for pair in ordered_owners.windows(2) {
+                if pair[0] != pair[1] {
+                    deps_by_unit[pair[1]].insert(pair[0]);
                 }
             }
         }
@@ -498,21 +503,22 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
             let mut ivar_reads = BTreeSet::new();
             let mut ivar_writes = BTreeSet::new();
             let mut dyn_const_writes = BTreeSet::new();
+            let mut unit_reads: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
             for &at in slots {
                 let (lc, kids) = &roots[at];
-                let mut own_paths = BTreeSet::new();
+                let mut own_scoped_paths: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
                 let mut ctx = OpeningWalkCtx {
                     root_owner: name,
                     owner_name: lc.name.0.as_str().to_string(),
                     unit_classes: &unit_classes,
+                    group_classes: &group_classes,
                     unit_idx,
                     method_owners: &method_owners,
                     known_consts_by_class: &known_consts_by_class,
-                    active_bodies: BTreeSet::new(),
-                    completed_bodies: HashMap::default(),
-                    active_defaults: BTreeSet::new(),
-                    completed_defaults: HashMap::default(),
-                    paths: &mut own_paths,
+                    visited_bodies: HashMap::default(),
+                    active_new_overrides: BTreeSet::new(),
+                    visited_defaults: HashMap::default(),
+                    paths: &mut own_scoped_paths,
                     unit_deps: &mut deps,
                     ivar_reads: &mut ivar_reads,
                     ivar_writes: &mut ivar_writes,
@@ -525,35 +531,41 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                 {
                     walk_opening_load_time_paths(value, MethodReceiver::Class, &empty_guard, None, &mut ctx);
                 }
-                // Account for load-time method-definition callbacks (`singleton_method_added` / `method_added`).
+                // Account for load-time method-definition callbacks (`singleton_method_added` / `method_added`)
+                // and `include` hooks (`included`) that run when this opening executes.
                 walk_method_definition_callbacks(lc, &empty_guard, &mut ctx);
+                walk_include_hooks(lc, &empty_guard, &mut ctx);
                 for class in lc.parent.iter().chain(&lc.includes) {
-                    own_paths.insert(class.0.as_str().split("::").map(str::to_string).collect());
+                    own_scoped_paths.insert((
+                        lc.name.0.as_str().to_string(),
+                        class.0.as_str().split("::").map(str::to_string).collect(),
+                    ));
                 }
-                for req in nested_names_in_paths(lc, &own_paths, &all_kid_names) {
+                let own_raw_paths: BTreeSet<Vec<String>> = own_scoped_paths
+                    .iter()
+                    .filter(|(scope, _)| scope == lc.name.0.as_str())
+                    .map(|(_, p)| p.clone())
+                    .collect();
+                for req in nested_names_in_paths(lc, &own_raw_paths, &all_kid_names) {
                     if let Some(&target) = kid_owner.get(req.as_str()) && target != unit_idx {
                         deps.insert(target);
                     }
                 }
-                for path in &own_paths {
-                    if let Some(target) = const_dep(path) && target != unit_idx {
-                        deps.insert(target);
-                    }
-                }
+                unit_reads.extend(own_scoped_paths);
                 for kid in kids {
-                    let mut kid_paths = BTreeSet::new();
+                    let mut kid_scoped_paths: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
                     let mut kctx = OpeningWalkCtx {
                         root_owner: name,
                         owner_name: kid.name.0.as_str().to_string(),
                         unit_classes: &unit_classes,
+                        group_classes: &group_classes,
                         unit_idx,
                         method_owners: &method_owners,
                         known_consts_by_class: &known_consts_by_class,
-                        active_bodies: BTreeSet::new(),
-                        completed_bodies: HashMap::default(),
-                        active_defaults: BTreeSet::new(),
-                        completed_defaults: HashMap::default(),
-                        paths: &mut kid_paths,
+                        visited_bodies: HashMap::default(),
+                        active_new_overrides: BTreeSet::new(),
+                        visited_defaults: HashMap::default(),
+                        paths: &mut kid_scoped_paths,
                         unit_deps: &mut deps,
                         ivar_reads: &mut ivar_reads,
                         ivar_writes: &mut ivar_writes,
@@ -566,48 +578,111 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                         walk_opening_load_time_paths(value, MethodReceiver::Class, &empty_guard, None, &mut kctx);
                     }
                     walk_method_definition_callbacks(kid, &empty_guard, &mut kctx);
+                    walk_include_hooks(kid, &empty_guard, &mut kctx);
                     for class in kid.parent.iter().chain(&kid.includes) {
-                        kid_paths.insert(class.0.as_str().split("::").map(str::to_string).collect());
+                        kid_scoped_paths.insert((
+                            kid.name.0.as_str().to_string(),
+                            class.0.as_str().split("::").map(str::to_string).collect(),
+                        ));
                     }
-                    for req in nested_names_in_paths(kid, &kid_paths, &all_kid_names) {
+                    let kid_raw_paths: BTreeSet<Vec<String>> = kid_scoped_paths
+                        .iter()
+                        .filter(|(scope, _)| scope == kid.name.0.as_str())
+                        .map(|(_, p)| p.clone())
+                        .collect();
+                    for req in nested_names_in_paths(kid, &kid_raw_paths, &all_kid_names) {
                         if let Some(&target) = kid_owner.get(req.as_str()) && target != unit_idx {
                             deps.insert(target);
                         }
                     }
-                    let kid_local: BTreeSet<&str> = kid.constants.iter().map(|(c, _)| c.as_str()).collect();
-                    for path in &kid_paths {
-                        let rooted = path.first().is_some_and(String::is_empty);
-                        let first_seg = path.iter().find(|s| !s.is_empty()).map(String::as_str);
-                        if !rooted && first_seg.is_some_and(|s| kid_local.contains(s)) {
-                            continue;
-                        }
-                        if let Some(target) = const_dep(path) && target != unit_idx {
-                            deps.insert(target);
-                        }
-                    }
+                    unit_reads.extend(kid_scoped_paths);
                 }
             }
             deps_by_unit[unit_idx] = deps;
             ivar_reads_by_unit[unit_idx] = ivar_reads;
             ivar_writes_by_unit[unit_idx] = ivar_writes;
             dynamic_const_writes_by_unit[unit_idx] = dyn_const_writes;
+            read_const_paths_by_unit[unit_idx] = unit_reads;
         }
         // Merge load-time dynamic constant writes (`Owner::MODE = ...`, `const_set(:MODE, ...)`)
-        // into `const_writers` and preserve original order of writes to the same constant.
+        // into both `const_writers` and `known_consts_by_class` BEFORE resolving reader edges so
+        // readers of load-time `const_set` constants wait for their provider.
         for (unit_idx, writes) in dynamic_const_writes_by_unit.into_iter().enumerate() {
             for (cls, cname) in writes {
-                let list = const_writers.entry((cls, cname)).or_default();
+                let list = const_writers.entry((cls.clone(), cname.clone())).or_default();
                 if !list.contains(&unit_idx) {
                     list.push(unit_idx);
                 }
+                known_consts_by_class.entry(cls).or_default().insert(cname);
             }
         }
-        for writers in const_writers.values_mut() {
+        let mut first_const_provider: HashMap<(String, String), usize> = HashMap::default();
+        for ((cls, cname), writers) in const_writers.iter_mut() {
             writers.sort_unstable();
             writers.dedup();
+            if let Some(&first_u) = writers.first() {
+                first_const_provider.insert((cls.clone(), cname.clone()), first_u);
+            }
             for pair in writers.windows(2) {
                 if pair[0] != pair[1] {
                     deps_by_unit[pair[1]].insert(pair[0]);
+                }
+            }
+        }
+        for (&kname, &owner_u) in &kid_owner {
+            if let Some((parent_cls, child_short)) = kname.rsplit_once("::") {
+                first_const_provider
+                    .entry((parent_cls.to_string(), child_short.to_string()))
+                    .or_insert(owner_u);
+            }
+        }
+        // Resolve every recorded constant read in its lexical scope (root or nested)
+        // against both declarative constants and load-time `const_set` providers.
+        for (unit_idx, scoped_reads) in read_const_paths_by_unit.into_iter().enumerate() {
+            let add_chain = |base_cls: &str, segs: &[&str], deps: &mut BTreeSet<usize>| {
+                let mut cur = base_cls.to_string();
+                for &seg in segs {
+                    if let Some(&target) = first_const_provider.get(&(cur.clone(), seg.to_string()))
+                        && target != unit_idx
+                    {
+                        deps.insert(target);
+                    }
+                    cur.push_str("::");
+                    cur.push_str(seg);
+                }
+            };
+            for (scope, path) in scoped_reads {
+                let rooted = path.first().is_some_and(String::is_empty);
+                let segs: Vec<&str> = path.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+                let Some(&first_seg) = segs.first() else { continue };
+                if rooted {
+                    if first_seg == name && segs.len() > 1 {
+                        add_chain(name, &segs[1..], &mut deps_by_unit[unit_idx]);
+                    }
+                    continue;
+                }
+                let mut cur_scope = scope.as_str();
+                let mut matched_scope = false;
+                loop {
+                    let has_const = known_consts_by_class
+                        .get(cur_scope)
+                        .is_some_and(|cs| cs.contains(first_seg))
+                        || first_const_provider.contains_key(&(cur_scope.to_string(), first_seg.to_string()));
+                    if has_const {
+                        add_chain(cur_scope, &segs, &mut deps_by_unit[unit_idx]);
+                        matched_scope = true;
+                        break;
+                    }
+                    if cur_scope == name {
+                        break;
+                    }
+                    let Some((outer, _)) = cur_scope.rsplit_once("::") else {
+                        break;
+                    };
+                    cur_scope = outer;
+                }
+                if !matched_scope && first_seg == name && segs.len() > 1 {
+                    add_chain(name, &segs[1..], &mut deps_by_unit[unit_idx]);
                 }
             }
         }
@@ -637,29 +712,24 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
     }
 }
 
-/// Topologically order `canonical_order` according to `deps_by_unit`. If the sort
-/// stalls on a cycle (including conservative mutual edges), fall back to the
-/// original unit order `0..units.len()` rather than canonical-first order.
+/// Topologically order `canonical_order` according to `deps_by_unit`, picking
+/// the highest-priority ready unit after every placement so the canonical opening
+/// is reconsidered as soon as its prerequisites are satisfied. If the sort stalls
+/// on a cycle, fall back to the original unit order `0..units.len()`.
 fn order_units_with_fallback(canonical_order: &[usize], deps_by_unit: &[BTreeSet<usize>]) -> Vec<usize> {
     let mut pending: Vec<usize> = canonical_order.to_vec();
     let mut ordered: Vec<usize> = Vec::with_capacity(pending.len());
     let mut placed: BTreeSet<usize> = BTreeSet::new();
     while !pending.is_empty() {
-        let before = pending.len();
-        let mut deferred = Vec::new();
-        for u in pending.drain(..) {
-            let waits_for = deps_by_unit[u].iter().any(|d| *d != u && !placed.contains(d));
-            if waits_for {
-                deferred.push(u);
-            } else {
-                placed.insert(u);
-                ordered.push(u);
-            }
-        }
-        if deferred.len() == before {
+        let next_pos = pending
+            .iter()
+            .position(|&u| !deps_by_unit[u].iter().any(|d| *d != u && !placed.contains(d)));
+        let Some(pos) = next_pos else {
             return (0..deps_by_unit.len()).collect();
-        }
-        pending = deferred;
+        };
+        let u = pending.remove(pos);
+        placed.insert(u);
+        ordered.push(u);
     }
     ordered
 }
@@ -674,14 +744,14 @@ struct OpeningWalkCtx<'a> {
     root_owner: &'a str,
     owner_name: String,
     unit_classes: &'a HashMap<String, Vec<&'a LibraryClass>>,
+    group_classes: &'a HashMap<String, Vec<&'a LibraryClass>>,
     unit_idx: usize,
     method_owners: &'a HashMap<(String, String, MethodReceiver), BTreeSet<usize>>,
     known_consts_by_class: &'a HashMap<String, BTreeSet<String>>,
-    active_bodies: BTreeSet<String>,
-    completed_bodies: HashMap<String, Vec<BTreeSet<ConstIdentity>>>,
-    active_defaults: BTreeSet<(String, usize)>,
-    completed_defaults: HashMap<(String, usize), Vec<BTreeSet<ConstIdentity>>>,
-    paths: &'a mut BTreeSet<Vec<String>>,
+    visited_bodies: HashMap<String, Vec<BTreeSet<ConstIdentity>>>,
+    active_new_overrides: BTreeSet<String>,
+    visited_defaults: HashMap<usize, Vec<BTreeSet<ConstIdentity>>>,
+    paths: &'a mut BTreeSet<(String, Vec<String>)>,
     unit_deps: &'a mut BTreeSet<usize>,
     ivar_reads: &'a mut BTreeSet<(String, Symbol)>,
     ivar_writes: &'a mut BTreeSet<(String, Symbol)>,
@@ -848,6 +918,73 @@ fn walk_method_definition_callbacks(
     }
 }
 
+/// Walk `included` hooks on modules included by `lc` at load time, without
+/// scanning ordinary methods that do not execute during class load.
+fn walk_include_hooks(
+    lc: &LibraryClass,
+    guarded: &BTreeSet<ConstIdentity>,
+    ctx: &mut OpeningWalkCtx<'_>,
+) {
+    let dummy_base = [Expr::new(Span::synthetic(), ExprNode::SelfRef)];
+    for inc in &lc.includes {
+        let raw = inc.0.as_str();
+        let rooted = raw.starts_with("::");
+        let clean = raw.trim_start_matches("::");
+        let mut resolved: Option<String> = None;
+        if !rooted {
+            let mut scope = lc.name.0.as_str();
+            loop {
+                let candidate = format!("{scope}::{clean}");
+                if ctx.group_classes.contains_key(&candidate) {
+                    resolved = Some(candidate);
+                    break;
+                }
+                if scope == ctx.root_owner {
+                    break;
+                }
+                let Some((outer, _)) = scope.rsplit_once("::") else {
+                    break;
+                };
+                scope = outer;
+            }
+        }
+        if resolved.is_none() && ctx.group_classes.contains_key(clean) {
+            resolved = Some(clean.to_string());
+        }
+        let Some(mod_name) = resolved else { continue };
+        if let Some(owners) = ctx.method_owners.get(&(
+            mod_name.clone(),
+            "included".to_string(),
+            MethodReceiver::Class,
+        )) {
+            for &owner_u in owners {
+                if owner_u < ctx.unit_idx {
+                    ctx.unit_deps.insert(owner_u);
+                }
+            }
+        }
+        let defs: Vec<&crate::dialect::MethodDef> = ctx
+            .group_classes
+            .get(&mod_name)
+            .into_iter()
+            .flat_map(|openings| openings.iter())
+            .flat_map(|o| o.methods.iter())
+            .filter(|m| m.name.as_str() == "included" && m.receiver == MethodReceiver::Class)
+            .collect();
+        if !defs.is_empty() {
+            invoke_resolved_methods(
+                &mod_name,
+                "included",
+                MethodReceiver::Class,
+                &defs,
+                &dummy_base,
+                guarded,
+                ctx,
+            );
+        }
+    }
+}
+
 /// Extract the specific constant identity tested by a `defined?(Const)` or
 /// built-in `[Recv.]const_defined?(:Const)` guard, plus polarity (`true` means
 /// the constant is proved present in the `then` branch). Also returns any
@@ -886,6 +1023,9 @@ fn extract_presence_guard<'a>(
             });
             let target = const_name.and_then(|cname| {
                 let parts: Vec<String> = cname.split("::").map(str::to_string).collect();
+                if cname.starts_with("::") {
+                    return ctx.resolve_const_identity(&parts);
+                }
                 match recv.as_ref().map(|r| &*r.node) {
                     None | Some(ExprNode::SelfRef) => ctx.resolve_const_identity(&parts),
                     Some(ExprNode::Const { path }) => {
@@ -947,18 +1087,16 @@ fn body_calls_allocate(expr: &Expr) -> bool {
 }
 
 /// Walk parameter defaults of `method` (or an immediately invoked lambda) that
-/// can actually execute for a call with `args`, memoized by `(method_key, slot)`
-/// and guard context to prevent exponential re-walks.
-/// Returns `true` if any active recursion cycle was encountered.
+/// can actually execute for a call with `args`, memoized per default expression
+/// identity and guard context upon entry so repeated/cyclic traversals stay linear.
 fn walk_unsupplied_param_defaults(
-    method_key: &str,
     params: &[crate::dialect::Param],
     args: &[Expr],
     side: MethodReceiver,
     guarded: &BTreeSet<ConstIdentity>,
     in_new_override: Option<(&str, &[Expr])>,
     ctx: &mut OpeningWalkCtx<'_>,
-) -> bool {
+) {
     let has_splat = args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs));
     let callee_takes_keywords = params.iter().any(|p| p.keyword);
     let mut passed_kw: BTreeSet<&str> = BTreeSet::new();
@@ -1018,8 +1156,7 @@ fn walk_unsupplied_param_defaults(
         .count();
     let supplied_optionals = positional_count.saturating_sub(pre_req + post_req);
     let mut opt_idx = 0usize;
-    let mut hit_active = false;
-    for (param_idx, param) in params.iter().enumerate() {
+    for param in params {
         let walk_slot = if param.keyword {
             !param.rest && !passed_kw.contains(param.name.as_str())
         } else if !param.rest && param.default.is_some() {
@@ -1030,38 +1167,27 @@ fn walk_unsupplied_param_defaults(
             false
         };
         if walk_slot && let Some(default) = &param.default {
-            let key = (method_key.to_string(), param_idx);
+            let key = default as *const Expr as usize;
             if ctx
-                .completed_defaults
+                .visited_defaults
                 .get(&key)
                 .is_some_and(|done| guard_already_covered(done, guarded))
             {
                 continue;
             }
-            if !ctx.active_defaults.insert(key.clone()) {
-                hit_active = true;
-                continue;
-            }
-            let sub_active =
-                walk_opening_load_time_paths(default, side, guarded, in_new_override, ctx);
-            ctx.active_defaults.remove(&key);
-            if sub_active {
-                hit_active = true;
-            } else {
-                record_guard_covered(
-                    ctx.completed_defaults.entry(key).or_default(),
-                    guarded.clone(),
-                );
-            }
+            record_guard_covered(
+                ctx.visited_defaults.entry(key).or_default(),
+                guarded.clone(),
+            );
+            walk_opening_load_time_paths(default, side, guarded, in_new_override, ctx);
         }
     }
-    hit_active
 }
 
-fn lambda_params_as_method_params(
+fn lambda_params_as_method_params<'a>(
     params: &[Symbol],
     rest_param: &Option<Symbol>,
-    extra_params: &[crate::dialect::Param],
+    extra_params: &'a [crate::dialect::Param],
 ) -> Vec<crate::dialect::Param> {
     let mut combined: Vec<crate::dialect::Param> = params
         .iter()
@@ -1087,9 +1213,29 @@ fn lambda_params_as_method_params(
 }
 
 /// Guaranteed positional argument count yielded into an executing block, when known.
-fn guaranteed_block_yield_count(recv: Option<&Expr>, method: &str) -> usize {
+fn guaranteed_block_yield_count(
+    recv: Option<&Expr>,
+    method: &str,
+    ctx: &OpeningWalkCtx<'_>,
+) -> usize {
     if matches!(method, "tap" | "then" | "yield_self") {
-        return 1;
+        let literal_recv = recv.is_some_and(|r| {
+            matches!(
+                &*r.node,
+                ExprNode::Lit { .. }
+                    | ExprNode::Array { .. }
+                    | ExprNode::Hash { .. }
+                    | ExprNode::StringInterp { .. }
+            )
+        });
+        let app_defines_method = ctx
+            .method_owners
+            .keys()
+            .any(|(_, m, _)| m.as_str() == method);
+        if literal_recv || !app_defines_method {
+            return 1;
+        }
+        return 0;
     }
     let Some(r) = recv else {
         return 0;
@@ -1139,6 +1285,60 @@ fn guaranteed_block_yield_count(recv: Option<&Expr>, method: &str) -> usize {
     }
 }
 
+fn invoke_resolved_methods(
+    target_cls: &str,
+    called: &str,
+    on: MethodReceiver,
+    matching: &[&crate::dialect::MethodDef],
+    args: &[Expr],
+    guarded: &BTreeSet<ConstIdentity>,
+    ctx: &mut OpeningWalkCtx<'_>,
+) {
+    let prev_owner = std::mem::replace(&mut ctx.owner_name, target_cls.to_string());
+    let mkey = format!(
+        "{target_cls}{}{called}",
+        if on == MethodReceiver::Class { "." } else { "#" }
+    );
+    let is_new_override = called == "new" && on == MethodReceiver::Class;
+    let new_ctx = is_new_override.then_some((target_cls, args));
+    for def in matching {
+        walk_unsupplied_param_defaults(&def.params, args, on, guarded, new_ctx, ctx);
+    }
+    if is_new_override {
+        if ctx.active_new_overrides.insert(mkey.clone()) {
+            for def in matching {
+                walk_opening_load_time_paths(&def.body, on, guarded, new_ctx, ctx);
+                if body_calls_allocate(&def.body) && !body_reaches_initialize_explicitly(&def.body) {
+                    invoke_class_or_instance_method(
+                        target_cls,
+                        "initialize",
+                        MethodReceiver::Instance,
+                        &[],
+                        guarded,
+                        ctx,
+                    );
+                }
+            }
+            ctx.active_new_overrides.remove(&mkey);
+        }
+    } else if !ctx
+        .visited_bodies
+        .get(&mkey)
+        .is_some_and(|done| guard_already_covered(done, guarded))
+    {
+        // Mark covered on entry so cyclic call graphs are traversed once per
+        // `(definition, guard_context)` rather than exponentially.
+        record_guard_covered(
+            ctx.visited_bodies.entry(mkey).or_default(),
+            guarded.clone(),
+        );
+        for def in matching {
+            walk_opening_load_time_paths(&def.body, on, guarded, None, ctx);
+        }
+    }
+    ctx.owner_name = prev_owner;
+}
+
 fn invoke_class_or_instance_method(
     target_cls: &str,
     called: &str,
@@ -1146,7 +1346,7 @@ fn invoke_class_or_instance_method(
     args: &[Expr],
     guarded: &BTreeSet<ConstIdentity>,
     ctx: &mut OpeningWalkCtx<'_>,
-) -> bool {
+) {
     let local_defs: Vec<&LibraryClass> = ctx
         .unit_classes
         .get(target_cls)
@@ -1167,84 +1367,25 @@ fn invoke_class_or_instance_method(
         {
             ctx.unit_deps.insert(target_unit);
         }
-        return false;
+        return;
     }
-    let prev_owner = std::mem::replace(&mut ctx.owner_name, target_cls.to_string());
-    let mkey = format!(
-        "{target_cls}{}{called}",
-        if on == MethodReceiver::Class { "." } else { "#" }
-    );
-    let mut hit_active = false;
-    let is_new_override = called == "new" && on == MethodReceiver::Class;
-    let new_ctx = is_new_override.then_some((target_cls, args));
-    for def in &matching {
-        hit_active |= walk_unsupplied_param_defaults(
-            &mkey,
-            &def.params,
-            args,
-            on,
-            guarded,
-            new_ctx,
-            ctx,
-        );
-    }
-    let body_covered = !is_new_override
-        && ctx
-            .completed_bodies
-            .get(&mkey)
-            .is_some_and(|done| guard_already_covered(done, guarded));
-    if !body_covered {
-        if ctx.active_bodies.insert(mkey.clone()) {
-            let mut body_active = false;
-            for def in &matching {
-                body_active |=
-                    walk_opening_load_time_paths(&def.body, on, guarded, new_ctx, ctx);
-                if is_new_override
-                    && body_calls_allocate(&def.body)
-                    && !body_reaches_initialize_explicitly(&def.body)
-                {
-                    body_active |= invoke_class_or_instance_method(
-                        target_cls,
-                        "initialize",
-                        MethodReceiver::Instance,
-                        &[],
-                        guarded,
-                        ctx,
-                    );
-                }
-            }
-            ctx.active_bodies.remove(&mkey);
-            if body_active {
-                hit_active = true;
-            } else if !is_new_override {
-                record_guard_covered(
-                    ctx.completed_bodies.entry(mkey).or_default(),
-                    guarded.clone(),
-                );
-            }
-        } else {
-            hit_active = true;
-        }
-    }
-    ctx.owner_name = prev_owner;
-    hit_active
+    invoke_resolved_methods(target_cls, called, on, &matching, args, guarded, ctx);
 }
 
 /// Load-time path walker for cross-file opening dependencies: suppresses only
 /// the specific constant identity proved present by a built-in `defined?` /
 /// `const_defined?` guard, walks only defaults of parameters not supplied by
-/// the call site (memoized by guard context), follows calls into nested classes
-/// and overridden `new` -> `initialize` forwarding sites, and tracks class ivars.
-/// Returns `true` if any active recursion cycle was encountered.
+/// the call site (memoized per default expression identity and guard context),
+/// follows calls into nested classes and overridden `new` -> `initialize`
+/// forwarding sites, and tracks class ivars.
 fn walk_opening_load_time_paths(
     expr: &Expr,
     side: MethodReceiver,
     guarded: &BTreeSet<ConstIdentity>,
     in_new_override: Option<(&str, &[Expr])>,
     ctx: &mut OpeningWalkCtx<'_>,
-) -> bool {
+) {
     if let Some(lambda) = invoked_lambda(expr) {
-        let mut hit_active = false;
         let call_args: &[Expr] = match &*expr.node {
             ExprNode::Send { args, .. } => args.as_slice(),
             _ => &[],
@@ -1257,52 +1398,67 @@ fn walk_opening_load_time_paths(
             ..
         } = &*lambda.node
         {
+            // Keep per-default identity tied to the AST node in `extra_params`
+            // (not cloned copies or synthetic spans) so distinct synthetic
+            // lambdas never alias in `visited_defaults`.
             let combined = lambda_params_as_method_params(params, rest_param, extra_params);
-            let lkey = format!("lambda@{:?}", lambda.span);
-            hit_active |= walk_unsupplied_param_defaults(
-                &lkey,
+            let mut default_ptrs: Vec<Option<usize>> = vec![None; combined.len()];
+            let mut extra_cursor = 0usize;
+            for (ci, cp) in combined.iter().enumerate() {
+                if cp.default.is_some() {
+                    while extra_cursor < extra_params.len() {
+                        let ep = &extra_params[extra_cursor];
+                        extra_cursor += 1;
+                        if let Some(orig_d) = &ep.default
+                            && ep.name == cp.name
+                            && ep.keyword == cp.keyword
+                        {
+                            default_ptrs[ci] = Some(orig_d as *const Expr as usize);
+                            break;
+                        }
+                    }
+                }
+            }
+            walk_unsupplied_lambda_defaults(
                 &combined,
+                &default_ptrs,
                 call_args,
                 side,
                 guarded,
                 in_new_override,
                 ctx,
             );
-            hit_active |=
-                walk_opening_load_time_paths(body, side, guarded, in_new_override, ctx);
+            walk_opening_load_time_paths(body, side, guarded, in_new_override, ctx);
         } else {
-            hit_active |=
-                walk_opening_load_time_paths(lambda, side, guarded, in_new_override, ctx);
+            walk_opening_load_time_paths(lambda, side, guarded, in_new_override, ctx);
         }
         // Also walk the call's arguments (which run before entering the lambda).
         for a in call_args {
-            hit_active |= walk_opening_load_time_paths(a, side, guarded, in_new_override, ctx);
+            walk_opening_load_time_paths(a, side, guarded, in_new_override, ctx);
         }
-        return hit_active;
+        return;
     }
     if let ExprNode::Lambda { .. } | ExprNode::Defined { .. } = &*expr.node {
-        return false;
+        return;
     }
     if let ExprNode::If { cond, then_branch, else_branch } = &*expr.node {
         if let Some((guarded_then, target, evaluated)) = extract_presence_guard(cond, ctx) {
-            let mut hit_active = false;
             for ev in evaluated {
-                hit_active |=
-                    walk_opening_load_time_paths(ev, side, guarded, in_new_override, ctx);
+                walk_opening_load_time_paths(ev, side, guarded, in_new_override, ctx);
             }
             let mut next_guarded = guarded.clone();
             if let Some(ident) = target {
                 next_guarded.insert(ident);
             }
             if guarded_then {
-                hit_active |= walk_opening_load_time_paths(
+                walk_opening_load_time_paths(
                     then_branch,
                     side,
                     &next_guarded,
                     in_new_override,
                     ctx,
                 );
-                hit_active |= walk_opening_load_time_paths(
+                walk_opening_load_time_paths(
                     else_branch,
                     side,
                     guarded,
@@ -1310,14 +1466,14 @@ fn walk_opening_load_time_paths(
                     ctx,
                 );
             } else {
-                hit_active |= walk_opening_load_time_paths(
+                walk_opening_load_time_paths(
                     then_branch,
                     side,
                     guarded,
                     in_new_override,
                     ctx,
                 );
-                hit_active |= walk_opening_load_time_paths(
+                walk_opening_load_time_paths(
                     else_branch,
                     side,
                     &next_guarded,
@@ -1325,17 +1481,39 @@ fn walk_opening_load_time_paths(
                     ctx,
                 );
             }
-            return hit_active;
+            return;
         }
     }
     if side == MethodReceiver::Class {
         let record_lvalue_const = |path: &[Symbol], ctx: &mut OpeningWalkCtx<'_>| {
+            let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
             let trimmed: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
             let Some(&leaf) = trimmed.last() else { return };
             let target_cls = if trimmed.len() == 1 {
                 ctx.owner_name.clone()
             } else {
-                trimmed[..trimmed.len() - 1].join("::")
+                let prefix_joined = trimmed[..trimmed.len() - 1].join("::");
+                if !rooted {
+                    let mut scope = ctx.owner_name.as_str();
+                    let mut found = None;
+                    loop {
+                        let cand = format!("{scope}::{prefix_joined}");
+                        if ctx.group_classes.contains_key(&cand) {
+                            found = Some(cand);
+                            break;
+                        }
+                        if scope == ctx.root_owner {
+                            break;
+                        }
+                        let Some((outer, _)) = scope.rsplit_once("::") else {
+                            break;
+                        };
+                        scope = outer;
+                    }
+                    found.unwrap_or(prefix_joined)
+                } else {
+                    prefix_joined
+                }
             };
             ctx.const_writes.insert((target_cls, leaf.to_string()));
         };
@@ -1388,16 +1566,14 @@ fn walk_opening_load_time_paths(
         }
     }
     if let ExprNode::Super { args } = &*expr.node {
-        let mut hit_active = false;
         if let Some(sargs) = args {
             for a in sargs {
-                hit_active |=
-                    walk_opening_load_time_paths(a, side, guarded, in_new_override, ctx);
+                walk_opening_load_time_paths(a, side, guarded, in_new_override, ctx);
             }
         }
         if let Some((new_cls, outer_args)) = in_new_override {
             let fwd_args = args.as_deref().unwrap_or(outer_args);
-            hit_active |= invoke_class_or_instance_method(
+            invoke_class_or_instance_method(
                 new_cls,
                 "initialize",
                 MethodReceiver::Instance,
@@ -1406,7 +1582,7 @@ fn walk_opening_load_time_paths(
                 ctx,
             );
         }
-        return hit_active;
+        return;
     }
     if let ExprNode::Const { path } = &*expr.node {
         let collected: Vec<String> = path.iter().map(|part| part.as_str().to_string()).collect();
@@ -1414,15 +1590,14 @@ fn walk_opening_load_time_paths(
             .resolve_const_identity(&collected)
             .is_some_and(|id| guarded.contains(&id));
         if !is_guarded {
-            ctx.paths.insert(collected);
+            ctx.paths.insert((ctx.owner_name.clone(), collected));
         }
     }
     if let ExprNode::Send { recv, method, args, block, .. } = &*expr.node {
-        let mut hit_active = false;
         if let Some((new_cls, _)) = in_new_override
             && method.as_str() == "initialize"
         {
-            hit_active |= invoke_class_or_instance_method(
+            invoke_class_or_instance_method(
                 new_cls,
                 "initialize",
                 MethodReceiver::Instance,
@@ -1445,7 +1620,7 @@ fn walk_opening_load_time_paths(
             ));
             if method.as_str() == "new" && call_side == MethodReceiver::Class {
                 if !overridden_new {
-                    hit_active |= invoke_class_or_instance_method(
+                    invoke_class_or_instance_method(
                         &target_cls,
                         "initialize",
                         MethodReceiver::Instance,
@@ -1454,7 +1629,7 @@ fn walk_opening_load_time_paths(
                         ctx,
                     );
                 } else {
-                    hit_active |= invoke_class_or_instance_method(
+                    invoke_class_or_instance_method(
                         &target_cls,
                         "new",
                         MethodReceiver::Class,
@@ -1464,7 +1639,7 @@ fn walk_opening_load_time_paths(
                     );
                 }
             } else {
-                hit_active |= invoke_class_or_instance_method(
+                invoke_class_or_instance_method(
                     &target_cls,
                     method.as_str(),
                     call_side,
@@ -1475,8 +1650,7 @@ fn walk_opening_load_time_paths(
             }
         }
         for value in recv.iter().chain(args) {
-            hit_active |=
-                walk_opening_load_time_paths(value, side, guarded, in_new_override, ctx);
+            walk_opening_load_time_paths(value, side, guarded, in_new_override, ctx);
         }
         let is_proc_const = matches!(
             recv.as_ref().map(|recv| &*recv.node),
@@ -1496,7 +1670,8 @@ fn walk_opening_load_time_paths(
                     body,
                     ..
                 } => {
-                    let yield_count = guaranteed_block_yield_count(recv.as_ref(), method.as_str());
+                    let yield_count =
+                        guaranteed_block_yield_count(recv.as_ref(), method.as_str(), ctx);
                     let supplied_optionals = yield_count.saturating_sub(params.len());
                     let mut opt_idx = 0usize;
                     for p in extra_params {
@@ -1511,7 +1686,7 @@ fn walk_opening_load_time_paths(
                                 false
                             };
                             if walk_default {
-                                hit_active |= walk_opening_load_time_paths(
+                                walk_opening_load_time_paths(
                                     default,
                                     side,
                                     guarded,
@@ -1521,7 +1696,7 @@ fn walk_opening_load_time_paths(
                             }
                         }
                     }
-                    hit_active |= walk_opening_load_time_paths(
+                    walk_opening_load_time_paths(
                         body,
                         side,
                         guarded,
@@ -1530,7 +1705,7 @@ fn walk_opening_load_time_paths(
                     );
                 }
                 _ => {
-                    hit_active |= walk_opening_load_time_paths(
+                    walk_opening_load_time_paths(
                         block,
                         side,
                         guarded,
@@ -1540,13 +1715,106 @@ fn walk_opening_load_time_paths(
                 }
             }
         }
-        return hit_active;
+        return;
     }
-    let mut hit_active = false;
     expr.node.for_each_child(&mut |child| {
-        hit_active |= walk_opening_load_time_paths(child, side, guarded, in_new_override, ctx);
+        walk_opening_load_time_paths(child, side, guarded, in_new_override, ctx);
     });
-    hit_active
+}
+
+fn walk_unsupplied_lambda_defaults(
+    params: &[crate::dialect::Param],
+    default_ptrs: &[Option<usize>],
+    args: &[Expr],
+    side: MethodReceiver,
+    guarded: &BTreeSet<ConstIdentity>,
+    in_new_override: Option<(&str, &[Expr])>,
+    ctx: &mut OpeningWalkCtx<'_>,
+) {
+    let has_splat = args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs));
+    let callee_takes_keywords = params.iter().any(|p| p.keyword);
+    let mut passed_kw: BTreeSet<&str> = BTreeSet::new();
+    let mut positional_count = 0usize;
+    for arg in args {
+        match &*arg.node {
+            ExprNode::Hash { entries, kwargs: true } => {
+                if !callee_takes_keywords {
+                    if !entries.is_empty() {
+                        positional_count += 1;
+                    }
+                } else {
+                    for (k, _) in entries {
+                        if let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node {
+                            passed_kw.insert(value.as_str());
+                        }
+                    }
+                }
+            }
+            ExprNode::KeywordSplat { value } => {
+                if !callee_takes_keywords {
+                    if is_provably_nonempty_hash(value) {
+                        positional_count += 1;
+                    }
+                } else if let ExprNode::Hash { entries, .. } = &*value.node {
+                    for (k, _) in entries {
+                        if let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node {
+                            passed_kw.insert(value.as_str());
+                        }
+                    }
+                }
+            }
+            ExprNode::ForwardKeywords => {}
+            ExprNode::ForwardKeywordsWithPairs { entries } => {
+                if !callee_takes_keywords && !entries.is_empty() {
+                    positional_count += 1;
+                }
+            }
+            _ => positional_count += 1,
+        }
+    }
+    let positional: Vec<(usize, &crate::dialect::Param)> = params
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.keyword)
+        .collect();
+    let first_non_req = positional
+        .iter()
+        .position(|(_, p)| p.rest || p.default.is_some())
+        .unwrap_or(positional.len());
+    let pre_req = first_non_req;
+    let post_req = positional[first_non_req..]
+        .iter()
+        .filter(|(_, p)| !p.rest && p.default.is_none())
+        .count();
+    let supplied_optionals = positional_count.saturating_sub(pre_req + post_req);
+    let mut opt_idx = 0usize;
+    for (param_idx, param) in params.iter().enumerate() {
+        let walk_slot = if param.keyword {
+            !param.rest && !passed_kw.contains(param.name.as_str())
+        } else if !param.rest && param.default.is_some() {
+            let supplied = !has_splat && opt_idx < supplied_optionals;
+            opt_idx += 1;
+            !supplied
+        } else {
+            false
+        };
+        if walk_slot && let Some(default) = &param.default {
+            if let Some(key) = default_ptrs.get(param_idx).copied().flatten() {
+                if ctx
+                    .visited_defaults
+                    .get(&key)
+                    .is_some_and(|done| guard_already_covered(done, guarded))
+                {
+                    continue;
+                }
+                record_guard_covered(
+                    ctx.visited_defaults.entry(key).or_default(),
+                    guarded.clone(),
+                );
+            }
+            walk_opening_load_time_paths(default, side, guarded, in_new_override, ctx);
+        }
+    }
 }
 
 /// The file an opening was read from (`LibraryClass::source_span`).

@@ -608,7 +608,39 @@ fn rewrite(expr: &mut Expr, lists: &HelperLists) {
                 expr.span,
                 ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] },
             );
-            Some(send(expr.span, Some(active_support), "indifferent", vec![r.clone()]))
+            if nested && !is_request_params(r) {
+                // `Roundhouse::ParamValue` can hold an Array or scalar at runtime;
+                // only convert Hashes through `ActiveSupport.indifferent`, leaving
+                // non-Hash receivers to raise `NoMethodError` (or run their own
+                // `to_unsafe_h`) as plain Ruby does.
+                let tmp = Symbol::from("__rh_unsafe_h_recv");
+                let tmp_ref = Expr::new(
+                    expr.span,
+                    ExprNode::Var { id: crate::ident::VarId(0), name: tmp.clone() },
+                );
+                let hash_const = Expr::new(
+                    expr.span,
+                    ExprNode::Const { path: vec![Symbol::from(""), Symbol::from("Hash")] },
+                );
+                let cond = send(expr.span, Some(tmp_ref.clone()), "is_a?", vec![hash_const]);
+                let then_branch = send(expr.span, Some(active_support), "indifferent", vec![tmp_ref.clone()]);
+                let else_branch = send(expr.span, Some(tmp_ref), method.as_str(), vec![]);
+                let body = Expr::new(
+                    expr.span,
+                    ExprNode::If { cond, then_branch, else_branch },
+                );
+                Some(Expr::new(
+                    expr.span,
+                    ExprNode::Let {
+                        id: crate::ident::VarId(0),
+                        name: tmp,
+                        value: r.clone(),
+                        body,
+                    },
+                ))
+            } else {
+                Some(send(expr.span, Some(active_support), "indifferent", vec![r.clone()]))
+            }
         }
         ("permit", keys) if nested && !keys.is_empty() => match filter_names(keys) {
             // The all-Symbol spelling, as main lowers it.
