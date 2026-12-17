@@ -436,9 +436,18 @@ class Base
     Other.new.instance_eval { self.class.setting }
   end
 
+  def probe_default_other
+    Other.new.instance_exec { |x = self.class.setting| x }
+  end
+
   def defined_local
     x = self.class.setting
     defined?(x)
+  end
+
+  def defined_receiver
+    x = self.class.setting
+    defined?(x.tag)
   end
 end
 
@@ -499,21 +508,40 @@ end
         base.content
     );
     assert!(
-        !base.content.contains("instance_of?(::ChildOverride)"),
-        "must not hijack descendant that overrides self.setting:\n{}",
+        base.content.contains("instance_of?(::ChildOverride)")
+            && base.content.contains("::ChildOverride.setting"),
+        "expected ChildOverride branch to dispatch to ::ChildOverride.setting instead of raising:\n{}",
         base.content
     );
     let probe_idx = base.content.find("def probe_other").expect("def probe_other");
+    let probe_default_idx = base
+        .content
+        .find("def probe_default_other")
+        .expect("def probe_default_other");
     let defined_idx = base.content.find("def defined_local").expect("def defined_local");
-    let probe_body = &base.content[probe_idx..defined_idx];
+    let defined_recv_idx = base
+        .content
+        .find("def defined_receiver")
+        .expect("def defined_receiver");
+    let probe_body = &base.content[probe_idx..probe_default_idx];
     assert!(
         !probe_body.contains("::A") && probe_body.contains("self.class.setting"),
         "probe_other must not specialize getter across instance_eval:\n{probe_body}"
     );
-    let defined_body = &base.content[defined_idx..];
+    let probe_default_body = &base.content[probe_default_idx..defined_idx];
+    assert!(
+        !probe_default_body.contains("::A") && probe_default_body.contains("self.class.setting"),
+        "probe_default_other must not specialize getter in instance_exec block default:\n{probe_default_body}"
+    );
+    let defined_body = &base.content[defined_idx..defined_recv_idx];
     assert!(
         defined_body.contains("defined?(x)") && !defined_body.contains("defined?(::A)"),
         "defined_local must keep local operand for defined?(x):\n{defined_body}"
+    );
+    let defined_recv_body = &base.content[defined_recv_idx..];
+    assert!(
+        defined_recv_body.contains("x = ::A") && defined_recv_body.contains("defined?(x.tag)"),
+        "defined_receiver must retain x assignment when defined?(x.tag) reads x:\n{defined_recv_body}"
     );
 }
 
@@ -587,5 +615,75 @@ end
         base.content.contains("self.class.setting"),
         "expected Base#value fallback to preserve self.class.setting when Base defines it:\n{}",
         base.content
+    );
+}
+
+#[test]
+fn class_method_factory_declines_conditional_factory_and_rebound_enclosing_namespace() {
+    let files: Vec<(&str, &str)> = vec![
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get \"/ping\", to: \"pings#show\"\nend\n",
+        ),
+        (
+            "app/services/guarded.rb",
+            r#"
+class CondBase
+  if ENV["ENABLE"]
+    def self.make(val) = Class.new(self) { define_singleton_method(:setting) { val } }
+  end
+end
+
+module Stable
+  module Leaf
+  end
+end
+
+module ReboundHolder
+  module Arg
+  end
+end
+
+class MutBase
+  def self.make(val) = Class.new(self) { define_singleton_method(:setting) { val } }
+end
+
+module Owner
+  CondSub = CondBase.make(::Stable::Leaf)
+  ReboundSub = MutBase.make(::ReboundHolder::Arg)
+end
+
+class Rebinder
+  def self.swap
+    Object.const_set(:ReboundHolder, Stable)
+  end
+end
+"#,
+        ),
+        (
+            "app/controllers/pings_controller.rb",
+            "class PingsController < ApplicationController\n  def show\n    render plain: \"ok\"\n  end\nend\n",
+        ),
+    ];
+
+    let tree: HashMap<PathBuf, Vec<u8>> = files
+        .into_iter()
+        .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+    roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Ruby);
+
+    let materialized_names: Vec<&str> = app
+        .library_classes
+        .iter()
+        .map(|lc| lc.name.0.as_str())
+        .collect();
+    assert!(
+        !materialized_names.contains(&"Owner::CondSub"),
+        "conditionally defined factory must not be materialized: {materialized_names:?}"
+    );
+    assert!(
+        !materialized_names.contains(&"Owner::ReboundSub"),
+        "argument under rebound enclosing namespace must not be materialized: {materialized_names:?}"
     );
 }

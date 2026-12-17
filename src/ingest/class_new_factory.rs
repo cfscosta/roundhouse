@@ -222,9 +222,19 @@ struct FactorySpecialization {
     span: Span,
 }
 
+#[derive(Clone, Debug)]
+enum SpecializedAttrValue {
+    /// Materialized constant value (inherited from a factory-generated getter).
+    Const(Vec<Symbol>),
+    /// Descendant's own class getter (`::ChildOverride.setting`), preserving
+    /// subclass overrides and dynamic hooks instead of falling into the base
+    /// `NotImplementedError` branch.
+    ClassGetter { class_path: Vec<Symbol>, attr: Symbol },
+}
+
 struct BaseSubSpecialization {
     sub_id: ClassId,
-    attr_values: HashMap<Symbol, Vec<Symbol>>,
+    attr_values: HashMap<Symbol, SpecializedAttrValue>,
 }
 
 struct ConstIndex {
@@ -681,7 +691,9 @@ pub(super) fn expand_class_method_factories(
         .flat_map(|(lc_idx, lc)| {
             let counts = &class_method_def_counts;
             lc.methods.iter().filter_map(move |m| {
-                if counts.get(&(lc.name.clone(), m.name.clone())) != Some(&1) {
+                if counts.get(&(lc.name.clone(), m.name.clone())) != Some(&1)
+                    || lc.conditional_definitions.iter().any(|cd| cd.contains(m))
+                {
                     return None;
                 }
                 extract_factory_spec(lc, lc_idx, m, index_ref, resolver)
@@ -873,7 +885,10 @@ pub(super) fn expand_class_method_factories(
                 .attrs
                 .iter()
                 .map(|attr| {
-                    attr_values.insert(attr.clone(), site.arg_path.clone());
+                    attr_values.insert(
+                        attr.clone(),
+                        SpecializedAttrValue::Const(site.arg_path.clone()),
+                    );
                     MethodDef {
                         name: attr.clone(),
                         receiver: MethodReceiver::Class,
@@ -995,12 +1010,12 @@ pub(super) fn expand_class_method_factories(
                 };
 
                 for site in relevant_sites.iter().rev() {
-                    let site_attr_map: HashMap<Symbol, Vec<Symbol>> = used_attrs
+                    let site_attr_map: HashMap<Symbol, SpecializedAttrValue> = used_attrs
                         .iter()
                         .filter_map(|a| {
                             site.attr_values
                                 .get(a)
-                                .map(|path| (a.clone(), path.clone()))
+                                .map(|val| (a.clone(), val.clone()))
                         })
                         .collect();
                     let attr_locals =
@@ -1164,10 +1179,18 @@ fn collect_proven_descendants(
         let Some(site) = mat_ancestor else {
             continue;
         };
-        let mut inherited_attrs: HashMap<Symbol, Vec<Symbol>> = HashMap::default();
-        for (attr, path) in &site.attr_values {
+        let mut inherited_attrs: HashMap<Symbol, SpecializedAttrValue> = HashMap::default();
+        for (attr, val) in &site.attr_values {
             if chain.iter().all(|c| class_preserves_attr(c, attr)) {
-                inherited_attrs.insert(attr.clone(), path.clone());
+                inherited_attrs.insert(attr.clone(), val.clone());
+            } else {
+                inherited_attrs.insert(
+                    attr.clone(),
+                    SpecializedAttrValue::ClassGetter {
+                        class_path: rooted_const_path(&desc_name),
+                        attr: attr.clone(),
+                    },
+                );
             }
         }
         if !inherited_attrs.is_empty() {
@@ -1553,8 +1576,22 @@ fn is_immutable_namespace_binding(qualified: &str, index: &ConstIndex) -> bool {
     if clean.is_empty() {
         return false;
     }
-    let leaf = clean.rsplit("::").next().unwrap_or(clean);
-    !index.assigned_const_paths.contains(clean) && !index.mutated_simple_consts.contains(leaf)
+    // Check every namespace prefix (`Holder`, `Holder::Arg`, ...) and each
+    // simple segment name so rebinding any enclosing namespace (e.g.
+    // `Object.const_set(:Holder, replacement)`) disqualifies the site.
+    let mut prefix = String::new();
+    for seg in clean.split("::").filter(|s| !s.is_empty()) {
+        if !prefix.is_empty() {
+            prefix.push_str("::");
+        }
+        prefix.push_str(seg);
+        if index.assigned_const_paths.contains(&prefix)
+            || index.mutated_simple_consts.contains(seg)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn resolve_arg_const_path(
@@ -1581,18 +1618,11 @@ fn resolve_arg_const_path(
             if written_clean.is_empty() {
                 return None;
             }
-            if let Some(leaf) = written_clean.rsplit("::").next()
-                && index.mutated_simple_consts.contains(leaf)
-            {
+            if !is_immutable_namespace_binding(&written_clean, index) {
                 return None;
             }
             if let Some(written_resolved) = resolve_const_name(owner, path, index)
-                && index.assigned_const_paths.contains(written_resolved.trim_start_matches("::"))
-            {
-                return None;
-            }
-            if path.first().is_some_and(|s| s.as_str().is_empty())
-                && index.assigned_const_paths.contains(&written_clean)
+                && !is_immutable_namespace_binding(&written_resolved, index)
             {
                 return None;
             }
@@ -1694,10 +1724,26 @@ fn is_self_class_attr(e: &Expr, attrs: &[Symbol]) -> Option<Symbol> {
     Some(method.clone())
 }
 
+fn specialized_attr_expr(span: Span, value: &SpecializedAttrValue) -> Expr {
+    match value {
+        SpecializedAttrValue::Const(path) => generated_const(span, path.clone()),
+        SpecializedAttrValue::ClassGetter { class_path, attr } => Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(generated_const(span, class_path.clone())),
+                method: attr.clone(),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        ),
+    }
+}
+
 fn is_self_class_attr_in_map<'a>(
     e: &Expr,
-    attr_map: &'a HashMap<Symbol, Vec<Symbol>>,
-) -> Option<&'a Vec<Symbol>> {
+    attr_map: &'a HashMap<Symbol, SpecializedAttrValue>,
+) -> Option<&'a SpecializedAttrValue> {
     let ExprNode::Send {
         recv: Some(recv),
         method,
@@ -1845,23 +1891,13 @@ fn collect_used_self_class_attrs(root: &Expr, attrs: &[Symbol]) -> Vec<Symbol> {
                     } else {
                         walk(block, attrs, out);
                     }
-                } else if let ExprNode::Lambda { extra_params, .. } = &*block.node {
-                    for p in extra_params {
-                        if let Some(d) = &p.default {
-                            walk(d, attrs, out);
-                        }
-                    }
                 }
                 return;
             }
-            ExprNode::Lambda { extra_params, .. } => {
+            ExprNode::Lambda { .. } => {
                 // Standalone proc/lambda values can be passed to `instance_exec`
-                // on another receiver; only inspect their default expressions.
-                for p in extra_params {
-                    if let Some(d) = &p.default {
-                        walk(d, attrs, out);
-                    }
-                }
+                // on another receiver, where both defaults and body run with
+                // that receiver as `self`.
                 return;
             }
             _ => {}
@@ -2190,7 +2226,7 @@ fn count_reads_and_writes(
 fn collect_dominating_attr_locals(
     root: &Expr,
     method: &MethodDef,
-    attr_map: &HashMap<Symbol, Vec<Symbol>>,
+    attr_map: &HashMap<Symbol, SpecializedAttrValue>,
 ) -> HashMap<Symbol, Vec<Symbol>> {
     let mut param_names = HashSet::default();
     for p in &method.params {
@@ -2226,6 +2262,63 @@ fn collect_dominating_attr_locals(
                         out.insert(name.clone());
                     }
                 }
+                return;
+            }
+            ExprNode::Defined { operand } => {
+                fn collect_vars_in_defined(
+                    e: &Expr,
+                    shadowed: &HashSet<Symbol>,
+                    out: &mut HashSet<Symbol>,
+                ) {
+                    match &*e.node {
+                        ExprNode::Var { name, .. } => {
+                            if !shadowed.contains(name) {
+                                out.insert(name.clone());
+                            }
+                            return;
+                        }
+                        ExprNode::Let { name, value, body, .. } => {
+                            collect_vars_in_defined(value, shadowed, out);
+                            let mut inner = shadowed.clone();
+                            inner.insert(name.clone());
+                            collect_vars_in_defined(body, &inner, out);
+                            return;
+                        }
+                        ExprNode::Lambda {
+                            params,
+                            extra_params,
+                            rest_param,
+                            block_param,
+                            block_locals,
+                            body,
+                            ..
+                        } => {
+                            for p in extra_params {
+                                if let Some(d) = &p.default {
+                                    collect_vars_in_defined(d, shadowed, out);
+                                }
+                            }
+                            let inner = lambda_shadowed(
+                                shadowed,
+                                params,
+                                extra_params,
+                                rest_param,
+                                block_param,
+                                block_locals,
+                            );
+                            collect_vars_in_defined(body, &inner, out);
+                            return;
+                        }
+                        ExprNode::Defined { operand } => {
+                            collect_vars_in_defined(operand, shadowed, out);
+                            return;
+                        }
+                        _ => {}
+                    }
+                    e.node
+                        .for_each_child(&mut |c| collect_vars_in_defined(c, shadowed, out));
+                }
+                collect_vars_in_defined(operand, shadowed, out);
                 return;
             }
             ExprNode::Let { name, value, body, .. } => {
@@ -2274,7 +2367,7 @@ fn collect_dominating_attr_locals(
         defined_locals: &HashSet<Symbol>,
         total_reads: &HashMap<Symbol, usize>,
         total_writes: &HashMap<Symbol, usize>,
-        attr_map: &HashMap<Symbol, Vec<Symbol>>,
+        attr_map: &HashMap<Symbol, SpecializedAttrValue>,
         same_self: bool,
         out: &mut HashMap<Symbol, Vec<Symbol>>,
     ) {
@@ -2293,7 +2386,8 @@ fn collect_dominating_attr_locals(
                         && !param_names.contains(name)
                         && !defined_locals.contains(name)
                         && total_writes.get(name) == Some(&1)
-                        && let Some(replacement) = is_self_class_attr_in_map(value, attr_map)
+                        && let Some(SpecializedAttrValue::Const(replacement)) =
+                            is_self_class_attr_in_map(value, attr_map)
                     {
                         let mut tail_reads = HashMap::default();
                         let mut tail_writes = HashMap::default();
@@ -2378,7 +2472,7 @@ fn collect_dominating_attr_locals(
                                 total_reads,
                                 total_writes,
                                 attr_map,
-                                same_self,
+                                block_same_self,
                                 out,
                             );
                         }
@@ -2461,7 +2555,7 @@ fn collect_dominating_attr_locals(
                             total_reads,
                             total_writes,
                             attr_map,
-                            same_self,
+                            false,
                             out,
                         );
                     }
@@ -2522,7 +2616,7 @@ fn collect_dominating_attr_locals(
 fn substitute_attr_reads(
     e: &mut Expr,
     attr_locals: &HashMap<Symbol, Vec<Symbol>>,
-    attr_map: &HashMap<Symbol, Vec<Symbol>>,
+    attr_map: &HashMap<Symbol, SpecializedAttrValue>,
     shadowed: &HashSet<Symbol>,
     same_self: bool,
 ) {
@@ -2533,7 +2627,7 @@ fn substitute_attr_reads(
         && let Some(replacement) = is_self_class_attr_in_map(e, attr_map)
     {
         let span = e.span;
-        *e = generated_const(span, replacement.clone());
+        *e = specialized_attr_expr(span, replacement);
         return;
     }
     if let ExprNode::Var { name, .. } = &*e.node
@@ -2555,7 +2649,10 @@ fn substitute_attr_reads(
                             target: LValue::Var { name, .. },
                             value,
                         } if attr_locals.contains_key(name) && !shadowed.contains(name) => {
-                            is_self_class_attr_in_map(value, attr_map).cloned()
+                            match is_self_class_attr_in_map(value, attr_map) {
+                                Some(SpecializedAttrValue::Const(path)) => Some(path.clone()),
+                                _ => None,
+                            }
                         }
                         _ => None,
                     }
@@ -2602,7 +2699,7 @@ fn substitute_attr_reads(
             {
                 for p in extra_params.iter_mut() {
                     if let Some(d) = &mut p.default {
-                        substitute_attr_reads(d, attr_locals, attr_map, shadowed, same_self);
+                        substitute_attr_reads(d, attr_locals, attr_map, shadowed, block_same_self);
                     }
                 }
                 let inner = lambda_shadowed(
@@ -2635,7 +2732,7 @@ fn substitute_attr_reads(
         } => {
             for p in extra_params.iter_mut() {
                 if let Some(d) = &mut p.default {
-                    substitute_attr_reads(d, attr_locals, attr_map, shadowed, same_self);
+                    substitute_attr_reads(d, attr_locals, attr_map, shadowed, false);
                 }
             }
             let inner = lambda_shadowed(
