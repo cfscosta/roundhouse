@@ -856,6 +856,7 @@ fn parse_uniqueness_conditions(
                     return true;
                 }
             }
+            ExprNode::Defined { operand } => return unmovable(operand),
             _ => {}
         }
         let mut found = false;

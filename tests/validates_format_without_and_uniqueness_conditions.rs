@@ -16,6 +16,9 @@ const SCHEMA: &str = r#"ActiveRecord::Schema[8.0].define(version: 1) do
     t.string "token"
     t.string "reassigned_key"
     t.string "exec_key"
+    t.string "local_key_a"
+    t.string "local_key_b"
+    t.string "defined_key"
     t.integer "account_id"
     t.datetime "revoked_at"
     t.datetime "archived_at"
@@ -34,6 +37,9 @@ const MODEL: &str = r#"class Item < ApplicationRecord
   validates :slug, uniqueness: { conditions: ->(record) { where(kind: record.kind) } }, allow_nil: true
   validates :reassigned_key, uniqueness: { conditions: ->(r) { r = r.kind; where(kind: r) } }, allow_nil: true
   validates :exec_key, uniqueness: { conditions: ->(r) { where(kind: r.instance_exec { kind }) } }, allow_nil: true
+  validates :local_key_a, uniqueness: { conditions: ->(r) { k ||= r.kind; where(kind: k) } }, allow_nil: true
+  validates :local_key_b, uniqueness: { conditions: ->(r) { k ||= "other"; where(kind: k) } }, allow_nil: true
+  validates :defined_key, uniqueness: { conditions: ->(r) { where(kind: defined?(r.kind) ? "a" : "b") } }, allow_nil: true
   validates :token, uniqueness: { scope: :account_id, conditions: -> { active }, allow_nil: true }
 end
 "#;
@@ -196,6 +202,18 @@ raise "different kind must not collide on instance_exec: #{ex_other.errors.full_
 ex_same = Item.new(label: "ex3", exec_key: "ek", kind: "alpha")
 raise "same kind must collide on instance_exec" if ex_same.valid?
 
+# 8. Separate conditions must isolate local variable scopes (`k ||= r.kind` vs `k ||= "other"`).
+Item.create!(label: "lk1", local_key_b: "lk", kind: "other")
+lk_probe = Item.new(label: "lk2", local_key_a: "fresh_a", local_key_b: "lk", kind: "alpha")
+raise "second condition must keep its own k='other' and catch duplicate" if lk_probe.valid?
+raise "expected taken error on :local_key_b, got #{lk_probe.errors.to_hash}" if lk_probe.errors[:local_key_b].empty?
+
+# 9. `defined?(r.kind)` inside conditions lambda must see the renamed parameter.
+Item.create!(label: "df1", defined_key: "dk", kind: "a")
+df_dup = Item.new(label: "df2", defined_key: "dk", kind: "z")
+raise "defined?(r.kind) must pick 'a' and catch duplicate" if df_dup.valid?
+raise "expected taken error on :defined_key, got #{df_dup.errors.to_hash}" if df_dup.errors[:defined_key].empty?
+
 puts "OK"
 "#;
 
@@ -219,7 +237,7 @@ fn strict_target_uniqueness_conditions_gap_identifies_conditions_and_roda_uses_b
     tree.insert(
         PathBuf::from("app/models/item.rb"),
         r#"class Item < ApplicationRecord
-  validates :code, format: { without: /[[:space:]]/, allow_blank: true }
+  validates :code, format: { without: /[[:space:]]/, allow_blank: true, message: "bad %% sign" }
   validates :name, uniqueness: { conditions: -> { where(archived_at: nil) } }
 end
 "#
@@ -250,7 +268,11 @@ end
         .map(|f| f.content.as_str())
         .expect("expected emitted roda item.rb");
     assert!(
-        item_rb.contains("!blank_object?(__val)"),
-        "expected Roda without + allow_blank to use blank_object?, got:\n{item_rb}"
+        item_rb.contains("!db.send(:blank_object?, __val)"),
+        "expected Roda without + allow_blank to call db.send(:blank_object?, __val), got:\n{item_rb}"
+    );
+    assert!(
+        item_rb.contains("\"bad % sign\"") && !item_rb.contains("\"bad %% sign\""),
+        "expected Roda without message to normalize %% to %, got:\n{item_rb}"
     );
 }
