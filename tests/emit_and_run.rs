@@ -24207,6 +24207,9 @@ gem_reader!(a_gems_declaration_the_body_contradicts_is_not_trusted, memoized_rea
 /// instance declaration at all, whichever type the table holds. The app's `sig/`, and the gem's.
 gem_reader!(a_name_declared_on_both_sides_is_not_an_instance_declaration, memoized_reader::BOTH_SIDES_DECLARED);
 gem_reader!(a_gems_name_declared_on_both_sides_is_not_an_instance_declaration, memoized_reader::SHIPPED_SIG_BOTH_SIDES);
+/// A gem's shipped sig is a default: an app's own Sorbet `sig` on a reader it redefines outranks it, as the app's
+/// `sig/` and a façade contract do.
+gem_reader!(an_app_sorbet_sig_outranks_a_gems_shipped_sig, memoized_reader::SHIPPED_SIG_APP_SORBET);
 
 #[test]
 #[ignore = "requires the Spinel toolchain"]

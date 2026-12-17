@@ -3626,9 +3626,6 @@ end
         }
     }
 
-    // The `sig/**/*.rbs` a gem compiled from source ships, under what the app declares itself.
-    read_source_gem_sigs(vfs, dir, auto_source_gems, &mut app);
-
     // Façade typing contracts, merged the same way an app's own `sig/`
     // sidecars are. A façade's `.rbs` is written to describe the REAL
     // shapes consumers chain on, and until now it was applied only at
@@ -3691,6 +3688,10 @@ end
             }
         }
     }
+
+    // The `sig/**/*.rbs` a gem compiled from source ships: a default, under everything the app declares itself (its
+    // `sig/`, the façade contracts, its own `sig` blocks), so it is read last and only fills what is still vacant.
+    read_source_gem_sigs(vfs, dir, &mut app);
 
     // The boot sources were observed before the folds; observing them
     // again would count each of their writes twice.
@@ -4480,15 +4481,16 @@ fn collect_binary_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
 ///
 /// A source gem's classes are compiled with the app and typed as its own are, so its RBS says what its methods answer
 /// where its bodies cannot (a memoized reader, `@v ||= …`, which anything in the program may set). What the app
-/// declares itself wins: a method the app's `sig/` already declares keeps that, and the gem's earlier name wins over a
-/// later one. A gem's RBS the parser cannot read is skipped whole, which only leaves its methods undeclared. Only a
+/// declares itself wins: a method the app's `sig/`, a façade contract or an app `sig` block already declares keeps that
+/// (this is read after all three), and the gem's earlier name wins over a later one. A gem's RBS the parser cannot read is skipped whole, which only leaves its methods undeclared. Only a
 /// gem compiled from source is read: for one that is not, its RBS would describe a class the app does not compile.
-fn read_source_gem_sigs<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[String], app: &mut App) {
+fn read_source_gem_sigs<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
     /// Not an unbounded walk: a gem's `sig/` is small, and a link loop would not end.
     const LIMIT: usize = 512;
     let Some(lock) = app.gem_lock.clone() else { return };
     let roots = crate::i18n::gems::gem_roots(vfs, dir);
-    let mut names: Vec<&String> = lock.source.iter().chain(auto_source_gems.iter()).collect();
+    // `lock.source` holds the gems that resolved: an automatic candidate that failed to resolve is not compiled.
+    let mut names: Vec<&String> = lock.source.iter().collect();
     names.sort();
     names.dedup();
     for name in names {

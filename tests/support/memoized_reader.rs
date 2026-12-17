@@ -36,6 +36,9 @@ pub const SHIPPED_SIG_CONTRADICTED: &str = "shipped_sig_contradicted";
 /// The app declares the presenter's instance `h` one thing and its class-side `h` a view context (the table keeps one
 /// type for the name), and the instance `h` defines itself as an app object the analyzer cannot type.
 pub const BOTH_SIDES_DECLARED: &str = "both_sides_declared";
+/// The gem ships `h` as a view context, and the app annotates its own redefinition of the gem's `h` with a Sorbet `sig`
+/// for another class: the app's word outranks the gem's, whichever the table is filled from first.
+pub const SHIPPED_SIG_APP_SORBET: &str = "shipped_sig_app_sorbet";
 /// The same, shipped by the gem.
 pub const SHIPPED_SIG_BOTH_SIDES: &str = "shipped_sig_both_sides";
 /// The same, the class-side declaration shipped by the gem.
@@ -76,8 +79,13 @@ fn source_gem(variant: &str) -> bool {
             | SHIPPED_SIG_SINGLETON
             | SHIPPED_SIG_CONTRADICTED
             | SHIPPED_SIG_BOTH_SIDES
+            | SHIPPED_SIG_APP_SORBET
     )
 }
+
+/// The app's reopening of the gem's base: its own `h`, annotated for sorbet-runtime (`sig` is a no-op here) as an app
+/// class, and answering one through a body the analyzer cannot type.
+const APP_SORBET_H: &str = "module LulalalaPresenter\n  class Base\n    def self.sig(*); end\n\n    sig { returns(Linker2) }\n    def h\n      Object.const_get(ENV.fetch(\"LINKER_CLASS\", \"Linker2\")).new\n    end\n  end\nend\n";
 
 /// The `sig/` the gem itself ships, if it does.
 fn shipped_sig(variant: &str) -> Option<String> {
@@ -87,6 +95,7 @@ fn shipped_sig(variant: &str) -> Option<String> {
         SHIPPED_SIG_SINGLETON => Some(sig("LulalalaPresenter", "ActionView::Base") + CLASS_SIDE_H),
         SHIPPED_SIG_CONTRADICTED => Some(sig("LulalalaPresenter", "ActionView::Base") + OWN_H),
         SHIPPED_SIG_BOTH_SIDES => Some(sig("LulalalaPresenter", "ActionView::Base") + BOTH_SIDES_H),
+        SHIPPED_SIG_APP_SORBET => Some(sig("LulalalaPresenter", "ActionView::Base")),
         _ => None,
     }
 }
@@ -159,6 +168,7 @@ pub fn app(variant: &str) -> emit_and_run::Overlay {
         Some(rbs) => overlay.write(&format!("{GEM}/sig/lulalala_presenter.rbs"), &rbs),
         None => overlay,
     };
+    let overlay = if variant == SHIPPED_SIG_APP_SORBET { overlay.write("lib/presenter_sorbet.rb", APP_SORBET_H) } else { overlay };
     overlay
         .write("lib/user_presenter.rb", &presenter(variant))
         .write("app/controllers/gem_probes_controller.rb", "class GemProbesController < ApplicationController\n  def show\n    @article = Article.new\n  end\nend\n")
@@ -183,7 +193,8 @@ pub fn expectations(variant: &str) -> (Vec<&'static str>, Vec<&'static str>) {
         | DECLARED_CONTRADICTED
         | SHIPPED_SIG_CONTRADICTED
         | BOTH_SIDES_DECLARED
-        | SHIPPED_SIG_BOTH_SIDES => (vec!["g1:&lt;m&gt;"], vec!["g1:<m>", "g1:<a"]),
+        | SHIPPED_SIG_BOTH_SIDES
+        | SHIPPED_SIG_APP_SORBET => (vec!["g1:&lt;m&gt;"], vec!["g1:<m>", "g1:<a"]),
         other => panic!("unknown variant {other}"),
     }
 }

@@ -152,11 +152,14 @@ same table:
   subclass. Declare a namespaced class with nested `module` blocks —
   a declaration written `class A::B` is currently keyed as `B`.
   A gem compiled from source (`source_gems`) is read the same way: the
-  `sig/**/*.rbs` in its own install directory is merged under the app's, so the
-  app's declaration of a method wins over the gem's. A gem's file the reader
+  `sig/**/*.rbs` in its own install directory is a default, read after
+  everything the app declares itself (its `sig/`, façade contracts and `sig`
+  blocks), so the app's declaration of a method wins over the gem's. A gem's
+  file the reader
   cannot parse (an overload, a type alias, an interface type) is skipped
   whole, which leaves its methods undeclared and nothing else. A gem that is
-  not compiled from source is not read this way.
+  not compiled from source, or that could not be (an automatic candidate whose
+  files do not resolve), is not read this way.
   A presenter's view-context reader written as a memo (`@v ||= …`) proves
   nothing by its body, since anything in the program may set `@v`: declare it
   `-> ActionView::Base` (the reader and each alias of it), in the app's `sig/`
