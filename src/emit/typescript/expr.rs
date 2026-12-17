@@ -441,7 +441,7 @@ pub(crate) fn array_method_handled(method: &str, argc: usize, block: Option<&Exp
         "collect" | "flat_map" | "select" | "filter" | "find_all" | "reject" | "detect" | "each_with_index"
         | "all?" => lambda,
         "any?" | "none?" => lambda || (argc == 0 && never_falsy),
-        "sum" => argc == 0 || lambda,
+        "sum" => argc == 0 || (block.is_some_and(is_block) && (argc == 1 || argc == 2)),
         "inject" | "reduce" => block.is_some_and(is_block) && (argc == 1 || argc == 2),
         "count" | "index" | "find_index" => {
             argc == 0 && method == "count" || (argc == 1 && (block.is_none() || lambda))
@@ -3408,7 +3408,16 @@ fn js_send_inner(
                 "sum" if args.len() == 2 && is_block(&args[1]) => {
                     let init = js_expr(&args[0]);
                     let f = js_expr(&args[1]);
-                    return with_array(span, r, |a| array_sum(Js::method_call(Span::synthetic(), a, "map", vec![f]), init));
+                    let body = array_sum(
+                        Js::method_call(Span::synthetic(), synth_ident("__a"), "map", vec![f]),
+                        synth_ident("__init"),
+                    );
+                    let arrow = Js::synth(JsExpr::Arrow {
+                        params: vec![js_param("__a"), js_param("__init")],
+                        body: ArrowBody::Expr(body),
+                        is_async: false,
+                    });
+                    return Js::call(span, arrow, vec![js_expr(r), init]);
                 }
                 "select" | "filter" | "find_all" if args.len() == 1 && is_block(&args[0]) => {
                     return Js::method_call(span, js_expr(r), "filter", vec![js_expr(&args[0])]);

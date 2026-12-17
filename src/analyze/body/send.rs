@@ -488,10 +488,11 @@ impl<'a> BodyTyper<'a> {
 
     /// Mirrors `ActiveRecord::Relation#schema_group_column`: strips an optional
     /// table prefix (bare or double-quoted) and optional double quotes around
-    /// the column name, keeping only plain SQL identifiers so arbitrary SQL
-    /// expressions stay `Float`.
+    /// the column name, keeping only valid SQL identifiers so arbitrary SQL
+    /// expressions stay `Float`. Uses Ruby `String#strip` ASCII whitespace rules
+    /// so non-ASCII spaces like U+00A0 stay part of the identifier key.
     fn normalize_sum_column(raw: &str, table: Option<&str>) -> Option<Symbol> {
-        let expr = raw.trim();
+        let expr = raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C' | '\0'));
         let stripped = if let Some(table) = table {
             let quoted_table = format!("\"{}\"", table.replace('"', "\"\""));
             expr.strip_prefix(&format!("{table}."))
@@ -507,12 +508,28 @@ impl<'a> BodyTyper<'a> {
             }
             inner.replace("\"\"", "\"")
         } else {
+            if !Self::is_unquoted_sql_identifier(stripped) {
+                return None;
+            }
             stripped.to_string()
         };
         if unquoted.is_empty() {
             return None;
         }
         Some(Symbol::from(unquoted.as_str()))
+    }
+
+    fn is_unquoted_sql_identifier(name: &str) -> bool {
+        let bytes = name.as_bytes();
+        if bytes.is_empty() {
+            return false;
+        }
+        bytes.iter().enumerate().all(|(i, &b)| {
+            b.is_ascii_alphabetic()
+                || b == b'_'
+                || b >= 0x80
+                || (i > 0 && (b.is_ascii_digit() || b == b'$'))
+        })
     }
 
     fn numeric_sum_ty(field_ty: &Ty) -> Option<Ty> {

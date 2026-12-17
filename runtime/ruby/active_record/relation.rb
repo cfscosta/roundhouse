@@ -3130,12 +3130,29 @@ module ActiveRecord
         inner = column[1...-1]
         return nil if inner.nil? || inner.gsub("\"\"", "").include?("\"")
         column = inner.gsub("\"\"", "\"")
+      else
+        return nil unless unquoted_sql_identifier?(column)
       end
       return nil if column.empty?
       candidate = column.to_sym
       @model.schema_columns.include?(candidate) ? candidate : nil
     end
     private :schema_group_column
+
+    def unquoted_sql_identifier?(name)
+      len = name.bytesize
+      return false if len == 0
+      i = 0
+      while i < len
+        b = name.getbyte(i)
+        valid = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128 ||
+                (i > 0 && ((b >= 48 && b <= 57) || b == 36))
+        return false unless valid
+        i += 1
+      end
+      true
+    end
+    private :unquoted_sql_identifier?
 
     # Raw aggregate rows need the same schema-selected conversions as
     # hydrated model fields; otherwise SQLite returns temporal values as text.
