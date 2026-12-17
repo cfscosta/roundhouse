@@ -314,7 +314,10 @@ fn is_empty_branch(e: &Expr) -> bool {
 fn contains_assign(e: &Expr) -> bool {
     if matches!(
         &*e.node,
-        ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. }
+        ExprNode::Assign { .. }
+            | ExprNode::OpAssign { .. }
+            | ExprNode::MultiAssign { .. }
+            | ExprNode::Let { .. }
     ) {
         return true;
     }
@@ -527,7 +530,11 @@ fn emit_node(n: &ExprNode) -> String {
             // `x ||= (y if c)`, every form below: bare, the modifier
             // guards the assignment.
             let rhs = emit_expr(value);
-            let rhs = if assigns_as_modifier_if(value) { format!("({rhs})") } else { rhs };
+            let rhs = if is_multi_seq(value) || assigns_as_modifier_if(value) {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
             // `ENV[k] ||= v`: spinel models ENV only as a call receiver,
             // and an op-assign target reads it as a value. Expand to the
             // read-then-write Ruby defines it as.
@@ -635,7 +642,13 @@ fn emit_node(n: &ExprNode) -> String {
         ExprNode::KeywordSplat { value } => format!("**{}", paren_multiline(emit_arg(value))),
         ExprNode::MultiAssign { targets, value } => {
             let lhs: Vec<String> = targets.iter().map(emit_lvalue).collect();
-            format!("{} = {}", lhs.join(", "), emit_expr(value))
+            let rhs = emit_expr(value);
+            let rhs = if is_multi_seq(value) || assigns_as_modifier_if(value) {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
+            format!("{} = {}", lhs.join(", "), rhs)
         }
         ExprNode::While { cond, body, until_form } => {
             let kw = if *until_form { "until" } else { "while" };
@@ -935,7 +948,12 @@ fn emit_bool_op_operand(
         // as `a && (user = (find && user.active?))` — evaluating
         // `user.active?` before `user` is bound (nil crash), then
         // binding `user` to a boolean.
-        ExprNode::Assign { .. } | ExprNode::OpAssign { .. } => {
+        ExprNode::Assign { .. }
+        | ExprNode::OpAssign { .. }
+        | ExprNode::Let { .. } => {
+            return format!("({s})");
+        }
+        ExprNode::Seq { exprs } if exprs.len() > 1 => {
             return format!("({s})");
         }
         // A command (`raise E`, `puts a, b`) or a method assignment
@@ -1260,6 +1278,7 @@ fn assigns_as_modifier_if(e: &Expr) -> bool {
 /// `(a\nb)` as one grouped expression answering `b`.
 fn is_multi_seq(e: &Expr) -> bool {
     matches!(&*e.node, ExprNode::Seq { exprs } if exprs.len() > 1)
+        || matches!(&*e.node, ExprNode::Let { .. })
 }
 
 fn recv_needs_parens(r: &Expr) -> bool {
@@ -1269,6 +1288,7 @@ fn recv_needs_parens(r: &Expr) -> bool {
     }
     match &*r.node {
         ExprNode::Seq { exprs } if exprs.len() > 1 => true,
+        ExprNode::Let { .. } => true,
         ExprNode::BoolOp { .. } | ExprNode::Range { .. } | ExprNode::RescueModifier { .. } => true,
         // `raise E.new(m).f` raises `E.new(m).f`: the call would bind inside the raise's argument.
         ExprNode::Raise { .. } | ExprNode::Return { .. } => true,
