@@ -680,6 +680,17 @@ class BaseTest < Minitest::Test
     assert_equal 7, ActiveRecord::Relation.new(Item).sum_integer(:title)
   end
 
+  # The window stays on the aggregate, as Rails writes it: `LIMIT 0`, or
+  # an OFFSET past the one row, sums nothing; a LIMIT of one or more
+  # still sums every row.
+  def test_sum_keeps_the_relations_window
+    ["2", "3"].each { |t| it = Item.new; it.title = t; it.save() }
+    assert_equal 0, ActiveRecord::Relation.new(Item).limit(0).sum_integer(:title)
+    assert_equal 0, ActiveRecord::Relation.new(Item).offset(1).sum_integer(:title)
+    assert_equal 5, ActiveRecord::Relation.new(Item).limit(1).sum_integer(:title)
+    assert_equal 0.0, ActiveRecord::Relation.new(Item).limit(0).sum(:title)
+  end
+
   # An ordered column is qualified by the table only when the FROM
   # source is that table: a subquery source has only its own alias.
   def test_order_hash_over_a_subquery_source_is_not_qualified

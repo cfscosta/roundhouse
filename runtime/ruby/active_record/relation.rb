@@ -3058,6 +3058,10 @@ module ActiveRecord
       joins = rendered_joins
       sql = "#{sql} #{joins.join(" ")}" if joins.length > 0
       sql = "#{sql} WHERE #{@wheres.join(" AND ")}" if @wheres.length > 0
+      # Rails keeps the window on the aggregate (its ORDER BY it drops):
+      # `LIMIT 0`, or an OFFSET past the one row, reads no row, which sums to 0.
+      sql = "#{sql} LIMIT #{@limit.nil? ? 9223372036854775807 : @limit}" unless @limit.nil? && @offset.nil?
+      sql = "#{sql} OFFSET #{@offset}" unless @offset.nil?
       sql
     end
     private :sum_sql
