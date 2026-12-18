@@ -2117,6 +2117,132 @@ fn inject_array_column_require(files: &mut [(String, String)], app: &App) -> Res
     Ok(())
 }
 
+fn app_uses_active_record_encryption(app: &App) -> bool {
+    if app.models.iter().any(|m| !crate::lower::encrypts::encrypts_decls(m).is_empty()) {
+        return true;
+    }
+    fn mentions_ar_encryption(expr: &crate::expr::Expr) -> bool {
+        if let crate::expr::ExprNode::Const { path } = &*expr.node {
+            let parts: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+            if parts.starts_with(&["ActiveRecord", "Encryption"]) {
+                return true;
+            }
+        }
+        if let crate::expr::ExprNode::Defined { operand } = &*expr.node
+            && mentions_ar_encryption(operand)
+        {
+            return true;
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |c| {
+            if !found && mentions_ar_encryption(c) {
+                found = true;
+            }
+        });
+        found
+    }
+    fn method_mentions(m: &crate::dialect::MethodDef) -> bool {
+        mentions_ar_encryption(&m.body)
+            || m.params.iter().filter_map(|p| p.default.as_ref()).any(mentions_ar_encryption)
+    }
+    fn class_mentions(lc: &crate::dialect::LibraryClass) -> bool {
+        lc.methods.iter().any(method_mentions)
+            || lc.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
+            || lc.unknown_calls.iter().any(mentions_ar_encryption)
+    }
+    if app.boot_program.iter().any(mentions_ar_encryption) {
+        return true;
+    }
+    let mut found = false;
+    crate::lower::for_each_hook_body_ref(app, &mut |e| {
+        if !found && mentions_ar_encryption(e) {
+            found = true;
+        }
+    });
+    if found {
+        return true;
+    }
+    for view in &app.views {
+        if mentions_ar_encryption(&view.body)
+            || view.strict_locals.iter().flatten().filter_map(|p| p.default.as_ref()).any(mentions_ar_encryption)
+        {
+            return true;
+        }
+    }
+    for model in &app.models {
+        for item in &model.body {
+            if let crate::dialect::ModelBodyItem::Method { method, .. } = item
+                && method_mentions(method)
+            {
+                return true;
+            }
+        }
+    }
+    if app.library_classes.iter().chain(app.rails_application.iter()).any(class_mentions) {
+        return true;
+    }
+    for controller in &app.controllers {
+        for item in &controller.body {
+            if let crate::dialect::ControllerBodyItem::Action { action, .. } = item
+                && action.kw_params.iter().filter_map(|(_, e)| e.as_ref()).any(mentions_ar_encryption)
+            {
+                return true;
+            }
+        }
+    }
+    for tm in &app.test_modules {
+        if tm.setup.as_ref().is_some_and(mentions_ar_encryption)
+            || tm.tests.iter().any(|t| mentions_ar_encryption(&t.body))
+            || tm.helpers.iter().any(method_mentions)
+            || tm.inner_classes.iter().any(class_mentions)
+            || tm.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
+        {
+            return true;
+        }
+    }
+    for fixture in &app.fixtures {
+        if fixture.preamble.iter().any(mentions_ar_encryption)
+            || fixture.records.values().flat_map(|r| r.values()).any(|value| {
+                matches!(value, crate::dialect::FixtureValue::Ruby(e) if mentions_ar_encryption(e))
+            })
+        {
+            return true;
+        }
+    }
+    if app.routes.direct_helpers.iter().any(|h| mentions_ar_encryption(&h.body)) {
+        return true;
+    }
+    for function in &app.sql_functions {
+        let hit = match &function.kind {
+            crate::app::SqlFunctionKind::Scalar { method } => method_mentions(method),
+            crate::app::SqlFunctionKind::Aggregate { step, finalize } => method_mentions(step) || method_mentions(finalize),
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// `boot.rb` requires `runtime/active_record_encryption` after the JSON-column
+/// seam, only for an app that declares `encrypts` or configures
+/// `ActiveRecord::Encryption` at boot. Both Spinel and the ruby overlay call this.
+fn inject_active_record_encryption_require(files: &mut [(String, String)], app: &App) -> Result<(), String> {
+    if !app_uses_active_record_encryption(app) {
+        return Ok(());
+    }
+    let anchor = "require_relative \"runtime/json_column\"\n";
+    let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
+        return Err("boot.rb missing for the active_record_encryption require".into());
+    };
+    if boot.contains("require_relative \"runtime/active_record_encryption\"") {
+        return Ok(());
+    }
+    let at = boot.find(anchor).ok_or("boot.rb missing the json_column require (active_record_encryption anchor)")?;
+    boot.insert_str(at + anchor.len(), "require_relative \"runtime/active_record_encryption\"\n");
+    Ok(())
+}
+
 fn inject_cruby_date_calendar_boot_requires(
     files: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
@@ -6106,6 +6232,12 @@ fn ruby_family_runtime_files(
         if path == "runtime/net_http.rb" {
             *content = NET_HTTP_STDLIB.to_string();
         }
+        if path == "runtime/openssl_spinel.rb" {
+            *content = "# Ruby's own openssl — see `project::ruby_runtime_files`.\n\
+                        # The reopen at runtime/spinel/openssl_spinel.rb exists for spinel.\n\
+                        require \"openssl\"\n"
+                .to_string();
+        }
         // `WebPush`: the gem itself. The spinel file ports the gem's
         // delivery over spinel's openssl package, whose byte-level key
         // API CRuby's openssl does not spell; here the façade file
@@ -6281,9 +6413,36 @@ fn ruby_family_runtime_files(
     // with no jars).
     // A demand-gated require (`gems::DEMAND_REQUIRES`) whose constant no
     // app body names stays out of the list.
+    fn expr_names_const(e: &crate::expr::Expr, konst: &str) -> bool {
+        if let crate::expr::ExprNode::Const { path } = &*e.node {
+            let root = match path.as_slice() {
+                [first, second, ..] if first.as_str().is_empty() => Some(second.as_str()),
+                [first, ..] => Some(first.as_str()),
+                [] => None,
+            };
+            if root == Some(konst) {
+                return true;
+            }
+        }
+        let mut hit = false;
+        e.node.for_each_child(&mut |child| {
+            if !hit && expr_names_const(child, konst) {
+                hit = true;
+            }
+        });
+        hit
+    }
     let undemanded: Vec<&str> = DEMAND_REQUIRES
         .iter()
-        .filter(|(_, konst)| !files.iter().any(|(p, c)| p.starts_with("app/") && p.ends_with(".rb") && names_constant(c, konst)))
+        .filter(|(_, konst)| {
+            let in_files = files.iter().any(|(p, c)| {
+                (p.starts_with("app/") || p == "config/initializers.rb")
+                    && p.ends_with(".rb")
+                    && names_constant(c, konst)
+            });
+            let in_boot = app.boot_program.iter().any(|stmt| expr_names_const(stmt, konst));
+            !in_files && !in_boot
+        })
         .map(|(require, _)| *require)
         .collect();
     let gem_facades = match flavor {
@@ -6351,6 +6510,15 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    // `CableSolid`: config/cable.yml's solid_cable, over the sqlite3 gem
+    // the CRuby Db shim loads. JRuby has no sqlite3 gem, so its tree
+    // keeps the façade and broadcasts stay in each process there.
+    if let (Some(config), RubyFlavor::CRuby) = (&app.cable_solid, flavor) {
+        let Some((_, content)) = files.iter_mut().find(|(p, _)| p == "runtime/solid_cable.rb") else {
+            return Err("ruby_overlay lost runtime/solid_cable.rb".to_string());
+        };
+        *content = apply_solid_cable(content, config)?;
+    }
     // The middleware the app's gems' Railties `use`, outermost first, as Rails stacks them.
     if !app.gem_middlewares.is_empty() {
         let stacked = stack_middlewares(&app.gem_middlewares, &app.gem_middleware_blocks, &app.gem_middleware_args, "app");
@@ -6458,6 +6626,7 @@ fn ruby_family_runtime_files(
         inject_cruby_date_calendar_boot_requires(&mut files)?;
     }
     inject_array_column_require(&mut files, app)?;
+    inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
     files.retain(|(p, _)| p != "runtime/json_store.rb" && p != "runtime/serialize_coders.rb");
@@ -7354,11 +7523,17 @@ fn apply_postgresql_tree(files: &mut Vec<(String, String)>, app: &App, target: R
     }
 
     // The gem, and a fresh lock: the committed one is SQLite's.
+    // Keep `sqlite3` alongside `pg` when CRuby uses Solid Cable over a separate SQLite database.
     let gemfile = files.iter_mut().find(|(p, _)| p == "Gemfile").ok_or("PostgreSQL tree: Gemfile not found")?;
     if !gemfile.1.contains("gem \"sqlite3\"") {
         return Err("PostgreSQL tree: expected `gem \"sqlite3\"` in the scaffold Gemfile".to_string());
     }
-    gemfile.1 = gemfile.1.replace("gem \"sqlite3\"", "gem \"pg\"");
+    let pg_gems = if app.cable_solid.is_some() && matches!(target, RequireTarget::RubyFamily) {
+        "gem \"pg\"\ngem \"sqlite3\""
+    } else {
+        "gem \"pg\""
+    };
+    gemfile.1 = gemfile.1.replace("gem \"sqlite3\"", pg_gems);
 
     const SERVER_POSTGRESQL: &str = "    # PostgreSQL: the server DATABASE_URL names, else libpq's PG*\n    # variables (apply_postgresql_tree).\n    path = ENV.fetch(\"DATABASE_URL\", \"\")\n";
     // `SqliteAdapter.configure` creates a SQLite file's directory first, as Rails' SQLite3Adapter does; for a URL it
@@ -8727,6 +8902,32 @@ fn worker_defaults_source(defaults: &crate::app::SidekiqWorkerDefaults) -> Strin
         method("sidekiq_worker_scheduled_poll_interval", float(defaults.average_scheduled_poll_interval)),
     ]
     .concat()
+}
+
+/// `runtime/solid_cable.rb`'s generated block for an app whose
+/// config/cable.yml names `adapter: solid_cable` for production
+/// (`App::cable_solid`): the cable database's file and solid_cable's
+/// settings, in place of the façade's `configured? false`.
+fn apply_solid_cable(content: &str, config: &crate::app::CableSolidConfig) -> Result<String, String> {
+    use crate::emit::ruby::expr::ruby_str_literal;
+    const HEAD: &str = "  # >>> generated: solid-cable\n";
+    const TAIL: &str = "  # <<< generated: solid-cable\n";
+    let (Some(start), Some(end)) = (content.find(HEAD), content.find(TAIL)) else {
+        return Err("runtime/solid_cable.rb lost its generated: solid-cable markers".to_string());
+    };
+    let float = |v: f64| if v.fract() == 0.0 { format!("{v:.1}") } else { format!("{v}") };
+    let method = |name: &str, body: String| format!("  def self.{name}\n    {body}\n  end\n");
+    let body = [
+        method("configured?", "true".to_string()),
+        method("database_file", ruby_str_literal(&config.database_file)),
+        method("polling_interval", float(config.polling_interval)),
+        method("message_retention", float(config.message_retention)),
+        method("trim_batch_size", config.trim_batch_size.to_string()),
+        method("autotrim?", config.autotrim.to_string()),
+        method("channel_prefix", ruby_str_literal(&config.channel_prefix)),
+    ]
+    .join("\n");
+    Ok(format!("{}{HEAD}{body}{}", &content[..start], &content[end..]))
 }
 
 /// Whether the tree sends broadcasts through Redis: on `:sidekiq`
@@ -10331,8 +10532,13 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActiveRecord::ConnectionFailed",
     "ActiveRecord::ConnectionTimeoutError",
     "ActiveRecord::NoDatabaseError",
+    "ActiveRecord::Encryption",
+    "ActiveRecord::Encryption::Config",
+    "ActiveRecord::Encryption::Errors::Base",
     "ActiveRecord::Encryption::Errors::Decryption",
     "ActiveRecord::Encryption::Errors::Configuration",
+    "ActiveRecord::Encryption::Errors::EncryptedContentIntegrity",
+    "ActiveRecord::Encryption::Errors::KeyProvider",
     "ActiveRecord::StaleObjectError",
     // `runtime/ruby/active_record/preloading.rb`. The two-keyword call
     // lowers away; the class value does not ship on a strict target.
@@ -10459,7 +10665,9 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "JSON::GeneratorError"
         // Ported for spinel (`runtime/ruby/rack_utils.rb`), the gem's own on
         // the ruby family; no strict target loads either.
-        | "Rack::Utils" | "Rack::BodyProxy"
+        | "Rack::Utils" | "Rack::BodyProxy" | "Rack::BadRequest" | "Rack::Multipart"
+        | "Rack::Multipart::Error" | "Rack::Multipart::BoundaryTooLongError"
+        | "Rack::Multipart::MultipartPartLimitError" | "Rack::Multipart::MultipartTotalPartLimitError"
         // `runtime/spinel/rubyzip.rb` on spinel, the rubyzip gem on the ruby family.
         | "Zip" | "Zip::File" | "Zip::Entry" | "Zip::EntryInputStream" | "Zip::InputStream"
         | "Zip::BufferIO" | "Zip::OutputStream"
@@ -10477,7 +10685,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // default gem / `packages/fileutils`; the Rails classes come
         // with `runtime/spinel/active_record_db_config.rb`.
         | "SQLite3::Database" | "SQLite3::Exception" | "SQLite3::CantOpenException"
-        | "SQLite3::BusyException" | "SQLite3::SQLException"
+        | "SQLite3::BusyException" | "SQLite3::SQLException" | "SQLite3::AuthorizationException"
         | "FileUtils" | "ActiveRecord::ConnectionAdapters::SQLite3Adapter"
         // runtime/spinel/active_support_cache.rb.
         | "ActiveSupport::Cache" | "ActiveSupport::Cache::MemoryStore"
@@ -12226,6 +12434,18 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // ships it under its own name.
     files.retain(|(p, _)| p != "runtime/array_column_pg.rb");
     inject_array_column_require(&mut files, app)?;
+
+    // `encrypts :col` column encryption seam (`ActiveRecord::Encryption`), only
+    // for an app that declares `encrypts` or configures encryption at boot.
+    if app_uses_active_record_encryption(app) {
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_record_encryption.rbs")
+            .map_err(|e| format!("read runtime/spinel/active_record_encryption.rbs: {e}"))?;
+        files.push(("sig/runtime/active_record_encryption.rbs".to_string(), rbs));
+    } else {
+        files.retain(|(p, _)| p != "runtime/active_record_encryption.rb");
+    }
+    files.retain(|(p, _)| p != "runtime/active_record_encryption.rbs");
+    inject_active_record_encryption_require(&mut files, app)?;
 
     // `store :col, coder: JSON`'s indifferent Hash and codec, only for an app that declares one.
     if app.models.iter().any(|m| !crate::lower::serialize::json_store_columns(m).is_empty()) {

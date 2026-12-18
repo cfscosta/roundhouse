@@ -3326,11 +3326,13 @@ impl<'a> BodyTyper<'a> {
                 };
                 // `Parameters` is a Hash-shaped bag: what its own class does
                 // not answer (`fetch`, `each`, `map`, `count`, ...) is the
-                // Hash reading, over Symbol -> param value.
+                // Hash reading, over Symbol -> param value. `tap` hands the
+                // receiver back, so it stays the Parameters (a helper ending
+                // in `.tap { }` keeps the class its `as_json` is read on).
                 let mut recv_ty = match recv_ty {
                     Some(Ty::Class { id, .. })
                         if id.0.as_str() == "ActionController::Parameters"
-                            && method.as_str() != "new"
+                            && !matches!(method.as_str(), "new" | "tap")
                             && !self.classes().get(&id).is_some_and(|c|
                                 c.instance_methods.contains_key(method)
                                     || c.class_methods.contains_key(method)) =>
@@ -3372,7 +3374,7 @@ impl<'a> BodyTyper<'a> {
                     && ((method.as_str() == "new" && !self.has_declared_constructor(recv_ty.as_ref()))
                         || (method.as_str() == "allocate" && args.is_empty() && !self.defines_class_method(recv_ty.as_ref(), "allocate")))
                     && recv.as_ref().map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
-                    && matches!(recv_ty, Some(Ty::Class { .. }))
+                    && matches!(&recv_ty, Some(Ty::Class { id, args }) if !(id.0.as_str() == "Class" && args.len() == 1))
                 {
                     for a in args.iter_mut() {
                         self.analyze_expr(a, ctx);
@@ -3878,6 +3880,16 @@ impl<'a> BodyTyper<'a> {
                 ) {
                     return t;
                 }
+                if let Some(t) = self.relation_sum_ty(
+                    recv.as_ref(),
+                    recv_ty.as_ref(),
+                    method,
+                    args,
+                    block.as_ref(),
+                    ctx.instance_body.then_some(ctx.self_ty.as_ref()).flatten(),
+                ) {
+                    return t;
+                }
                 if let Some(t) =
                     self.column_attribute_access_ty(recv_ty.as_ref(), method, args)
                 {
@@ -3906,6 +3918,25 @@ impl<'a> BodyTyper<'a> {
                     && let Some(ty) = hash.ty.as_ref().and_then(|h| crate::analyze::indifferent::reverse_merged(defaults, h))
                 {
                     return ty;
+                }
+                // `<x>.reverse_merge(defaults)`, which ingest swapped to
+                // `defaults.merge(<x>)`, answers `<x>`'s class: a strong-params
+                // chain (`params.require(:r).permit(...)`, gradual here) or a
+                // Parameters stays one, not the Hash a core `Hash#merge` on
+                // the defaults literal makes. Typed as that Hash, `as_json` on
+                // the helper became `ActiveSupport::JSON.jsonable(helper)`
+                // before the params lowering could read it.
+                if expr.decisions & crate::expr::REVERSE_MERGE != 0
+                    && let [hash] = args.as_slice()
+                    && let Some(ty) = hash.ty.as_ref()
+                    && match ty {
+                        Ty::Untyped => matches!(&*hash.node, crate::expr::ExprNode::Send { method, .. }
+                            if matches!(method.as_str(), "permit" | "permit!" | "expect")),
+                        Ty::Class { id, .. } => id.0.as_str() == "ActionController::Parameters",
+                        _ => false,
+                    }
+                {
+                    return ty.clone();
                 }
                 if let (Some(receiver), Some(materialized)) = (recv.as_ref(), self.materialized_associations)
                     && let Some(columns) = super::assoc_pluck::reader_columns(receiver, method, args, block.as_ref(), materialized)
@@ -4789,7 +4820,8 @@ impl<'a> BodyTyper<'a> {
                                 local_ctx.lexical_self = local_ctx.self_ty.clone();
                             }
                             local_ctx.self_ty = e.ty.clone();
-                            local_ctx.class_side = e.decisions & crate::expr::SELF_BINDING_CLASS_OBJECT != 0;
+                            local_ctx.class_side = e.decisions & crate::expr::SELF_BINDING_CLASS_OBJECT != 0
+                                || matches!(&e.ty, Some(Ty::Class { id, args }) if id.0.as_str() == "Class" && args.len() == 1);
                             local_ctx.instance_body = !local_ctx.class_side;
                         }
                         if let ExprNode::Assign { .. } = &*e.node {
@@ -5560,21 +5592,31 @@ impl<'a> BodyTyper<'a> {
                 // A class named inside a namespace means the lexically
                 // nearest one (`Capabilities::Charge` in
                 // `Billing::Capability` is
-                // `Billing::Capabilities::Charge`).
-                let resolved = match ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref()) {
-                    Some(Ty::Class { id: scope, .. }) => target_ty.map_class_ids(&|id| {
-                        lexical_class(id, scope.0.as_str(), self.classes).unwrap_or_else(|| id.clone())
-                    }),
-                _ => target_ty.clone(),
+                // `Billing::Capabilities::Charge`). Also lower Tapioca's
+                // per-model relation types (`Model::PrivateRelation`, …)
+                // into `Ty::Relation { of: Model }` and flattened concern
+                // `Concern::ClassMethods` into `Class[Concern]`.
+                let scope = match ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref()) {
+                    Some(Ty::Class { id, args }) if id.0.as_str() == "Class" && args.len() == 1 => match &args[0] {
+                        Ty::Class { id, .. } => Some(id.0.as_str()),
+                        _ => None,
+                    },
+                    Some(Ty::Class { id, .. }) => Some(id.0.as_str()),
+                    _ => None,
                 };
+                let resolved = resolve_declared_type(target_ty, scope, self.classes);
                 let missing = std::cell::RefCell::new(Vec::new());
                 // Lowerers also synthesize casts whose identities were proven
                 // against the full app before a reduced view/runtime registry
                 // retypes them. Resolve source declarations at their boundary.
                 if expr.decisions & crate::expr::SOURCE_TYPE_ASCRIPTION != 0 {
                     resolved.map_class_ids(&|id| {
-                        if !self.classes.contains_key(id) && !RUBY_TOP_LEVEL.contains(&id.0.as_str())
-                            && !self.const_resolver.as_ref().is_some_and(|r| r.has_source_namespace(id.0.as_str())) {
+                        let trimmed = id.0.as_str().trim_start_matches("::");
+                        if !self.classes.contains_key(id)
+                            && !RUBY_TOP_LEVEL.contains(&trimmed)
+                            && !RUBY_CORE_DECLARED_TYPES.contains(&trimmed)
+                            && !self.const_resolver.as_ref().is_some_and(|r| r.has_source_namespace(trimmed))
+                        {
                             missing.borrow_mut().push(id.0.as_str().to_owned());
                         }
                         id.clone()
@@ -9338,8 +9380,13 @@ fn never_falsy(ty: &Ty) -> bool {
         | Ty::Tuple { .. }
         | Ty::Record { .. }
         | Ty::Relation { .. }
-        | Ty::Class { .. }
         | Ty::Fn(_) => true,
+        // `Object` and `BasicObject` (and `Kernel`, included in `Object`)
+        // admit `nil` and `false`, as do `NilClass` and `FalseClass`.
+        Ty::Class { id, .. } => !matches!(
+            id.0.as_str().trim_start_matches("::"),
+            "Object" | "BasicObject" | "Kernel" | "NilClass" | "FalseClass"
+        ),
         // `Bool` is the whole point of the exclusion — it is the one
         // scalar that carries `false`.
         Ty::Union { variants } => variants.iter().all(never_falsy),
@@ -9681,6 +9728,127 @@ pub(super) const RUBY_TOP_LEVEL: &[&str] = &[
     "Socket", "StringIO", "Struct", "Tempfile", "Thread", "Time", "Timeout", "URI", "YAML",
     "Zlib",
 ];
+
+// Ruby core classes accepted in source type declarations (`#: Object`,
+// `T.let(x, Numeric)`). Kept separate from `RUBY_TOP_LEVEL` because `include`
+// validation also consults `RUBY_TOP_LEVEL` and these are classes, not modules.
+const RUBY_CORE_DECLARED_TYPES: &[&str] = &[
+    "BasicObject", "Binding", "Class", "Data", "Enumerator",
+    "Method", "Module", "Numeric", "Object", "UnboundMethod",
+];
+
+/// Resolve lexical class names in a declared type (`ExprNode::Cast`, RBS/Sorbet
+/// signatures) and lower two synthetic spellings that have no separate entry in
+/// `classes`:
+/// - Tapioca per-model relation types (`Model::PrivateRelation`,
+///   `Model::PrivateAssociationRelation`, `Model::PrivateCollectionProxy`) →
+///   `Ty::Relation { of: Model }` when `Model` is an indexed ActiveRecord model.
+/// - Flattened `ActiveSupport::Concern` class-method modules
+///   (`Concern::ClassMethods`) → `Class[Concern]` when `Concern` is an indexed
+///   module and no separate `Concern::ClassMethods` class exists.
+pub(crate) fn resolve_declared_type(
+    ty: &Ty,
+    scope: Option<&str>,
+    classes: &HashMap<ClassId, ClassInfo>,
+) -> Ty {
+    let resolve_id = |id: &ClassId| -> Option<ClassId> {
+        let trimmed = id.0.as_str().trim_start_matches("::");
+        let normalized = ClassId(Symbol::from(trimmed));
+        match scope {
+            Some(s) if !id.0.as_str().starts_with("::") => lexical_class(&normalized, s, classes),
+            _ => classes.contains_key(&normalized).then_some(normalized),
+        }
+    };
+    let go = |inner: &Ty| resolve_declared_type(inner, scope, classes);
+    match ty {
+        Ty::Class { id, args } => {
+            if args.is_empty() {
+                let raw = id.0.as_str();
+                let rooted = raw.starts_with("::");
+                let trimmed = raw.trim_start_matches("::");
+                for suffix in ["::PrivateRelation", "::PrivateAssociationRelation", "::PrivateCollectionProxy"] {
+                    if let Some(owner_str) = trimmed.strip_suffix(suffix)
+                        && !owner_str.is_empty()
+                    {
+                        let owner_raw = if rooted {
+                            ClassId(Symbol::from(format!("::{owner_str}").as_str()))
+                        } else {
+                            ClassId(Symbol::from(owner_str))
+                        };
+                        if let Some(owner) = resolve_id(&owner_raw)
+                            && classes.get(&owner).is_some_and(|info| info.active_record_model)
+                        {
+                            let concrete = ClassId(Symbol::from(
+                                format!("{}{suffix}", owner.0.as_str()).as_str(),
+                            ));
+                            if !classes.contains_key(&concrete) {
+                                return Ty::Relation { of: owner };
+                            }
+                        }
+                    }
+                }
+                if let Some(owner_str) = trimmed.strip_suffix("::ClassMethods")
+                    && !owner_str.is_empty()
+                {
+                    let owner_raw = if rooted {
+                        ClassId(Symbol::from(format!("::{owner_str}").as_str()))
+                    } else {
+                        ClassId(Symbol::from(owner_str))
+                    };
+                    if let Some(owner) = resolve_id(&owner_raw)
+                        && classes.get(&owner).is_some_and(|info| info.is_module)
+                    {
+                        let concrete = ClassId(Symbol::from(
+                            format!("{}::ClassMethods", owner.0.as_str()).as_str(),
+                        ));
+                        if !classes.contains_key(&concrete) {
+                            return Ty::Class {
+                                id: ClassId(Symbol::from("Class")),
+                                args: vec![Ty::Class { id: owner, args: vec![].into() }].into(),
+                            };
+                        }
+                        return Ty::Class { id: concrete, args: vec![].into() };
+                    }
+                }
+            }
+            let resolved_id = resolve_id(id).unwrap_or_else(|| id.clone());
+            Ty::Class {
+                id: resolved_id,
+                args: args.iter().map(go).collect(),
+            }
+        }
+        Ty::Array { elem } => Ty::Array { elem: std::sync::Arc::new(go(elem)) },
+        Ty::Hash { key, value } => Ty::Hash {
+            key: std::sync::Arc::new(go(key)),
+            value: std::sync::Arc::new(go(value)),
+        },
+        Ty::Tuple { elems } => Ty::Tuple { elems: elems.iter().map(go).collect() },
+        Ty::Record { row } => Ty::Record {
+            row: crate::ty::Row {
+                fields: row.fields.iter().map(|(k, v)| (k.clone(), go(v))).collect::<indexmap::IndexMap<_, _>>().into(),
+                rest: row.rest,
+            },
+        },
+        Ty::Union { variants } => Ty::Union { variants: variants.iter().map(go).collect() },
+        Ty::Fn(fn_ty) => {
+            let crate::ty::FnTy { params, block, ret, effects } = &**fn_ty;
+            Ty::Fn(Box::new(crate::ty::FnTy {
+                params: params
+                    .iter()
+                    .map(|p| crate::ty::Param {
+                        name: p.name.clone(),
+                        ty: go(&p.ty).into(),
+                        kind: p.kind.clone(),
+                    })
+                    .collect(),
+                block: block.as_ref().map(|b| std::sync::Arc::new(go(b))),
+                ret: std::sync::Arc::new(go(ret)),
+                effects: effects.clone(),
+            }))
+        }
+        other => other.clone(),
+    }
+}
 
 /// A value the program drops: the expression itself and, through an `if`'s
 /// branches and a sequence's last statement, the one that would have

@@ -95,6 +95,7 @@ fn tiny_blog_round_trips() {
         mixin_sends: Vec::new(),
         select_aliases: Vec::new(),
         refused_class_macros: Vec::new(),
+        declined_encrypts: Vec::new(),
         i18n: Default::default(),
         span: Span::synthetic(),
     };
@@ -141,6 +142,8 @@ fn tiny_blog_round_trips() {
         layout: Default::default(),
         sibling_classes: Vec::new(),
         csp_header: false,
+        enclosing_nesting: Vec::new(),
+        scope_const_barriers: Vec::new(),
     };
 
     let routes = RouteTable {
@@ -175,6 +178,7 @@ fn tiny_blog_round_trips() {
         relation_params: Default::default(),
         models: vec![post_model],
         library_classes: vec![],
+        cable_solid: None,
         native_library_keywords: false,
         partial_rows: false,
         native_data_super_keywords: false,

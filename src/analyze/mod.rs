@@ -848,6 +848,9 @@ impl Analyzer {
                     .entry(Symbol::from("url"))
                     .or_insert(Ty::Str);
                 cls.instance_methods
+                    .entry(Symbol::from("route_url"))
+                    .or_insert(Ty::Str);
+                cls.instance_methods
                     .entry(Symbol::from("filename"))
                     .or_insert(nilable(filename));
                 cls.instance_methods
@@ -1485,6 +1488,15 @@ impl Analyzer {
             }
         }
 
+        // Mark module declarations before resolving signatures so
+        // `body::resolve_declared_type` sees `is_module` for application
+        // concern `::ClassMethods` types in RBS/Sorbet method signatures.
+        for declaration in &app.library_classes {
+            if let Some(info) = classes.get_mut(&declaration.name) {
+                info.is_module = declaration.is_module;
+            }
+        }
+
         // A class named in a signature means the lexically nearest one
         // (`Capabilities::Charge` inside `ShopifyPayments::Capability`),
         // which is only knowable once every class is registered.
@@ -1493,10 +1505,7 @@ impl Analyzer {
             .iter()
             .flat_map(|(class_id, methods)| {
                 methods.iter().map(|(name, ty)| {
-                    let scoped = ty.map_class_ids(&|id| {
-                        body::lexical_class(id, class_id.0.as_str(), &classes)
-                            .unwrap_or_else(|| id.clone())
-                    });
+                    let scoped = body::resolve_declared_type(ty, Some(class_id.0.as_str()), &classes);
                     (class_id.clone(), name.clone(), ty.clone(), scoped)
                 })
             })
@@ -1517,9 +1526,6 @@ impl Analyzer {
         // source typing; inferred returns converge in the same registry as
         // ordinary application methods.
         test_module::register(&mut classes, app);
-        for declaration in &app.library_classes {
-            if let Some(info) = classes.get_mut(&declaration.name) { info.is_module = declaration.is_module; }
-        }
 
 
         assert!(
@@ -9811,6 +9817,7 @@ fn build_sourced_filter_chain(
     let mut chain: Vec<(Filter, ClassId)> = Vec::new();
     let mut block_bindings: Vec<(Symbol, HashMap<Symbol, Ty>)> = Vec::new();
 
+    let mut scope_consts = crate::ingest::controller::ScopeConsts::for_controller(controller);
     for (idx, item) in controller.body.iter().enumerate() {
         match item {
             ControllerBodyItem::Filter { filter, .. } => {
@@ -9818,6 +9825,7 @@ fn build_sourced_filter_chain(
                 chain.push((filter.clone(), source));
             }
             ControllerBodyItem::Unknown { expr, .. } => {
+                crate::ingest::controller::record_expr_scope_const(expr, Some(&own_id), &mut scope_consts);
                 let ExprNode::Send { recv: None, method, args: _, block, .. } = &*expr.node
                 else {
                     continue;
@@ -9880,7 +9888,7 @@ fn build_sourced_filter_chain(
                     // / `build_filter_preamble` agree on what counts).
                     "before_action" | "after_action" | "prepend_before_action" => {
                         let Some(target_info) =
-                            crate::ingest::controller::lambda_filter_target(expr)
+                            crate::ingest::controller::lambda_filter_target_with_consts(expr, Some(&own_id), &scope_consts)
                         else {
                             continue;
                         };
@@ -9934,8 +9942,8 @@ fn build_sourced_filter_chain(
 /// or `after_create_commit -> { … }` — on the shape
 /// `model_to_library::block_callback_shape` accepts and lowers to a method.
 fn block_callback_body(expr: &Expr) -> Option<&Expr> {
-    let (callback, _, _) = crate::lower::model_to_library::block_callback_shape(expr)?;
-    match &*callback.node {
+    let shape = crate::lower::model_to_library::block_callback_shape(expr)?;
+    match &*shape.callback.node {
         ExprNode::Lambda { body, .. } => Some(body),
         _ => None,
     }
@@ -14291,6 +14299,8 @@ mod concern_method_snapshot_tests {
             layout: crate::dialect::LayoutDecl::Inherit,
             sibling_classes: vec![],
             csp_header: false,
+            enclosing_nesting: vec![],
+            scope_const_barriers: vec![],
         }
     }
 

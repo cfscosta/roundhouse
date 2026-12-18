@@ -1404,7 +1404,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                                     outer.0.as_str(),
                                 ));
                             }
-                            if let Some(classes) = nested {
+                            if let Some(mut classes) = nested {
+                                append_marker_concerns(&mut classes, &source, &path_str);
                                 let nested = nested_under(&source, &outer, classes);
                                 let scan =
                                     ingest_concern_model_items_with_constants(
@@ -1431,9 +1432,10 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     // `def self.x`) registers as a library class, not
                     // just PORO classes. The singular path uses
                     // find_first_class and would drop a module.
-                    if let Some(classes) =
+                    if let Some(mut classes) =
                         unwrap_or_record(super::library_class::ingest_app_library_classes(&source, &path_str))?
                     {
+                        append_marker_concerns(&mut classes, &source, &path_str);
                         app.library_classes.extend(classes);
                         // After the file is registered, so the spans name it.
                         sti_validations.extend(super::sti_validations::harvest(&source, &path_str));
@@ -1729,6 +1731,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             });
             match ingested {
                 Ok(mut classes) => {
+                    append_marker_concerns(&mut classes, &source, &path_str);
                     // A gem's file runs more than its declarations when it
                     // loads (`file_program`).
                     if !gem_libs.iter().any(|lib| entry.starts_with(lib)) {
@@ -1871,7 +1874,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     .and_then(|s| s.to_str())
                     .is_some_and(|stem| stem.ends_with("_helper"));
                 match ingest_library_classes(&source, &path_str) {
-                    Ok(classes) => {
+                    Ok(mut classes) => {
+                        append_marker_concerns(&mut classes, &source, &path_str);
                         if is_helper_module {
                             app.helper_modules.extend(classes.iter().map(|lc| lc.name.clone()));
                         }
@@ -1965,6 +1969,10 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     // broadcasts in the worker, as Rails does with `async`: say so.
     // The warning for that waits for ApplicationJob's adapter, below.
     let (cable_adapter, cable_redis, cable_warnings) = super::cable_yml::read(vfs, dir);
+    // `adapter: solid_cable`: its database file is resolved once
+    // config/database.yml is read, below.
+    let (cable_solid, cable_solid_warnings) = super::cable_yml::read_solid(vfs, dir);
+    cable_solid_warnings.into_iter().for_each(warn_solid_cable);
     app.cable_redis = cable_redis;
     sidekiq_warnings.extend(cable_warnings);
     let app_config_path = dir.join("config/application.rb");
@@ -2616,6 +2624,7 @@ end
         let joined = queue_joined.then_some("db/queue_schema.rb");
         app.database_refusals.extend(named_schema.refusals(file, joined));
     }
+    app.cable_solid = cable_solid.and_then(|config| resolve_solid_cable(&app.databases, config));
 
     for root in &roots {
         let controllers_dir = dir.join(root).join("controllers");
@@ -2681,9 +2690,10 @@ end
                     // `include X` dispatch (ClassInfo.includes) can
                     // resolve into them, and capture `included do`
                     // filter declarations for every includer's chain.
-                    if let Some(classes) =
+                    if let Some(mut classes) =
                         unwrap_or_record(ingest_library_classes(&source, &path_str))?
                     {
+                        append_marker_concerns(&mut classes, &source, &path_str);
                         app.library_classes.extend(classes);
                         record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |_| true);
                         let scan =
@@ -3894,8 +3904,9 @@ end
     // Representable decorators: expanded into plain methods the same way;
     // survey mode ledgers an unsupported one and keeps going.
     super::representable::lower_representable_decorators(&mut app, &sources)?;
-    // Phlex components: none is lowered yet, so each is refused (survey mode ledgers it).
-    super::phlex::refuse_components(&mut app, &sources)?;
+    // Phlex components: element calls rewritten into buffer appends the
+    // same way; survey mode ledgers an unsupported one and keeps going.
+    super::phlex::lower_components(&mut app, &sources)?;
     // ActiveModel::Serializer classes, the same way; their controllers'
     // `render json: x, serializer: S` sites call the expansion.
     // Before the serializers, so a copy's `each_serializer:` is a constant the array rewrite reads.
@@ -4234,6 +4245,7 @@ end
     app.rake_tasks_source = rake_tasks_source;
     app.rake_task_gaps = rake_task_gaps;
     crate::lower::serialize::stamp_singleton_coders(&mut app);
+    crate::lower::encrypts::stamp_declined_encrypts(&mut app);
     crate::timings::phase("ingest: compact", || app.compact_units());
     Ok(app)
 }
@@ -8665,8 +8677,10 @@ fn report_unrecognized_controller_macros(app: &App) {
                 .map(|s| s.path.clone())
                 .unwrap_or_else(|| controller.name.0.as_str().to_string())
         };
+        let mut scope_consts = super::controller::ScopeConsts::for_controller(controller);
         for item in &controller.body {
             let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
+            super::controller::record_expr_scope_const(expr, Some(&controller.name), &mut scope_consts);
             let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
                 continue;
             };
@@ -8711,7 +8725,8 @@ fn report_unrecognized_controller_macros(app: &App) {
                     || (matches!(
                         method.as_str(),
                         "before_action" | "after_action" | "prepend_before_action"
-                    ) && (super::controller::lambda_filter_target(expr).is_some()
+                    ) && (super::controller::lambda_filter_target_with_consts(expr, Some(&controller.name), &scope_consts)
+                        .is_some()
                         || super::controller::next_restructure_refusal(expr)));
                 if claimed {
                     continue;
@@ -8790,7 +8805,7 @@ fn report_unrecognized_controller_macros(app: &App) {
             // recognizer `build_filter_preamble` lowers it with and
             // `build_sourced_filter_chain` seeds its ivars with, so this
             // exclusion is exactly as wide as the support actually is.
-            if super::controller::lambda_filter_target(expr).is_some() {
+            if super::controller::lambda_filter_target_with_consts(expr, Some(&controller.name), &scope_consts).is_some() {
                 continue;
             }
             if is_recognized_wrap_parameters(method.as_str(), args) {
@@ -15137,6 +15152,8 @@ fn synthesize_redirect_controller(
         layout: crate::dialect::LayoutDecl::default(),
         sibling_classes: Vec::new(),
         csp_header: false,
+        enclosing_nesting: Vec::new(),
+        scope_const_barriers: Vec::new(),
     }
 }
 
@@ -15572,6 +15589,20 @@ fn content_helper_tag_additions<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &App)
         &["allowed_tags", "sanitizer_allowed_tags"],
         "allowed_tags",
     )
+}
+
+fn append_marker_concerns(
+    classes: &mut Vec<crate::dialect::LibraryClass>,
+    source: &[u8],
+    path_str: &str,
+) {
+    if let Ok(markers) = super::library_class::ingest_marker_concerns(source, path_str) {
+        let markers: Vec<_> = markers
+            .into_iter()
+            .filter(|m| !classes.iter().any(|c| c.name == m.name))
+            .collect();
+        classes.extend(markers);
+    }
 }
 
 fn content_helper_allow_list_additions<V: Vfs + ?Sized>(
@@ -18242,6 +18273,38 @@ fn require_sidekiq_redis_url(app: &App) {
 /// be honored.
 fn refuse_sidekiq(detail: String) {
     super::prism::push(crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "Sidekiq", detail));
+}
+
+/// config/cable.yml's solid_cable database, as the file that
+/// config/database.yml's production configuration names: the one
+/// `connects_to` writes to, else the primary, as `SolidCable::Record`
+/// connects. Only a SQLite configuration with a literal file is carried;
+/// any other keeps broadcasts in each process, with a warning.
+fn resolve_solid_cable(databases: &[crate::database::Database], mut config: crate::app::CableSolidConfig) -> Option<crate::app::CableSolidConfig> {
+    let found = databases.iter().find(|d| {
+        d.env == "production" && config.database.as_ref().map_or(d.primary, |name| &d.name == name)
+    });
+    let named = config.database.as_ref().map_or_else(|| "the primary".to_string(), |name| format!("`{name}`"));
+    let file = found.filter(|d| d.adapter == crate::database::DatabaseAdapter::Sqlite3).and_then(|d| d.database.clone());
+    match file {
+        Some(file) if !file.is_empty() && file != ":memory:" && !file.starts_with("file:") => {
+            config.database_file = file;
+            Some(config)
+        }
+        _ => {
+            warn_solid_cable(format!(
+                "config/cable.yml's solid_cable writes to {named}, which config/database.yml's production section does not name as a SQLite file: broadcasts stay in the process that makes them"
+            ));
+            None
+        }
+    }
+}
+
+/// A warning about what ingest reads from config/cable.yml's solid_cable.
+fn warn_solid_cable(detail: String) {
+    let mut d = crate::diagnostic::Diagnostic::unsupported(crate::span::Span::synthetic(), None, "solid_cable", detail);
+    d.severity = crate::diagnostic::Severity::Warning;
+    super::prism::push(d);
 }
 
 /// A warning about what ingest reads from the app's Sidekiq settings.

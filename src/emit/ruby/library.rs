@@ -5372,6 +5372,8 @@ fn is_framework_view_helper(name: &str) -> bool {
             // way, one per reaction on every message.
             | "hidden_field_tag"
             | "text_area_tag"
+            | "select_tag"
+            | "options_for_select"
             // Rails' array-of-fragments concat. campfire's
             // `current_user_meta_tags` builds the two `<meta>` tags the
             // page's `<head>` needs and joins them with it.
@@ -5730,7 +5732,7 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
 fn is_view_helper_element(method: &str) -> bool {
     matches!(
         method,
-            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "mail_to" | "image_tag" | "content_tag"
+            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "button_to_raw" | "mail_to" | "image_tag" | "content_tag"
                 | "javascript_include_tag" | "label_tag" | "submit_tag" | "form_tag" | "form_with"
                 // The rest of FormTagHelper — the BUILDER-LESS field
                 // tags, which return an element exactly the way
@@ -5753,6 +5755,7 @@ fn is_view_helper_element(method: &str) -> bool {
                 | "check_box_tag"
                 | "radio_button_tag"
                 | "select_tag"
+                | "select_tag_html"
                 | "button_tag"
                 | "field_set_tag"
                 | "file_field_tag"
@@ -6616,6 +6619,13 @@ fn rewrite_helper_calls(
         // `content_tag(:a, how_long_ago_label(t), href: url)`: the same for an element's content.
         if method.as_str() == "content_tag" && is_view_helpers_const(r) && args.len() >= 2 && is_html_safe_text(&args[1], index) {
             *method = Symbol::from("content_tag_html");
+            let inner = strip_to_s(&args[1]).clone();
+            args[1] = inner;
+        }
+        // `select_tag(name, options_for_select(...))`: pass trusted option markup unescaped;
+        // ordinary String option_tags stay on `select_tag`, which HTML-escapes them.
+        if method.as_str() == "select_tag" && is_view_helpers_const(r) && args.len() >= 2 && is_html_safe_text(&args[1], index) {
+            *method = Symbol::from("select_tag_html");
             let inner = strip_to_s(&args[1]).clone();
             args[1] = inner;
         }
@@ -9454,8 +9464,33 @@ pub(crate) fn apply_constant_rooting(
         .map(|m| m.name.0.as_str().to_string())
         .chain(app.library_classes.iter().map(|c| c.name.0.as_str().to_string()))
         .chain(lcs.iter().map(|c| c.name.0.as_str().to_string()))
+        // …and every namespace the view emit opens on the way to a view
+        // module. `app/views/api/v1/audit/events/` makes the module
+        // `Views::Api::V1::Audit` though no template is named after it,
+        // and inside `Views::Api::V1::Widgets` Ruby's lexical lookup of
+        // `Audit` stops there all the same (#2494).
+        .chain(lcs.iter().flat_map(|c| {
+            let segs: Vec<&str> = c.name.0.as_str().split("::").collect();
+            let view = segs.first() == Some(&"Views");
+            (2..segs.len()).filter(move |_| view).map(move |i| segs[..i].join("::"))
+        }))
         .collect();
     let known = |n: &str| class_names.contains(n);
+    // A top-level path the app defines, counting a namespace it only
+    // opens on the way to a class: `module Audit; module Events; class
+    // Item` gives `Audit::Events` no record of its own, yet a template's
+    // `Audit::Events` means it. Only the view rule below reads this.
+    let app_namespaces: crate::det::HashSet<String> = app
+        .models
+        .iter()
+        .map(|m| m.name.0.as_str())
+        .chain(app.library_classes.iter().map(|c| c.name.0.as_str()))
+        .flat_map(|n| {
+            let segs: Vec<&str> = n.split("::").collect();
+            (1..segs.len()).map(move |i| segs[..i].join("::"))
+        })
+        .collect();
+    let top_level = |n: &str| known(n) || app_namespaces.contains(n);
     for lc in lcs.iter_mut() {
         let name = if matches!(lc.origin, Some(LibraryClassOrigin::DataFactory { .. })) {
             lc.name.0.as_str().rsplit_once("::").unwrap().0
@@ -9492,9 +9527,9 @@ pub(crate) fn apply_constant_rooting(
         // scope, as its body is: `def tag(value = Util.tag)` in a
         // compact `class Gadget::Thing` reads `::Util`.
         for m in &mut lc.methods {
-            root_shadowed_constants(&mut m.body, name, &shadowing, &prefixes, &known);
+            root_shadowed_constants(&mut m.body, name, &shadowing, &prefixes, &known, &top_level);
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
-                root_shadowed_constants(default, name, &shadowing, &prefixes, &known);
+                root_shadowed_constants(default, name, &shadowing, &prefixes, &known, &top_level);
             }
         }
     }
@@ -9506,9 +9541,11 @@ fn root_shadowed_constants(
     shadowing: &[String],
     prefixes: &[String],
     known: &dyn Fn(&str) -> bool,
+    top_level: &dyn Fn(&str) -> bool,
 ) {
-    expr.node
-        .for_each_child_mut(&mut |c| root_shadowed_constants(c, own, shadowing, prefixes, known));
+    expr.node.for_each_child_mut(&mut |c| {
+        root_shadowed_constants(c, own, shadowing, prefixes, known, top_level)
+    });
     let ExprNode::Const { path } = &mut *expr.node else {
         return;
     };
@@ -9562,8 +9599,15 @@ fn root_shadowed_constants(
     // … or an ENCLOSING namespace defines it and the full path under
     // that namespace does not exist, which is the nesting the emit
     // introduced. See the prefix note at the call site.
+    //
+    // A view roots it even when the inner path DOES exist, if the
+    // top-level reading has a target too: `Audit::Events` in a template
+    // means the top-level class, never the `Views::…::Audit::Events`
+    // view module a sibling directory happens to create. A template has
+    // no lexical scope of its own, so the top level always wins there.
     let by_enclosing = prefixes.iter().map(String::as_str).chain(view.then_some(own)).any(|p| {
-        known(&format!("{p}::{}", head.as_str())) && !known(&format!("{p}::{joined}"))
+        known(&format!("{p}::{}", head.as_str()))
+            && (!known(&format!("{p}::{joined}")) || (view && top_level(&joined)))
     });
     if !by_own_segment && !by_enclosing {
         return;
@@ -11592,10 +11636,20 @@ fn methods_traveling_with_constant_call<'a>(
 /// method of `lc`, of either side, the hook names. `None` keeps it first.
 fn hooked_include_position(lc: &LibraryClass, inc: &ClassId, app: &App, classes: &[LibraryClass]) -> Option<usize> {
     let bare = |c: &ClassId| c.0.as_str().trim_start_matches("::").to_string();
-    let module = first_module_bare_named(&bare(inc), app, classes)?;
-    let hook = module.methods.iter().find(|m| {
-        m.receiver == MethodReceiver::Class && m.name.as_str() == "included" && m.params.len() == 1
-    })?;
+    let target = bare(inc);
+    fn included_hook(module: &LibraryClass) -> Option<&MethodDef> {
+        module.methods.iter().find(|m| {
+            m.receiver == MethodReceiver::Class && m.name.as_str() == "included" && m.params.len() == 1
+        })
+    }
+    let hook = first_module_bare_named(&target, app, classes)
+        .and_then(included_hook)
+        .or_else(|| {
+            classes
+                .iter()
+                .filter(|c| c.is_module && bare(&c.name) == target)
+                .find_map(included_hook)
+        })?;
     let base = hook.params[0].name.clone();
     let mut called: Vec<Symbol> = Vec::new();
     let mut named: Vec<Symbol> = Vec::new();
@@ -13017,6 +13071,10 @@ fn require_path_for_body_const(
         // so every file that names the client loads the reopen; the ruby
         // family's copy of the file is a bare `require "net/http"`.
         "Net" => Some("runtime/net_http".to_string()),
+        // `OpenSSL::PKey::RSA` — reopened on spinel by `runtime/spinel/openssl_spinel.rb`
+        // to support PEM/DER `RSA.new(pem[, ""])` via `OpenSSL::PKey.read`; the ruby
+        // family's copy is a bare `require "openssl"`.
+        "OpenSSL" => Some("runtime/openssl_spinel".to_string()),
         // `WebPush` — the web-push gem. On spinel, runtime/spinel/
         // web_push.rb: the façade's stub slot plus a port of the gem's
         // delivery over the openssl package. On the ruby family the
@@ -13931,7 +13989,7 @@ fn writer_column(name: &Symbol) -> Symbol {
 /// `x` in the `ActiveRecord.enum_*(x.to_s, ...)` a write casts through.
 fn enum_cast_input(e: &Expr) -> Option<Expr> {
     if let ExprNode::Send { method, args, .. } = &*e.node
-        && matches!(method.as_str(), "enum_int" | "enum_int_or_nil" | "enum_str" | "enum_str_or_nil" | "enum_str_kept" | "enum_str_kept_or_nil")
+        && matches!(method.as_str(), "enum_int" | "enum_int_or_nil" | "enum_str" | "enum_str_or_nil" | "enum_str_kept" | "enum_str_kept_or_nil" | "enum_int_kept")
         && let Some(first) = args.first()
     {
         // The text is `x.to_s`, or a String cast of `x`.
