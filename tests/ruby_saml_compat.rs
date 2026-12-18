@@ -468,9 +468,12 @@ sha1_fp = OpenSSL::Digest::SHA1.hexdigest(cert.to_der).upcase.scan(/../).join(":
 raise "fingerprint-only rejected: #{fp_check.call(sha1_fp)}" unless fp_check.call(sha1_fp) == "alice@example.test"
 sha256_fp = OpenSSL::Digest::SHA256.hexdigest(cert.to_der)
 raise "sha256 fingerprint rejected" unless fp_check.call(sha256_fp, "http://www.w3.org/2001/04/xmlenc#sha256") == "alice@example.test"
+sha512_fp = OpenSSL::Digest::SHA512.hexdigest(cert.to_der)
+raise "sha512 fingerprint rejected" unless fp_check.call(sha512_fp, "http://www.w3.org/2001/04/xmlenc#sha512") == "alice@example.test"
 raise "wrong fingerprint accepted" unless fp_check.call("00" * 20).start_with?("ERR:")
 
 # An unmatched `&` scans at most an entity's length, and multibyte text keeps its byte offsets.
+raise "unescape zero-padded" unless OneLogin::RubySaml::XmlUtil.unescape("&#0000000000065;&#x000041;") == "AA"
 raise "unescape multibyte" unless OneLogin::RubySaml::XmlUtil.unescape("\u00e9&amp;\u00e9").b == "\u00e9&\u00e9".b
 # Exclusive C14N re-emits an inherited namespace per sibling; its output is bounded before the signature is checked.
 wide = %Q(<r xmlns:a="urn:x:#{"y" * 10_000}">) + "<a:x/>" * 1000 + "</r>"

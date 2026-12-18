@@ -81,15 +81,17 @@ module OneLogin
         while i < n
           if s.getbyte(i) == 38 # &
             # Not `s.index(";", i + 1)`: an unmatched `&` rescanned the rest of the text (quadratic on unverified
-            # input), and its char offset is not this byte offset. A named or numeric entity ends within 12 bytes.
+            # input), and its char offset is not this byte offset. Not a fixed length either: a numeric reference
+            # may carry any number of leading zeros. The scan stops at the first byte no reference holds, and `&` is one.
             semi = nil
             j = i + 1
-            limit = i + 13 < n ? i + 13 : n
-            while j < limit
-              if s.getbyte(j) == 59
+            while j < n
+              c = s.getbyte(j)
+              if c == 59
                 semi = j
                 break
               end
+              break unless c == 35 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
               j += 1
             end
             if semi
@@ -1380,6 +1382,10 @@ module OneLogin
           OpenSSL::Digest::SHA256.digest(data)
         elsif alg == "http://www.w3.org/2000/09/xmldsig#sha1"
           OpenSSL::Digest::SHA1.digest(data)
+        elsif alg == "http://www.w3.org/2001/04/xmldsig-more#sha384"
+          OpenSSL::Digest::SHA384.digest(data)
+        elsif alg == "http://www.w3.org/2001/04/xmlenc#sha512"
+          OpenSSL::Digest::SHA512.digest(data)
         else
           nil
         end
