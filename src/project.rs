@@ -6232,6 +6232,12 @@ fn ruby_family_runtime_files(
         if path == "runtime/net_http.rb" {
             *content = NET_HTTP_STDLIB.to_string();
         }
+        if path == "runtime/openssl_spinel.rb" {
+            *content = "# Ruby's own openssl — see `project::ruby_runtime_files`.\n\
+                        # The reopen at runtime/spinel/openssl_spinel.rb exists for spinel.\n\
+                        require \"openssl\"\n"
+                .to_string();
+        }
         // `WebPush`: the gem itself. The spinel file ports the gem's
         // delivery over spinel's openssl package, whose byte-level key
         // API CRuby's openssl does not spell; here the façade file
@@ -6407,9 +6413,36 @@ fn ruby_family_runtime_files(
     // with no jars).
     // A demand-gated require (`gems::DEMAND_REQUIRES`) whose constant no
     // app body names stays out of the list.
+    fn expr_names_const(e: &crate::expr::Expr, konst: &str) -> bool {
+        if let crate::expr::ExprNode::Const { path } = &*e.node {
+            let root = match path.as_slice() {
+                [first, second, ..] if first.as_str().is_empty() => Some(second.as_str()),
+                [first, ..] => Some(first.as_str()),
+                [] => None,
+            };
+            if root == Some(konst) {
+                return true;
+            }
+        }
+        let mut hit = false;
+        e.node.for_each_child(&mut |child| {
+            if !hit && expr_names_const(child, konst) {
+                hit = true;
+            }
+        });
+        hit
+    }
     let undemanded: Vec<&str> = DEMAND_REQUIRES
         .iter()
-        .filter(|(_, konst)| !files.iter().any(|(p, c)| p.starts_with("app/") && p.ends_with(".rb") && names_constant(c, konst)))
+        .filter(|(_, konst)| {
+            let in_files = files.iter().any(|(p, c)| {
+                (p.starts_with("app/") || p == "config/initializers.rb")
+                    && p.ends_with(".rb")
+                    && names_constant(c, konst)
+            });
+            let in_boot = app.boot_program.iter().any(|stmt| expr_names_const(stmt, konst));
+            !in_files && !in_boot
+        })
         .map(|(require, _)| *require)
         .collect();
     let gem_facades = match flavor {
