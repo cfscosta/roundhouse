@@ -1640,12 +1640,24 @@ fn emit_send(
     // A String pattern is a needle: `string.Replace` replaces every occurrence, as `gsub` does. A backslash in the
     // replacement is a Ruby back-reference (`\\0`, `\\&`), which `string.Replace` would write literally.
     if method == "gsub" && args.len() == 2 {
-        let string_pattern = matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } })
-            || matches!(args[0].ty, Some(crate::ty::Ty::Str));
+        let literal = match &*args[0].node {
+            ExprNode::Lit { value: Literal::Str { value } } => Some(value.is_empty()),
+            _ => None,
+        };
+        let string_pattern = literal.is_some() || matches!(args[0].ty, Some(crate::ty::Ty::Str));
         if let (Some(r), true, ExprNode::Lit { value: Literal::Str { value: repl } }) = (recv, string_pattern, &*args[1].node)
             && !repl.contains('\\')
         {
-            return format!("({}).Replace({}, \"{}\")", emit_expr(r), args_s[0], escape_str(repl));
+            let repl = escape_str(repl);
+            if literal == Some(false) {
+                return format!("({}).Replace({}, \"{repl}\")", emit_expr(r), args_s[0]);
+            }
+            // Not a bare Replace: .NET throws on an empty needle, where Ruby writes the replacement around every char.
+            return format!(
+                "((Func<string, string, string>)((s, p) => p.Length == 0 ? (s.Length == 0 ? \"{repl}\" : \"{repl}\" + string.Join(\"{repl}\", s.ToCharArray()) + \"{repl}\") : s.Replace(p, \"{repl}\")))({}, {})",
+                emit_expr(r),
+                args_s[0]
+            );
         }
     }
 
@@ -1680,7 +1692,7 @@ fn emit_send(
         if let (Some(r), Some(ch)) = (recv, pad) {
             let side = if method == "rjust" { "PadLeft" } else { "PadRight" };
             let ch = match ch { '\'' => "'\\''".to_string(), '\\' => "'\\\\'".to_string(), c => format!("'{c}'") };
-            return format!("({}).{side}(Math.Max(0, (int)({})), {ch})", emit_expr(r), args_s[0]);
+            return format!("({}).{side}((int)Math.Clamp((long)({}), 0L, int.MaxValue), {ch})", emit_expr(r), args_s[0]);
         }
     }
 
@@ -2590,7 +2602,10 @@ mod gsub_string_replacement_tests {
     fn a_string_pattern_with_a_string_replacement_is_string_replace() {
         let lit = node(ExprNode::Lit { value: Literal::Str { value: "\"".to_string() } });
         assert_eq!(emit_expr(&gsub_with(lit, "&quot;")), "(name).Replace(\"\\\"\", \"&quot;\")");
-        assert_eq!(emit_expr(&gsub_with(string_var(), "_")), "(name).Replace(needle, \"_\")");
+        let var = emit_expr(&gsub_with(string_var(), "_"));
+        assert!(var.contains("p.Length == 0") && var.ends_with("s.Replace(p, \"_\")))(name, needle)"), "{var}");
+        let empty = node(ExprNode::Lit { value: Literal::Str { value: String::new() } });
+        assert!(emit_expr(&gsub_with(empty, "-")).contains("string.Join(\"-\", s.ToCharArray())"));
     }
 
     /// `rjust(n, "0")` pads on the left with that one character, as `PadLeft` does.
@@ -2608,7 +2623,7 @@ mod gsub_string_replacement_tests {
             block: None,
             parenthesized: true,
         });
-        assert_eq!(emit_expr(&send), "(name).PadLeft(Math.Max(0, (int)(9L)), '0')");
+        assert_eq!(emit_expr(&send), "(name).PadLeft((int)Math.Clamp((long)(9L), 0L, int.MaxValue), '0')");
     }
 
     /// A Ruby back-reference (`\\1`) keeps the previous path.
