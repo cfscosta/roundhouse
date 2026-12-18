@@ -3778,8 +3778,7 @@ mod eval {
             return Some(RVal::Str(String::from_utf8_lossy(s.unescaped()).into_owned()));
         }
         if let Some(s) = node.as_symbol_node() {
-            let loc = s.content_loc();
-            return Some(RVal::Sym(String::from_utf8_lossy(loc.as_slice()).into_owned()));
+            return Some(RVal::Sym(String::from_utf8_lossy(s.unescaped()).into_owned()));
         }
         if node.as_nil_node().is_some() {
             return Some(RVal::Nil);

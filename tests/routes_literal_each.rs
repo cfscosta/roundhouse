@@ -142,6 +142,13 @@ fn resource_options_read_the_loop_variable() {
     );
 }
 
+/// An escaped Symbol element reads as the Symbol it spells, as Ruby reads `:"\x77idgets"`.
+#[test]
+fn an_escaped_symbol_element_reads_decoded() {
+    let routes = routes_of(&draw("  [:\"\\x77idgets\"].each { |p| resources :widgets, only: :index, path: p }\n"));
+    assert_eq!(routes, vec!["Get /widgets WidgetsController#index"]);
+}
+
 /// `each_with_index` binds its second parameter to the element's index, which the body may read.
 #[test]
 fn each_with_index_binds_the_index() {
