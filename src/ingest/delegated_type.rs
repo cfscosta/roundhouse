@@ -421,6 +421,7 @@ fn expand(decl: Declaration, leading_comments: &[Comment]) -> Vec<ModelBodyItem>
                 on: None,
                 also_on: Vec::new(),
                 condition: None,
+                prepend: false,
             },
             leading_comments: Vec::new(),
             leading_blank_line: false,
