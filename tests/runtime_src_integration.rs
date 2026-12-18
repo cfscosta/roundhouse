@@ -1561,7 +1561,9 @@ fn every_runtime_method_body_concretely_typed() {
     // as mixed as any options Hash's. The ceiling is the measure.
     // MEASURED 1229 with an Array inside a Hash value (`article[tag_ids][]`, +3 in action_view/view_helpers.rb):
     // its elements are as mixed as the Hash's values. The ceiling is the measure.
-    const CEILING: usize = 1229;
+    // MEASURED 1230 on `Model.sum_integer` (1229): the class-level delegate of `sum(:col)` on an integer column hands its
+    // unseeded `expr` to the relation's, as `self.sum` does (+1, in active_record/connection.rb).
+    const CEILING: usize = 1230;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
