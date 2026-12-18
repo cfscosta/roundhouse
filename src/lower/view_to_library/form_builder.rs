@@ -2590,7 +2590,13 @@ fn emit_fields_for(
         child_counters: Default::default(),
     });
     let body = super::form_with::rewrite_form_object_reads(body, &nested_param_str, &record_var);
-    let body = super::form_with::rewrite_form_index_reads(&body, &nested_param_str, &super::form_with::builder_index_option(opts, &["index", "child_index"]));
+    let body = if binding.overridden.contains("index") {
+        body
+    } else {
+        let (bind, index) = super::form_with::bind_builder_index(&nested_param_str, opts, &["index", "child_index"]);
+        out.extend(bind);
+        super::form_with::rewrite_form_index_reads(&body, &nested_param_str, &index)
+    };
     let mut fields = super::walk_counting(&body, &inner);
     if !nested_attributes {
         out.extend(fields);
@@ -2685,11 +2691,14 @@ fn emit_nested_collection_fields(
         child_counters: Default::default(),
     });
     let body = super::form_with::rewrite_form_object_reads(body, param, &record_var);
-    let index = match opt("index").or(opt("child_index")) {
-        Some(given) => given.clone(),
-        None => var(&counter),
+    let (index_bind, _) = super::form_with::bind_builder_index(param, opts, &["index", "child_index"]);
+    out.extend(index_bind.clone());
+    let child_index_var = format!("rh_{param}_index");
+    let body = if binding.overridden.contains("index") {
+        body
+    } else {
+        super::form_with::rewrite_form_index_reads(&body, param, &var(&child_index_var))
     };
-    let body = super::form_with::rewrite_form_index_reads(&body, param, &index);
     let mut loop_body = Vec::new();
     if opt("child_index").is_none() {
         loop_body.push(Expr::new(Span::synthetic(), ExprNode::Assign {
@@ -2701,6 +2710,13 @@ fn emit_nested_collection_fields(
         target: super::LValue::Var { id: VarId(0), name: Symbol::from(child_index.as_str()) },
         value: index_value,
     }));
+    // Not the counter itself: the child's fields may draw another child of the same association, which counts on.
+    if index_bind.is_none() {
+        loop_body.push(Expr::new(Span::synthetic(), ExprNode::Assign {
+            target: super::LValue::Var { id: VarId(0), name: Symbol::from(child_index_var.as_str()) },
+            value: var(&counter),
+        }));
+    }
     let model_name_for_object = format!("{}[{}_attributes][{CHILD_INDEX_MARK}]", binding.model_name, nested.as_str());
     let builder_object = nested_builder_object(binding, nested_param, &model_name_for_object, &record_var, &body);
     let mut fields = walk_body(&body, &inner);

@@ -100,6 +100,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             && id.0.as_str() != "ActionView::Helpers::FormBuilder"
             && descends_from_form_builder(app, id)
             && method.as_str() != "object"
+            && (method.as_str() != "index" || overridden(id, "index"))
             && (crate::lower::classify_form_builder_method(method.as_str()).is_none() || overridden(id, method.as_str()))
         {
             out.push(Diagnostic::unsupported(

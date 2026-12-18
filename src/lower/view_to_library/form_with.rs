@@ -463,11 +463,18 @@ fn emit_form_inline(
         overridden,
         child_counters: Default::default(),
     });
+    let keeps_index = inner_ctx.form_records.last().is_some_and(|b| b.overridden.contains("index"));
     // `f.object` is the one FormBuilder method used in EXPRESSION
     // position (`errors_for f.object`) — substitute the record local
     // before the walk so downstream classifiers see a plain Var.
     let body = rewrite_form_object_reads(body, form_param_str, &record_var);
-    let body = rewrite_form_index_reads(&body, form_param_str, &builder_index_option(&comps.opts_entries, &["index"]));
+    let body = if keeps_index {
+        body
+    } else {
+        let (bind, index) = bind_builder_index(form_param_str, &comps.opts_entries, &["index"]);
+        out.extend(bind);
+        rewrite_form_index_reads(&body, form_param_str, &index)
+    };
     out.extend(super::walk_counting(&body, &inner_ctx));
 
     // 5. Close `</form>`.
@@ -2022,7 +2029,8 @@ fn calls_unexpanded(body: &Expr, form_param: &str, overridden: &crate::det::Hash
         };
         if let ExprNode::Send { recv, method, args, .. } = &*e.node
             && (recv.as_ref().is_some_and(|r| is_form(r))
-                && !matches!(method.as_str(), "object" | "index")
+                && method.as_str() != "object"
+                && (method.as_str() != "index" || overridden.contains("index"))
                 && (crate::lower::classify_form_builder_method(method.as_str()).is_none() || overridden.contains(method.as_str()))
                 || args.iter().any(hands))
         {
@@ -2102,6 +2110,12 @@ pub(super) fn rewrite_form_index_reads(body: &Expr, form_param: &str, index: &Ex
         {
             return Expr::new(e.span, index.node.as_ref().clone());
         }
+        // Not past a block that names its own builder the same: `f.fields_for … do |f|` reads the nested one.
+        if let ExprNode::Lambda { params, .. } = &*e.node
+            && params.iter().any(|p| p.as_str() == form_param)
+        {
+            return e.clone();
+        }
         let mut out = e.clone();
         out.node.for_each_child_mut(&mut |c| {
             *c = walk(c, form_param, index);
@@ -2111,15 +2125,25 @@ pub(super) fn rewrite_form_index_reads(body: &Expr, form_param: &str, index: &Ex
     walk(body, form_param, index)
 }
 
-/// The `index:` (or, for `fields_for`, `child_index:`) a builder is given, else nil.
-pub(super) fn builder_index_option(opts: &[(Expr, Expr)], keys: &[&str]) -> Expr {
-    keys.iter()
-        .find_map(|key| {
+/// The builder's `index` as Rails reads it, `options[:index] || options[:child_index]`, bound once to a local as the
+/// options Hash is evaluated once: the binding, if any option is given, and what its reads become.
+pub(super) fn bind_builder_index(form_param: &str, opts: &[(Expr, Expr)], keys: &[&str]) -> (Option<Expr>, Expr) {
+    let given: Vec<Expr> = keys
+        .iter()
+        .filter_map(|key| {
             opts.iter().find_map(|(k, v)| {
                 matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == *key).then(|| v.clone())
             })
         })
-        .unwrap_or_else(|| Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }))
+        .collect();
+    let Some(value) = given.into_iter().reduce(|left, right| {
+        Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left, right })
+    }) else {
+        return (None, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
+    };
+    let name = Symbol::from(format!("rh_{form_param}_index"));
+    let bind = Expr::new(Span::synthetic(), ExprNode::Assign { target: super::LValue::Var { id: VarId(0), name: name.clone() }, value });
+    (Some(bind), Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name }))
 }
 
 /// The name a form-builder receiver reference carries: a `Var` (block
