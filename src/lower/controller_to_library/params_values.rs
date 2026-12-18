@@ -117,6 +117,19 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
 "#));
         signatures.push_str(&format!("  def compact: () -> {owner}\n"));
     }
+    if spec.lookup_methods.contains(&Symbol::from("reverse_merge")) {
+        source.push_str(r#"
+  def __rh_reverse_merge(defaults, forced)
+    values = defaults.dup
+    self.__rh_values.each do |key, value|
+      values[key] = value unless forced.include?(key)
+    end
+    self.__rh_permitted_values = values
+    self
+  end
+"#);
+        signatures.push_str(&format!("  def __rh_reverse_merge: (Hash[String, Roundhouse::ParamValue], Array[String]) -> {owner}\n"));
+    }
     if spec.wants_to_attrs {
         source.push_str(r#"
   def to_attrs
@@ -168,7 +181,7 @@ end
         .into_iter().flat_map(|class| class.methods)
         .map(|mut method| {
             method.enclosing_class = Some(spec.class_id.0.clone());
-            if method.name.as_str() == "delete" {
+            if matches!(method.name.as_str(), "delete" | "__rh_reverse_merge") {
                 method.mutates_self = true;
             }
             if method.receiver == MethodReceiver::Instance && method.name.as_str() == "initialize" {

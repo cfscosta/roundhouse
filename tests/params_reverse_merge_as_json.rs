@@ -7,6 +7,12 @@
 //! saw it, and the helper's params struct raised at request time
 //! ("values are not supported yet"). Rails answers a `Parameters`: the
 //! permitted keys the request sent plus the defaults.
+//!
+//! The merge the reverse_merge lowers to used to count as a write on the
+//! params class, which kept the class off its value map: `as_json` and
+//! `to_h` then listed every permitted key, with `""` for one the request
+//! neither sent nor defaulted, on that helper and on every other helper
+//! sharing the class.
 
 #[path = "support/emit_and_run.rs"]
 #[allow(dead_code)]
@@ -14,35 +20,9 @@ mod emit_and_run;
 
 use roundhouse::project::BuildTarget;
 
-const CONTROLLER: &str = r#"class GadgetsController < ApplicationController
-  def merged
-    render json: { as_json: merged_params.as_json }
-  end
-
-  private
-
-  def merged_params
-    params.require(:gadget).permit(:name, :kind).reverse_merge({ kind: "basic" }).tap { |p| p.require(:name) }
-  end
-end
-"#;
-
-const TEST: &str = r#"require "test_helper"
-
-class GadgetsControllerTest < ActionDispatch::IntegrationTest
-  test "the permitted keys the request sent plus the defaults" do
-    post gadgets_merged_url, params: { gadget: { name: "a", admin: "1" } }
-    assert_equal({ "as_json" => { "name" => "a", "kind" => "basic" } }, JSON.parse(response.body))
-  end
-end
-"#;
-
-fn app() -> emit_and_run::Overlay {
-    emit_and_run::real_blog()
-        .edit("config/routes.rb", "  root \"articles#index\"\n", "  root \"articles#index\"\n  post \"gadgets/merged\", to: \"gadgets#merged\"\n")
-        .write("app/controllers/gadgets_controller.rb", CONTROLLER)
-        .write("test/controllers/gadgets_controller_test.rb", TEST)
-}
+#[path = "support/params_reverse_merge_app.rs"]
+mod params_reverse_merge_app;
+use params_reverse_merge_app::app;
 
 #[test]
 fn as_json_on_a_reverse_merged_helper_answers_the_keys_on_ruby() {
