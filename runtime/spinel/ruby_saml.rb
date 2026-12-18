@@ -80,7 +80,18 @@ module OneLogin
         n = s.bytesize
         while i < n
           if s.getbyte(i) == 38 # &
-            semi = s.index(";", i + 1)
+            # Not `s.index(";", i + 1)`: an unmatched `&` rescanned the rest of the text (quadratic on unverified
+            # input), and its char offset is not this byte offset. A named or numeric entity ends within 12 bytes.
+            semi = nil
+            j = i + 1
+            limit = i + 13 < n ? i + 13 : n
+            while j < limit
+              if s.getbyte(j) == 59
+                semi = j
+                break
+              end
+              j += 1
+            end
             if semi
               ent = s.byteslice(i + 1, semi - i - 1).to_s
               if ent == "amp"
@@ -558,8 +569,31 @@ module OneLogin
     # Exclusive (xml-exc-c14n#) and Inclusive (REC-xml-c14n-20010315) XML
     # Canonicalization 1.0, sufficient for XML-DSig verification in SAML 2.0.
     module C14n
+      # Exclusive C14N writes an inherited namespace again on every sibling that uses it, so the output can outgrow
+      # the parsed input many times over; it is built before the signature is checked, so unverified input bounds it.
+      MAX_OUTPUT_BYTES = 4 * 1_048_576
+
+      class Sink
+        def initialize(limit)
+          @parts = []
+          @bytes = 0
+          @limit = limit
+        end
+
+        def <<(str)
+          @bytes += str.bytesize
+          raise ValidationError, "Canonicalized XML exceeds maximum size (#{@limit} bytes)" if @bytes > @limit
+          @parts << str
+          self
+        end
+
+        def join
+          @parts.join
+        end
+      end
+
       def self.canonicalize(node, exclusive: true, inclusive_prefixes: [], exclude_node: nil)
-        parts = []
+        parts = Sink.new(MAX_OUTPUT_BYTES)
         inc_set = {}
         i = 0
         while i < inclusive_prefixes.length
@@ -720,7 +754,7 @@ module OneLogin
 
     class Settings
       attr_accessor :idp_sso_service_url, :idp_cert, :idp_cert_multi,
-                    :idp_cert_fingerprint, :sp_entity_id, :issuer,
+                    :idp_cert_fingerprint, :idp_cert_fingerprint_algorithm, :sp_entity_id, :issuer,
                     :assertion_consumer_service_url, :name_identifier_format,
                     :idp_entity_id, :soft
 
@@ -729,6 +763,7 @@ module OneLogin
         @idp_cert = nil
         @idp_cert_multi = nil
         @idp_cert_fingerprint = nil
+        @idp_cert_fingerprint_algorithm = "http://www.w3.org/2000/09/xmldsig#sha1"
         @sp_entity_id = nil
         @issuer = nil
         @assertion_consumer_service_url = nil
@@ -889,7 +924,12 @@ module OneLogin
         @nameid = nil
         @in_response_to = nil
         @attributes = Attributes.new({})
-        @valid = validate_response
+        # A bound that trips while the signature is checked (C14n::Sink) is a failed validation, not an exception.
+        @valid = begin
+          validate_response
+        rescue ValidationError => e
+          fail_with(e.message)
+        end
       end
 
       private
@@ -1261,6 +1301,7 @@ module OneLogin
 
         sig_bytes = decode_base64_clean(sig_value_node.inner_text)
         certs = load_idp_certs
+        certs = fingerprinted_embedded_certs(sig_node) if certs.empty?
         return fail_with("No valid IdP certificate configured") if certs.empty?
 
         ci = 0
@@ -1304,6 +1345,27 @@ module OneLogin
           i += 1
         end
         certs
+      end
+
+      # As ruby-saml with only idp_cert_fingerprint set: trust the certificate the signature carries when its
+      # digest under idp_cert_fingerprint_algorithm matches the configured fingerprint.
+      def fingerprinted_embedded_certs(sig_node)
+        want = @settings.idp_cert_fingerprint.to_s.gsub(/[^a-zA-Z0-9]/, "").downcase
+        return [] if want.empty?
+        found = []
+        nodes = sig_node.find_all("X509Certificate", DS_NS)
+        i = 0
+        while i < nodes.length
+          begin
+            cert = OpenSSL::X509::Certificate.new(normalize_pem_cert(nodes[i].inner_text))
+            bin = compute_digest(@settings.idp_cert_fingerprint_algorithm.to_s, cert.to_der)
+            found << cert if !bin.nil? && bin.unpack1("H*") == want
+          rescue StandardError
+            # Skip an unparseable embedded cert
+          end
+          i += 1
+        end
+        found
       end
 
       def normalize_pem_cert(raw)

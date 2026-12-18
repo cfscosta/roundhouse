@@ -454,6 +454,33 @@ r_big = OneLogin::RubySaml::Response.new(Base64.strict_encode64(big_xml), settin
 raise "oversized XML accepted" if r_big.is_valid?
 raise "unexpected size error: #{r_big.errors}" unless r_big.errors.any? { |e| e.include?("maximum size") }
 
+# Only idp_cert_fingerprint set: the certificate the signature carries is trusted when its digest matches.
+cert_body = cert_pem.lines.reject { |l| l.start_with?("-----") }.join.delete("\n")
+keyed_xml = Base64.strict_decode64(good_b64).sub("</ds:SignatureValue>", "</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>#{cert_body}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>")
+fp_check = lambda do |fingerprint, algorithm = nil|
+  settings = SamlHelper.settings(nil)
+  settings.idp_cert_fingerprint = fingerprint
+  settings.idp_cert_fingerprint_algorithm = algorithm if algorithm
+  resp = OneLogin::RubySaml::Response.new(Base64.strict_encode64(keyed_xml), settings: settings, allowed_clock_drift: 30)
+  resp.is_valid? ? resp.nameid : "ERR:#{resp.errors.join(';')}"
+end
+sha1_fp = OpenSSL::Digest::SHA1.hexdigest(cert.to_der).upcase.scan(/../).join(":")
+raise "fingerprint-only rejected: #{fp_check.call(sha1_fp)}" unless fp_check.call(sha1_fp) == "alice@example.test"
+sha256_fp = OpenSSL::Digest::SHA256.hexdigest(cert.to_der)
+raise "sha256 fingerprint rejected" unless fp_check.call(sha256_fp, "http://www.w3.org/2001/04/xmlenc#sha256") == "alice@example.test"
+raise "wrong fingerprint accepted" unless fp_check.call("00" * 20).start_with?("ERR:")
+
+# An unmatched `&` scans at most an entity's length, and multibyte text keeps its byte offsets.
+raise "unescape multibyte" unless OneLogin::RubySaml::XmlUtil.unescape("\u00e9&amp;\u00e9").b == "\u00e9&\u00e9".b
+# Exclusive C14N re-emits an inherited namespace per sibling; its output is bounded before the signature is checked.
+wide = %Q(<r xmlns:a="urn:x:#{"y" * 10_000}">) + "<a:x/>" * 1000 + "</r>"
+begin
+  OneLogin::RubySaml::C14n.canonicalize(OneLogin::RubySaml::XmlParser.parse(wide), exclusive: true)
+  raise "c14n output was not bounded"
+rescue OneLogin::RubySaml::ValidationError => e
+  raise "unexpected c14n error: #{e.message}" unless e.message.include?("Canonicalized XML exceeds maximum size")
+end
+
 puts "RUBY_SAML_COMPAT_OK"
 "###;
     std::fs::write(out_spinel.join("_probe.rb"), probe).unwrap();
