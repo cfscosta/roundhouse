@@ -408,14 +408,15 @@ module ActiveRecord
     def windowed_count: () -> Integer
     def windowed_count_of: (String term, String dist) -> Integer
     def qualified_order: (String term) -> String
-    def sum: (String | Symbol expr) -> (Integer | Float)
-    private def integer_sum_column?: (String | Symbol expr) -> bool
+    def quoted_table: () -> String
+    def sum: (String | Symbol expr) -> Float
+    def sum_integer: (String | Symbol expr) -> Integer
+    private def sum_sql: (String | Symbol expr) -> String
     def minimum: (String | Symbol expr) -> untyped
     def maximum: (String | Symbol expr) -> untyped
     private def extreme: (String | Symbol expr, String function) -> untyped
     private def grouped_extreme: (String column, String function) -> Hash[untyped, untyped]
     private def schema_group_column: (String group) -> Symbol?
-    private def unquoted_sql_identifier?: (String name) -> bool
     private def cast_schema_value: (untyped value, Symbol column) -> untyped
     private def cast_schema_date: (untyped value) -> untyped
     def group_count: () -> Hash[untyped, Integer]

@@ -1,7 +1,10 @@
-//! `sum(:col)` of an integer or bigint column is an Integer, on a model
-//! class, on a relation, and on an association alike, as Rails' Calculations
-//! cast it through the column type; float columns and SQL expressions keep
-//! Float. The expected values are ActiveRecord 8.1.4's answers.
+//! `sum(:col)` / `sum("col")` of an integer or bigint column is an Integer,
+//! on a model class, on a relation, and on an association alike, as Rails'
+//! Calculations cast it through the column type: the analyzer types it from
+//! the schema and the lowering calls `sum_integer` there, while float columns
+//! and SQL expressions keep Float. The expected values are ActiveRecord
+//! 8.1.4's answers. The Spinel twin stays ignored until it has been run
+//! against a working Spinel toolchain.
 
 use super::emit_and_run;
 
@@ -109,6 +112,12 @@ end
     Tree.create!(orchard: big, kind: "oak", fruit: 1_500_000_000, total_bytes: 0, weight: 1.0, récolte: 0)
     big_sum = Tree.where(orchard_id: big.id).sum(:fruit)
     check("64-bit integer sum", big_sum == 3_000_000_000 && big_sum.is_a?(Integer))
+    Db.query_cache_begin
+    cached1 = Tree.where(orchard_id: big.id).sum(:fruit)
+    cached2 = Tree.where(orchard_id: big.id).sum(:fruit)
+    Db.query_cache_end
+    check("64-bit cached integer sum 1", cached1 == 3_000_000_000 && cached1.is_a?(Integer))
+    check("64-bit cached integer sum 2", cached2 == 3_000_000_000 && cached2.is_a?(Integer))
   end
 end
 "##)
@@ -130,16 +139,7 @@ end
 "##)
 }
 
-const SCRIPT: &str = r#"Probe.run
-Db.query_cache_begin
-big_id = Orchard.where(name: "giant").first.id
-cached1 = Tree.where(orchard_id: big_id).sum(:fruit)
-cached2 = Tree.where(orchard_id: big_id).sum(:fruit)
-Db.query_cache_end
-Probe.check("64-bit cached integer sum 1", cached1 == 3_000_000_000 && cached1.is_a?(Integer))
-Probe.check("64-bit cached integer sum 2", cached2 == 3_000_000_000 && cached2.is_a?(Integer))
-puts "probe passed"
-"#;
+const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 const RUNTIME_EDGE_SCRIPT: &str = r#"Db.exec('CREATE TABLE weird ("a" REAL, "b" REAL, "a+b" INTEGER, "café" INTEGER, "' + "\u00A0" + 'café" REAL)')
 Db.exec('INSERT INTO weird VALUES (1.2, 2.3, 9, 4, 2.5)')
@@ -150,8 +150,8 @@ weird_model = Class.new(ActiveRecord::Base) do
 end
 rel = ActiveRecord::Relation.new(weird_model)
 sum_expr = rel.sum("a+b")
-sum_quoted = rel.sum('"a+b"')
-sum_cafe = rel.sum("café")
+sum_quoted = rel.sum_integer('"a+b"')
+sum_cafe = rel.sum_integer("café")
 sum_nbsp = rel.sum("\u00A0café")
 Probe.check("runtime unquoted a+b is float 3.5", (sum_expr - 3.5).abs < 0.001 && sum_expr.is_a?(Float))
 Probe.check("runtime quoted a+b is integer 9", sum_quoted == 9 && sum_quoted.is_a?(Integer))
@@ -172,12 +172,22 @@ fn the_sum_of_an_integer_column_is_an_integer() {
 
 #[test]
 fn analyzer_and_runtime_distinguish_sql_expressions_and_non_ascii_whitespace() {
-    let check_app = emit_and_run::empty_app()
-        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
-        .write("app/models/weird.rb", "class Weird < ApplicationRecord\n  def self.probe\n    expr = Weird.sum(\"a+b\")\n    quoted = Weird.sum(\"\\\"a+b\\\"\")\n    cafe = Weird.sum(\"café\")\n    nbsp = Weird.sum(\"\u{00A0}café\")\n    [!expr.nan?, quoted.even?, cafe.even?, !nbsp.nan?]\n  end\nend\n")
-        .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"weirds\" do |t|\n    t.float \"a\"\n    t.float \"b\"\n    t.integer \"a+b\"\n    t.integer \"café\"\n    t.float \"\u{00A0}café\"\n  end\nend\n");
-    let errors = check_app.check_errors();
+    let check_app = || {
+        emit_and_run::empty_app()
+            .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
+            .write("app/models/weird.rb", "class Weird < ApplicationRecord\n  def self.probe\n    expr = Weird.sum(\"a+b\")\n    quoted = Weird.sum(\"\\\"a+b\\\"\")\n    cafe = Weird.sum(\"café\")\n    nbsp = Weird.sum(\"\u{00A0}café\")\n    [!expr.nan?, quoted.even?, cafe.even?, !nbsp.nan?]\n  end\nend\n")
+            .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"weirds\" do |t|\n    t.float \"a\"\n    t.float \"b\"\n    t.integer \"a+b\"\n    t.integer \"café\"\n    t.float \"\u{00A0}café\"\n  end\nend\n")
+    };
+    let errors = check_app().check_errors();
     assert!(errors.is_empty(), "analyzer misclassified expression or U+00A0 column:\n{}", errors.join("\n"));
+
+    let (emitted, emit_errors) = check_app().emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(emit_errors.is_empty(), "emit failed:\n{}", emit_errors.join("\n"));
+    let weird_rb = std::fs::read_to_string(emitted.join("app/models/weird.rb")).expect("weird.rb");
+    assert!(weird_rb.contains(r#"Weird.sum("a+b")"#), "unquoted SQL addition must stay sum:\n{weird_rb}");
+    assert!(weird_rb.contains(r#"Weird.sum_integer("\"a+b\"")"#), "quoted integer column must lower to sum_integer:\n{weird_rb}");
+    assert!(weird_rb.contains(r#"Weird.sum_integer("café")"#), "non-ASCII integer column must lower to sum_integer:\n{weird_rb}");
+    assert!(weird_rb.contains(r#"Weird.sum("\u{a0}café")"#), "U+00A0-prefixed float column must stay sum:\n{weird_rb}");
 
     let run = app().run_ruby(RUNTIME_EDGE_SCRIPT);
     run.assert_passes();

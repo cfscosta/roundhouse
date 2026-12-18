@@ -804,8 +804,12 @@ fn untyped_subexpressions_baseline() {
     // `Db.thread_aborting?` (+1), and destroy and touch each read `Db._txn_depth > 0` into `owned` and test it
     // twice (+11), `Db` results that read as untyped on this RBS-less probe, as the others do (all in
     // active_record/connection.rb); the RBS-paired gate stays fully typed.
-    // MEASURED 1649 on `Relation#sum_int` / `sum` integer-column aggregation (+4, in active_record/relation.rb).
-    const CEILING: usize = 1649;
+    // MEASURED 1647 on `sum(:col)` as Rails' SQL SUM (1645): `sum` and the new `sum_integer` share `sum_sql`, which
+    // reads its unseeded `expr` three times where `sum` read it twice, and nothing in the runtime calls
+    // `sum_integer` to seed its own (+2, in active_record/relation.rb); relation.rbs types them for the RBS-paired gate.
+    // MEASURED 1648 with `Model.sum_integer`, the class-level delegate, which hands its unseeded `expr` on as `self.sum`
+    // does (+1, in active_record/connection.rb); connection.rbs types it.
+    const CEILING: usize = 1648;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

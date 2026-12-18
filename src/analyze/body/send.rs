@@ -426,10 +426,10 @@ impl<'a> BodyTyper<'a> {
     }
 
     /// Schema-indexed type for `Model.sum(:column)` / `relation.sum(:column)`.
-    /// Integer and bigint columns return `Integer` (never nil: SQL `COALESCE`
-    /// sums empty sets to 0); float/decimal columns and SQL string expressions
-    /// return `Float`. Grouped chains stay `None` because `Relation#sum` does
-    /// not implement `GROUP BY` yet.
+    /// Integer and bigint columns return `Integer` (never nil: `sum_integer`
+    /// casts empty SQL SUM to 0); float/decimal columns and SQL string
+    /// expressions return `Float`. Grouped chains stay `None` because
+    /// `Relation#sum` does not implement `GROUP BY` yet.
     pub(super) fn relation_sum_ty(
         &self,
         recv: Option<&Expr>,
@@ -470,7 +470,10 @@ impl<'a> BodyTyper<'a> {
         let (column, is_str) = match &*column_arg.node {
             ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => (Some(value.clone()), false),
             ExprNode::Lit { value: crate::expr::Literal::Str { value } } => (
-                Self::normalize_sum_column(value, cls.table.as_ref().map(|t| t.0.as_str())),
+                crate::lower::sum_symbol::normalize_sum_column(
+                    value,
+                    cls.table.as_ref().map(|t| t.0.as_str()),
+                ),
                 true,
             ),
             _ => return None,
@@ -484,52 +487,6 @@ impl<'a> BodyTyper<'a> {
             return Some(Ty::Float);
         }
         None
-    }
-
-    /// Mirrors `ActiveRecord::Relation#schema_group_column`: strips an optional
-    /// table prefix (bare or double-quoted) and optional double quotes around
-    /// the column name, keeping only valid SQL identifiers so arbitrary SQL
-    /// expressions stay `Float`. Uses Ruby `String#strip` ASCII whitespace rules
-    /// so non-ASCII spaces like U+00A0 stay part of the identifier key.
-    fn normalize_sum_column(raw: &str, table: Option<&str>) -> Option<Symbol> {
-        let expr = raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C' | '\0'));
-        let stripped = if let Some(table) = table {
-            let quoted_table = format!("\"{}\"", table.replace('"', "\"\""));
-            expr.strip_prefix(&format!("{table}."))
-                .or_else(|| expr.strip_prefix(&format!("{quoted_table}.")))
-                .unwrap_or(expr)
-        } else {
-            expr
-        };
-        let unquoted = if stripped.len() >= 2 && stripped.starts_with('"') && stripped.ends_with('"') {
-            let inner = &stripped[1..stripped.len() - 1];
-            if inner.replace("\"\"", "").contains('"') {
-                return None;
-            }
-            inner.replace("\"\"", "\"")
-        } else {
-            if !Self::is_unquoted_sql_identifier(stripped) {
-                return None;
-            }
-            stripped.to_string()
-        };
-        if unquoted.is_empty() {
-            return None;
-        }
-        Some(Symbol::from(unquoted.as_str()))
-    }
-
-    fn is_unquoted_sql_identifier(name: &str) -> bool {
-        let bytes = name.as_bytes();
-        if bytes.is_empty() {
-            return false;
-        }
-        bytes.iter().enumerate().all(|(i, &b)| {
-            b.is_ascii_alphabetic()
-                || b == b'_'
-                || b >= 0x80
-                || (i > 0 && (b.is_ascii_digit() || b == b'$'))
-        })
     }
 
     fn numeric_sum_ty(field_ty: &Ty) -> Option<Ty> {
@@ -1925,7 +1882,7 @@ impl<'a> BodyTyper<'a> {
         // arm of an element read's union answers the same surface.
         if let Some(Ty::Class { id, .. }) = recv_ty {
             if id.0.as_str() == "ActionController::Parameters"
-                && method.as_str() != "new"
+                && !matches!(method.as_str(), "new" | "tap")
                 && !self.classes().get(id).is_some_and(|c| {
                     c.instance_methods.contains_key(method) || c.class_methods.contains_key(method)
                 })
