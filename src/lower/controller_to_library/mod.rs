@@ -1725,10 +1725,21 @@ fn build_methods(
                     .map(|pos| user_candidates.remove(pos))
             })
             .or_else(|| user_candidates.pop());
-        if has_dispatcher && let Some(user) = &user_method {
+        if has_dispatcher {
             let arms: crate::det::HashSet<Symbol> =
                 publics_inlined.iter().map(|a| a.name.clone()).chain(inherited.iter().cloned()).collect();
-            process_action::report_unrouted_super_targets(&user.body, &arms);
+            let scan = |e: &Expr| process_action::report_unrouted_super_targets(e, &arms);
+            if let Some(user) = &user_method {
+                scan(&user.body);
+                user.params.iter().filter_map(|p| p.default.as_ref()).for_each(scan);
+            }
+            // An ancestor's hook runs under this controller's dispatcher too.
+            for anc in &pa_ancestors {
+                for a in anc.actions().filter(|a| a.name.as_str() == "process_action") {
+                    scan(&a.body);
+                    a.opt_params.iter().for_each(|(_, d)| scan(d));
+                }
+            }
         }
 
         if !chained_pa {

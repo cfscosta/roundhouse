@@ -1038,6 +1038,8 @@ fn super_to_an_unrouted_action_reports_unsupported_error() {
             PathBuf::from("config/routes.rb"),
             br#"Rails.application.routes.draw do
   get "/only_index", to: "unrouted_super#index"
+  get "/child_index", to: "unrouted_child#index"
+  get "/default_index", to: "unrouted_default#index"
 end
 "#
             .to_vec(),
@@ -1057,6 +1059,52 @@ end
 
   def process_action(name)
     super(:show)
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/unrouted_parent_controller.rb"),
+            br#"class UnroutedParentController < ActionController::API
+  private
+
+  def process_action(name)
+    super(:edit)
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/unrouted_child_controller.rb"),
+            br#"class UnroutedChildController < UnroutedParentController
+  def index
+    render plain: "index"
+  end
+
+  def edit
+    render plain: "edit"
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/unrouted_default_controller.rb"),
+            br#"class UnroutedDefaultController < ActionController::API
+  def index
+    render plain: "index"
+  end
+
+  def destroy
+    render plain: "destroy"
+  end
+
+  private
+
+  def process_action(name, result = super(:destroy))
+    result
   end
 end
 "#
@@ -1084,4 +1132,13 @@ end
         }),
         "expected Unsupported error for super(:show), got: {diags:#?}"
     );
+    for target in ["edit", "destroy"] {
+        assert!(
+            diags.iter().any(|d| {
+                d.severity == roundhouse::diagnostic::Severity::Error
+                    && d.message.contains(&format!("`super(:{target})` names an action no route reaches"))
+            }),
+            "expected Unsupported error for super(:{target}), got: {diags:#?}"
+        );
+    }
 }
