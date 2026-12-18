@@ -4846,7 +4846,7 @@ fn ingest_resources_route(
                 // answers them with the human HTML flow.
                 "controller" => controller = rname(&value),
                 "to" => {
-                    let target = string_value(&value).and_then(|to| to.split_once('#').map(|(c, a)| (c.to_string(), a.to_string())));
+                    let target = rstring(&value).and_then(|to| to.split_once('#').map(|(c, a)| (c.to_string(), a.to_string())));
                     let Some((to_controller, action)) = target else {
                         return Err(IngestError::Unsupported {
                             file: file.into(),
@@ -4866,13 +4866,13 @@ fn ingest_resources_route(
                 // path binds `:task_id` and the controller reads
                 // `params[:task_id]`. Dropped, the path bound `:id`
                 // and the lowered action read nil (#84).
-                "param" => param = symbol_or_string_value(&value).map(|s| Symbol::from(s.as_str())),
+                "param" => param = rname(&value).map(|s| Symbol::from(s.as_str())),
                 // `path: "components"` renames the URL SEGMENT and nothing
                 // else (`/components`, still `parts_path` and
                 // `PartsController`). Rails strips the slashes, so
                 // `path: "/components"` is the same segment.
                 "path" => {
-                    let Some(raw) = symbol_or_string_value(&value) else {
+                    let Some(raw) = rname(&value) else {
                         return Err(IngestError::Unsupported {
                             file: file.into(),
                             message: format!(
