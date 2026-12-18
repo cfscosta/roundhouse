@@ -1139,6 +1139,18 @@ pub(super) fn report_unrouted_super_targets(expr: &Expr, arms: &crate::det::Hash
     expr.node.for_each_child(&mut |c| report_unrouted_super_targets(c, arms));
 }
 
+/// Whether `expr` hands `super` a literal action (`super(:show)`), the one form that can run another action.
+pub(super) fn expr_redirects_super(expr: &Expr) -> bool {
+    if let ExprNode::Super { args: Some(list) } = &*expr.node
+        && list.first().is_some_and(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }))
+    {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| found = found || expr_redirects_super(c));
+    found
+}
+
 /// Whether `expr` calls `super` in any form (bare, with arguments, or `super()`).
 pub(super) fn expr_has_super(expr: &Expr) -> bool {
     if matches!(&*expr.node, ExprNode::Super { .. }) {
@@ -1827,8 +1839,9 @@ fn include_check(only: &[Symbol], except: &[Symbol], sel: Selector<'_>) -> Expr 
         Selector::Param(param) => (syms.iter().map(|s| sym_lit(s.as_str())).collect(), var_ref(param)),
         Selector::ActionName => (
             syms.iter().map(|s| syn(ExprNode::Lit { value: Literal::Str { value: s.as_str().to_string() } })).collect(),
+            // `self.` so a block filter's local `action_name` in the same dispatcher does not answer for the reader.
             syn(ExprNode::Send {
-                recv: None,
+                recv: Some(syn(ExprNode::SelfRef)),
                 method: Symbol::from("action_name"),
                 args: vec![],
                 block: None,

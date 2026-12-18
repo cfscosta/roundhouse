@@ -1358,9 +1358,11 @@ fn build_methods(
         .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
     // Nor behind a user `process_action` hook: it can hand `super` another action, while Rails still selects the
     // filters by the routed one, so a filter spliced into the routed action's body would not run.
+    // Only a hook that hands super a literal action (`super(:show)`) can run another one; any other keeps the
+    // splice, which runs inside an earlier around callback as Rails runs the before callback.
     let pa_hooked = std::iter::once(controller)
         .chain(ancestor_chain(controller, all_controllers))
-        .any(|c| c.actions().any(|a| a.name.as_str() == "process_action"));
+        .any(|c| c.actions().any(|a| a.name.as_str() == "process_action" && process_action::expr_redirects_super(&a.body)));
     let inlining_ordered =
         own_filter_inlining_is_ordered(controller, &privs) && !has_descendants && !pa_hooked;
     let own_skipped = own_skipped_before_targets(controller);
@@ -1736,12 +1738,13 @@ fn build_methods(
             // The top hook runs only when every hook below it (middle ancestors, this controller's own) calls super.
             let reaches_top = top_at.is_some_and(|i| {
                 pa_ancestors[i + 1..].iter().filter_map(|anc| last_hook(anc)).all(|a| {
+                    let skip = usize::from(a.params.fields.is_empty());
                     process_action::expr_has_super(&a.body)
-                        || a.opt_params.iter().any(|(_, d)| process_action::expr_has_super(d))
+                        || a.opt_params.iter().skip(skip).any(|(_, d)| process_action::expr_has_super(d))
                         || a.kw_params.iter().filter_map(|(_, d)| d.as_ref()).any(process_action::expr_has_super)
                 }) && user_method.as_ref().is_none_or(|u| {
                     process_action::expr_has_super(&u.body)
-                        || u.params.iter().filter_map(|p| p.default.as_ref()).any(process_action::expr_has_super)
+                        || u.params.iter().skip(1).filter_map(|p| p.default.as_ref()).any(process_action::expr_has_super)
                 })
             });
             match top_at.map(|i| last_hook(pa_ancestors[i])) {

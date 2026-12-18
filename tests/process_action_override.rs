@@ -440,6 +440,7 @@ fn process_action_review_regressions_run_end_to_end() {
   get "/trailshadow_show", to: "trailing_rest_shadow#show"
   get "/routedfilter", to: "routed_filter#index"
   get "/routedfilter_show", to: "routed_filter#show"
+  get "/aroundorder", to: "around_order#index"
 end
 "#
             .to_vec(),
@@ -562,6 +563,35 @@ end
 
   def process_action(name)
     super(:show)
+  end
+end
+"##
+            .to_vec(),
+        ),
+        // 3c. A hook that passes the action on keeps an own before callback inside an earlier around callback.
+        (
+            PathBuf::from("app/controllers/around_order_controller.rb"),
+            br##"class AroundOrderController < ActionController::API
+  around_action :wrap
+  before_action :setup
+
+  def index
+    render plain: request.get_header("ao.log").to_s
+  end
+
+  private
+
+  def wrap
+    request.set_header("ao.log", "#{request.get_header("ao.log")}around>")
+    yield
+  end
+
+  def setup
+    request.set_header("ao.log", "#{request.get_header("ao.log")}before>")
+  end
+
+  def process_action(name)
+    super
   end
 end
 "##
@@ -862,6 +892,7 @@ require_relative "app/controllers/child_hook_controller"
 require_relative "app/controllers/inherit_only_controller"
 require_relative "app/controllers/act_name_controller"
 require_relative "app/controllers/routed_filter_controller"
+require_relative "app/controllers/around_order_controller"
 require_relative "app/controllers/missing_guard_controller"
 require_relative "app/controllers/collide_helper_controller"
 require_relative "app/controllers/default_super_controller"
@@ -899,6 +930,9 @@ raise "act_name after: #{c.request.get_header("an.after").inspect}" unless c.req
 c = run(RoutedFilterController, :index)
 raise "routed_filter: #{c.response.body.inspect}" unless c.response.body == "auth|"
 raise "routed_filter after: #{c.request.get_header("rf.after").inspect}" unless c.request.get_header("rf.after").nil?
+
+c = run(AroundOrderController, :index)
+raise "around_order: #{c.response.body.inspect}" unless c.response.body == "around>before>"
 
 raised_not_found = false
 begin
