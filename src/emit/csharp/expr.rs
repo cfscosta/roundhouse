@@ -1645,7 +1645,7 @@ fn emit_send(
         if let (Some(r), true, ExprNode::Lit { value: Literal::Str { value: repl } }) = (recv, string_pattern, &*args[1].node)
             && !repl.contains('\\')
         {
-            return format!("{}.Replace({}, \"{}\")", emit_expr(r), args_s[0], escape_str(repl));
+            return format!("({}).Replace({}, \"{}\")", emit_expr(r), args_s[0], escape_str(repl));
         }
     }
 
@@ -1664,16 +1664,23 @@ fn emit_send(
 
     // `rjust`/`ljust` pad with a one-character string (or a space); `PadLeft` takes a char, so a longer pad Ruby
     // cycles stays as written.
-    if matches!(method, "rjust" | "ljust") && (args.len() == 1 || args.len() == 2) {
+    // Only a String receiver, and a printable ASCII pad a C# char literal holds as written; a negative width is
+    // Ruby's no-op, where PadLeft throws.
+    if matches!(method, "rjust" | "ljust")
+        && (args.len() == 1 || args.len() == 2)
+        && recv.is_some_and(|r| matches!(r.ty, Some(crate::ty::Ty::Str)))
+    {
         let pad = match args.get(1).map(|a| &*a.node) {
             None => Some(' '),
-            Some(ExprNode::Lit { value: Literal::Str { value } }) if value.chars().count() == 1 => value.chars().next(),
+            Some(ExprNode::Lit { value: Literal::Str { value } }) if value.chars().count() == 1 => {
+                value.chars().next().filter(|c| c.is_ascii_graphic() || *c == ' ')
+            }
             _ => None,
         };
         if let (Some(r), Some(ch)) = (recv, pad) {
             let side = if method == "rjust" { "PadLeft" } else { "PadRight" };
             let ch = match ch { '\'' => "'\\''".to_string(), '\\' => "'\\\\'".to_string(), c => format!("'{c}'") };
-            return format!("{}.{side}((int)({}), {ch})", emit_expr(r), args_s[0]);
+            return format!("({}).{side}(Math.Max(0, (int)({})), {ch})", emit_expr(r), args_s[0]);
         }
     }
 
@@ -2582,15 +2589,17 @@ mod gsub_string_replacement_tests {
     #[test]
     fn a_string_pattern_with_a_string_replacement_is_string_replace() {
         let lit = node(ExprNode::Lit { value: Literal::Str { value: "\"".to_string() } });
-        assert_eq!(emit_expr(&gsub_with(lit, "&quot;")), "name.Replace(\"\\\"\", \"&quot;\")");
-        assert_eq!(emit_expr(&gsub_with(string_var(), "_")), "name.Replace(needle, \"_\")");
+        assert_eq!(emit_expr(&gsub_with(lit, "&quot;")), "(name).Replace(\"\\\"\", \"&quot;\")");
+        assert_eq!(emit_expr(&gsub_with(string_var(), "_")), "(name).Replace(needle, \"_\")");
     }
 
     /// `rjust(n, "0")` pads on the left with that one character, as `PadLeft` does.
     #[test]
     fn rjust_with_a_one_character_pad_is_pad_left() {
+        let mut name = node(ExprNode::Var { id: VarId(0), name: Symbol::from("name") });
+        name.ty = Some(Ty::Str);
         let send = node(ExprNode::Send {
-            recv: Some(node(ExprNode::Var { id: VarId(0), name: Symbol::from("name") })),
+            recv: Some(name),
             method: Symbol::from("rjust"),
             args: vec![
                 node(ExprNode::Lit { value: Literal::Int { value: 9 } }),
@@ -2599,7 +2608,7 @@ mod gsub_string_replacement_tests {
             block: None,
             parenthesized: true,
         });
-        assert_eq!(emit_expr(&send), "name.PadLeft((int)(9L), '0')");
+        assert_eq!(emit_expr(&send), "(name).PadLeft(Math.Max(0, (int)(9L)), '0')");
     }
 
     /// A Ruby back-reference (`\\1`) keeps the previous path.
