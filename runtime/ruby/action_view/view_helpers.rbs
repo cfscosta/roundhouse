@@ -170,6 +170,7 @@ module ActionView
     def self.back_url: () -> String
     def self.link_to: (String text, String href, ?Hash[Symbol, untyped] opts) -> String
     def self.button_to: (String text, String href, ?Hash[Symbol, untyped] opts) -> String
+    def self.button_to_raw: (String text, String href, ?Hash[Symbol, untyped] opts) -> String
 
     # `name` defaults to the address itself; the mail-header options
     # (cc/bcc/body/subject/reply_to) ride in `opts` and are lifted into
