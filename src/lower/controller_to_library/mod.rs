@@ -1356,7 +1356,13 @@ fn build_methods(
     let has_descendants = all_controllers
         .iter()
         .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
-    let inlining_ordered = own_filter_inlining_is_ordered(controller, &privs) && !has_descendants;
+    // Nor behind a user `process_action` hook: it can hand `super` another action, while Rails still selects the
+    // filters by the routed one, so a filter spliced into the routed action's body would not run.
+    let pa_hooked = std::iter::once(controller)
+        .chain(ancestor_chain(controller, all_controllers))
+        .any(|c| c.actions().any(|a| a.name.as_str() == "process_action"));
+    let inlining_ordered =
+        own_filter_inlining_is_ordered(controller, &privs) && !has_descendants && !pa_hooked;
     let own_skipped = own_skipped_before_targets(controller);
     let resolve_own = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| {
         if let Some(a) = privs
@@ -1583,6 +1589,19 @@ fn build_methods(
             view_ivars,
             partials,
         );
+        // Behind a user hook the dispatcher's parameter is what the hook passed to `super`; selective filters read the
+        // routed `action_name` instead, which the entry must then set.
+        let selective = |only: &[Symbol], except: &[Symbol]| !(only.is_empty() && except.is_empty());
+        let stmt_selective = |p: &PreambleStmt| match p {
+            PreambleStmt::Call { filter, .. } => selective(&filter.only, &filter.except),
+            PreambleStmt::Block { only, except, .. } => selective(only, except),
+            PreambleStmt::Lead { .. } => false,
+        };
+        let reads = reads
+            || (wrapped_pa
+                && (preamble.iter().any(stmt_selective)
+                    || wraps.after.iter().any(stmt_selective)
+                    || wraps.around.iter().any(|f| selective(&f.only, &f.except))));
         dispatcher_reads_action_name = reads;
         let mut dispatcher = synthesize_process_action(
             &preamble,

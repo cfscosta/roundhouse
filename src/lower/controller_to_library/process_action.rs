@@ -181,6 +181,7 @@ pub(super) fn synthesize_process_action(
     if emit_entry_guards && reads_action_name {
         stmts.push(assign_action_name_stmt(param));
     }
+    let fsel = if !emit_entry_guards && reads_action_name { Selector::ActionName } else { Selector::Param(param) };
 
     // A route naming an action this controller does not define (no
     // method here or on an ancestor, no template) is Rails'
@@ -206,7 +207,7 @@ pub(super) fn synthesize_process_action(
                 continue;
             }
             PreambleStmt::Call { filter, halt_check } => {
-                (filter_dispatch_stmt(filter, param), *halt_check)
+                (filter_dispatch_stmt(filter, fsel), *halt_check)
             }
             PreambleStmt::Block {
                 body,
@@ -225,7 +226,7 @@ pub(super) fn synthesize_process_action(
                     unless_cond,
                     if_cond_expr,
                     unless_cond_expr,
-                    param,
+                    fsel,
                 ) {
                     Some(cond) => syn(ExprNode::If {
                         cond,
@@ -254,7 +255,7 @@ pub(super) fn synthesize_process_action(
         let mut dispatch = case_dispatch(publics, inherited, deferred_tails, param);
         for f in wraps.around.iter().rev() {
             let wrapped = around_call(f, dispatch.clone());
-            dispatch = match filter_cond(f, param) {
+            dispatch = match filter_cond(f, fsel) {
                 Some(cond) => syn(ExprNode::If { cond, then_branch: wrapped, else_branch: dispatch }),
                 None => wrapped,
             };
@@ -264,7 +265,7 @@ pub(super) fn synthesize_process_action(
         // returned above; an action that raised is in the rescue).
         for a in wraps.after.iter().rev() {
             stmts.push(match a {
-                PreambleStmt::Call { filter, .. } => filter_dispatch_stmt(filter, param),
+                PreambleStmt::Call { filter, .. } => filter_dispatch_stmt(filter, fsel),
                 PreambleStmt::Block {
                     body,
                     only,
@@ -281,7 +282,7 @@ pub(super) fn synthesize_process_action(
                     unless_cond,
                     if_cond_expr,
                     unless_cond_expr,
-                    param,
+                    fsel,
                 ) {
                     Some(cond) => syn(ExprNode::If {
                         cond,
@@ -304,7 +305,7 @@ pub(super) fn synthesize_process_action(
     for (at, f) in prepended_arounds.into_iter().rev() {
         let inner = halts_as_branches(stmts.split_off(at));
         let wrapped = around_call(f, inner.clone());
-        stmts.push(match filter_cond(f, param) {
+        stmts.push(match filter_cond(f, fsel) {
             Some(cond) => syn(ExprNode::If { cond, then_branch: wrapped, else_branch: inner }),
             None => wrapped,
         });
@@ -471,7 +472,7 @@ fn action_not_found_guard(missing: &[Symbol], enclosing_class: &Symbol, param: &
             parenthesized: false,
         });
         syn(ExprNode::If {
-            cond: include_check(missing, &[], param),
+            cond: include_check(missing, &[], Selector::Param(param)),
             then_branch: raise,
             else_branch: empty_seq(),
         })
@@ -1652,10 +1653,20 @@ pub(super) fn halt_if_performed() -> Expr {
     })
 }
 
+/// What a filter's `only:`/`except:` tests: the dispatcher's action parameter, or the request's `action_name`.
+#[derive(Clone, Copy)]
+enum Selector<'a> {
+    Param(&'a str),
+    /// Behind a user `process_action` hook, the parameter is the action the hook handed to `super`; Rails selects
+    /// filters by `action_name`, which stays on the routed action, so a hook's `super(:show)` cannot skip
+    /// `before_action :authenticate, only: :index`.
+    ActionName,
+}
+
 /// `set_X if [:a, :b, ...].include?(action_name)` — or unconditionally
 /// (no filter `only:` / `except:`) just `set_X`. `param` names the
 /// dispatcher parameter that holds the action Symbol.
-fn filter_dispatch_stmt(f: &Filter, param: &str) -> Expr {
+fn filter_dispatch_stmt(f: &Filter, sel: Selector<'_>) -> Expr {
     let target_call = syn(ExprNode::Send {
         recv: None,
         method: f.target.clone(),
@@ -1663,7 +1674,7 @@ fn filter_dispatch_stmt(f: &Filter, param: &str) -> Expr {
         block: None,
         parenthesized: false,
     });
-    match filter_cond(f, param) {
+    match filter_cond(f, sel) {
         Some(cond) => syn(ExprNode::If {
             cond,
             then_branch: target_call,
@@ -1674,7 +1685,7 @@ fn filter_dispatch_stmt(f: &Filter, param: &str) -> Expr {
 }
 
 /// The guard a filter runs under, `None` when it always runs.
-fn filter_cond(f: &Filter, param: &str) -> Option<Expr> {
+fn filter_cond(f: &Filter, sel: Selector<'_>) -> Option<Expr> {
     cond_from_guards(
         &f.only,
         &f.except,
@@ -1682,7 +1693,7 @@ fn filter_cond(f: &Filter, param: &str) -> Option<Expr> {
         &f.unless_cond,
         &f.if_cond_expr,
         &f.unless_cond_expr,
-        param,
+        sel,
     )
 }
 
@@ -1716,11 +1727,11 @@ fn cond_from_guards(
     unless_cond: &Option<Symbol>,
     if_cond_expr: &Option<Expr>,
     unless_cond_expr: &Option<Expr>,
-    param: &str,
+    sel: Selector<'_>,
 ) -> Option<Expr> {
     let mut conds: Vec<Expr> = Vec::new();
     if !(only.is_empty() && except.is_empty()) {
-        conds.push(include_check(only, except, param));
+        conds.push(include_check(only, except, sel));
     }
     let predicate = |name: &Symbol| {
         syn(ExprNode::Send {
@@ -1770,20 +1781,30 @@ fn cond_from_guards(
 /// `[:a, :b].include?(action_name)` — or for `except:`,
 /// `![:a, :b].include?(action_name)` (we pass the list through `not`
 /// upstream; this helper just builds the include? form).
-fn include_check(only: &[Symbol], except: &[Symbol], param: &str) -> Expr {
+fn include_check(only: &[Symbol], except: &[Symbol], sel: Selector<'_>) -> Expr {
     let (syms, negate) = if !only.is_empty() {
         (only, false)
     } else {
         (except, true)
     };
-    let array = syn(ExprNode::Array {
-        elements: syms.iter().map(|s| sym_lit(s.as_str())).collect(),
-        style: ArrayStyle::Brackets,
-    });
+    let (elements, subject) = match sel {
+        Selector::Param(param) => (syms.iter().map(|s| sym_lit(s.as_str())).collect(), var_ref(param)),
+        Selector::ActionName => (
+            syms.iter().map(|s| syn(ExprNode::Lit { value: Literal::Str { value: s.as_str().to_string() } })).collect(),
+            syn(ExprNode::Send {
+                recv: None,
+                method: Symbol::from("action_name"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            }),
+        ),
+    };
+    let array = syn(ExprNode::Array { elements, style: ArrayStyle::Brackets });
     let include = syn(ExprNode::Send {
         recv: Some(array),
         method: Symbol::from("include?"),
-        args: vec![var_ref(param)],
+        args: vec![subject],
         block: None,
         parenthesized: true,
     });

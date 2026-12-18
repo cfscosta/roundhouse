@@ -438,6 +438,8 @@ fn process_action_review_regressions_run_end_to_end() {
   get "/blockdef_show", to: "block_default_shadow#show"
   get "/trailshadow", to: "trailing_rest_shadow#index"
   get "/trailshadow_show", to: "trailing_rest_shadow#show"
+  get "/routedfilter", to: "routed_filter#index"
+  get "/routedfilter_show", to: "routed_filter#show"
 end
 "#
             .to_vec(),
@@ -523,6 +525,43 @@ end
     request.set_header("an.before", action_name)
     super(:show)
     request.set_header("an.after", action_name)
+  end
+end
+"##
+            .to_vec(),
+        ),
+        // 3b. A hook's super(:show) leaves filters selecting on the routed action, as Rails' action_name does.
+        (
+            PathBuf::from("app/controllers/routed_filter_controller.rb"),
+            br##"class RoutedFilterController < ActionController::API
+  before_action :authenticate, only: :index
+  before_action :mark_show, only: [:show]
+  after_action :note_after, except: :index
+
+  def index
+    render plain: "wrong"
+  end
+
+  def show
+    render plain: "#{request.get_header("rf.auth")}|#{request.get_header("rf.show")}"
+  end
+
+  private
+
+  def authenticate
+    request.set_header("rf.auth", "auth")
+  end
+
+  def mark_show
+    request.set_header("rf.show", "show-filter")
+  end
+
+  def note_after
+    request.set_header("rf.after", "after")
+  end
+
+  def process_action(name)
+    super(:show)
   end
 end
 "##
@@ -822,6 +861,7 @@ require_relative "app/controllers/dup_defs_controller"
 require_relative "app/controllers/child_hook_controller"
 require_relative "app/controllers/inherit_only_controller"
 require_relative "app/controllers/act_name_controller"
+require_relative "app/controllers/routed_filter_controller"
 require_relative "app/controllers/missing_guard_controller"
 require_relative "app/controllers/collide_helper_controller"
 require_relative "app/controllers/default_super_controller"
@@ -855,6 +895,10 @@ raise "inherit_only: #{c.response.body.inspect}" unless c.response.body == "pare
 c = run(ActNameController, :index)
 raise "act_name body: #{c.response.body.inspect}" unless c.response.body == "index|index"
 raise "act_name after: #{c.request.get_header("an.after").inspect}" unless c.request.get_header("an.after") == "index"
+
+c = run(RoutedFilterController, :index)
+raise "routed_filter: #{c.response.body.inspect}" unless c.response.body == "auth|"
+raise "routed_filter after: #{c.request.get_header("rf.after").inspect}" unless c.request.get_header("rf.after").nil?
 
 raised_not_found = false
 begin
