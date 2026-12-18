@@ -248,7 +248,8 @@ def sign_saml(
   assertion_extra_attrs: "",
   transforms_xml: %Q(<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms>),
   digest_exclusive: true,
-  extra_attrs_xml: ""
+  extra_attrs_xml: "",
+  subject_confirmation_xml: nil
 )
   nb = (Time.now.utc - 60).strftime("%Y-%m-%dT%H:%M:%SZ")
   noa = not_on_or_after.utc.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -263,7 +264,7 @@ def sign_saml(
     %Q(<saml:Conditions NotBefore="#{nb}" NotOnOrAfter="#{noa}"/>)
   end
   authn_xml = include_authn_statement ? %Q(<saml:AuthnStatement AuthnInstant="#{nb}"/>) : ""
-  assertion_no_sig = %Q(<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="#{assertion_id}" IssueInstant="#{nb}" Version="2.0"#{assertion_extra_attrs}><saml:Issuer>https://idp.example.test</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">#{nameid}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData NotOnOrAfter="#{noa}" Recipient="https://sp.example.test/saml/acs"#{scd_irt_attr}/></saml:SubjectConfirmation></saml:Subject>#{conditions_xml}#{authn_xml}<saml:AttributeStatement><saml:Attribute Name="first_name"><saml:AttributeValue>Alice</saml:AttributeValue></saml:Attribute>#{extra_attrs_xml}</saml:AttributeStatement></saml:Assertion>)
+  assertion_no_sig = %Q(<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="#{assertion_id}" IssueInstant="#{nb}" Version="2.0"#{assertion_extra_attrs}><saml:Issuer>https://idp.example.test</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">#{nameid}</saml:NameID>#{subject_confirmation_xml || %Q(<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData NotOnOrAfter="#{noa}" Recipient="https://sp.example.test/saml/acs"#{scd_irt_attr}/></saml:SubjectConfirmation>)}</saml:Subject>#{conditions_xml}#{authn_xml}<saml:AttributeStatement><saml:Attribute Name="first_name"><saml:AttributeValue>Alice</saml:AttributeValue></saml:Attribute>#{extra_attrs_xml}</saml:AttributeStatement></saml:Assertion>)
   envelope_no_sig = %Q(<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_1" Version="2.0" IssueInstant="#{nb}" Destination="https://sp.example.test/saml/acs"#{resp_irt_attr}#{response_extra_attrs}><saml:Issuer>https://idp.example.test</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>#{assertion_no_sig}</samlp:Response>)
   doc_for_digest = OneLogin::RubySaml::XmlParser.parse(envelope_no_sig)
   assertion_for_digest = doc_for_digest.child_elements("Assertion", "urn:oasis:names:tc:SAML:2.0:assertion")[0]
@@ -402,6 +403,21 @@ bad_scd_b64 = sign_saml(
 )
 r_bad_scd = OneLogin::RubySaml::Response.new(bad_scd_b64, settings: SamlHelper.settings(cert_pem), matches_request_id: req.uuid)
 raise "mismatched SubjectConfirmationData InResponseTo accepted" if r_bad_scd.is_valid?
+
+# ruby-saml 1.18.1 requires a bearer SubjectConfirmation with SubjectConfirmationData, with or without matches_request_id
+[["", "no SubjectConfirmation"],
+ [%Q(<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"/>), "a SubjectConfirmation without data"]].each do |sc_xml, what|
+  b64 = sign_saml(
+    key, cert_pem,
+    nameid: "alice@example.test",
+    not_on_or_after: Time.now + 300,
+    audience: "https://sp.example.test/saml/metadata",
+    subject_confirmation_xml: sc_xml
+  )
+  r = OneLogin::RubySaml::Response.new(b64, settings: SamlHelper.settings(cert_pem))
+  raise "#{what} accepted" if r.is_valid?
+  raise "#{what}: #{r.errors.inspect}" unless r.errors.any? { |e| e.include?("A valid SubjectConfirmation was not found") }
+end
 
 # AttributeValue: xsi:nil (by namespace URI), ordinary empty string, and qualified/unqualified nested NameID
 special_attrs = %Q(<saml:Attribute Name="nil_true"><saml:AttributeValue xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true"/></saml:Attribute><saml:Attribute Name="nil_one"><saml:AttributeValue xmlns:nsx="http://www.w3.org/2001/XMLSchema-instance" nsx:nil="1"/></saml:Attribute><saml:Attribute Name="empty_str"><saml:AttributeValue/></saml:Attribute><saml:Attribute Name="fake_nil"><saml:AttributeValue xmlns:xsi="https://not-xsi.example" xsi:nil="true"/></saml:Attribute><saml:Attribute Name="targeted_id"><saml:AttributeValue><saml:NameID NameQualifier="https://idp.example.test">123</saml:NameID></saml:AttributeValue></saml:Attribute><saml:Attribute Name="plain_nid"><saml:AttributeValue><saml:NameID>456</saml:NameID></saml:AttributeValue></saml:Attribute>)

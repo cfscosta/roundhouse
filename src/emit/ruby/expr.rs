@@ -421,6 +421,16 @@ fn emit_node(n: &ExprNode) -> String {
                 let base = format!("{}.[]({})", emit_postfix_recv(r), args_s.join(", "));
                 return emit_do_block(&base, b);
             }
+            // A block (`RSA.new(pem) { passphrase }`) cannot follow the parenthesized `PKey.read` rewrite.
+            if let (Some(r), Some(b)) = (recv.as_ref(), block.as_ref())
+                && method.as_str() == "new"
+                && matches!(&*r.node, ExprNode::Const { path }
+                    if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["OpenSSL", "PKey", "RSA"]))
+            {
+                let args_s: Vec<String> = args.iter().map(emit_arg).collect();
+                let base = format!("{}.new({})", emit_postfix_recv(r), args_s.join(", "));
+                return emit_do_block(&base, b);
+            }
             let base = emit_send_base(recv.as_ref(), method, args, *parenthesized || (brace && !args.is_empty()));
             match block {
                 None => base,

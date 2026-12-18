@@ -1022,10 +1022,9 @@ module OneLogin
         return fail_with("Missing Subject in Assertion") if subject.nil?
 
         confirmations = subject.child_elements("SubjectConfirmation", SAML_NS)
-        if !@matches_request_id.nil? && confirmations.empty?
-          return fail_with("Missing SubjectConfirmationData InResponseTo")
-        end
-        unless confirmations.empty?
+        # ruby-saml requires one bearer confirmation with SubjectConfirmationData; none at all fails too
+        return fail_with("A valid SubjectConfirmation was not found on this Response") if confirmations.empty?
+        begin
           unless @matches_request_id.nil?
             ci = 0
             while ci < confirmations.length
@@ -1053,12 +1052,21 @@ module OneLogin
               next
             end
             scd = conf.first_child("SubjectConfirmationData", SAML_NS)
-            if !@matches_request_id.nil? && scd.nil?
-              last_err = "Missing SubjectConfirmationData InResponseTo"
+            if scd.nil?
+              last_err = @matches_request_id.nil? ? nil : "Missing SubjectConfirmationData InResponseTo"
               ci += 1
               next
             end
             if scd
+              scd_nb_str = scd.attr("NotBefore")
+              if scd_nb_str && !scd_nb_str.empty?
+                scd_nb = XmlUtil.parse_iso8601_utc(scd_nb_str)
+                if scd_nb.nil? || now + @allowed_clock_drift < scd_nb
+                  last_err = "SubjectConfirmationData is not yet valid"
+                  ci += 1
+                  next
+                end
+              end
               if !@matches_request_id.nil?
                 scd_irt = scd.attr("InResponseTo")
                 if scd_irt.nil? || scd_irt != @matches_request_id
@@ -1091,7 +1099,7 @@ module OneLogin
             valid_bearer = true
             break
           end
-          return fail_with(last_err || "No valid bearer SubjectConfirmation") unless valid_bearer
+          return fail_with(last_err || "A valid SubjectConfirmation was not found on this Response") unless valid_bearer
         end
 
         # 7. Require AuthnStatement on the verified assertion

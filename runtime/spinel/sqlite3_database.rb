@@ -60,7 +60,6 @@ module SQLite3
     def bind_params(*bind_vars)
       raise SQLite3::Exception, "cannot use a closed statement" if @closed
       return self if @stmt.nil?
-      @done = false
       return self if bind_vars.empty?
       @db._rh_bind_params(@stmt, bind_vars)
       self
