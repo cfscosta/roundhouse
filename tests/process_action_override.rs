@@ -1040,6 +1040,8 @@ fn super_to_an_unrouted_action_reports_unsupported_error() {
   get "/only_index", to: "unrouted_super#index"
   get "/child_index", to: "unrouted_child#index"
   get "/default_index", to: "unrouted_default#index"
+  get "/first_default", to: "first_default#index"
+  get "/chain_leaf", to: "chain_leaf#index"
 end
 "#
             .to_vec(),
@@ -1110,6 +1112,65 @@ end
 "#
             .to_vec(),
         ),
+        // Never reported: the first positional's default never runs, and a middle hook's super reaches the hook above.
+        (
+            PathBuf::from("app/controllers/first_default_controller.rb"),
+            br#"class FirstDefaultController < ActionController::API
+  def index
+    render plain: "index"
+  end
+
+  def preview
+    render plain: "preview"
+  end
+
+  private
+
+  def process_action(name = super(:preview))
+    super
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/chain_top_controller.rb"),
+            br#"class ChainTopController < ActionController::API
+  private
+
+  def process_action(name)
+    super(:index)
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/chain_middle_controller.rb"),
+            br#"class ChainMiddleController < ChainTopController
+  private
+
+  def process_action(name)
+    super(:archive)
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/chain_leaf_controller.rb"),
+            br#"class ChainLeafController < ChainMiddleController
+  def index
+    render plain: "index"
+  end
+
+  def archive
+    render plain: "archive"
+  end
+end
+"#
+            .to_vec(),
+        ),
     ]
     .into_iter()
     .collect();
@@ -1139,6 +1200,12 @@ end
                     && d.message.contains(&format!("`super(:{target})` names an action no route reaches"))
             }),
             "expected Unsupported error for super(:{target}), got: {diags:#?}"
+        );
+    }
+    for target in ["preview", "archive"] {
+        assert!(
+            !diags.iter().any(|d| d.message.contains(&format!("`super(:{target})`"))),
+            "super(:{target}) never reaches the dispatcher, got: {diags:#?}"
         );
     }
 }

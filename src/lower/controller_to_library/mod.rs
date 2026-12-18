@@ -1729,15 +1729,22 @@ fn build_methods(
             let arms: crate::det::HashSet<Symbol> =
                 publics_inlined.iter().map(|a| a.name.clone()).chain(inherited.iter().cloned()).collect();
             let scan = |e: &Expr| process_action::report_unrouted_super_targets(e, &arms);
-            if let Some(user) = &user_method {
-                scan(&user.body);
-                user.params.iter().filter_map(|p| p.default.as_ref()).for_each(scan);
-            }
-            // An ancestor's hook runs under this controller's dispatcher too.
-            for anc in &pa_ancestors {
-                for a in anc.actions().filter(|a| a.name.as_str() == "process_action") {
+            // Only the topmost hook's `super` reaches the dispatcher (a lower one's reaches its parent's hook), and
+            // only its last definition is emitted; the first positional's default never runs, dispatch supplies it.
+            let top = pa_ancestors
+                .iter()
+                .find_map(|anc| anc.actions().filter(|a| a.name.as_str() == "process_action").last());
+            match top {
+                Some(a) => {
                     scan(&a.body);
-                    a.opt_params.iter().for_each(|(_, d)| scan(d));
+                    let skip = usize::from(a.params.fields.is_empty());
+                    a.opt_params.iter().skip(skip).for_each(|(_, d)| scan(d));
+                }
+                None => {
+                    if let Some(user) = &user_method {
+                        scan(&user.body);
+                        user.params.iter().skip(1).filter_map(|p| p.default.as_ref()).for_each(scan);
+                    }
                 }
             }
         }
