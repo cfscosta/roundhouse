@@ -1637,6 +1637,18 @@ fn emit_send(
         }
     }
 
+    // A String pattern is a needle: `string.Replace` replaces every occurrence, as `gsub` does. A backslash in the
+    // replacement is a Ruby back-reference (`\\0`, `\\&`), which `string.Replace` would write literally.
+    if method == "gsub" && args.len() == 2 {
+        let string_pattern = matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } })
+            || matches!(args[0].ty, Some(crate::ty::Ty::Str));
+        if let (Some(r), true, ExprNode::Lit { value: Literal::Str { value: repl } }) = (recv, string_pattern, &*args[1].node)
+            && !repl.contains('\\')
+        {
+            return format!("{}.Replace({}, \"{}\")", emit_expr(r), args_s[0], escape_str(repl));
+        }
+    }
+
     // `recv.gsub(regex, hash)` → `regex.Replace(recv, m => hash[m] ?? m)`.
     // The pattern is a `Regex` (constant/literal), so dispatch off it.
     if method == "gsub" && args.len() == 2 {
@@ -2548,6 +2560,15 @@ mod gsub_string_replacement_tests {
     #[test]
     fn a_string_pattern_does_not_take_the_regex_arm() {
         assert!(!emit_expr(&gsub_with(string_var(), "_")).contains("needle.Replace(name, \"_\")"));
+    }
+
+    /// A String pattern with a String replacement is `string.Replace`, which replaces every occurrence
+    /// (`"&quot;".GetValueOrDefault(…)` from the table arm did not compile).
+    #[test]
+    fn a_string_pattern_with_a_string_replacement_is_string_replace() {
+        let lit = node(ExprNode::Lit { value: Literal::Str { value: "\"".to_string() } });
+        assert_eq!(emit_expr(&gsub_with(lit, "&quot;")), "name.Replace(\"\\\"\", \"&quot;\")");
+        assert_eq!(emit_expr(&gsub_with(string_var(), "_")), "name.Replace(needle, \"_\")");
     }
 
     /// A Ruby back-reference (`\\1`) keeps the previous path.
