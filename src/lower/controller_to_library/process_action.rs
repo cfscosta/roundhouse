@@ -1139,6 +1139,16 @@ pub(super) fn report_unrouted_super_targets(expr: &Expr, arms: &crate::det::Hash
     expr.node.for_each_child(&mut |c| report_unrouted_super_targets(c, arms));
 }
 
+/// Whether `expr` calls `super` in any form (bare, with arguments, or `super()`).
+pub(super) fn expr_has_super(expr: &Expr) -> bool {
+    if matches!(&*expr.node, ExprNode::Super { .. }) {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| found = found || expr_has_super(c));
+    found
+}
+
 fn expr_has_bare_super(expr: &Expr) -> bool {
     if matches!(&*expr.node, ExprNode::Super { args: None }) {
         return true;

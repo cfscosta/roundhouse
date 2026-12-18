@@ -1731,16 +1731,29 @@ fn build_methods(
             let scan = |e: &Expr| process_action::report_unrouted_super_targets(e, &arms);
             // Only the topmost hook's `super` reaches the dispatcher (a lower one's reaches its parent's hook), and
             // only its last definition is emitted; the first positional's default never runs, dispatch supplies it.
-            let top = pa_ancestors
-                .iter()
-                .find_map(|anc| anc.actions().filter(|a| a.name.as_str() == "process_action").last());
-            match top {
-                Some(a) => {
-                    scan(&a.body);
-                    let skip = usize::from(a.params.fields.is_empty());
-                    a.opt_params.iter().skip(skip).for_each(|(_, d)| scan(d));
+            let last_hook = |c: &Controller| c.actions().filter(|a| a.name.as_str() == "process_action").last().cloned();
+            let top_at = pa_ancestors.iter().position(|anc| last_hook(anc).is_some());
+            // The top hook runs only when every hook below it (middle ancestors, this controller's own) calls super.
+            let reaches_top = top_at.is_some_and(|i| {
+                pa_ancestors[i + 1..].iter().filter_map(|anc| last_hook(anc)).all(|a| {
+                    process_action::expr_has_super(&a.body)
+                        || a.opt_params.iter().any(|(_, d)| process_action::expr_has_super(d))
+                        || a.kw_params.iter().filter_map(|(_, d)| d.as_ref()).any(process_action::expr_has_super)
+                }) && user_method.as_ref().is_none_or(|u| {
+                    process_action::expr_has_super(&u.body)
+                        || u.params.iter().filter_map(|p| p.default.as_ref()).any(process_action::expr_has_super)
+                })
+            });
+            match top_at.map(|i| last_hook(pa_ancestors[i])) {
+                Some(Some(a)) => {
+                    if reaches_top {
+                        scan(&a.body);
+                        let skip = usize::from(a.params.fields.is_empty());
+                        a.opt_params.iter().skip(skip).for_each(|(_, d)| scan(d));
+                        a.kw_params.iter().filter_map(|(_, d)| d.as_ref()).for_each(scan);
+                    }
                 }
-                None => {
+                _ => {
                     if let Some(user) = &user_method {
                         scan(&user.body);
                         user.params.iter().skip(1).filter_map(|p| p.default.as_ref()).for_each(scan);

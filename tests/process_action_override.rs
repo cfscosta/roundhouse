@@ -1042,6 +1042,8 @@ fn super_to_an_unrouted_action_reports_unsupported_error() {
   get "/default_index", to: "unrouted_default#index"
   get "/first_default", to: "first_default#index"
   get "/chain_leaf", to: "chain_leaf#index"
+  get "/no_super_child", to: "no_super_child#index"
+  get "/kw_child", to: "kw_child#index"
 end
 "#
             .to_vec(),
@@ -1171,6 +1173,62 @@ end
 "#
             .to_vec(),
         ),
+        // A child that overrides the hook without super never reaches its parent's: not reported.
+        (
+            PathBuf::from("app/controllers/hidden_parent_controller.rb"),
+            br#"class HiddenParentController < ActionController::API
+  private
+
+  def process_action(name)
+    super(:hidden)
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/no_super_child_controller.rb"),
+            br#"class NoSuperChildController < HiddenParentController
+  def index
+    render plain: "index"
+  end
+
+  private
+
+  def process_action(name)
+    render plain: "child"
+  end
+end
+"#
+            .to_vec(),
+        ),
+        // A top hook's keyword default is evaluated with its super: reported.
+        (
+            PathBuf::from("app/controllers/kw_parent_controller.rb"),
+            br#"class KwParentController < ActionController::API
+  private
+
+  def process_action(name, result: super(:kwshow))
+    result
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/kw_child_controller.rb"),
+            br#"class KwChildController < KwParentController
+  def index
+    render plain: "index"
+  end
+
+  def kwshow
+    render plain: "kwshow"
+  end
+end
+"#
+            .to_vec(),
+        ),
     ]
     .into_iter()
     .collect();
@@ -1193,7 +1251,7 @@ end
         }),
         "expected Unsupported error for super(:show), got: {diags:#?}"
     );
-    for target in ["edit", "destroy"] {
+    for target in ["edit", "destroy", "kwshow"] {
         assert!(
             diags.iter().any(|d| {
                 d.severity == roundhouse::diagnostic::Severity::Error
@@ -1202,7 +1260,7 @@ end
             "expected Unsupported error for super(:{target}), got: {diags:#?}"
         );
     }
-    for target in ["preview", "archive"] {
+    for target in ["preview", "archive", "hidden"] {
         assert!(
             !diags.iter().any(|d| d.message.contains(&format!("`super(:{target})`"))),
             "super(:{target}) never reaches the dispatcher, got: {diags:#?}"
