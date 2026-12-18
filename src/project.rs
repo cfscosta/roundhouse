@@ -2117,6 +2117,132 @@ fn inject_array_column_require(files: &mut [(String, String)], app: &App) -> Res
     Ok(())
 }
 
+fn app_uses_active_record_encryption(app: &App) -> bool {
+    if app.models.iter().any(|m| !crate::lower::encrypts::encrypts_decls(m).is_empty()) {
+        return true;
+    }
+    fn mentions_ar_encryption(expr: &crate::expr::Expr) -> bool {
+        if let crate::expr::ExprNode::Const { path } = &*expr.node {
+            let parts: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+            if parts.starts_with(&["ActiveRecord", "Encryption"]) {
+                return true;
+            }
+        }
+        if let crate::expr::ExprNode::Defined { operand } = &*expr.node
+            && mentions_ar_encryption(operand)
+        {
+            return true;
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |c| {
+            if !found && mentions_ar_encryption(c) {
+                found = true;
+            }
+        });
+        found
+    }
+    fn method_mentions(m: &crate::dialect::MethodDef) -> bool {
+        mentions_ar_encryption(&m.body)
+            || m.params.iter().filter_map(|p| p.default.as_ref()).any(mentions_ar_encryption)
+    }
+    fn class_mentions(lc: &crate::dialect::LibraryClass) -> bool {
+        lc.methods.iter().any(method_mentions)
+            || lc.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
+            || lc.unknown_calls.iter().any(mentions_ar_encryption)
+    }
+    if app.boot_program.iter().any(mentions_ar_encryption) {
+        return true;
+    }
+    let mut found = false;
+    crate::lower::for_each_hook_body_ref(app, &mut |e| {
+        if !found && mentions_ar_encryption(e) {
+            found = true;
+        }
+    });
+    if found {
+        return true;
+    }
+    for view in &app.views {
+        if mentions_ar_encryption(&view.body)
+            || view.strict_locals.iter().flatten().filter_map(|p| p.default.as_ref()).any(mentions_ar_encryption)
+        {
+            return true;
+        }
+    }
+    for model in &app.models {
+        for item in &model.body {
+            if let crate::dialect::ModelBodyItem::Method { method, .. } = item
+                && method_mentions(method)
+            {
+                return true;
+            }
+        }
+    }
+    if app.library_classes.iter().chain(app.rails_application.iter()).any(class_mentions) {
+        return true;
+    }
+    for controller in &app.controllers {
+        for item in &controller.body {
+            if let crate::dialect::ControllerBodyItem::Action { action, .. } = item
+                && action.kw_params.iter().filter_map(|(_, e)| e.as_ref()).any(mentions_ar_encryption)
+            {
+                return true;
+            }
+        }
+    }
+    for tm in &app.test_modules {
+        if tm.setup.as_ref().is_some_and(mentions_ar_encryption)
+            || tm.tests.iter().any(|t| mentions_ar_encryption(&t.body))
+            || tm.helpers.iter().any(method_mentions)
+            || tm.inner_classes.iter().any(class_mentions)
+            || tm.constants.iter().any(|(_, e)| mentions_ar_encryption(e))
+        {
+            return true;
+        }
+    }
+    for fixture in &app.fixtures {
+        if fixture.preamble.iter().any(mentions_ar_encryption)
+            || fixture.records.values().flat_map(|r| r.values()).any(|value| {
+                matches!(value, crate::dialect::FixtureValue::Ruby(e) if mentions_ar_encryption(e))
+            })
+        {
+            return true;
+        }
+    }
+    if app.routes.direct_helpers.iter().any(|h| mentions_ar_encryption(&h.body)) {
+        return true;
+    }
+    for function in &app.sql_functions {
+        let hit = match &function.kind {
+            crate::app::SqlFunctionKind::Scalar { method } => method_mentions(method),
+            crate::app::SqlFunctionKind::Aggregate { step, finalize } => method_mentions(step) || method_mentions(finalize),
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// `boot.rb` requires `runtime/active_record_encryption` after the JSON-column
+/// seam, only for an app that declares `encrypts` or configures
+/// `ActiveRecord::Encryption` at boot. Both Spinel and the ruby overlay call this.
+fn inject_active_record_encryption_require(files: &mut [(String, String)], app: &App) -> Result<(), String> {
+    if !app_uses_active_record_encryption(app) {
+        return Ok(());
+    }
+    let anchor = "require_relative \"runtime/json_column\"\n";
+    let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
+        return Err("boot.rb missing for the active_record_encryption require".into());
+    };
+    if boot.contains("require_relative \"runtime/active_record_encryption\"") {
+        return Ok(());
+    }
+    let at = boot.find(anchor).ok_or("boot.rb missing the json_column require (active_record_encryption anchor)")?;
+    boot.insert_str(at + anchor.len(), "require_relative \"runtime/active_record_encryption\"\n");
+    Ok(())
+}
+
 fn inject_cruby_date_calendar_boot_requires(
     files: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
@@ -6136,6 +6262,15 @@ fn ruby_family_runtime_files(
                         require \"concurrent\"\n"
                 .to_string();
         }
+        // `Zip` (`rubyzip`): the gem on the ruby family, the pure-Ruby Zlib
+        // port at `runtime/spinel/rubyzip.rb` on spinel.
+        if path == "runtime/rubyzip.rb" {
+            *content = "# The rubyzip gem's own — see `project::ruby_runtime_files`.\n\
+                        # The port at runtime/spinel/rubyzip.rb exists for spinel;\n\
+                        # this tree loads the real gem.\n\
+                        require \"zip\"\n"
+                .to_string();
+        }
     }
 
     // The image processor over the ruby-vips GEM when the app declares
@@ -6211,6 +6346,7 @@ fn ruby_family_runtime_files(
                 format!("{TIME_PARSING_REQUIRE}{db_jruby}"),
             ));
             apply_database_pragmas(&mut files, app);
+            apply_database_pool_sizes(&mut files, app);
             apply_jruby_gemfile(&mut files)?;
         }
     }
@@ -6341,6 +6477,15 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    // `CableSolid`: config/cable.yml's solid_cable, over the sqlite3 gem
+    // the CRuby Db shim loads. JRuby has no sqlite3 gem, so its tree
+    // keeps the façade and broadcasts stay in each process there.
+    if let (Some(config), RubyFlavor::CRuby) = (&app.cable_solid, flavor) {
+        let Some((_, content)) = files.iter_mut().find(|(p, _)| p == "runtime/solid_cable.rb") else {
+            return Err("ruby_overlay lost runtime/solid_cable.rb".to_string());
+        };
+        *content = apply_solid_cable(content, config)?;
+    }
     // The middleware the app's gems' Railties `use`, outermost first, as Rails stacks them.
     if !app.gem_middlewares.is_empty() {
         let stacked = stack_middlewares(&app.gem_middlewares, &app.gem_middleware_blocks, &app.gem_middleware_args, "app");
@@ -6448,6 +6593,7 @@ fn ruby_family_runtime_files(
         inject_cruby_date_calendar_boot_requires(&mut files)?;
     }
     inject_array_column_require(&mut files, app)?;
+    inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
     // coders over CRuby's Psych.
     files.retain(|(p, _)| p != "runtime/json_store.rb" && p != "runtime/serialize_coders.rb");
@@ -7344,11 +7490,17 @@ fn apply_postgresql_tree(files: &mut Vec<(String, String)>, app: &App, target: R
     }
 
     // The gem, and a fresh lock: the committed one is SQLite's.
+    // Keep `sqlite3` alongside `pg` when CRuby uses Solid Cable over a separate SQLite database.
     let gemfile = files.iter_mut().find(|(p, _)| p == "Gemfile").ok_or("PostgreSQL tree: Gemfile not found")?;
     if !gemfile.1.contains("gem \"sqlite3\"") {
         return Err("PostgreSQL tree: expected `gem \"sqlite3\"` in the scaffold Gemfile".to_string());
     }
-    gemfile.1 = gemfile.1.replace("gem \"sqlite3\"", "gem \"pg\"");
+    let pg_gems = if app.cable_solid.is_some() && matches!(target, RequireTarget::RubyFamily) {
+        "gem \"pg\"\ngem \"sqlite3\""
+    } else {
+        "gem \"pg\""
+    };
+    gemfile.1 = gemfile.1.replace("gem \"sqlite3\"", pg_gems);
 
     const SERVER_POSTGRESQL: &str = "    # PostgreSQL: the server DATABASE_URL names, else libpq's PG*\n    # variables (apply_postgresql_tree).\n    path = ENV.fetch(\"DATABASE_URL\", \"\")\n";
     // `SqliteAdapter.configure` creates a SQLite file's directory first, as Rails' SQLite3Adapter does; for a URL it
@@ -8498,6 +8650,40 @@ fn apply_database_pragmas(files: &mut [(String, String)], app: &App) {
     }
 }
 
+/// `config/database.yml`'s literal pool sizes (`App::database_pool_sizes`,
+/// see `ingest::database_yml`) into the threaded Db shims'
+/// `configured_pool_size`, the pool `configure` opens when not given one:
+/// one arm per environment, keyed on the parked `Rails.env_name` as the
+/// pragmas are. An environment without one keeps the shim's default.
+fn apply_database_pool_sizes(files: &mut [(String, String)], app: &App) {
+    const MARK: &str = "# >>> generated: database-pool-size\n";
+    const TAIL_MARK: &str = "# <<< generated: database-pool-size\n";
+    if app.database_pool_sizes.is_empty() {
+        return;
+    }
+    for (path, content) in files.iter_mut() {
+        if !path.starts_with("runtime/db") || !path.ends_with(".rb") {
+            continue;
+        }
+        let Some(mark) = content.find(MARK) else { continue };
+        let line_start = content[..mark].rfind('\n').map_or(0, |i| i + 1);
+        let indent = content[line_start..mark].to_string();
+        let Some(rel_end) = content[mark..].find(TAIL_MARK) else { continue };
+        let end = mark + rel_end + TAIL_MARK.len();
+        let mut generated = format!("{MARK}{indent}case Rails.env_name.to_s\n");
+        for (env, size) in &app.database_pool_sizes {
+            let names = if env == "development" {
+                format!("{}, \"\"", crate::emit::ruby::expr::ruby_str_literal(env))
+            } else {
+                crate::emit::ruby::expr::ruby_str_literal(env)
+            };
+            generated.push_str(&format!("{indent}when {names}\n{indent}  size = {size}\n"));
+        }
+        generated.push_str(&format!("{indent}end\n{indent}{TAIL_MARK}"));
+        content.replace_range(mark..end, &generated);
+    }
+}
+
 /// `App::database_routes` into the Spinel SQLite shim's `Db.configure`:
 /// one `route` per shard and role, under an arm per environment whose
 /// configurations the runtime can open (`Database::routable`). The
@@ -8683,6 +8869,32 @@ fn worker_defaults_source(defaults: &crate::app::SidekiqWorkerDefaults) -> Strin
         method("sidekiq_worker_scheduled_poll_interval", float(defaults.average_scheduled_poll_interval)),
     ]
     .concat()
+}
+
+/// `runtime/solid_cable.rb`'s generated block for an app whose
+/// config/cable.yml names `adapter: solid_cable` for production
+/// (`App::cable_solid`): the cable database's file and solid_cable's
+/// settings, in place of the façade's `configured? false`.
+fn apply_solid_cable(content: &str, config: &crate::app::CableSolidConfig) -> Result<String, String> {
+    use crate::emit::ruby::expr::ruby_str_literal;
+    const HEAD: &str = "  # >>> generated: solid-cable\n";
+    const TAIL: &str = "  # <<< generated: solid-cable\n";
+    let (Some(start), Some(end)) = (content.find(HEAD), content.find(TAIL)) else {
+        return Err("runtime/solid_cable.rb lost its generated: solid-cable markers".to_string());
+    };
+    let float = |v: f64| if v.fract() == 0.0 { format!("{v:.1}") } else { format!("{v}") };
+    let method = |name: &str, body: String| format!("  def self.{name}\n    {body}\n  end\n");
+    let body = [
+        method("configured?", "true".to_string()),
+        method("database_file", ruby_str_literal(&config.database_file)),
+        method("polling_interval", float(config.polling_interval)),
+        method("message_retention", float(config.message_retention)),
+        method("trim_batch_size", config.trim_batch_size.to_string()),
+        method("autotrim?", config.autotrim.to_string()),
+        method("channel_prefix", ruby_str_literal(&config.channel_prefix)),
+    ]
+    .join("\n");
+    Ok(format!("{}{HEAD}{body}{}", &content[..start], &content[end..]))
 }
 
 /// Whether the tree sends broadcasts through Redis: on `:sidekiq`
@@ -10287,8 +10499,13 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActiveRecord::ConnectionFailed",
     "ActiveRecord::ConnectionTimeoutError",
     "ActiveRecord::NoDatabaseError",
+    "ActiveRecord::Encryption",
+    "ActiveRecord::Encryption::Config",
+    "ActiveRecord::Encryption::Errors::Base",
     "ActiveRecord::Encryption::Errors::Decryption",
     "ActiveRecord::Encryption::Errors::Configuration",
+    "ActiveRecord::Encryption::Errors::EncryptedContentIntegrity",
+    "ActiveRecord::Encryption::Errors::KeyProvider",
     "ActiveRecord::StaleObjectError",
     // `runtime/ruby/active_record/preloading.rb`. The two-keyword call
     // lowers away; the class value does not ship on a strict target.
@@ -10415,7 +10632,13 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "JSON::GeneratorError"
         // Ported for spinel (`runtime/ruby/rack_utils.rb`), the gem's own on
         // the ruby family; no strict target loads either.
-        | "Rack::Utils" | "Rack::BodyProxy"
+        | "Rack::Utils" | "Rack::BodyProxy" | "Rack::BadRequest" | "Rack::Multipart"
+        | "Rack::Multipart::Error" | "Rack::Multipart::BoundaryTooLongError"
+        | "Rack::Multipart::MultipartPartLimitError" | "Rack::Multipart::MultipartTotalPartLimitError"
+        // `runtime/spinel/rubyzip.rb` on spinel, the rubyzip gem on the ruby family.
+        | "Zip" | "Zip::File" | "Zip::Entry" | "Zip::EntryInputStream" | "Zip::InputStream"
+        | "Zip::BufferIO" | "Zip::OutputStream"
+        | "Zip::Error" | "Zip::CompressionMethodError" | "Zip::EntryNameError"
         // `runtime/ruby/active_support_ext.rb` ships to the ruby family
         // and spinel only.
         | "ActiveSupport::JSON" | "ActiveSupport::Deprecation" | "ActiveSupport::Deprecation::DeprecatedConstantAccessor"
@@ -10429,7 +10652,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // default gem / `packages/fileutils`; the Rails classes come
         // with `runtime/spinel/active_record_db_config.rb`.
         | "SQLite3::Database" | "SQLite3::Exception" | "SQLite3::CantOpenException"
-        | "SQLite3::BusyException" | "SQLite3::SQLException"
+        | "SQLite3::BusyException" | "SQLite3::SQLException" | "SQLite3::AuthorizationException"
         | "FileUtils" | "ActiveRecord::ConnectionAdapters::SQLite3Adapter"
         // runtime/spinel/active_support_cache.rb.
         | "ActiveSupport::Cache" | "ActiveSupport::Cache::MemoryStore"
@@ -10501,6 +10724,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "cast_boolean"),
     ("ActiveSupport", "cast_datetime"),
     ("ActiveSupport", "change_time_usec"),
+    ("ActiveSupport", "change_time"),
     ("ActiveSupport", "deep_stringify_keys"),
     ("ActiveSupport", "deep_stringify_keys_value"),
     ("ActiveSupport", "deep_symbolize_keys"),
@@ -10509,6 +10733,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "deep_transform_values!"),
     ("ActiveSupport", "deep_transform_keys"),
     ("ActiveSupport", "deep_transform_keys!"),
+    ("ActiveSupport", "hash_extract!"),
     ("ActiveSupport", "deep_walk_shell"),
     ("ActiveSupport", "deep_walk_source"),
     ("ActiveSupport", "deep_walk_children"),
@@ -10538,7 +10763,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
 /// `attributes_before_type_cast` is a Hash of every column's raw stored
 /// value, one value type per column, which a strict target's Hash cannot
 /// hold.
-const RUBY_SPINEL_ONLY_INSTANCE_METHODS: &[&str] = &["attributes_before_type_cast", "assign_attributes"];
+const RUBY_SPINEL_ONLY_INSTANCE_METHODS: &[&str] = &["attributes_before_type_cast", "assign_attributes", "attributes="];
 
 /// True only for an application model instance (including nullable model
 /// unions) that does not define its own method with this spelling.
@@ -10796,6 +11021,28 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                     target.as_str(),
                     "builtin subclass",
                     format!("`{}` subclasses {}, which the {} emit has no class to extend", lc.name.0.as_str(), parent.0.as_str(), target.as_str()),
+                );
+            }
+        }
+    }
+    // A test class body's `Model.prepend(Hooks)` (or block callback, which
+    // becomes one): the ruby family writes the statement after the hoisted
+    // module and CRuby runs it. Nothing else has been run with a model
+    // reopened from a test; the source-walking targets keep the statement.
+    if !matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Roda | BuildTarget::Futamura) {
+        for module in &app.test_modules {
+            for (model, hooks, span) in &module.prepends {
+                emit::diagnostics::report_unsupported(
+                    *span,
+                    target.as_str(),
+                    "test prepend",
+                    format!(
+                        "`{}` prepends `{}` onto `{}` from a test class body; the {} emit has not been run with a model reopened from a test",
+                        module.name.0.as_str(),
+                        hooks.0.as_str(),
+                        model.0.as_str(),
+                        target.as_str()
+                    ),
                 );
             }
         }
@@ -12155,6 +12402,18 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     files.retain(|(p, _)| p != "runtime/array_column_pg.rb");
     inject_array_column_require(&mut files, app)?;
 
+    // `encrypts :col` column encryption seam (`ActiveRecord::Encryption`), only
+    // for an app that declares `encrypts` or configures encryption at boot.
+    if app_uses_active_record_encryption(app) {
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/active_record_encryption.rbs")
+            .map_err(|e| format!("read runtime/spinel/active_record_encryption.rbs: {e}"))?;
+        files.push(("sig/runtime/active_record_encryption.rbs".to_string(), rbs));
+    } else {
+        files.retain(|(p, _)| p != "runtime/active_record_encryption.rb");
+    }
+    files.retain(|(p, _)| p != "runtime/active_record_encryption.rbs");
+    inject_active_record_encryption_require(&mut files, app)?;
+
     // `store :col, coder: JSON`'s indifferent Hash and codec, only for an app that declares one.
     if app.models.iter().any(|m| !crate::lower::serialize::json_store_columns(m).is_empty()) {
         let rbs = crate::runtime_files::read_to_string("runtime/spinel/json_store.rbs")
@@ -12811,6 +13070,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // Every SQLite shim in the base set (db.rb, db_cruby.rb); the JDBC one
     // is read in later, by `ruby_family_runtime_files`.
     apply_database_pragmas(&mut files, app);
+    apply_database_pool_sizes(&mut files, app);
     apply_database_routes(&mut files, app);
     apply_attachable_locate(&mut files, app);
     // Same reason: both lanes require `runtime/job_registry.rb`.
@@ -13199,7 +13459,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 7] = [
+    const TEST_GEMS: [(Marker, &str, &str); 8] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -13222,6 +13482,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
         (Marker::Constant("JWT"), "jwt", "jwt"),
         (Marker::Constant("RestClient"), "rest-client", "rest-client"),
         (Marker::Constant("WebAuthn"), "webauthn", "webauthn"),
+        (Marker::Constant("Zip"), "rubyzip", "zip"),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
@@ -13754,15 +14015,23 @@ fn apply_runtime_gem_wiring(files: &mut Vec<(String, String)>, app: &App) -> Res
     if needed.is_empty() && gated.is_empty() {
         return Ok(());
     }
+    let mut pinned_from_lock = false;
     if let Some((_, gemfile)) = files.iter_mut().find(|(path, _)| path == "Gemfile") {
         for gem in &needed {
-            let declaration = runtime_gem_declaration(app.gem_lock.as_ref(), gem, false)?;
+            let pin = *gem == "rubyzip";
+            let declaration = runtime_gem_declaration(app.gem_lock.as_ref(), gem, pin)?;
             if app.gem_lock.as_ref().is_some_and(|lock| lock.is_from_git(gem)) {
                 ensure_runtime_gem_declaration(gemfile, gem, &declaration);
             } else if !gemfile_declares_outside_test_group(gemfile, gem) {
                 ensure_runtime_gem_declaration(gemfile, gem, &declaration);
+                if pin && app.gem_lock.as_ref().and_then(|lock| lock.version_of(gem)).is_some() {
+                    pinned_from_lock = true;
+                }
             }
         }
+    }
+    if pinned_from_lock {
+        files.retain(|(path, _)| path != "Gemfile.lock");
     }
     for row in gated {
         if !needed.contains(&row.gem.as_str()) {
@@ -16265,11 +16534,12 @@ fn lane_test_class(line: &str) -> Option<String> {
     // The parents `emit::ruby` leaves on a test class: `TestBase` is
     // what `ActiveSupport::TestCase` becomes; the rest are the
     // harness's own subclasses of it (runtime/spinel/test/test_helper.rb).
-    const LANE_PARENTS: [&str; 6] = [
+    const LANE_PARENTS: [&str; 7] = [
         "< TestBase",
         "< ActionDispatch::IntegrationTest",
         "< ActionController::TestCase",
         "< ActionView::TestCase",
+        "< ActiveJob::TestCase",
         "< ActionCable::Channel::TestCase",
         "< ActionCable::Connection::TestCase",
     ];
@@ -17800,12 +18070,13 @@ mod tests {
     /// and requires it.
     #[test]
     fn a_test_body_naming_a_ruby_family_gem_declares_it() {
-        for (body, gem) in [
-            ("Retryable.retryable(tries: 2) { 1 }", "retryable"),
-            ("JWT.encode({ a: 1 }, \"k\", \"HS256\")", "jwt"),
-            ("RestClient.get(\"http://example.test\")", "rest-client"),
-            ("client = ::RestClient", "rest-client"),
-            ("WebAuthn.generate_user_id", "webauthn"),
+        for (body, gem, entry) in [
+            ("Retryable.retryable(tries: 2) { 1 }", "retryable", "retryable"),
+            ("JWT.encode({ a: 1 }, \"k\", \"HS256\")", "jwt", "jwt"),
+            ("RestClient.get(\"http://example.test\")", "rest-client", "rest-client"),
+            ("client = ::RestClient", "rest-client", "rest-client"),
+            ("WebAuthn.generate_user_id", "webauthn", "webauthn"),
+            ("Zip::File.open(\"a.zip\") { |z| z }", "rubyzip", "zip"),
         ] {
             let mut files = vec![
                 ("test/test_helper.rb".to_string(), "require_relative \"../boot\"\n".to_string()),
@@ -17819,7 +18090,7 @@ mod tests {
             let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
             assert!(gemfile.contains(&format!("{gem:?}")), "{gem}: {gemfile}");
             let helper = &files.iter().find(|(p, _)| p == "test/test_helper.rb").unwrap().1;
-            assert!(helper.contains(&format!("require {gem:?}")), "{gem}: {helper}");
+            assert!(helper.contains(&format!("require {entry:?}")), "{gem}: {helper}");
         }
     }
 

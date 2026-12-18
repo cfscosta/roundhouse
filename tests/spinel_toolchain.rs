@@ -64,6 +64,18 @@ mod haml_class_shortcut_merge;
 mod haml_class_shortcut_merge_native;
 #[path = "spinel_toolchain/lobsters_zero.rs"]
 mod lobsters_zero;
+#[path = "support/loaded_framework_branch_app.rs"]
+mod loaded_framework_branch_app;
+#[path = "spinel_toolchain/loaded_framework_branch.rs"]
+mod loaded_framework_branch;
+#[path = "support/alias_delegated_method_app.rs"]
+mod alias_delegated_method_app;
+#[path = "spinel_toolchain/alias_delegated_method.rs"]
+mod alias_delegated_method;
+#[path = "support/class_variable_beside_class_attribute_app.rs"]
+mod class_variable_beside_class_attribute_app;
+#[path = "spinel_toolchain/class_variable_beside_class_attribute.rs"]
+mod class_variable_beside_class_attribute;
 #[path = "support/module_conditional_constant_app.rs"]
 mod module_conditional_constant_app;
 #[path = "spinel_toolchain/module_conditional_constant.rs"]
@@ -332,6 +344,10 @@ mod action_mailer_smtp_app;
 mod after_commit_on_list;
 #[path = "support/after_commit_on_list_app.rs"]
 mod after_commit_on_list_app;
+#[path = "spinel_toolchain/attributes_writer.rs"]
+mod attributes_writer;
+#[path = "support/attributes_writer_app.rs"]
+mod attributes_writer_app;
 #[path = "spinel_toolchain/after_rollback.rs"]
 mod after_rollback;
 #[path = "support/after_rollback_app.rs"]
