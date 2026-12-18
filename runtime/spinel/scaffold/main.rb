@@ -882,7 +882,7 @@ module Main
     # Not read back from the controller: Devise's FailureApp delegates `flash` to the request, which holds none yet.
     request_obj.flash = flash
     request_format = request_obj.format.to_sym == :json ? :json : :html
-    controller.request_format = request_format
+    controller.assign_request_format(request_format)
     controller.process_action(action)
     rack = controller.rack_response
     if rack.nil?
