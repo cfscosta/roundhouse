@@ -186,8 +186,8 @@ end
 }
 
 /// The two `insert_all` forms the lowering inlines, which a strict target
-/// therefore does not report: the bare one skips a duplicate, and the
-/// raising one answers the RETURNING columns.
+/// therefore does not report: the bare one skips a duplicate, and both
+/// answer the RETURNING columns of the rows they insert, as Rails does.
 #[test]
 fn inlined_insert_all_forms_run() {
     keystore_app()
@@ -197,8 +197,11 @@ fn inlined_insert_all_forms_run() {
 
 class KeystoreInlinedInsertAllTest < ActiveSupport::TestCase
   test "insert_all skips a duplicate and insert_all! returns ids" do
-    Keystore.insert_all([{ key: "a", value: 1 }, { key: "b", value: 2 }])
-    Keystore.insert_all([{ key: "a", value: 9 }])
+    first = Keystore.insert_all([{ key: "a", value: 1 }, { key: "b", value: 2 }])
+    assert_equal ["id"], first.columns
+    assert_equal Keystore.order(:id).pluck(:id), first.rows.flatten
+    skipped = Keystore.insert_all([{ key: "a", value: 9 }])
+    assert_equal [], skipped.rows
     assert_equal 2, Keystore.count
     assert_equal 1, Keystore.where(key: "a").pick(:value)
     inserted = Keystore.insert_all!([{ key: "c", value: 3 }], returning: %w[id])
