@@ -1136,19 +1136,53 @@ pub(super) fn report_unrouted_super_targets(expr: &Expr, arms: &crate::det::Hash
             },
         });
     }
+    // A String action never matches the dispatcher's Symbol arms, routed or not.
+    if let ExprNode::Super { args: Some(list) } = &*expr.node
+        && let Some(first) = list.first()
+        && let ExprNode::Lit { value: Literal::Str { value } } = &*first.node
+    {
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic {
+            span: expr.span,
+            severity: crate::diagnostic::Severity::Error,
+            message: format!(
+                "unsupported process_action override: `super(\"{value}\")` hands the dispatcher a String, which its Symbol arms do not match"
+            ),
+            kind: crate::diagnostic::DiagnosticKind::Unsupported {
+                construct: Symbol::from("process_action"),
+                detail: "process_action `super` hands the dispatcher a String action".to_string(),
+                target: None,
+            },
+        });
+    }
     expr.node.for_each_child(&mut |c| report_unrouted_super_targets(c, arms));
 }
 
-/// Whether `expr` hands `super` a literal action (`super(:show)`), the one form that can run another action.
-pub(super) fn expr_redirects_super(expr: &Expr) -> bool {
-    if let ExprNode::Super { args: Some(list) } = &*expr.node
-        && list.first().is_some_and(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }))
-    {
+/// Whether a hook can hand the dispatcher an action other than the routed one: any `super` but a bare one, `super(...)`
+/// or `super(<first parameter>)` with that parameter never reassigned, and any `super` in a parameter default.
+pub(super) fn hook_may_redirect(body: &Expr, first: Option<&Symbol>, defaults: &[&Expr]) -> bool {
+    if defaults.iter().any(|d| expr_has_super(d)) {
         return true;
     }
-    let mut found = false;
-    expr.node.for_each_child(&mut |c| found = found || expr_redirects_super(c));
-    found
+    let reassigned = first.is_some_and(|p| expr_writes_local(body, p));
+    fn walk(e: &Expr, first: Option<&Symbol>, reassigned: bool) -> bool {
+        if let ExprNode::Super { args } = &*e.node {
+            let passes_through = match args {
+                None => !reassigned,
+                Some(list) => match list.first().map(|a| &*a.node) {
+                    Some(ExprNode::ForwardArgs) => true,
+                    Some(ExprNode::Var { name, .. }) => list.len() == 1 && !reassigned && first == Some(name),
+                    _ => false,
+                },
+            };
+            if !passes_through {
+                return true;
+            }
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found = found || walk(c, first, reassigned));
+        found
+    }
+    walk(body, first, reassigned)
 }
 
 /// Whether `expr` calls `super` in any form (bare, with arguments, or `super()`).
@@ -1170,7 +1204,7 @@ fn expr_has_bare_super(expr: &Expr) -> bool {
     found
 }
 
-fn expr_writes_local(expr: &Expr, target: &Symbol) -> bool {
+pub(super) fn expr_writes_local(expr: &Expr, target: &Symbol) -> bool {
     let mut found = false;
     fn walk(e: &Expr, target: &Symbol, found: &mut bool) {
         if *found {

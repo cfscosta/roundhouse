@@ -441,6 +441,10 @@ fn process_action_review_regressions_run_end_to_end() {
   get "/routedfilter", to: "routed_filter#index"
   get "/routedfilter_show", to: "routed_filter#show"
   get "/aroundorder", to: "around_order#index"
+  get "/rf_var", to: "routed_filter_var#index"
+  get "/rf_var_show", to: "routed_filter_var#show"
+  get "/rf_default", to: "routed_filter_default#index"
+  get "/rf_default_show", to: "routed_filter_default#show"
 end
 "#
             .to_vec(),
@@ -563,6 +567,70 @@ end
 
   def process_action(name)
     super(:show)
+  end
+end
+"##
+            .to_vec(),
+        ),
+        // 3d. A variable or a default handing super another action selects filters by the routed one too.
+        (
+            PathBuf::from("app/controllers/routed_filter_var_controller.rb"),
+            br##"class RoutedFilterVarController < ActionController::API
+  before_action :authenticate, only: :index
+  before_action :mark_show, only: [:show]
+
+  def index
+    render plain: "wrong"
+  end
+
+  def show
+    render plain: "#{request.get_header("rf.auth")}|#{request.get_header("rf.show")}"
+  end
+
+  private
+
+  def authenticate
+    request.set_header("rf.auth", "auth")
+  end
+
+  def mark_show
+    request.set_header("rf.show", "show-filter")
+  end
+
+  def process_action(name)
+    name = :show
+    super(name)
+  end
+end
+"##
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/routed_filter_default_controller.rb"),
+            br##"class RoutedFilterDefaultController < ActionController::API
+  before_action :authenticate, only: :index
+  before_action :mark_show, only: [:show]
+
+  def index
+    render plain: "wrong"
+  end
+
+  def show
+    render plain: "#{request.get_header("rf.auth")}|#{request.get_header("rf.show")}"
+  end
+
+  private
+
+  def authenticate
+    request.set_header("rf.auth", "auth")
+  end
+
+  def mark_show
+    request.set_header("rf.show", "show-filter")
+  end
+
+  def process_action(name, result = super(:show))
+    result
   end
 end
 "##
@@ -893,6 +961,8 @@ require_relative "app/controllers/inherit_only_controller"
 require_relative "app/controllers/act_name_controller"
 require_relative "app/controllers/routed_filter_controller"
 require_relative "app/controllers/around_order_controller"
+require_relative "app/controllers/routed_filter_var_controller"
+require_relative "app/controllers/routed_filter_default_controller"
 require_relative "app/controllers/missing_guard_controller"
 require_relative "app/controllers/collide_helper_controller"
 require_relative "app/controllers/default_super_controller"
@@ -933,6 +1003,11 @@ raise "routed_filter after: #{c.request.get_header("rf.after").inspect}" unless 
 
 c = run(AroundOrderController, :index)
 raise "around_order: #{c.response.body.inspect}" unless c.response.body == "around>before>"
+
+c = run(RoutedFilterVarController, :index)
+raise "routed_filter_var: #{c.response.body.inspect}" unless c.response.body == "auth|"
+c = run(RoutedFilterDefaultController, :index)
+raise "routed_filter_default: #{c.response.body.inspect}" unless c.response.body == "auth|"
 
 raised_not_found = false
 begin

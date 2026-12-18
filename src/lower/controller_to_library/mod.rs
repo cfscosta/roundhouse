@@ -1358,11 +1358,22 @@ fn build_methods(
         .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
     // Nor behind a user `process_action` hook: it can hand `super` another action, while Rails still selects the
     // filters by the routed one, so a filter spliced into the routed action's body would not run.
-    // Only a hook that hands super a literal action (`super(:show)`) can run another one; any other keeps the
-    // splice, which runs inside an earlier around callback as Rails runs the before callback.
+    // Only a hook that may hand super another action keeps its own filters out of the bodies; one that passes the
+    // routed action on keeps the splice, which runs inside an earlier around callback as Rails runs it.
     let pa_hooked = std::iter::once(controller)
         .chain(ancestor_chain(controller, all_controllers))
-        .any(|c| c.actions().any(|a| a.name.as_str() == "process_action" && process_action::expr_redirects_super(&a.body)));
+        .any(|c| {
+            c.actions().any(|a| {
+                let first = a.params.fields.keys().next().or_else(|| a.opt_params.first().map(|(n, _)| n));
+                let defaults: Vec<&Expr> = a
+                    .opt_params
+                    .iter()
+                    .map(|(_, d)| d)
+                    .chain(a.kw_params.iter().filter_map(|(_, d)| d.as_ref()))
+                    .collect();
+                a.name.as_str() == "process_action" && process_action::hook_may_redirect(&a.body, first, &defaults)
+            })
+        });
     let inlining_ordered =
         own_filter_inlining_is_ordered(controller, &privs) && !has_descendants && !pa_hooked;
     let own_skipped = own_skipped_before_targets(controller);
