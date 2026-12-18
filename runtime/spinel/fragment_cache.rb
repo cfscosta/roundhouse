@@ -81,22 +81,19 @@ module Rails
       s = shard_of(k)
       entries = SHARD_ENTRIES[s]
       hit = nil
-      expired = false
       SHARD_LOCKS[s].synchronize do
         if entries.key?(k)
           due = SHARD_EXPIRES[s][k]
           if due == 0.0 || due > Time.now.to_f
             hit = entries[k]
           else
-            expired = true
+            # Evicted under this lock, not by `forget` after it: a conditional write in between stored a live value
+            # that a later `forget` deleted. Not `forget` here either: a nested `synchronize` on this Mutex deadlocks.
+            entries.delete(k)
+            SHARD_EXPIRES[s].delete(k)
           end
         end
       end
-      # The eviction of an expired entry takes the lock again rather
-      # than upgrading inside the read: `forget` takes it itself, and a
-      # nested `synchronize` on a non-reentrant Mutex is a deadlock, not
-      # a slow path.
-      forget(k) if expired
       hit
     end
 
