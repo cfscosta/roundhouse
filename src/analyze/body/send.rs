@@ -5589,3 +5589,4 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         _ => return None,
     })
 }
+
