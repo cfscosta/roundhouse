@@ -471,7 +471,7 @@ fn emit_form_inline(
     let body = if keeps_index {
         body
     } else {
-        let (bind, index) = bind_builder_index(form_param_str, &comps.opts_entries, &["index"]);
+        let (bind, index) = bind_builder_index(form_param_str, body.span.start, &comps.opts_entries, &["index"]);
         out.extend(bind);
         rewrite_form_index_reads(&body, form_param_str, &index)
     };
@@ -2127,7 +2127,7 @@ pub(super) fn rewrite_form_index_reads(body: &Expr, form_param: &str, index: &Ex
 
 /// The builder's `index` as Rails reads it, `options[:index] || options[:child_index]`, bound once to a local as the
 /// options Hash is evaluated once: the binding, if any option is given, and what its reads become.
-pub(super) fn bind_builder_index(form_param: &str, opts: &[(Expr, Expr)], keys: &[&str]) -> (Option<Expr>, Expr) {
+pub(super) fn bind_builder_index(form_param: &str, tag: u32, opts: &[(Expr, Expr)], keys: &[&str]) -> (Option<Expr>, Expr) {
     let given: Vec<Expr> = keys
         .iter()
         .filter_map(|key| {
@@ -2141,7 +2141,8 @@ pub(super) fn bind_builder_index(form_param: &str, opts: &[(Expr, Expr)], keys: 
     }) else {
         return (None, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
     };
-    let name = Symbol::from(format!("rh_{form_param}_index"));
+    // Not one name per builder parameter: a nested block naming its builder the same binds its own (`tag`, its source offset).
+    let name = Symbol::from(format!("rh_{form_param}_index{tag}"));
     let bind = Expr::new(Span::synthetic(), ExprNode::Assign { target: super::LValue::Var { id: VarId(0), name: name.clone() }, value });
     (Some(bind), Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name }))
 }
