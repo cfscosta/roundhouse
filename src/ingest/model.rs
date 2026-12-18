@@ -2175,9 +2175,9 @@ pub(super) fn expand_enum_decl(
     );
     // `validate: true` (Rails 7.1): `validates_inclusion_of column, in:
     // labels`, and the writer keeps an unknown value for it to reject
-    // (`Model::enum_validated`). A stored value that is an Integer can't
-    // hold the unknown String, so that form stays unmodeled, as does
-    // `validate:` with options (`allow_nil:`). Unmodeled, the enum is
+    // (`Model::enum_validated`). An Integer mapping can't hold the unknown
+    // String, so its writer keeps nil, which no stored value includes.
+    // `validate:` with options (`allow_nil:`) stays unmodeled. Unmodeled, the enum is
     // still emitted (its readers, predicates, scopes and the plural class
     // method don't depend on the option) and `validate:` is reported as a
     // warning, as it was ignored before it was modeled.
@@ -2201,9 +2201,11 @@ pub(super) fn expand_enum_decl(
             false
         }
         EnumValidate::Yes => {
-            let strings = mapping.as_ref().is_some_and(|m| m.iter().all(|(_, v)| matches!(v, Literal::Str { .. })));
-            if !strings {
-                unmodeled(format!("enum :{column}'s `validate: true` is modeled only for String-valued mappings"));
+            let uniform = mapping.as_ref().is_some_and(|m| {
+                m.iter().all(|(_, v)| matches!(v, Literal::Str { .. })) || m.iter().all(|(_, v)| matches!(v, Literal::Int { .. }))
+            });
+            if !uniform {
+                unmodeled(format!("enum :{column}'s `validate: true` is modeled only for String- or Integer-valued mappings"));
                 false
             } else {
                 items.push(ModelBodyItem::Validation {
