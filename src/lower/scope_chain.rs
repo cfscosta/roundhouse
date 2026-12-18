@@ -918,6 +918,14 @@ pub fn survey_assoc_class_methods(
             if let ModelBodyItem::Scope { scope, .. } = item {
                 collect_implicit_self_sends(&scope.body, &model.name, &mut model_demand);
             }
+            // A uniqueness condition's bare class method runs on the relation the lowering hands it, as a scope's does.
+            if let ModelBodyItem::Validation { validation, .. } = item {
+                for rule in &validation.rules {
+                    if let crate::dialect::ValidationRule::Uniqueness { conditions: Some(cond), .. } = rule {
+                        collect_implicit_self_sends(&cond.body, &model.name, &mut model_demand);
+                    }
+                }
+            }
         }
     }
     loop {

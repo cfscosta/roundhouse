@@ -19,6 +19,7 @@ const SCHEMA: &str = r#"ActiveRecord::Schema[8.0].define(version: 1) do
     t.string "local_key_a"
     t.string "local_key_b"
     t.string "defined_key"
+    t.string "bare_key"
     t.integer "account_id"
     t.datetime "revoked_at"
     t.datetime "archived_at"
@@ -28,6 +29,12 @@ end
 
 const MODEL: &str = r#"class Item < ApplicationRecord
   scope :active, -> { where(revoked_at: nil) }
+
+  def self.active_only
+    where(revoked_at: nil)
+  end
+
+  validates :bare_key, uniqueness: { conditions: -> { active_only } }, allow_nil: true
 
   validates :label, format: { without: /\p{Cntrl}/, message: "no control chars" }
   validates_format_of :code, without: /\s/, allow_blank: true
@@ -214,6 +221,14 @@ df_dup = Item.new(label: "df2", defined_key: "dk", kind: "z")
 raise "defined?(r.kind) must pick 'a' and catch duplicate" if df_dup.valid?
 raise "expected taken error on :defined_key, got #{df_dup.errors.to_hash}" if df_dup.errors[:defined_key].empty?
 
+# 10. A bare class method in the condition runs on the uniqueness relation (its delegate is surveyed).
+Item.create!(label: "bk1", bare_key: "bk", revoked_at: "2026-01-01 00:00:00")
+bk_live = Item.new(label: "bk2", bare_key: "bk")
+raise "revoked row must not block a bare-class-method condition: #{bk_live.errors.full_messages}" unless bk_live.valid?
+bk_live.save!
+bk_dup = Item.new(label: "bk3", bare_key: "bk")
+raise "active row must block via the bare class method" if bk_dup.valid?
+
 puts "OK"
 "#;
 
@@ -274,5 +289,15 @@ end
     assert!(
         item_rb.contains("\"bad % sign\"") && !item_rb.contains("\"bad %% sign\""),
         "expected Roda without message to normalize %% to %, got:\n{item_rb}"
+    );
+    // A conditioned uniqueness is left out on Roda with a warning, not written unconditional.
+    assert!(!item_rb.contains("validates_unique :name"), "Roda wrote the conditioned uniqueness unconditionally:\n{item_rb}");
+    let roda_gaps = roundhouse::lower::relation_residue::uniqueness_gaps_for_target(
+        &app,
+        roundhouse::build_target::BuildTarget::Roda,
+    );
+    assert!(
+        roda_gaps.iter().any(|d| d.message.contains("validates :name, uniqueness:") && d.message.contains("conditions:")),
+        "expected a Roda gap for the conditioned uniqueness, got: {roda_gaps:#?}"
     );
 }
