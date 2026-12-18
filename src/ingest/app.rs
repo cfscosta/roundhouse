@@ -1404,7 +1404,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                                     outer.0.as_str(),
                                 ));
                             }
-                            if let Some(classes) = nested {
+                            if let Some(mut classes) = nested {
+                                append_marker_concerns(&mut classes, &source, &path_str);
                                 let nested = nested_under(&source, &outer, classes);
                                 let scan =
                                     ingest_concern_model_items_with_constants(
@@ -1431,9 +1432,10 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     // `def self.x`) registers as a library class, not
                     // just PORO classes. The singular path uses
                     // find_first_class and would drop a module.
-                    if let Some(classes) =
+                    if let Some(mut classes) =
                         unwrap_or_record(super::library_class::ingest_app_library_classes(&source, &path_str))?
                     {
+                        append_marker_concerns(&mut classes, &source, &path_str);
                         app.library_classes.extend(classes);
                         // After the file is registered, so the spans name it.
                         sti_validations.extend(super::sti_validations::harvest(&source, &path_str));
@@ -1729,6 +1731,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             });
             match ingested {
                 Ok(mut classes) => {
+                    append_marker_concerns(&mut classes, &source, &path_str);
                     // A gem's file runs more than its declarations when it
                     // loads (`file_program`).
                     if !gem_libs.iter().any(|lib| entry.starts_with(lib)) {
@@ -1871,7 +1874,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     .and_then(|s| s.to_str())
                     .is_some_and(|stem| stem.ends_with("_helper"));
                 match ingest_library_classes(&source, &path_str) {
-                    Ok(classes) => {
+                    Ok(mut classes) => {
+                        append_marker_concerns(&mut classes, &source, &path_str);
                         if is_helper_module {
                             app.helper_modules.extend(classes.iter().map(|lc| lc.name.clone()));
                         }
@@ -2686,9 +2690,10 @@ end
                     // `include X` dispatch (ClassInfo.includes) can
                     // resolve into them, and capture `included do`
                     // filter declarations for every includer's chain.
-                    if let Some(classes) =
+                    if let Some(mut classes) =
                         unwrap_or_record(ingest_library_classes(&source, &path_str))?
                     {
+                        append_marker_concerns(&mut classes, &source, &path_str);
                         app.library_classes.extend(classes);
                         record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |_| true);
                         let scan =
@@ -15584,6 +15589,20 @@ fn content_helper_tag_additions<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &App)
         &["allowed_tags", "sanitizer_allowed_tags"],
         "allowed_tags",
     )
+}
+
+fn append_marker_concerns(
+    classes: &mut Vec<crate::dialect::LibraryClass>,
+    source: &[u8],
+    path_str: &str,
+) {
+    if let Ok(markers) = super::library_class::ingest_marker_concerns(source, path_str) {
+        let markers: Vec<_> = markers
+            .into_iter()
+            .filter(|m| !classes.iter().any(|c| c.name == m.name))
+            .collect();
+        classes.extend(markers);
+    }
 }
 
 fn content_helper_allow_list_additions<V: Vfs + ?Sized>(
