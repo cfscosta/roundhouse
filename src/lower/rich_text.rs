@@ -206,6 +206,7 @@ pub fn synthesize_record_model(app: &mut App) {
                 on: None,
                 also_on: Vec::new(),
                 condition: None,
+                prepend: false,
             },
             leading_comments: Vec::new(),
             leading_blank_line: false,
