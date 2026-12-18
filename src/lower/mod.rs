@@ -175,6 +175,7 @@ pub mod view_test_case;
 pub mod controller_test_case;
 pub mod current_set;
 pub mod update_writer_check;
+pub mod uploaded_copy_stream;
 pub mod unscope_check;
 pub mod route_format_suffix;
 pub mod route_url_options;
@@ -517,6 +518,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Last in the fused pre-tag walk so new `to_a`/`sum` children are
     // not fed to the other fused rewrites.
     ("sum_symbol", &[]),
+    // `IO.copy_stream(src, dst)` → `ActionDispatch::Http::UploadedFile.copy_stream(src, dst)`
+    // on Ruby-family targets (splat-free 2-arg calls only).
+    ("uploaded_copy_stream", &[]),
     // `tag.div(…)` → the HTML string it builds. BEFORE `html_safe`
     // (whose fold would erase the `.html_safe` marker it reads on
     // content, and which must SEE the marker this pass writes so the
@@ -857,6 +861,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
             table.remove(name);
         }
     }
+    crate::ingest::class_new_factory::restore_runtime_fallbacks(app, target);
     debug_assert!(
         post_analyze_pass_order_is_sound(),
         "POST_ANALYZE_PASS_ORDER violates a declared runs_after constraint",
@@ -1019,6 +1024,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("test_cookie_jar");
     ran!("controller_class_render");
     ran!("sum_symbol");
+    ran!("uploaded_copy_stream");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
@@ -1423,6 +1429,15 @@ pub(crate) fn for_each_sided_hook_body(
                     if let Some(cond) = &mut validation.unless_cond {
                         f(cond);
                     }
+                    for rule in &mut validation.rules {
+                        if let crate::dialect::ValidationRule::Uniqueness {
+                            conditions: Some(cond),
+                            ..
+                        } = rule
+                        {
+                            f(&mut cond.body);
+                        }
+                    }
                 }
                 // Unrecognized class-body exprs (constant procs and
                 // friends) round-trip verbatim into the emit — their
@@ -1602,6 +1617,15 @@ pub(crate) fn for_each_sided_hook_body_ref(
                     }
                     if let Some(cond) = &validation.unless_cond {
                         f(cond);
+                    }
+                    for rule in &validation.rules {
+                        if let crate::dialect::ValidationRule::Uniqueness {
+                            conditions: Some(cond),
+                            ..
+                        } = rule
+                        {
+                            f(&cond.body);
+                        }
                     }
                 }
                 crate::dialect::ModelBodyItem::Unknown { expr, .. } => f(expr),
