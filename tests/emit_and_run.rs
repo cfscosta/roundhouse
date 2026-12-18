@@ -167,6 +167,8 @@ mod rescue_surface;
 mod dispatcher_json_contract;
 #[path = "emit_and_run/dispatcher_json.rs"]
 mod dispatcher_json;
+#[path = "emit_and_run/phlex_component.rs"]
+mod phlex_component;
 #[path = "emit_and_run/preloader_runtime.rs"]
 mod preloader_runtime;
 #[path = "support/previewer_open_tempfile_app.rs"]
@@ -24044,6 +24046,8 @@ mod route_param_suffix;
 mod button_to_get_app;
 #[path = "emit_and_run/button_to_get.rs"]
 mod button_to_get;
+#[path = "emit_and_run/button_to_form_order.rs"]
+mod button_to_form_order;
 #[path = "support/ivar_yield_helper_app.rs"]
 mod ivar_yield_helper_app;
 #[path = "emit_and_run/ivar_yield_helper.rs"]
