@@ -32,6 +32,54 @@ thread_local! {
     static INCLUDED_HOISTS: std::cell::RefCell<Vec<IncludedHoist>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The app's actionview major version from its `Gemfile.lock`, which `field_helpers`' spelling follows.
     static ACTIONVIEW_MAJOR: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The value spans of `X = v unless defined?(X)` writes this ingest kept (`settle_conditional_constants`).
+    static CONDITIONAL_CONSTANTS: std::cell::RefCell<crate::det::HashSet<Span>> = std::cell::RefCell::new(Default::default());
+}
+
+/// Forget the conditional writes an earlier ingestion recorded: file ids restart with each app.
+pub(super) fn reset_conditional_constants() {
+    CONDITIONAL_CONSTANTS.with(|c| c.borrow_mut().clear());
+}
+
+/// A conditional write (`X = v unless defined?(X)`) stays the definition only where it is the class's or module's one
+/// write of `X` in the app: another plain write of `X` is the value Ruby ends with whichever loads first, and of two
+/// conditional writes only the one loaded first counts, an order the reopenings here do not carry, so neither is kept
+/// and the constant is reported as it was before. Nor where an enclosing namespace or the top level already holds `X`:
+/// `defined?(X)` finds that one, and Ruby skips the write. A `class << self` body's constant is the singleton's own.
+pub(super) fn settle_conditional_constants(classes: &mut [LibraryClass]) {
+    let conditional = CONDITIONAL_CONSTANTS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if conditional.is_empty() {
+        return;
+    }
+    let singleton = |value: &Expr| value.decisions & crate::expr::SINGLETON_BODY != 0;
+    let mut writes: crate::det::HashMap<(String, String, bool), usize> = Default::default();
+    let mut defined: crate::det::HashSet<String> = Default::default();
+    for class in classes.iter() {
+        defined.insert(class.name.0.as_str().to_string());
+        for (name, value) in &class.constants {
+            *writes.entry((class.name.0.as_str().to_string(), name.as_str().to_string(), singleton(value))).or_default() += 1;
+            if !singleton(value) {
+                defined.insert(format!("{}::{}", class.name.0.as_str(), name.as_str()));
+            }
+        }
+    }
+    let outer_holds = |owner: &str, name: &str| {
+        let parts: Vec<&str> = owner.split("::").filter(|s| !s.is_empty()).collect();
+        (0..parts.len()).any(|k| {
+            let scope = parts[..k].join("::");
+            defined.contains(&if scope.is_empty() { name.to_string() } else { format!("{scope}::{name}") })
+        })
+    };
+    for class in classes.iter_mut() {
+        let owner = class.name.0.as_str().to_string();
+        class.constants.retain(|(name, value)| {
+            if !conditional.contains(&value.span) {
+                return true;
+            }
+            let key = (owner.clone(), name.as_str().to_string(), singleton(value));
+            writes.get(&key).is_none_or(|n| *n == 1) && (singleton(value) || !outer_holds(&owner, name.as_str()))
+        });
+    }
 }
 
 pub(crate) fn set_actionview_major(major: Option<u32>) {
@@ -3405,6 +3453,9 @@ impl DeclBody {
         let mixins_only = self.unknown_calls.iter().all(|call| match &*call.node {
             ExprNode::Send { recv: None, method, .. } if own_class_method(method) => true,
             // `eager_autoload do autoload :X end` (ActiveSupport::Autoload): the names it registers read no class variable.
+            // `[:find, :all].each do |m| define_method(m) do … end end` (active_hash's `ActiveFile::Base`): it defines
+            // methods, whose bodies run when called, and reads no class variable as it loads.
+            _ if defines_over_symbol_list(call) => true,
             ExprNode::Send { recv: None, method, args, block: Some(block), .. } if method.as_str() == "eager_autoload" && args.is_empty() => {
                 matches!(&*block.node, ExprNode::Lambda { params, body, .. } if params.is_empty() && autoload_only(body))
             }
@@ -3419,6 +3470,17 @@ impl DeclBody {
                     || (method.as_str() == "autoload" && matches!(args.as_slice(), [name] if matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { .. } })))
                     || (matches!(method.as_str(), "private_constant" | "public_constant" | "private_class_method" | "public_class_method")
                         && args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })))
+                    // `class_attribute :filename, instance_reader: false` (active_hash's `ActiveFile::Base`): names and
+                    // literal options declare accessors and read no class variable; a `default:` is read where it stands.
+                    || (method.as_str() == "class_attribute"
+                        && args.iter().all(|a| match &*a.node {
+                            ExprNode::Lit { value: Literal::Sym { .. } } => true,
+                            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| {
+                                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() != "default")
+                                    && matches!(&*v.node, ExprNode::Lit { .. })
+                            }),
+                            _ => false,
+                        }))
             }
             _ => false,
         });
@@ -3440,6 +3502,28 @@ impl DeclBody {
         }
         Ok(())
     }
+}
+
+/// `[:a, :b].each do |m| define_method(m) do … end end`: a loop over literal Symbols whose body only defines methods
+/// named by its parameter.
+fn defines_over_symbol_list(call: &Expr) -> bool {
+    let ExprNode::Send { recv: Some(recv), method, args, block: Some(block), .. } = &*call.node else { return false };
+    let ExprNode::Array { elements, .. } = &*recv.node else { return false };
+    let ExprNode::Lambda { params, body, .. } = &*block.node else { return false };
+    let [param] = params.as_slice() else { return false };
+    let statements: Vec<&Expr> = match &*body.node {
+        ExprNode::Seq { exprs } => exprs.iter().collect(),
+        _ => vec![body],
+    };
+    method.as_str() == "each"
+        && args.is_empty()
+        && !elements.is_empty()
+        && elements.iter().all(|e| matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { .. } }))
+        && statements.iter().all(|s| {
+            matches!(&*s.node, ExprNode::Send { recv: None, method, args, block: Some(_), .. }
+                if method.as_str() == "define_method"
+                    && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Var { name, .. } if name == param)))
+        })
 }
 
 /// `@@x << v`, or `self.x = v` through the body's own writer: a call whose arguments are order-safe values.
@@ -4305,7 +4389,9 @@ fn walk_decl_body_hosted<'pr>(
             && !out.constants.iter().any(|(n, _)| n.as_str() == constant_id_str(&cw.name()))
         {
             let name = Symbol::from(constant_id_str(&cw.name()));
-            out.constants.push((name, ingest_expr(&cw.value(), file)?));
+            let value = ingest_expr(&cw.value(), file)?;
+            CONDITIONAL_CONSTANTS.with(|c| c.borrow_mut().insert(value.span));
+            out.constants.push((name, value));
             continue;
         }
         // A load-time conditional whose branches define methods: each is
@@ -4746,6 +4832,32 @@ fn walk_decl_body_hosted<'pr>(
                     out.methods.push(copy);
                     continue;
                 }
+                // A forwarder an earlier `delegate` of this body declares: `delegate` expands later, and the alias
+                // becomes a forwarder of its own there (`delegate_declarations`).
+                // Not one the body makes private or protected (`private :count_all`): the forwarder `delegate` expands
+                // is public, so such an alias stays refused rather than emitted public.
+                // Nor a name the body defines itself: a marker on it is recorded against that definition, which the
+                // forwarder would not carry.
+                if receiver == MethodReceiver::Instance
+                    && !visibility.changes_undefined(to.as_str())
+                    && !out.methods.iter().any(|method| method.name.as_str() == to && method.receiver == receiver)
+                    && out.unknown_calls.iter().any(|call| super::delegate::declarations::declares_forwarder(call, from.as_str()))
+                {
+                    let span = Span {
+                        file: super::sources::file_id(file),
+                        start: alias.location().start_offset() as u32,
+                        end: alias.location().end_offset() as u32,
+                    };
+                    let sym = |name: &str| crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: Symbol::from(name) } });
+                    out.unknown_calls.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Send {
+                        recv: None,
+                        method: Symbol::from("alias_method"),
+                        args: vec![sym(&to), sym(&from)],
+                        block: None,
+                        parenthesized: false,
+                    }));
+                    continue;
+                }
                 // One an ancestor may define: the support walk captures
                 // it as the call it is, and `inherited_alias::settle`
                 // looks the original up once every file is walked.
@@ -4764,6 +4876,25 @@ fn walk_decl_body_hosted<'pr>(
             return Err(super::error_site::at(
                 IngestError::Unsupported { file: file.into(), message: super::inherited_alias::REFUSAL.into() },
                 &alias.as_node(),
+            ));
+        }
+        // `alias_method :name, :forwarded` over a definition of `name` above it: the delegate expansion would add a
+        // forwarder beside that definition, whose markers it would not carry (the keyword `alias` refuses the same).
+        if let Some(call) = stmt.as_call_node()
+            && call.receiver().is_none()
+            && constant_id_str(&call.name()) == "alias_method"
+            && !mode.is_class_side()
+            && let Some(args) = call.arguments()
+            && let [to, from] = args.arguments().iter().collect::<Vec<_>>().as_slice()
+            && let (Some(to), Some(from)) = (symbol_value(to), symbol_value(from))
+            && out.methods.iter().any(|method| method.name.as_str() == to && method.receiver == MethodReceiver::Instance)
+            // Not where a `def` of the source replaced the forwarder: the alias copies that definition, as before.
+            && !out.methods.iter().any(|method| method.name.as_str() == from && method.receiver == MethodReceiver::Instance)
+            && out.unknown_calls.iter().any(|c| super::delegate::declarations::declares_forwarder(c, from.as_str()))
+        {
+            return Err(super::error_site::at(
+                IngestError::Unsupported { file: file.into(), message: super::inherited_alias::REFUSAL.into() },
+                &call.as_node(),
             ));
         }
         if let Some(call) = stmt.as_call_node() {
@@ -6590,6 +6721,13 @@ pub(super) fn ingest_library_method_with_keywords(
     use crate::dialect::{MethodDef, MethodReceiver};
 
     let formals = super::forwarding::parse(def);
+    // The forwarded `*` is a named rest on library methods: compute the
+    // effective support decision once so positional destructuring temporaries
+    // and body unpacking stay in sync with `unsupported_formals`.
+    let unsupported_formals = match formals.unsupported {
+        Some(crate::dialect::UnsupportedFormal::AnonymousRest) if formals.forwarded_rest_name.is_some() => None,
+        other => other,
+    };
     let name = Symbol::from(constant_id_str(&def.name()));
     let receiver = if def.receiver().is_some() {
         MethodReceiver::Class
@@ -6608,6 +6746,10 @@ pub(super) fn ingest_library_method_with_keywords(
         for req in pn.requireds().iter() {
             if let Some(rp) = req.as_required_parameter_node() {
                 params.push(Param::positional(Symbol::from(constant_id_str(&rp.name()))));
+            } else if unsupported_formals.is_none()
+                && let Some(tmp) = super::expr::destructured_param_temp(&req)
+            {
+                params.push(Param::positional(tmp));
             }
         }
         for opt in pn.optionals().iter() {
@@ -6620,7 +6762,10 @@ pub(super) fn ingest_library_method_with_keywords(
                 // omitting `opts` see `undefined`, breaking
                 // downstream `Object.entries(opts)` /
                 // `opts.merge(...)` chains in framework code.
-                let default = ingest_expr(&op.value(), file)?;
+                let mut default = ingest_expr(&op.value(), file)?;
+                if unsupported_formals.is_none() {
+                    default = super::expr::bind_destructured_locals_in_default(&pn, default);
+                }
                 params.push(Param::with_default(name, default));
             }
         }
@@ -6640,6 +6785,10 @@ pub(super) fn ingest_library_method_with_keywords(
         for post in pn.posts().iter() {
             if let Some(pp) = post.as_required_parameter_node() {
                 params.push(Param::positional(Symbol::from(constant_id_str(&pp.name()))));
+            } else if unsupported_formals.is_none()
+                && let Some(tmp) = super::expr::destructured_param_temp(&post)
+            {
+                params.push(Param::positional(tmp));
             }
         }
         // An optional keyword can only take the positional-with-default
@@ -6704,7 +6853,10 @@ pub(super) fn ingest_library_method_with_keywords(
                     // status: :found)` is the load-bearing case —
                     // without the default, every redirect loses
                     // its 302 status and the test client sees 200.
-                    let default = ingest_expr(&okp.value(), file)?;
+                    let mut default = ingest_expr(&okp.value(), file)?;
+                    if unsupported_formals.is_none() {
+                        default = super::expr::bind_destructured_locals_in_default(&pn, default);
+                    }
                     params.push(if keeps_keywords {
                         Param::keyword(Symbol::from(s), Some(default))
                     } else {
@@ -6787,13 +6939,14 @@ pub(super) fn ingest_library_method_with_keywords(
         })?,
         None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
     };
+    let body = match def.parameters() {
+        Some(pn) if unsupported_formals.is_none() => {
+            super::expr::destructure_method_params(&pn, body, file)?
+        }
+        _ => body,
+    };
 
     params.extend(formals.anonymous.map(super::forwarding::AnonymousFormal::into_param));
-    // The forwarded `*` is a named rest now: nothing about it is refused.
-    let unsupported_formals = match formals.unsupported {
-        Some(crate::dialect::UnsupportedFormal::AnonymousRest) if formals.forwarded_rest_name.is_some() => None,
-        other => other,
-    };
 
     Ok(MethodDef {
         name_span: super::util::def_name_span(def, file),
@@ -9120,6 +9273,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                                     column: expanded.column,
                                     mapping,
                                     default: expanded.default,
+                                    validated: expanded.validated,
                                 });
                             }
                             items.extend(expanded.items);
@@ -9520,7 +9674,7 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
 }
 
 /// `NAME = value unless defined?(NAME)`, no `else`: the write.
-fn constant_write_unless_defined<'pr>(stmt: &ruby_prism::Node<'pr>) -> Option<ruby_prism::ConstantWriteNode<'pr>> {
+pub(super) fn constant_write_unless_defined<'pr>(stmt: &ruby_prism::Node<'pr>) -> Option<ruby_prism::ConstantWriteNode<'pr>> {
     let unless = stmt.as_unless_node()?;
     if unless.else_clause().is_some() {
         return None;
