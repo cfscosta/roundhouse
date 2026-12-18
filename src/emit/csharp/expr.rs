@@ -1662,6 +1662,21 @@ fn emit_send(
         }
     }
 
+    // `rjust`/`ljust` pad with a one-character string (or a space); `PadLeft` takes a char, so a longer pad Ruby
+    // cycles stays as written.
+    if matches!(method, "rjust" | "ljust") && (args.len() == 1 || args.len() == 2) {
+        let pad = match args.get(1).map(|a| &*a.node) {
+            None => Some(' '),
+            Some(ExprNode::Lit { value: Literal::Str { value } }) if value.chars().count() == 1 => value.chars().next(),
+            _ => None,
+        };
+        if let (Some(r), Some(ch)) = (recv, pad) {
+            let side = if method == "rjust" { "PadLeft" } else { "PadRight" };
+            let ch = match ch { '\'' => "'\\''".to_string(), '\\' => "'\\\\'".to_string(), c => format!("'{c}'") };
+            return format!("{}.{side}((int)({}), {ch})", emit_expr(r), args_s[0]);
+        }
+    }
+
     // String predicates with one arg.
     if let (Some(r), 1) = (recv, args.len()) {
         match method {
@@ -2569,6 +2584,22 @@ mod gsub_string_replacement_tests {
         let lit = node(ExprNode::Lit { value: Literal::Str { value: "\"".to_string() } });
         assert_eq!(emit_expr(&gsub_with(lit, "&quot;")), "name.Replace(\"\\\"\", \"&quot;\")");
         assert_eq!(emit_expr(&gsub_with(string_var(), "_")), "name.Replace(needle, \"_\")");
+    }
+
+    /// `rjust(n, "0")` pads on the left with that one character, as `PadLeft` does.
+    #[test]
+    fn rjust_with_a_one_character_pad_is_pad_left() {
+        let send = node(ExprNode::Send {
+            recv: Some(node(ExprNode::Var { id: VarId(0), name: Symbol::from("name") })),
+            method: Symbol::from("rjust"),
+            args: vec![
+                node(ExprNode::Lit { value: Literal::Int { value: 9 } }),
+                node(ExprNode::Lit { value: Literal::Str { value: "0".to_string() } }),
+            ],
+            block: None,
+            parenthesized: true,
+        });
+        assert_eq!(emit_expr(&send), "name.PadLeft((int)(9L), '0')");
     }
 
     /// A Ruby back-reference (`\\1`) keeps the previous path.
