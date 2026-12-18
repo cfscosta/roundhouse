@@ -27,7 +27,9 @@ module ActionDispatch
       def tempfile: () -> ActionDispatch::Http::UploadedTempfile
       def path: () -> String
       def read: () -> String
+      def rewind: () -> Integer
       def size: () -> Integer
+      def self.copy_stream: (untyped src, untyped dst) -> Integer
       def to_s: () -> String
       def self.from_params: (Hash[String, untyped] sub, String key) -> ActionDispatch::Http::UploadedFile?
       def self.provided: (Hash[String, untyped] sub, String key) -> bool

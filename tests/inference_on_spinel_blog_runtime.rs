@@ -809,7 +809,11 @@ fn untyped_subexpressions_baseline() {
     // `sum_integer` to seed its own (+2, in active_record/relation.rb); relation.rbs types them for the RBS-paired gate.
     // MEASURED 1648 with `Model.sum_integer`, the class-level delegate, which hands its unseeded `expr` on as `self.sum`
     // does (+1, in active_record/connection.rb); connection.rbs types it.
-    const CEILING: usize = 1648;
+    // MEASURED 1654 on `validate: true` over an Integer mapping (1645): `enum_int_kept` reads its unseeded `text`, `labels`,
+    // `values`, `texts` and `attr` as `enum_int` does (+9, in active_record/base.rb); base.rbs types them for the RBS-paired
+    // gate.
+    // MEASURED 1657 merging origin/main's sum_sql and sum_integer (+3) with the above.
+    const CEILING: usize = 1657;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

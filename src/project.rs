@@ -6232,6 +6232,12 @@ fn ruby_family_runtime_files(
         if path == "runtime/net_http.rb" {
             *content = NET_HTTP_STDLIB.to_string();
         }
+        if path == "runtime/openssl_spinel.rb" {
+            *content = "# Ruby's own openssl — see `project::ruby_runtime_files`.\n\
+                        # The reopen at runtime/spinel/openssl_spinel.rb exists for spinel.\n\
+                        require \"openssl\"\n"
+                .to_string();
+        }
         // `WebPush`: the gem itself. The spinel file ports the gem's
         // delivery over spinel's openssl package, whose byte-level key
         // API CRuby's openssl does not spell; here the façade file
@@ -6407,9 +6413,36 @@ fn ruby_family_runtime_files(
     // with no jars).
     // A demand-gated require (`gems::DEMAND_REQUIRES`) whose constant no
     // app body names stays out of the list.
+    fn expr_names_const(e: &crate::expr::Expr, konst: &str) -> bool {
+        if let crate::expr::ExprNode::Const { path } = &*e.node {
+            let root = match path.as_slice() {
+                [first, second, ..] if first.as_str().is_empty() => Some(second.as_str()),
+                [first, ..] => Some(first.as_str()),
+                [] => None,
+            };
+            if root == Some(konst) {
+                return true;
+            }
+        }
+        let mut hit = false;
+        e.node.for_each_child(&mut |child| {
+            if !hit && expr_names_const(child, konst) {
+                hit = true;
+            }
+        });
+        hit
+    }
     let undemanded: Vec<&str> = DEMAND_REQUIRES
         .iter()
-        .filter(|(_, konst)| !files.iter().any(|(p, c)| p.starts_with("app/") && p.ends_with(".rb") && names_constant(c, konst)))
+        .filter(|(_, konst)| {
+            let in_files = files.iter().any(|(p, c)| {
+                (p.starts_with("app/") || p == "config/initializers.rb")
+                    && p.ends_with(".rb")
+                    && names_constant(c, konst)
+            });
+            let in_boot = app.boot_program.iter().any(|stmt| expr_names_const(stmt, konst));
+            !in_files && !in_boot
+        })
         .map(|(require, _)| *require)
         .collect();
     let gem_facades = match flavor {
@@ -6477,6 +6510,15 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    // `CableSolid`: config/cable.yml's solid_cable, over the sqlite3 gem
+    // the CRuby Db shim loads. JRuby has no sqlite3 gem, so its tree
+    // keeps the façade and broadcasts stay in each process there.
+    if let (Some(config), RubyFlavor::CRuby) = (&app.cable_solid, flavor) {
+        let Some((_, content)) = files.iter_mut().find(|(p, _)| p == "runtime/solid_cable.rb") else {
+            return Err("ruby_overlay lost runtime/solid_cable.rb".to_string());
+        };
+        *content = apply_solid_cable(content, config)?;
+    }
     // The middleware the app's gems' Railties `use`, outermost first, as Rails stacks them.
     if !app.gem_middlewares.is_empty() {
         let stacked = stack_middlewares(&app.gem_middlewares, &app.gem_middleware_blocks, &app.gem_middleware_args, "app");
@@ -7481,11 +7523,17 @@ fn apply_postgresql_tree(files: &mut Vec<(String, String)>, app: &App, target: R
     }
 
     // The gem, and a fresh lock: the committed one is SQLite's.
+    // Keep `sqlite3` alongside `pg` when CRuby uses Solid Cable over a separate SQLite database.
     let gemfile = files.iter_mut().find(|(p, _)| p == "Gemfile").ok_or("PostgreSQL tree: Gemfile not found")?;
     if !gemfile.1.contains("gem \"sqlite3\"") {
         return Err("PostgreSQL tree: expected `gem \"sqlite3\"` in the scaffold Gemfile".to_string());
     }
-    gemfile.1 = gemfile.1.replace("gem \"sqlite3\"", "gem \"pg\"");
+    let pg_gems = if app.cable_solid.is_some() && matches!(target, RequireTarget::RubyFamily) {
+        "gem \"pg\"\ngem \"sqlite3\""
+    } else {
+        "gem \"pg\""
+    };
+    gemfile.1 = gemfile.1.replace("gem \"sqlite3\"", pg_gems);
 
     const SERVER_POSTGRESQL: &str = "    # PostgreSQL: the server DATABASE_URL names, else libpq's PG*\n    # variables (apply_postgresql_tree).\n    path = ENV.fetch(\"DATABASE_URL\", \"\")\n";
     // `SqliteAdapter.configure` creates a SQLite file's directory first, as Rails' SQLite3Adapter does; for a URL it
@@ -8854,6 +8902,32 @@ fn worker_defaults_source(defaults: &crate::app::SidekiqWorkerDefaults) -> Strin
         method("sidekiq_worker_scheduled_poll_interval", float(defaults.average_scheduled_poll_interval)),
     ]
     .concat()
+}
+
+/// `runtime/solid_cable.rb`'s generated block for an app whose
+/// config/cable.yml names `adapter: solid_cable` for production
+/// (`App::cable_solid`): the cable database's file and solid_cable's
+/// settings, in place of the façade's `configured? false`.
+fn apply_solid_cable(content: &str, config: &crate::app::CableSolidConfig) -> Result<String, String> {
+    use crate::emit::ruby::expr::ruby_str_literal;
+    const HEAD: &str = "  # >>> generated: solid-cable\n";
+    const TAIL: &str = "  # <<< generated: solid-cable\n";
+    let (Some(start), Some(end)) = (content.find(HEAD), content.find(TAIL)) else {
+        return Err("runtime/solid_cable.rb lost its generated: solid-cable markers".to_string());
+    };
+    let float = |v: f64| if v.fract() == 0.0 { format!("{v:.1}") } else { format!("{v}") };
+    let method = |name: &str, body: String| format!("  def self.{name}\n    {body}\n  end\n");
+    let body = [
+        method("configured?", "true".to_string()),
+        method("database_file", ruby_str_literal(&config.database_file)),
+        method("polling_interval", float(config.polling_interval)),
+        method("message_retention", float(config.message_retention)),
+        method("trim_batch_size", config.trim_batch_size.to_string()),
+        method("autotrim?", config.autotrim.to_string()),
+        method("channel_prefix", ruby_str_literal(&config.channel_prefix)),
+    ]
+    .join("\n");
+    Ok(format!("{}{HEAD}{body}{}", &content[..start], &content[end..]))
 }
 
 /// Whether the tree sends broadcasts through Redis: on `:sidekiq`
