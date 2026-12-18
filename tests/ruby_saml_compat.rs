@@ -180,6 +180,12 @@ fn ruby_saml_sqlite_stmt_and_rsa_pem_emit_and_run() {
     // 4. Execute the emitted pure-Ruby SAML port & RSA signing end-to-end under Ruby
     //    with a freshly generated 2048-bit RSA keypair & X.509 self-signed certificate.
     let probe = r###"
+# runtime/sqlite3_database.rb declares its authorizer FFI at load (Spinel's ffi_*); this CRuby probe runs only the SAML port
+class Module
+  def ffi_source(*) = nil
+  def ffi_callback(*) = nil
+  def ffi_func(*) = nil
+end
 require "openssl"
 require "base64"
 require "time"
