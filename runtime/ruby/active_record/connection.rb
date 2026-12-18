@@ -787,6 +787,15 @@ module ActiveRecord
     end
 
     def assign_attributes(attributes)
+      _assign_attributes_hash(attributes)
+    end
+
+    # Not a call to `assign_attributes`: Rails' alias keeps the original body when a model overrides it.
+    def attributes=(attributes)
+      _assign_attributes_hash(attributes)
+    end
+
+    def _assign_attributes_hash(attributes)
       unless attributes.is_a?(Hash)
         raise ArgumentError, "assign_attributes requires an attribute Hash"
       end
@@ -1383,6 +1392,19 @@ module ActiveRecord
         ensure
           if rolled_back
             nil
+          elsif Db.thread_aborting?
+            # A thread killed inside the block (Thread#kill runs its
+            # ensure clauses, and no rescue): Rails' `within_new_transaction`
+            # rolls back, so writes the block never finished do not land.
+            Db._txn_depth = 0
+            begin
+              Db.exec("ROLLBACK")
+            rescue StandardError
+              # Already ended by SQLite; nothing left to undo.
+            end
+            ActiveRecord::Base._drop_after_commits_from(0)
+            ActiveRecord::TransactionHooks.rolled_back
+            ActiveRecord::Base._rollback_enlisted(0)
           else
             Db._txn_depth = 0
             begin
@@ -2258,6 +2280,11 @@ module ActiveRecord
       all.sum(expr)
     end
 
+    # `Model.sum(:col)` on an integer column (the lowering picks it).
+    def self.sum_integer(expr)
+      all.sum_integer(expr)
+    end
+
     def self.touch_all(name = nil)
       all.touch_all(name)
     end
@@ -2579,8 +2606,16 @@ module ActiveRecord
         _adapter_delete
         @persisted = false
         @destroyed = true
+        # Enlisted before after_destroy, as Rails adds the record to the
+        # transaction before its callbacks: a raise (or a killed thread)
+        # in the callback rolls back, and the rollback restores this
+        # record's persisted state with the row. In a transaction opened
+        # beneath ActiveRecord (depth 0) nothing is enlisted and the commit
+        # callbacks run at once, so there they still wait for after_destroy.
+        owned = Db._txn_depth > 0
+        _destroy_committed if owned
         after_destroy
-        _destroy_committed
+        _destroy_committed unless owned
       end
       halted ? false : self
     end
@@ -2610,8 +2645,11 @@ module ActiveRecord
         fill_timestamps(false)
         _adapter_touch
         _note_touched
+        # Enlisted ahead of after_touch, as destroy is ahead of after_destroy.
+        owned = Db._txn_depth > 0
+        _save_committed(false) if owned
         after_touch
-        _save_committed(false)
+        _save_committed(false) unless owned
       end
       true
     end
@@ -2821,31 +2859,56 @@ module ActiveRecord
       return nil if undone.nil?
       # Rails' `rollback_records`: each record's after_rollback (once) and then its restore; once a callback raises,
       # the rest are restored without theirs, and the error propagates.
+      # In the order of each record's first callback-bearing entry, as before: an `update_column` (kind 4) runs no
+      # callback, so it doesn't move its record ahead; records it alone enlisted come after, to be restored.
+      records = []
+      undone.each { |entry| records << entry.record if entry.kind != 4 && !records.any? { |r| r.equal?(entry.record) } }
+      undone.each { |entry| records << entry.record unless records.any? { |r| r.equal?(entry.record) } }
       failure = nil
-      pass = Object.new
-      undone.each { |entry| failure = entry.record._rolled_back(entry.kind, failure.nil?, pass) || failure }
+      started = 0
+      begin
+        records.each do |record|
+          started += 1
+          failure = record._rolled_back(_kinds_of(undone, record), failure.nil?) || failure
+        end
+      ensure
+        # Not left half restored when a callback leaves by `throw`: Rails' `rollback_records` restores the rest too.
+        records.drop(started).each { |record| record._restore_kinds(_kinds_of(undone, record)) }
+      end
       raise failure unless failure.nil?
       nil
     end
 
-    # Rails' `rolledback!` for one enlisted write: its after_rollback once per record in a rollback (not for
-    # `update_column`'s entry, kind 4, which runs no callback), then its state put back even when the callback raises.
-    # Answers the callback's error, for the rollback to raise once every entry is restored.
-    # The rollback's own work (dropping its after_commit work, the hooks) runs before this, so a raising callback
-    # leaves nothing of the rolled-back transaction for a later COMMIT.
-    def _rolled_back(kind, run_callback, pass)
+    def self._kinds_of(undone, record)
+      kinds = []
+      undone.each { |entry| kinds << entry.kind if entry.record.equal?(record) }
+      kinds
+    end
+
+    # Rails' `rolledback!` for one record of a rollback: its after_rollback once (not when only `update_column`'s
+    # entries, kind 4, enlisted it, which run no callback), before any of its entries puts its state back, and then
+    # every entry restored even when the callback raises. Answers the callback's error, for the rollback to raise once
+    # every record is restored. The rollback's own work (dropping its after_commit work, the hooks) runs before this, so
+    # a raising callback leaves nothing of the rolled-back transaction for a later COMMIT.
+    def _rolled_back(kinds, run_callback)
       failure = nil
-      # Not a flag: a mark of this rollback's own, so an earlier one's (a savepoint's) does not carry over.
-      if run_callback && kind != 4 && !pass.equal?(@__after_rollback_pass)
-        @__after_rollback_pass = pass
-        begin
-          after_rollback
-        rescue Exception => e
-          failure = e
+      begin
+        if run_callback && kinds.any? { |kind| kind != 4 }
+          begin
+            after_rollback
+          rescue Exception => e
+            failure = e
+          end
         end
+      ensure
+        _restore_kinds(kinds)
       end
-      _restore_after_rollback(kind)
       failure
+    end
+
+    def _restore_kinds(kinds)
+      kinds.each { |kind| _restore_after_rollback(kind) }
+      nil
     end
 
     # A rolled-back create gets back the id it had before the insert, as
