@@ -115,7 +115,7 @@ fn writes_and_merges_keep_the_lookup_boundary() {
 #[test]
 fn scalar_reverse_merge_defaults_build_the_value_map() {
     let source = emitted("    item_params.key?(key)", &format!("{HELPER}.reverse_merge(token: \"default\")"));
-    assert!(source.contains("def __rh_reverse_merge(defaults, forced)"), "{source}");
+    assert!(source.contains("def __rh_reverse_merge(defaults, forced, compact)"), "{source}");
     assert!(source.contains("def key?(key)"), "{source}");
     assert!(source.contains("Params.filtered_values(sub,"), "{source}");
 }

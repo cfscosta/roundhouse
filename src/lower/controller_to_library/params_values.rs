@@ -119,16 +119,32 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
     }
     if spec.lookup_methods.contains(&Symbol::from("reverse_merge")) {
         source.push_str(r#"
-  def __rh_reverse_merge(defaults, forced)
+  def __rh_reverse_merge(defaults, forced, compact)
     values = defaults.dup
     self.__rh_values.each do |key, value|
-      values[key] = value unless forced.include?(key)
+      kept = !(compact && value.nil?)
+      forced.each do |name|
+        kept = false if key == name || Params.multiparameter_key(key, name)
+      end
+      values[key] = value if kept
     end
     self.__rh_permitted_values = values
     self
   end
+
+  def self.__rh_written_provided(values, key)
+    values.key?(key) || Params.scalar_provided(values, key)
+  end
+
+  def self.__rh_written_value(values, key)
+    cast = Params.multiparameter_cast(values, key)
+    return cast if cast != ""
+    values.fetch(key, nil)
+  end
 "#);
-        signatures.push_str(&format!("  def __rh_reverse_merge: (Hash[String, Roundhouse::ParamValue], Array[String]) -> {owner}\n"));
+        signatures.push_str(&format!("  def __rh_reverse_merge: (Hash[String, Roundhouse::ParamValue], Array[String], bool) -> {owner}\n"));
+        signatures.push_str("  def self.__rh_written_provided: (Hash[String, Roundhouse::ParamValue], String) -> bool\n");
+        signatures.push_str("  def self.__rh_written_value: (Hash[String, Roundhouse::ParamValue], String) -> Roundhouse::ParamValue\n");
     }
     if spec.wants_to_attrs {
         source.push_str(r#"

@@ -3359,7 +3359,25 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
     }), params_hash_ty());
     let mut reads = Vec::new();
     for field in &spec.fields {
-        let (provided, value) = field_reads(spec, field, values(), spec.span);
+        let (provided, value) = if spec.lookup_methods.contains(&Symbol::from("reverse_merge"))
+            && written_scalar_ty(spec, field).is_some()
+        {
+            // A reverse_merge default other than a String (`7`, `false`,
+            // nil) is in the map as written: present, whatever its value.
+            let owner: Vec<Symbol> = spec.class_id.0.as_str().split("::").map(Symbol::from).collect();
+            let call = |method: &str, ty: Ty| with_ty(Expr::new(spec.span, ExprNode::Send {
+                recv: Some(Expr::new(spec.span, ExprNode::Const { path: owner.clone() })),
+                method: Symbol::from(method),
+                args: vec![values(), with_ty(
+                    Expr::new(spec.span, ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } }),
+                    Ty::Str,
+                )],
+                block: None, parenthesized: true,
+            }), ty);
+            (call("__rh_written_provided", Ty::Bool), call("__rh_written_value", param_value_ty()))
+        } else {
+            field_reads(spec, field, values(), spec.span)
+        };
         reads.push((provided_field(field), provided, Ty::Bool));
         reads.push((field.clone(), value, field_ty(spec, field)));
     }
@@ -3476,7 +3494,11 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
             permitted.extend(nested.into_iter().filter(|k| spec.nested_fields.contains_key(k)));
             let arg = factory_arg(&args[0], guard, e.span);
             if spec.value_map() {
-                return Some(build_value_map_defaults(&spec.class_id, entries, &permitted, e.span, arg));
+                // `<chain>.compact.reverse_merge(...)`: a nil the request
+                // sent is gone before the defaults go in.
+                let compact = matches!(&*args[0].node, ExprNode::Send { method, args, block: None, .. }
+                    if method.as_str() == "compact" && args.is_empty());
+                return Some(build_value_map_defaults(&spec.class_id, entries, &permitted, compact, e.span, arg));
             }
             Some(build_from_raw_defaults(&spec.class_id, entries, &permitted, e.span, arg, &|k| typed_write(spec, k)))
         };
@@ -3503,14 +3525,17 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
 }
 
 /// `<chain>.reverse_merge(k: v)` on a value map:
-/// `<Class>.from_raw(@params).__rh_reverse_merge({ "k" => v }, [...])`.
+/// `<Class>.from_raw(@params).__rh_reverse_merge({ "k" => v }, [...], compact)`.
 /// Rails' `defaults.merge(permitted)`: the defaults first, in order, and
 /// a key the request sent wins, unless the chain does not permit it (the
-/// second argument), which always takes its default.
+/// second argument), which always takes its default and drops the
+/// request's multiparameter keys for it (`k(1i)`). `compact` (the chain
+/// ends in `.compact`) drops the request's nils first.
 fn build_value_map_defaults(
     class_id: &ClassId,
     entries: &[(Expr, Expr)],
     permitted: &[Symbol],
+    compact: bool,
     span: Span,
     arg: Expr,
 ) -> Expr {
@@ -3530,6 +3555,7 @@ fn build_value_map_defaults(
         args: vec![
             Expr::new(span, ExprNode::Hash { entries: defaults, kwargs: false }),
             Expr::new(span, ExprNode::Array { elements: forced, style: Default::default() }),
+            Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: compact } }),
         ],
         block: None,
         parenthesized: true,
