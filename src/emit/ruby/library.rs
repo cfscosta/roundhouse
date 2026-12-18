@@ -6255,10 +6255,12 @@ fn rewrite_helper_calls(
         }
         if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node {
             let m = method.as_str();
+            let needs_shadow_guard = matches!(m, "controller" | "controller_path" | "controller_name" | "action_name");
             if (m == "request" || m == "controller" || m == "cookies" || m == "session"
-                || m == "flash" || m == "params")
+                || m == "flash" || m == "params"
+                || m == "controller_path" || m == "controller_name" || m == "action_name")
                 && args.is_empty()
-                && (m != "controller"
+                && (!needs_shadow_guard
                     || (!own_methods.contains(method) && !own_params.contains(method)))
             {
                 let span = expr.span;
