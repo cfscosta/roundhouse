@@ -217,6 +217,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
+                        ctx.app_has_custom_any,
                     ),
                 },
             )]
@@ -238,6 +239,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 &ctx.nullable_locals,
                 &ctx.reference_reads,
                 &ctx.nilable_scalar_reads,
+                ctx.app_has_custom_any,
             );
             vec![
                 Expr::new(
@@ -275,6 +277,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
+                        ctx.app_has_custom_any,
                     ),
                 },
             )]
@@ -295,6 +298,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
+                        ctx.app_has_custom_any,
                     ),
                 },
             )]
@@ -325,7 +329,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             vec![Expr::new(
                 Span::synthetic(),
                 ExprNode::If {
-                    cond: rewrite_predicates(cond, &ctx.nullable_locals, &ctx.reference_reads, &ctx.nilable_scalar_reads),
+                    cond: rewrite_predicates(cond, &ctx.nullable_locals, &ctx.reference_reads, &ctx.nilable_scalar_reads, ctx.app_has_custom_any),
                     then_branch: then_body,
                     else_branch: else_body,
                 },
@@ -520,6 +524,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
+                        ctx.app_has_custom_any,
                     ),
                     body: inner_body,
                     until_form: *until_form,
@@ -896,6 +901,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
+                        ctx.app_has_custom_any,
                     ),
                     then_branch,
                     else_branch,
@@ -2147,6 +2153,7 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                 &ctx.nullable_locals,
                 &ctx.reference_reads,
                 &ctx.nilable_scalar_reads,
+                ctx.app_has_custom_any,
             ),
             then_branch: rewrite_helpers_in_expr(then_branch, ctx),
             else_branch: rewrite_helpers_in_expr(else_branch, ctx),
@@ -2588,6 +2595,7 @@ mod tests {
             hidden_autocomplete: false,
             nested_attributes: Default::default(),
             form_with_entry: false,
+            app_has_custom_any: false,
             model_param_keys: Default::default(),
             stylesheets: Vec::new(),
             lexxy: false,
