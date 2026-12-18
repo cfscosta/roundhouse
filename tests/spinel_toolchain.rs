@@ -526,6 +526,10 @@ mod sti_has_many;
 mod sti_has_many_app;
 #[path = "spinel_toolchain/stdlib_singleton.rs"]
 mod stdlib_singleton;
+#[path = "support/job_literal_defaults_app.rs"]
+mod job_literal_defaults_app;
+#[path = "spinel_toolchain/job_literal_defaults.rs"]
+mod job_literal_defaults;
 #[path = "support/mutable_literals.rs"]
 mod mutable_literals_contract;
 #[path = "spinel_toolchain/mutable_literals.rs"]
