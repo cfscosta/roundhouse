@@ -984,6 +984,11 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             &binding.form_local,
             &record_var,
         );
+        rewritten = self::form_with::rewrite_form_index_reads(
+            &rewritten,
+            &binding.form_local,
+            &Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+        );
         rewritten = fold_defined_form_local(&rewritten, &binding.form_local);
         let overridden = binding.builder.as_ref().and_then(|b| ctx.builder_overrides.get(b)).cloned().unwrap_or_default();
         let builder = (!overridden.is_empty()).then(|| binding.builder.as_ref().map(|b| {

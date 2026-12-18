@@ -467,6 +467,7 @@ fn emit_form_inline(
     // position (`errors_for f.object`) — substitute the record local
     // before the walk so downstream classifiers see a plain Var.
     let body = rewrite_form_object_reads(body, form_param_str, &record_var);
+    let body = rewrite_form_index_reads(&body, form_param_str, &builder_index_option(&comps.opts_entries, &["index"]));
     out.extend(super::walk_counting(&body, &inner_ctx));
 
     // 5. Close `</form>`.
@@ -2021,7 +2022,7 @@ fn calls_unexpanded(body: &Expr, form_param: &str, overridden: &crate::det::Hash
         };
         if let ExprNode::Send { recv, method, args, .. } = &*e.node
             && (recv.as_ref().is_some_and(|r| is_form(r))
-                && method.as_str() != "object"
+                && !matches!(method.as_str(), "object" | "index")
                 && (crate::lower::classify_form_builder_method(method.as_str()).is_none() || overridden.contains(method.as_str()))
                 || args.iter().any(hands))
         {
@@ -2088,6 +2089,37 @@ pub(super) fn rewrite_form_object_reads(body: &Expr, form_param: &str, record_va
         out
     }
     walk(body, form_param, record_var)
+}
+
+/// Replace `<form_param>.index` reads with what Rails' builder holds as its `index`: a nested collection child's
+/// index, an `index:`/`child_index:` option, or nil.
+pub(super) fn rewrite_form_index_reads(body: &Expr, form_param: &str, index: &Expr) -> Expr {
+    fn walk(e: &Expr, form_param: &str, index: &Expr) -> Expr {
+        if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node
+            && method.as_str() == "index"
+            && args.is_empty()
+            && form_param_ref_name(r).is_some_and(|n| n == form_param)
+        {
+            return Expr::new(e.span, index.node.as_ref().clone());
+        }
+        let mut out = e.clone();
+        out.node.for_each_child_mut(&mut |c| {
+            *c = walk(c, form_param, index);
+        });
+        out
+    }
+    walk(body, form_param, index)
+}
+
+/// The `index:` (or, for `fields_for`, `child_index:`) a builder is given, else nil.
+pub(super) fn builder_index_option(opts: &[(Expr, Expr)], keys: &[&str]) -> Expr {
+    keys.iter()
+        .find_map(|key| {
+            opts.iter().find_map(|(k, v)| {
+                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == *key).then(|| v.clone())
+            })
+        })
+        .unwrap_or_else(|| Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }))
 }
 
 /// The name a form-builder receiver reference carries: a `Var` (block

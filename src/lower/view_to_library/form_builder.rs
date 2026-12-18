@@ -2590,6 +2590,7 @@ fn emit_fields_for(
         child_counters: Default::default(),
     });
     let body = super::form_with::rewrite_form_object_reads(body, &nested_param_str, &record_var);
+    let body = super::form_with::rewrite_form_index_reads(&body, &nested_param_str, &super::form_with::builder_index_option(opts, &["index", "child_index"]));
     let mut fields = super::walk_counting(&body, &inner);
     if !nested_attributes {
         out.extend(fields);
@@ -2684,6 +2685,11 @@ fn emit_nested_collection_fields(
         child_counters: Default::default(),
     });
     let body = super::form_with::rewrite_form_object_reads(body, param, &record_var);
+    let index = match opt("index").or(opt("child_index")) {
+        Some(given) => given.clone(),
+        None => var(&counter),
+    };
+    let body = super::form_with::rewrite_form_index_reads(&body, param, &index);
     let mut loop_body = Vec::new();
     if opt("child_index").is_none() {
         loop_body.push(Expr::new(Span::synthetic(), ExprNode::Assign {

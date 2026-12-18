@@ -1061,7 +1061,7 @@ fn controller_shadowed_view_helpers(app: &App) -> Vec<Diagnostic> {
 
 /// Builder methods the view lowering serves outside
 /// `classify_form_builder_method`.
-const FORM_BUILDER_HANDLED_ELSEWHERE: &[&str] = &["object"];
+const FORM_BUILDER_HANDLED_ELSEWHERE: &[&str] = &["object", "index"];
 
 /// A `delegated_type` ingest did not expand (`ingest::delegated_type`
 /// fails closed on an option it does not model, or a `types:` list it

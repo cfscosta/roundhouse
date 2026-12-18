@@ -451,7 +451,7 @@ fn fields_for_over_a_has_many_nested_attribute_names_as_rails_on_spinel() {
 fn nested_many_app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
         .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  accepts_nested_attributes_for :comments\n")
-        .write("app/views/articles/_form.html.erb", "<%= form_with(model: article) do |form| %>\n<%= form.fields_for :comments do |c| %>\n<%= c.text_field :body %>\n<% end %>\n<%= form.fields_for :comments, Comment.new(body: \"New\"), child_index: \"IDX\" do |c| %>\n<%= c.text_field :body %>\n<% end %>\n<%= form.fields_for :comments, Comment.new(body: \"Third\") do |c| %>\n<%= c.text_field :body %>\n<% end %>\n<% end %>\n")
+        .write("app/views/articles/_form.html.erb", "<%= form_with(model: article) do |form| %>\n<b>top=<%= form.index.nil? %>;</b>\n<%= form.fields_for :comments do |c| %>\n<%= c.text_field :body %>\n<b>i=<%= c.index %>:<%= c.index.is_a?(Integer) %>;</b>\n<% end %>\n<%= form.fields_for :comments, Comment.new(body: \"New\"), child_index: \"IDX\" do |c| %>\n<%= c.text_field :body %>\n<b>i=<%= c.index %>:<%= c.index.is_a?(Integer) %>;</b>\n<% end %>\n<%= form.fields_for :comments, Comment.new(body: \"Third\") do |c| %>\n<%= c.text_field :body %>\n<b>i=<%= c.index %>;</b>\n<% end %>\n<% end %>\n")
 }
 
 fn nested_many_script() -> String {
@@ -473,6 +473,9 @@ Views::Articles.form_into(io, Article.find(a.id), nil, nil)
   raise "#{{name}}: #{{got}}" unless got == want.merge("name" => name)
 end
 raise "new record has no id:\n#{{io}}" if io.include?("article[comments_attributes][IDX][id]")
+["top=true;", "i=0:true;", "i=1:true;", "i=IDX:false;", "i=2;"].each do |index|
+  raise "builder index #{{index}}:\n#{{io}}" unless io.include?(index)
+end
 puts "has_many passed"
 "##
     )
