@@ -4073,9 +4073,10 @@ impl Analyzer {
                             false,
                             &HashMap::default(),
                             &[],
+                            None,
                             &mut sites,
                         );
-                        for (class_id, method, _, _, _) in sites {
+                        for (class_id, method, _, _, _, _) in sites {
                             if class_id != *owner || !visited.insert(method.clone()) {
                                 continue;
                             }
@@ -7072,7 +7073,7 @@ impl Analyzer {
         // `def`. campfire's `next_involvement_for` emitted exactly
         // that, and spinel gave the param an `sp_SymPolyHash *`.
         struct Work<'a> {
-            owner: Option<&'a ClassId>, roots: Vec<(&'a Expr, bool)>, params: Vec<Symbol>,
+            owner: Option<&'a ClassId>, roots: Vec<(&'a Expr, bool)>, params: Vec<Symbol>, caller: Option<&'a Symbol>,
         }
         let mut work = Vec::new();
         let tables = self.unify_memo.tables(|| (Self::param_shapes(app), Self::defined_methods(app)));
@@ -7085,11 +7086,11 @@ impl Analyzer {
         for model in &app.models {
             for method in model.methods() {
                 let roots = vec![(&method.body, method.receiver == MethodReceiver::Class)];
-                work.push(Work { owner: Some(&model.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect() });
+                work.push(Work { owner: Some(&model.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect(), caller: Some(&method.name) });
             }
             for scope_item in model.scopes() {
                 let roots = vec![(&scope_item.body, true)];
-                work.push(Work { owner: Some(&model.name), roots, params: Vec::new() });
+                work.push(Work { owner: Some(&model.name), roots, params: Vec::new(), caller: None });
             }
             // A block-form lifecycle hook (`after_create_commit -> {
             // room.receive(self) }`) is a method body that only becomes
@@ -7101,7 +7102,7 @@ impl Analyzer {
                 let ModelBodyItem::Unknown { expr, .. } = item else { continue };
                 if let Some(body) = block_callback_body(expr) {
                     let roots = vec![(body, false)];
-                    work.push(Work { owner: Some(&model.name), roots, params: Vec::new() });
+                    work.push(Work { owner: Some(&model.name), roots, params: Vec::new(), caller: None });
                     continue;
                 }
                 // A class-body call of the model's own class method
@@ -7112,14 +7113,14 @@ impl Analyzer {
                     && model.methods().any(|m| m.receiver == MethodReceiver::Class && m.name == *method)
                 {
                     let roots = vec![(expr, true)];
-                    work.push(Work { owner: Some(&model.name), roots, params: Vec::new() });
+                    work.push(Work { owner: Some(&model.name), roots, params: Vec::new(), caller: None });
                 }
             }
         }
         for lc in &app.library_classes {
             for method in &lc.methods {
                 let roots = vec![(&method.body, method.receiver == MethodReceiver::Class)];
-                work.push(Work { owner: Some(&lc.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect() });
+                work.push(Work { owner: Some(&lc.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect(), caller: Some(&method.name) });
             }
         }
         for controller in &app.controllers {
@@ -7130,7 +7131,7 @@ impl Analyzer {
                     roots.push((body, false));
                 }
                 let params = action.params.fields.iter().map(|(n, _)| n.clone()).chain(action.opt_params.iter().map(|(n, _)| n.clone())).chain(action.kw_params.iter().map(|(n, _)| n.clone())).collect();
-                work.push(Work { owner: Some(&controller.name), roots, params });
+                work.push(Work { owner: Some(&controller.name), roots, params, caller: Some(&action.name) });
             }
             for method in controller.class_methods() {
                 let mut roots = Vec::new();
@@ -7138,28 +7139,28 @@ impl Analyzer {
                     roots.push((default, true));
                 }
                 roots.push((&method.body, true));
-                work.push(Work { owner: Some(&controller.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect() });
+                work.push(Work { owner: Some(&controller.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect(), caller: Some(&method.name) });
             }
             // A class-body macro call (`preload_site_configs %w[a], only:
             // :show`) is the call site that types the class method.
             for item in &controller.body {
                 if let crate::dialect::ControllerBodyItem::ClassIvarInit { expr, .. } = item {
                     let roots = vec![(expr, true)];
-                    work.push(Work { owner: Some(&controller.name), roots, params: Vec::new() });
+                    work.push(Work { owner: Some(&controller.name), roots, params: Vec::new(), caller: None });
                 }
             }
         }
         // WithViews: param sites only — no `called_targets` (no ClassId).
         if matches!(scope, UnifyScope::WithViews) {
             for view in &app.views {
-                work.push(Work { owner: None, roots: vec![(&view.body, false)], params: Vec::new() });
+                work.push(Work { owner: None, roots: vec![(&view.body, false)], params: Vec::new(), caller: None });
             }
             if let Some(seeds) = &app.seeds {
-                work.push(Work { owner: None, roots: vec![(seeds, false)], params: Vec::new() });
+                work.push(Work { owner: None, roots: vec![(seeds, false)], params: Vec::new(), caller: None });
             }
         }
         for stmt in &app.boot_program {
-            work.push(Work { owner: None, roots: vec![(stmt, false)], params: Vec::new() });
+            work.push(Work { owner: None, roots: vec![(stmt, false)], params: Vec::new(), caller: None });
         }
 
         // Class-owned items come first and are the same list in every
@@ -7178,7 +7179,7 @@ impl Analyzer {
         let collect = |item: &Work<'_>| {
             let mut sites = Vec::new();
             for (root, class_body) in &item.roots {
-                self.collect_send_sites(root, item.owner, *class_body, helpers, &item.params, &mut sites);
+                self.collect_send_sites(root, item.owner, *class_body, helpers, &item.params, item.caller, &mut sites);
             }
             let targets = item.owner.map(|owner| called_targets(owner, &sites)).unwrap_or_default();
             OwnedSites { sites, targets }
@@ -7306,20 +7307,20 @@ impl Analyzer {
         let mut test_sites = Vec::new();
         for module in &app.test_modules {
             if let Some(setup) = &module.setup {
-                self.collect_send_sites(setup, Some(&module.name), false, helpers, &[], &mut test_sites);
+                self.collect_send_sites(setup, Some(&module.name), false, helpers, &[], None, &mut test_sites);
             }
             for body in module.helpers.iter().flat_map(|method| {
                 method.params.iter().filter_map(|param| param.default.as_ref())
                     .chain(std::iter::once(&method.body))
             })
                 .chain(module.tests.iter().map(|test| &test.body)) {
-                self.collect_send_sites(body, Some(&module.name), false, helpers, &[], &mut test_sites);
+                self.collect_send_sites(body, Some(&module.name), false, helpers, &[], None, &mut test_sites);
             }
         }
         let helper_names = test_module::test_helper_names(app);
-        test_sites.into_iter().filter_map(|(class, method, args, kwargs, recv)| {
+        test_sites.into_iter().filter_map(|(class, method, args, kwargs, recv, from)| {
             self.test_helper_owner(&helper_names, &class, &method)
-                .map(|owner| (owner, method, args, kwargs, recv))
+                .map(|owner| (owner, method, args, kwargs, recv, from))
         }).collect()
     }
 
@@ -7388,76 +7389,126 @@ impl Analyzer {
         defined: &BTreeSet<ParamKey>,
         open: &mut BTreeSet<(ParamKey, usize)>,
     ) -> Vec<(ParamKey, Vec<Ty>)> {
-        let mut placed: HashMap<(&ClassId, &Symbol, SiteRecv), Option<ParamKey>> = HashMap::default();
+        let mut placed: HashMap<(&ClassId, &Symbol, SiteRecv, Option<&Symbol>), Vec<ParamKey>> = HashMap::default();
+        let mut children: Option<HashMap<&ClassId, Vec<&ClassId>>> = None;
         let mut observations = Vec::new();
-        for &(class_id, (_, method, arg_tys, kw_tys, recv)) in sites {
-            let key = placed
-                .entry((class_id, method, *recv))
-                .or_insert_with(|| self.param_key(defined, class_id.clone(), method.clone(), *recv))
+        for &(class_id, (_, method, arg_tys, kw_tys, recv, from)) in sites {
+            let keys = placed
+                .entry((class_id, method, *recv, from.as_ref()))
+                .or_insert_with(|| {
+                    let Some(key) = self.param_key(defined, class_id.clone(), method.clone(), *recv) else { return Vec::new() };
+                    let children = children.get_or_insert_with(|| self.subclasses_by_parent());
+                    let below = self.overrides_below(children, defined, class_id, &key, from.as_ref());
+                    std::iter::once(key).chain(below).collect()
+                })
                 .clone();
-            let Some(key) = key else { continue };
-            // Not the placed row: keyword placement pads the slots a call leaves to their defaults with the same `Var`.
-            let positional = arg_tys.len().saturating_sub(usize::from(kw_tys.group));
-            let shape = params_by_method.get(&key).or_else(|| {
-                // Not an includer whose own `def`s disagree: Ruby runs those, never the module's.
-                if params_by_method.poisoned.contains(&key) {
-                    return None;
+            for key in keys {
+                // Not the placed row: keyword placement pads the slots a call leaves to their defaults with the same `Var`.
+                let positional = arg_tys.len().saturating_sub(usize::from(kw_tys.group));
+                let shape = params_by_method.get(&key).or_else(|| {
+                    // Not an includer whose own `def`s disagree: Ruby runs those, never the module's.
+                    if params_by_method.poisoned.contains(&key) {
+                        return None;
+                    }
+                    let (shape, keyword_named) = self.included_param_shape(&key, params_by_method)?;
+                    // Not past a `*rest`: a row puts every positional after it in the rest slot,
+                    // so a keyword placed on its own index would read as one more rest element.
+                    if shape.slots.iter().any(|(_, kind)| matches!(kind, ParamKind::Rest)) {
+                        return None;
+                    }
+                    // The module's shape places a key by name, keyword or not, so
+                    // only where every key names a source keyword: `f(name: x)`
+                    // against `def f(name)` binds the whole Hash, as Ruby does.
+                    // A call with no keyword group places nothing.
+                    let by_keyword = kw_tys.splat.is_none()
+                        && !kw_tys.anonymous_forward
+                        && if kw_tys.keys.is_empty() {
+                            !kw_tys.group
+                        } else {
+                            kw_tys.keys.iter().all(|(k, _)| keyword_named.contains(k))
+                        };
+                    by_keyword.then_some(shape)
+                });
+                for (i, t) in arg_tys.iter().take(positional).enumerate() {
+                    // Not skipped without a shape: a concern's method keys to the includer, which has none, and its row folds into the module's.
+                    let plain = shape.is_none_or(|s| s.slots.get(i).is_some_and(|(_, kind)| matches!(kind, ParamKind::Required | ParamKind::Optional)));
+                    if plain && leaves_unknown(t) {
+                        open.insert((key.clone(), i));
+                    }
                 }
-                let (shape, keyword_named) = self.included_param_shape(&key, params_by_method)?;
-                // Not past a `*rest`: a row puts every positional after it in the rest slot,
-                // so a keyword placed on its own index would read as one more rest element.
-                if shape.slots.iter().any(|(_, kind)| matches!(kind, ParamKind::Rest)) {
-                    return None;
-                }
-                // The module's shape places a key by name, keyword or not, so
-                // only where every key names a source keyword: `f(name: x)`
-                // against `def f(name)` binds the whole Hash, as Ruby does.
-                // A call with no keyword group places nothing.
-                let by_keyword = kw_tys.splat.is_none()
-                    && !kw_tys.anonymous_forward
-                    && if kw_tys.keys.is_empty() {
-                        !kw_tys.group
-                    } else {
-                        kw_tys.keys.iter().all(|(k, _)| keyword_named.contains(k))
-                    };
-                by_keyword.then_some(shape)
-            });
-            for (i, t) in arg_tys.iter().take(positional).enumerate() {
-                // Not skipped without a shape: a concern's method keys to the includer, which has none, and its row folds into the module's.
-                let plain = shape.is_none_or(|s| s.slots.get(i).is_some_and(|(_, kind)| matches!(kind, ParamKind::Required | ParamKind::Optional)));
-                if plain && leaves_unknown(t) {
-                    open.insert((key.clone(), i));
-                }
-            }
-            let arg_tys = Self::place_keyword_args(shape, arg_tys.clone(), kw_tys.clone());
-            {
-                let mut defaulted = self.defaulted_param_slots.lock().unwrap_or_else(|e| e.into_inner());
-                match shape {
-                    Some(shape) => {
-                        // Not a positional argument nobody typed: the join leaves it out (`open_param_slots`), the default unused.
-                        // A module's shape (`included_param_shape`): its flattened keyword a key filled is not left to its default.
-                        let from_module = params_by_method.get(&key).is_none();
-                        for (i, (name, kind)) in shape.slots.iter().enumerate() {
-                            let left = match kind {
-                                ParamKind::Optional => {
-                                    i >= positional && !(from_module && kw_tys.keys.iter().any(|(k, _)| k == name))
+                let arg_tys = Self::place_keyword_args(shape, arg_tys.clone(), kw_tys.clone());
+                {
+                    let mut defaulted = self.defaulted_param_slots.lock().unwrap_or_else(|e| e.into_inner());
+                    match shape {
+                        Some(shape) => {
+                            // Not a positional argument nobody typed: the join leaves it out (`open_param_slots`), the default unused.
+                            // A module's shape (`included_param_shape`): its flattened keyword a key filled is not left to its default.
+                            let from_module = params_by_method.get(&key).is_none();
+                            for (i, (name, kind)) in shape.slots.iter().enumerate() {
+                                let left = match kind {
+                                    ParamKind::Optional => {
+                                        i >= positional && !(from_module && kw_tys.keys.iter().any(|(k, _)| k == name))
+                                    }
+                                    // Not only an untyped slot: a `**h` whose keys are unknown may leave the keyword out, as `only: nil` defaults.
+                                    ParamKind::Keyword { required: false } => {
+                                        arg_tys.get(i).is_none_or(|t| t.is_unknown())
+                                            || (kw_tys.splat.is_some() && !kw_tys.keys.iter().any(|(k, _)| k == name))
+                                    }
+                                    _ => false,
+                                };
+                                if left {
+                                    defaulted.insert((key.clone(), i));
                                 }
-                                ParamKind::Keyword { required: false } => arg_tys.get(i).is_none_or(|t| t.is_unknown()),
-                                _ => false,
-                            };
-                            if left {
-                                defaulted.insert((key.clone(), i));
                             }
                         }
-                    }
-                    None => {
-                        defaulted.insert((key.clone(), usize::MAX));
+                        None => {
+                            defaulted.insert((key.clone(), usize::MAX));
+                        }
                     }
                 }
+                observations.push((key, arg_tys));
             }
-            observations.push((key, arg_tys));
         }
         observations
+    }
+
+    fn subclasses_by_parent(&self) -> HashMap<&ClassId, Vec<&ClassId>> {
+        let mut children: HashMap<&ClassId, Vec<&ClassId>> = HashMap::default();
+        for (id, info) in &self.classes {
+            if let Some(parent) = &info.parent {
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        children
+    }
+
+    /// The `def`s of `key`'s method that subclasses of the receiver's class put in front of `key`'s: Ruby runs them when the receiver is one of those subclasses.
+    fn overrides_below(
+        &self,
+        children: &HashMap<&ClassId, Vec<&ClassId>>,
+        defined: &BTreeSet<ParamKey>,
+        receiver: &ClassId,
+        key: &ParamKey,
+        from: Option<&Symbol>,
+    ) -> Vec<ParamKey> {
+        // Not for a call on another object: its static class is a bound, and joining every override's row with it widened the serializers' copies to `untyped`.
+        let Some(from) = from else { return Vec::new() };
+        let (_, method, side) = key;
+        let mut out = Vec::new();
+        let mut seen: crate::det::HashSet<&ClassId> = Default::default();
+        let mut stack: Vec<&ClassId> = children.get(receiver).cloned().unwrap_or_default();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) || defined.contains(&(id.clone(), from.clone(), *side)) {
+                continue;
+            }
+            let own = (id.clone(), method.clone(), *side);
+            if defined.contains(&own) && own != *key {
+                out.push(own);
+            }
+            stack.extend(children.get(id).into_iter().flatten().copied());
+        }
+        out.sort();
+        out
     }
 
     /// The shape of the module `def` a call keyed to an includer reaches.
@@ -8071,6 +8122,7 @@ impl Analyzer {
         class_body: bool,
         helpers: &HashMap<Symbol, ClassId>,
         fwd: &[Symbol],
+        caller: Option<&Symbol>,
         out: &mut Vec<SendSite>,
     ) {
         match &*expr.node {
@@ -8218,22 +8270,21 @@ impl Analyzer {
                     );
                     // The splat merges over the literal, so each literal
                     // key may take the splat's value too.
+                    // Not left uninferred: a packet whose keys are unknown may carry any value (`token: nil`), and a named keyword left at `Var` takes its default's type alone, which the `.rbs` then declares.
                     let (keys, splat) = match args.last().map(|a| &*a.node) {
-                        Some(ExprNode::KeywordSplat { value }) => keyword_splat(value)
-                            .map_or((keys, None), |(pairs, v)| {
+                        Some(ExprNode::KeywordSplat { value }) => match keyword_splat(value) {
+                            Some((pairs, v)) => {
                                 let v = at_caller(v);
                                 let joined = pairs
                                     .into_iter()
                                     .map(|(k, t)| (k, union_of(at_caller(t), v.clone())))
                                     .collect();
                                 (joined, Some(v))
-                            }),
-                        Some(ExprNode::ForwardKeywordsWithPairs { .. }) => {
-                            // The opaque forwarded packet merges after the
-                            // literal entries and can override each key.
-                            // Its values are unavailable, so the signature
-                            // binder leaves named parameters uninferred.
-                            (Vec::new(), None)
+                            }
+                            None => (keys, Some(at_caller(packet_values(value.ty.as_ref())))),
+                        },
+                        Some(ExprNode::ForwardKeywords | ExprNode::ForwardKeywordsWithPairs { .. }) => {
+                            (Vec::new(), Some(Ty::Untyped))
                         }
                         _ => (keys, None),
                     };
@@ -8268,9 +8319,11 @@ impl Analyzer {
                         .as_ref()
                         .and_then(|r| r.ty.as_ref())
                         .is_some_and(|t| !t.is_unknown() && !matches!(t, Ty::SelfInstance) && direct_class_ids(t).is_empty());
+                    let on_self = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef) || matches!(r.ty, Some(Ty::SelfInstance)));
+                    let from = caller.filter(|_| on_self && !via_helper_index).cloned();
                     for class_id in recv_classes {
                         if let Some(sent) = sent.as_ref().filter(|_| !sent_to_elements && !self.defines_source_method(&class_id, method, site_recv)) {
-                            out.push((class_id.clone(), sent.clone(), arg_tys[1..].to_vec(), kw_tys.clone(), site_recv));
+                            out.push((class_id.clone(), sent.clone(), arg_tys[1..].to_vec(), kw_tys.clone(), site_recv, from.clone()));
                         }
                         if record_initialize
                             && !self.data_factories_without_custom_initialize.contains(&class_id)
@@ -8281,130 +8334,131 @@ impl Analyzer {
                                 arg_tys.clone(),
                                 kw_tys.clone(),
                                 SiteRecv::Instance,
+                                None,
                             ));
                         }
-                        out.push((class_id, method.clone(), arg_tys.clone(), kw_tys.clone(), site_recv));
+                        out.push((class_id, method.clone(), arg_tys.clone(), kw_tys.clone(), site_recv, from.clone()));
                     }
                 }
-                if let Some(r) = recv { self.collect_send_sites(r, self_class, class_body, helpers, fwd, out); }
-                for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, out); }
-                if let Some(b) = block { self.collect_send_sites(b, self_class, class_body, helpers, fwd, out); }
+                if let Some(r) = recv { self.collect_send_sites(r, self_class, class_body, helpers, fwd, caller, out); }
+                for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, caller, out); }
+                if let Some(b) = block { self.collect_send_sites(b, self_class, class_body, helpers, fwd, caller, out); }
             }
             ExprNode::Seq { exprs } | ExprNode::Array { elements: exprs, .. } => {
-                for e in exprs { self.collect_send_sites(e, self_class, class_body, helpers, fwd, out); }
+                for e in exprs { self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out); }
             }
             ExprNode::Hash { entries, .. } => {
                 for (k, v) in entries {
-                    self.collect_send_sites(k, self_class, class_body, helpers, fwd, out);
-                    self.collect_send_sites(v, self_class, class_body, helpers, fwd, out);
+                    self.collect_send_sites(k, self_class, class_body, helpers, fwd, caller, out);
+                    self.collect_send_sites(v, self_class, class_body, helpers, fwd, caller, out);
                 }
             }
             ExprNode::ForwardKeywordsWithPairs { entries } => {
                 for (key, value) in entries {
-                    self.collect_send_sites(key, self_class, class_body, helpers, fwd, out);
-                    self.collect_send_sites(value, self_class, class_body, helpers, fwd, out);
+                    self.collect_send_sites(key, self_class, class_body, helpers, fwd, caller, out);
+                    self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out);
                 }
             }
             ExprNode::If { cond, then_branch, else_branch } => {
-                self.collect_send_sites(cond, self_class, class_body, helpers, fwd, out);
-                self.collect_send_sites(then_branch, self_class, class_body, helpers, fwd, out);
-                self.collect_send_sites(else_branch, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(cond, self_class, class_body, helpers, fwd, caller, out);
+                self.collect_send_sites(then_branch, self_class, class_body, helpers, fwd, caller, out);
+                self.collect_send_sites(else_branch, self_class, class_body, helpers, fwd, caller, out);
             }
             ExprNode::Case { scrutinee, arms } => {
-                self.collect_send_sites(scrutinee, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(scrutinee, self_class, class_body, helpers, fwd, caller, out);
                 for arm in arms {
-                    if let Some(g) = &arm.guard { self.collect_send_sites(g, self_class, class_body, helpers, fwd, out); }
-                    self.collect_send_sites(&arm.body, self_class, class_body, helpers, fwd, out);
+                    if let Some(g) = &arm.guard { self.collect_send_sites(g, self_class, class_body, helpers, fwd, caller, out); }
+                    self.collect_send_sites(&arm.body, self_class, class_body, helpers, fwd, caller, out);
                 }
             }
             ExprNode::CaseMatch { scrutinee, arms, else_body } => {
-                self.collect_send_sites(scrutinee, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(scrutinee, self_class, class_body, helpers, fwd, caller, out);
                 for arm in arms {
-                    arm.pattern.for_each_expr(&mut |e| self.collect_send_sites(e, self_class, class_body, helpers, fwd, out));
-                    if let Some((_, g)) = &arm.guard { self.collect_send_sites(g, self_class, class_body, helpers, fwd, out); }
-                    self.collect_send_sites(&arm.body, self_class, class_body, helpers, fwd, out);
+                    arm.pattern.for_each_expr(&mut |e| self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out));
+                    if let Some((_, g)) = &arm.guard { self.collect_send_sites(g, self_class, class_body, helpers, fwd, caller, out); }
+                    self.collect_send_sites(&arm.body, self_class, class_body, helpers, fwd, caller, out);
                 }
-                if let Some(e) = else_body { self.collect_send_sites(e, self_class, class_body, helpers, fwd, out); }
+                if let Some(e) = else_body { self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out); }
             }
             ExprNode::MatchPredicate { value, pattern } | ExprNode::MatchRequired { value, pattern } => {
-                self.collect_send_sites(value, self_class, class_body, helpers, fwd, out);
-                pattern.for_each_expr(&mut |e| self.collect_send_sites(e, self_class, class_body, helpers, fwd, out));
+                self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out);
+                pattern.for_each_expr(&mut |e| self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out));
             }
             ExprNode::BoolOp { left, right, .. }
             | ExprNode::RescueModifier { expr: left, fallback: right } => {
-                self.collect_send_sites(left, self_class, class_body, helpers, fwd, out);
-                self.collect_send_sites(right, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(left, self_class, class_body, helpers, fwd, caller, out);
+                self.collect_send_sites(right, self_class, class_body, helpers, fwd, caller, out);
             }
             ExprNode::Let { value, body, .. } => {
-                self.collect_send_sites(value, self_class, class_body, helpers, fwd, out);
-                self.collect_send_sites(body, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out);
+                self.collect_send_sites(body, self_class, class_body, helpers, fwd, caller, out);
             }
-            ExprNode::Lambda { body, .. } => self.collect_send_sites(body, self_class, class_body, helpers, fwd, out),
+            ExprNode::Lambda { body, .. } => self.collect_send_sites(body, self_class, class_body, helpers, fwd, caller, out),
             ExprNode::MethodRef { recv, .. } => {
                 if let Some(r) = recv {
-                    self.collect_send_sites(r, self_class, class_body, helpers, fwd, out);
+                    self.collect_send_sites(r, self_class, class_body, helpers, fwd, caller, out);
                 }
             }
             ExprNode::Apply { fun, args, block } => {
-                self.collect_send_sites(fun, self_class, class_body, helpers, fwd, out);
-                for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, out); }
-                if let Some(b) = block { self.collect_send_sites(b, self_class, class_body, helpers, fwd, out); }
+                self.collect_send_sites(fun, self_class, class_body, helpers, fwd, caller, out);
+                for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, caller, out); }
+                if let Some(b) = block { self.collect_send_sites(b, self_class, class_body, helpers, fwd, caller, out); }
             }
             ExprNode::Assign { target, value }
             | ExprNode::OpAssign { target, value, .. } => {
-                self.collect_send_sites(value, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out);
                 if let LValue::Attr { recv, .. } = target {
-                    self.collect_send_sites(recv, self_class, class_body, helpers, fwd, out);
+                    self.collect_send_sites(recv, self_class, class_body, helpers, fwd, caller, out);
                 }
                 if let LValue::Index { recv, index } = target {
-                    self.collect_send_sites(recv, self_class, class_body, helpers, fwd, out);
-                    self.collect_send_sites(index, self_class, class_body, helpers, fwd, out);
+                    self.collect_send_sites(recv, self_class, class_body, helpers, fwd, caller, out);
+                    self.collect_send_sites(index, self_class, class_body, helpers, fwd, caller, out);
                 }
             }
             ExprNode::StringInterp { parts } => {
                 for p in parts {
                     if let crate::expr::InterpPart::Expr { expr } = p {
-                        self.collect_send_sites(expr, self_class, class_body, helpers, fwd, out);
+                        self.collect_send_sites(expr, self_class, class_body, helpers, fwd, caller, out);
                     }
                 }
             }
             ExprNode::Yield { args } => {
-                for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, out); }
+                for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, caller, out); }
             }
-            ExprNode::Raise { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, out),
-            ExprNode::Return { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, out),
+            ExprNode::Raise { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out),
+            ExprNode::Return { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out),
             ExprNode::Super { args } => {
                 if let Some(args) = args {
-                    for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, out); }
+                    for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, caller, out); }
                 }
             }
             ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
-                self.collect_send_sites(body, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(body, self_class, class_body, helpers, fwd, caller, out);
                 for rc in rescues {
-                    for c in &rc.classes { self.collect_send_sites(c, self_class, class_body, helpers, fwd, out); }
-                    self.collect_send_sites(&rc.body, self_class, class_body, helpers, fwd, out);
+                    for c in &rc.classes { self.collect_send_sites(c, self_class, class_body, helpers, fwd, caller, out); }
+                    self.collect_send_sites(&rc.body, self_class, class_body, helpers, fwd, caller, out);
                 }
-                if let Some(e) = else_branch { self.collect_send_sites(e, self_class, class_body, helpers, fwd, out); }
-                if let Some(e) = ensure { self.collect_send_sites(e, self_class, class_body, helpers, fwd, out); }
+                if let Some(e) = else_branch { self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out); }
+                if let Some(e) = ensure { self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out); }
             }
             ExprNode::Next { value } | ExprNode::Break { value } => {
-                if let Some(v) = value { self.collect_send_sites(v, self_class, class_body, helpers, fwd, out); }
+                if let Some(v) = value { self.collect_send_sites(v, self_class, class_body, helpers, fwd, caller, out); }
             }
             ExprNode::Splat { value } | ExprNode::KeywordSplat { value } => {
-                self.collect_send_sites(value, self_class, class_body, helpers, fwd, out)
+                self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out)
             }
             ExprNode::MultiAssign { value, .. } => {
-                self.collect_send_sites(value, self_class, class_body, helpers, fwd, out)
+                self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out)
             }
             ExprNode::While { cond, body, .. } => {
-                self.collect_send_sites(cond, self_class, class_body, helpers, fwd, out);
-                self.collect_send_sites(body, self_class, class_body, helpers, fwd, out);
+                self.collect_send_sites(cond, self_class, class_body, helpers, fwd, caller, out);
+                self.collect_send_sites(body, self_class, class_body, helpers, fwd, caller, out);
             }
             ExprNode::Range { begin, end, .. } => {
-                if let Some(b) = begin { self.collect_send_sites(b, self_class, class_body, helpers, fwd, out); }
-                if let Some(e) = end { self.collect_send_sites(e, self_class, class_body, helpers, fwd, out); }
+                if let Some(b) = begin { self.collect_send_sites(b, self_class, class_body, helpers, fwd, caller, out); }
+                if let Some(e) = end { self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out); }
             }
-            ExprNode::Cast { value, .. } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, out),
+            ExprNode::Cast { value, .. } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out),
             ExprNode::Lit { .. }
             | ExprNode::Var { .. }
             | ExprNode::Ivar { .. }
@@ -11566,6 +11620,15 @@ fn stored_target(scope: &ClassId, written: &ClassId, classes: &HashMap<ClassId, 
     }
 }
 
+/// What each key of a bare `**h` may hold: `V` of a `Hash[Symbol, V]`, nothing yet while `h` is pending, anything otherwise.
+fn packet_values(ty: Option<&Ty>) -> Ty {
+    match ty {
+        Some(Ty::Hash { value, .. }) => (**value).clone(),
+        None | Some(Ty::Var { .. }) => Ty::Var { var: crate::ident::TyVar(0) },
+        Some(_) => Ty::Untyped,
+    }
+}
+
 /// `**{k: v, …}.merge(h)`, `h` a `Hash[Symbol, V]` and the literal's
 /// keys all symbols: the literal's pairs, and `V`. Ingest writes
 /// `f(k: v, **h)` this way. A bare `**h` stays unplaced, as before: its
@@ -11604,7 +11667,8 @@ enum SiteRecv {
     DotClass,
 }
 
-type SendSite = (ClassId, Symbol, Vec<Ty>, SiteKeywords, SiteRecv);
+/// The last field names the enclosing `def` of a call on its own `self`: a subclass that redefines it never runs this call.
+type SendSite = (ClassId, Symbol, Vec<Ty>, SiteKeywords, SiteRecv, Option<Symbol>);
 
 /// One unification work item's send sites, and the targets it calls
 /// ([`called_targets`]).
@@ -11631,7 +11695,7 @@ struct OwnedSites {
 fn called_targets(caller: &ClassId, sites: &[SendSite]) -> Vec<(ClassId, Symbol)> {
     let mut seen: crate::det::HashSet<(&ClassId, &Symbol)> = crate::det::HashSet::default();
     let mut targets = Vec::new();
-    for (class_id, method, _, _, _) in sites {
+    for (class_id, method, _, _, _, _) in sites {
         if class_id == caller || *class_id == unknown_receiver() || !seen.insert((class_id, method)) {
             continue;
         }
@@ -14307,7 +14371,7 @@ mod guessed_receiver_site_tests {
     use super::*;
 
     fn unknown_site(name: &str, args: Vec<Ty>, recv: SiteRecv) -> SendSite {
-        (unknown_receiver(), Symbol::from(name), args, SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false }, recv)
+        (unknown_receiver(), Symbol::from(name), args, SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false }, recv, None)
     }
 
     #[test]
@@ -14544,10 +14608,10 @@ mod site_cache_tests {
     #[test]
     fn called_targets_skips_self_unknown_and_repeats() {
         let site = |class: &str, method: &str| -> SendSite {
-            (ClassId(Symbol::from(class)), Symbol::from(method), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false }, SiteRecv::Instance)
+            (ClassId(Symbol::from(class)), Symbol::from(method), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false }, SiteRecv::Instance, None)
         };
         let caller = ClassId(Symbol::from("A"));
-        let sites = vec![site("A", "own"), site("B", "go"), site("B", "go"), site("C", "go"), (unknown_receiver(), Symbol::from("x"), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false }, SiteRecv::Instance)];
+        let sites = vec![site("A", "own"), site("B", "go"), site("B", "go"), site("C", "go"), (unknown_receiver(), Symbol::from("x"), Vec::new(), SiteKeywords { group: false, keys: Vec::new(), splat: None, anonymous_forward: false }, SiteRecv::Instance, None)];
         let targets = called_targets(&caller, &sites);
         assert_eq!(targets, [(ClassId(Symbol::from("B")), Symbol::from("go")), (ClassId(Symbol::from("C")), Symbol::from("go"))]);
     }
