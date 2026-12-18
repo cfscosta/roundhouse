@@ -2325,6 +2325,15 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             || crate::lower::scope_chain::mentions_assoc_constructor(body, &assocs)
             || crate::lower::scope_chain::mentions_assoc_alias(body, &assocs);
     });
+    let has_uniqueness_conditions = app.models.iter().any(|m| {
+        m.body.iter().any(|item| match item {
+            crate::dialect::ModelBodyItem::Validation { validation, .. } => validation
+                .rules
+                .iter()
+                .any(|r| matches!(r, crate::dialect::ValidationRule::Uniqueness { conditions: Some(_), .. })),
+            _ => false,
+        })
+    });
     if !crate::lower::scope_chain::any_scopes(&scopes)
         && assoc_class_methods.is_empty()
         && !wants_assoc_lookup
@@ -2332,6 +2341,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         // extension, and its call sites need the same rewrite.
         && !crate::lower::scope_chain::any_assoc_extensions(&assocs)
         && !wants_model_chain
+        && !has_uniqueness_conditions
         && query_arguments.is_empty()
         && app.relation_params.chained.is_empty()
     {
@@ -13045,6 +13055,10 @@ fn require_path_for_body_const(
         // (`runtime/spinel/sqlite3_database.rb`) on spinel; one require
         // path either way.
         "SQLite3" => Some("runtime/sqlite3_database".to_string()),
+        // `OneLogin::RubySaml::*` — the `ruby-saml` gem on the ruby family,
+        // the pure-Ruby port over OpenSSL + Zlib (`runtime/spinel/ruby_saml.rb`)
+        // on spinel; one require path either way.
+        "OneLogin" => Some("runtime/ruby_saml".to_string()),
         // `Resolv` — Ruby's resolver, ported into
         // `runtime/ruby/resolv.rb` for the targets that have none and
         // swapped for the stdlib on the ruby family. Anchored for the
