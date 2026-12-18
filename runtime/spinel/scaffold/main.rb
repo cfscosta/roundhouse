@@ -222,7 +222,8 @@ module Main
     if path.include?("..")
       return false
     end
-    path.start_with?("/assets/") || path == "/icon.png" || path == "/icon.svg"
+    return true if path.start_with?("/assets/")
+    (path == "/icon.png" || path == "/icon.svg") && Sock.sphttp_filesize("static" + path) >= 0
   end
 
   # Rails' ActionDispatch::Static: a GET/HEAD for a file under public/
@@ -401,7 +402,9 @@ module Main
       request_obj.request_id = ActionDispatch::RequestId.make(input)
     end
     # Not for an asset: Rails' Static answers it above the session middleware, with no cookie verified.
-    Main.restore_session(req, request_obj) unless Main.static_asset?(req.path)
+    unless Main.static_asset?(req.path) || !Main.public_file(req.verb, req.path).empty?
+      Main.restore_session(req, request_obj)
+    end
     GemMiddleware.dispatch(req, res, request_obj)
     Main.persist_session(res, request_obj)
     return nil if res.file_path.length > 0 || res.upgrading_ws
