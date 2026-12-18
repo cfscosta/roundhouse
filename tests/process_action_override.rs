@@ -1028,3 +1028,60 @@ end
         "expected Unsupported error for super(name, \"child\"), got: {diags:#?}"
     );
 }
+
+/// Rails runs a public method a hook hands `super` even when no route reaches it; the dispatcher has no arm for it,
+/// so the request would answer with nothing. Reported rather than emitted silently broken.
+#[test]
+fn super_to_an_unrouted_action_reports_unsupported_error() {
+    let files: HashMap<PathBuf, Vec<u8>> = [
+        (
+            PathBuf::from("config/routes.rb"),
+            br#"Rails.application.routes.draw do
+  get "/only_index", to: "unrouted_super#index"
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/unrouted_super_controller.rb"),
+            br#"class UnroutedSuperController < ActionController::API
+  def index
+    render plain: "index"
+  end
+
+  def show
+    render plain: "show"
+  end
+
+  private
+
+  def process_action(name)
+    super(:show)
+  end
+end
+"#
+            .to_vec(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let root = scratch::dir("rh_proc_action_unrouted_super");
+    let src_dir = root.join("src");
+    for (rel, bytes) in &files {
+        let full = src_dir.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, bytes).unwrap();
+    }
+    let mut app = ingest_app_from_tree(files).expect("ingest");
+    roundhouse::session::analyze_and_lower(&mut app);
+    let (_, diags) = roundhouse::emit::diagnostics::scope(|| {
+        let _ = roundhouse::project::target_files(&app, &src_dir, roundhouse::project::BuildTarget::Ruby);
+    });
+    assert!(
+        diags.iter().any(|d| {
+            d.severity == roundhouse::diagnostic::Severity::Error && d.message.contains("`super(:show)` names an action no route reaches")
+        }),
+        "expected Unsupported error for super(:show), got: {diags:#?}"
+    );
+}

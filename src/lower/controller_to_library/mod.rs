@@ -1725,6 +1725,11 @@ fn build_methods(
                     .map(|pos| user_candidates.remove(pos))
             })
             .or_else(|| user_candidates.pop());
+        if has_dispatcher && let Some(user) = &user_method {
+            let arms: crate::det::HashSet<Symbol> =
+                publics_inlined.iter().map(|a| a.name.clone()).chain(inherited.iter().cloned()).collect();
+            process_action::report_unrouted_super_targets(&user.body, &arms);
+        }
 
         if !chained_pa {
             if let (Some(disp_idx), Some(user_method)) = (disp_idx_opt, user_method) {

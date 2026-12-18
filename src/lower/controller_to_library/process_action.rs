@@ -1113,6 +1113,32 @@ fn rename_unshadowed_local(expr: &mut Expr, from: &Symbol, to: &Symbol) {
     }
 }
 
+/// Report a `super(:name)` in a user `process_action` hook whose literal action has no arm in this controller's
+/// dispatcher: Rails would run that public method, while the dispatcher's `case` falls through and the request
+/// answers with nothing.
+pub(super) fn report_unrouted_super_targets(expr: &Expr, arms: &crate::det::HashSet<Symbol>) {
+    if let ExprNode::Super { args: Some(list) } = &*expr.node
+        && let Some(first) = list.first()
+        && let ExprNode::Lit { value: Literal::Sym { value } } = &*first.node
+        && !arms.contains(value)
+    {
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic {
+            span: expr.span,
+            severity: crate::diagnostic::Severity::Error,
+            message: format!(
+                "unsupported process_action override: `super(:{})` names an action no route reaches, which the dispatcher has no arm for",
+                value.as_str()
+            ),
+            kind: crate::diagnostic::DiagnosticKind::Unsupported {
+                construct: Symbol::from("process_action"),
+                detail: "process_action `super` hands the dispatcher an unrouted action".to_string(),
+                target: None,
+            },
+        });
+    }
+    expr.node.for_each_child(&mut |c| report_unrouted_super_targets(c, arms));
+}
+
 fn expr_has_bare_super(expr: &Expr) -> bool {
     if matches!(&*expr.node, ExprNode::Super { args: None }) {
         return true;
