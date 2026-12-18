@@ -5372,6 +5372,8 @@ fn is_framework_view_helper(name: &str) -> bool {
             // way, one per reaction on every message.
             | "hidden_field_tag"
             | "text_area_tag"
+            | "select_tag"
+            | "options_for_select"
             // Rails' array-of-fragments concat. campfire's
             // `current_user_meta_tags` builds the two `<meta>` tags the
             // page's `<head>` needs and joins them with it.
@@ -5753,6 +5755,7 @@ fn is_view_helper_element(method: &str) -> bool {
                 | "check_box_tag"
                 | "radio_button_tag"
                 | "select_tag"
+                | "select_tag_html"
                 | "button_tag"
                 | "field_set_tag"
                 | "file_field_tag"
@@ -6616,6 +6619,13 @@ fn rewrite_helper_calls(
         // `content_tag(:a, how_long_ago_label(t), href: url)`: the same for an element's content.
         if method.as_str() == "content_tag" && is_view_helpers_const(r) && args.len() >= 2 && is_html_safe_text(&args[1], index) {
             *method = Symbol::from("content_tag_html");
+            let inner = strip_to_s(&args[1]).clone();
+            args[1] = inner;
+        }
+        // `select_tag(name, options_for_select(...))`: pass trusted option markup unescaped;
+        // ordinary String option_tags stay on `select_tag`, which HTML-escapes them.
+        if method.as_str() == "select_tag" && is_view_helpers_const(r) && args.len() >= 2 && is_html_safe_text(&args[1], index) {
+            *method = Symbol::from("select_tag_html");
             let inner = strip_to_s(&args[1]).clone();
             args[1] = inner;
         }
@@ -11626,10 +11636,20 @@ fn methods_traveling_with_constant_call<'a>(
 /// method of `lc`, of either side, the hook names. `None` keeps it first.
 fn hooked_include_position(lc: &LibraryClass, inc: &ClassId, app: &App, classes: &[LibraryClass]) -> Option<usize> {
     let bare = |c: &ClassId| c.0.as_str().trim_start_matches("::").to_string();
-    let module = first_module_bare_named(&bare(inc), app, classes)?;
-    let hook = module.methods.iter().find(|m| {
-        m.receiver == MethodReceiver::Class && m.name.as_str() == "included" && m.params.len() == 1
-    })?;
+    let target = bare(inc);
+    fn included_hook(module: &LibraryClass) -> Option<&MethodDef> {
+        module.methods.iter().find(|m| {
+            m.receiver == MethodReceiver::Class && m.name.as_str() == "included" && m.params.len() == 1
+        })
+    }
+    let hook = first_module_bare_named(&target, app, classes)
+        .and_then(included_hook)
+        .or_else(|| {
+            classes
+                .iter()
+                .filter(|c| c.is_module && bare(&c.name) == target)
+                .find_map(included_hook)
+        })?;
     let base = hook.params[0].name.clone();
     let mut called: Vec<Symbol> = Vec::new();
     let mut named: Vec<Symbol> = Vec::new();
@@ -13965,7 +13985,7 @@ fn writer_column(name: &Symbol) -> Symbol {
 /// `x` in the `ActiveRecord.enum_*(x.to_s, ...)` a write casts through.
 fn enum_cast_input(e: &Expr) -> Option<Expr> {
     if let ExprNode::Send { method, args, .. } = &*e.node
-        && matches!(method.as_str(), "enum_int" | "enum_int_or_nil" | "enum_str" | "enum_str_or_nil" | "enum_str_kept" | "enum_str_kept_or_nil")
+        && matches!(method.as_str(), "enum_int" | "enum_int_or_nil" | "enum_str" | "enum_str_or_nil" | "enum_str_kept" | "enum_str_kept_or_nil" | "enum_int_kept")
         && let Some(first) = args.first()
     {
         // The text is `x.to_s`, or a String cast of `x`.

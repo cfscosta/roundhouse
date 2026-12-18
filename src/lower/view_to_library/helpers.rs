@@ -819,7 +819,12 @@ fn escaped_label(text: &Expr, ctx: &ViewCtx) -> Expr {
     // is html-safe in Rails: escaped here once, before the rewrite folds a
     // literal one to text that no longer looks escaped.
     if let Some(arg) = template_escape_arg(text, ctx) {
-        return view_helpers_call("html_escape", vec![lit_str_coerce(rewrite_helpers_in_expr(arg, ctx))]);
+        let lowered = rewrite_helpers_in_expr(arg, ctx);
+        // `h` hands an html-safe value back as it is: escaping `h(truncate(x))` again wrote `&amp;lt;`.
+        if super::walker::safe_buffer_value(&lowered, ctx).is_some() {
+            return escaped_label(arg, ctx);
+        }
+        return view_helpers_call("html_escape", vec![lit_str_coerce(lowered)]);
     }
     // A label Rails holds as an html-safe buffer (an escape the view helpers
     // applied, `truncate(x) + "!"`, `x.html_safe`) is written as it is.
