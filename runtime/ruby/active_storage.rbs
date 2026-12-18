@@ -60,13 +60,15 @@ module ActiveStorage
     @content_type: String
     @byte_size: Integer
     @metadata: ActiveStorage::BlobMetadata
-    def initialize: (Integer id, String key, String filename, String content_type, Integer byte_size, ActiveStorage::BlobMetadata metadata) -> void
+    @checksum: String
+    def initialize: (Integer id, String key, String filename, String content_type, Integer byte_size, ActiveStorage::BlobMetadata metadata, String checksum) -> void
     def id: () -> Integer
     def key: () -> String
     def filename: () -> ActiveStorage::Filename
     def content_type: () -> String
     def byte_size: () -> Integer
     def metadata: () -> ActiveStorage::BlobMetadata
+    def checksum: () -> String
     def self.columns: (String alias_prefix) -> String
     def self.from_row: (Hash[String, untyped] row) -> ActiveStorage::Blob
     def self.find: (Integer id) -> ActiveStorage::Blob?
@@ -75,6 +77,7 @@ module ActiveStorage
     def signed_id: () -> String
     def self.service: () -> ActiveStorage::Service
     def self.generate_key: (String filename, Integer byte_size) -> String
+    def self.compute_checksum: (String data) -> String
     # `data` is the file's CONTENTS — the lowering reads the io at the
     # call site so nothing here has to name a File.
     def self.create_and_upload!: (String data, String filename, String content_type) -> ActiveStorage::Blob
