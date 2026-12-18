@@ -906,7 +906,7 @@ pub fn survey_assoc_class_methods(
     // relation, so the demand closes over the registered bodies.
     // Keyed by the defining model, as the registry is: demand on
     // `Article` for a method `ApplicationRecord` defines is demand on it.
-    let explicit_demand: HashSet<(ClassId, Symbol)> = model_demand
+    let mut explicit_demand: HashSet<(ClassId, Symbol)> = model_demand
         .iter()
         .map(|(target, name)| match class_method_owner(&app.models, target, name) {
             Some((owner, _)) => (owner.name.clone(), name.clone()),
@@ -917,6 +917,23 @@ pub fn survey_assoc_class_methods(
         for item in &model.body {
             if let ModelBodyItem::Scope { scope, .. } = item {
                 collect_implicit_self_sends(&scope.body, &model.name, &mut model_demand);
+            }
+            // A uniqueness condition's bare class method runs on the relation the lowering hands it, as a scope's does.
+            if let ModelBodyItem::Validation { validation, .. } = item {
+                for rule in &validation.rules {
+                    if let crate::dialect::ValidationRule::Uniqueness { conditions: Some(cond), .. } = rule {
+                        // Kept even when its body only wraps another class method: the lowering calls it on the
+                        // relation whatever it does, so it needs the delegate a scope body's callee may go without.
+                        let mut called = HashSet::default();
+                        collect_implicit_self_sends(&cond.body, &model.name, &mut called);
+                        for (target, name) in called {
+                            let owner = class_method_owner(&app.models, &target, &name)
+                                .map_or(target.clone(), |(owner, _)| owner.name.clone());
+                            explicit_demand.insert((owner, name.clone()));
+                            model_demand.insert((target, name));
+                        }
+                    }
+                }
             }
         }
     }
