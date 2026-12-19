@@ -2460,3 +2460,20 @@ module SQLite3
 end
 SQLite3::Database.prepend(SQLite3::FixedStatements)
 SQLite3::Database.prepend(SQLite3::DataVersionGeneration)
+
+# `SqliteAdapter.quote_column_name` in one String on CRuby. The shared body
+# (sqlite_adapter.rb, which Spinel compiles too) takes `to_s` (a new String
+# for a Symbol), `gsub` (a copy even with no quote to double) and the quoted
+# String: three per identifier, and a relation quotes its table and columns
+# on every statement it writes (a Campfire page ~30-60, a message POST 68).
+# Interpolation reads a Symbol's name without copying it, so an identifier
+# with no `"` inside is the quoted String alone; one with a `"` takes the
+# shared body. The same text and encoding either way.
+module SqliteAdapterQuoteOnce
+  def quote_column_name(name)
+    quoted = "\"#{name}\""
+    return quoted if quoted.index("\"", 1) == quoted.length - 1
+    super
+  end
+end
+SqliteAdapter.singleton_class.prepend(SqliteAdapterQuoteOnce) if defined?(SqliteAdapter)

@@ -153,6 +153,8 @@ mod active_model_attribute_alias;
 mod frozen_view_literals;
 #[path = "emit_and_run/frozen_compared_literals.rs"]
 mod frozen_compared_literals;
+#[path = "emit_and_run/request_path_allocations.rs"]
+mod request_path_allocations;
 #[path = "emit_and_run/active_model_attributes.rs"]
 mod active_model_attributes;
 #[path = "emit_and_run/active_model_attributes_form.rs"]
