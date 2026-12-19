@@ -41,3 +41,17 @@ fn a_parameters_in_time_zone_is_reported() {
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("in_time_zone")), "{errors:#?}");
 }
+
+/// A String subclass keeps its nominal type (`Rails.env`'s StringInquirer), which the rewrite to `Time.zone.parse`
+/// does not see, so its `in_time_zone` stays reported rather than reaching the runtime unanswered.
+#[test]
+fn a_string_subclass_in_time_zone_is_reported() {
+    let (_, errors) = super::emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  def self.env_zone\n    Rails.env.in_time_zone\n  end\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("in_time_zone")), "{errors:#?}");
+}

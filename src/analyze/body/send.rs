@@ -3542,7 +3542,15 @@ impl<'a> BodyTyper<'a> {
             // `all_emoji?`) answers where the builtin table has nothing.
             Some(Ty::Str) if method.as_str() == "bytes" && block_ret.is_some() => Ty::Str,
             // Not typed with a zone of its own or a block: only `Time.zone.parse(self)` lowers (invariant 6).
-            Some(Ty::Str) if method.as_str() == "in_time_zone" && (!args.is_empty() || block_ret.is_some()) => unknown(),
+            // Not on every String-like receiver: a subclass (`Rails.env`'s StringInquirer) keeps its nominal type, which the
+            // rewrite to `Time.zone.parse` does not see, so only a plain String's zone-less, blockless call is typed.
+            Some(Ty::Str) if method.as_str() == "in_time_zone" => {
+                if args.is_empty() && block_ret.is_none() {
+                    Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }
+                } else {
+                    unknown()
+                }
+            }
             Some(Ty::Str) => match str_method(method) {
                 Ty::Var { .. } => self
                     .lookup_string_instance(method)
@@ -4951,8 +4959,6 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         // bigdecimal/util's loose parse, which `lower::bigdecimal` spells through the runtime.
         "to_d" => Ty::Class { id: crate::ident::ClassId(Symbol::from("BigDecimal")), args: vec![].into() },
         "to_sym" | "intern" => Ty::Sym,
-        // ActiveSupport's `String#in_time_zone`: `Time.zone.parse(self)`, nil for a blank String.
-        "in_time_zone" => Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() },
         // Case-insensitive comparison: `casecmp` returns -1/0/1 (Int),
         // `casecmp?` returns Bool.
         "casecmp" => Ty::Int,
