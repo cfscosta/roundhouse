@@ -370,7 +370,9 @@ fn rails_encryption_configure(
 
 fn leaves_or_needs_application_self(expr: &Expr, outside_blocks: bool) -> bool {
     let here = match &*expr.node {
-        ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Return { .. } | ExprNode::Redo | ExprNode::Retry => outside_blocks,
+        // Not `return` by the block or loop it sits in: it leaves the method, which the unwrapped file has none of.
+        ExprNode::Return { .. } => true,
+        ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Redo | ExprNode::Retry => outside_blocks,
         ExprNode::Send { recv: None, method, .. } => !matches!(method.as_str(), "config" | "raise" | "require" | "lambda" | "proc"),
         _ => false,
     };

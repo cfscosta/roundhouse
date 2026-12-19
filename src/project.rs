@@ -9489,8 +9489,13 @@ fn apply_app_requires(files: &mut [(String, String)], app: &App, target: Require
     let provided_by_tree = |lib: &str| {
         let require_line = format!("require {lib:?}");
         bundled_libraries().filter(|(konst, feature)| *feature == lib && !crate::gems::preloaded_constant(konst)).any(|(konst, _)| {
+            // Not an app file's declaration: the app required the library, so its `module` reopens the bundled one.
             files.iter().any(|(p, c)| {
-                p.ends_with(".rb") && defines_constant(c, konst) && !requires_feature(c, &require_line)
+                p.ends_with(".rb")
+                    && !p.starts_with("app/")
+                    && !p.starts_with("lib/")
+                    && defines_constant(c, konst)
+                    && !requires_feature(c, &require_line)
             })
         })
     };
