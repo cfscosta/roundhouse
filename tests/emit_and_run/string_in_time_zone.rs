@@ -14,3 +14,16 @@ fn string_in_time_zone_is_reported_where_no_runtime_parses_in_the_zone() {
     let (_, errors) = app().emit(roundhouse::project::BuildTarget::Rust);
     assert!(errors.iter().any(|e| e.contains("String#in_time_zone")), "{errors:#?}");
 }
+
+/// A zone named in the call is no `Time.zone.parse`: it stays reported on the Ruby target too.
+#[test]
+fn string_in_time_zone_with_a_zone_of_its_own_is_reported() {
+    let (_, errors) = super::emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  def self.zoned(text)\n    \"#{text}\".in_time_zone(\"Tokyo\")\n  end\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("in_time_zone")), "{errors:#?}");
+}

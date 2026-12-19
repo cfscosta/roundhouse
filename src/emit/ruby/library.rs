@@ -9344,6 +9344,15 @@ fn rewrite_zoned_encode_datetime(expr: &mut Expr) {
     *args = vec![zoned];
 }
 
+/// A String, or a String that may be nil.
+pub(crate) fn string_or_nil(ty: Option<&Ty>) -> bool {
+    match ty {
+        Some(Ty::Str) => true,
+        Some(Ty::Union { variants }) => variants.iter().all(|v| matches!(v, Ty::Str | Ty::Nil)) && variants.iter().any(|v| matches!(v, Ty::Str)),
+        _ => false,
+    }
+}
+
 // Not left as `Time.parse`: a time-only string takes its date from now, and `travel_to` moves only `ActiveSupport.now`.
 fn rewrite_time_parse(expr: &mut Expr) {
     expr.node.for_each_child_mut(&mut |c| rewrite_time_parse(c));
@@ -9351,11 +9360,11 @@ fn rewrite_time_parse(expr: &mut Expr) {
         return;
     };
     // `"…".in_time_zone`: ActiveSupport's `Time.zone.parse(self)`.
-    if method.as_str() == "in_time_zone" && args.is_empty() && matches!(r.ty, Some(Ty::Str)) {
+    if method.as_str() == "in_time_zone" && args.is_empty() && string_or_nil(r.ty.as_ref()) {
         let text = r.clone();
         *expr.node = ExprNode::Send {
             recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
-            method: Symbol::from("zone_parse"),
+            method: Symbol::from("string_in_time_zone"),
             args: vec![text],
             block: None,
             parenthesized: true,

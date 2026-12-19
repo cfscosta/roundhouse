@@ -3528,6 +3528,8 @@ impl<'a> BodyTyper<'a> {
             // A method the app adds by reopening `String` (campfire's
             // `all_emoji?`) answers where the builtin table has nothing.
             Some(Ty::Str) if method.as_str() == "bytes" && block_ret.is_some() => Ty::Str,
+            // Not typed with a zone of its own or a block: only `Time.zone.parse(self)` lowers (invariant 6).
+            Some(Ty::Str) if method.as_str() == "in_time_zone" && (!args.is_empty() || block_ret.is_some()) => unknown(),
             Some(Ty::Str) => match str_method(method) {
                 Ty::Var { .. } => self
                     .lookup_string_instance(method)
