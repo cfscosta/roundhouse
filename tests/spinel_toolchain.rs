@@ -518,6 +518,10 @@ mod gem_reopen_source;
 mod gem_nested_once_contract;
 #[path = "spinel_toolchain/gem_nested_once.rs"]
 mod gem_nested_once;
+#[path = "support/string_in_time_zone_app.rs"]
+mod string_in_time_zone_app;
+#[path = "spinel_toolchain/string_in_time_zone.rs"]
+mod string_in_time_zone;
 #[path = "support/inserted_rows_result_app.rs"]
 mod inserted_rows_result_app;
 #[path = "spinel_toolchain/inserted_rows_result.rs"]
@@ -542,6 +546,10 @@ mod job_literal_defaults;
 mod mutable_literals_contract;
 #[path = "spinel_toolchain/mutable_literals.rs"]
 mod mutable_literals;
+#[path = "support/time_select_app.rs"]
+mod time_select_app;
+#[path = "spinel_toolchain/time_select.rs"]
+mod time_select;
 #[path = "support/auto_source_gem.rs"]
 mod auto_source_gem_contract;
 #[path = "spinel_toolchain/auto_source_gem.rs"]

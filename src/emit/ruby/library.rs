@@ -3563,6 +3563,127 @@ fn sti_dispatch(type_read: &Expr, subs: &[ClassId], new_args: &[Expr], span: Spa
 /// `valid?`, so the key is filled first; a direct `valid?` has no
 /// autosave, so the guard also asks the reader
 /// (`guard_default_on_reader`).
+/// Ruby-only `has_one` builders (`build_<name>`, `create_<name>`,
+/// `create_<name>!`, `reload_<name>`) for targets with native Ruby keyword
+/// dispatch (`app.native_library_keywords`). Strict targets use the call-site
+/// rewrite in `lower::has_one_builder`; CRuby models expose the real methods
+/// so dynamic/untyped receivers, blocks, positional hashes, and association
+/// caching all match Rails.
+pub(crate) fn apply_has_one_builders(lcs: &mut [LibraryClass], app: &App) {
+    use crate::dialect::Association;
+    use std::fmt::Write;
+
+    if !app.native_library_keywords {
+        return;
+    }
+
+    for lc in lcs.iter_mut() {
+        let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
+        let mut assocs: Vec<(Symbol, ClassId, Symbol, Symbol, Option<Symbol>, Span)> = Vec::new();
+        for (span, assoc) in model.spanned_associations() {
+            let Association::HasOne {
+                name,
+                target,
+                foreign_key,
+                as_interface,
+                through: None,
+                ..
+            } = assoc
+            else {
+                continue;
+            };
+            let owner_key = assoc.owner_key();
+            assocs.retain(|(n, ..)| n != name);
+            assocs.push((
+                name.clone(),
+                target.clone(),
+                foreign_key.clone(),
+                owner_key,
+                as_interface.clone(),
+                span,
+            ));
+        }
+        if assocs.is_empty() {
+            continue;
+        }
+        let owner = model.name.0.as_str();
+        for (name, target, fk, owner_key, as_interface, span) in assocs {
+            let n = name.as_str();
+            let fk = fk.as_str();
+            let owner_key = owner_key.as_str();
+            let target_const = target.0.as_str().trim_start_matches("::");
+            let poly_line = match as_interface {
+                Some(intf) => format!("    merged[:{}_type] = {:?}\n", intf.as_str(), owner),
+                None => String::new(),
+            };
+            let mut src = String::new();
+            let _ = writeln!(src, "class {owner}");
+            let _ = write!(
+                src,
+                "  def build_{n}(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+                 \x20   merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
+                 \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
+                 \x20   merged[:{fk}] = @{owner_key}\n\
+                 {poly_line}\
+                 \x20   record = ::{target_const}.new(merged)\n\
+                 \x20   yield(record) if block_given?\n\
+                 \x20   @{n}_cache = record\n\
+                 \x20   @{n}_loaded = true\n\
+                 \x20   record\n\
+                 \x20 end\n\n\
+                 \x20 def create_{n}(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+                 \x20   merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
+                 \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
+                 \x20   merged[:{fk}] = @{owner_key}\n\
+                 {poly_line}\
+                 \x20   record = ::{target_const}.new(merged)\n\
+                 \x20   yield(record) if block_given?\n\
+                 \x20   record.save\n\
+                 \x20   @{n}_cache = record\n\
+                 \x20   @{n}_loaded = true\n\
+                 \x20   record\n\
+                 \x20 end\n\n\
+                 \x20 def create_{n}!(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+                 \x20   merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
+                 \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
+                 \x20   merged[:{fk}] = @{owner_key}\n\
+                 {poly_line}\
+                 \x20   record = ::{target_const}.new(merged)\n\
+                 \x20   yield(record) if block_given?\n\
+                 \x20   raise ActiveRecord::RecordInvalid, record unless record.save\n\
+                 \x20   @{n}_cache = record\n\
+                 \x20   @{n}_loaded = true\n\
+                 \x20   record\n\
+                 \x20 end\n\n\
+                 \x20 def reload_{n}\n\
+                 \x20   @{n}_loaded = false\n\
+                 \x20   @{n}_cache = nil\n\
+                 \x20   {n}\n\
+                 \x20 end\n\
+                 end\n"
+            );
+            let (parsed, diags) = crate::ingest::prism::scope(|| {
+                crate::ingest::ingest_library_classes(src.as_bytes(), "<has_one_builders>")
+            });
+            let Ok(classes) = parsed else { continue };
+            if !diags.is_empty() {
+                continue;
+            }
+            for mut m in classes.into_iter().flat_map(|c| c.methods) {
+                if lc
+                    .methods
+                    .iter()
+                    .any(|x| x.name == m.name && x.receiver == MethodReceiver::Instance)
+                {
+                    continue;
+                }
+                m.body.inherit_span(span);
+                lc.methods.push(m);
+            }
+        }
+    }
+}
+
 pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::Association;
 
@@ -4642,7 +4763,8 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             .map(|lc| lc.name.0.clone())
             .collect()
     });
-    let helper_ivars = helper_read_ivars(app);
+    let helper_ivar_data = helper_read_ivars(app);
+    let (helper_ivars, helper_controller_methods) = &*helper_ivar_data;
     let view_ivars = view_assigned_ivars(app);
     // Instance-method names the app defines anywhere that collide with a
     // framework view helper; only these need the ancestry lookup above.
@@ -4864,7 +4986,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 );
                 ground_string_pluralize(default, app_defines_pluralize);
                 if is_helper_module {
-                    rewrite_helper_ivars(default, &helper_ivars);
+                    rewrite_helper_ivars(default, helper_ivars, helper_controller_methods);
                 }
             }
             rewrite_helper_calls(
@@ -4894,7 +5016,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             // one place a module function can reach the live
             // controller.
             if is_helper_module {
-                rewrite_helper_ivars(&mut m.body, &helper_ivars);
+                rewrite_helper_ivars(&mut m.body, helper_ivars, helper_controller_methods);
             }
             if lc.name.0.as_str().starts_with("Views::") {
                 rewrite_view_ivar_writes(&mut m.body, &view_ivars);
@@ -4917,12 +5039,12 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
         // Rails' answer for an assign that controller never made is
         // nil, which is exactly what reading an unassigned ivar gives.
         if is_base_controller(lc) {
-            push_helper_ivar_readers(&mut lc.methods, &helper_ivars, &lc.name);
+            push_helper_ivar_readers(&mut lc.methods, helper_ivars, helper_controller_methods, &lc.name);
             // The name a template WRITES needs a reader too, not only
             // the setter: `page_title_tag` reads what `rooms/show`
             // set, and a name no helper happens to read still has to
             // answer nil rather than NoMethodError.
-            push_helper_ivar_readers(&mut lc.methods, &view_ivars, &lc.name);
+            push_helper_ivar_readers(&mut lc.methods, &view_ivars, helper_controller_methods, &lc.name);
             push_helper_ivar_writers(&mut lc.methods, &view_ivars, &lc.name);
         }
     }
@@ -5017,15 +5139,21 @@ fn is_base_controller(lc: &LibraryClass) -> bool {
 /// one here would silently prefer a stale controller read over the
 /// value the caller passed.
 ///
-/// A name any controller already DEFINES as a method is excluded: the
-/// reader this pass synthesizes would collide with it, and the app's
-/// own method is the one that should win.
+/// A name any controller already DEFINES as a method cannot get a
+/// synthesized reader on the base controller without colliding with the app's
+/// method, so we return `(helper_ivars, controller_methods)`: the reader
+/// synthesizer skips `controller_methods`, and `rewrite_helper_ivars` reads
+/// those ivars via `instance_variable_get(:@name)` instead.
 /// Walked once per shared App (`app_answers`): each helper lowering asks.
-fn helper_read_ivars(app: &App) -> std::rc::Rc<std::collections::BTreeSet<Symbol>> {
+fn helper_read_ivars(
+    app: &App,
+) -> std::rc::Rc<(std::collections::BTreeSet<Symbol>, std::collections::BTreeSet<Symbol>)> {
     crate::app_answers::of(app, "helper read ivars", || helper_read_ivars_walk(app))
 }
 
-fn helper_read_ivars_walk(app: &App) -> std::collections::BTreeSet<Symbol> {
+fn helper_read_ivars_walk(
+    app: &App,
+) -> (std::collections::BTreeSet<Symbol>, std::collections::BTreeSet<Symbol>) {
     let helper_modules = helper_module_ids(app);
     let mut out = std::collections::BTreeSet::new();
     let mut rendered: Vec<(String, String)> = Vec::new();
@@ -5049,7 +5177,7 @@ fn helper_read_ivars_walk(app: &App) -> std::collections::BTreeSet<Symbol> {
             }
         }
     }
-    let controller_methods: crate::det::HashSet<Symbol> = app
+    let controller_methods: std::collections::BTreeSet<Symbol> = app
         .controllers
         .iter()
         .flat_map(|c| c.body.iter())
@@ -5060,8 +5188,7 @@ fn helper_read_ivars_walk(app: &App) -> std::collections::BTreeSet<Symbol> {
             _ => None,
         })
         .collect();
-    out.retain(|n| !controller_methods.contains(n));
-    out
+    (out, controller_methods)
 }
 
 fn helper_module_ids(app: &App) -> BTreeSet<ClassId> {
@@ -5086,10 +5213,16 @@ fn collect_ivar_reads(e: &Expr, out: &mut std::collections::BTreeSet<Symbol>) {
     e.node.for_each_child(&mut |c| collect_ivar_reads(c, out));
 }
 
-/// `@room` -> `ActionController::Current.controller.room`, for the
-/// names `helper_read_ivars` collected.
-fn rewrite_helper_ivars(e: &mut Expr, names: &std::collections::BTreeSet<Symbol>) {
-    e.node.for_each_child_mut(&mut |c| rewrite_helper_ivars(c, names));
+/// `@room` -> `ActionController::Current.controller.room` (or
+/// `instance_variable_get(:@name)` when a controller defines a method of the
+/// same name or the name shadows an Object/Kernel method), for the names
+/// `helper_read_ivars` collected.
+fn rewrite_helper_ivars(
+    e: &mut Expr,
+    names: &std::collections::BTreeSet<Symbol>,
+    controller_methods: &std::collections::BTreeSet<Symbol>,
+) {
+    e.node.for_each_child_mut(&mut |c| rewrite_helper_ivars(c, names, controller_methods));
     let span = e.span;
     let current_controller = || {
         Expr::new(
@@ -5251,11 +5384,11 @@ fn rewrite_helper_ivars(e: &mut Expr, names: &std::collections::BTreeSet<Symbol>
         ExprNode::Ivar { name } if names.contains(name) => name.clone(),
         _ => return,
     };
-    let shadows_object = ivar_reader_shadows_object_method(name.as_str());
+    let use_ivar_get = ivar_reader_shadows_object_method(name.as_str()) || controller_methods.contains(&name);
     let controller = current_controller();
-    // A reader named like an Object/Kernel method is not synthesized
-    // (`push_helper_ivar_readers`), so the read goes by the ivar itself.
-    let (method, args) = if shadows_object {
+    // A reader named like an Object/Kernel method or an app controller method
+    // is not synthesized (`push_helper_ivar_readers`), so the read goes by the ivar itself.
+    let (method, args) = if use_ivar_get {
         (Symbol::from("instance_variable_get"), vec![ivar_sym(&name)])
     } else {
         (name, vec![])
@@ -5266,7 +5399,7 @@ fn rewrite_helper_ivars(e: &mut Expr, names: &std::collections::BTreeSet<Symbol>
         args,
         block: None,
         // `a == controller.instance_variable_get :@x` is not Ruby.
-        parenthesized: shadows_object,
+        parenthesized: use_ivar_get,
     };
 }
 
@@ -5425,10 +5558,14 @@ fn push_helper_ivar_writers(
 fn push_helper_ivar_readers(
     methods: &mut Vec<MethodDef>,
     names: &std::collections::BTreeSet<Symbol>,
+    controller_methods: &std::collections::BTreeSet<Symbol>,
     class_name: &ClassId,
 ) {
     for name in names {
-        if methods.iter().any(|m| &m.name == name) || ivar_reader_shadows_object_method(name.as_str()) {
+        if methods.iter().any(|m| &m.name == name)
+            || controller_methods.contains(name)
+            || ivar_reader_shadows_object_method(name.as_str())
+        {
             continue;
         }
         methods.push(MethodDef {
@@ -5525,6 +5662,7 @@ fn is_framework_view_helper(name: &str) -> bool {
             | "text_area_tag"
             | "select_tag"
             | "options_for_select"
+            | "options_from_collection_for_select"
             // Rails' array-of-fragments concat. campfire's
             // `current_user_meta_tags` builds the two `<meta>` tags the
             // page's `<head>` needs and joins them with it.
@@ -6477,6 +6615,8 @@ fn rewrite_helper_calls(
             if bare_helpers {
                 let path = match index.get(method) {
                     Some(module) => module.0.as_str().split("::").map(Symbol::from).collect(),
+                    // A route helper the view context answers (`helpers.images_path` in a component).
+                    None if route_helpers.contains(method) => vec![Symbol::from("RouteHelpers")],
                     None => view_helpers_path(),
                 };
                 *r.node = ExprNode::Const { path };
@@ -9934,9 +10074,48 @@ fn rewrite_zoned_encode_datetime(expr: &mut Expr) {
     *args = vec![zoned];
 }
 
+/// A String, or a String that may be nil.
+/// A String, or a String that may be nil.
+pub(crate) fn string_or_nil(ty: Option<&Ty>) -> bool {
+    match ty {
+        Some(Ty::Str) => true,
+        Some(Ty::Union { variants }) => variants.iter().all(|v| matches!(v, Ty::Str | Ty::Nil)) && variants.iter().any(|v| matches!(v, Ty::Str)),
+        _ => false,
+    }
+}
+
+/// `x.in_time_zone`, or `x.send(:in_time_zone)` / `public_send` / `__send__` naming it: the receiver, when the call is zone-less.
+pub(crate) fn zoneless_in_time_zone(expr: &Expr) -> Option<&Expr> {
+    let ExprNode::Send { recv: Some(r), method, args, block, .. } = &*expr.node else { return None };
+    // `&nil` passes no block, as in Ruby.
+    if block.as_ref().is_some_and(|b| !matches!(&*b.node, ExprNode::Lit { value: crate::expr::Literal::Nil })) {
+        return None;
+    }
+    let named = match method.as_str() {
+        "in_time_zone" => args.is_empty(),
+        "send" | "public_send" | "__send__" => matches!(args.as_slice(), [a] if matches!(&*a.node,
+            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "in_time_zone")
+            || matches!(&*a.node, ExprNode::Lit { value: crate::expr::Literal::Str { value } } if value.as_str() == "in_time_zone")),
+        _ => false,
+    };
+    (named && string_or_nil(r.ty.as_ref())).then_some(r)
+}
+
 // Not left as `Time.parse`: a time-only string takes its date from now, and `travel_to` moves only `ActiveSupport.now`.
 fn rewrite_time_parse(expr: &mut Expr) {
     expr.node.for_each_child_mut(&mut |c| rewrite_time_parse(c));
+    // `"…".in_time_zone`: ActiveSupport's `Time.zone.parse(self)`.
+    if let Some(r) = zoneless_in_time_zone(expr) {
+        let text = r.clone();
+        *expr.node = ExprNode::Send {
+            recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
+            method: Symbol::from("string_in_time_zone"),
+            args: vec![text],
+            block: None,
+            parenthesized: true,
+        };
+        return;
+    }
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node else {
         return;
     };

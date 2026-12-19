@@ -1955,6 +1955,53 @@ module ActionView
       text.gsub(JS_ESCAPE_PATTERN, JS_ESCAPES).gsub("\u2028", "&#x2028;").gsub("\u2029", "&#x2029;")
     end
 
+    # Rails' `time_select` (`Tags::TimeSelect`, actionview 8.1): the date as
+    # three hidden fields, then the hour select, " : ", and the minute
+    # select, each select carrying `attrs`. `value` is the record's as text
+    # (a column's text or a Time's `to_s`); blank takes `now` (the request's
+    # time, `YYYY-MM-DD HH:MM:SS`) with the `default:` hour and minute
+    # given (-1 when not), as Rails' `default_datetime` fills what `default:` leaves out.
+    # `hidden_attrs` is the html options' `disabled`, which Rails' hidden
+    # date fields carry too.
+    def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs)
+      s = value
+      if s.length == 8 && s[2, 1] == ":"
+        s = "2000-01-01 " + s
+      end
+      if s.length == 5 && s[2, 1] == ":"
+        s = "2000-01-01 " + s + ":00"
+      end
+      # Not assigned in each branch: Go scopes a variable to the branch that declares it.
+      given = s.length >= 16
+      src = given ? s : now
+      y = src[0, 4].to_i
+      mo = src[5, 2].to_i
+      d = src[8, 2].to_i
+      h = src[11, 2].to_i
+      m = src[14, 2].to_i
+      h = hour if !given && hour >= 0
+      m = minute if !given && minute >= 0
+      out = %(<input type="hidden" id="#{id}_1i" name="#{name}(1i)]" value="#{y}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + time_select_options(name, id, 4, h, 24, attrs)
+      out = out + " : "
+      out = out + time_select_options(name, id, 5, m, 60, attrs)
+      out
+    end
+
+    # One of `time_select_html`'s selects: two-digit options 0...count, `selected` the one that matches.
+    def self.time_select_options(name, id, part, selected, count, attrs)
+      out = %(<select id="#{id}_#{part}i" name="#{name}(#{part}i)]"#{attrs}>\n)
+      i = 0
+      while i < count
+        text = i < 10 ? "0#{i}" : i.to_s
+        out = out + (i == selected ? %(<option value="#{text}" selected="selected">#{text}</option>\n) : %(<option value="#{text}">#{text}</option>\n))
+        i += 1
+      end
+      out + "</select>\n"
+    end
+
     # ` value="…"` for a `form.datetime_local_field` on a datetime or
     # date column (Rails 8.1.4's `DatetimeLocalField`, `%Y-%m-%dT%T`),
     # from the value's text: a stored timestamp, or a Time's `to_s`,

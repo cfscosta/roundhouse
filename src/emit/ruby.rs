@@ -29,6 +29,7 @@ mod library;
 mod par_render;
 pub(crate) use library::install_lookup_indexes;
 pub(crate) use library::app_presents_time_zoned;
+pub(crate) use library::zoneless_in_time_zone;
 pub(crate) use library::{models_class_body_call, replayed_class_body_calls};
 mod rbs;
 /// Host-only, like the `project` tree passes that run it and whose RBS
@@ -352,6 +353,9 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut [LibraryClass], app: &App) {
     // writer is saved before validation and its id taken (no-op for
     // models with no belongs_to). Ruby-family only — see the pass.
     library::apply_belongs_to_autosave(&mut lcs, app);
+    // CRuby has_one builders (`build_<x>`, `create_<x>`, `create_<x>!`,
+    // `reload_<x>`), gated on `app.native_library_keywords`.
+    library::apply_has_one_builders(&mut lcs, app);
     // An STI row hydrates as its subclass (no-op for apps with no STI).
     library::apply_sti_hydration(&mut lcs, app);
     // belongs_to writers are synthesized by the shared model lowering
