@@ -297,6 +297,10 @@ class TestBase
   end
 
   def assert_no_difference(expression, message = nil, &block)
-    assert_difference(expression, 0, message, &block)
+    if expression.is_a?(Hash)
+      assert_difference(expression.transform_values { 0 }, message, &block)
+    else
+      assert_difference(expression, 0, message, &block)
+    end
   end
 end
