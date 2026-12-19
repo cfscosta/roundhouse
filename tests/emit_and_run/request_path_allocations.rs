@@ -48,3 +48,40 @@ n = objects { SqliteAdapter.quote_column_name(string) }
 raise "quoting \"title\" allocates #{n} objects, want 1" unless n == 1
 "##);
 }
+
+/// The Content-Security-Policy header is one buffer, the shared body's
+/// text for a policy with several directives, a dynamic source and a nonce.
+#[test]
+fn the_csp_header_is_built_in_one_string() {
+    run(r##"
+policy = ActionDispatch::ContentSecurityPolicy.new
+policy.set_directive("default-src", ["'self'"])
+policy.set_directive("script-src", ["'self'", "https://cdn.example"])
+policy.set_directive("object-src", ["'none'"])
+policy.set_directive("img-src", [])
+# A source the controller answers (`ContentSecurityPolicy.dynamic_source(0)`, which this tree does not carry).
+policy.set_directive("connect-src", ["'self'", "{csp-source:0}"])
+controller = Object.new
+def controller.content_security_policy_source(index) = "https://dynamic-#{index}.example"
+# The shared body: the overlay's super, or the method itself where nothing overlays it.
+build_in = ActionDispatch::ContentSecurityPolicy.instance_method(:build_in)
+shared = build_in.super_method || build_in
+[nil, controller].product([[nil, []], ["abc123", ["script-src"]], ["n0nce", ["script-src", "default-src"]], [nil, ["script-src"]]]).each do |ctl, (nonce, directives)|
+  got = policy.build_in(ctl, nonce, directives)
+  want = shared.bind_call(policy, ctl, nonce, directives)
+  raise "#{ctl.inspect} nonce #{nonce.inspect} #{directives.inspect}: #{got.inspect}, the shared body #{want.inspect}" unless got == want && got.encoding == want.encoding
+end
+raise "the dynamic source was not resolved" unless policy.build_in(controller, nil, []).include?("connect-src 'self' https://dynamic-0.example")
+raised = lambda do |callable|
+  callable.call
+  nil
+rescue StandardError => e
+  e.class
+end
+raise "an Integer nonce: #{raised.(-> { policy.build_in(nil, 7, ["script-src"]) }).inspect}, the shared body #{raised.(-> { shared.bind_call(policy, nil, 7, ["script-src"]) }).inspect}" unless raised.(-> { policy.build_in(nil, 7, ["script-src"]) }) == TypeError && raised.(-> { shared.bind_call(policy, nil, 7, ["script-src"]) }) == TypeError
+raise "an empty policy built #{ActionDispatch::ContentSecurityPolicy.new.build_in(nil, nil, []).inspect}" unless ActionDispatch::ContentSecurityPolicy.new.build_in(nil, nil, []) == ""
+n = objects { policy.build_in(nil, "abc123", ["script-src"]) }
+want = (per_call { shared.bind_call(policy, nil, "abc123", ["script-src"]) } - EMPTY).round(2)
+raise "building a five-directive header allocates #{n} objects, want 12 fewer than the shared body's #{want}" unless n <= want - 12
+"##);
+}
