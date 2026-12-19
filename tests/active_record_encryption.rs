@@ -642,3 +642,16 @@ fn a_configure_block_that_jumps_or_needs_application_self_is_left_on_the_ledger(
         assert!(!inits.contains("ActiveRecord::Encryption.config.primary_key"), "{label}: unwrapped:\n{inits}");
     }
 }
+
+// A `return` leaves the method even inside a loop, and the unwrapped initializers file has none.
+#[test]
+fn a_configure_block_returning_from_a_loop_is_left_on_the_ledger() {
+    let app = App::new();
+    app.write(
+        "config/initializers/active_record_encryption.rb",
+        &format!("Rails.application.configure do\n  while ENV[\"SKIP_ENCRYPTION\"]\n    return\n  end\n{CONFIGURE_ENCRYPTION_LINE}end\n"),
+    );
+    let (_, _, out_ruby) = app.emit("ruby");
+    let inits = std::fs::read_to_string(out_ruby.join("config/initializers.rb")).unwrap_or_default();
+    assert!(!inits.contains("ActiveRecord::Encryption.config.primary_key"), "unwrapped:\n{inits}");
+}
