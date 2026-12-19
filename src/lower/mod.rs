@@ -419,6 +419,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // calls `where_range_split` later consumes. Empty runs_after of its
     // own — the dependent is the later pass.
     ("time_calendar", &[]),
+    // Reads a class's `include ActiveModel::Model`, which the
+    // `active_model_model` pass below drops.
+    ("active_model_name", &[]),
     ("route_param_recall", &[]),
     ("expect_string_key", &[]),
     ("blank", &[]),
@@ -681,8 +684,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // `include ActiveModel::Model` on a library class → a synthesized
     // `initialize(attributes = {})` / `valid?` / `persisted?`, and the
     // include dropped. Reads only the class's own writer surface and
-    // writes only new methods, so no ordering constraints.
-    ("active_model_model", &[]),
+    // writes only new methods; `active_model_name` must have read the
+    // include first.
+    ("active_model_model", &["active_model_name"]),
     ("update_kwargs", &["generated_write_guard"]),
     // `record.update!(creator: user)` -> `update!(creator_id: user.id)`.
     // AFTER `update_kwargs`, which INLINES the same shape into typed
