@@ -156,6 +156,21 @@ module ActiveRecord
       rh_shared_not(resolve_belongs_to_conditions(condition), *args)
     end
 
+    # `find_by`, `find_by!`, `find_or_initialize_by`, `find_or_create_by`, and
+    # `exists?` borrow a predicate through `add_condition` directly, bypassing
+    # `where_args!`. Resolving here too covers every finder entry point.
+    alias_method :rh_shared_add_condition, :add_condition
+
+    def add_condition(condition, args, negate)
+      rh_shared_add_condition(resolve_belongs_to_conditions(condition), args, negate)
+    end
+
+    alias_method :rh_shared_hash_conditions, :hash_conditions
+
+    def hash_conditions(hash)
+      rh_shared_hash_conditions(resolve_belongs_to_conditions(hash))
+    end
+
     private
 
     def resolve_belongs_to_conditions(condition)
