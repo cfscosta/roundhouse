@@ -205,6 +205,7 @@ module ActionView
     def self.css_extname?: (String path) -> bool
     def self.first_char_index: (String s, String ch) -> Integer
     def self.javascript_include_tag: (String | Symbol source, ?Hash[Symbol, untyped] opts) -> String
+    def self.javascript_tag: (String content, ?Hash[Symbol, untyped] opts) -> String
 
     # Asset helpers. `source` is the image path/name; `skip_pipeline`
     # (and absolute/protocol-relative sources) returns it verbatim.

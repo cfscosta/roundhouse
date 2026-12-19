@@ -1216,6 +1216,15 @@ module ActionView
       "<script#{attrs}></script>"
     end
 
+    # `javascript_tag(content, html_options)`: an inline script, the content in the CDATA section Rails wraps it in.
+    # The content is not escaped; a `]]>` in it is split so it cannot close the section early. The block form is not
+    # carried.
+    def self.javascript_tag(content, opts = EMPTY_HTML_OPTS)
+      body = content.to_s.gsub("]]>", "]]]]><![CDATA[>")
+      attrs = render_attrs(opts.to_h)
+      "<script#{attrs}>\n//<![CDATA[\n#{body}\n//]]>\n</script>"
+    end
+
     # Asset path for an image source. `skip_pipeline: true` (and any
     # already-absolute or protocol-relative source) returns the source
     # verbatim, since neither belongs to the emitted logical-asset table.
