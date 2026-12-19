@@ -2111,8 +2111,9 @@ pub(super) fn rewrite_form_index_reads(body: &Expr, form_param: &str, index: &Ex
             return Expr::new(e.span, index.node.as_ref().clone());
         }
         // Not past a block that names its own builder the same: `f.fields_for … do |f|` reads the nested one.
-        if let ExprNode::Lambda { params, .. } = &*e.node
-            && params.iter().any(|p| p.as_str() == form_param)
+        if let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*e.node
+            && (params.iter().chain(rest_param).chain(block_param).chain(block_locals).any(|p| p.as_str() == form_param)
+                || extra_params.iter().any(|p| p.name.as_str() == form_param))
         {
             return e.clone();
         }
