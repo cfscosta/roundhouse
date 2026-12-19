@@ -240,13 +240,10 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         // Rails' `escape_javascript` answers an html-safe String only for an html-safe text; `<%= %>` escapes the rest.
         EscapeJavascript { text } => {
             // A receiverless helper (`content_tag`, `link_to`, `raw`) answers markup Rails marks html-safe.
-            // Not markup: `pluralize`, `truncate` and `word_wrap` answer text Rails leaves unsafe.
-            let markup = matches!(&*text.node, ExprNode::Send { recv: None, method, args, .. }
-                if matches!(method.as_str(), "raw" | "h" | "html_escape") && args.len() == 1 && !ctx.is_local(method.as_str())
-                    || crate::lower::view::classify_view_helper(method.as_str(), args).is_some_and(|kind| !matches!(kind,
-                        crate::lower::view::ViewHelperKind::Pluralize { .. }
-                            | crate::lower::view::ViewHelperKind::Truncate { .. }
-                            | crate::lower::view::ViewHelperKind::WordWrap { .. })));
+            // Not every helper: one answering plain text (`dom_id`, `pluralize`) is unsafe in Rails and escaped by `<%= %>`.
+            let markup = is_markup_helper_call(text, ctx)
+                || matches!(&*text.node, ExprNode::Send { recv: None, method, args, .. }
+                    if matches!(method.as_str(), "raw" | "h" | "html_escape") && args.len() == 1 && !ctx.is_local(method.as_str()));
             // Not the text as written: a helper inside it (`j truncate(…)`) lowers first, as at the top of `<%= %>`.
             let text = rewrite_helpers_in_expr(text, ctx);
             let raw_arg = |e: &Expr| match &*e.node {
