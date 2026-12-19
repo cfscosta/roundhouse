@@ -1348,6 +1348,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("compress=", Ty::Bool),
         ("compression_threshold", Ty::Int),
         ("compression_threshold=", Ty::Int),
+        ("[]", Ty::Untyped),
+        ("[]=", Ty::Untyped),
     ]);
     register_stdlib_class(classes, "ActiveRecord::Encryption", &[
         ("config", ar_enc_config),
@@ -1371,7 +1373,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("lookup", Ty::Union { variants: vec![zone(), Ty::Nil].into() }),
         ], &[
             ("name", Ty::Str), ("utc_offset", Ty::Int), ("formatted_offset", Ty::Str),
-            ("to_s", Ty::Str), ("now", Ty::Time), ("iso8601", Ty::Time), ("tzinfo", tzinfo()),
+            ("to_s", Ty::Str), ("now", Ty::Time), ("today", Ty::Date), ("yesterday", Ty::Date),
+            ("tomorrow", Ty::Date), ("iso8601", Ty::Time), ("tzinfo", tzinfo()),
         ]);
         // Only `name`/`identifier` of TZInfo::Timezone: the runtime's
         // `ActiveSupport::TimeZoneInfo` answers nothing else.

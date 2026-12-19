@@ -275,3 +275,23 @@ module ActiveSupport
     end
   end
 end
+
+# Rails' `Time#in_time_zone(zone = Time.zone)` for dynamic/untyped Time values
+# (e.g. Data/Struct fields or plucked timestamps passed into helpers).
+class Time
+  unless method_defined?(:in_time_zone)
+    def in_time_zone(zone = :__rh_current_zone)
+      # Rails' explicit nil keeps the Time as it is; only an omitted zone is the current one. Not `ActiveSupport.zone`,
+      # which the runtime does not define: a nil zone name is `ActiveSupport.in_time_zone`'s own current zone.
+      return self if zone.nil?
+      zone_name = if zone == :__rh_current_zone
+        nil
+      elsif zone.respond_to?(:name)
+        zone.name
+      else
+        zone.to_s
+      end
+      ActiveSupport.in_time_zone(self, zone_name)
+    end
+  end
+end

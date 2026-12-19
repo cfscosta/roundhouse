@@ -1770,6 +1770,7 @@ module ActiveStorage
     # `_preload_rows` without a query; any write below drops them.
     def attachments
       return @rows if @rows_loaded
+      return [] if @record_id.nil? || @record_id == 0
       sql = "SELECT a.id AS attachment_id, " + Blob.columns("b") +
             " FROM active_storage_attachments a " +
             "JOIN active_storage_blobs b ON b.id = a.blob_id WHERE a.record_type = " +
@@ -1783,10 +1784,34 @@ module ActiveStorage
       out
     end
 
+    # Rails' `<attr>_attachments` association reports whether the
+    # batch preloader already installed its rows (`loaded?`), and
+    # accepts `.includes(:blob)` / `.preload(:blob)` as a no-op since
+    # `attachments` always joins `active_storage_blobs`.
+    def loaded?
+      @rows_loaded
+    end
+
+    def includes(*_names)
+      self
+    end
+
+    def preload(*_names)
+      self
+    end
+
+    def to_a
+      attachments
+    end
+
     # Rails' `Attached::Many` delegates the collection reads to its
     # attachments: `message.body.embeds.first.blob`.
     def first
       attachments.first
+    end
+
+    def last
+      attachments.last
     end
 
     # The batch loader's setter: the rows one `IN` query found for this
@@ -1826,12 +1851,90 @@ module ActiveStorage
       out
     end
 
+    # The block forms the registry answers for an attachments collection, on every target: only the ruby family's
+    # overlay includes Enumerable. Not a length read once: a block that clears the rows ends the walk, as `each` does.
+    def select
+      out = []
+      rows = attachments
+      i = 0
+      while i < rows.length
+        row = rows[i]
+        out.push(row) if yield row
+        i += 1
+      end
+      out
+    end
+
+    def reject
+      out = []
+      rows = attachments
+      i = 0
+      while i < rows.length
+        row = rows[i]
+        out.push(row) unless yield row
+        i += 1
+      end
+      out
+    end
+
+    def find
+      rows = attachments
+      i = 0
+      while i < rows.length
+        row = rows[i]
+        return row if yield row
+        i += 1
+      end
+      nil
+    end
+
+    def filter_map
+      out = []
+      rows = attachments
+      i = 0
+      while i < rows.length
+        value = yield rows[i]
+        out.push(value) if value
+        i += 1
+      end
+      out
+    end
+
     def size
+      attachments.length
+    end
+
+    def length
+      attachments.length
+    end
+
+    def count
       attachments.length
     end
 
     def empty?
       attachments.length == 0
+    end
+
+    def any?
+      attachments.length > 0
+    end
+
+    def present?
+      attachments.length > 0
+    end
+
+    def blank?
+      attachments.length == 0
+    end
+
+    def blobs
+      out = []
+      attachments.each do |att|
+        b = att.blob
+        out.push(b) unless b.nil?
+      end
+      out
     end
 
     # `self.embeds = blobs` for blob ids, in order: Rails' replace on

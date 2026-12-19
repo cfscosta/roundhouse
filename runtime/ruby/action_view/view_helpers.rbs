@@ -205,6 +205,7 @@ module ActionView
     def self.css_extname?: (String path) -> bool
     def self.first_char_index: (String s, String ch) -> Integer
     def self.javascript_include_tag: (String | Symbol source, ?Hash[Symbol, untyped] opts) -> String
+    def self.javascript_tag: (String content, ?Hash[Symbol, untyped] opts) -> String
 
     # Asset helpers. `source` is the image path/name; `skip_pipeline`
     # (and absolute/protocol-relative sources) returns it verbatim.
@@ -243,6 +244,8 @@ module ActionView
     # String channel name or composed Array; JSON.generate handles either.
     def self.turbo_stream_from: (String | Array[untyped] stream, String channel) -> String
     def self.signed_stream_name: (String | Array[untyped] stream) -> String
+    def self.stream_name_text: (String | Array[untyped] stream) -> String
+    def self.stream_part_text: (untyped part) -> String
   
     # ── form_with primitives ───────────────────────────────────────
     # Small typed-scalar helpers callable from macro-inlined form_with
