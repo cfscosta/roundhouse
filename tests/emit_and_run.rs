@@ -23657,6 +23657,8 @@ mod unreachable_partials;
 mod mixed_in_constants;
 #[path = "emit_and_run/struct_predicate_members.rs"]
 mod struct_predicate_members;
+#[path = "emit_and_run/data_class_shapes.rs"]
+mod data_class_shapes;
 #[path = "emit_and_run/params_compact_blank.rs"]
 mod params_compact_blank;
 #[path = "emit_and_run/computed_partial_render.rs"]
