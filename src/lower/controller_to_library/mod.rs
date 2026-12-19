@@ -1525,7 +1525,7 @@ fn build_methods(
     // outside campfire's one bot controller — and an empty set leaves
     // both the bodies and the dispatcher byte-identical.
     let deferred_renders = actions_reached_by_super(controller, all_controllers);
-    let mut pending_dispatcher: Option<(Vec<PreambleStmt>, process_action::WrapFilters)> = None;
+    let mut pending_dispatcher: Option<Vec<PreambleStmt>> = None;
 
     if !publics_inlined.is_empty() || !inherited.is_empty() || !missing.is_empty() {
         // The before_action preamble: everything the body-inlining above
@@ -1535,23 +1535,22 @@ fn build_methods(
         // filters. Same-controller private-target filters stay inlined
         // (typing seeds the action bodies); a controller with none of the
         // former gets an empty preamble and a byte-identical dispatcher.
-        let preamble = build_filter_preamble(
+        let mut chain = build_filter_preamble(
             controller,
             all_controllers,
             &privs,
             /*own_privs_inlined=*/ inlining_ordered,
         );
-        let (mut stmts, wraps) = preamble;
         // ParamsWrapper runs before every callback in Rails (it wraps
         // `process_action` outside them), so it leads as `Lead` — not a
         // filter `Block` with empty guards.
         if let Some(spec) = wrapper {
-            stmts.insert(
+            chain.insert(
                 0,
                 PreambleStmt::Lead { body: self::params_wrapper::wrap_statement(spec) },
             );
         }
-        pending_dispatcher = Some((stmts, wraps));
+        pending_dispatcher = Some(chain);
     }
 
     // Actions BEFORE the dispatcher: a deferred action hands its
@@ -1582,9 +1581,9 @@ fn build_methods(
 
     let mut has_dispatcher = false;
     let mut dispatcher_reads_action_name = false;
-    if let Some((mut preamble, mut wraps)) = pending_dispatcher {
+    if let Some(mut chain) = pending_dispatcher {
         let mut rescues = collect_rescue_handlers(controller, all_controllers, format_breadth);
-        lower_dispatcher_bodies(&mut preamble, &mut wraps, &mut rescues, |body| {
+        lower_dispatcher_bodies(&mut chain, &mut rescues, |body| {
             lower_action_body(
                 body, controller, "process_action", &privs, &params_privs,
                 /*is_public=*/ false, params_specs, assocs, &[], view_ivars, partials,
@@ -1601,7 +1600,7 @@ fn build_methods(
         let reads = reads_action_name(
             controller,
             all_controllers,
-            &dispatcher_bodies(&preamble, &wraps, &rescues),
+            &dispatcher_bodies(&chain, &rescues),
             view_ivars,
             partials,
         ) || calls_default_render;
@@ -1613,20 +1612,15 @@ fn build_methods(
             PreambleStmt::Block { only, except, .. } => selective(only, except),
             PreambleStmt::Lead { .. } => false,
         };
-        let reads = reads
-            || (wrapped_pa
-                && (preamble.iter().any(stmt_selective)
-                    || wraps.after.iter().any(stmt_selective)
-                    || wraps.around.iter().any(|f| selective(&f.only, &f.except))));
+        let reads = reads || (wrapped_pa && chain.iter().any(stmt_selective));
         dispatcher_reads_action_name = reads;
         let mut dispatcher = synthesize_process_action(
-            &preamble,
+            &chain,
             &publics_inlined,
             &inherited,
             controller.name.0.clone(),
             &deferred_tails,
             &rescues,
-            &wraps,
             reads,
             &missing,
             controller.csp_header,
@@ -2378,12 +2372,19 @@ fn own_filter_inlining_is_ordered(controller: &Controller, privs: &[Action]) -> 
     let own_priv = |target: &Symbol| privs.iter().any(|a| &a.name == target);
     let own_skipped = own_skipped_before_targets(controller);
     let mut seen_inlinable = false;
-    for f in controller.filters().filter(|f| matches!(f.kind, FilterKind::Before)) {
+    for f in controller.filters().filter(|f| matches!(f.kind, FilterKind::Before | FilterKind::Around)) {
+        // An around runs the action inside its block, and what is inlined
+        // in the action with it: a filter declared before the around would
+        // run inside it.
+        //
         // A guarded or early-returning own-private filter is never
         // inlined (see `filter_is_spliceable`): it stays in the
         // preamble exactly like an ancestor-target filter, so it doesn't
         // count as "inlinable" for this ordering check either.
-        if own_priv(&f.target) && filter_is_spliceable(f, privs, &own_skipped) {
+        if matches!(f.kind, FilterKind::Before)
+            && own_priv(&f.target)
+            && filter_is_spliceable(f, privs, &own_skipped)
+        {
             seen_inlinable = true;
         } else if seen_inlinable {
             return false;
@@ -2536,7 +2537,7 @@ fn build_filter_preamble(
     all_controllers: &[Controller],
     own_privs: &[Action],
     own_privs_inlined: bool,
-) -> (Vec<PreambleStmt>, process_action::WrapFilters) {
+) -> Vec<PreambleStmt> {
     let chain = ancestor_chain(controller, all_controllers);
 
     // Skips, kept whole rather than reduced to a set of names: a skip
@@ -2571,7 +2572,6 @@ fn build_filter_preamble(
     };
 
     let mut preamble: Vec<PreambleStmt> = Vec::new();
-    let mut wraps = process_action::WrapFilters::default();
     // Apply every skip naming this target. An unscoped skip removes the
     // filter; a scoped one narrows where it still runs, which the
     // dispatcher already enforces per action (`filter_cond` emits the
@@ -2770,11 +2770,13 @@ fn build_filter_preamble(
                     }
                     push_call(filter, if filter.prepend { &mut prepends } else { &mut preamble });
                 }
-                // `around_action` / `after_action` — carried to the
-                // dispatcher, which wraps the case dispatch in the one
-                // and runs the other after it. They used to be dropped:
-                // lobsters' story page never loaded its read ribbon, and
-                // `clear_session_cookie` never ran on any page.
+                // `around_action` / `after_action` — at their place among
+                // the others, since that is what an around runs inside its
+                // block: a parent's `around_action :scoped` stands around
+                // the record its children's `before_action` looks up. They
+                // used to be dropped: lobsters' story page never loaded its
+                // read ribbon, and `clear_session_cookie` never ran on any
+                // page.
                 ControllerBodyItem::Filter { filter, .. }
                     if matches!(filter.kind, FilterKind::Around | FilterKind::After) =>
                 {
@@ -2786,21 +2788,19 @@ fn build_filter_preamble(
                     // `only: []` registration.
                     if matches!(filter.kind, FilterKind::Around) {
                         let target = &filter.target;
-                        wraps.around.retain(|a| &a.target != target);
-                        prepends.retain(|p| !matches!(p, PreambleStmt::Call { filter, .. }
-                            if matches!(filter.kind, FilterKind::Around) && &filter.target == target));
+                        let is_same = |p: &PreambleStmt| {
+                            matches!(p, PreambleStmt::Call { filter, .. }
+                                if matches!(filter.kind, FilterKind::Around) && &filter.target == target)
+                        };
+                        preamble.retain(|p| !is_same(p));
+                        prepends.retain(|p| !is_same(p));
                     }
                     let Some(f) = narrow(filter) else { continue };
                     if find_target(&f.target).is_none() {
                         continue;
                     }
-                    if matches!(f.kind, FilterKind::Around) && f.prepend {
-                        prepends.push(PreambleStmt::Call { filter: f, halt_check: false });
-                    } else if matches!(f.kind, FilterKind::Around) {
-                        wraps.around.push(f);
-                    } else {
-                        wraps.after.push(PreambleStmt::Call { filter: f, halt_check: false });
-                    }
+                    let at = if f.prepend { &mut prepends } else { &mut preamble };
+                    at.push(PreambleStmt::Call { filter: f, halt_check: false });
                 }
                 // A lambda/proc/block-target `before_action` /
                 // `after_action` / `prepend_before_action` — no Symbol
@@ -2817,11 +2817,12 @@ fn build_filter_preamble(
                     if target.only_present && target.only.is_empty() {
                         continue;
                     }
-                    let is_after = target.is_after();
+                    let after = target.is_after();
                     let is_prepend = target.is_prepend();
                     let halt_check = can_respond(&target.body);
                     let stmt = PreambleStmt::Block {
                         body: target.body,
+                        after,
                         only: target.only,
                         except: target.except,
                         if_cond: target.if_cond,
@@ -2830,9 +2831,7 @@ fn build_filter_preamble(
                         unless_cond_expr: target.unless_cond_expr,
                         halt_check,
                     };
-                    if is_after {
-                        wraps.after.push(stmt);
-                    } else if is_prepend {
+                    if is_prepend {
                         prepends.push(stmt);
                     } else {
                         preamble.push(stmt);
@@ -2841,14 +2840,6 @@ fn build_filter_preamble(
                 _ => {}
             }
         }
-    }
-    // Hoist every `prepend_before_action` and `prepend_around_action` to
-    // the head of the chain, in reverse declaration order — see the comment where `prepends` is
-    // declared above.
-    if !prepends.is_empty() {
-        prepends.reverse();
-        prepends.append(&mut preamble);
-        preamble = prepends;
     }
     // Rails' `protect_from_forgery` (ActionController::Base's own, under `default_protect_from_forgery`) appends
     // `verify_same_origin_request` too. Registered on Base before anything the app declares, it is the last after
@@ -2859,10 +2850,18 @@ fn build_filter_preamble(
         check.target = Symbol::from("verify_same_origin_request");
         // A `skip_after_action :verify_same_origin_request` the app writes narrows it as it does any after callback.
         if let Some(check) = narrow(&check) {
-            wraps.after.insert(0, PreambleStmt::Call { filter: check, halt_check: false });
+            preamble.insert(0, PreambleStmt::Call { filter: check, halt_check: false });
         }
     }
-    (preamble, wraps)
+    // Hoist every `prepend_before_action` and `prepend_around_action` to
+    // the head of the chain, in reverse declaration order — see the comment where `prepends` is
+    // declared above.
+    if !prepends.is_empty() {
+        prepends.reverse();
+        prepends.append(&mut preamble);
+        preamble = prepends;
+    }
+    preamble
 }
 
 /// The forgery check's handlers, one per `protect_from_forgery with:` strategy.
