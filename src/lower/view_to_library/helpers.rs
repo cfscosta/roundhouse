@@ -1626,6 +1626,12 @@ fn project_path_arg(arg: &Expr, ctx: &ViewCtx, param: &str, typed: bool) -> Expr
     };
     match local_name {
         Some(name) => {
+            if ctx.non_model_locals.iter().any(|l| l == name.as_str()) {
+                return match super::walker::record_segment_method(arg, ctx) {
+                    Some(method) => send(Some(var_ref(name)), method, Vec::new(), None, false),
+                    None => arg.clone(),
+                };
+            }
             // The record's own `to_param` whatever the helper (`edit_mod_domain_path(domain)` is a domain name).
             let own = ctx.slug_models.iter().any(|m| *m == singularize(name.as_str()));
             send(Some(var_ref(name)), if own { "to_param" } else { param }, Vec::new(), None, false)
