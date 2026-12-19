@@ -113,3 +113,21 @@ n = objects { Main.rack_response(env, two) }
 raise "a response with two cookies allocates #{n} objects, want at most 9" unless n <= 9
 "##);
 }
+
+/// A cookie written under a Symbol key spells the key once.
+#[test]
+fn a_cookie_write_spells_its_key_once() {
+    run(r##"
+jar = ActionController::CookieJar.new({})
+jar.raw_set(:last_room, 7)
+raise "the jar holds #{jar.raw(:last_room).inspect}" unless jar.raw(:last_room) == "7" && jar.raw("last_room") == "7"
+jar.delete(:last_room)
+raise "a deleted cookie is not deleted" unless jar.deleted?(:last_room) && jar.deleted?("last_room")
+jar.raw_set(:last_room, "8")
+raise "a write after a delete reads #{jar.raw(:last_room).inspect}" unless jar.raw(:last_room) == "8"
+raise "a cookie written after its delete is still deleted" if jar.deleted?(:last_room) || jar.deleted?("last_room")
+value = "9"
+n = objects { jar.raw_set(:last_room, value) }
+raise "writing a cookie under a Symbol key allocates #{n} objects, want 1" unless n == 1
+"##);
+}
