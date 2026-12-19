@@ -3104,7 +3104,8 @@ fn emit_time_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) 
         None,
         true,
     );
-    let value = field_value_read(binding, field_sym.clone(), ctx);
+    // As its text: a nil reads "", which the helper takes as no value.
+    let value = send(Some(field_value_read(binding, field_sym.clone(), ctx)), "to_s", vec![], None, false);
     let call = view_helpers_call(
         "time_select_html",
         vec![lit_str(name), lit_str(id), value, now, default_of("hour"), default_of("minute"), attrs, hidden_attrs],

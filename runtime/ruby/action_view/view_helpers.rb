@@ -1933,14 +1933,14 @@ module ActionView
 
     # Rails' `time_select` (`Tags::TimeSelect`, actionview 8.1): the date as
     # three hidden fields, then the hour select, " : ", and the minute
-    # select, each select carrying `attrs`. `value` is the record's (a
-    # column's text or a Time); nil or blank takes `now` (the request's
+    # select, each select carrying `attrs`. `value` is the record's as text
+    # (a column's text or a Time's `to_s`); blank takes `now` (the request's
     # time, `YYYY-MM-DD HH:MM:SS`) with the `default:` hour and minute
     # given, as Rails' `default_datetime` fills what `default:` leaves out.
     # `hidden_attrs` is the html options' `disabled`, which Rails' hidden
     # date fields carry too.
     def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs)
-      s = value.nil? ? "" : value.to_s
+      s = value
       if s.length == 8 && s[2, 1] == ":"
         s = "2000-01-01 " + s
       end
