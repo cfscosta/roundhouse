@@ -4,15 +4,65 @@
 //! .to_i`), which is right for `find(params.expect(:id))` and wrong for
 //! lobsters' `ModMail.find_by(short_id: params.expect(:id))`: the short
 //! id became 0 and every mod mail page found nothing.
+//!
+//! A key that names no record (`params.expect(:title)`) is not read as
+//! an id at all, unless a record is looked up by it:
+//! `article.update!(title: params.expect(:title))` wrote "0" whatever
+//! was sent. It answers the scalar that was sent, and raises where there
+//! was none, as Rails' `expect` (permit, then require) does.
 
 use crate::app::App;
+use crate::dialect::ControllerBodyItem;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
+use crate::lower::params_permit::expected_scalar;
 use crate::ty::Ty;
 
 const CONDITION_METHODS: &[&str] = &["find_by", "find_by!", "find_sole_by", "where", "exists?"];
 
 pub fn apply_expect_string_keys(app: &mut App) {
+    apply_string_columns(app);
+    for item in app.controllers.iter_mut().flat_map(|c| &mut c.body) {
+        match item {
+            ControllerBodyItem::Action { action, .. } => expect_values(&mut action.body),
+            // A block filter, a `rescue_from` block.
+            ControllerBodyItem::Unknown { expr, .. } => expect_values(expr),
+            ControllerBodyItem::Filter { filter, .. } => {
+                [&mut filter.if_cond_expr, &mut filter.unless_cond_expr].into_iter().flatten().for_each(expect_values)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `params.expect(:key)` as the scalar sent, for a key that is no record's
+/// id and is not what a record is looked up by.
+fn expect_values(expr: &mut Expr) {
+    if let Some(name) = expected_key(expr) {
+        if name.as_str() != "id" && !name.as_str().ends_with("_id") {
+            let ExprNode::Send { recv: Some(params), .. } = &*expr.node else { return };
+            *expr = expected_scalar(expr.span, params, name.as_str().to_string());
+        }
+        return;
+    }
+    let looks_up = matches!(&*expr.node, ExprNode::Send { method, .. }
+        if method.as_str() == "find" || CONDITION_METHODS.contains(&method.as_str()));
+    expr.node.for_each_child_mut(&mut |c| {
+        if looks_up && expected_key(c).is_some() {
+            return;
+        }
+        match &mut *c.node {
+            ExprNode::Hash { entries, .. } if looks_up => {
+                for (_, v) in entries.iter_mut().filter(|(_, v)| expected_key(v).is_none()) {
+                    expect_values(v);
+                }
+            }
+            _ => expect_values(c),
+        }
+    });
+}
+
+fn apply_string_columns(app: &mut App) {
     let mut string_columns: crate::det::HashMap<String, crate::det::HashSet<String>> = Default::default();
     for model in &app.models {
         let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
