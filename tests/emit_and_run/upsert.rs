@@ -244,6 +244,25 @@ fn inlined_insert_all_is_supported_on_strict_targets() {
     assert!(!errors.iter().any(|e| e.contains("insert_all")), "{errors:#?}");
 }
 
+/// A statement `insert_all` whose value nothing reads stays the row loop: no `ActiveRecord::Result` is built, which the
+/// strict targets' runtimes do not carry. A call whose value is read builds it.
+#[test]
+fn a_discarded_insert_all_stays_the_row_loop() {
+    let (emitted, errors) = keystore_app()
+        .edit(
+            "app/models/keystore.rb",
+            "  def self.put(key, value)\n",
+            "  def self.add(key, value)\n    Keystore.insert_all([{key: key, value: value}])\n    true\n  end\n\n  def self.added(key, value)\n    Keystore.insert_all([{key: key, value: value}])\n  end\n\n  def self.put(key, value)\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let model = std::fs::read_to_string(emitted.join("app/models/keystore.rb")).expect("emitted model");
+    let add = &model[model.find("def self.add(").expect("add")..model.find("def self.added(").expect("added")];
+    assert!(add.contains(".each") && !add.contains("ActiveRecord::Result.new"), "{add}");
+    let added = &model[model.find("def self.added(").expect("added")..];
+    assert!(added.contains("ActiveRecord::Result.new"), "{added}");
+}
+
 /// The lowering inlines only a call on a model constant it resolves: a
 /// receiverless call in the model's own class method, or a rooted
 /// constant, reaches the Ruby-family runtime and is reported.

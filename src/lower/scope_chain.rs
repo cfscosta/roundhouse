@@ -49,6 +49,8 @@ pub struct ModelUniqueKeys {
     /// methods keep their own behavior instead of receiving this refusal.
     pub insert_all_refusal: Option<&'static str>,
     pub insert_all_bang_refusal: Option<&'static str>,
+    /// The primary key columns a bulk insert's `RETURNING` answers by default, when they are not `id` alone.
+    pub returning: Vec<String>,
 }
 
 /// A schema key's columns and normalized SQLite predicate. The existing
@@ -98,11 +100,17 @@ pub fn build_unique_keys(app: &crate::App) -> UniqueKeys {
         } else {
             table.primary_key_columns.clone()
         };
+        let primary_names: Vec<String> = primary.iter().map(|c| c.as_str().to_string()).collect();
         if !primary.is_empty() && !keys.iter().any(|k| k.columns == primary && k.predicate.is_none()) {
             keys.push(UniqueKey { columns: primary, predicate: None });
         }
-        if !keys.is_empty() || insert_all_refusal.is_some() || insert_all_bang_refusal.is_some() {
-            out.insert(m.name.clone(), ModelUniqueKeys { columns: keys, insert_all_refusal, insert_all_bang_refusal });
+        let returning: Vec<String> = match &m.primary_key {
+            Some(key) => vec![key.as_str().to_string()],
+            None => primary_names,
+        };
+        let returning = if returning.is_empty() || returning == ["id"] { Vec::new() } else { returning };
+        if !keys.is_empty() || insert_all_refusal.is_some() || insert_all_bang_refusal.is_some() || !returning.is_empty() {
+            out.insert(m.name.clone(), ModelUniqueKeys { columns: keys, insert_all_refusal, insert_all_bang_refusal, returning });
         }
     }
     out
@@ -4001,7 +4009,17 @@ fn var_expr(span: crate::span::Span, name: &Symbol) -> Expr {
 /// `record_timestamps` default does), answering its `columns`. `skips`
 /// guards each row on the table's unique keys, a skipped row answering
 /// `nil` that `compact` drops, as `ON CONFLICT DO NOTHING` returns no row.
-fn inserted_rows_result(span: crate::span::Span, m: &ClassId, rows: Expr, columns: &[String], skips: bool, ctx: &Ctx<'_>) -> Expr {
+thread_local! {
+    /// Set while a statement whose value nothing reads is rewritten: its `insert_all` stays the row loop.
+    static INSERT_ALL_DISCARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `insert_all(rows)` as a statement whose value nothing reads, at the top of `e`.
+fn is_discarded_insert_all(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { method, args, block: None, .. } if method.as_str() == "insert_all" && args.len() == 1)
+}
+
+fn inserted_rows_result(span: crate::span::Span, m: &ClassId, rows: Expr, columns: &[String], skips: bool, discarded: bool, ctx: &Ctx<'_>) -> Expr {
     let attrs = Symbol::from("__attrs");
     let rec = Symbol::from("__rec");
     let send = |recv: Expr, method: &str, args: Vec<Expr>, block: Option<Expr>, parenthesized: bool| {
@@ -4028,7 +4046,8 @@ fn inserted_rows_result(span: crate::span::Span, m: &ClassId, rows: Expr, column
             kwargs: false,
         },
     );
-    let mut body = syn(span, ExprNode::Seq { exprs: vec![bind, insert, row] });
+    // Not the Result a discarded call would build: a statement's value is read by nothing, and the row loop needs no Result type on the strict targets.
+    let mut body = if discarded { syn(span, ExprNode::Seq { exprs: vec![bind, insert] }) } else { syn(span, ExprNode::Seq { exprs: vec![bind, insert, row] }) };
     if skips {
         body = guard_on_unique_keys(span, m, &attrs, body, ctx);
     }
@@ -4039,11 +4058,14 @@ fn inserted_rows_result(span: crate::span::Span, m: &ClassId, rows: Expr, column
             rest_param: None,
             params: vec![attrs],
             block_param: None,
-            block_locals: Vec::new(),
+            block_locals: vec![rec],
             body,
             block_style: BlockStyle::Brace,
         },
     );
+    if discarded {
+        return send(rows, "each", vec![], Some(block), false);
+    }
     let mut mapped = send(rows, "map", vec![], Some(block), false);
     if skips {
         mapped = send(mapped, "compact", vec![], None, false);
@@ -5059,8 +5081,11 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             let ExprNode::Seq { exprs } = node else { unreachable!() };
             let mut last = None;
             let mut out = Vec::with_capacity(exprs.len());
-            for mut e in exprs {
+            let count = exprs.len();
+            for (i, mut e) in exprs.into_iter().enumerate() {
+                INSERT_ALL_DISCARDED.with(|d| d.set(i + 1 < count && is_discarded_insert_all(&e)));
                 last = rewrite(&mut e, ctx, locals);
+                INSERT_ALL_DISCARDED.with(|d| d.set(false));
                 out.push(e);
             }
             *expr.node = ExprNode::Seq { exprs: out };
@@ -5465,10 +5490,16 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                 let bang = method.as_str() == "insert_all!";
                 let shaped = if bang { !args.is_empty() && args.len() <= 2 } else { method.as_str() == "insert_all" && args.len() == 1 };
                 if !source_bulk && shaped && block.is_none() {
-                    let returning = if bang { insert_all_bang_returning(args.get(1)) } else { Some(vec!["id".to_string()]) };
+                    let primary = || ctx.unique_keys.get(&m).map(|k| k.returning.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| vec!["id".to_string()]);
+                    let returning = if bang {
+                        if args.len() == 1 { Some(primary()) } else { insert_all_bang_returning(args.get(1)) }
+                    } else {
+                        Some(primary())
+                    };
                     if let Some(columns) = returning {
                         let mut args = args;
-                        *expr = inserted_rows_result(span, &m, args.remove(0), &columns, !bang, ctx);
+                        let discarded = !bang && INSERT_ALL_DISCARDED.with(|d| d.replace(false));
+                        *expr = inserted_rows_result(span, &m, args.remove(0), &columns, !bang, discarded, ctx);
                         return None;
                     }
                 }
