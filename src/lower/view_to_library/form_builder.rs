@@ -2698,6 +2698,13 @@ fn emit_nested_collection_fields(
     ] });
     // Not evaluated per child: Rails reads the options Hash once, and counts a child whose `child_index:` is falsy.
     let raw = format!("rh_{param}_raw{tag}");
+    let (index_bind, index_given) = super::form_with::bind_builder_index(param, tag, opts, &["index"]);
+    let key_at = |key: &str| opts.iter().position(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key));
+    // Not `child_index:` first whatever was written: the two options run in the order the call gives them.
+    let index_first = matches!((key_at("index"), key_at("child_index")), (Some(i), Some(c)) if i < c);
+    if index_first {
+        out.extend(index_bind.clone());
+    }
     let raw_value = match opt("child_index") {
         Some(explicit) => {
             let given = format!("rh_{param}_given{tag}");
@@ -2706,8 +2713,9 @@ fn emit_nested_collection_fields(
         }
         None => bump(),
     };
-    let (index_bind, index_given) = super::form_with::bind_builder_index(param, tag, opts, &["index"]);
-    out.extend(index_bind.clone());
+    if !index_first {
+        out.extend(index_bind.clone());
+    }
     let child_index_var = format!("rh_{param}_child{tag}");
     let body = if binding.overridden.contains("index") {
         body

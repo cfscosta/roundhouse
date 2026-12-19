@@ -1245,7 +1245,8 @@ pub fn form_builder_overrides_in(classes: &[crate::dialect::LibraryClass]) -> cr
                     continue;
                 }
                 for m in owner.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
-                    if classify_form_builder_method(m.name.as_str()).is_some() {
+                    // `index` too, which no FormBuilderMethod names: a builder's own `index` takes `form.index` from the stock read.
+                    if classify_form_builder_method(m.name.as_str()).is_some() || m.name.as_str() == "index" {
                         overrides.insert(m.name.as_str().to_string());
                     }
                 }

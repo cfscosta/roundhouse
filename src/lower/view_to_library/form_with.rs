@@ -471,7 +471,7 @@ fn emit_form_inline(
     let body = if keeps_index {
         body
     } else {
-        let (bind, index) = bind_builder_index(form_param_str, body.span.start, &comps.opts_entries, &["index"]);
+        let (bind, index) = bind_builder_index(form_param_str, body.span.start, &comps.opts_entries, &["index", "child_index"]);
         out.extend(bind);
         rewrite_form_index_reads(&body, form_param_str, &index)
     };
