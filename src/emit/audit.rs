@@ -512,6 +512,14 @@ fn receiver_class(ty: Option<&Ty>) -> Option<&crate::ident::ClassId> {
     }
 }
 
+/// Whether the constant `path` spells the class `id` itself, by its last
+/// segment: its type names the class either way.
+fn names_class(path: &[crate::ident::Symbol], id: &crate::ident::ClassId) -> bool {
+    path.last().is_some_and(|last| {
+        last.as_str().trim_start_matches("::").rsplit("::").next() == id.0.as_str().rsplit("::").next()
+    })
+}
+
 struct Walker<'a> {
     index: &'a Index,
     out: &'a mut Vec<Diagnostic>,
@@ -600,7 +608,8 @@ fn walk(&mut self, expr: &Expr, owner: Option<(&str, bool)>) {
             Some(r) => match receiver_class(r.ty.as_ref()) {
                 Some(id) => {
                     let class_side = match &*r.node {
-                        ExprNode::Const { .. } => true,
+                        // Not a constant that holds a record of the class (`FORMAT = Pipeline.new; FORMAT.call(x)`).
+                        ExprNode::Const { path } => names_class(path, id),
                         ExprNode::Send { method, args, .. } => method.as_str() == "class" && args.is_empty(),
                         _ => false,
                     };
@@ -681,6 +690,18 @@ mod tests {
     fn a_macro_an_ancestors_mixin_supplies_runs_when_a_subclass_calls_it() {
         let found = findings("module Macros\n  def property(name)\n    define_method(name) { 1 }\n  end\nend\n\nclass Base\n  extend Macros\nend\n\nclass Note < Base\n  property :title\n\n  def label\n    title\n  end\nend\n");
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_constant_spells_a_class_only_by_its_name() {
+        let names = |path: &[&str], id: &str| {
+            let path: Vec<_> = path.iter().map(|s| crate::ident::Symbol::from(*s)).collect();
+            super::names_class(&path, &crate::ident::ClassId(crate::ident::Symbol::from(id)))
+        };
+        assert!(names(&["Pipeline"], "AutoHtml::Pipeline"));
+        assert!(names(&["::AutoHtml", "Pipeline"], "AutoHtml::Pipeline"));
+        assert!(names(&["::Note"], "Note"));
+        assert!(!names(&["Post", "CONTENT_FORMAT"], "AutoHtml::Pipeline"));
     }
 
     #[test]
