@@ -4266,6 +4266,8 @@ fn walk_decl_body_hosted<'pr>(
     let mut module_function_named: Vec<String> = Vec::new();
     let mut direct_def_positions: Vec<usize> = Vec::new();
     let mut module_function_copies = Vec::new();
+    // Class-method copies of the instance defs above an `extend self`.
+    let mut extend_self_copies = Vec::new();
 
     let Some(b) = body else {
         return Ok(out);
@@ -4401,7 +4403,9 @@ fn walk_decl_body_hosted<'pr>(
     let mut mixed_in = false;
     let const_locals = constant_body_locals(&statements);
     // `extend self` closing the body (auto_html's `TagHelper`) reaches the defs above it: Ruby looks a singleton method up when it is called.
-    extend_self_active = statements.iter().any(|stmt| {
+    // Those defs keep their instance form (the module may be included as well) and gain a class-method copy; the defs
+    // below the line took the class-method form alone before this and still do.
+    let extend_self_ahead = statements.iter().any(|stmt| {
         stmt.as_call_node().is_some_and(|call| {
             call.receiver().is_none()
                 && constant_id_str(&call.name()) == "extend"
@@ -4680,6 +4684,10 @@ fn walk_decl_body_hosted<'pr>(
             }
             if mode.is_class_side() || module_function_active || extend_self_active {
                 m.receiver = MethodReceiver::Class;
+            } else if extend_self_ahead && m.receiver == MethodReceiver::Instance {
+                let mut singleton = m.clone();
+                singleton.receiver = MethodReceiver::Class;
+                extend_self_copies.push(singleton);
             }
             // A real `def` replaces a synthesized attr_* half of the
             // same name (Ruby last-definition-wins for
@@ -4892,6 +4900,11 @@ fn walk_decl_body_hosted<'pr>(
                         end: alias.location().end_offset() as u32,
                     };
                     visibility.apply(&statement, &mut copy);
+                    if extend_self_ahead && !extend_self_active && receiver == MethodReceiver::Instance && copy.receiver == MethodReceiver::Instance {
+                        let mut singleton = copy.clone();
+                        singleton.receiver = MethodReceiver::Class;
+                        extend_self_copies.push(singleton);
+                    }
                     out.methods.push(copy);
                     continue;
                 }
@@ -5562,6 +5575,11 @@ fn walk_decl_body_hosted<'pr>(
             Some(existing) if existing < at => out.methods[existing] = copy,
             Some(_) => {}
             None => out.methods.push(copy),
+        }
+    }
+    for copy in extend_self_copies {
+        if !out.methods.iter().any(|e| e.name == copy.name && e.receiver == MethodReceiver::Class) {
+            out.methods.push(copy);
         }
     }
 
