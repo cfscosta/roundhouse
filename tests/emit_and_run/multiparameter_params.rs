@@ -111,6 +111,15 @@ class MultiparameterControllerTest < ActionDispatch::IntegrationTest
     assert_equal "2000-01-01 10:15", article.reload.starts_at.strftime("%F %H:%M")
   end
 
+  test "a datetime year past four digits is refused before anything changes" do
+    article = articles(:one)
+    assert_raises(RuntimeError) do
+      patch article_url(article), params: { article: { "body(1)" => "short",
+        "shown_at(1i)" => "10000", "shown_at(2i)" => "1", "shown_at(3i)" => "1", "shown_at(4i)" => "00", "shown_at(5i)" => "00" } }
+    end
+    assert_equal "Rails is a web application framework running on the Ruby programming language.", article.reload.body
+  end
+
   test "an hour out of range is refused before anything changes, as Rails raises for it" do
     article = articles(:one)
     assert_raises(RuntimeError) do
