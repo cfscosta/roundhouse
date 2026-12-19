@@ -4920,6 +4920,10 @@ impl Analyzer {
             }
 
             let mut flow_ivars: HashMap<Symbol, Ty> = HashMap::default();
+            // Not left out: a reader's index write (`stores[k] = v`) would type `@stores = Concurrent::Map.new` as a Hash.
+            for initializer in &lc.class_ivar_initializers {
+                extract_ivar_assignments_in(initializer, &mut flow_ivars, &ivar_set::IvarNameEnv::NONE);
+            }
             extract_methods_ivar_assignments(&lc.methods, &lc.methods, &mut flow_ivars);
             if mailer_names.contains(&lc_name) {
                 let mut pending: Vec<ClassId> = lc.includes.clone();
