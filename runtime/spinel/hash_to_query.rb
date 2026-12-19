@@ -63,7 +63,7 @@ module ActionView
       # their order (a Range, a `sort_by` block and a `while` are not every
       # target's).
       entries = [""].drop(1)
-      return "" if params.nil?
+      return "" unless params.is_a?(Hash)
       params.each do |key, value|
         if value.is_a?(Hash)
           value.each do |inner_key, inner|
