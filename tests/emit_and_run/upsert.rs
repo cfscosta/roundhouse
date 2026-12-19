@@ -254,7 +254,7 @@ fn a_discarded_insert_all_stays_the_row_loop() {
         .edit(
             "app/models/keystore.rb",
             "  def self.put(key, value)\n",
-            "  def self.add(key, value)\n    Keystore.insert_all([{key: key, value: value}])\n    true\n  end\n\n  def self.nested(key, value)\n    Keystore.insert_all(Keystore.insert_all([{key: key, value: value}]).to_a)\n    true\n  end\n\n  def self.added(key, value)\n    Keystore.insert_all([{key: key, value: value}])\n  end\n\n  def self.put(key, value)\n",
+            "  def self.add(key, value)\n    Keystore.insert_all([{key: key, value: value}].map { |row| row.merge(note: key); row })\n    true\n  end\n\n  def self.nested(key, value)\n    Keystore.insert_all(Keystore.insert_all([{key: key, value: value}]).to_a)\n    true\n  end\n\n  def self.added(key, value)\n    Keystore.insert_all([{key: key, value: value}])\n  end\n\n  def self.put(key, value)\n",
         )
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.is_empty(), "{errors:#?}");

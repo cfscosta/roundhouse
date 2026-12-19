@@ -5085,9 +5085,12 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             let count = exprs.len();
             for (i, mut e) in exprs.into_iter().enumerate() {
                 // Not a flag any call may take: the statement's own span, so an `insert_all` nested in its arguments keeps its Result.
-                INSERT_ALL_DISCARDED.with(|d| d.set((i + 1 < count && is_discarded_insert_all(&e)).then_some(e.span)));
+                // Not cleared after: a block in an enclosing statement's arguments is a sequence too, and the enclosing mark must survive it.
+                let enclosing = INSERT_ALL_DISCARDED.with(|d| d.get());
+                let mark = (i + 1 < count && is_discarded_insert_all(&e)).then_some(e.span).or(enclosing);
+                INSERT_ALL_DISCARDED.with(|d| d.set(mark));
                 last = rewrite(&mut e, ctx, locals);
-                INSERT_ALL_DISCARDED.with(|d| d.set(None));
+                INSERT_ALL_DISCARDED.with(|d| d.set(enclosing));
                 out.push(e);
             }
             *expr.node = ExprNode::Seq { exprs: out };
