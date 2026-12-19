@@ -202,6 +202,7 @@ class KeystoreInlinedInsertAllTest < ActiveSupport::TestCase
     assert_equal Keystore.order(:id).pluck(:id), first.rows.flatten
     skipped = Keystore.insert_all([{ key: "a", value: 9 }])
     assert_equal [], skipped.rows
+    assert_equal ["id"], skipped.columns
     assert_equal 2, Keystore.count
     assert_equal 1, Keystore.where(key: "a").pick(:value)
     inserted = Keystore.insert_all!([{ key: "c", value: 3 }], returning: %w[id])
@@ -252,12 +253,15 @@ fn a_discarded_insert_all_stays_the_row_loop() {
         .edit(
             "app/models/keystore.rb",
             "  def self.put(key, value)\n",
-            "  def self.add(key, value)\n    Keystore.insert_all([{key: key, value: value}])\n    true\n  end\n\n  def self.added(key, value)\n    Keystore.insert_all([{key: key, value: value}])\n  end\n\n  def self.put(key, value)\n",
+            "  def self.add(key, value)\n    Keystore.insert_all([{key: key, value: value}])\n    true\n  end\n\n  def self.nested(key, value)\n    Keystore.insert_all(Keystore.insert_all([{key: key, value: value}]).to_a)\n    true\n  end\n\n  def self.added(key, value)\n    Keystore.insert_all([{key: key, value: value}])\n  end\n\n  def self.put(key, value)\n",
         )
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.is_empty(), "{errors:#?}");
     let model = std::fs::read_to_string(emitted.join("app/models/keystore.rb")).expect("emitted model");
-    let add = &model[model.find("def self.add(").expect("add")..model.find("def self.added(").expect("added")];
+    let add = &model[model.find("def self.add(").expect("add")..model.find("def self.nested(").expect("nested")];
+    // The argument's call is read, so only the outer one stays the loop.
+    let nested = &model[model.find("def self.nested(").expect("nested")..model.find("def self.added(").expect("added")];
+    assert!(nested.contains(".each") && nested.contains("ActiveRecord::Result.new"), "{nested}");
     assert!(add.contains(".each") && !add.contains("ActiveRecord::Result.new"), "{add}");
     let added = &model[model.find("def self.added(").expect("added")..];
     assert!(added.contains("ActiveRecord::Result.new"), "{added}");

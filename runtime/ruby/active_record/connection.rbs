@@ -37,7 +37,7 @@ module ActiveRecord
     @rows: Array[Hash[String, untyped]]
     @affected_rows: Integer
 
-    def initialize: (Array[Hash[String, untyped]] rows, ?Integer affected_rows) -> void
+    def initialize: (Array[Hash[String, untyped]] rows, ?Integer affected_rows, ?Array[String]? columns) -> void
     def affected_rows: () -> Integer
     def columns: () -> Array[String]
     def rows: () -> Array[Array[untyped]]

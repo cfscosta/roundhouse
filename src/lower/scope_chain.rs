@@ -4011,7 +4011,7 @@ fn var_expr(span: crate::span::Span, name: &Symbol) -> Expr {
 /// `nil` that `compact` drops, as `ON CONFLICT DO NOTHING` returns no row.
 thread_local! {
     /// Set while a statement whose value nothing reads is rewritten: its `insert_all` stays the row loop.
-    static INSERT_ALL_DISCARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INSERT_ALL_DISCARDED: std::cell::Cell<Option<crate::span::Span>> = const { std::cell::Cell::new(None) };
 }
 
 /// `insert_all(rows)` as a statement whose value nothing reads, at the top of `e`.
@@ -4071,7 +4071,12 @@ fn inserted_rows_result(span: crate::span::Span, m: &ClassId, rows: Expr, column
         mapped = send(mapped, "compact", vec![], None, false);
     }
     let result = syn(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("Result")] });
-    send(result, "new", vec![mapped], None, true)
+    let named = syn(span, ExprNode::Array {
+        elements: columns.iter().map(|c| syn(span, ExprNode::Lit { value: Literal::Str { value: c.clone() } })).collect(),
+        style: Default::default(),
+    });
+    let every = syn(span, ExprNode::Lit { value: Literal::Int { value: -1 } });
+    send(result, "new", vec![mapped, every, named], None, true)
 }
 
 /// Wrap an inlined `insert_all` row-save in the conflict guard Rails'
@@ -5083,9 +5088,10 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             let mut out = Vec::with_capacity(exprs.len());
             let count = exprs.len();
             for (i, mut e) in exprs.into_iter().enumerate() {
-                INSERT_ALL_DISCARDED.with(|d| d.set(i + 1 < count && is_discarded_insert_all(&e)));
+                // Not a flag any call may take: the statement's own span, so an `insert_all` nested in its arguments keeps its Result.
+                INSERT_ALL_DISCARDED.with(|d| d.set((i + 1 < count && is_discarded_insert_all(&e)).then_some(e.span)));
                 last = rewrite(&mut e, ctx, locals);
-                INSERT_ALL_DISCARDED.with(|d| d.set(false));
+                INSERT_ALL_DISCARDED.with(|d| d.set(None));
                 out.push(e);
             }
             *expr.node = ExprNode::Seq { exprs: out };
@@ -5498,7 +5504,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     };
                     if let Some(columns) = returning {
                         let mut args = args;
-                        let discarded = !bang && INSERT_ALL_DISCARDED.with(|d| d.replace(false));
+                        let discarded = !bang && INSERT_ALL_DISCARDED.with(|d| d.get()) == Some(span);
                         *expr = inserted_rows_result(span, &m, args.remove(0), &columns, !bang, discarded, ctx);
                         return None;
                     }
