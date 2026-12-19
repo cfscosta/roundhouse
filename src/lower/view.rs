@@ -1092,6 +1092,9 @@ pub enum FormBuilderMethod {
     /// is formatted; the calls whose value the lowering can't format are
     /// refused at analyze (`unlowered_form_builder_calls`).
     DatetimeLocalField,
+    /// `time_select`: `Tags::TimeSelect`, the date as three hidden fields, then the hour and minute selects
+    /// (`ViewHelpers.time_select_html`). The forms it lowers are `time_select_refusal`'s.
+    TimeSelect,
     FileField,
     RichTextArea,
     /// `form.fields_for :settings, obj do |nested| … end` — Rails'
@@ -1317,6 +1320,7 @@ pub fn classify_form_builder_method(method: &str) -> Option<FormBuilderMethod> {
         "telephone_field" | "phone_field" => Some(FormBuilderMethod::TelephoneField),
         "color_field" => Some(FormBuilderMethod::ColorField),
         "datetime_local_field" | "datetime_field" => Some(FormBuilderMethod::DatetimeLocalField),
+        "time_select" => Some(FormBuilderMethod::TimeSelect),
         // The INPUT TAG only. Receiving the upload is Active Storage,
         // which is deferred by design — but rendering `<input
         // type="file">` needs none of it, and without this the call
@@ -1475,6 +1479,54 @@ pub fn collection_select_refusal(args: &[Expr]) -> Option<&'static str> {
     None
 }
 
+/// Why a `form.time_select` call has no lowering, or `None` for the forms it has
+/// (`form_builder::emit_time_select`): a literal field, an options Hash whose only key is `default:` with literal
+/// `hour:`/`minute:` integers, and an html options Hash keyed by Symbol literals.
+pub fn time_select_refusal(args: &[Expr]) -> Option<&'static str> {
+    let field = args.first().map(|a| &*a.node);
+    if !matches!(field, Some(ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })) {
+        return Some("a field name that is not a Symbol or String literal names no attribute the lowering can render");
+    }
+    if args.len() > 3 {
+        return Some("arguments past the options and html options are not modeled");
+    }
+    let hash = |a: Option<&Expr>| match a.map(|a| &*a.node) {
+        None => Some(Vec::new()),
+        Some(ExprNode::Hash { entries, .. }) => Some(entries.clone()),
+        Some(_) => None,
+    };
+    let Some(options) = hash(args.get(1)) else { return Some("options that are not a Hash literal are read by Rails at render") };
+    for (k, v) in &options {
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
+            return Some("an option keyed by anything but a Symbol literal is not modeled");
+        };
+        if key.as_str() != "default" {
+            return Some("only `default:` is modeled among time_select's options (no `minute_step:`, `ignore_date:`, `prompt:` …)");
+        }
+        let ExprNode::Hash { entries, .. } = &*v.node else { return Some("a `default:` that is not a Hash literal is not modeled") };
+        for (dk, dv) in entries {
+            let named = matches!(&*dk.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "hour" | "minute"));
+            if !named || time_select_default_value(dv).is_none() {
+                return Some("a `default:` other than literal `hour:` and `minute:` integers is not modeled");
+            }
+        }
+    }
+    let Some(html) = hash(args.get(2)) else { return Some("html options that are not a Hash literal are read by Rails at render") };
+    if html.iter().any(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } })) {
+        return Some("an html option keyed by anything but a Symbol literal is not modeled");
+    }
+    None
+}
+
+/// A `default:` hour or minute as Rails reads it (`Time.utc(…, "09", …)`): an Integer literal, or a String of digits.
+pub fn time_select_default_value(e: &Expr) -> Option<i64> {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Int { value } } => Some(*value),
+        ExprNode::Lit { value: Literal::Str { value } } if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => value.parse().ok(),
+        _ => None,
+    }
+}
+
 /// The builder methods Rails' default `field_error_proc` wraps in
 /// `<div class="field_with_errors">` when their field has errors: every
 /// control that goes through `Tags::Base#tag`, and the label. A hidden
@@ -1503,6 +1555,7 @@ impl FormBuilderMethod {
                 | FormBuilderMethod::TelephoneField
                 | FormBuilderMethod::ColorField
                 | FormBuilderMethod::DatetimeLocalField
+                | FormBuilderMethod::TimeSelect
                 | FormBuilderMethod::FileField
         )
     }
