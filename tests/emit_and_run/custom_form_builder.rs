@@ -608,3 +608,15 @@ fn a_custom_builders_own_index_answers_form_index() {
     run.assert_passes();
     assert!(run.stdout.contains("own index passed"), "{}", run.stdout);
 }
+
+/// The same builder's `index` inside a has_many `fields_for` reads the child's index, handed to the nested builder.
+#[test]
+fn a_custom_builders_own_index_reads_the_childs_index_in_has_many_fields_for() {
+    let run = emit_and_run::real_blog()
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  accepts_nested_attributes_for :comments\n")
+        .write("app/helpers/indexing_form_builder.rb", "class IndexingFormBuilder < ActionView::Helpers::FormBuilder\n  def index\n    @index\n  end\nend\n")
+        .write("app/views/articles/_form.html.erb", "<%= form_with(model: article, builder: IndexingFormBuilder) do |form| %>\n<%= form.fields_for :comments do |c| %>\n<b>ci=<%= c.index %>;</b>\n<% end %>\n<% end %>\n")
+        .run_ruby("a = Article.create!(title: \"Hi\", body: \"A body long enough for validation.\")\nComment.create!(article_id: a.id, commenter: \"me\", body: \"One\")\nComment.create!(article_id: a.id, commenter: \"me\", body: \"Two\")\nio = +\"\"\nViews::Articles.form_into(io, Article.find(a.id), nil, nil)\n[\"ci=0;\", \"ci=1;\"].each { |want| raise \"missing #{want}:\\n#{io}\" unless io.include?(want) }\nputs \"child index passed\"\n");
+    run.assert_passes();
+    assert!(run.stdout.contains("child index passed"), "{}", run.stdout);
+}
