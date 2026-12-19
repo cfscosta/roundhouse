@@ -175,10 +175,15 @@ pub(crate) fn carries_body_statements() -> bool {
 
 /// Run `f` with `SPINEL_APP_EMIT` set to `yes`, restoring the previous value.
 pub(crate) fn with_spinel_app_emit<R>(yes: bool, f: impl FnOnce() -> R) -> R {
-    let prev = SPINEL_APP_EMIT.with(|c| c.replace(yes));
-    let r = f();
-    SPINEL_APP_EMIT.with(|c| c.set(prev));
-    r
+    // Not a set after `f()`: a panic the test harness catches would leave the flag on for the thread's next emit.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPINEL_APP_EMIT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SPINEL_APP_EMIT.with(|c| c.replace(yes)));
+    f()
 }
 
 fn spinel_app_emit_enabled() -> bool {
@@ -1535,15 +1540,19 @@ pub(super) fn emit_send_base(
             || matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } }));
     if m == "new" && rsa_pem_arg {
         if let Some(r) = recv {
-            if matches!(&*r.node, ExprNode::Const { path } if {
-                let mut segs = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty());
-                segs.next() == Some("OpenSSL")
-                    && segs.next() == Some("PKey")
-                    && segs.next() == Some("RSA")
-                    && segs.next().is_none()
-            }) {
+            if let ExprNode::Const { path } = &*r.node
+                && {
+                    let mut segs = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty());
+                    segs.next() == Some("OpenSSL")
+                        && segs.next() == Some("PKey")
+                        && segs.next() == Some("RSA")
+                        && segs.next().is_none()
+                }
+            {
+                // A rooted receiver (`::OpenSSL`) stays rooted: an app module's own `OpenSSL` would take a bare one.
+                let o = if path.first().is_some_and(|s| s.as_str().is_empty()) { "::OpenSSL" } else { "OpenSSL" };
                 return format!(
-                    "(OpenSSL::PKey.read({}).tap {{ |_rh_k| raise(defined?(OpenSSL::PKey::RSAError) ? OpenSSL::PKey::RSAError : OpenSSL::PKey::PKeyError, \"Neither PUB key nor PRIV key: not an RSA key\") unless _rh_k.is_a?(OpenSSL::PKey::RSA) }})",
+                    "({o}::PKey.read({}).tap {{ |_rh_k| raise(defined?({o}::PKey::RSAError) ? {o}::PKey::RSAError : {o}::PKey::PKeyError, \"Neither PUB key nor PRIV key: not an RSA key\") unless _rh_k.is_a?({o}::PKey::RSA) }})",
                     args_s[0]
                 );
             }

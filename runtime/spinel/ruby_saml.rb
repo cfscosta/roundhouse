@@ -117,13 +117,11 @@ module OneLogin
                 i = semi + 1
                 next
               elsif ent.start_with?("#x") || ent.start_with?("#X")
-                code = ent.byteslice(2, ent.bytesize - 2).to_s.to_i(16)
-                out << encode_utf8(code)
+                out << encode_utf8(char_ref(ent, ent.byteslice(2, ent.bytesize - 2).to_s, 16))
                 i = semi + 1
                 next
               elsif ent.start_with?("#")
-                code = ent.byteslice(1, ent.bytesize - 1).to_s.to_i(10)
-                out << encode_utf8(code)
+                out << encode_utf8(char_ref(ent, ent.byteslice(1, ent.bytesize - 1).to_s, 10))
                 i = semi + 1
                 next
               end
@@ -133,6 +131,22 @@ module OneLogin
           i += 1
         end
         out
+      end
+
+      # Not `digits.to_i(base)` alone: it reads "zz" as 0 and takes a code point XML does not allow.
+      def self.char_ref(ent, digits, base)
+        ok = !digits.empty?
+        j = 0
+        while ok && j < digits.bytesize
+          b = digits.getbyte(j)
+          ok = (b >= 48 && b <= 57) || (base == 16 && ((b >= 65 && b <= 70) || (b >= 97 && b <= 102)))
+          j += 1
+        end
+        code = ok ? digits.to_i(base) : -1
+        valid = code == 0x9 || code == 0xA || code == 0xD || (code >= 0x20 && code <= 0xD7FF) ||
+                (code >= 0xE000 && code <= 0xFFFD) || (code >= 0x10000 && code <= 0x10FFFF)
+        raise ValidationError, "Invalid character reference &#{ent};" unless valid
+        code
       end
 
       def self.encode_utf8(cp)
@@ -186,9 +200,9 @@ module OneLogin
         hr = s.byteslice(11, 2).to_s.to_i
         mn = s.byteslice(14, 2).to_s.to_i
         sc = s.byteslice(17, 2).to_s.to_i
-        return nil if mo < 1 || mo > 12 || dy < 1 || dy > 31
+        return nil if mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr > 23 || mn > 59 || sc > 59
         rest = s.byteslice(19, s.bytesize - 19).to_s
-        # Strip optional fractional seconds
+        frac = 0.0
         if rest.start_with?(".")
           idx = 1
           while idx < rest.bytesize
@@ -196,6 +210,7 @@ module OneLogin
             break unless b >= 48 && b <= 57
             idx += 1
           end
+          frac = "0.#{rest.byteslice(1, idx - 1)}".to_f if idx > 1
           rest = rest.byteslice(idx, rest.bytesize - idx).to_s
         end
         tz_offset = 0
@@ -209,7 +224,10 @@ module OneLogin
         else
           return nil
         end
-        Time.utc(yr, mo, dy, hr, mn, sc).to_i - tz_offset
+        t = Time.utc(yr, mo, dy, hr, mn, sc)
+        # Not the day-of-month bound alone: Time.utc rolls 2026-02-30 over to March 2.
+        return nil unless t.month == mo && t.day == dy
+        t.to_i - tz_offset + frac
       rescue StandardError
         nil
       end
@@ -564,7 +582,8 @@ module OneLogin
         raise ValidationError, "unterminated attribute value" if @pos >= @len
         val = @src.byteslice(start, @pos - start).to_s
         @pos += 1
-        XmlUtil.unescape(val)
+        # XML attribute-value normalization: a literal line end or tab is a space, a referenced one (`&#xA;`) is not.
+        XmlUtil.unescape(val.gsub("\r\n", "\n").tr("\t\n\r", "   "))
       end
     end
 
@@ -902,7 +921,7 @@ module OneLogin
         @raw_response = response.to_s
         @settings = settings || (options.is_a?(Hash) ? options[:settings] : nil)
         drift = !allowed_clock_drift.nil? ? allowed_clock_drift : (options.is_a?(Hash) ? options[:allowed_clock_drift] : nil)
-        @allowed_clock_drift = drift.nil? ? 0 : drift.to_i
+        @allowed_clock_drift = drift.nil? ? 0.0 : drift.to_f.abs
         req_id = if !matches_request_id.nil?
           matches_request_id
         elsif options.is_a?(Hash)
@@ -915,13 +934,11 @@ module OneLogin
         @nameid = nil
         @in_response_to = nil
         @attributes = Attributes.new({})
-        @validated = false
         @valid = false
       end
 
       def is_valid?
-        return @valid if @validated
-        @validated = true
+        # Not cached: as ruby-saml, a second call checks the validity window again.
         @errors = []
         @nameid = nil
         @in_response_to = nil
@@ -930,6 +947,7 @@ module OneLogin
         @valid = begin
           validate_response
         rescue ValidationError => e
+          raise unless soft?
           fail_with(e.message)
         end
       end
@@ -938,7 +956,13 @@ module OneLogin
 
       def fail_with(msg)
         @errors << msg
+        # As ruby-saml's append_error: a settings `soft = false` raises the first failure.
+        raise ValidationError, msg unless soft?
         false
+      end
+
+      def soft?
+        @settings.nil? || @settings.soft != false
       end
 
       def validate_response
@@ -977,7 +1001,8 @@ module OneLogin
         # 2. Destination must match ACS URL if present
         dest = doc.attr("Destination")
         acs_url = @settings.assertion_consumer_service_url.to_s
-        if !dest.nil? && !dest.empty? && !acs_url.empty? && dest != acs_url
+        return fail_with("The response has an empty Destination value") if !dest.nil? && dest.empty?
+        if !dest.nil? && !acs_url.empty? && dest != acs_url
           return fail_with("Destination '#{dest}' does not match ACS URL '#{acs_url}'")
         end
 
@@ -1020,7 +1045,7 @@ module OneLogin
         end
 
         # 5. Conditions (NotBefore / NotOnOrAfter / AudienceRestriction) on the signed Assertion
-        now = Time.now.to_i
+        now = Time.now.to_f
         conditions = assertion.first_child("Conditions", SAML_NS)
         if conditions
           nb_str = conditions.attr("NotBefore")
@@ -1067,22 +1092,7 @@ module OneLogin
         # ruby-saml requires one bearer confirmation with SubjectConfirmationData; none at all fails too
         return fail_with("A valid SubjectConfirmation was not found on this Response") if confirmations.empty?
         begin
-          unless @matches_request_id.nil?
-            ci = 0
-            while ci < confirmations.length
-              scds = confirmations[ci].child_elements("SubjectConfirmationData", SAML_NS)
-              si = 0
-              while si < scds.length
-                scd_irt = scds[si].attr("InResponseTo")
-                if scd_irt.nil? || scd_irt != @matches_request_id
-                  return fail_with("SubjectConfirmationData InResponseTo '#{scd_irt}' does not match expected request ID '#{@matches_request_id}'")
-                end
-                si += 1
-              end
-              ci += 1
-            end
-          end
-
+          # Not every confirmation's InResponseTo: a holder-of-key one beside the matching bearer is no bearer to check.
           valid_bearer = false
           last_err = nil
           ci = 0
@@ -1145,8 +1155,17 @@ module OneLogin
         end
 
         # 7. Require AuthnStatement on the verified assertion
-        if assertion.first_child("AuthnStatement", SAML_NS).nil?
+        authn = assertion.first_child("AuthnStatement", SAML_NS)
+        if authn.nil?
           return fail_with("Missing AuthnStatement in Assertion")
+        end
+        session_noa_str = authn.attr("SessionNotOnOrAfter")
+        if session_noa_str && !session_noa_str.empty?
+          session_noa = XmlUtil.parse_iso8601_utc(session_noa_str)
+          return fail_with("Invalid SessionNotOnOrAfter timestamp") if session_noa.nil?
+          if now >= session_noa + @allowed_clock_drift
+            return fail_with("The attributes have expired, based on the SessionNotOnOrAfter of the AuthnStatement of this Response")
+          end
         end
 
         nid_node = subject.first_child("NameID", SAML_NS)
