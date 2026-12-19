@@ -4173,6 +4173,8 @@ end
     // After the concern splices, which copy items in unfolded.
     super::lock_versions::fold_lock_versions(&mut app);
     super::gem_hooks::view_component_templates(&mut app, vfs);
+    // A component's template is compiled just above, after the pass that lowers a view's `time_tag`.
+    super::time_tag::lower_time_tags(&mut app);
     // After the concern splice, which carries an `included do`'s declarations into each includer; before analysis,
     // which types the accessors and the alias's methods as the model's own.
     super::store_accessor::expand(&mut app);
