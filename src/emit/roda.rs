@@ -418,6 +418,9 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                                 ));
                             }
                         }
+                        // Left out, with the warning `relation_residue::uniqueness_gaps_for_target` gives: without its
+                        // condition the check would reject records Rails keeps.
+                        ValidationRule::Uniqueness { conditions: Some(_), .. } => {}
                         ValidationRule::Uniqueness { .. } => {
                             validate_lines.push(format!(
                                 "    validates_unique :{}{custom}",
