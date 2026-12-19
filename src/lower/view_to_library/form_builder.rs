@@ -191,6 +191,8 @@ pub(super) fn emit_form_builder_inline(
         FormBuilderMethod::DatetimeLocalField => {
             emit_datetime_local_field(positional.first().copied(), opts.as_slice(), binding, ctx)
         }
+        // Not `split_args`'s merge: the options and the html options are two Hashes, and only the second is markup.
+        FormBuilderMethod::TimeSelect => emit_time_select(args, binding, ctx),
     };
     // A collection select is a select to Rails' `field_error_proc` too.
     let wrap_kind = if kind == FormBuilderMethod::CollectionSelect { FormBuilderMethod::Select } else { kind };
@@ -2581,7 +2583,12 @@ fn emit_fields_for(
     };
     // Rails' `fields_for` builds the parent's `builder:` again: an override runs on that object, as the form's do, and a
     // partial handed the nested builder gets it.
-    if let Some(assign) = nested_builder_object(binding, &nested_param, &model_name, &record_var, body) {
+    // The options' index once, before the builder takes it: an overriding builder's own `index` reads it, as the stock
+    // read below does.
+    let (index_bind, index_value) = super::form_with::bind_builder_index(&nested_param_str, body.span.start, opts, &["index", "child_index"]);
+    out.extend(index_bind.clone());
+    let handed = index_bind.is_some().then(|| index_value.clone());
+    if let Some(assign) = nested_builder_object(binding, &nested_param, &model_name, &record_var, body, handed) {
         out.push(assign);
     }
     let mut inner = ctx.with_locals([nested_param_str.clone()]);
@@ -2609,9 +2616,7 @@ fn emit_fields_for(
     let body = if binding.overridden.contains("index") {
         body
     } else {
-        let (bind, index) = super::form_with::bind_builder_index(&nested_param_str, body.span.start, opts, &["index", "child_index"]);
-        out.extend(bind);
-        super::form_with::rewrite_form_index_reads(&body, &nested_param_str, &index)
+        super::form_with::rewrite_form_index_reads(&body, &nested_param_str, &index_value)
     };
     let mut fields = super::walk_counting(&body, &inner);
     if !nested_attributes {
@@ -2714,6 +2719,13 @@ fn emit_nested_collection_fields(
     ] });
     // Not evaluated per child: Rails reads the options Hash once, and counts a child whose `child_index:` is falsy.
     let raw = format!("rh_{param}_raw{tag}");
+    let (index_bind, index_given) = super::form_with::bind_builder_index(param, tag, opts, &["index"]);
+    let key_at = |key: &str| opts.iter().position(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key));
+    // Not `child_index:` first whatever was written: the two options run in the order the call gives them.
+    let index_first = matches!((key_at("index"), key_at("child_index")), (Some(i), Some(c)) if i < c);
+    if index_first {
+        out.extend(index_bind.clone());
+    }
     let raw_value = match opt("child_index") {
         Some(explicit) => {
             let given = format!("rh_{param}_given{tag}");
@@ -2722,8 +2734,9 @@ fn emit_nested_collection_fields(
         }
         None => bump(),
     };
-    let (index_bind, index_given) = super::form_with::bind_builder_index(param, tag, opts, &["index"]);
-    out.extend(index_bind.clone());
+    if !index_first {
+        out.extend(index_bind.clone());
+    }
     let child_index_var = format!("rh_{param}_child{tag}");
     let body = if binding.overridden.contains("index") {
         body
@@ -2746,7 +2759,7 @@ fn emit_nested_collection_fields(
     };
     loop_body.push(assign(&child_index_var, value));
     let model_name_for_object = format!("{}[{}_attributes][{CHILD_INDEX_MARK}]", binding.model_name, nested.as_str());
-    let builder_object = nested_builder_object(binding, nested_param, &model_name_for_object, &record_var, &body);
+    let builder_object = nested_builder_object(binding, nested_param, &model_name_for_object, &record_var, &body, Some(var(&child_index_var)));
     let mut fields = walk_body(&body, &inner);
     if include_id
         && !calls_hidden_id(&body, param)
@@ -2787,7 +2800,7 @@ fn emit_nested_collection_fields(
 
 /// `<param> = <builder>.new("<name>", <record>, ActionView::Base.new, { namespace: … })` for a `fields_for` whose
 /// builder must be an object: the form's overriding `builder:`, or Rails' own when the body hands it to a partial.
-fn nested_builder_object(binding: &FormBuilderBinding, param: &Symbol, model_name: &str, record_var: &Symbol, body: &Expr) -> Option<Expr> {
+fn nested_builder_object(binding: &FormBuilderBinding, param: &Symbol, model_name: &str, record_var: &Symbol, body: &Expr, index: Option<Expr>) -> Option<Expr> {
     let class = binding.builder.clone().or_else(|| {
         hands_to_render(body, param.as_str()).then(|| {
             Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("Helpers"), Symbol::from("FormBuilder")] })
@@ -2798,11 +2811,13 @@ fn nested_builder_object(binding: &FormBuilderBinding, param: &Symbol, model_nam
         lit_str(model_name.to_string()),
         Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: record_var.clone() }),
         template,
-        // Rails' `fields_for` hands the nested builder the form's `namespace:`.
+        // Rails' `fields_for` hands the nested builder the form's `namespace:`, and a has_many child its index as
+        // `child_index:` (not `index:`, which the builder adds to every field name), for a builder's own `index`.
         Expr::new(Span::synthetic(), ExprNode::Hash {
             entries: (!binding.id_prefix.is_empty())
                 .then(|| (lit_sym(Symbol::from("namespace")), lit_str(binding.id_prefix.clone())))
                 .into_iter()
+                .chain(index.map(|i| (lit_sym(Symbol::from("child_index")), i)))
                 .collect(),
             kwargs: false,
         }),
@@ -3040,6 +3055,62 @@ fn emit_datetime_local_field(
     }
     push_input_tail(&mut parts, "datetime-local", None, binding, field_str, opts);
     vec![accumulator_append_call(string_interp(parts), ctx)]
+}
+
+/// `form.time_select :starts_at, { default: { hour: 9 } }, { class: "x" }` as Rails' `Tags::TimeSelect` renders it:
+/// `ViewHelpers.time_select_html` writes the record's date as three hidden fields and its hour and minute as two
+/// selects, each carrying the html options; a nil value takes the request's time with the `default:` hour and minute.
+/// The forms it lowers are `time_select_refusal`'s.
+fn emit_time_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) -> Vec<Expr> {
+    let Some(field_sym) = field_symbol(args.first()) else {
+        return vec![accumulator_append_call(lit_str(String::new()), ctx)];
+    };
+    let field = field_sym.as_str().to_string();
+    let entries = |a: Option<&Expr>| match a.map(|a| &*a.node) {
+        Some(ExprNode::Hash { entries, .. }) => entries.clone(),
+        _ => Vec::new(),
+    };
+    let default_of = |key: &str| -> Expr {
+        let value = entries(args.get(1)).iter().find_map(|(k, v)| {
+            let ExprNode::Hash { entries, .. } = &*v.node else { return None };
+            (matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "default"))
+                .then(|| entries.iter().find_map(|(dk, dv)| {
+                    matches!(&*dk.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key)
+                        .then(|| crate::lower::view::time_select_default_value(dv))
+                        .flatten()
+                }))
+                .flatten()
+        });
+        match value {
+            Some(n) => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: n } }),
+            None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+        }
+    };
+    let mut attrs = Vec::new();
+    append_attr_parts(&mut attrs, &entries(args.get(2)));
+    let attrs = if attrs.is_empty() { lit_str(String::new()) } else { string_interp(attrs) };
+    // Rails' `build_hidden` merges `@html_options.slice(:disabled)`: a disabled select's date is disabled too.
+    let disabled = entries(args.get(2)).iter().any(|(k, v)| {
+        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "disabled")
+            && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: true } })
+    });
+    let hidden_attrs = lit_str(if disabled { " disabled=\"disabled\"".to_string() } else { String::new() });
+    let name = format!("{}[{field}", binding.model_name);
+    let id = super::field_id(&binding.id_prefix, &binding.model_name, &field);
+    let now = send(
+        Some(send(Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Time")] })), "current", Vec::new(), None, false)),
+        "strftime",
+        vec![lit_str("%Y-%m-%d %H:%M:%S".to_string())],
+        None,
+        true,
+    );
+    // As its text: a nil reads "", which the helper takes as no value.
+    let value = send(Some(field_value_read(binding, field_sym.clone(), ctx)), "to_s", vec![], None, false);
+    let call = view_helpers_call(
+        "time_select_html",
+        vec![lit_str(name), lit_str(id), value, now, default_of("hour"), default_of("minute"), attrs, hidden_attrs],
+    );
+    vec![accumulator_append_call(call, ctx)]
 }
 
 /// `<expr>.to_s` — the coercion the escape helpers expect.

@@ -1434,6 +1434,10 @@ pub struct AssocRegistry {
     /// `is_unseedable(None, _)` asks. Built with `has_many_by_name`,
     /// once every declaration is final.
     unseedable_names: crate::det::HashSet<Symbol>,
+    /// Subset of `unseedable_names` whose scope also affects `build`/`create`
+    /// (`!scope_is_build_neutral`): ordering scopes (`-> { order(...) }`) are
+    /// excluded here so `<assoc>.create!` / `.build` still lower cleanly.
+    build_unseedable_names: crate::det::HashSet<Symbol>,
     /// model -> its REAL table name, straight off the ingested `Model`.
     ///
     /// Not `pluralize_snake(class_name)`, which is a second copy of a
@@ -1472,6 +1476,11 @@ pub struct AssocRegistry {
     /// Declining leaves the pre-existing NoMethodError-on-Array, which is
     /// loud and locatable. Wrong rows are neither.
     has_many_unseedable: crate::det::HashSet<(ClassId, Symbol)>,
+    /// `(model, has_many name)` pairs whose scope is not neutral for
+    /// `build`/`create`/`create!` (`!scope_is_build_neutral`). Ordering-only
+    /// scopes (`-> { order(number: :desc) }`) are unseedable for queries,
+    /// yet neutral for constructing new associated rows.
+    has_many_build_unseedable: crate::det::HashSet<(ClassId, Symbol)>,
     /// `(model, has_many name)` -> the OWNER column the foreign key
     /// matches, for every has_many declaring `primary_key:` (absent
     /// means `id`). The seed's `where(fk => owner.<key>)` and the
@@ -1712,6 +1721,12 @@ impl AssocRegistry {
             None => self.unseedable_names.contains(assoc),
         }
     }
+    fn is_build_unseedable(&self, owner: Option<&ClassId>, assoc: &Symbol) -> bool {
+        match owner {
+            Some(m) => self.has_many_build_unseedable.contains(&(m.clone(), assoc.clone())),
+            None => self.build_unseedable_names.contains(assoc),
+        }
+    }
     /// The owner column `model.<assoc>`'s foreign key matches
     /// (`primary_key:`), `id` when undeclared.
     fn has_many_owner_key(&self, model: Option<&ClassId>, assoc: &Symbol) -> Symbol {
@@ -1876,6 +1891,8 @@ impl AssocRegistry {
             unseedable_names: _,
             tables: _,
             has_many_unseedable,
+            has_many_build_unseedable,
+            build_unseedable_names: _,
             has_many_owner_key,
             assoc_extension,
             has_many_inverse,
@@ -1896,6 +1913,7 @@ impl AssocRegistry {
         aliased_join_tails.remove(&key);
         has_many_fk.remove(&key);
         has_many_unseedable.remove(&key);
+        has_many_build_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
         has_many_held.remove(&key);
         through_built.remove(&key);
@@ -2244,6 +2262,12 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     if scope.as_ref().is_some_and(|s| !scope_is_row_preserving(s)) {
                         reg.has_many_unseedable.insert((m.name.clone(), name.clone()));
                     }
+                    if scope
+                        .as_ref()
+                        .is_some_and(|s| !scope_is_build_neutral(s, &Symbol::from("create")))
+                    {
+                        reg.has_many_build_unseedable.insert((m.name.clone(), name.clone()));
+                    }
                     if let Some(interface) = as_interface {
                         // Rails stores the base class: an STI subclass's rows name its table's root model
                         let mut base = m;
@@ -2393,6 +2417,14 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
         .map(|(_, name)| name.clone())
         .collect();
     reg.unseedable_names = unseedable_names;
+    let build_unseedable_names: crate::det::HashSet<Symbol> = reg
+        .has_many_build_unseedable
+        .iter()
+        .chain(reg.has_many_owner_key.keys())
+        .chain(reg.has_many_poly.keys())
+        .map(|(_, name)| name.clone())
+        .collect();
+    reg.build_unseedable_names = build_unseedable_names;
     reg
 }
 
@@ -2986,6 +3018,12 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                             | "find_or_initialize_by"
                             | "create_or_find_by"
                             | "create_or_find_by!"
+                            // Array answers none of these either: `review_destinations.exists?`
+                            // inside a callback with no other scope chain was left on the
+                            // reader's Array and raised NoMethodError.
+                            | "exists?"
+                            | "pluck"
+                            | "ids"
                     )
             {
                 if let ExprNode::Send { method: aname, args: aargs, block: None, .. } = &*r.node {
@@ -3983,6 +4021,16 @@ fn assoc_owner_seed(
     owner: &Expr,
     span: crate::span::Span,
 ) -> Option<(ClassId, Symbol, Expr)> {
+    assoc_owner_seed_for(ctx, aname, owner, span, false)
+}
+
+fn assoc_owner_seed_for(
+    ctx: &Ctx,
+    aname: &Symbol,
+    owner: &Expr,
+    span: crate::span::Span,
+    for_constructor: bool,
+) -> Option<(ClassId, Symbol, Expr)> {
     // Resolution is `assoc_read_target`'s three rungs — the owner's
     // stamped type (which disambiguates an assoc name declared on
     // several models, and alone decides for a model), then the owner's
@@ -3994,7 +4042,13 @@ fn assoc_owner_seed(
     // ask about that exact declaration; the by-NAME rung has no owner
     // and is checked against every declarer.
     assoc_read_target(owner, aname, ctx.assocs)
-        .filter(|(owner_model, _, _)| !ctx.assocs.is_unseedable(owner_model.as_ref(), aname))
+        .filter(|(owner_model, _, _)| {
+            if for_constructor {
+                !ctx.assocs.is_build_unseedable(owner_model.as_ref(), aname)
+            } else {
+                !ctx.assocs.is_unseedable(owner_model.as_ref(), aname)
+            }
+        })
         .map(|(owner_model, target, fk)| {
             let owner_id = syn(
                 span,
@@ -5186,8 +5240,48 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
             let ExprNode::If { mut cond, mut then_branch, mut else_branch } = node else { unreachable!() };
             rewrite(&mut cond, ctx, locals);
-            let t = rewrite(&mut then_branch, ctx, locals);
-            let e = rewrite(&mut else_branch, ctx, locals);
+            let mut t = rewrite(&mut then_branch, ctx, locals);
+            let mut e = rewrite(&mut else_branch, ctx, locals);
+            // When one branch already returns a Relation of `model` and the other
+            // is a seedable `has_many` read of the same `model` (e.g.
+            // `source = board ? board.cards : Card.accessible_to(email)`), seed
+            // the association branch to a Relation too so chained queries on the
+            // result do not land on an Array.
+            let seed_matching_branch = |branch: &mut Expr, expected: &ClassId, locals: &mut Locals| -> Option<ClassId> {
+                let candidate = self_qualified_assoc_read(branch.clone(), ctx);
+                if seedable_assoc_read(ctx, &candidate, candidate.span).as_ref() != Some(expected) {
+                    return None;
+                }
+                let span = branch.span;
+                let ty = branch.ty.clone();
+                let mut wrapped = syn(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(candidate),
+                        method: Symbol::from("all"),
+                        args: vec![],
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                wrapped.ty = ty;
+                let seeded = rewrite(&mut wrapped, ctx, locals);
+                if seeded.as_ref() == Some(expected) {
+                    *branch = wrapped;
+                    seeded
+                } else {
+                    None
+                }
+            };
+            match (&t, &e) {
+                (None, Some(model)) => {
+                    t = seed_matching_branch(&mut then_branch, model, locals);
+                }
+                (Some(model), None) => {
+                    e = seed_matching_branch(&mut else_branch, model, locals);
+                }
+                _ => {}
+            }
             *expr.node = ExprNode::If { cond, then_branch, else_branch };
             match (t, e) {
                 (Some(a), Some(b)) if a == b => Some(a),
@@ -5699,10 +5793,16 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     return None;
                 }
                 if aargs.is_empty() {
+                    let is_constructor = matches!(method.as_str(), "build" | "new" | "create" | "create!");
                     // (target, fk, owner-id expression)
                     let resolved: Option<(ClassId, Symbol, Expr)> = match &*ir.node {
                         ExprNode::SelfRef => ctx.instance_self.clone().and_then(|self_model| {
-                            if ctx.assocs.is_unseedable(Some(&self_model), aname) {
+                            let blocked = if is_constructor {
+                                ctx.assocs.is_build_unseedable(Some(&self_model), aname)
+                            } else {
+                                ctx.assocs.is_unseedable(Some(&self_model), aname)
+                            };
+                            if blocked {
                                 return None;
                             }
                             ctx.assocs.has_many_fk(&self_model, aname).cloned().map(
@@ -5719,10 +5819,10 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         // `Current.user.memberships` that every
                         // room-scoped controller opens with.
                         ExprNode::Ivar { .. } | ExprNode::Var { .. } => {
-                            assoc_owner_seed(ctx, aname, ir, span)
+                            assoc_owner_seed_for(ctx, aname, ir, span, is_constructor)
                         }
                         ExprNode::Send { .. } if owner_reads_once(ir) => {
-                            assoc_owner_seed(ctx, aname, ir, span)
+                            assoc_owner_seed_for(ctx, aname, ir, span, is_constructor)
                         }
                         // Any other owner EXPRESSION, for a constructor
                         // only: `Room.find(id).messages.create!(…)`.
@@ -5735,7 +5835,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         // instance of Array, found by once-campfire-rust's
                         // model scenario (scripts/campfire-db-differential).
                         _ if matches!(method.as_str(), "build" | "create" | "create!") => {
-                            assoc_owner_seed(ctx, aname, ir, span)
+                            assoc_owner_seed_for(ctx, aname, ir, span, true)
                         }
                         // The same for `<<` onto a has_many the owner holds,
                         // and for its `update(attrs)`: each keeps the owner as
