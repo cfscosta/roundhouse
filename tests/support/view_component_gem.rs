@@ -131,9 +131,9 @@ pub fn app() -> Option<emit_and_run::Overlay> {
 /// What the gem still does that no tree answers, none of which these renders reach: its previews (a development-only
 /// page of the engine) and test helpers, the engine's Railtie and `Rails::Engine`, the runtime template compiler this
 /// tree replaces (`ActionView::Template`, its `class_eval`s), translations (`I18n` internals, keyword splats through
-/// `super`), collections (`ActionView::PartialIteration`), and method_source's computed requires.
+/// `super`), and method_source's computed requires.
 #[allow(dead_code)]
-pub const KNOWN_GAPS: [&str; 11] = [
+pub const KNOWN_GAPS: [&str; 10] = [
     "@render_args has no known type",
     "@example_name has no known type",
     "@preview has no known type",
@@ -143,7 +143,6 @@ pub const KNOWN_GAPS: [&str; 11] = [
     "railtie middleware not supported (all targets)",
     "constant not supported (all targets): Rails::Engine",
     "constant not supported (all targets): I18n::RESERVED_KEYS",
-    "constant not supported (all targets): ActionView::PartialIteration",
     "file_statement_unsupported not supported (ruby)",
 ];
 
