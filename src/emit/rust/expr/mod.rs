@@ -1105,10 +1105,13 @@ fn emit_expr_inner(e: &Expr) -> String {
                         };
                         // A `serde_json::Value` an `is_a?(Array)` narrowed, as the Hash case above routes through
                         // `.as_object()`: the Value itself has no `.iter_mut()`.
+                        // Not a param declared `Untyped`: its narrowed read already answers `.as_array().unwrap()`.
                         let narrowed_value = matches!(
                             &*r.node,
                             ExprNode::Var { name, .. }
-                                if var_decl_ty(name.as_str()).is_some_and(|t| super::ty::rust_value_shaped(&t))
+                                if var_decl_ty(name.as_str()).is_some_and(|t| {
+                                    super::ty::rust_value_shaped(&t) && !matches!(t, crate::ty::Ty::Untyped)
+                                })
                         );
                         if narrowed_value {
                             return format!("{recv_s}.as_array().unwrap().clone().into_iter().for_each({closure})");
