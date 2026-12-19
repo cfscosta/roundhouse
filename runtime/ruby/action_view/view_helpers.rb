@@ -1562,12 +1562,17 @@ module ActionView
     def self.stream_name_text(stream)
       parts = []
       if stream.is_a?(Array)
-        stream.each { |part| parts << part.to_s }
+        stream.each { |part| parts << stream_part_text(part) }
       else
-        # Not interpolated: Rust writes an interpolated Value with its JSON quotes.
-        parts << stream.to_s
+        # Not `stream.to_s` or an interpolation here: the branch narrows `stream` to a String while the strict targets
+        # still hold it untyped, so Go and Swift passed it on unconverted and Rust wrote its JSON quotes.
+        parts << stream_part_text(stream)
       end
       parts.join(":")
+    end
+
+    def self.stream_part_text(part)
+      part.to_s
     end
   
     # ── form_with primitives ─────────────────────────────────────────

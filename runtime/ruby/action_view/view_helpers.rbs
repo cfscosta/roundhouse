@@ -245,6 +245,7 @@ module ActionView
     def self.turbo_stream_from: (String | Array[untyped] stream, String channel) -> String
     def self.signed_stream_name: (String | Array[untyped] stream) -> String
     def self.stream_name_text: (String | Array[untyped] stream) -> String
+    def self.stream_part_text: (untyped part) -> String
   
     # ── form_with primitives ───────────────────────────────────────
     # Small typed-scalar helpers callable from macro-inlined form_with
