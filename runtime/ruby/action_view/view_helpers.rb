@@ -448,12 +448,9 @@ module ActionView
     end
 
     def self.button_to_params_opt(opts)
-      raw_params = opts.fetch(:params, nil)
-      if raw_params.is_a?(Hash)
-        button_to_params(raw_params)
-      else
-        ""
-      end
+      # Not `opts.fetch(:params, nil)`: Rust reads that as an Option the untyped parameter does not take.
+      return "" unless opts.key?(:params)
+      button_to_params(opts[:params])
     end
 
     # The SECOND url encoding. `URL_ESCAPES` above is `CGI.escape` —
@@ -1575,50 +1572,28 @@ module ActionView
     # The token input of a form that posts to `action` with `method` (its override, `delete` for a `method: :delete`
     # button): that form's own token, as Rails' `token_tag(nil, form_options:)` writes it.
     # `button_to url, params: { … }`'s hidden inputs, after the button
-    # and the token: Rails' `to_form_params`, which names a nested Hash's
-    # keys `outer[inner]` and an Array's elements `name[]`, writes each
-    # value's `to_param`, omits a nil value's attribute, and sorts the
-    # pairs by name. A nil `params:` writes nothing. Three levels (a Hash
-    # or Array value, and an Array inside that Hash), the forms written in
-    # the corpus; a deeper value is written as its string.
+    # and the token. Flat and in insertion order, as `to_query` is: a
+    # nested Hash or Array value is written as its string. Rails'
+    # `to_form_params` grammar (`outer[inner]`, `name[]`, each value's
+    # `to_param`) and its sort by name are the ruby family's
+    # (runtime/spinel/hash_to_query.rb reopens this), since a poly walk
+    # over untyped values and an `Array#sort` are not shapes every
+    # strict target's emit answers. A nil `params:` writes nothing.
     def self.button_to_params(params)
-      # Each input behind its name and its position, NUL-separated, so
-      # sorting the strings sorts by name and keeps an Array's elements in
-      # their order (a Range, a `sort_by` block and a `while` are not every
-      # target's).
-      entries = [""].drop(1)
-      return "" if params.nil?
-      params.each do |key, value|
-        if value.is_a?(Hash)
-          value.each do |inner_key, inner|
-            if inner.is_a?(Array)
-              inner.each do |element|
-                entries << button_to_param_entry("#{key}[#{inner_key}][]", entries.length, element)
-              end
-            else
-              entries << button_to_param_entry("#{key}[#{inner_key}]", entries.length, inner)
-            end
-          end
-        elsif value.is_a?(Array)
-          value.each do |inner|
-            entries << button_to_param_entry("#{key}[]", entries.length, inner)
-          end
-        else
-          entries << button_to_param_entry(key.to_s, entries.length, value)
+      # Not a Hash parameter, nor an early return: an option's value reaches here untyped, and the strict targets
+      # narrow it to a Hash only inside the test's own branch (as `radio_button_tag_build`'s options).
+      inputs = []
+      if params.is_a?(Hash)
+        params.each do |key, value|
+          inputs << "#{button_to_param_input(key.to_s, value)}"
         end
       end
-      entries.sort.map { |entry| entry.split("\u0000", 3).last.to_s }.join
+      inputs.join
     end
 
-    # Shared scalar rendering for strict targets (TypeScript, Go, Rust, …) that
-    # do not include the ruby-family ActiveSupport extensions; `runtime/spinel/hash_to_query.rb`
-    # reopens this on CRuby/JRuby/Spinel to dispatch `to_param`.
-    def self.button_to_param_entry(name, position, value)
+    def self.button_to_param_input(name, value)
       value_attr = value.nil? ? "" : %( value="#{button_to_attr_escape(value.to_s)}")
-      # A NUL in the name would split the sort prefix early; the prefix
-      # drops it (the attribute keeps it, escaped). `split`/`join`, not
-      # `delete`, which not every target maps.
-      "#{name.split("\u0000").join}\u0000#{position.to_s.rjust(9, "0")}\u0000<input type=\"hidden\" name=\"#{button_to_attr_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
+      "<input type=\"hidden\" name=\"#{button_to_attr_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
     end
 
     def self.csrf_token_hidden_input_for(action, method)
@@ -1836,15 +1811,21 @@ module ActionView
     # Rust, TS, Go, Crystal, Python, Elixir, C#, Kotlin, Swift). Ruby-family
     # boots reopen `radio_button_tag` (with `*args`) and `radio_button_tag_build`
     # (for mixed String/Symbol option key normalization) in `view_helpers_ext.rb`.
+    def self.untyped_attrs
+      {}
+    end
+
     def self.radio_button_tag_build(name, value, is_checked, opts)
-      attrs = {}
+      # Not `{}`: its first write types the values String on some strict targets, which then refuse an option's value.
+      attrs = untyped_attrs
       attrs[:type] = "radio"
       attrs[:name] = name unless name.nil?
       attrs[:id] = "#{sanitize_to_id(name.to_s)}_#{sanitize_to_id(value.to_s)}"
       attrs[:value] = value unless value.nil?
       if opts.is_a?(Hash)
         opts.each do |k, v|
-          attrs[k] = v
+          # Not `attrs[k]`: a narrowed option Hash's key is untyped on strict targets.
+          attrs[k.to_s.to_sym] = v
         end
       end
       attrs[:checked] = "checked" if is_checked
