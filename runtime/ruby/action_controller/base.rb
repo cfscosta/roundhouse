@@ -1278,8 +1278,9 @@ module ActionController
     # Rails' `mark_for_same_origin_verification!`, which the forgery check runs
     # whether or not forgery protection is on: a GET is checked for a
     # cross-origin JavaScript response after it renders.
+    # Not marked here: strict targets make no same-origin check, and a write here makes Elixir rebind the controller to this nil.
     def mark_for_same_origin_verification!
-      @marked_for_same_origin_verification = @request_method.to_s == "GET"
+      nil
     end
 
     # Rails' `verify_same_origin_request`, the after callback

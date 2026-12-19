@@ -1908,16 +1908,14 @@ module ActionView
       "'" => "\\'",
       "`" => "\\`",
       "$" => "\\$",
-      "\u2028" => "&#x2028;",
-      "\u2029" => "&#x2029;",
     }.freeze
 
-    # Not `\u2028` escapes: Go's and Crystal's regexps refuse them, and the characters themselves read the same everywhere.
-    JS_ESCAPE_PATTERN = /(\\|<\/|\r\n| | |[\n\r"']|[`]|[$])/.freeze
+    # Not in the pattern: emitters spell U+2028 in a regexp as escapes Go, Crystal and Python refuse, so the two are replaced as Strings.
+    JS_ESCAPE_PATTERN = /(\\|<\/|\r\n|[\n\r"']|[`]|[$])/.freeze
 
     def self.escape_javascript(text)
       return "" if text.nil?
-      text.gsub(JS_ESCAPE_PATTERN, JS_ESCAPES)
+      text.gsub(JS_ESCAPE_PATTERN, JS_ESCAPES).gsub("\u2028", "&#x2028;").gsub("\u2029", "&#x2029;")
     end
 
     # ` value="…"` for a `form.datetime_local_field` on a datetime or

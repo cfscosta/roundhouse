@@ -332,7 +332,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
             let helper_markup = is_helper_markup(content);
             let raw_value = match &*content.node {
                 ExprNode::Send { recv: None, method, args, block: None, .. }
-                    if matches!(method.as_str(), "raw" | "h" | "html_escape") && args.len() == 1 && !ctx.is_local(method.as_str()) =>
+                    if method.as_str() == "raw" && args.len() == 1 && !ctx.is_local("raw") =>
                 {
                     Some(args[0].clone())
                 }
@@ -365,7 +365,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                     // a helper's markup as the bare content takes it).
                     let safe_arg = escaped_value.and_then(|v| match &*v.node {
                         ExprNode::Send { recv: None, method, args, block: None, .. }
-                            if matches!(method.as_str(), "raw" | "h" | "html_escape") && args.len() == 1 && !ctx.is_local(method.as_str()) =>
+                            if method.as_str() == "raw" && args.len() == 1 && !ctx.is_local("raw") =>
                         {
                             Some(args[0].clone())
                         }
