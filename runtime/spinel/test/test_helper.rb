@@ -1066,7 +1066,9 @@ class ActionResponse
     @location = location
     @flash    = flash
     @cookies  = cookies
-    @content_type = content_type
+    # Not the rendered type alone: a `headers["Content-Type"]` the action set is what the dispatcher sends, as in Rails.
+    set = headers.find { |k, _| k.to_s.downcase == "content-type" }
+    @content_type = set.nil? || set[1].nil? ? content_type : set[1].to_s
     @cache_control_max_age = cache_control_max_age
     @cache_control_public = cache_control_public
     # The full typed store, when the caller has one — `cache_control`
@@ -1099,8 +1101,8 @@ class ActionResponse
 
   def headers
     out = {}
-    @extra_headers.each { |k, v| out[k.to_s.downcase] = v }
     out["content-type"] = @content_type
+    @extra_headers.each { |k, v| out[k.to_s.downcase] = v unless k.to_s.downcase == "content-type" }
     out["location"] = @location unless @location.nil?
     out
   end

@@ -1283,20 +1283,12 @@ module ActionController
     end
 
     # Rails' `verify_same_origin_request`, the after callback
-    # `protect_from_forgery` appends: a GET the forgery check marked that
-    # answers JavaScript to a request that is no XMLHttpRequest raises, so
-    # another site's `<script src>` cannot read it.
+    # `protect_from_forgery` appends. Nothing here: a strict target has no
+    # request to tell an XMLHttpRequest from another site's `<script>`, and
+    # reports the `format.js` arms that would answer JavaScript; the Ruby
+    # family's `request_forgery_protection.rb` makes the check.
     def verify_same_origin_request
-      return nil unless @marked_for_same_origin_verification
-      media = @content_type.to_s
-      return nil unless media.start_with?("text/javascript") || media.start_with?("application/javascript")
-      return nil if same_origin_xhr?
-      raise ActionController::InvalidCrossOriginRequest
-    end
-
-    # Whether the request is an XMLHttpRequest; the Ruby family, which has the request, answers it.
-    def same_origin_xhr?
-      false
+      nil
     end
 
     def verified_request?

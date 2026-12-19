@@ -2832,7 +2832,10 @@ fn build_filter_preamble(
         let mut check = default_forgery_protection();
         check.kind = FilterKind::After;
         check.target = Symbol::from("verify_same_origin_request");
-        wraps.after.insert(0, PreambleStmt::Call { filter: check, halt_check: false });
+        // A `skip_after_action :verify_same_origin_request` the app writes narrows it as it does any after callback.
+        if let Some(check) = narrow(&check) {
+            wraps.after.insert(0, PreambleStmt::Call { filter: check, halt_check: false });
+        }
     }
     (preamble, wraps)
 }
@@ -3503,6 +3506,10 @@ fn insert_baseline_controller_methods(info: &mut crate::analyze::ClassInfo) {
     // trips on TyVar). Lives on the shared Base; return is Nil.
     info.instance_methods
         .entry(Symbol::from("verify_authenticity_token"))
+        .or_insert_with(|| fn_sig(vec![], Ty::Nil));
+    // The after callback the same macro appends (`verify_same_origin_request`), a bare send on Self too.
+    info.instance_methods
+        .entry(Symbol::from("verify_same_origin_request"))
         .or_insert_with(|| fn_sig(vec![], Ty::Nil));
     for handler in ["verify_authenticity_token_or_null_session", "verify_authenticity_token_or_reset_session"] {
         info.instance_methods.entry(Symbol::from(handler)).or_insert_with(|| fn_sig(vec![], Ty::Nil));

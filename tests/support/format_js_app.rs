@@ -2,8 +2,9 @@
 //! GET no XMLHttpRequest asked for (Rails' `verify_same_origin_request`, which `protect_from_forgery` appends). The
 //! expected answers are Rails 8.1.4's for the same controller and template under `load_defaults 8.1`: an XHR GET and an
 //! `Accept: text/javascript` XHR answer the template, `j` escaping for the script and `<%= %>` escaping that again
-//! (`alert("a \&quot;q\&quot; t")`); a plain GET of the same URL answers 422. Shared by `emit_and_run::format_js`
-//! (ruby) and the Spinel lane.
+//! (`alert("a \&quot;q\&quot; t")`); a plain GET of the same URL answers 422. A `render plain:` in a js arm
+//! and a `headers["Content-Type"]` of JavaScript are refused the same way; `skip_after_action :verify_same_origin_request`
+//! lifts the check. Shared by `emit_and_run::format_js` (ruby) and the Spinel lane.
 
 use super::emit_and_run;
 
@@ -15,6 +16,19 @@ pub fn app() -> emit_and_run::Overlay {
             "  def show\n    respond_to do |format|\n      format.html\n      format.js\n    end\n  end\n",
         )
         .write("app/views/articles/show.js.erb", "alert(\"<%= j @article.title %>\");\n")
+        .edit(
+            "config/routes.rb",
+            "  root \"articles#index\"\n",
+            "  root \"articles#index\"\n  get \"/scripts/arm\" => \"scripts#arm\"\n  get \"/scripts/header\" => \"scripts#header\"\n  get \"/open_scripts/arm\" => \"open_scripts#arm\"\n",
+        )
+        .write(
+            "app/controllers/scripts_controller.rb",
+            "class ScriptsController < ApplicationController\n  def arm\n    respond_to { |format| format.js { render plain: \"alert(1)\" } }\n  end\n\n  def header\n    headers[\"Content-Type\"] = \"text/javascript\"\n    render plain: \"x\"\n  end\nend\n",
+        )
+        .write(
+            "app/controllers/open_scripts_controller.rb",
+            "class OpenScriptsController < ScriptsController\n  skip_after_action :verify_same_origin_request\nend\n",
+        )
         .write(TEST, TEST_BODY)
 }
 
@@ -44,6 +58,29 @@ class FormatJsControllerTest < ActionDispatch::IntegrationTest
   test "a GET no XMLHttpRequest asked for is refused after it renders" do
     get article_url(@article, format: :js)
     assert_response 422
+  end
+
+  test "render plain in a js arm answers text/javascript, and only to an XHR" do
+    get "/scripts/arm", headers: { "Accept" => "text/javascript" }, xhr: true
+    assert_response :success
+    assert_equal "text/javascript; charset=utf-8", response.content_type
+    assert_equal "alert(1)", response.body
+    get "/scripts/arm", headers: { "Accept" => "text/javascript" }
+    assert_response 422
+  end
+
+  test "a Content-Type header the action sets is what the check reads" do
+    get "/scripts/header"
+    assert_response 422
+    get "/scripts/header", xhr: true
+    assert_response :success
+    assert_equal "text/javascript", response.content_type
+  end
+
+  test "skip_after_action lifts the check" do
+    get "/open_scripts/arm", headers: { "Accept" => "text/javascript" }
+    assert_response :success
+    assert_equal "alert(1)", response.body
   end
 
   test "the html arm still answers html" do

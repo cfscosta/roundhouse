@@ -8,9 +8,25 @@
 # Required from BOTH ruby-family boots, after the controller runtime.
 module ActionController
   class Base
-    def same_origin_xhr?
+    # Not the controller's own verb: the production dispatcher parks the Request and leaves `@request_method` unset.
+    def mark_for_same_origin_verification!
       req = ActionController::Current.request
-      !req.nil? && req.xhr?
+      verb = req.nil? ? @request_method.to_s : req.request_method.to_s
+      @marked_for_same_origin_verification = verb == "GET"
+    end
+
+    # Rails' `verify_same_origin_request`: a GET the forgery check marked
+    # that answers JavaScript to a request no XMLHttpRequest made raises,
+    # so another site's `<script src>` cannot read it.
+    def verify_same_origin_request
+      return nil unless @marked_for_same_origin_verification
+      # Not the content type alone: a `headers["Content-Type"]` the action set is what the response sends.
+      set = @_headers["Content-Type"]
+      media = set.nil? ? @_content_type.to_s : set.to_s
+      return nil unless media.start_with?("text/javascript") || media.start_with?("application/javascript")
+      req = ActionController::Current.request
+      return nil if !req.nil? && req.xhr?
+      raise ActionController::InvalidCrossOriginRequest
     end
 
     def verified_request?

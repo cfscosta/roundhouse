@@ -1521,8 +1521,8 @@ fn mark_render_format(body: &Expr, fmt: &str) -> Expr {
                     block: block.clone(),
                     parenthesized: *parenthesized,
                 }
-            } else if plain_untyped && matches!(fmt, "json" | "turbo_stream") {
-                let mime = format!("{}; charset=utf-8", mime_for_format(fmt));
+            } else if plain_untyped && matches!(fmt, "json" | "turbo_stream" | "js") {
+                let mime = if fmt == "js" { mime_for_format(fmt).to_string() } else { format!("{}; charset=utf-8", mime_for_format(fmt)) };
                 ExprNode::Send {
                     recv: None,
                     method: method.clone(),
