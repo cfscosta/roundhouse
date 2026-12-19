@@ -1648,9 +1648,6 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // Spinel, `require "onelogin/ruby-saml"` (the real gem) on the Ruby family.
     {
         let saml_settings = Ty::Class { id: ClassId(Symbol::from("OneLogin::RubySaml::Settings")), args: vec![].into() };
-        let saml_authreq = Ty::Class { id: ClassId(Symbol::from("OneLogin::RubySaml::Authrequest")), args: vec![].into() };
-        let saml_meta = Ty::Class { id: ClassId(Symbol::from("OneLogin::RubySaml::Metadata")), args: vec![].into() };
-        let saml_resp = Ty::Class { id: ClassId(Symbol::from("OneLogin::RubySaml::Response")), args: vec![].into() };
         let saml_str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
 
         register_stdlib_class(classes, "OneLogin", &[], &[]);
@@ -1662,7 +1659,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             Some(ClassId(Symbol::from("StandardError")));
 
         register_stdlib_class(classes, "OneLogin::RubySaml::Settings", &[
-            ("new", saml_settings.clone()),
+            ("new", Ty::SelfInstance),
         ], &[
             ("idp_sso_service_url", saml_str_or_nil.clone()),
             ("idp_sso_service_url=", Ty::Str),
@@ -1672,6 +1669,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("idp_cert_multi=", Ty::Untyped),
             ("idp_cert_fingerprint", saml_str_or_nil.clone()),
             ("idp_cert_fingerprint=", Ty::Str),
+            ("idp_cert_fingerprint_algorithm", Ty::Untyped),
+            ("idp_cert_fingerprint_algorithm=", Ty::Untyped),
             ("sp_entity_id", saml_str_or_nil.clone()),
             ("sp_entity_id=", Ty::Str),
             ("issuer", saml_str_or_nil.clone()),
@@ -1686,7 +1685,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("soft=", Ty::Bool),
         ]);
         register_stdlib_class(classes, "OneLogin::RubySaml::Authrequest", &[
-            ("new", saml_authreq),
+            ("new", Ty::SelfInstance),
         ], &[
             ("create", Ty::Str),
             ("uuid", Ty::Str),
@@ -1694,7 +1693,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("request_id", Ty::Str),
         ]);
         register_stdlib_class(classes, "OneLogin::RubySaml::Metadata", &[
-            ("new", saml_meta),
+            ("new", Ty::SelfInstance),
         ], &[
             ("generate", Ty::Str),
         ]);
@@ -1709,7 +1708,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("all", Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(saml_str_or_nil.clone()) }) }),
         ]);
         register_stdlib_class(classes, "OneLogin::RubySaml::Response", &[
-            ("new", saml_resp),
+            ("new", Ty::SelfInstance),
         ], &[
             ("is_valid?", Ty::Bool),
             ("errors", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
@@ -1950,13 +1949,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     ]);
     register_stdlib_class(classes, "OpenSSL::PKey", &[("read", Ty::Untyped), ("new_raw_private_key", class("OpenSSL::PKey::PKey"))], &[]);
     register_stdlib_class(classes, "OpenSSL::PKey::PKey", &[], &[("sign", Ty::Str), ("verify", Ty::Bool)]);
-    register_stdlib_class(classes, "OpenSSL::PKey::RSA", &[("new", class("OpenSSL::PKey::RSA"))], &[
+    register_stdlib_class(classes, "OpenSSL::PKey::RSA", &[("new", Ty::SelfInstance)], &[
         ("sign", Ty::Str), ("verify", Ty::Bool), ("public_key", class("OpenSSL::PKey::RSA")),
         ("private?", Ty::Bool), ("public?", Ty::Bool), ("to_der", Ty::Str), ("to_pem", Ty::Str),
     ]);
     classes.get_mut(&ClassId(Symbol::from("OpenSSL::PKey::RSA"))).unwrap().parent =
         Some(ClassId(Symbol::from("OpenSSL::PKey::PKey")));
-    register_stdlib_class(classes, "OpenSSL::X509::Certificate", &[("new", class("OpenSSL::X509::Certificate"))], &[
+    register_stdlib_class(classes, "OpenSSL::X509::Certificate", &[("new", Ty::SelfInstance)], &[
         ("public_key", class("OpenSSL::PKey::PKey")), ("to_der", Ty::Str), ("to_pem", Ty::Str),
     ]);
     register_stdlib_class(classes, "OpenSSL::PKey::EC", &[("generate", Ty::Untyped)], &[
