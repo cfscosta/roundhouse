@@ -448,9 +448,11 @@ module ActionView
     end
 
     def self.button_to_params_opt(opts)
-      # Not `opts.fetch(:params, nil)`: Rust reads that as an Option the untyped parameter does not take.
-      return "" unless opts.key?(:params)
-      button_to_params(opts[:params])
+      # Not `opts.fetch(:params, nil)`: Rust reads that as an Option the untyped parameter does not take. Not `opts[...]`:
+      # Crystal refuses a NamedTuple key it lacks; `to_h` makes it a Hash, as `link_to` reads its options.
+      given = opts.to_h
+      return "" unless given.key?(:params)
+      button_to_params(given[:params])
     end
 
     # The SECOND url encoding. `URL_ESCAPES` above is `CGI.escape` —
