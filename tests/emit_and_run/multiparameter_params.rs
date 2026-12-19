@@ -5,7 +5,8 @@
 //! The expected values are Rails 8.2.0.alpha's on Ruby 4.0.5 for the
 //! same requests. A shape or attribute whose Rails value is not
 //! reproduced is refused (a RuntimeError naming the gap) before the record
-//! changes.
+//! changes. A date, time or datetime attribute builds its value from the
+//! parts, as Rails 8.1.4 does.
 
 use super::emit_and_run;
 
@@ -14,12 +15,12 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "db/schema.rb",
             "    t.string \"title\"\n",
-            "    t.string \"title\"\n    t.date \"published_on\"\n",
+            "    t.string \"title\"\n    t.date \"published_on\"\n    t.time \"starts_at\"\n    t.datetime \"shown_at\"\n",
         )
         .edit(
             "app/controllers/articles_controller.rb",
             "params.expect(article: [ :title, :body ])",
-            "params.expect(article: [ :title, :body, :published_on ])",
+            "params.expect(article: [ :title, :body, :published_on, :starts_at, :shown_at ])",
         )
 }
 
@@ -54,12 +55,38 @@ class MultiparameterControllerTest < ActionDispatch::IntegrationTest
     assert_equal "Rails is a web application framework running on the Ruby programming language.", article.reload.body
   end
 
-  test "a date attribute's parts are refused, not stored as text" do
+  test "a date, time and datetime attribute's parts build the value Rails builds" do
+    article = articles(:one)
+    patch article_url(article), params: { article: {
+      "published_on(1i)" => "2026", "published_on(2i)" => "10", "published_on(3i)" => "25",
+      "starts_at(4i)" => "09", "starts_at(5i)" => "30",
+      "shown_at(1i)" => "2026", "shown_at(2i)" => "12", "shown_at(3i)" => "19", "shown_at(4i)" => "18", "shown_at(5i)" => "05"
+    } }
+    assert_redirected_to article_url(article)
+    article.reload
+    assert_equal "2026-10-25", article.published_on.to_s
+    assert_equal "09:30", article.starts_at.strftime("%H:%M")
+    assert_equal "2026-12-19 18:05", article.shown_at.strftime("%Y-%m-%d %H:%M")
+  end
+
+  # Every part blank (Rails assigns nil) stays refused, as for a String attribute: the params text cannot carry it.
+  test "blank parts build nil, and a datetime's blank time is midnight" do
+    article = articles(:one)
+    patch article_url(article), params: { article: {
+      "published_on(1i)" => "2026", "published_on(2i)" => "", "published_on(3i)" => "25",
+      "shown_at(1i)" => "2026", "shown_at(2i)" => "1", "shown_at(3i)" => "2", "shown_at(4i)" => "", "shown_at(5i)" => ""
+    } }
+    article.reload
+    assert_nil article.published_on
+    assert_equal "2026-01-02 00:00", article.shown_at.strftime("%Y-%m-%d %H:%M")
+  end
+
+  test "a datetime's time parts without its date are refused before anything changes" do
     article = articles(:one)
     assert_raises(RuntimeError) do
-      patch article_url(article), params: { article: { "published_on(1i)" => "2026", "published_on(2i)" => "10", "published_on(3i)" => "25" } }
+      patch article_url(article), params: { article: { "shown_at(4i)" => "07", "shown_at(5i)" => "15" } }
     end
-    assert_nil article.reload.published_on
+    assert_nil article.reload.shown_at
   end
 end
 "#;

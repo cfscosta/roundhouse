@@ -520,6 +520,48 @@ module Params
   # String attribute casts it to — `{1 => "x", 2 => 7, 3 => nil}`, in
   # first-seen position order, a repeated position keeping its first
   # value — or "" when there are none or the shape is unsupported.
+  # Rails' value of a date, time or datetime column from its multiparameter
+  # parts, as the wall-clock text the column's writer casts as it casts a
+  # form String: `kind` "date" builds `YYYY-MM-DD`, "time" and "datetime"
+  # `YYYY-MM-DD HH:MM:SS`. `text` is `multiparameter_cast`'s `{1 => 2000,
+  # 4 => 9, 5 => nil, …}`, a blank part `nil`. As Rails 8.1 answers:
+  # every part blank is nil; a date with a blank year, month or day is
+  # nil; a time takes 2000-01-01 for a date it was not sent, and a time or
+  # datetime 00:00 for a blank hour or minute. A datetime sent no date
+  # raises in Rails (MultiparameterAssignmentErrors), refused here.
+  def self.multiparameter_temporal(text, kind)
+    parts = [0, 0, 0, 0, 0, 0, 0]
+    given = [false, false, false, false, false, false, false]
+    sent = [false, false, false, false, false, false, false]
+    body = text.length >= 2 ? text[1, text.length - 2].to_s : ""
+    body.split(", ").each do |pair|
+      at = pair.index(" => ")
+      next if at.nil?
+      position = pair[0, at].to_i
+      value = pair[at + 4, pair.length - at - 4].to_s
+      next if position < 1 || position > 6
+      sent[position] = true
+      next if value == "nil"
+      raise "multiparameter parts of a #{kind} that are not integers are not reproduced" unless Params.plain_integer(value)
+      parts[position] = value.to_i
+      given[position] = true
+    end
+    return "" unless given.include?(true)
+    if kind == "time" && !sent[1] && !sent[2] && !sent[3]
+      parts[1] = 2000
+      parts[2] = 1
+      parts[3] = 1
+      given[1] = true
+      given[2] = true
+      given[3] = true
+    end
+    raise "a datetime's multiparameter parts without its date are refused, as Rails raises for them" if kind == "datetime" && !(sent[1] && sent[2] && sent[3])
+    return "" unless given[1] && given[2] && given[3]
+    day = format("%04d-%02d-%02d", parts[1], parts[2], parts[3])
+    return day if kind == "date"
+    day + format(" %02d:%02d:%02d", parts[4], parts[5], parts[6])
+  end
+
   def self.multiparameter_cast(sub, key)
     names = Params.multiparameter_names(sub, key)
     return "" if names.length == 0
@@ -541,7 +583,7 @@ module Params
       if text != ""
         any_value = true
         if suffix == "i"
-          ok = false unless Params.plain_integer(text)
+          ok = false unless Params.digits(text)
           part = text.to_i.to_s
         else
           ok = false unless Params.plain_text(text)
@@ -596,6 +638,18 @@ module Params
 
   # An optional `-` and digits, the text whose `to_i` is the number it
   # spells.
+  # Digits, with a leading `-` allowed: Rails casts an `i` part with `to_i`, and `time_select` sends `"09"`.
+  def self.digits(text)
+    body = text.start_with?("-") ? text[1, text.length - 1].to_s : text
+    return false if body.length == 0
+    i = 0
+    while i < body.length
+      return false unless "0123456789".include?(body[i])
+      i = i + 1
+    end
+    true
+  end
+
   def self.plain_integer(text)
     digits = text
     digits = text[1, text.length - 1] if text.start_with?("-")

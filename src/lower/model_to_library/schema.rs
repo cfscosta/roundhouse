@@ -1477,10 +1477,74 @@ fn params_field_write(
     {
         return (Symbol::from(setter), value);
     }
+    let value = match table.and_then(|table| table.columns.iter().find(|c| c.name == *field)) {
+        Some(col) => multiparameter_temporal_value(col, field, value),
+        None => value,
+    };
     match table {
         Some(table) => (field_storage_setter(table, field), typed_param_value(model, table, field, value)),
         None => (Symbol::from(format!("{}=", field.as_str())), typed_store_param_value(model, field, value)),
     }
+}
+
+/// A date, time or datetime column's value when the request sent its multiparameter parts (`start_time(4i)`):
+/// `Params.multiparameter_temporal`'s wall-clock text, which the writer casts as a form String, as Rails builds the
+/// value from the parts in the app's zone. `value` is the params object's read (`p.<field>`).
+fn multiparameter_temporal_value(col: &crate::schema::Column, field: &Symbol, value: Expr) -> Expr {
+    use crate::schema::ColumnType;
+    let kind = match col.col_type {
+        ColumnType::Date => "date",
+        ColumnType::DateTime => "datetime",
+        ColumnType::Time => "time",
+        _ => return value,
+    };
+    let ExprNode::Send { recv: Some(p), .. } = &*value.node else { return value };
+    let strs = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+    let params = || Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Params")] });
+    let fields = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(p.clone()),
+                method: crate::lower::controller_to_library::params::multiparameter_fields_field(),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        ),
+        strs.clone(),
+    );
+    let named = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Array { elements: vec![with_ty(lit_str(field.as_str().to_string()), Ty::Str)], style: Default::default() },
+        ),
+        strs,
+    );
+    let given = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: Some(params()), method: Symbol::from("any_of"), args: vec![fields, named], block: None, parenthesized: true },
+        ),
+        Ty::Bool,
+    );
+    let built = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(params()),
+                method: Symbol::from("multiparameter_temporal"),
+                args: vec![with_ty(value.clone(), Ty::Str), with_ty(lit_str(kind.to_string()), Ty::Str)],
+                block: None,
+                parenthesized: true,
+            },
+        ),
+        Ty::Str,
+    );
+    let ty = value.ty.clone();
+    let mut out = Expr::new(Span::synthetic(), ExprNode::If { cond: given, then_branch: built, else_branch: value });
+    out.ty = ty;
+    out
 }
 
 /// A typed params DTO holds form Strings, while a schema writer takes
@@ -6004,7 +6068,14 @@ fn multiparameter_guard(
         }
         table.columns.iter().any(|c| {
             c.name == *field
-                && matches!(c.col_type, crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text)
+                && matches!(
+                    c.col_type,
+                    crate::schema::ColumnType::String { .. }
+                        | crate::schema::ColumnType::Text
+                        | crate::schema::ColumnType::Date
+                        | crate::schema::ColumnType::DateTime
+                        | crate::schema::ColumnType::Time
+                )
         })
     };
     let read = |field: Symbol, ty: Ty| {
@@ -6068,7 +6139,7 @@ fn multiparameter_guard(
 /// one form every target's emitter renders.
 fn multiparameter_refusal(owner: &ClassId, doing: &str) -> Expr {
     let text = format!(
-        "{} {doing} from a multiparameter key (`attr(N)`) is not modeled for this attribute or value: roundhouse reproduces Rails' value only for a String or Text attribute whose parts are plain text or integers",
+        "{} {doing} from a multiparameter key (`attr(N)`) is not modeled for this attribute or value: roundhouse reproduces Rails' value only for a String, Text, date, time or datetime attribute whose parts are plain text or integers",
         owner.0.as_str()
     );
     Expr::new(
