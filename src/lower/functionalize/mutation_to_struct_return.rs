@@ -351,7 +351,8 @@ fn rewrite(mut m: MethodDef, reg: &Registry) -> MethodDef {
     // carried forward (a self-call's return is otherwise discarded).
     let body = rebind_record_calls(&body, reg);
     // Only the controller's dispatcher: its arms are actions, each answering the record, and any other method keeps its own result.
-    let body = if m.name.as_str() == "process_action" { lift_record_cases(&body) } else { body };
+    // The dispatcher is renamed when the controller's own `process_action` calls `super`.
+    let body = if matches!(m.name.as_str(), "process_action" | "_roundhouse_process_action") { lift_record_cases(&body) } else { body };
     // A mutator returns the updated record; a read-only method keeps its
     // own value. A while→recursion helper (`*__loop`) already returns
     // `record` through its `if` branches (recurse / post-value), so it
