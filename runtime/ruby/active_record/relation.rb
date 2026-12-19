@@ -633,15 +633,15 @@ module ActiveRecord
     end
 
     # `from("parents")` — the FROM source, in place of this model's own
-    # table. The String form only: Rails also takes a relation (a
-    # subquery) there, which no corpus call writes.
-    def from(source)
-      spawn.from!(source)
+    # table. A relation is a subquery under the name given; a String is
+    # read as written and the name beside it is not used, as in Rails.
+    def from(source, subquery_name = nil)
+      spawn.from!(source, subquery_name)
     end
 
-    def from!(source)
+    def from!(source, subquery_name = nil)
       unload_records
-      @from = source
+      @from = source.is_a?(Relation) ? "(#{source.bound_sql}) #{subquery_name || "subquery"}" : source
       self
     end
 
@@ -5162,6 +5162,10 @@ module ActiveRecord
         format_order_hash(p)
       elsif p.is_a?(Arel::Nodes::Node) || p.is_a?(Arel::Attribute)
         p.to_s
+      elsif p.is_a?(Symbol) && from_names_table? && @model.schema_columns.include?(p)
+        # Qualified as the Hash form is (`"comments"."id" ASC`, Rails' own text), so a
+        # join cannot make it ambiguous. A String is kept as written.
+        "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(p.to_s)} ASC"
       else
         order_string(p.to_s)
       end

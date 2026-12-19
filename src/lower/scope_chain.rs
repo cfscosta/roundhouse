@@ -2953,8 +2953,8 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
             // is a NoMethodError today and a query after. It is the one
             // member of the family that is a CHAIN method rather than a
             // terminal, so it is admitted beside the terminal check
-            // instead of through it — with an argument and no block,
-            // which is the only spelling that reaches a relation.
+            // instead of through it — with no block. Bare, it opens
+            // `owner.items.where.not(…)`.
             // …and every other chain method an Array does not answer.
             // Current lobsters pages its inbox with
             // `@user.notifications.offset(n).limit(25).order(…)`; with
@@ -2962,7 +2962,7 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
             // left on the has_many reader's Array and died on `offset`.
             // `select` stays out: Array answers it (with a block), so
             // the site could mean either.
-            let is_where = (method.as_str() == "where" && !args.is_empty() && block.is_none())
+            let is_where = (method.as_str() == "where" && block.is_none())
                 || (block.is_none()
                     && matches!(
                         method.as_str(),

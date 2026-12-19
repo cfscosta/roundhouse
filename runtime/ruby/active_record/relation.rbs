@@ -137,8 +137,8 @@ module ActiveRecord
     def hash_has_empty_in?: (Hash[untyped, untyped]) -> bool
     def with_recursive: (Hash[Symbol, Array[Relation]] ctes) -> Relation
     def with_recursive!: (Hash[Symbol, Array[Relation]] ctes) -> Relation
-    def from: (String source) -> Relation
-    def from!: (String source) -> Relation
+    def from: (String | Relation source, ?(String | Symbol)? subquery_name) -> Relation
+    def from!: (String | Relation source, ?(String | Symbol)? subquery_name) -> Relation
     def cte_prefix: () -> String
     def from_source: () -> String
     def aggregate_column: (String column) -> String

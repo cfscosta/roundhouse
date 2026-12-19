@@ -10695,7 +10695,7 @@ raise "tail in relation order: #{titles.inspect}" unless titles == ["tail-d", "t
 raise "last_n poisoned the chain: #{rel.to_sql}" unless rel.to_sql == prior
 sql = seen.find { |s| s.include?(%(FROM "articles")) && s.include?("LIMIT") }
 raise "last_n did not LIMIT in SQL: #{seen.inspect}" if sql.nil?
-raise "reversed order missing: #{sql}" unless sql.upcase.include?("TITLE DESC")
+raise "reversed order missing: #{sql}" unless sql.include?(%("articles"."title" DESC))
 raise "LIMIT 2 missing: #{sql}" unless sql.include?("LIMIT 2")
 raise "count poisoned" unless rel.count == 5
 
@@ -23675,6 +23675,8 @@ mod record_as_json_in_literal;
 mod empty_base_list_override;
 #[path = "emit_and_run/relation_argument.rs"]
 mod relation_argument;
+#[path = "emit_and_run/relation_beside_a_join.rs"]
+mod relation_beside_a_join;
 #[path = "support/relation_block_select.rs"]
 mod relation_block_select_contract;
 #[path = "emit_and_run/relation_block_select.rs"]
