@@ -6,6 +6,7 @@ use crate::ruby_core::instance_methods::object_reaches_with_stdlib;
 use crate::ruby_core::{CLASS_METHODS, CORE_CONSTANTS};
 use crate::ty::Ty;
 
+mod arguments;
 mod written;
 
 #[derive(PartialEq)]
@@ -21,6 +22,8 @@ struct Class {
     namespace: String,
     instance: HashSet<String>,
     singleton: HashSet<String>,
+    instance_signatures: arguments::Signatures,
+    singleton_signatures: arguments::Signatures,
     includes: Vec<String>,
     extends: Vec<String>,
     /// Methods defined as the program runs, on the instance side.
@@ -132,6 +135,8 @@ impl Index {
             if def.body().is_some_and(|b| defines_at_runtime(&b)) {
                 class.definers.insert(name.clone());
             }
+            let signatures = if on_self { &mut class.singleton_signatures } else { &mut class.instance_signatures };
+            signatures.entry(name.clone()).or_default().push(arguments::Formals::of(&def));
             if on_self { class.singleton.insert(name); } else { class.instance.insert(name); }
         } else if let Some(alias) = stmt.as_alias_method_node() {
             if let Some(sym) = alias.new_name().as_symbol_node() {

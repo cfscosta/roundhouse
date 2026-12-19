@@ -6,9 +6,12 @@
 //! type, which a runtime module's constant does not carry. These calls need
 //! neither: the file names the module, or the call is a module's own.
 //!
-//! Only modules: what a class's own side answers is often defined as the
-//! program runs, and `super::audit` reads a class from its type.
+//! A missing method is reported on modules alone: what a class's own side
+//! answers is often defined as the program runs, and `super::audit` reads a
+//! class from its type. A method that is there and cannot take the call's
+//! arguments is reported on both.
 
+use super::arguments::Given;
 use super::{Index, Lookup, const_text, qualify, warning};
 use crate::det::{HashMap, HashSet};
 use crate::diagnostic::Diagnostic;
@@ -151,12 +154,11 @@ impl<'i> Reader<'i> {
         }
     }
 
-    fn problem(&self, target: &str, method: &str) -> Option<String> {
-        if !self.index.is_module(target) {
-            return None;
+    fn problem(&self, target: &str, method: &str, call: &ruby_prism::CallNode<'_>) -> Option<String> {
+        if self.index.is_module(target) && self.index.defines(target, method, true) == Lookup::Missing {
+            return Some(format!("`{target}.{method}` is called, but the emitted Ruby defines no such method"));
         }
-        (self.index.defines(target, method, true) == Lookup::Missing)
-            .then(|| format!("`{target}.{method}` is called, but the emitted Ruby defines no such method"))
+        self.index.refuses(target, method, Given::of(call)?)
     }
 }
 
@@ -199,7 +201,7 @@ impl<'pr> Visit<'pr> for Reader<'_> {
         }
         if !self.tested.contains(&method)
             && let Some(target) = self.target(node)
-            && let Some(problem) = self.problem(&target, &method)
+            && let Some(problem) = self.problem(&target, &method, node)
         {
             let start = node.message_loc().unwrap_or_else(|| node.location()).start_offset();
             let line = self.text.as_bytes()[..start].iter().filter(|b| **b == b'\n').count() + 1;
@@ -353,5 +355,47 @@ mod tests {
     fn a_nearer_constant_that_is_no_class_is_not_the_outer_module() {
         let found = findings("module Image\n  def self.a\n    1\n  end\nend\n\nclass Page\n  Image = [1].freeze\n\n  def show\n    Image.first\n  end\nend\n");
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    fn refused(def: &str, call: &str) -> Vec<String> {
+        findings(&format!("module Routes\n  {def}\nend\n\nclass Page\n  def show(list, opts)\n    Routes.{call}\n  end\nend\n"))
+    }
+
+    #[test]
+    fn a_call_with_too_few_or_too_many_arguments_is_reported() {
+        let def = "def self.topic(board, id, anchor = nil)\n    board\n  end";
+        assert_eq!(refused(def, "topic(1)"), ["`Routes.topic` is given 1 argument, but the emitted `topic` takes 2..3 (a.rb:9)"]);
+        assert_eq!(refused(def, "topic(1, 2, 3, 4)").len(), 1);
+        assert!(refused(def, "topic(1, 2)").is_empty());
+        assert!(refused(def, "topic(1, 2, 3)").is_empty());
+    }
+
+    #[test]
+    fn keywords_a_method_does_not_take_are_one_hash() {
+        let positional = "def self.topic(board, id)\n    board\n  end";
+        assert_eq!(
+            refused(positional, "topic(board: 1, id: 2)"),
+            ["`Routes.topic` is given 1 argument, its keywords read as one Hash, but the emitted `topic` takes 2 (a.rb:9)"]
+        );
+        assert!(refused(positional, "topic(1, id: 2)").is_empty());
+        let keywords = "def self.topic(board, id: 1)\n    board\n  end";
+        assert!(refused(keywords, "topic(1, id: 2)").is_empty());
+        assert_eq!(refused(keywords, "topic(id: 2)").len(), 1);
+    }
+
+    #[test]
+    fn a_count_the_text_does_not_say_is_left_alone() {
+        let def = "def self.topic(board, id)\n    board\n  end";
+        assert!(refused(def, "topic(*list)").is_empty());
+        assert!(refused(def, "topic(**opts)").is_empty());
+        assert!(refused("def self.topic(*ids)\n    ids\n  end", "topic(1, 2, 3)").is_empty());
+    }
+
+    #[test]
+    fn new_takes_what_the_nearest_initialize_takes() {
+        let src = "class Base\n  def initialize(a, b)\n    @a = a\n  end\nend\n\nclass Name < Base\nend\n\nclass Page\n  def show\n    Name.new(1, 2)\n    Name.new(1)\n  end\nend\n";
+        assert_eq!(findings(src), ["`Name.new` is given 1 argument, but the emitted `initialize` takes 2 (a.rb:13)"]);
+        let own_new = src.replace("class Name < Base\n", "class Name < Base\n  def self.new(a)\n    a\n  end\n");
+        assert_eq!(findings(&own_new).len(), 1, "the two-argument call is now the wrong one");
     }
 }
