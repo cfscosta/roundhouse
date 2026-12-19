@@ -3083,7 +3083,8 @@ fn emit_time_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) 
         });
         match value {
             Some(n) => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: n } }),
-            None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+            // Not nil: an `Integer?` parameter is an interface Go cannot convert, and -1 is no hour or minute.
+            None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: -1 } }),
         }
     };
     let mut attrs = Vec::new();

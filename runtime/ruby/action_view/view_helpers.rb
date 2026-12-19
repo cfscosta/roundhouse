@@ -1936,7 +1936,7 @@ module ActionView
     # select, each select carrying `attrs`. `value` is the record's as text
     # (a column's text or a Time's `to_s`); blank takes `now` (the request's
     # time, `YYYY-MM-DD HH:MM:SS`) with the `default:` hour and minute
-    # given, as Rails' `default_datetime` fills what `default:` leaves out.
+    # given (-1 when not), as Rails' `default_datetime` fills what `default:` leaves out.
     # `hidden_attrs` is the html options' `disabled`, which Rails' hidden
     # date fields carry too.
     def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs)
@@ -1947,19 +1947,16 @@ module ActionView
       if s.length == 5 && s[2, 1] == ":"
         s = "2000-01-01 " + s + ":00"
       end
-      if s.length >= 16
-        y = s[0, 4].to_i
-        mo = s[5, 2].to_i
-        d = s[8, 2].to_i
-        h = s[11, 2].to_i
-        m = s[14, 2].to_i
-      else
-        y = now[0, 4].to_i
-        mo = now[5, 2].to_i
-        d = now[8, 2].to_i
-        h = hour.nil? ? now[11, 2].to_i : hour
-        m = minute.nil? ? now[14, 2].to_i : minute
-      end
+      # Not assigned in each branch: Go scopes a variable to the branch that declares it.
+      given = s.length >= 16
+      src = given ? s : now
+      y = src[0, 4].to_i
+      mo = src[5, 2].to_i
+      d = src[8, 2].to_i
+      h = src[11, 2].to_i
+      m = src[14, 2].to_i
+      h = hour if !given && hour >= 0
+      m = minute if !given && minute >= 0
       out = %(<input type="hidden" id="#{id}_1i" name="#{name}(1i)]" value="#{y}" autocomplete="off"#{hidden_attrs} />\n)
       out = out + %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
       out = out + %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
