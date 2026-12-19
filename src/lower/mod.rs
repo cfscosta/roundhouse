@@ -230,6 +230,7 @@ pub mod column_ops;
 pub mod generated_write_guard;
 pub mod signed_id;
 pub(crate) mod secure_token;
+mod active_model_name;
 pub mod rich_text;
 pub mod known_super_forwarding;
 pub mod plain_text_attr;
@@ -963,6 +964,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("errors_full_messages");
     ran!("each_with_index");
     ran!("time_calendar");
+    active_model_name::lower_active_model_name(app);
+    ran!("active_model_name");
     route_param_recall::apply_route_param_recall(app);
     ran!("route_param_recall");
     expect_string_key::apply_expect_string_keys(app);
