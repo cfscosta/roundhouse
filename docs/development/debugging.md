@@ -59,7 +59,7 @@ A lowering that covers only part of a construct can leave a call behind that
 nothing in the emitted tree defines, or write one whose method takes other
 arguments. `check` stays clean, and the program raises `NoMethodError` or
 `ArgumentError` when it gets there. `--audit` reads the emitted Ruby back and
-lists those calls without running it:
+lists those calls, without a test that reaches them:
 
 ```sh
 cargo run --release --bin roundhouse -- --target ruby --audit path/to/app -o /tmp/out
@@ -79,6 +79,9 @@ before a slower `emit_and_run` test.
 
 - It works on `ruby`, `jruby` and `spinel`. A gap in a shared lowering shows
   in the Ruby output too, so use `--target ruby` while working on another target.
+- The audit runs nothing, but a `spinel` transpile may, with or without it: it
+  boots the app's emitted Ruby when a gem changes the app's classes as it loads.
+  `ROUNDHOUSE_OBSERVE_SHAPES=0` prevents that.
 - Without the flag, those targets print only the count. A missing method on
   one of the app's models is an error either way.
 - `--audit` lists the app's own code. `ROUNDHOUSE_AUDIT=1` lists findings in

@@ -20,7 +20,7 @@ explain what each kind of evidence proves.
 | Documentation references | `tests/docs_references.rs` |
 
 Before a slow executed test, [`--audit`](debugging.md#find-calls-the-emitted-ruby-cannot-answer)
-lists calls the emitted Ruby cannot answer, without running it.
+lists calls the emitted Ruby cannot answer, by reading it.
 
 A diagnostic-count test does not prove runtime support. Fixture lanes cannot
 exercise constructs absent from their inputs; add a targeted emitted regression.

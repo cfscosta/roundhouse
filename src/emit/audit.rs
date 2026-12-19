@@ -25,6 +25,8 @@ struct Class {
     instance_signatures: arguments::Signatures,
     singleton_signatures: arguments::Signatures,
     includes: Vec<String>,
+    /// Those of `includes` that `prepend` named, which answer before the class itself.
+    prepends: Vec<String>,
     extends: Vec<String>,
     /// Methods defined as the program runs, on the instance side.
     open: bool,
@@ -191,7 +193,11 @@ impl Index {
                     }
                 }
                 "define_singleton_method" => class.open_singleton = true,
-                "include" | "prepend" => class.includes.extend(args.iter().filter_map(const_text)),
+                "include" => class.includes.extend(args.iter().filter_map(const_text)),
+                "prepend" => {
+                    class.includes.extend(args.iter().filter_map(const_text));
+                    class.prepends.extend(args.iter().filter_map(const_text));
+                }
                 "extend" => {
                     class.extends_self |= args.iter().any(|a| a.as_self_node().is_some());
                     class.extends.extend(args.iter().filter_map(const_text));

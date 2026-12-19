@@ -100,8 +100,8 @@ Options:
       --audit          With --target ruby, jruby or spinel: list the calls
                        in your app's code that the emitted Ruby cannot
                        answer (no such method, or the wrong number of
-                       arguments), found without running it. They are
-                       warnings and do not change the exit code.
+                       arguments), found by reading it. They are warnings
+                       and do not change the exit code.
   -h, --help           Show this help and exit.
   -V, --version        Show version and exit.
 

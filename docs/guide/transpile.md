@@ -126,9 +126,9 @@ nothing useful.
 
 With `--target ruby`, `jruby` or `spinel`, `--audit` lists the calls in your
 app's code that the emitted Ruby looks unable to answer: no such method, or
-the wrong number of arguments. They are warnings, found without running the
-app, and they do not change the exit code. Without the flag a run that finds
-any prints only the count.
+the wrong number of arguments. They are warnings, found by reading
+the output, and they do not change the exit code. Without the flag a run that
+finds any prints only the count.
 
 Boot code gets its own ledger. A statement in `config/initializers/`, in
 an engine class body or in `config/application.rb` that no ingest

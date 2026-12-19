@@ -83,7 +83,8 @@ fn source_span(lcs: &[&LibraryClass], call: &Call, total: usize) -> Span {
             return span;
         }
     }
-    lcs.iter().flat_map(|lc| &lc.methods).find_map(declared).unwrap_or_else(Span::synthetic)
+    let method = lcs.iter().flat_map(|lc| &lc.methods).find_map(declared);
+    method.or_else(|| lcs.iter().find_map(|lc| lc.source_span())).unwrap_or_else(Span::synthetic)
 }
 
 fn each_expr<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
@@ -155,7 +156,8 @@ impl<'i> Reader<'i> {
     }
 
     fn problem(&self, target: &str, method: &str, call: &ruby_prism::CallNode<'_>) -> Option<String> {
-        if self.index.is_module(target) && self.index.defines(target, method, true) == Lookup::Missing {
+        // Only a missing method: a `respond_to?` says nothing of the arguments.
+        if !self.tested.contains(method) && self.index.is_module(target) && self.index.defines(target, method, true) == Lookup::Missing {
             return Some(format!("`{target}.{method}` is called, but the emitted Ruby defines no such method"));
         }
         self.index.refuses(target, method, Given::of(call)?)
@@ -199,8 +201,7 @@ impl<'pr> Visit<'pr> for Reader<'_> {
             nth = *count;
             *count += 1;
         }
-        if !self.tested.contains(&method)
-            && let Some(target) = self.target(node)
+        if let Some(target) = self.target(node)
             && let Some(problem) = self.problem(&target, &method, node)
         {
             let start = node.message_loc().unwrap_or_else(|| node.location()).start_offset();
@@ -213,9 +214,17 @@ impl<'pr> Visit<'pr> for Reader<'_> {
                 method.as_str(),
                 "new" | "define" | "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec" | "define_method" | "define_singleton_method"
             );
-        self.other_self += usize::from(other_self);
-        ruby_prism::visit_call_node(self, node);
-        self.other_self -= usize::from(other_self);
+        if let Some(receiver) = node.receiver() {
+            self.visit(&receiver);
+        }
+        if let Some(arguments) = node.arguments() {
+            self.visit_arguments_node(&arguments);
+        }
+        if let Some(block) = node.block() {
+            self.other_self += usize::from(other_self);
+            self.visit(&block);
+            self.other_self -= usize::from(other_self);
+        }
     }
 }
 
@@ -397,5 +406,69 @@ mod tests {
         assert_eq!(findings(src), ["`Name.new` is given 1 argument, but the emitted `initialize` takes 2 (a.rb:13)"]);
         let own_new = src.replace("class Name < Base\n", "class Name < Base\n  def self.new(a)\n    a\n  end\n");
         assert_eq!(findings(&own_new).len(), 1, "the two-argument call is now the wrong one");
+    }
+
+    #[test]
+    fn a_singleton_definition_answers_before_the_one_extend_self_adds() {
+        let found = refused("extend self\n\n  def self.topic(a)\n    a\n  end\n\n  def topic(a, b)\n    b\n  end", "topic(1)");
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_definer_the_body_calls_may_replace_an_ancestors_method() {
+        let src = |call: &str| {
+            format!("module Macro\n  def configure\n    define_singleton_method(:value) do |a, b|\n      b\n    end\n  end\n\n  def value(a)\n    a\n  end\nend\n\nclass Base\n  extend Macro\nend\n\nclass Foo < Base\n{call}end\n\nclass Page\n  def show\n    Foo.value(1, 2)\n  end\nend\n")
+        };
+        assert!(findings(&src("  configure\n")).is_empty());
+        assert_eq!(findings(&src("")).len(), 1);
+    }
+
+    #[test]
+    fn two_mixins_that_both_answer_are_left_alone() {
+        let src = |included: &str| {
+            format!("module One\n  def initialize(a)\n    @a = a\n  end\nend\n\nmodule Two\n  def initialize(a, b)\n    @b = b\n  end\nend\n\nclass Built\n{included}end\n\nclass Page\n  def show\n    Built.new(1, 2)\n  end\nend\n")
+        };
+        assert!(findings(&src("  include One\n  include Two\n")).is_empty());
+        assert_eq!(findings(&src("  include One\n")).len(), 1);
+    }
+
+    #[test]
+    fn a_prepended_module_may_answer_before_the_class() {
+        let src = |body: &str| {
+            format!("module Wide\n  def initialize(a, b)\n    @b = b\n  end\nend\n\nclass Built\n{body}  def initialize(a)\n    @a = a\n  end\nend\n\nclass Page\n  def show\n    Built.new(1, 2)\n  end\nend\n")
+        };
+        assert!(findings(&src("  prepend Wide\n\n")).is_empty());
+        assert_eq!(findings(&src("")).len(), 1);
+    }
+
+    #[test]
+    fn a_reopened_class_new_answers_every_new() {
+        let src = "class Foo\n  def initialize(a)\n    @a = a\n  end\nend\n\nclass Page\n  def show\n    Foo.new\n  end\nend\n";
+        assert_eq!(findings(src).len(), 1);
+        assert!(findings(&format!("class Class\n  def new(*args)\n    args\n  end\nend\n\n{src}")).is_empty());
+    }
+
+    #[test]
+    fn a_respond_to_test_does_not_vouch_for_the_arguments() {
+        let src = |call: &str| format!("module Checked\n  def self.value(a, b)\n    b\n  end\nend\n\nclass Page\n  def show\n    {call}\n  end\nend\n");
+        assert_eq!(findings(&src("Checked.value(1) if Checked.respond_to?(:value)")).len(), 1);
+        assert!(findings(&src("Checked.gone(1) if Checked.respond_to?(:gone)")).is_empty());
+    }
+
+    #[test]
+    fn a_blocks_other_self_does_not_cover_the_calls_arguments() {
+        let found = findings("module View\n  def self.show\n    Class.new(missing) do\n      setting\n    end\n  end\nend\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("`View.missing`"), "{found:?}");
+    }
+
+    #[test]
+    fn a_class_body_call_is_placed_in_its_file_without_any_method() {
+        let src = "module Helpers\n  def self.a\n    1\n  end\nend\n\nmodule Holder\n  VALUE = Helpers.missing\nend\n";
+        let classes = crate::ingest::ingest_library_classes(src.as_bytes(), "a.rb").expect("ingest");
+        let files = [("a.rb".to_string(), src.to_string())];
+        let found = super::findings(&super::Index::of(&files), &classes, &files);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].span.is_synthetic());
     }
 }

@@ -87,7 +87,7 @@ impl Index {
         let (defined, name) = match self.signatures(target, method, true, &mut HashSet::default()) {
             Held::By(found) => (found, method),
             // `X.new` is `X#initialize`, unless a `new` somewhere up the class answers it.
-            Held::Nowhere if method == "new" && !self.is_module(target) => match self.signatures(target, "initialize", false, &mut HashSet::default()) {
+            Held::Nowhere if method == "new" && !self.is_module(target) && !self.reopens_new() => match self.signatures(target, "initialize", false, &mut HashSet::default()) {
                 Held::By(found) => (found, "initialize"),
                 _ => return None,
             },
@@ -120,23 +120,69 @@ impl Index {
         if !seen.insert(class.to_string()) {
             return Held::Nowhere;
         }
+        // Not the class's own definition where a prepended module may answer first.
+        if !class_side && info.prepends.iter().any(|m| {
+            self.resolve(m, &info.namespace).is_none_or(|(key, _)| !matches!(self.signatures(key, name, false, &mut HashSet::default()), Held::Nowhere))
+        }) {
+            return Held::Unknown;
+        }
         let side = |class: &'_ Class, class_side: bool| if class_side { class.singleton.contains(name) } else { class.instance.contains(name) };
+        // A `def self.x` answers before the `x` that `extend self` adds.
+        let own_singleton = class_side && side(info, true);
         let own_instance = class_side && info.extends_self && side(info, false);
         if side(info, class_side) || own_instance {
-            let table = if class_side && !own_instance { &info.singleton_signatures } else { &info.instance_signatures };
+            let table = if own_singleton { &info.singleton_signatures } else { &info.instance_signatures };
             return table.get(name).map_or(Held::Unknown, |found| Held::By(found));
         }
-        if info.open || (class_side && info.open_singleton) {
+        if info.open || (class_side && info.open_singleton) || self.runs_a_definer(class) {
             return Held::Unknown;
         }
         let mixins = if class_side { &info.extends } else { &info.includes };
-        for (ancestor, side) in mixins.iter().map(|m| (m, false)).chain(info.parent.iter().map(|p| (p, class_side))) {
-            let Some((key, _)) = self.resolve(ancestor, &info.namespace) else { return Held::Unknown };
-            match self.signatures(key, name, side, seen) {
+        let mut mixed_in = Held::Nowhere;
+        for mixin in mixins {
+            let Some((key, _)) = self.resolve(mixin, &info.namespace) else { return Held::Unknown };
+            match self.signatures(key, name, false, seen) {
                 Held::Nowhere => {}
-                found => return found,
+                // Which of two answers depends on the order and grouping of the `include`s, which the index does not keep.
+                found if matches!(mixed_in, Held::Nowhere) => mixed_in = found,
+                _ => return Held::Unknown,
             }
         }
-        Held::Nowhere
+        if !matches!(mixed_in, Held::Nowhere) {
+            return mixed_in;
+        }
+        match &info.parent {
+            Some(parent) => match self.resolve(parent, &info.namespace) {
+                Some((key, _)) => self.signatures(key, name, class_side, seen),
+                None => Held::Unknown,
+            },
+            None => Held::Nowhere,
+        }
+    }
+
+    /// Whether the tree's own reopen of a class every class inherits from defines `new`.
+    fn reopens_new(&self) -> bool {
+        ["Class", "Module", "Object", "Kernel"].iter().any(|root| self.classes.get(*root).is_some_and(|c| c.instance.contains("new")))
+    }
+
+    /// Whether a body on the way up from `class` calls a method there that
+    /// defines others as it runs (`configure`, an `included` hook): what it
+    /// defines may answer before an ancestor's method of the same name.
+    fn runs_a_definer(&self, class: &str) -> bool {
+        let mut calls: HashSet<&str> = ["included", "prepended", "extended"].into_iter().collect();
+        let mut definers: HashSet<&str> = HashSet::default();
+        let mut seen = HashSet::default();
+        let mut todo = vec![class];
+        while let Some(key) = todo.pop() {
+            let Some(info) = self.classes.get(key) else { continue };
+            if !seen.insert(key) {
+                continue;
+            }
+            calls.extend(info.body_calls.iter().map(String::as_str));
+            definers.extend(info.definers.iter().map(String::as_str));
+            let ancestors = info.includes.iter().chain(&info.extends).chain(&info.parent);
+            todo.extend(ancestors.filter_map(|a| self.resolve(a, &info.namespace)).map(|(key, _)| key));
+        }
+        !calls.is_disjoint(&definers)
     }
 }
