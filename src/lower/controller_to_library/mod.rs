@@ -2825,6 +2825,15 @@ fn build_filter_preamble(
         prepends.append(&mut preamble);
         preamble = prepends;
     }
+    // Rails' `protect_from_forgery` (ActionController::Base's own, under `default_protect_from_forgery`) appends
+    // `verify_same_origin_request` too. Registered on Base before anything the app declares, it is the last after
+    // callback to run; it acts only on a GET the forgery check marked that answered JavaScript.
+    if IMPLICIT_DEFAULT && root_parent.is_some_and(|p| p.0.as_str() == "ActionController::Base") {
+        let mut check = default_forgery_protection();
+        check.kind = FilterKind::After;
+        check.target = Symbol::from("verify_same_origin_request");
+        wraps.after.insert(0, PreambleStmt::Call { filter: check, halt_check: false });
+    }
     (preamble, wraps)
 }
 

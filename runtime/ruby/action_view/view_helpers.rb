@@ -1894,6 +1894,41 @@ module ActionView
       end
     end
 
+    # Rails' `escape_javascript` (`JS_ESCAPE_MAP`): a backslash, `</`, a
+    # line break (`\r\n`, `\n`, `\r`), a quote, a backquote and `$` are
+    # escaped for a JavaScript string literal, U+2028 and U+2029 written
+    # as HTML entities. nil is "".
+    def self.escape_javascript(text)
+      out = +""
+      s = text.to_s
+      i = 0
+      n = s.length
+      while i < n
+        c = s[i]
+        if c == "\\"
+          out << "\\\\"
+        elsif c == "<" && i + 1 < n && s[i + 1] == "/"
+          out << "<\\/"
+          i += 1
+        elsif c == "\r" && i + 1 < n && s[i + 1] == "\n"
+          out << "\\n"
+          i += 1
+        elsif c == "\n" || c == "\r"
+          out << "\\n"
+        elsif c == "\"" || c == "'" || c == "`" || c == "$"
+          out << "\\" << c
+        elsif c == "\u2028"
+          out << "&#x2028;"
+        elsif c == "\u2029"
+          out << "&#x2029;"
+        else
+          out << c
+        end
+        i += 1
+      end
+      out
+    end
+
     # ` value="…"` for a `form.datetime_local_field` on a datetime or
     # date column (Rails 8.1.4's `DatetimeLocalField`, `%Y-%m-%dT%T`),
     # from the value's text: a stored timestamp, or a Time's `to_s`,

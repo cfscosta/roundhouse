@@ -3178,7 +3178,7 @@ module RequestDispatch
     rescue ActionController::UnknownFormat => e
       raise e unless rescues
       controller.render(controller.unacceptable_body, status: 406, content_type: controller.unacceptable_content_type)
-    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved => e
+    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidCrossOriginRequest => e
       raise e unless rescues
       controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")
     end

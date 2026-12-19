@@ -237,6 +237,14 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
             );
             Some(view_helpers_call("html_escape", vec![pluralized]))
         }
+        // Rails' `escape_javascript` answers an html-safe String only for an html-safe text; `<%= %>` escapes the rest.
+        EscapeJavascript { text } => match super::walker::safe_buffer_value(text, ctx) {
+            Some(safe) => Some(view_helpers_call("escape_javascript", vec![lit_str_coerce(safe)])),
+            None => Some(view_helpers_call(
+                "html_escape",
+                vec![view_helpers_call("escape_javascript", vec![lit_str_coerce((*text).clone())])],
+            )),
+        },
         Truncate { text, opts } => {
             // Spinel-blog convention: `truncate` returns a plain
             // (non-html-safe) string, so its output gets wrapped in

@@ -8,6 +8,11 @@
 # Required from BOTH ruby-family boots, after the controller runtime.
 module ActionController
   class Base
+    def same_origin_xhr?
+      req = ActionController::Current.request
+      !req.nil? && req.xhr?
+    end
+
     def verified_request?
       return true unless ActionController.forgery_flag
       req = ActionController::Current.request

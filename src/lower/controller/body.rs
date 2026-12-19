@@ -911,17 +911,20 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
         "rss" if breadth.rss => {
             ArmOutcome::Body(mark_render_format(&recurse_outer(&arm.body), "rss"))
         }
-        "turbo_stream" => {
+        // `format.js` renders the action's `.js.erb` as `text/javascript`, as `format.turbo_stream` renders its own: a
+        // bare arm the template, a block what it performs, or the template after a block that performed nothing. A GET
+        // that no XMLHttpRequest asked for is refused after it renders (`verify_same_origin_request`).
+        fmt @ ("turbo_stream" | "js") => {
             if bare {
-                return or_refused(implicit_template_arm("turbo_stream", arm.span, ctx));
+                return or_refused(implicit_template_arm(fmt, arm.span, ctx));
             }
-            let marked = mark_render_format(&recurse_outer(&arm.body), "turbo_stream");
+            let marked = mark_render_format(&recurse_outer(&arm.body), fmt);
             if has_toplevel_terminal(&marked) {
                 return ArmOutcome::Body(marked);
             }
             if contains_terminal(&marked) {
                 report_unrunnable_arm(
-                    "turbo_stream",
+                    fmt,
                     arm.span,
                     "a response that only some paths of the block perform; the arm needs a final \
                      render, or none at all",
@@ -931,7 +934,7 @@ fn lower_negotiated_arm(arm: &NegotiatedArm, breadth: FormatBreadth, ctx: Action
             // Side effects only (`flash.now[:notice] = …`): the block
             // performed nothing, so Rails' `default_render` renders the
             // action's turbo_stream template after it.
-            match implicit_template_arm("turbo_stream", arm.span, ctx) {
+            match implicit_template_arm(fmt, arm.span, ctx) {
                 Some(render) => ArmOutcome::Body(guarded_default_render(&marked, render, arm.span)),
                 None => ArmOutcome::Refused,
             }
