@@ -42,6 +42,13 @@ module ActionController
       Thread.current[:ac_current_controller] = value
     end
 
+    # What holds an instance variable that a helper alone writes: the
+    # controller whose view the helper runs in, or where a view is rendered
+    # without one (a mail sent from a job) an object of the thread's.
+    def self.view_state
+      Thread.current[:ac_current_controller] || (Thread.current[:ac_view_state] ||= Object.new)
+    end
+
     def self.session
       c = Thread.current[:ac_current_controller]
       return nil if c.nil?
