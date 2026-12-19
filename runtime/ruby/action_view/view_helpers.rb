@@ -1912,7 +1912,8 @@ module ActionView
       "\u2029" => "&#x2029;",
     }.freeze
 
-    JS_ESCAPE_PATTERN = /(\\|<\/|\r\n|\u2028|\u2029|[\n\r"']|[`]|[$])/.freeze
+    # Not `\u2028` escapes: Go's and Crystal's regexps refuse them, and the characters themselves read the same everywhere.
+    JS_ESCAPE_PATTERN = /(\\|<\/|\r\n| | |[\n\r"']|[`]|[$])/.freeze
 
     def self.escape_javascript(text)
       return "" if text.nil?
