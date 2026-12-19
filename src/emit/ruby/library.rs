@@ -5354,6 +5354,8 @@ fn is_framework_view_helper(name: &str) -> bool {
             | "content_security_policy_nonce"
             | "class_names"
             | "label_tag"
+            | "l"
+            | "localize"
             | "url_for"
             // `polymorphic_url(record, only_path: true)` — beside
             // `url_for`, which is the same question asked of a value

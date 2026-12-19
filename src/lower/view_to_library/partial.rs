@@ -1345,7 +1345,7 @@ pub(super) fn named_partial_call(
 /// `locals:` beside it, the record is the object, which Rails binds under
 /// the `as:` name whatever the hash holds. Without them the object is
 /// already the single arg.
-fn named_partial_object_call(
+pub(super) fn named_partial_object_call(
     partial: &str,
     arg: Option<&Expr>,
     locals: Option<&[(Expr, Expr)]>,
