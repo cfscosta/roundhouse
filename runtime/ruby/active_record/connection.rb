@@ -242,9 +242,11 @@ module ActiveRecord
   # (`insert_all`, `upsert_all`) answers.
   class Result
     # `affected_rows` below zero: the rows' own count, as for a read.
-    def initialize(rows, affected_rows = -1)
+    # `columns`: what a statement named, which a result with no rows has too (`RETURNING id` answers `["id"]`).
+    def initialize(rows, affected_rows = -1, columns = nil)
       @rows = rows
       @affected_rows = affected_rows
+      @columns = columns
     end
 
     # Rails 8's count of the rows the statement wrote. A write that
@@ -254,8 +256,20 @@ module ActiveRecord
       @affected_rows < 0 ? @rows.length : @affected_rows
     end
 
+    # A bulk insert's answer, inlined: each given row's returned values (nil for a row it skipped), and `columns` named
+    # unless no row was given, as Rails answers `Result.empty` for an empty batch.
+    def self.inserting(given, columns)
+      returned = []
+      given.each do |attrs|
+        row = yield attrs
+        returned << row unless row.nil?
+      end
+      Result.new(returned, -1, given.empty? ? nil : columns)
+    end
+
     def columns
-      @rows.empty? ? [] : @rows[0].keys
+      return @rows[0].keys unless @rows.empty?
+      @columns.nil? ? [] : @columns
     end
 
     # Rails' shape: each row an Array of its values, in column order
@@ -1770,7 +1784,8 @@ module ActiveRecord
       end
 
       sql = "INSERT INTO #{table_name} (#{(cols + stamps.map { |c| c.to_s }).join(", ")}) VALUES #{tuples.join(", ")}#{conflict}"
-      return Result.new(_returned_rows("#{sql} RETURNING #{returned}")) unless returned == ""
+      named = returning.is_a?(Array) ? returning.map { |c| c.to_s } : (returning.nil? ? [primary_key.to_s] : nil)
+      return Result.new(_returned_rows("#{sql} RETURNING #{returned}"), -1, named) unless returned == ""
       ActiveRecord.adapter.execute_ddl(sql)
       Result.new([], ActiveRecord.adapter.changes)
     end

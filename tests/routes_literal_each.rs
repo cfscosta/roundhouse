@@ -122,6 +122,33 @@ fn a_loop_inside_a_concern_still_sees_the_concern_options() {
     );
 }
 
+/// A resource's `path:` and `param:` read the loop variable as its name does. Rails 8.1.4's routes for the same draw.
+#[test]
+fn resource_options_read_the_loop_variable() {
+    let routes = routes_of(&draw(
+        "  namespace :admin do\n    %I(alpha_settings beta_settings).each do |name|\n      resource name, only: %I(edit update), path: \"#{name}/:company_id\"\n    end\n  end\n  %w[gamma].each { |n| resources :widgets, only: :show, param: \"#{n}_id\", path: \"#{n}s\" }\n",
+    ));
+    assert_eq!(
+        routes,
+        vec![
+            "Get /admin/alpha_settings/:company_id/edit Admin::AlphaSettingsController#edit",
+            "Patch /admin/alpha_settings/:company_id Admin::AlphaSettingsController#update",
+            "Put /admin/alpha_settings/:company_id Admin::AlphaSettingsController#update",
+            "Get /admin/beta_settings/:company_id/edit Admin::BetaSettingsController#edit",
+            "Patch /admin/beta_settings/:company_id Admin::BetaSettingsController#update",
+            "Put /admin/beta_settings/:company_id Admin::BetaSettingsController#update",
+            "Get /gammas/:gamma_id WidgetsController#show",
+        ],
+    );
+}
+
+/// An escaped Symbol element reads as the Symbol it spells, as Ruby reads `:"\x77idgets"`.
+#[test]
+fn an_escaped_symbol_element_reads_decoded() {
+    let routes = routes_of(&draw("  [:\"\\x77idgets\"].each { |p| resources :widgets, only: :index, path: p }\n"));
+    assert_eq!(routes, vec!["Get /widgets WidgetsController#index"]);
+}
+
 /// `each_with_index` binds its second parameter to the element's index, which the body may read.
 #[test]
 fn each_with_index_binds_the_index() {

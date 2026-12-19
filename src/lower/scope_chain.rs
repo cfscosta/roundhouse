@@ -49,6 +49,8 @@ pub struct ModelUniqueKeys {
     /// methods keep their own behavior instead of receiving this refusal.
     pub insert_all_refusal: Option<&'static str>,
     pub insert_all_bang_refusal: Option<&'static str>,
+    /// The primary key columns a bulk insert's `RETURNING` answers by default, when they are not `id` alone.
+    pub returning: Vec<String>,
 }
 
 /// A schema key's columns and normalized SQLite predicate. The existing
@@ -98,11 +100,17 @@ pub fn build_unique_keys(app: &crate::App) -> UniqueKeys {
         } else {
             table.primary_key_columns.clone()
         };
+        let primary_names: Vec<String> = primary.iter().map(|c| c.as_str().to_string()).collect();
         if !primary.is_empty() && !keys.iter().any(|k| k.columns == primary && k.predicate.is_none()) {
             keys.push(UniqueKey { columns: primary, predicate: None });
         }
-        if !keys.is_empty() || insert_all_refusal.is_some() || insert_all_bang_refusal.is_some() {
-            out.insert(m.name.clone(), ModelUniqueKeys { columns: keys, insert_all_refusal, insert_all_bang_refusal });
+        let returning: Vec<String> = match &m.primary_key {
+            Some(key) => vec![key.as_str().to_string()],
+            None => primary_names,
+        };
+        let returning = if returning.is_empty() || returning == ["id"] { Vec::new() } else { returning };
+        if !keys.is_empty() || insert_all_refusal.is_some() || insert_all_bang_refusal.is_some() || !returning.is_empty() {
+            out.insert(m.name.clone(), ModelUniqueKeys { columns: keys, insert_all_refusal, insert_all_bang_refusal, returning });
         }
     }
     out
@@ -797,6 +805,7 @@ fn model_relation_root(
     let ExprNode::Send { recv: Some(r), method, .. } = &*expr.node else { return None };
     if !(is_relation_chain_method(method.as_str())
         || method.as_str() == "all"
+        || method.as_str() == "unscoped"
         || scope_names.contains(method))
     {
         return None;
@@ -905,7 +914,7 @@ pub fn survey_assoc_class_methods(
     // relation, so the demand closes over the registered bodies.
     // Keyed by the defining model, as the registry is: demand on
     // `Article` for a method `ApplicationRecord` defines is demand on it.
-    let explicit_demand: HashSet<(ClassId, Symbol)> = model_demand
+    let mut explicit_demand: HashSet<(ClassId, Symbol)> = model_demand
         .iter()
         .map(|(target, name)| match class_method_owner(&app.models, target, name) {
             Some((owner, _)) => (owner.name.clone(), name.clone()),
@@ -916,6 +925,23 @@ pub fn survey_assoc_class_methods(
         for item in &model.body {
             if let ModelBodyItem::Scope { scope, .. } = item {
                 collect_implicit_self_sends(&scope.body, &model.name, &mut model_demand);
+            }
+            // A uniqueness condition's bare class method runs on the relation the lowering hands it, as a scope's does.
+            if let ModelBodyItem::Validation { validation, .. } = item {
+                for rule in &validation.rules {
+                    if let crate::dialect::ValidationRule::Uniqueness { conditions: Some(cond), .. } = rule {
+                        // Kept even when its body only wraps another class method: the lowering calls it on the
+                        // relation whatever it does, so it needs the delegate a scope body's callee may go without.
+                        let mut called = HashSet::default();
+                        collect_implicit_self_sends(&cond.body, &model.name, &mut called);
+                        for (target, name) in called {
+                            let owner = class_method_owner(&app.models, &target, &name)
+                                .map_or(target.clone(), |(owner, _)| owner.name.clone());
+                            explicit_demand.insert((owner, name.clone()));
+                            model_demand.insert((target, name));
+                        }
+                    }
+                }
             }
         }
     }
@@ -3048,6 +3074,7 @@ pub fn mentions_model_chain_start(expr: &Expr, models: &HashSet<ClassId>) -> boo
             // `Developer.first(2)` / `.last(2)`.
             if (is_relation_chain_method(method.as_str())
                 || method.as_str() == "all"
+                || (method.as_str() == "unscoped" && args.is_empty() && block.is_none())
                 || CLASS_ROOT_TERMINALS.contains(&method.as_str())
                 || counted_terminal(method, args, block.as_ref()).is_some())
                 && const_model(r, models).is_some()
@@ -3215,7 +3242,9 @@ fn is_relation_expr(e: &Expr, ctx: &Ctx, locals: &Locals) -> bool {
         ExprNode::Ivar { name } => locals.rel.contains_key(&alias_key(name, true)),
         ExprNode::Send { method, recv: Some(r), args, block: None, .. } => {
             if let Some(m) = const_model(r, ctx.models) {
-                if ctx.scope_of(&m, method) {
+                if ctx.scope_of(&m, method)
+                    || (method.as_str() == "unscoped" && args.is_empty())
+                {
                     return true;
                 }
             }
@@ -3991,6 +4020,78 @@ fn var_expr(span: crate::span::Span, name: &Symbol) -> Expr {
 }
 
 /// `ActiveRecord::Relation.new(Model)`.
+/// `ActiveRecord::Result.new(rows.map { |__attrs| … }<.compact>)`: each row
+/// built and inserted through `_insert_row` (Rails' bulk insert runs
+/// neither validations nor callbacks, and timestamps fill as its
+/// `record_timestamps` default does), answering its `columns`. `skips`
+/// guards each row on the table's unique keys, a skipped row answering
+/// `nil` that `compact` drops, as `ON CONFLICT DO NOTHING` returns no row.
+thread_local! {
+    /// Set while a statement whose value nothing reads is rewritten: its `insert_all` stays the row loop.
+    static INSERT_ALL_DISCARDED: std::cell::Cell<Option<crate::span::Span>> = const { std::cell::Cell::new(None) };
+}
+
+/// `insert_all(rows)` as a statement whose value nothing reads, at the top of `e`.
+fn is_discarded_insert_all(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { method, args, block: None, .. } if method.as_str() == "insert_all" && args.len() == 1)
+}
+
+fn inserted_rows_result(span: crate::span::Span, m: &ClassId, rows: Expr, columns: &[String], skips: bool, discarded: bool, ctx: &Ctx<'_>) -> Expr {
+    let attrs = Symbol::from("__attrs");
+    let rec = Symbol::from("__rec");
+    let send = |recv: Expr, method: &str, args: Vec<Expr>, block: Option<Expr>, parenthesized: bool| {
+        syn(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block, parenthesized })
+    };
+    let build = send(const_expr(span, m), "new", vec![var_expr(span, &attrs)], None, true);
+    let bind = syn(
+        span,
+        ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: rec.clone() }, value: build },
+    );
+    let insert = send(var_expr(span, &rec), "_insert_row", vec![], None, true);
+    let row = syn(
+        span,
+        ExprNode::Hash {
+            entries: columns
+                .iter()
+                .map(|c| {
+                    (
+                        syn(span, ExprNode::Lit { value: Literal::Str { value: c.clone() } }),
+                        send(var_expr(span, &rec), c.as_str(), vec![], None, false),
+                    )
+                })
+                .collect(),
+            kwargs: false,
+        },
+    );
+    // Not the Result a discarded call would build: a statement's value is read by nothing, and the row loop needs no Result type on the strict targets.
+    let mut body = if discarded { syn(span, ExprNode::Seq { exprs: vec![bind, insert] }) } else { syn(span, ExprNode::Seq { exprs: vec![bind, insert, row] }) };
+    if skips {
+        body = guard_on_unique_keys(span, m, &attrs, body, ctx);
+    }
+    let block = syn(
+        span,
+        ExprNode::Lambda {
+            extra_params: Vec::new(),
+            rest_param: None,
+            params: vec![attrs],
+            block_param: None,
+            block_locals: vec![rec],
+            body,
+            block_style: BlockStyle::Brace,
+        },
+    );
+    if discarded {
+        return send(rows, "each", vec![], Some(block), false);
+    }
+    let result = syn(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("Result")] });
+    let named = syn(span, ExprNode::Array {
+        elements: columns.iter().map(|c| syn(span, ExprNode::Lit { value: Literal::Str { value: c.clone() } })).collect(),
+        style: Default::default(),
+    });
+    // Not `rows.map { … }.compact` handed to `Result.new`: the columns depend on whether any row was given, and `rows` is evaluated once.
+    send(result, "inserting", vec![rows, named], Some(block), true)
+}
+
 /// Wrap an inlined `insert_all` row-save in the conflict guard Rails'
 /// `ON CONFLICT DO NOTHING` stands for:
 ///
@@ -4998,8 +5099,15 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             let ExprNode::Seq { exprs } = node else { unreachable!() };
             let mut last = None;
             let mut out = Vec::with_capacity(exprs.len());
-            for mut e in exprs {
+            let count = exprs.len();
+            for (i, mut e) in exprs.into_iter().enumerate() {
+                // Not a flag any call may take: the statement's own span, so an `insert_all` nested in its arguments keeps its Result.
+                // Not cleared after: a block in an enclosing statement's arguments is a sequence too, and the enclosing mark must survive it.
+                let enclosing = INSERT_ALL_DISCARDED.with(|d| d.get());
+                let mark = (i + 1 < count && is_discarded_insert_all(&e)).then_some(e.span).or(enclosing);
+                INSERT_ALL_DISCARDED.with(|d| d.set(mark));
                 last = rewrite(&mut e, ctx, locals);
+                INSERT_ALL_DISCARDED.with(|d| d.set(enclosing));
                 out.push(e);
             }
             *expr.node = ExprNode::Seq { exprs: out };
@@ -5073,6 +5181,18 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
                 is_relation_expr(rel, ctx, locals)
             });
             model
+        }
+        ExprNode::If { .. } => {
+            let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
+            let ExprNode::If { mut cond, mut then_branch, mut else_branch } = node else { unreachable!() };
+            rewrite(&mut cond, ctx, locals);
+            let t = rewrite(&mut then_branch, ctx, locals);
+            let e = rewrite(&mut else_branch, ctx, locals);
+            *expr.node = ExprNode::If { cond, then_branch, else_branch };
+            match (t, e) {
+                (Some(a), Some(b)) if a == b => Some(a),
+                _ => None,
+            }
         }
         _ => {
             // Any other node (If/BoolOp/Case/…): recurse children, keeping
@@ -5374,161 +5494,34 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         return None;
                     }
                 }
-                if !source_bulk && method.as_str() == "insert_all" && args.len() == 1 && block.is_none() {
-                    let attrs = Symbol::from("__attrs");
-                    let build = syn(
-                        span,
-                        ExprNode::Send {
-                            recv: Some(const_expr(span, &m)),
-                            method: Symbol::from("new"),
-                            args: vec![var_expr(span, &attrs)],
-                            block: None,
-                            parenthesized: true,
-                        },
-                    );
-                    // `_insert_row`: Rails' bulk insert runs neither
-                    // validations nor callbacks (it is one INSERT), and
-                    // neither does this. Timestamps fill, as Rails'
-                    // `record_timestamps` default does.
-                    let save = syn(
-                        span,
-                        ExprNode::Send {
-                            recv: Some(build),
-                            method: Symbol::from("_insert_row"),
-                            args: vec![],
-                            block: None,
-                            parenthesized: true,
-                        },
-                    );
-                    let save = guard_on_unique_keys(span, &m, &attrs, save, ctx);
-                    let mut args = args;
-                    *expr = syn(
-                        span,
-                        ExprNode::Send {
-                            recv: Some(args.remove(0)),
-                            method: Symbol::from("each"),
-                            args: vec![],
-                            block: Some(syn(
-                                span,
-                                ExprNode::Lambda { extra_params: Vec::new(), rest_param: None,
-                                    params: vec![attrs],
-                                    block_param: None,
-                                    block_locals: Vec::new(),
-                                    body: save,
-                                    block_style: BlockStyle::Brace,
-                                },
-                            )),
-                            parenthesized: false,
-                        },
-                    );
-                    return None;
-                }
-                // `<Model>.insert_all!(rows, returning: %w[id])` — the
-                // raising twin: no conflict guard (a duplicate raises,
-                // as `insert_all!` does), and its value is Rails'
-                // `ActiveRecord::Result` of the RETURNING columns, one
-                // row per insert (the primary key when `returning:` is
-                // left out, SQLite's default). campfire's search test
-                // reads the new ids with `.rows.flatten`.
+                // `<Model>.insert_all(rows)` and its raising twin
+                // `insert_all!(rows, returning: %w[id])` answer Rails'
+                // `ActiveRecord::Result` of the RETURNING columns, one row
+                // per insert (the primary key when `returning:` is left
+                // out, SQLite's and PostgreSQL's default); a row
+                // `insert_all` skips on a conflict answers none.
                 //
                 //   ActiveRecord::Result.new(rows.map { |__attrs|
-                //     __rec = Message.new(__attrs)
-                //     __rec._insert_row
-                //     { "id" => __rec.id } })
+                //     (__rec = Message.new(__attrs)
+                //      __rec._insert_row
+                //      { "id" => __rec.id }) unless <conflict>
+                //   }.compact)
                 //
                 // Only a literal column list (Strings or Symbols) lowers;
                 // anything else declines.
-                if !source_bulk && method.as_str() == "insert_all!" && !args.is_empty() && args.len() <= 2 && block.is_none() {
-                    let returning = insert_all_bang_returning(args.get(1));
+                let bang = method.as_str() == "insert_all!";
+                let shaped = if bang { !args.is_empty() && args.len() <= 2 } else { method.as_str() == "insert_all" && args.len() == 1 };
+                if !source_bulk && shaped && block.is_none() {
+                    let primary = || ctx.unique_keys.get(&m).map(|k| k.returning.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| vec!["id".to_string()]);
+                    let returning = if bang {
+                        if args.len() == 1 { Some(primary()) } else { insert_all_bang_returning(args.get(1)) }
+                    } else {
+                        Some(primary())
+                    };
                     if let Some(columns) = returning {
-                        let attrs = Symbol::from("__attrs");
-                        let rec = Symbol::from("__rec");
-                        let build = syn(
-                            span,
-                            ExprNode::Send {
-                                recv: Some(const_expr(span, &m)),
-                                method: Symbol::from("new"),
-                                args: vec![var_expr(span, &attrs)],
-                                block: None,
-                                parenthesized: true,
-                            },
-                        );
-                        let bind = syn(
-                            span,
-                            ExprNode::Assign {
-                                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: rec.clone() },
-                                value: build,
-                            },
-                        );
-                        let insert = syn(
-                            span,
-                            ExprNode::Send {
-                                recv: Some(var_expr(span, &rec)),
-                                method: Symbol::from("_insert_row"),
-                                args: vec![],
-                                block: None,
-                                parenthesized: true,
-                            },
-                        );
-                        let row = syn(
-                            span,
-                            ExprNode::Hash {
-                                entries: columns
-                                    .iter()
-                                    .map(|c| {
-                                        (
-                                            syn(span, ExprNode::Lit { value: Literal::Str { value: c.clone() } }),
-                                            syn(
-                                                span,
-                                                ExprNode::Send {
-                                                    recv: Some(var_expr(span, &rec)),
-                                                    method: Symbol::from(c.as_str()),
-                                                    args: vec![],
-                                                    block: None,
-                                                    parenthesized: false,
-                                                },
-                                            ),
-                                        )
-                                    })
-                                    .collect(),
-                                kwargs: false,
-                            },
-                        );
                         let mut args = args;
-                        let rows = syn(
-                            span,
-                            ExprNode::Send {
-                                recv: Some(args.remove(0)),
-                                method: Symbol::from("map"),
-                                args: vec![],
-                                block: Some(syn(
-                                    span,
-                                    ExprNode::Lambda { extra_params: Vec::new(), rest_param: None,
-                                        params: vec![attrs],
-                                        block_param: None,
-                                        block_locals: Vec::new(),
-                                        body: syn(span, ExprNode::Seq { exprs: vec![bind, insert, row] }),
-                                        block_style: BlockStyle::Brace,
-                                    },
-                                )),
-                                parenthesized: false,
-                            },
-                        );
-                        *expr = syn(
-                            span,
-                            ExprNode::Send {
-                                recv: Some(syn(
-                                    span,
-                                    ExprNode::Const {
-                                        path: vec![Symbol::from("ActiveRecord"), Symbol::from("Result")],
-                                    },
-                                )),
-                                method: Symbol::from("new"),
-                                args: vec![rows],
-                                block: None,
-                                parenthesized: true,
-                            },
-                        );
+                        let discarded = !bang && INSERT_ALL_DISCARDED.with(|d| d.get()) == Some(span);
+                        *expr = inserted_rows_result(span, &m, args.remove(0), &columns, !bang, discarded, ctx);
                         return None;
                     }
                 }
@@ -5541,6 +5534,10 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     let returns = ctx.user_returns.class.get(&(owner.clone(), method.clone())).cloned();
                     *expr = put(span, Some(r), method, args, block, parenthesized);
                     return returns;
+                }
+                if method.as_str() == "unscoped" && args.is_empty() && block.is_none() {
+                    *expr = put(span, Some(r), method, args, block, parenthesized);
+                    return Some(m);
                 }
                 if is_relation_chain_method(method.as_str())
                     || method.as_str() == "all"

@@ -2473,6 +2473,22 @@ pub(super) fn emit_form_builder_block_inline(
             out.push(accumulator_append_call(lit_str("</button>".to_string()), ctx));
             Some(out)
         }
+        FormBuilderMethod::Label => {
+            let Some(field_sym) = field_symbol(positional.first().copied()) else {
+                return Some(vec![accumulator_append_call(lit_str(String::new()), ctx)]);
+            };
+            let mut parts = vec![InterpPart::Text { value: "<label".to_string() }];
+            append_attr_parts(&mut parts, opts.as_slice());
+            if !opts_have_key(opts.as_slice(), "for") {
+                parts.push(InterpPart::Text { value: label_for_attr(binding, field_sym.as_str()) });
+            }
+            parts.push(InterpPart::Text { value: ">".to_string() });
+            let mut out = vec![accumulator_append_call(string_interp(parts), ctx)];
+            let inner = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
+            out.extend(walk_body(body, &inner));
+            out.push(accumulator_append_call(lit_str("</label>".to_string()), ctx));
+            Some(out)
+        }
         FormBuilderMethod::FieldsFor => {
             emit_fields_for(binding, &positional, opts.as_slice(), params, body, ctx)
         }
@@ -2590,6 +2606,13 @@ fn emit_fields_for(
         child_counters: Default::default(),
     });
     let body = super::form_with::rewrite_form_object_reads(body, &nested_param_str, &record_var);
+    let body = if binding.overridden.contains("index") {
+        body
+    } else {
+        let (bind, index) = super::form_with::bind_builder_index(&nested_param_str, body.span.start, opts, &["index", "child_index"]);
+        out.extend(bind);
+        super::form_with::rewrite_form_index_reads(&body, &nested_param_str, &index)
+    };
     let mut fields = super::walk_counting(&body, &inner);
     if !nested_attributes {
         out.extend(fields);
@@ -2659,16 +2682,12 @@ fn emit_nested_collection_fields(
     let counter = format!("rh_{}{depth}_{}_index", binding.form_param, nested.as_str());
     let child_index = format!("rh_{param}_child_index");
     let mut out = Vec::new();
-    let index_value = match opt("child_index") {
-        Some(explicit) => send(Some(explicit.clone()), "to_s", Vec::new(), None, false),
-        None => {
-            let mut counters = binding.child_counters.borrow_mut();
-            if !counters.contains(&counter) {
-                counters.push(counter.clone());
-            }
-            send(Some(var(&counter)), "to_s", Vec::new(), None, false)
+    {
+        let mut counters = binding.child_counters.borrow_mut();
+        if !counters.contains(&counter) {
+            counters.push(counter.clone());
         }
-    };
+    }
     let model_name = format!("{}[{}_attributes][{CHILD_INDEX_MARK}]", binding.model_name, nested.as_str());
     let mut inner = ctx.with_locals([param.to_string(), record_var.as_str().to_string()]);
     inner.form_records.push(FormBuilderBinding {
@@ -2684,17 +2703,48 @@ fn emit_nested_collection_fields(
         child_counters: Default::default(),
     });
     let body = super::form_with::rewrite_form_object_reads(body, param, &record_var);
-    let mut loop_body = Vec::new();
-    if opt("child_index").is_none() {
-        loop_body.push(Expr::new(Span::synthetic(), ExprNode::Assign {
-            target: super::LValue::Var { id: VarId(0), name: Symbol::from(counter.as_str()) },
-            value: send(Some(var(&counter)), "+", vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 1 } })], None, false),
-        }));
-    }
-    loop_body.push(Expr::new(Span::synthetic(), ExprNode::Assign {
-        target: super::LValue::Var { id: VarId(0), name: Symbol::from(child_index.as_str()) },
-        value: index_value,
-    }));
+    let tag = body.span.start;
+    let assign = |name: &str, value: Expr| Expr::new(Span::synthetic(), ExprNode::Assign {
+        target: super::LValue::Var { id: VarId(0), name: Symbol::from(name) },
+        value,
+    });
+    let bump = || Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![
+        assign(&counter, send(Some(var(&counter)), "+", vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 1 } })], None, false)),
+        var(&counter),
+    ] });
+    // Not evaluated per child: Rails reads the options Hash once, and counts a child whose `child_index:` is falsy.
+    let raw = format!("rh_{param}_raw{tag}");
+    let raw_value = match opt("child_index") {
+        Some(explicit) => {
+            let given = format!("rh_{param}_given{tag}");
+            out.push(assign(&given, explicit.clone()));
+            Expr::new(Span::synthetic(), ExprNode::If { cond: var(&given), then_branch: var(&given), else_branch: bump() })
+        }
+        None => bump(),
+    };
+    let (index_bind, index_given) = super::form_with::bind_builder_index(param, tag, opts, &["index"]);
+    out.extend(index_bind.clone());
+    let child_index_var = format!("rh_{param}_child{tag}");
+    let body = if binding.overridden.contains("index") {
+        body
+    } else {
+        super::form_with::rewrite_form_index_reads(&body, param, &var(&child_index_var))
+    };
+    let mut loop_body = vec![
+        assign(&raw, raw_value),
+        assign(&child_index, send(Some(var(&raw)), "to_s", Vec::new(), None, false)),
+    ];
+    // Not the counter itself: the child's fields may draw another child of the same association, which counts on.
+    // A falsy `index:` falls through to the child index, as Rails' `options[:index] || options[:child_index]`.
+    let value = if index_bind.is_some() {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left: index_given, right: var(&raw) },
+        )
+    } else {
+        var(&raw)
+    };
+    loop_body.push(assign(&child_index_var, value));
     let model_name_for_object = format!("{}[{}_attributes][{CHILD_INDEX_MARK}]", binding.model_name, nested.as_str());
     let builder_object = nested_builder_object(binding, nested_param, &model_name_for_object, &record_var, &body);
     let mut fields = walk_body(&body, &inner);

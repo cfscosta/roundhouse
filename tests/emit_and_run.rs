@@ -740,6 +740,8 @@ mod sti_global_id;
 mod sti_has_many;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
+#[path = "support/job_literal_defaults_app.rs"]
+mod job_literal_defaults_app;
 #[path = "support/sqlite3_batch_transaction.rs"]
 mod sqlite3_batch_transaction_contract;
 #[path = "emit_and_run/sqlite3_batch_transaction.rs"]

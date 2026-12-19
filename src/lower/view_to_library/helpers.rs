@@ -747,7 +747,26 @@ fn view_stream_name(streamables: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
                     // Rails' `to_param` of a Symbol or String is its text.
                     parts.push(Streamable::Text { value: arg.clone() });
                 } else {
-                    return None;
+                    // Arbitrary streamable expression (e.g. `row.container, :heartbeat`
+                    // where `container` is an association whose model class has a
+                    // different name): pack all non-option streamables into an Array so
+                    // runtime `Turbo::Streams::StreamName.stream_name_from` resolves
+                    // each element (`to_gid_param` for records, `to_s` otherwise).
+                    let elems: Vec<Expr> = streamables
+                        .iter()
+                        .filter(|a| !matches!(&*a.node, ExprNode::Hash { .. }))
+                        .map(|a| rewrite_helpers_in_expr(a, ctx))
+                        .collect();
+                    if elems.is_empty() {
+                        return None;
+                    }
+                    return Some(Expr::new(
+                        elems[0].span,
+                        ExprNode::Array {
+                            elements: elems,
+                            style: crate::expr::ArrayStyle::Brackets,
+                        },
+                    ));
                 }
             }
         }
@@ -1626,6 +1645,12 @@ fn project_path_arg(arg: &Expr, ctx: &ViewCtx, param: &str, typed: bool) -> Expr
     };
     match local_name {
         Some(name) => {
+            if ctx.non_model_locals.iter().any(|l| l == name.as_str()) {
+                return match super::walker::record_segment_method(arg, ctx) {
+                    Some(method) => send(Some(var_ref(name)), method, Vec::new(), None, false),
+                    None => arg.clone(),
+                };
+            }
             // The record's own `to_param` whatever the helper (`edit_mod_domain_path(domain)` is a domain name).
             let own = ctx.slug_models.iter().any(|m| *m == singularize(name.as_str()));
             send(Some(var_ref(name)), if own { "to_param" } else { param }, Vec::new(), None, false)

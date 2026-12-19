@@ -100,6 +100,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             && id.0.as_str() != "ActionView::Helpers::FormBuilder"
             && descends_from_form_builder(app, id)
             && method.as_str() != "object"
+            && (method.as_str() != "index" || overridden(id, "index"))
             && (crate::lower::classify_form_builder_method(method.as_str()).is_none() || overridden(id, method.as_str()))
         {
             out.push(Diagnostic::unsupported(
@@ -336,7 +337,9 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
 /// Why the lowering can't write Rails' value for a `datetime_local_field`
 /// call, if it can't. Rails (`Tags::DatetimeField#render`, actionview
 /// 8.1.4) writes a String `value:` as given and formats any other value
-/// as `%Y-%m-%dT%T`; with no `value:` it formats the record's. The
+/// as `%Y-%m-%dT%T`; with no `value:` it formats the record's. A
+/// `value:` typed String (or String-or-nil) is therefore written as
+/// given, nil writing none, by `push_escaped_attr`. The
 /// lowering formats a datetime or date column's stored text, which is the
 /// zone's wall time only when the app's zone is UTC, and writes a string
 /// column's value as given. `min:`/`max:`/`include_seconds:` are refused
@@ -358,8 +361,13 @@ fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Opt
         matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "value").then_some(v)
     });
     if let Some(v) = value {
-        return (!matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Nil }))
-            .then(|| "a `value:` that is not a String literal (or nil) is formatted by Rails at render, which the lowering doesn't model".to_string());
+        // A String (or nil) is Rails' value as given (nil writes none), whether literal or read;
+        // anything else Rails formats at render.
+        let string_or_nil = matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Nil })
+            || matches!(v.ty.as_ref(), Some(Ty::Str))
+            || matches!(v.ty.as_ref(), Some(Ty::Union { variants }) if variants.iter().all(|t| matches!(t, Ty::Str | Ty::Nil)));
+        return (!string_or_nil)
+            .then(|| "a `value:` that is not a String (or nil) is formatted by Rails at render, which the lowering doesn't model".to_string());
     }
     let field = field?;
     let model = match builder {
@@ -1061,7 +1069,7 @@ fn controller_shadowed_view_helpers(app: &App) -> Vec<Diagnostic> {
 
 /// Builder methods the view lowering serves outside
 /// `classify_form_builder_method`.
-const FORM_BUILDER_HANDLED_ELSEWHERE: &[&str] = &["object"];
+const FORM_BUILDER_HANDLED_ELSEWHERE: &[&str] = &["object", "index"];
 
 /// A `delegated_type` ingest did not expand (`ingest::delegated_type`
 /// fails closed on an option it does not model, or a `types:` list it

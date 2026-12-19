@@ -994,6 +994,7 @@ fn is_safe_view_helper_method(method: &str) -> bool {
             | "image_tag"
             | "stylesheet_link_tag"
             | "javascript_include_tag"
+            | "javascript_tag"
             | "asset_path"
             | "asset_url"
             | "stylesheet_href"
@@ -1016,6 +1017,7 @@ fn is_options_hash_view_helper(method: &str) -> bool {
             | "image_tag"
             | "stylesheet_link_tag"
             | "javascript_include_tag"
+            | "javascript_tag"
             | "simple_format"
             | "truncate"
     )
@@ -1468,12 +1470,16 @@ pub fn emit_spinel(app: &App) -> Vec<EmittedFile> {
 /// Ruby-family emit with the build target's resolved bind policy.
 ///
 /// `cruby` says the tree runs on a real Ruby VM (the ruby and jruby
-/// trees) rather than being compiled by spinel AOT. It reaches exactly
-/// one place — the per-test driver's `FAIL` report, which names the
-/// exception class and raise site only where `Exception#backtrace`
-/// exists (`render_autorun_shim`). The rest of the tree is the same
-/// text for both, which is why this is a flag and not a second emit.
+/// trees) rather than being compiled by spinel AOT. It reaches the
+/// per-test driver's `FAIL` report (`render_autorun_shim`) and gates
+/// Spinel-only lowering such as `OpenSSL::PKey::RSA.new` PEM rewriting.
 pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
+    expr::with_spinel_app_emit(!cruby && !expr::carries_body_statements(), || {
+        emit_spinel_with_param_binds_inner(app, param_binds, cruby)
+    })
+}
+
+fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
     let _indexes = library::install_lookup_indexes(app);
     let mut files = Vec::new();
     files.extend(emit_lowered_schema_pair(app));
@@ -1551,7 +1557,7 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
     // hand-written `runtime/ruby/action_view/route_helpers.rb` (which
     // is being kept for backward compat until callers migrate).
     let mut route_helper_funcs = crate::lower::lower_ruby_family_route_helpers(app);
-    crate::lower::routes_to_library::guard_required_segments(&mut route_helper_funcs, app);
+    crate::lower::routes_to_library::guard_required_segments(&mut route_helper_funcs, app, cruby);
     // The segment interpolations stay bare. `to_param` used to be
     // applied here, to every segment of every helper — which reads as
     // Rails-faithful but isn't, because our segments are declared

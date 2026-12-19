@@ -88,6 +88,8 @@ pub(in crate::analyze) fn register(
     // `form.object` is the form's model (unknown model → gradual);
     // nested `fields_for`/`fields` yield another builder.
     form_builder.instance_methods.insert(Symbol::from("object"), Ty::Untyped);
+    // A nested collection child's Integer index, an `index:`/`child_index:` given as written, or nil.
+    form_builder.instance_methods.insert(Symbol::from("index"), Ty::Untyped);
     // Rails' `class_attribute :field_helpers`, which a builder subclass reads in its body (maybe's `StyledFormBuilder`);
     // the Ruby family's overlay answers it (`action_view_form_builder.rb`).
     let symbols = Ty::Array { elem: std::sync::Arc::new(Ty::Sym) };

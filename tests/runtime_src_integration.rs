@@ -1567,7 +1567,11 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1233 with ActionDispatch::Request#set_header ending in a value read (+2 in action_dispatch/request.rb: Seq + trailing untyped value).
     // MEASURED 1234 merging origin/main's sum_integer delegate (+1) with the above.
     // MEASURED 1242 on merging origin/main (2a33b2c9a).
-    const CEILING: usize = 1242;
+    // MEASURED 1238 on `ActiveRecord::Result.inserting` (1234): the inlined `insert_all` hands each given row, an
+    // attribute Hash of mixed values, to its block and keeps what the block answers (+4 in active_record/connection.rb).
+    // The ceiling is the measure.
+    // MEASURED 1236 merging the two above.
+    const CEILING: usize = 1236;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
