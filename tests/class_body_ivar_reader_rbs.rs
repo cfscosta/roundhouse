@@ -29,3 +29,11 @@ fn a_class_body_hash_still_takes_the_writes() {
     let rbs = rbs("class Store\n  @stores = {}\n\n  def self.stores\n    @stores\n  end\n\n  def self.put(name)\n    stores[name.to_s] = 1\n  end\nend\n");
     assert!(rbs.contains("def self.stores: () -> Hash[String, Integer]"), "{rbs}");
 }
+
+/// The class body's ivar is the class object's: an instance reader of the same name reads an ivar no instance assigns.
+#[test]
+fn the_class_bodys_ivar_does_not_type_an_instance_reader() {
+    let rbs = rbs("class Store\n  @value = 1\n\n  def self.value\n    @value\n  end\n\n  def value\n    @value\n  end\nend\n");
+    assert!(rbs.contains("def self.value: () -> Integer"), "{rbs}");
+    assert!(!rbs.contains("def value: () -> Integer"), "{rbs}");
+}
