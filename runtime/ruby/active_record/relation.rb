@@ -658,7 +658,17 @@ module ActiveRecord
     # The in-place step of `where` / `where!`, the binds as one list.
     def where_args!(condition, args)
       merge_seedable_scope(condition) if condition.is_a?(Hash)
-      add_condition(condition, args, false)
+      if condition.is_a?(Hash) && condition.length > 1
+        # A predicate for each key, as Rails keeps them: `unscope(where: :discarded_at)`
+        # then takes that one out.
+        condition.each do |key, value|
+          one = {}
+          one[key] = value
+          add_condition(one, args, false)
+        end
+      else
+        add_condition(condition, args, false)
+      end
       self
     end
 
@@ -874,7 +884,8 @@ module ActiveRecord
 
     # `@wheres`, `@where_cols`, and `@where_null` are parallel lists:
     # entry i of cols names the columns a hash-built clause i constrains
-    # (empty for raw SQL / `or` / merge); `@where_null[i]` is true when
+    # (empty for raw SQL / `or` / `and`; a merged clause keeps those it
+    # had); `@where_null[i]` is true when
     # that clause forced NullRelation. Every push and pop goes through
     # these so the lists cannot drift apart.
     def push_where(sql)
@@ -888,6 +899,9 @@ module ActiveRecord
       @where_null << null_clause
       self
     end
+
+    def where_columns = @where_cols
+    def opaque_wheres? = @opaque_wheres
 
     def pop_where
       own_wheres
@@ -903,10 +917,11 @@ module ActiveRecord
     # bare `unscope(where: :col)` target matches.
     # Rails' `unscope(where: :col)` / `unscope(where: [:a, :b])`: drop
     # every hash-built condition on those columns, keep the rest. Only
-    # the `where:` form exists here, and a clause built from one hash
-    # naming several columns cannot be split, so that case raises
-    # instead of dropping the other columns' conditions. Raw-SQL
-    # clauses are never touched, as in Rails.
+    # the `where:` form exists here. A `where` hash is a clause per key;
+    # one clause that still names several columns (`where.not` of two
+    # keys) cannot be split, so that case raises instead of dropping the
+    # other columns' conditions. Raw-SQL clauses are never touched, as in
+    # Rails.
     def unscope(where: nil)
       spawn.unscope!(where: where)
     end
@@ -1038,7 +1053,7 @@ module ActiveRecord
       own_lists
       @records = nil
       if @opaque_wheres
-        raise NotImplementedError, "unscope(where:) after merge or or: the merged conditions are not attributed to columns here, so they would silently survive"
+        raise NotImplementedError, "unscope(where:) after or / and: their conditions are not attributed to columns here, so they would silently survive"
       end
       targets = []
       if where.is_a?(Symbol) || where.is_a?(String)
@@ -1804,10 +1819,12 @@ module ActiveRecord
 
     def merge!(other)
       unload_records
-      other.where_clauses.each do |w|
-        push_where(w)
-        @opaque_wheres = true
-      end
+      # Each clause comes with the columns it is about, so `unscope(where: :discarded_at)`
+      # still finds it here.
+      theirs = other.where_clauses
+      columns = other.where_columns
+      theirs.each_with_index { |w, i| push_where_cols(w, columns[i]) }
+      @opaque_wheres = true if other.opaque_wheres?
       merge_reference_names!(other)
       merge_orders!(other)
       mark_null! if other.null_relation?
