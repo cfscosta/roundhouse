@@ -127,6 +127,9 @@ raise "missing block form.label: #{html}" unless html.include?('<label for="cust
 raise "missing localized moment: #{html}" unless html.include?('<span class="moment">18/12 12:30</span>')
 # A dynamic Time's `in_time_zone` with no zone converts to the current one, not a NoMethodError.
 raise "no-zone in_time_zone" unless Time.at(0).in_time_zone.to_i == 0
+# An explicit nil keeps the Time as it is, as Rails' `in_time_zone(nil)` does.
+t0 = Time.at(0)
+raise "explicit-nil in_time_zone" unless t0.in_time_zone(nil).equal?(t0)
 
 puts "ALL_OK"
 "##;

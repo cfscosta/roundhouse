@@ -1852,13 +1852,12 @@ module ActiveStorage
     end
 
     # The block forms the registry answers for an attachments collection, on every target: only the ruby family's
-    # overlay includes Enumerable.
+    # overlay includes Enumerable. Not a length read once: a block that clears the rows ends the walk, as `each` does.
     def select
       out = []
       rows = attachments
       i = 0
-      n = rows.length
-      while i < n
+      while i < rows.length
         row = rows[i]
         out.push(row) if yield row
         i += 1
@@ -1870,8 +1869,7 @@ module ActiveStorage
       out = []
       rows = attachments
       i = 0
-      n = rows.length
-      while i < n
+      while i < rows.length
         row = rows[i]
         out.push(row) unless yield row
         i += 1
@@ -1882,8 +1880,7 @@ module ActiveStorage
     def find
       rows = attachments
       i = 0
-      n = rows.length
-      while i < n
+      while i < rows.length
         row = rows[i]
         return row if yield row
         i += 1
@@ -1895,8 +1892,7 @@ module ActiveStorage
       out = []
       rows = attachments
       i = 0
-      n = rows.length
-      while i < n
+      while i < rows.length
         value = yield rows[i]
         out.push(value) if value
         i += 1

@@ -51,6 +51,10 @@ end
   def counted
     "#{@count}:#{@first}#{@second}"
   end
+
+  def pair_joined
+    (@first, @second = "p", "q").join("+") + "/#{@first}"
+  end
 end
 "##,
         )
@@ -87,6 +91,7 @@ end
   <p class="dates"><%= widget_zone_dates %></p>
   <p class="memo"><%= memoized_banner %>|<%= memoized_banner %></p>
   <p class="bump"><%= bump_count %></p>
+  <p class="pair"><%= pair_joined %></p>
 <% end %>
 "#,
         )
@@ -110,6 +115,7 @@ raise "missing captured turbo-frame (must be unescaped!):\n#{body1}" unless body
 raise "bad zone dates:\n#{body1}" unless body1.include?('<p class="dates">true,true,true</p>')
 raise "bad memoized_banner #1:\n#{body1}" unless body1.include?('<p class="memo">banner:first|banner:first</p>')
 raise "compound helper ivar writes:\n#{body1}" unless body1.include?('<p class="bump">20:xy</p>')
+raise "multiple assignment value:\n#{body1}" unless body1.include?('<p class="pair">p+q/p</p>')
 
 # Second request MUST get fresh per-request memoization, not stale "first"
 body2 = req("/widgets", "tag=second")
