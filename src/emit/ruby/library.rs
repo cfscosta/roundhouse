@@ -5231,7 +5231,7 @@ fn rewrite_helper_ivars(e: &mut Expr, names: &std::collections::BTreeSet<Symbol>
                 })
                 .collect();
             // Not the bare multiple assignment first: the Seq then answers the last write, where Ruby answers the right side.
-            let saved = Symbol::from("__rh_helper_masgn");
+            let saved = Symbol::from("__rh_masgn_value");
             let saved_read = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: saved.clone() });
             let mut exprs = vec![
                 Expr::new(
