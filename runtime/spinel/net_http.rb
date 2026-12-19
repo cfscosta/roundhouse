@@ -85,27 +85,6 @@ module Net
       end
     end
     private :read_body_from_package
-
-    # Integer or nil, as CRuby answers it — `Opengraph::Fetch` applies
-    # `.to_i` and compares, so nil has to survive the read.
-    def content_length
-      v = @headers["content-length"]
-      v.nil? ? nil : v.to_i
-    end
-
-    # Blockless `response.each_header` (e.g. `response.each_header.to_h`):
-    # Spinel's `packages/net` only yields to a block, where CRuby's
-    # `Net::HTTPHeader#each_header` returns an Enumerator without a block.
-    def each_header
-      if block_given?
-        @fields.each { |k, values| yield k, values.join(", ") }
-        nil
-      else
-        out = {}
-        @fields.each { |k, values| out[k] = values.join(", ") }
-        out.each
-      end
-    end
   end
 
   class HTTP
