@@ -38,11 +38,11 @@ use crate::ident::{ClassId, Symbol};
 use crate::det::HashSet;
 
 pub fn apply_errors_full_messages_lowering(app: &mut App) {
-    apply_errors_full_messages_lowering_for(app, crate::project::BuildTarget::Spinel);
+    apply_errors_full_messages_lowering_for(app, crate::build_target::BuildTarget::Spinel);
 }
 
-pub fn apply_errors_full_messages_lowering_for(app: &mut App, target: crate::project::BuildTarget) {
-    let fold = Fold::of(app, target == crate::project::BuildTarget::Ruby);
+pub fn apply_errors_full_messages_lowering_for(app: &mut App, target: crate::build_target::BuildTarget) {
+    let fold = Fold::of(app, target == crate::build_target::BuildTarget::Ruby);
     super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, &(owner, &fold)));
     super::for_each_test_body(app, &mut |body| rewrite(body, &(None, &fold)));
     for view in &mut app.views {
