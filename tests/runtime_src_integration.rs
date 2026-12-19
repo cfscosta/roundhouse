@@ -1571,7 +1571,10 @@ fn every_runtime_method_body_concretely_typed() {
     // attribute Hash of mixed values, to its block and keeps what the block answers (+4 in active_record/connection.rb).
     // The ceiling is the measure.
     // MEASURED 1236 merging the two above.
-    const CEILING: usize = 1236;
+    // MEASURED 1245 after #2857: AttachedMany's select/reject/find/filter_map test or keep what their block answers,
+    // which Ruby reads by truthiness (+7 in active_storage.rb), and `stream_part_text` takes a stream part untyped
+    // because a strict target cannot stringify a part narrowed to String (+2 in action_view/view_helpers.rb).
+    const CEILING: usize = 1245;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
