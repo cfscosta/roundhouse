@@ -1221,7 +1221,17 @@ module ActionView
     # carried.
     def self.javascript_tag(content, opts = EMPTY_HTML_OPTS)
       body = content.to_s.gsub("]]>", "]]]]><![CDATA[>")
-      attrs = render_attrs(opts.to_h)
+      # Rails' `nonce: true` is the request's nonce, and `nonce: false` no attribute, not the words.
+      given = opts.to_h.dup
+      if given.key?(:nonce)
+        nonce = given[:nonce]
+        if nonce.is_a?(TrueClass)
+          given[:nonce] = content_security_policy_nonce
+        elsif nonce.is_a?(FalseClass)
+          given.delete(:nonce)
+        end
+      end
+      attrs = render_attrs(given)
       "<script#{attrs}>\n//<![CDATA[\n#{body}\n//]]>\n</script>"
     end
 
