@@ -2029,6 +2029,10 @@ impl<'a> BodyTyper<'a> {
                 return self.dispatch(Some(&of[0]), method, block_ret, args);
             }
             if id.0.as_str() == PARAM_VALUE {
+                // Not typed as a String's: a parameter read by `&.` reaches the emitter untyped, where the rewrite to `Time.zone.parse` cannot see it.
+                if method.as_str() == "in_time_zone" {
+                    return unknown();
+                }
                 return param_value_method(method, block_ret).unwrap_or_else(|| str_method(method));
             }
         }
@@ -3579,6 +3583,14 @@ impl<'a> BodyTyper<'a> {
                 // Mirrors TypeScript's `any | T → any` semantics.
                 if variants.iter().any(|v| matches!(v, Ty::Untyped)) {
                     return Ty::Untyped;
+                }
+                // Not answered by its String arm alone: a parameter (`String | Array | Parameters | …`) read by `&.`
+                // reaches the emitter untyped, where `String#in_time_zone` cannot be spelled `Time.zone.parse`.
+                if method.as_str() == "in_time_zone"
+                    && variants.contains(&Ty::Str)
+                    && variants.iter().any(|v| !matches!(v, Ty::Str | Ty::Nil))
+                {
+                    return unknown();
                 }
                 let mut resolved: Vec<Ty> = Vec::new();
                 for v in variants {

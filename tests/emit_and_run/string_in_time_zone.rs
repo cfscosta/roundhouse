@@ -27,3 +27,17 @@ fn string_in_time_zone_with_a_zone_of_its_own_is_reported() {
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("in_time_zone")), "{errors:#?}");
 }
+
+/// A request parameter's `in_time_zone` stays reported: `params[:at]&.in_time_zone` reaches the emitter through an
+/// untyped `&.` local, where it cannot be spelled `Time.zone.parse`.
+#[test]
+fn a_parameters_in_time_zone_is_reported() {
+    let (_, errors) = super::emit_and_run::real_blog()
+        .edit("config/routes.rb", "  root \"articles#index\"\n", "  root \"articles#index\"\n  get \"/zone\" => \"zones#show\"\n")
+        .write(
+            "app/controllers/zones_controller.rb",
+            "class ZonesController < ApplicationController\n  def show\n    at = params[:at]&.in_time_zone\n    render plain: at.to_s\n  end\nend\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("in_time_zone")), "{errors:#?}");
+}

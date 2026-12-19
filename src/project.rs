@@ -11466,10 +11466,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
             );
         }
         // `String#in_time_zone` is the Ruby family's `ActiveSupport.zone_parse`; no strict runtime parses in the app's zone.
-        if let crate::expr::ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
-            && method.as_str() == "in_time_zone"
-            && args.is_empty()
-            && crate::emit::ruby::string_or_nil(r.ty.as_ref())
+        if crate::emit::ruby::zoneless_in_time_zone(expr).is_some()
             && !matches!(target, "jruby" | "spinel" | "futamura")
         {
             emit::diagnostics::report_unsupported(
