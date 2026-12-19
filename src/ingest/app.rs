@@ -8289,10 +8289,9 @@ fn dedup_repeated_filters(app: &mut App) {
 ///
 /// Only names `owner` actually defines are touched, so a concern method
 /// reading one of the INCLUDER's constants — or any global one — is left
-/// alone to resolve where it always did. Already-qualified paths are
-/// left alone too: a single segment is the only form whose meaning
-/// changes when the `def` moves.
-fn qualify_lexical_consts(
+/// alone to resolve where it always did. A path goes by its first
+/// segment (`Errors::Torn`), which is the one looked up lexically.
+pub(super) fn qualify_lexical_consts(
     expr: &mut crate::expr::Expr,
     owner: &crate::ident::ClassId,
     consts: &crate::det::HashSet<crate::ident::Symbol>,
@@ -8301,14 +8300,12 @@ fn qualify_lexical_consts(
 
     expr.node.for_each_child_mut(&mut |child| qualify_lexical_consts(child, owner, consts));
     if let ExprNode::Const { path } = &mut *expr.node {
-        if let [segment] = &path[..] {
-            if consts.contains(segment) {
-                // Rooted (`::Owner::NAME`): the includer's own constant named like the owner doesn't answer (#2614).
-                *path = std::iter::once(crate::ident::Symbol::from(""))
-                    .chain(owner.0.as_str().split("::").map(crate::ident::Symbol::from))
-                    .chain(std::iter::once(segment.clone()))
-                    .collect();
-            }
+        if path.first().is_some_and(|first| consts.contains(first)) {
+            // Rooted (`::Owner::NAME`): the includer's own constant named like the owner doesn't answer (#2614).
+            *path = std::iter::once(crate::ident::Symbol::from(""))
+                .chain(owner.0.as_str().split("::").map(crate::ident::Symbol::from))
+                .chain(path.iter().cloned())
+                .collect();
         }
     }
 }
