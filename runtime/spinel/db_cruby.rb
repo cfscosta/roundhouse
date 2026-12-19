@@ -2285,12 +2285,17 @@ module Db
   # wrong. Bytes = BINARY-encoded and not plain ASCII (lobsters'
   # `[a, b, c].pack("CCC")` confidence_order), or any string holding a
   # NUL. An ASCII-only BINARY string stays text, as it always was.
+  # One new String for a value without a quote: `gsub` copied every value
+  # whether or not it held one, and each `+` built another (three per value;
+  # a Campfire page quotes ~35). The closing quote is appended in place, which
+  # gives the answer the second `+` gave, its encoding included.
   def self.escape_string(s)
     str = s.to_s
     if str.include?("\0") || (str.encoding == Encoding::BINARY && !str.ascii_only?)
       return "X'" + str.unpack1("H*") + "'"
     end
-    "'" + str.gsub("'", "''") + "'"
+    quoted = str.include?("'") ? str.gsub("'", "''") : str
+    ("'" + quoted) << "'"
   end
 
   def self.escape_int(n)
