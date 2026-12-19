@@ -569,18 +569,7 @@ pub(super) fn push_schema_methods(
     if runtime_relation == super::RuntimeRelation::Present
         && !model.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name")
     {
-        let name = owner.0.as_str();
-        let underscored = crate::naming::snake_case(&name.replace("::", "/"));
-        let singular = underscored.replace('/', "_");
-        let element = crate::naming::snake_case(name.rsplit("::").next().unwrap_or(name));
-        let args = vec![
-            lit_str(name.to_string()),
-            lit_str(model.i18n.model_human_name()),
-            lit_str(element),
-            lit_str(singular.clone()),
-            lit_str(crate::naming::pluralize(&singular)),
-            Expr::new(crate::span::Span::synthetic(), ExprNode::Lit { value: Literal::Sym { value: Symbol::from(underscored.as_str()) } }),
-        ];
+        let args = crate::lower::active_model_name::runtime_name_args(owner.0.as_str(), model.i18n.model_human_name());
         let mut class = Expr::new(crate::span::Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveModel"), Symbol::from("Name")] });
         class.decisions |= crate::expr::GENERATED_CONST_REF;
         let name_ty = Ty::Class { id: ClassId(Symbol::from("ActiveModel::Name")), args: vec![].into() };
