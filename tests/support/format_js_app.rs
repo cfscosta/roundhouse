@@ -15,19 +15,26 @@ pub fn app() -> emit_and_run::Overlay {
             "  def show\n  end\n",
             "  def show\n    respond_to do |format|\n      format.html\n      format.js\n    end\n  end\n",
         )
-        .write("app/views/articles/show.js.erb", "alert(\"<%= j @article.title %>\");\n")
+        .write(
+            "app/views/articles/show.js.erb",
+            "alert(\"<%= j @article.title %>\");\n<%= j raw(\"<b>x</b>\") %>|<%= j content_tag(:b, \"x\") %>|<%= j pluralize(2, %(q\"t)) %>|<%= j h(%(a\"<b)) %>\n",
+        )
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/scripts/arm\" => \"scripts#arm\"\n  get \"/scripts/header\" => \"scripts#header\"\n  get \"/open_scripts/arm\" => \"open_scripts#arm\"\n",
+            "  root \"articles#index\"\n  get \"/scripts/arm\" => \"scripts#arm\"\n  get \"/scripts/header\" => \"scripts#header\"\n  get \"/open_scripts/arm\" => \"open_scripts#arm\"\n  get \"/scripts/with_body\" => \"scripts#with_body\"\n  get \"/scripts/assigned\" => \"scripts#assigned\"\n  get \"/two_skips/arm\" => \"two_skips#arm\"\n",
         )
         .write(
             "app/controllers/scripts_controller.rb",
-            "class ScriptsController < ApplicationController\n  def arm\n    respond_to { |format| format.js { render plain: \"alert(1)\" } }\n  end\n\n  def header\n    headers[\"Content-Type\"] = \"text/javascript\"\n    render plain: \"x\"\n  end\nend\n",
+            "class ScriptsController < ApplicationController\n  def arm\n    respond_to { |format| format.js { render plain: \"alert(1)\" } }\n  end\n\n  def header\n    headers[\"Content-Type\"] = \"text/javascript\"\n    render plain: \"x\"\n  end\n\n  def with_body\n    respond_to { |format| format.js { render body: \"alert(1)\" } }\n  end\n\n  def assigned\n    respond_to { |format| format.js { self.response_body = \"alert(1)\" } }\n  end\nend\n",
         )
         .write(
             "app/controllers/open_scripts_controller.rb",
             "class OpenScriptsController < ScriptsController\n  skip_after_action :verify_same_origin_request\nend\n",
+        )
+        .write(
+            "app/controllers/two_skips_controller.rb",
+            "class TwoSkipsController < ScriptsController\n  skip_after_action :verify_same_origin_request, only: :show\n  skip_after_action :verify_same_origin_request, only: :arm\nend\n",
         )
         .write(TEST, TEST_BODY)
 }
@@ -46,7 +53,7 @@ class FormatJsControllerTest < ActionDispatch::IntegrationTest
     get article_url(@article, format: :js), xhr: true
     assert_response :success
     assert_equal "text/javascript; charset=utf-8", response.content_type
-    assert_equal %(alert("a \\&quot;q\\&quot; t");\n), response.body
+    assert_equal %(alert("a \\&quot;q\\&quot; t");\n<b>x<\\/b>|<b>x<\\/b>|2 q\\&quot;ts|a&quot;&lt;b\n), response.body
   end
 
   test "an XHR asking for text/javascript gets the js template" do
@@ -75,6 +82,22 @@ class FormatJsControllerTest < ActionDispatch::IntegrationTest
     get "/scripts/header", xhr: true
     assert_response :success
     assert_equal "text/javascript", response.content_type
+  end
+
+  test "render body and an assigned response_body in a js arm answer text/javascript, and only to an XHR" do
+    %w[/scripts/with_body /scripts/assigned].each do |path|
+      get path, headers: { "Accept" => "text/javascript" }, xhr: true
+      assert_response :success
+      assert_equal "text/javascript; charset=utf-8", response.content_type
+      assert_equal "alert(1)", response.body
+      get path, headers: { "Accept" => "text/javascript" }
+      assert_response 422
+    end
+  end
+
+  test "skips with different only: lists each lift the check for their actions" do
+    get "/two_skips/arm", headers: { "Accept" => "text/javascript" }
+    assert_response :success
   end
 
   test "skip_after_action lifts the check" do

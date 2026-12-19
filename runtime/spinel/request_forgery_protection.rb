@@ -73,6 +73,7 @@ module ActionController
     # Rails' `:null_session` (`NullSession#handle_unverified_request`): the action runs against an empty session,
     # flash and cookie jar, and none of them is written back.
     def verify_authenticity_token_or_null_session
+      mark_for_same_origin_verification!
       return nil if verified_request?
       empty = ActionDispatch::Session.new
       assign_http_session(empty)

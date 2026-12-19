@@ -239,14 +239,32 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         }
         // Rails' `escape_javascript` answers an html-safe String only for an html-safe text; `<%= %>` escapes the rest.
         EscapeJavascript { text } => {
+            // A receiverless helper (`content_tag`, `link_to`, `raw`) answers markup Rails marks html-safe.
+            // Not markup: `pluralize`, `truncate` and `word_wrap` answer text Rails leaves unsafe.
+            let markup = matches!(&*text.node, ExprNode::Send { recv: None, method, args, .. }
+                if matches!(method.as_str(), "raw" | "h" | "html_escape") && args.len() == 1 && !ctx.is_local(method.as_str())
+                    || crate::lower::view::classify_view_helper(method.as_str(), args).is_some_and(|kind| !matches!(kind,
+                        crate::lower::view::ViewHelperKind::Pluralize { .. }
+                            | crate::lower::view::ViewHelperKind::Truncate { .. }
+                            | crate::lower::view::ViewHelperKind::WordWrap { .. })));
             // Not the text as written: a helper inside it (`j truncate(…)`) lowers first, as at the top of `<%= %>`.
             let text = rewrite_helpers_in_expr(text, ctx);
-            match super::walker::safe_buffer_value(&text, ctx) {
-                Some(safe) => Some(view_helpers_call("escape_javascript", vec![lit_str_coerce(safe)])),
-                None => Some(view_helpers_call(
-                    "html_escape",
-                    vec![view_helpers_call("escape_javascript", vec![lit_str_coerce(text)])],
-                )),
+            let raw_arg = |e: &Expr| match &*e.node {
+                ExprNode::Send { recv, method, args, .. }
+                    if method.as_str() == "raw" && args.len() == 1
+                        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|p| p.as_str() == "ViewHelpers"))) =>
+                {
+                    Some(args[0].clone())
+                }
+                _ => None,
+            };
+            let js = |e: Expr| view_helpers_call("escape_javascript", vec![lit_str_coerce(e)]);
+            if let Some(safe) = raw_arg(&text).or_else(|| super::walker::safe_buffer_value(&text, ctx)) {
+                Some(js(safe))
+            } else if markup {
+                Some(js(text))
+            } else {
+                Some(view_helpers_call("html_escape", vec![js(text)]))
             }
         }
         Truncate { text, opts } => {
@@ -314,7 +332,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
             let helper_markup = is_helper_markup(content);
             let raw_value = match &*content.node {
                 ExprNode::Send { recv: None, method, args, block: None, .. }
-                    if method.as_str() == "raw" && args.len() == 1 && !ctx.is_local("raw") =>
+                    if matches!(method.as_str(), "raw" | "h" | "html_escape") && args.len() == 1 && !ctx.is_local(method.as_str()) =>
                 {
                     Some(args[0].clone())
                 }
@@ -347,7 +365,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                     // a helper's markup as the bare content takes it).
                     let safe_arg = escaped_value.and_then(|v| match &*v.node {
                         ExprNode::Send { recv: None, method, args, block: None, .. }
-                            if method.as_str() == "raw" && args.len() == 1 && !ctx.is_local("raw") =>
+                            if matches!(method.as_str(), "raw" | "h" | "html_escape") && args.len() == 1 && !ctx.is_local(method.as_str()) =>
                         {
                             Some(args[0].clone())
                         }

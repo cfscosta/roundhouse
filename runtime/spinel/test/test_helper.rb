@@ -3143,6 +3143,7 @@ module RequestDispatch
     # raises into the test, as does every exception under `:none`
     # (campfire's setting). `:all`'s 500 page is not modeled.
     rescues = Rails.application.config_test_show_exceptions != "none"
+    handled_error = false
     begin
       if Db.in_lease?
         cached = Db.query_cache_enabled?
@@ -3169,6 +3170,7 @@ module RequestDispatch
       end
     rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound => e
       raise e unless rescues
+      handled_error = true
       if controller.request_format == :json
         controller.render(%({"status":404,"error":"Not Found"}), status: 404, content_type: "application/json; charset=UTF-8")
       else
@@ -3176,12 +3178,15 @@ module RequestDispatch
       end
     rescue ActionController::ParameterMissing, ActionController::BadRequest => e
       raise e unless rescues
+      handled_error = true
       controller.render("<h1>400 Bad Request</h1>", status: 400, content_type: "text/html; charset=utf-8")
     rescue ActionController::UnknownFormat => e
       raise e unless rescues
+      handled_error = true
       controller.render(controller.unacceptable_body, status: 406, content_type: controller.unacceptable_content_type)
     rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidCrossOriginRequest => e
       raise e unless rescues
+      handled_error = true
       controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")
     end
     @__flash = controller.flash
@@ -3197,7 +3202,9 @@ module RequestDispatch
     hi = 0
     hn = controller.headers.size
     while hi < hn
-      copied_headers[controller.headers.key_at(hi)] = controller.headers.val_at(hi)
+      key = controller.headers.key_at(hi)
+      # Not kept for a rescued error: its page answers its own type, as the dispatcher sends it with no extra headers.
+      copied_headers[key] = controller.headers.val_at(hi) unless handled_error && key.to_s.downcase == "content-type"
       hi += 1
     end
     @__response = ActionResponse.new(

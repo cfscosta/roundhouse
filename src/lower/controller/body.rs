@@ -1506,10 +1506,10 @@ fn mark_render_format(body: &Expr, fmt: &str) -> Expr {
                 if entries.iter().any(|(k, _)| matches!(&*k.node,
                     ExprNode::Lit { value: Literal::Sym { value } }
                         if matches!(value.as_str(), "action" | "template"))));
-            // `render plain:` in a negotiated arm: `respond_to` set the arm's type before the block ran.
+            // `render plain:` / `body:` in a negotiated arm: `respond_to` set the arm's type before the block ran.
             let plain_untyped = matches!(&*args[0].node, ExprNode::Hash { entries, .. }
                 if entries.iter().any(|(k, _)| matches!(&*k.node,
-                    ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "plain"))
+                    ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "plain" | "body")))
                 && !entries.iter().any(|(k, _)| matches!(&*k.node,
                     ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "content_type")));
             if matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { .. } }) || names_template {
@@ -1549,6 +1549,22 @@ fn mark_render_format(body: &Expr, fmt: &str) -> Expr {
                 block: block.clone(),
                 parenthesized: *parenthesized,
             }
+        }
+        // `self.response_body = …` in a js arm answers the arm's type, which `respond_to` set before the block ran.
+        ExprNode::Send { recv: Some(r), method, args, .. }
+            if fmt == "js" && method.as_str() == "response_body=" && args.len() == 1 && matches!(&*r.node, ExprNode::SelfRef) =>
+        {
+            let set_type = Expr::new(
+                body.span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(body.span, ExprNode::SelfRef)),
+                    method: Symbol::from("content_type="),
+                    args: vec![Expr::new(body.span, ExprNode::Lit { value: Literal::Str { value: mime_for_format(fmt).to_string() } })],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            ExprNode::Seq { exprs: vec![set_type, body.clone()] }
         }
         ExprNode::Seq { exprs } => ExprNode::Seq {
             exprs: exprs.iter().map(|e| mark_render_format(e, fmt)).collect(),
