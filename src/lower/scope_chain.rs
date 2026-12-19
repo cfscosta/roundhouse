@@ -5511,7 +5511,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     return None;
                 }
             }
-            *expr = put(span, None, method, args, block, parenthesized);
+            kept_send(expr, None, method, args, block, parenthesized);
             None
         }
         Some(r) => {
@@ -6514,10 +6514,20 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                 }
             }
 
-            *expr = put(span, Some(r), method, args, block, parenthesized);
+            kept_send(expr, Some(r), method, args, block, parenthesized);
             None
         }
     }
+}
+
+/// A send this pass leaves as written, over parts it may have rewritten: the same call keeps what the analysis said of
+/// it (its type, its hint, its decisions), where a fresh node would drop them. A view's `io << chunk` keeps the
+/// `StringBuilderAppend` hint the Ruby emitter reads to freeze the chunk; `article.body` keeps the String type that
+/// tells a route helper's argument from a record. An unsupported-construct diagnostic the analysis attached is left
+/// behind, as the fresh node left it: the emit of a body this pass rewrites has always gone without it.
+fn kept_send(expr: &mut Expr, recv: Option<Expr>, method: Symbol, args: Vec<Expr>, block: Option<Expr>, parenthesized: bool) {
+    *expr.node = ExprNode::Send { recv, method, args, block, parenthesized };
+    crate::expr::ExprCold::set_diagnostic(&mut expr.cold, None);
 }
 
 /// Hand `rel_param` to every receiver-less call of one of `self_model`'s
