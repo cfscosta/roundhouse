@@ -17135,13 +17135,30 @@ fn walk_dir_into_skipping(
 /// or keys. Encrypted material (`*.ejson`, `credentials.yml.enc`,
 /// `master.key`) has no data extension and is never copied.
 fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
-    fn data_file(name: &str) -> bool {
-        let name = name.strip_suffix(".erb").unwrap_or(name);
-        [".yml", ".yaml", ".json"].iter().any(|ext| name.ends_with(ext))
+    fn data_file(rel: &str, name: &str) -> bool {
+        let stripped = name.strip_suffix(".erb").unwrap_or(name);
+        if [".yml", ".yaml", ".json"].iter().any(|ext| stripped.ends_with(ext)) {
+            return true;
+        }
+        (rel.starts_with("config/")
+            || rel.starts_with("script/")
+            || rel.starts_with("docs/")
+            || rel.starts_with("images/"))
+            && !name.ends_with(".rb")
     }
-    fn secret(name: &str) -> bool {
+    fn secret(rel: &str, name: &str) -> bool {
         let lower = name.to_ascii_lowercase();
-        ["credential", "secret", "password", "master.key"].iter().any(|word| lower.contains(word)) || lower.ends_with(".key")
+        if ["secret", "password", "master.key"].iter().any(|word| lower.contains(word))
+            || lower.ends_with(".key")
+        {
+            return true;
+        }
+        if lower.contains("credential") {
+            let is_helper_script =
+                (rel.starts_with("images/") || rel.starts_with("script/")) && !lower.contains('.');
+            return !is_helper_script;
+        }
+        false
     }
     let canonical_root = fs::canonicalize(root).ok();
     let mut stack = vec![(root.to_path_buf(), String::new())];
@@ -17151,11 +17168,11 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || secret(&name) {
+            let rel = format!("{prefix}{name}");
+            if name.starts_with('.') || secret(&rel, &name) {
                 continue;
             }
             let Ok(ty) = entry.file_type() else { continue };
-            let rel = format!("{prefix}{name}");
             // A symlinked data file is carried by its contents when it
             // resolves to a regular file inside the app; a link that leaves
             // the app (or a symlinked directory) is not followed.
@@ -17169,13 +17186,16 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
                         return false;
                     };
                     let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                    let inside_rel = parts.join("/");
                     let excluded = parts.iter().enumerate().any(|(i, part)| {
                         part.starts_with('.')
-                            || secret(part)
+                            || secret(&inside_rel, part)
                             || (i + 1 < parts.len() && SKIP_DIRS.contains(&part.as_str()))
                             || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
                     });
-                    !excluded && parts.join("/") != "config/database.yml" && parts.last().is_some_and(|last| data_file(last))
+                    !excluded
+                        && inside_rel != "config/database.yml"
+                        && parts.last().is_some_and(|last| data_file(&inside_rel, last))
                 });
             if ty.is_dir() {
                 // `out/` is the CLI's default output root (`out/<target>`):
@@ -17184,7 +17204,7 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
                 if !SKIP_DIRS.contains(&name.as_str()) && !top_skip {
                     stack.push((entry.path(), format!("{rel}/")));
                 }
-            } else if (ty.is_file() || linked_file) && data_file(&name) && rel != "config/database.yml" {
+            } else if (ty.is_file() || linked_file) && data_file(&rel, &name) && rel != "config/database.yml" {
                 // Not UTF-8: `collect_binary_assets` carries what it can.
                 if let Ok(content) = fs::read_to_string(entry.path()) {
                     out.push((rel, content));

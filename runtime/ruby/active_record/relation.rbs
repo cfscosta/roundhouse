@@ -232,6 +232,8 @@ module ActiveRecord
     def joins: (*(String | Symbol) specs) -> Relation
     def joins_specs!: (String method, Array[String | Symbol] specs) -> Relation
     def joins!: (String | Symbol spec) -> Relation
+    def append_join_clauses!: (String frag) -> nil
+    def split_join_clauses: (String frag) -> Array[String]
     def join_fragment: (String | Symbol spec) -> String
     def left_outer_joins: (*(String | Symbol) specs) -> Relation
     def left_joins: (*(String | Symbol) specs) -> Relation
