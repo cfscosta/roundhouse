@@ -569,7 +569,9 @@ module Params
     end
     return "a #{kind}'s multiparameter hour 24 is only midnight, as Rails raises for any other" if parts[4] == 24 && (parts[5] != 0 || parts[6] != 0)
     # Not years past four digits: the column's text writer spells a year in four, and a time's year is 2000 whatever was sent.
-    return "a #{kind}'s multiparameter year #{parts[1]} is outside 1 to 9999, which is not reproduced" if kind != "time" && (parts[1] < 1 || parts[1] > 9999)
+    carried = Params.multiparameter_temporal_parts(text, kind)
+    # Not the year as sent alone: 9999-12-31 24:00 carries into year 10000.
+    return "a #{kind}'s multiparameter year #{carried[1]} is outside 1 to 9999, which is not reproduced" if kind != "time" && (parts[1] < 1 || carried[1] > 9999)
     ""
   end
 
