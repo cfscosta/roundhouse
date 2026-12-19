@@ -4173,6 +4173,8 @@ end
     // After the concern splices, which copy items in unfolded.
     super::lock_versions::fold_lock_versions(&mut app);
     super::gem_hooks::view_component_templates(&mut app, vfs);
+    // A component's template is compiled just above, after the pass that lowers a view's `time_tag`.
+    super::time_tag::lower_time_tags(&mut app);
     // After the concern splice, which carries an `included do`'s declarations into each includer; before analysis,
     // which types the accessors and the alias's methods as the model's own.
     super::store_accessor::expand(&mut app);
@@ -7368,10 +7370,13 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                 .flat_map(|module| std::iter::once((module, Pick::Own)).chain(carried.get(module).into_iter().flatten().rev().map(|m| (*m, Pick::Carried))))
                 .collect()
         }
-        let mut passes = in_place(&queue[..ahead], &carried);
-        passes.extend(hook_order.iter().rev().map(|module| (*module, Pick::Hooked)));
-        passes.extend(in_place(&queue[ahead..], &carried));
-        for (module, pick) in passes {
+        // Track whether each pass sits behind the controller's own methods in
+        // Ruby's MRO (`include` / `included` hooks do; `prepend` sits ahead).
+        let mut passes: Vec<(&crate::ident::ClassId, Pick, bool)> =
+            in_place(&queue[..ahead], &carried).into_iter().map(|(m, p)| (m, p, false)).collect();
+        passes.extend(hook_order.iter().rev().map(|module| (*module, Pick::Hooked, true)));
+        passes.extend(in_place(&queue[ahead..], &carried).into_iter().map(|(m, p)| (m, p, true)));
+        for (module, pick, after_controller) in passes {
             let own = module_methods.get(module).into_iter().flatten();
             let by_hook = hook_methods.get(module).into_iter().flatten();
             let picked: Vec<&&crate::dialect::MethodDef> = match pick {
@@ -7399,15 +7404,26 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     method
                 } else {
                     // Not dropped where the winning copy calls `super` (Devise's `Helpers#expire_data_after_sign_out!`
-                    // over `SignInOut`'s): Ruby runs this one there, which the flattened controller keeps under its own name.
+                    // over `SignInOut`'s, or a controller overriding its own included concern's method with `super`):
+                    // Ruby runs this one there, which the flattened controller keeps under its own name.
                     // The chain's end: the definition of the name, or a shadowed one kept under its own, that still calls `super`.
                     let chained = |name: &crate::ident::Symbol| {
                         *name == method.name || name.as_str().strip_prefix("__super").is_some_and(|rest| rest.ends_with(&format!("_{}", method.name.as_str())))
                     };
-                    let Some(winner) = methods.iter_mut().chain(actions.iter_mut()).find_map(|item| match item {
-                        ControllerBodyItem::Action { action, .. } if chained(&action.name) && calls_super(&action.body) => Some(action),
-                        _ => None,
-                    }) else {
+                    let body_candidates = if after_controller {
+                        controller.body.as_mut_slice()
+                    } else {
+                        &mut []
+                    };
+                    let Some(winner) = methods
+                        .iter_mut()
+                        .chain(actions.iter_mut())
+                        .chain(body_candidates.iter_mut())
+                        .find_map(|item| match item {
+                            ControllerBodyItem::Action { action, .. } if chained(&action.name) && calls_super(&action.body) => Some(action),
+                            _ => None,
+                        })
+                    else {
                         continue;
                     };
                     // Not a winner that forwards anonymously (`def f(...)`, `def f(**)`): its `super` passes what no name holds.

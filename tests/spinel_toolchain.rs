@@ -518,6 +518,10 @@ mod gem_reopen_source;
 mod gem_nested_once_contract;
 #[path = "spinel_toolchain/gem_nested_once.rs"]
 mod gem_nested_once;
+#[path = "support/inserted_rows_result_app.rs"]
+mod inserted_rows_result_app;
+#[path = "spinel_toolchain/inserted_rows_result.rs"]
+mod inserted_rows_result;
 #[path = "support/stdlib_singleton.rs"]
 mod stdlib_singleton_contract;
 #[path = "spinel_toolchain/sti_has_many.rs"]
@@ -526,6 +530,10 @@ mod sti_has_many;
 mod sti_has_many_app;
 #[path = "spinel_toolchain/stdlib_singleton.rs"]
 mod stdlib_singleton;
+#[path = "support/job_literal_defaults_app.rs"]
+mod job_literal_defaults_app;
+#[path = "spinel_toolchain/job_literal_defaults.rs"]
+mod job_literal_defaults;
 #[path = "support/mutable_literals.rs"]
 mod mutable_literals_contract;
 #[path = "spinel_toolchain/mutable_literals.rs"]

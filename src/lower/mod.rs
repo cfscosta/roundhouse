@@ -862,6 +862,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         }
     }
     crate::ingest::class_new_factory::restore_runtime_fallbacks(app, target);
+    // The restored bodies are from before target preparation, where JRuby's `Ractor.make_shareable` was rewritten.
+    if target == crate::build_target::BuildTarget::Jruby {
+        crate::lower::ractor_shareable::lower(app);
+    }
     debug_assert!(
         post_analyze_pass_order_is_sound(),
         "POST_ANALYZE_PASS_ORDER violates a declared runs_after constraint",

@@ -1356,7 +1356,26 @@ fn build_methods(
     let has_descendants = all_controllers
         .iter()
         .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
-    let inlining_ordered = own_filter_inlining_is_ordered(controller, &privs) && !has_descendants;
+    // Nor behind a user `process_action` hook: it can hand `super` another action, while Rails still selects the
+    // filters by the routed one, so a filter spliced into the routed action's body would not run.
+    // Only a hook that may hand super another action keeps its own filters out of the bodies; one that passes the
+    // routed action on keeps the splice, which runs inside an earlier around callback as Rails runs it.
+    let pa_hooked = std::iter::once(controller)
+        .chain(ancestor_chain(controller, all_controllers))
+        .any(|c| {
+            c.actions().any(|a| {
+                let first = a.params.fields.keys().next().or_else(|| a.opt_params.first().map(|(n, _)| n));
+                let defaults: Vec<&Expr> = a
+                    .opt_params
+                    .iter()
+                    .map(|(_, d)| d)
+                    .chain(a.kw_params.iter().filter_map(|(_, d)| d.as_ref()))
+                    .collect();
+                a.name.as_str() == "process_action" && process_action::hook_may_redirect(&a.body, first, &defaults)
+            })
+        });
+    let inlining_ordered =
+        own_filter_inlining_is_ordered(controller, &privs) && !has_descendants && !pa_hooked;
     let own_skipped = own_skipped_before_targets(controller);
     let resolve_own = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| {
         if let Some(a) = privs
@@ -1586,6 +1605,19 @@ fn build_methods(
             view_ivars,
             partials,
         ) || calls_default_render;
+        // Behind a user hook the dispatcher's parameter is what the hook passed to `super`; selective filters read the
+        // routed `action_name` instead, which the entry must then set.
+        let selective = |only: &[Symbol], except: &[Symbol]| !(only.is_empty() && except.is_empty());
+        let stmt_selective = |p: &PreambleStmt| match p {
+            PreambleStmt::Call { filter, .. } => selective(&filter.only, &filter.except),
+            PreambleStmt::Block { only, except, .. } => selective(only, except),
+            PreambleStmt::Lead { .. } => false,
+        };
+        let reads = reads
+            || (wrapped_pa
+                && (preamble.iter().any(stmt_selective)
+                    || wraps.after.iter().any(stmt_selective)
+                    || wraps.around.iter().any(|f| selective(&f.only, &f.except))));
         dispatcher_reads_action_name = reads;
         let mut dispatcher = synthesize_process_action(
             &preamble,
@@ -1731,6 +1763,43 @@ fn build_methods(
                     .map(|pos| user_candidates.remove(pos))
             })
             .or_else(|| user_candidates.pop());
+        if has_dispatcher {
+            let arms: crate::det::HashSet<Symbol> =
+                publics_inlined.iter().map(|a| a.name.clone()).chain(inherited.iter().cloned()).collect();
+            let scan = |e: &Expr| process_action::report_unrouted_super_targets(e, &arms);
+            // Only the topmost hook's `super` reaches the dispatcher (a lower one's reaches its parent's hook), and
+            // only its last definition is emitted; the first positional's default never runs, dispatch supplies it.
+            let last_hook = |c: &Controller| c.actions().filter(|a| a.name.as_str() == "process_action").last().cloned();
+            let top_at = pa_ancestors.iter().position(|anc| last_hook(anc).is_some());
+            // The top hook runs only when every hook below it (middle ancestors, this controller's own) calls super.
+            let reaches_top = top_at.is_some_and(|i| {
+                pa_ancestors[i + 1..].iter().filter_map(|anc| last_hook(anc)).all(|a| {
+                    let skip = usize::from(a.params.fields.is_empty());
+                    process_action::expr_has_super(&a.body)
+                        || a.opt_params.iter().skip(skip).any(|(_, d)| process_action::expr_has_super(d))
+                        || a.kw_params.iter().filter_map(|(_, d)| d.as_ref()).any(process_action::expr_has_super)
+                }) && user_method.as_ref().is_none_or(|u| {
+                    process_action::expr_has_super(&u.body)
+                        || u.params.iter().skip(1).filter_map(|p| p.default.as_ref()).any(process_action::expr_has_super)
+                })
+            });
+            match top_at.map(|i| last_hook(pa_ancestors[i])) {
+                Some(Some(a)) => {
+                    if reaches_top {
+                        scan(&a.body);
+                        let skip = usize::from(a.params.fields.is_empty());
+                        a.opt_params.iter().skip(skip).for_each(|(_, d)| scan(d));
+                        a.kw_params.iter().filter_map(|(_, d)| d.as_ref()).for_each(scan);
+                    }
+                }
+                _ => {
+                    if let Some(user) = &user_method {
+                        scan(&user.body);
+                        user.params.iter().skip(1).filter_map(|p| p.default.as_ref()).for_each(scan);
+                    }
+                }
+            }
+        }
 
         if !chained_pa {
             if let (Some(disp_idx), Some(user_method)) = (disp_idx_opt, user_method) {

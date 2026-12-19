@@ -223,3 +223,20 @@ fn a_component_renders_a_component_beside_an_unrelated_identifier_method() {
         "<section><p class=\"greeting\">Hello, A&lt;B! (1 article)</p>\n</section>\nkept.png\n",
     );
 }
+
+/// A component's `time_tag` is lowered to the builder as a view's is: its template is compiled after the pass that
+/// lowers a view's, so the call stayed a bare `time_tag(…)` that the Spinel tree could not resolve.
+#[test]
+fn a_components_time_tag_is_lowered_to_the_builder() {
+    let Some(app) = app() else { return };
+    let (emitted, _errors) = app
+        .write(
+            "app/components/stamp_component.rb",
+            "class StampComponent < ViewComponent::Base\n  def initialize(at:)\n    @at = at\n  end\nend\n",
+        )
+        .write("app/components/stamp_component.html.erb", "<%= time_tag(@at, \"noon\", class: \"t\") %>\n")
+        .emit(roundhouse::project::BuildTarget::Spinel);
+    let source = std::fs::read_to_string(emitted.join("app/models/stamp_component.rb")).expect("component");
+    assert!(source.contains("<time"), "{source}");
+    assert!(!source.contains("time_tag("), "{source}");
+}
