@@ -771,3 +771,17 @@ unless ERB::Util.respond_to?(:json_escape)
     end
   end
 end
+
+# On CRuby, `caller_locations` carries absolute paths rooted at `Dir.pwd`;
+# returning `Dir.pwd` from `Rails.root` (instead of shared `"."`) matches
+# Rails' `Pathname` so `location.path.start_with?(Rails.root.join("app").to_s)`
+# matches app callsites accurately while keeping `Rails.root.join(...)` valid.
+module Rails
+  def self.root
+    AppPath.new(Dir.pwd)
+  end
+
+  def self.public_path
+    AppPath.new(File.join(Dir.pwd, "public"))
+  end
+end
