@@ -2565,7 +2565,12 @@ fn emit_fields_for(
     };
     // Rails' `fields_for` builds the parent's `builder:` again: an override runs on that object, as the form's do, and a
     // partial handed the nested builder gets it.
-    if let Some(assign) = nested_builder_object(binding, &nested_param, &model_name, &record_var, body, None) {
+    // The options' index once, before the builder takes it: an overriding builder's own `index` reads it, as the stock
+    // read below does.
+    let (index_bind, index_value) = super::form_with::bind_builder_index(&nested_param_str, body.span.start, opts, &["index", "child_index"]);
+    out.extend(index_bind.clone());
+    let handed = index_bind.is_some().then(|| index_value.clone());
+    if let Some(assign) = nested_builder_object(binding, &nested_param, &model_name, &record_var, body, handed) {
         out.push(assign);
     }
     let mut inner = ctx.with_locals([nested_param_str.clone()]);
@@ -2593,9 +2598,7 @@ fn emit_fields_for(
     let body = if binding.overridden.contains("index") {
         body
     } else {
-        let (bind, index) = super::form_with::bind_builder_index(&nested_param_str, body.span.start, opts, &["index", "child_index"]);
-        out.extend(bind);
-        super::form_with::rewrite_form_index_reads(&body, &nested_param_str, &index)
+        super::form_with::rewrite_form_index_reads(&body, &nested_param_str, &index_value)
     };
     let mut fields = super::walk_counting(&body, &inner);
     if !nested_attributes {
