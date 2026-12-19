@@ -181,3 +181,17 @@ fn serialized_json_fixtures_and_spliced_test_case_constants() {
         .run_test("test/models/json_fixture_and_const_test.rb");
     run.assert_passes();
 }
+
+// An app that requires prism and reopens `Prism` keeps the require: its reopen is over the bundled library, not a
+// replacement of it, so `Prism.parse` still answers.
+#[test]
+fn a_prism_reopen_after_its_require_keeps_the_library() {
+    let run = emit_and_run::real_blog()
+        .write(
+            "app/models/prism_probe.rb",
+            "require \"prism\"\n\nmodule Prism\n  def self.probe_ok?(source)\n    Prism.parse(source).success?\n  end\nend\n",
+        )
+        .run_ruby("raise \"prism reopen lost the library\" unless Prism.probe_ok?(\"1 + 1\")\nputs \"prism_ok\"\n");
+    run.assert_passes();
+    assert!(run.stdout.contains("prism_ok"), "{}", run.stdout);
+}
