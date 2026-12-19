@@ -1554,7 +1554,20 @@ module ActionView
     # the only method that spells the suffix, and the reader
     # (`Turbo::Streams::StreamName.verified`) lives beside the reopen.
     def self.signed_stream_name(stream)
-      Base64.strict_encode64(JSON.generate(stream)) + "--unsigned"
+      Base64.strict_encode64(JSON.generate(stream_name_text(stream))) + "--unsigned"
+    end
+
+    # Rails' `stream_name_from`: an Array's parts joined with `:` (`turbo_stream_from 42, :updates` is "42:updates"),
+    # not the Array serialized, which the subscriber decodes to another name than the broadcast's.
+    def self.stream_name_text(stream)
+      parts = []
+      if stream.is_a?(Array)
+        stream.each { |part| parts << part.to_s }
+      else
+        # Not interpolated: Rust writes an interpolated Value with its JSON quotes.
+        parts << stream.to_s
+      end
+      parts.join(":")
     end
   
     # ── form_with primitives ─────────────────────────────────────────
