@@ -994,6 +994,7 @@ fn is_safe_view_helper_method(method: &str) -> bool {
             | "image_tag"
             | "stylesheet_link_tag"
             | "javascript_include_tag"
+            | "javascript_tag"
             | "asset_path"
             | "asset_url"
             | "stylesheet_href"
@@ -1016,6 +1017,7 @@ fn is_options_hash_view_helper(method: &str) -> bool {
             | "image_tag"
             | "stylesheet_link_tag"
             | "javascript_include_tag"
+            | "javascript_tag"
             | "simple_format"
             | "truncate"
     )
