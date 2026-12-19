@@ -154,6 +154,24 @@ fn refuses_param(p: &str, top: &[String], nested: &[String]) -> bool {
     !top.iter().any(|n| n == p) && nested.iter().any(|n| n == p)
 }
 
+fn capture_body_writes_erb_buf(expr: &Expr) -> bool {
+    let mut writes = false;
+    fn walk(e: &Expr, writes: &mut bool) {
+        if *writes {
+            return;
+        }
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node
+            && name.as_str() == "_buf"
+        {
+            *writes = true;
+            return;
+        }
+        e.node.for_each_child(&mut |c| walk(c, writes));
+    }
+    walk(expr, &mut writes);
+    writes
+}
+
 fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     match &*stmt.node {
         // Prologue `_buf = ""` — drop; we inject `io = String.new` once
@@ -258,6 +276,48 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                     },
                 ),
             ]
+        }
+        // `<% frame = capture do %>...<% end %>` — capture an ERB template
+        // block into a fresh accumulator and bind the html-safe result to
+        // `name`, instead of leaving raw `_buf = _buf + ...` inside a runtime
+        // `ActionView::ViewHelpers.capture` block.
+        ExprNode::Assign { target: LValue::Var { name, id }, value }
+            if matches!(
+                &*value.node,
+                ExprNode::Send { recv: None, method, args, block: Some(block), .. }
+                    if method.as_str() == "capture"
+                        && args.is_empty()
+                        && matches!(&*block.node, ExprNode::Lambda { params, .. } if params.is_empty())
+            ) =>
+        {
+            let ExprNode::Send { block: Some(block), .. } = &*value.node else { unreachable!() };
+            let ExprNode::Lambda { body, .. } = &*block.node else { unreachable!() };
+            let cap = format!("__cap_{}", name.as_str());
+            let cap_ctx = ViewCtx { accumulator: cap.clone(), ..ctx.inlined() };
+            let mut out = vec![assign_accumulator_string_new(&cap)];
+            if capture_body_writes_erb_buf(body) {
+                out.extend(walk_body(body, &cap_ctx));
+            } else {
+                out.extend(emit_io_append(body, &cap_ctx));
+            }
+            let safe = Expr::new(
+                stmt.span,
+                ExprNode::Send {
+                    recv: Some(accumulator_result_ref(&cap)),
+                    method: Symbol::from("html_safe"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            out.push(Expr::new(
+                stmt.span,
+                ExprNode::Assign {
+                    target: LValue::Var { name: name.clone(), id: *id },
+                    value: safe,
+                },
+            ));
+            out
         }
         // Template-local assignment (`<% flagged = comment.current_vote
         // && … %>`) — a real statement, not output; later

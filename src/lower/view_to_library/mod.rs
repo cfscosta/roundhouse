@@ -5316,7 +5316,7 @@ pub(crate) fn local_assigns_key(expr: &Expr) -> Option<String> {
     else {
         return None;
     };
-    if method.as_str() != "[]" || args.len() != 1 {
+    if !matches!(method.as_str(), "[]" | "fetch") || args.len() != 1 {
         return None;
     }
     // Prism parses the bare name as an implicit-self Send in a template
