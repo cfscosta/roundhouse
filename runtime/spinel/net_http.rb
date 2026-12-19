@@ -244,6 +244,8 @@ module Net
       TcpSocketStub.check(target, port)
       return TCPSocket.new(target, port) if limit <= 0
       TCPSocket.new(target, port, connect_timeout: limit)
+    rescue IO::TimeoutError
+      raise OpenTimeout
     end
 
     # The package's `#request`, re-stated: a request on an unstarted
