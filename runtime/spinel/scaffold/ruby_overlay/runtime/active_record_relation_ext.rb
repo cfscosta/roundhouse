@@ -129,5 +129,15 @@ module ActiveRecord
       end
       rh_shared_integer_list_predicate(qcol, vals, limit)
     end
+
+    # Rails' `QueryMethods#select`: with a block and no column specs, delegates
+    # to `Enumerable#select` over the loaded records (`rel.select { |r| ... }`);
+    # otherwise delegates to the SQL projection in the shared Relation.
+    alias_method :rh_shared_select, :select
+
+    def select(*specs, &block)
+      return to_a.select(&block) if block && specs.empty?
+      rh_shared_select(*specs)
+    end
   end
 end
