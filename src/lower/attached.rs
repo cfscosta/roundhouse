@@ -206,20 +206,23 @@ fn rewrite_attach(e: &mut Expr) {
     // / `from_attachable` calls so the Many proxy's APPEND semantics
     // run once per element (has_one still replaces via attach_blob).
     if let ExprNode::Array { elements, .. } = &*args[0].node {
-        let steps: Vec<Expr> = elements
-            .iter()
-            .map(|attachable| {
-                let mut step = Expr::new(
-                    e.span,
-                    attach_blob_from_attachable(recv_expr.clone(), attachable.clone()),
-                );
-                step.ty = Some(Ty::Nil);
-                step
-            })
-            .collect();
+        let (bind, proxy) = bind_proxy(recv_expr);
+        let mut exprs = vec![bind];
+        exprs.extend(elements.iter().flat_map(|attachable| attach_one(proxy.clone(), attachable.clone())));
         e.set_diagnostic(None);
         e.ty = Some(Ty::Nil);
-        *e.node = ExprNode::Seq { exprs: steps };
+        *e.node = ExprNode::Seq { exprs };
+        return;
+    }
+    // `attach(*files)` and `attach(blobs)`, a list the source holds in a
+    // value: Rails attaches each of them. `from_attachable` takes one and
+    // answers nil to an Array, so the call attached nothing, silently.
+    if recv_expr.ty.as_ref().is_some_and(ty_is_attached_many)
+        && let Some(list) = attachable_list(&args[0])
+    {
+        e.set_diagnostic(None);
+        e.ty = Some(Ty::Nil);
+        *e.node = attach_each(recv_expr, list);
         return;
     }
     let attachable = args[0].clone();
@@ -330,8 +333,132 @@ fn grounded_io_call(
     }
 }
 
+/// What a `has_many_attached` proxy's `attach` goes over when its argument
+/// can be a list: Rails takes `attach(*attachables)` and flattens them. An
+/// Array is gone over as it is; a splat of anything else as `[*files]`
+/// (nil is none, one file is one); a value that may be a list or not, a
+/// params read or an untyped parameter, as `[files].flatten`.
+fn attachable_list(arg: &Expr) -> Option<Expr> {
+    let is_array = |e: &Expr| matches!(e.ty, Some(Ty::Array { .. }));
+    let list_of = |arg: Expr| {
+        let span = arg.span;
+        let mut list = Expr::new(span, ExprNode::Array { elements: vec![arg], style: Default::default() });
+        list.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) });
+        list
+    };
+    match &*arg.node {
+        ExprNode::Splat { value } if is_array(value) => Some(value.clone()),
+        ExprNode::Splat { .. } => Some(list_of(arg.clone())),
+        _ if is_array(arg) => Some(arg.clone()),
+        _ if arg.ty.as_ref().is_none_or(may_be_a_list) => {
+            let list = list_of(arg.clone());
+            let (span, ty) = (list.span, list.ty.clone());
+            let mut flat = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(list),
+                    method: Symbol::from("flatten"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            flat.ty = ty;
+            Some(flat)
+        }
+        _ => None,
+    }
+}
+
+fn may_be_a_list(ty: &Ty) -> bool {
+    match ty {
+        Ty::Array { .. } | Ty::Untyped | Ty::Var { .. } => true,
+        Ty::Union { variants } => variants.iter().any(may_be_a_list),
+        _ => false,
+    }
+}
+
+/// `list.each { |x| recv.attach(x) }`, each through `from_attachable`, with
+/// `recv` read once, ahead of the list.
+fn attach_each(recv: Expr, list: Expr) -> ExprNode {
+    let span = list.span;
+    let name = Symbol::from("_attachable");
+    let list_ty = list.ty.clone();
+    let mut attachable = Expr::new(
+        span,
+        ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() },
+    );
+    attachable.ty = match &list_ty {
+        Some(Ty::Array { elem }) => Some((**elem).clone()),
+        _ => None,
+    };
+    let (bind, proxy) = bind_proxy(recv);
+    let mut body = Expr::new(span, ExprNode::Seq { exprs: attach_one(proxy, attachable) });
+    body.ty = Some(Ty::Nil);
+    let block = Expr::new(
+        span,
+        ExprNode::Lambda {
+            params: vec![name],
+            extra_params: vec![],
+            rest_param: None,
+            block_param: None,
+            block_locals: vec![],
+            body,
+            block_style: crate::expr::BlockStyle::Brace,
+        },
+    );
+    let mut each = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(list),
+            method: Symbol::from("each"),
+            args: vec![],
+            block: Some(block),
+            parenthesized: false,
+        },
+    );
+    each.ty = list_ty;
+    let mut nothing = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+    nothing.ty = Some(Ty::Nil);
+    ExprNode::Seq { exprs: vec![bind, each, nothing] }
+}
+
 fn attach_blob_from_attachable(recv: Expr, attachable: Expr) -> ExprNode {
+    let (bind, proxy) = bind_proxy(recv);
+    let mut exprs = vec![bind];
+    exprs.extend(attach_one(proxy, attachable));
+    ExprNode::Seq { exprs }
+}
+
+/// `_attach_recv = recv`, and a read of it. Underscored so a caller's
+/// locals are not shadowed. Bound ahead of the attachable: Ruby evaluates
+/// `recv.attach(x)` left-to-right, and coercing before `recv` would upload
+/// an orphaned blob if `recv` then raised. Preserve One vs Many typing from
+/// the call site when present.
+fn bind_proxy(recv: Expr) -> (Expr, Expr) {
     let span = recv.span;
+    let name = Symbol::from("_attach_recv");
+    let ty = recv.ty.clone().unwrap_or_else(|| Ty::Class {
+        id: ClassId(Symbol::from("ActiveStorage::Attached")),
+        args: vec![].into(),
+    });
+    let mut proxy = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
+    proxy.ty = Some(ty);
+    let mut bind = Expr::new(
+        span,
+        ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name },
+            value: recv,
+        },
+    );
+    bind.ty = Some(Ty::Nil);
+    (bind, proxy)
+}
+
+/// `blob = Blob.from_attachable(attachable)`, attached to the bound proxy
+/// unless there is none.
+fn attach_one(proxy: Expr, attachable: Expr) -> Vec<Expr> {
+    let span = proxy.span;
     let syn = |node: ExprNode| {
         let mut e = Expr::new(span, node);
         e.ty = Some(Ty::Nil);
@@ -342,24 +469,10 @@ fn attach_blob_from_attachable(recv: Expr, attachable: Expr) -> ExprNode {
         e.ty = Some(ty);
         e
     };
-    // Underscored so a caller's locals are not shadowed. Bind the
-    // receiver first: Ruby evaluates `recv.attach(x)` left-to-right,
-    // and coercing before `recv` would upload an orphaned blob if
-    // `recv` then raised. Preserve One vs Many typing from the call
-    // site when present.
-    let recv_name = Symbol::from("_attach_recv");
     let blob = Symbol::from("_attachable_blob");
     let blob_ty = Ty::Union {
         variants: vec![blob_class_ty(), Ty::Nil].into(),
     };
-    let recv_ty = recv.ty.clone().unwrap_or_else(|| Ty::Class {
-        id: ClassId(Symbol::from("ActiveStorage::Attached")),
-        args: vec![].into(),
-    });
-    let recv_var = || typed(
-        ExprNode::Var { id: crate::ident::VarId(0), name: recv_name.clone() },
-        recv_ty.clone(),
-    );
     let var = || typed(
         ExprNode::Var { id: crate::ident::VarId(0), name: blob.clone() },
         blob_ty.clone(),
@@ -379,41 +492,35 @@ fn attach_blob_from_attachable(recv: Expr, attachable: Expr) -> ExprNode {
         },
         blob_ty.clone(),
     );
-    ExprNode::Seq {
-        exprs: vec![
-            syn(ExprNode::Assign {
-                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: recv_name.clone() },
-                value: recv,
-            }),
-            syn(ExprNode::Assign {
-                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: blob.clone() },
-                value: coerce,
-            }),
-            typed(
-                ExprNode::If {
-                    cond: typed(
-                        ExprNode::Send {
-                            recv: Some(var()),
-                            method: Symbol::from("nil?"),
-                            args: vec![],
-                            block: None,
-                            parenthesized: false,
-                        },
-                        Ty::Bool,
-                    ),
-                    then_branch: syn(ExprNode::Lit { value: Literal::Nil }),
-                    else_branch: syn(ExprNode::Send {
-                        recv: Some(recv_var()),
-                        method: Symbol::from("attach_blob"),
-                        args: vec![var()],
+    vec![
+        syn(ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: blob.clone() },
+            value: coerce,
+        }),
+        typed(
+            ExprNode::If {
+                cond: typed(
+                    ExprNode::Send {
+                        recv: Some(var()),
+                        method: Symbol::from("nil?"),
+                        args: vec![],
                         block: None,
-                        parenthesized: true,
-                    }),
-                },
-                Ty::Nil,
-            ),
-        ],
-    }
+                        parenthesized: false,
+                    },
+                    Ty::Bool,
+                ),
+                then_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+                else_branch: syn(ExprNode::Send {
+                    recv: Some(proxy),
+                    method: Symbol::from("attach_blob"),
+                    args: vec![var()],
+                    block: None,
+                    parenthesized: true,
+                }),
+            },
+            Ty::Nil,
+        ),
+    ]
 }
 
 fn blob_class_ty() -> Ty {
@@ -566,6 +673,14 @@ fn ty_is_attached(ty: &Ty) -> bool {
                 || name == "AttachedMany"
         }
         Ty::Union { variants } => variants.iter().any(ty_is_attached),
+        _ => false,
+    }
+}
+
+fn ty_is_attached_many(ty: &Ty) -> bool {
+    match ty {
+        Ty::Class { id, .. } => matches!(id.0.as_str(), "ActiveStorage::AttachedMany" | "AttachedMany"),
+        Ty::Union { variants } => variants.iter().any(ty_is_attached_many),
         _ => false,
     }
 }
