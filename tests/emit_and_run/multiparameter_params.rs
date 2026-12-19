@@ -81,6 +81,23 @@ class MultiparameterControllerTest < ActionDispatch::IntegrationTest
     assert_equal "2026-01-02 00:00", article.shown_at.strftime("%Y-%m-%d %H:%M")
   end
 
+  test "a day past the month's end is the next month's, as Rails' Time.utc takes it" do
+    article = articles(:one)
+    patch article_url(article), params: { article: {
+      "published_on(1i)" => "2026", "published_on(2i)" => "2", "published_on(3i)" => "30"
+    } }
+    assert_equal "2026-03-02", article.reload.published_on.to_s
+  end
+
+  test "an hour out of range is refused before anything changes, as Rails raises for it" do
+    article = articles(:one)
+    assert_raises(RuntimeError) do
+      patch article_url(article), params: { article: { "body(1)" => "short",
+        "shown_at(1i)" => "2026", "shown_at(2i)" => "1", "shown_at(3i)" => "1", "shown_at(4i)" => "25", "shown_at(5i)" => "00" } }
+    end
+    assert_equal "Rails is a web application framework running on the Ruby programming language.", article.reload.body
+  end
+
   test "a datetime's time parts without its date are refused before anything changes" do
     article = articles(:one)
     assert_raises(RuntimeError) do

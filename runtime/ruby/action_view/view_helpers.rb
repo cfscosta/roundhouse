@@ -1900,7 +1900,9 @@ module ActionView
     # column's text or a Time); nil or blank takes `now` (the request's
     # time, `YYYY-MM-DD HH:MM:SS`) with the `default:` hour and minute
     # given, as Rails' `default_datetime` fills what `default:` leaves out.
-    def self.time_select_html(name, id, value, now, hour, minute, attrs)
+    # `hidden_attrs` is the html options' `disabled`, which Rails' hidden
+    # date fields carry too.
+    def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs)
       s = value.nil? ? "" : value.to_s
       if s.length == 8 && s[2, 1] == ":"
         s = "2000-01-01 " + s
@@ -1919,9 +1921,9 @@ module ActionView
         m = minute.nil? ? now[14, 2].to_i : minute
       end
       out = +""
-      out << %(<input type="hidden" id="#{id}_1i" name="#{name}(1i)]" value="#{y}" autocomplete="off" />\n)
-      out << %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off" />\n)
-      out << %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off" />\n)
+      out << %(<input type="hidden" id="#{id}_1i" name="#{name}(1i)]" value="#{y}" autocomplete="off"#{hidden_attrs} />\n)
+      out << %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
+      out << %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
       out << time_select_options(name, id, 4, h, 24, attrs)
       out << " : "
       out << time_select_options(name, id, 5, m, 60, attrs)

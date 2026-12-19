@@ -1506,14 +1506,24 @@ pub fn time_select_refusal(args: &[Expr]) -> Option<&'static str> {
         let ExprNode::Hash { entries, .. } = &*v.node else { return Some("a `default:` that is not a Hash literal is not modeled") };
         for (dk, dv) in entries {
             let named = matches!(&*dk.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "hour" | "minute"));
-            if !named || time_select_default_value(dv).is_none() {
-                return Some("a `default:` other than literal `hour:` and `minute:` integers is not modeled");
+            let limit = if matches!(&*dk.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "hour") { 23 } else { 59 };
+            if !named || !time_select_default_value(dv).is_some_and(|v| (0..=limit).contains(&v)) {
+                return Some("a `default:` other than literal `hour:` (0..23) and `minute:` (0..59) integers is not modeled");
             }
         }
     }
     let Some(html) = hash(args.get(2)) else { return Some("html options that are not a Hash literal are read by Rails at render") };
     if html.iter().any(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } })) {
         return Some("an html option keyed by anything but a Symbol literal is not modeled");
+    }
+    for (k, v) in &html {
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { continue };
+        if matches!(key.as_str(), "id" | "name") {
+            return Some("an html `id:` or `name:` is not modeled: Rails builds each select's own from the field");
+        }
+        if key.as_str() == "disabled" && !matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { .. } | Literal::Nil }) {
+            return Some("a `disabled:` that is not a literal true, false or nil is not modeled");
+        }
     }
     None
 }

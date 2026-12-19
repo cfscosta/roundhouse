@@ -530,6 +530,48 @@ module Params
   # datetime 00:00 for a blank hour or minute. A datetime sent no date
   # raises in Rails (MultiparameterAssignmentErrors), refused here.
   def self.multiparameter_temporal(text, kind)
+    refusal = Params.multiparameter_temporal_refusal(text, kind)
+    raise refusal unless refusal == ""
+    parts = Params.multiparameter_temporal_parts(text, kind)
+    return "" if parts.empty?
+    day = format("%04d-%02d-%02d", parts[1], parts[2], parts[3])
+    return day if kind == "date"
+    day + format(" %02d:%02d:%02d", parts[4], parts[5], parts[6])
+  end
+
+  # Why the parts are refused ("" when they are not), asked before any
+  # attribute is assigned: a part that is no integer, a datetime sent no
+  # date (Rails raises MultiparameterAssignmentErrors), or a part outside
+  # its calendar range (Rails' `Time.utc` raises ArgumentError).
+  def self.multiparameter_temporal_refusal(text, kind)
+    sent = [false, false, false, false, false, false, false]
+    body = text.length >= 2 ? text[1, text.length - 2].to_s : ""
+    body.split(", ").each do |pair|
+      at = pair.index(" => ")
+      next if at.nil?
+      position = pair[0, at].to_i
+      value = pair[at + 4, pair.length - at - 4].to_s
+      next if position < 1 || position > 6
+      sent[position] = true
+      next if value == "nil"
+      return "multiparameter parts of a #{kind} that are not integers are not reproduced" unless Params.plain_integer(value)
+    end
+    if kind == "datetime" && !(sent[1] && sent[2] && sent[3])
+      return "a datetime's multiparameter parts without its date are refused, as Rails raises for them"
+    end
+    parts = Params.multiparameter_temporal_parts(text, kind)
+    return "" if parts.empty?
+    limits = [[2, 1, 12], [3, 1, 31], [4, 0, 23], [5, 0, 59], [6, 0, 59]]
+    limits.each do |limit|
+      v = parts[limit[0]]
+      return "a #{kind}'s multiparameter part #{v} is outside its range, as Rails raises for it" if v < limit[1] || v > limit[2]
+    end
+    ""
+  end
+
+  # The parts as `[_, year, month, day, hour, min, sec]`, filled as Rails
+  # fills them, or [] for nil (every part blank, or a date part blank).
+  def self.multiparameter_temporal_parts(text, kind)
     parts = [0, 0, 0, 0, 0, 0, 0]
     given = [false, false, false, false, false, false, false]
     sent = [false, false, false, false, false, false, false]
@@ -541,12 +583,13 @@ module Params
       value = pair[at + 4, pair.length - at - 4].to_s
       next if position < 1 || position > 6
       sent[position] = true
-      next if value == "nil"
-      raise "multiparameter parts of a #{kind} that are not integers are not reproduced" unless Params.plain_integer(value)
+      next if value == "nil" || !Params.plain_integer(value)
       parts[position] = value.to_i
       given[position] = true
     end
-    return "" unless given.include?(true)
+    empty = [0]
+    empty.pop
+    return empty unless given.include?(true)
     if kind == "time" && !sent[1] && !sent[2] && !sent[3]
       parts[1] = 2000
       parts[2] = 1
@@ -555,11 +598,21 @@ module Params
       given[2] = true
       given[3] = true
     end
-    raise "a datetime's multiparameter parts without its date are refused, as Rails raises for them" if kind == "datetime" && !(sent[1] && sent[2] && sent[3])
-    return "" unless given[1] && given[2] && given[3]
-    day = format("%04d-%02d-%02d", parts[1], parts[2], parts[3])
-    return day if kind == "date"
-    day + format(" %02d:%02d:%02d", parts[4], parts[5], parts[6])
+    return empty unless given[1] && given[2] && given[3]
+    # Rails' `Time.utc` / `Date` take a day past the month's end into the next month (February 30 is March 2).
+    if parts[2] >= 1 && parts[2] <= 12
+      leap = (parts[1] % 4 == 0 && parts[1] % 100 != 0) || parts[1] % 400 == 0
+      days = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][parts[2]]
+      if parts[3] > days && parts[3] <= 31
+        parts[3] = parts[3] - days
+        parts[2] = parts[2] + 1
+        if parts[2] > 12
+          parts[2] = 1
+          parts[1] = parts[1] + 1
+        end
+      end
+    end
+    parts
   end
 
   def self.multiparameter_cast(sub, key)

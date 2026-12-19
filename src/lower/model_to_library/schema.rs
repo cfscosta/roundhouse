@@ -6128,6 +6128,68 @@ fn multiparameter_guard(
             Ty::Bool,
         );
     }
+    // A date, time or datetime field's parts are checked before anything is assigned, as the String fields' are.
+    for field in fields {
+        let Some(col) = table.and_then(|t| t.columns.iter().find(|c| c.name == *field)) else { continue };
+        let kind = match col.col_type {
+            crate::schema::ColumnType::Date => "date",
+            crate::schema::ColumnType::DateTime => "datetime",
+            crate::schema::ColumnType::Time => "time",
+            _ => continue,
+        };
+        let params = || Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Params")] });
+        let strs = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+        let given = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(params()),
+                    method: Symbol::from("any_of"),
+                    args: vec![
+                        read(multiparameter_fields_field(), strs.clone()),
+                        with_ty(
+                            Expr::new(
+                                Span::synthetic(),
+                                ExprNode::Array { elements: vec![with_ty(lit_str(field.as_str().to_string()), Ty::Str)], style: Default::default() },
+                            ),
+                            strs,
+                        ),
+                    ],
+                    block: None,
+                    parenthesized: true,
+                },
+            ),
+            Ty::Bool,
+        );
+        let refusal = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(params()),
+                    method: Symbol::from("multiparameter_temporal_refusal"),
+                    args: vec![read(field.clone(), Ty::Str), with_ty(lit_str(kind.to_string()), Ty::Str)],
+                    block: None,
+                    parenthesized: true,
+                },
+            ),
+            Ty::Str,
+        );
+        let refused = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(refusal), method: Symbol::from("!="), args: vec![with_ty(lit_str(String::new()), Ty::Str)], block: None, parenthesized: false },
+            ),
+            Ty::Bool,
+        );
+        let this = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: Default::default(), left: given, right: refused }),
+            Ty::Bool,
+        );
+        cond = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left: cond, right: this }),
+            Ty::Bool,
+        );
+    }
     Expr::new(
         Span::synthetic(),
         ExprNode::If { cond, then_branch: multiparameter_refusal(&model.name, doing), else_branch: nil_lit() },

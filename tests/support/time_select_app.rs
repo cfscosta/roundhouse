@@ -29,14 +29,16 @@ io = +""
 Views::Articles.form_into(io, Article.find(a.id), nil, nil)
 got = select_html(io)
 raise "value markup:\n#{{got}}" unless got == VALUE
+before = Time.now.utc
 io = +""
 Views::Articles.form_into(io, Article.new, nil, nil)
 got = select_html(io)
-today = Time.now.utc
-hidden = "<input type=\"hidden\" id=\"article_starts_at_1i\" name=\"article[starts_at(1i)]\" value=\"#{{today.year}}\" autocomplete=\"off\" />\n" \
+after = Time.now.utc
+hidden_for = ->(today) {{ "<input type=\"hidden\" id=\"article_starts_at_1i\" name=\"article[starts_at(1i)]\" value=\"#{{today.year}}\" autocomplete=\"off\" />\n" \
   "<input type=\"hidden\" id=\"article_starts_at_2i\" name=\"article[starts_at(2i)]\" value=\"#{{today.month}}\" autocomplete=\"off\" />\n" \
-  "<input type=\"hidden\" id=\"article_starts_at_3i\" name=\"article[starts_at(3i)]\" value=\"#{{today.day}}\" autocomplete=\"off\" />\n"
-raise "default markup:\n#{{got}}" unless got == hidden + DEFAULT_SELECTS
+  "<input type=\"hidden\" id=\"article_starts_at_3i\" name=\"article[starts_at(3i)]\" value=\"#{{today.day}}\" autocomplete=\"off\" />\n" }}
+# The render's own day, which a UTC midnight between the reads may leave on either side.
+raise "default markup:\n#{{got}}" unless [before, after].any? {{ |t| got == hidden_for.(t) + DEFAULT_SELECTS }}
 puts "time_select passed"
 "##,
         value = include_str!("time_select/rails_value.html"),
