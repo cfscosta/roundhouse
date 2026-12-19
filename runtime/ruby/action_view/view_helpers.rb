@@ -1222,14 +1222,14 @@ module ActionView
     def self.javascript_tag(content, opts = EMPTY_HTML_OPTS)
       body = content.to_s.gsub("]]>", "]]]]><![CDATA[>")
       # Rails' `nonce: true` is the request's nonce, and `nonce: false` no attribute, not the words.
+      # Not an if/elsif: Rust's branches disagree on `delete`'s value, and a nil written in its place has no type.
       given = opts.to_h.dup
       if given.key?(:nonce)
+        # Not `fetch(:nonce, nil)`: Rust reads that as an Option, which the Boolean tests do not take.
         nonce = given[:nonce]
-        if nonce.is_a?(TrueClass)
-          given[:nonce] = content_security_policy_nonce
-        elsif nonce.is_a?(FalseClass)
-          given.delete(:nonce)
-        end
+        # Not the `delete` last: Rust reads the block's value from it, an Option the bare `if` does not answer.
+        given.delete(:nonce) if nonce.is_a?(FalseClass)
+        given[:nonce] = content_security_policy_nonce if nonce.is_a?(TrueClass)
       end
       attrs = render_attrs(given)
       "<script#{attrs}>\n//<![CDATA[\n#{body}\n//]]>\n</script>"
