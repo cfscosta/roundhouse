@@ -5164,7 +5164,7 @@ module ActiveRecord
         p.to_s
       elsif p.is_a?(Symbol)
         name = sql_ident(p)
-        if !name.include?(".") && from_names_table? && @model.schema_columns.include?(name.to_sym)
+        if !name.include?(".") && @joins.length > 0 && @from.nil? && @model.schema_columns.include?(name.to_sym)
           "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(name)}"
         else
           order_string(p.to_s)

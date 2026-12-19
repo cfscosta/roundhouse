@@ -544,6 +544,10 @@ module ActiveRecord
       []
     end
 
+    def self._association_direct_joinable
+      []
+    end
+
     # Rails' `Model.reflect_on_association(:name)`. Looks the name up in
     # `_association_names`; `counter_cache:` is unmodeled so every hit
     # answers `counter_cache_column == nil` (honest for campfire's
