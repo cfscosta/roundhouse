@@ -6,6 +6,8 @@ use crate::ruby_core::instance_methods::object_reaches_with_stdlib;
 use crate::ruby_core::{CLASS_METHODS, CORE_CONSTANTS};
 use crate::ty::Ty;
 
+mod written;
+
 #[derive(PartialEq)]
 enum Lookup {
     Defined,
@@ -28,6 +30,8 @@ struct Class {
     /// `ActiveRecord::Base` defines its callback macros so.
     open_singleton: bool,
     module: bool,
+    /// `extend self`, or a bare `module_function`: the module answers its instance methods itself.
+    extends_self: bool,
     definers: HashSet<String>,
     body_calls: HashSet<String>,
     /// Constants the class body binds to a literal list of symbols
@@ -38,6 +42,8 @@ struct Class {
 #[derive(Default)]
 pub struct Index {
     classes: HashMap<String, Class>,
+    /// Constants bound to a value (`Image = Struct.new(:url)`), which no class of the same name further out answers for.
+    values: HashSet<String>,
 }
 
 /// Which runtime supplies a method called in a retained model hook.
@@ -134,6 +140,7 @@ impl Index {
                 if singleton { class.singleton.insert(name); } else { class.instance.insert(name); }
             }
         } else if let Some(write) = stmt.as_constant_write_node() {
+            self.values.insert(qualify(owner, &String::from_utf8_lossy(write.name().as_slice())));
             if let Some(names) = symbol_list(&write.value()) {
                 let name = String::from_utf8_lossy(write.name().as_slice()).to_string();
                 self.classes.entry(owner.to_string()).or_default().symbol_lists.insert(name, names);
@@ -180,8 +187,12 @@ impl Index {
                 }
                 "define_singleton_method" => class.open_singleton = true,
                 "include" | "prepend" => class.includes.extend(args.iter().filter_map(const_text)),
-                "extend" => class.extends.extend(args.iter().filter_map(const_text)),
-                "module_function" if args.is_empty() => {}
+                "extend" => {
+                    class.extends_self |= args.iter().any(|a| a.as_self_node().is_some());
+                    class.extends.extend(args.iter().filter_map(const_text));
+                }
+                "module_function" if args.is_empty() => class.extends_self = true,
+                "module_function" => class.singleton.extend(names()),
                 _ => {}
             }
         } else if let Some(begin) = stmt.as_begin_node() {
@@ -278,7 +289,7 @@ impl Index {
         }
         // A method the class lists is defined, whatever else it defines as it runs.
         let own = if class_side { &info.singleton } else { &info.instance };
-        if own.contains(name) {
+        if own.contains(name) || (class_side && info.extends_self && info.instance.contains(name)) {
             return Lookup::Defined;
         }
         let open = if class_side { info.open || info.open_singleton } else { info.open };
@@ -309,7 +320,8 @@ impl Index {
             })
             // Nor what an extended module's `extended` hook adds to the class.
             || info.extends.iter().any(|m| self.resolve(m, &info.namespace).is_some_and(|(_, held)| held.singleton.contains("extended"))));
-        for m in mods {
+        let own_mixins = if class_side && info.extends_self { &info.includes[..] } else { &[] };
+        for m in mods.iter().chain(own_mixins) {
             match self.lookup(m, &info.namespace, name, false, seen, &calls) {
                 Lookup::Defined => return Lookup::Defined,
                 Lookup::Unheld => unknown = true,
@@ -324,7 +336,8 @@ impl Index {
                 Lookup::Missing => {}
             },
             None => {
-                let builtin = if class_side { CLASS_METHODS.contains(&name) } else { object_reaches_with_stdlib(name) };
+                // A class is an object too: `Kernel`'s conversions (`BigDecimal(x)`) answer on both sides.
+                let builtin = object_reaches_with_stdlib(name) || (class_side && CLASS_METHODS.contains(&name));
                 // Nor what the tree's own reopen of `Object` adds (the runtime's `present?`), or
                 // of `Module` and `Class` for a class.
                 let roots: &[&str] = if class_side { &["Object", "Module", "Class"] } else { &["Object"] };
@@ -482,7 +495,31 @@ pub fn audit(
             d.severity = crate::diagnostic::Severity::Error;
         }
     }
+    // After the errors are picked: what the text alone shows stays a warning.
+    for d in written::findings(&index, classes, files) {
+        if !out.iter().any(|o| o.span == d.span && !d.span.is_synthetic() && same_send(&o.kind, &d.kind)) {
+            out.push(d);
+        }
+    }
     out
+}
+
+/// Whether two findings name the same method, however each spells the receiver.
+fn same_send(a: &crate::diagnostic::DiagnosticKind, b: &crate::diagnostic::DiagnosticKind) -> bool {
+    use crate::diagnostic::DiagnosticKind::SendDispatchFailed;
+    matches!((a, b), (SendDispatchFailed { method: a, .. }, SendDispatchFailed { method: b, .. }) if a == b)
+}
+
+fn warning(span: crate::span::Span, class: &str, method: &str, message: String) -> Diagnostic {
+    Diagnostic {
+        span,
+        severity: crate::diagnostic::Severity::Warning,
+        kind: crate::diagnostic::DiagnosticKind::SendDispatchFailed {
+            method: crate::ident::Symbol::from(method),
+            recv_ty: Ty::Class { id: crate::ident::ClassId(crate::ident::Symbol::from(class)), args: vec![].into() },
+        },
+        message,
+    }
 }
 
 /// Whether the app's source spells the call at `span`: a span of the
@@ -641,20 +678,17 @@ fn walk(&mut self, expr: &Expr, owner: Option<(&str, bool)>) {
             if reads_param {
                 self.unsure.insert(expr.span);
             }
-            self.out.push(Diagnostic {
-                span: expr.span,
-                severity: crate::diagnostic::Severity::Warning,
-                kind: crate::diagnostic::DiagnosticKind::SendDispatchFailed {
-                    method: method.clone(),
-                    recv_ty: Ty::Class { id: crate::ident::ClassId(crate::ident::Symbol::from(class.as_str())), args: vec![].into() },
-                },
-                message: format!(
+            self.out.push(warning(
+                expr.span,
+                &class,
+                method.as_str(),
+                format!(
                     "`{}{}{}` is called, but the emitted Ruby defines no such method",
                     class,
                     if class_side { "." } else { "#" },
                     method.as_str()
                 ),
-            });
+            ));
         }
     }
     expr.node.for_each_child(&mut |child| self.walk(child, owner));
