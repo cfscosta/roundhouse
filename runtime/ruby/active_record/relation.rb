@@ -2622,7 +2622,7 @@ module ActiveRecord
     end
 
     # `detect { |r| … }` — Enumerable's first match, nil when none.
-    # (`find` is NOT this: on a Relation that is Rails' find-by-id.)
+    # (`find` answers this too, when it is given a block.)
     def detect
       to_a.detect { |x| yield x }
     end
@@ -3788,7 +3788,10 @@ module ActiveRecord
     # wheres here are SQL text with the values already filled in, so
     # the suffix could not match. An unscoped relation's message is
     # exactly Rails'.
-    def find(id)
+    #
+    # With a block it is Enumerable's `find`, over the loaded records.
+    def find(id = nil)
+      return loaded_records.detect { |x| yield x } if block_given?
       return friendly_find(id) if @friendly
       find_primary_key(id)
     end

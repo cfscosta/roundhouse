@@ -3209,6 +3209,9 @@ impl<'a> BodyTyper<'a> {
             }
             Some(Ty::Array { elem }) => {
                 let elem: &Ty = elem;
+                if is_model_relation_elem(elem) && block_find(method, args) {
+                    return super::union_of(elem.clone(), Ty::Nil);
+                }
                 if is_model_relation_elem(elem) && array_find(method, args, block_ret) {
                     return Ty::Array { elem: std::sync::Arc::new(elem.clone()) };
                 }
@@ -3412,6 +3415,9 @@ impl<'a> BodyTyper<'a> {
                     return Ty::Array {
                         elem: std::sync::Arc::new(Ty::Class { id: of.clone(), args: vec![].into() }),
                     };
+                }
+                if block_find(method, args) {
+                    return super::union_of(Ty::Class { id: of.clone(), args: vec![].into() }, Ty::Nil);
                 }
                 // `users[2..50]` on a relation loads it and slices the
                 // Array — the tutorial's seed builds follower sets this
@@ -4184,6 +4190,13 @@ pub(crate) fn counted_first_last(method: &Symbol, args: &[crate::expr::Expr]) ->
     }
     crate::catalog::counted_relation_terminal(method.as_str(), args.len(), false).is_some()
         || matches!(method.as_str(), "take" | "sample")
+}
+
+/// `relation.find { … }` is Enumerable's, which answers nil when no row
+/// matches; `find(id)` raises instead. Typed as the latter, `present?` of
+/// what it answers folded to `true`.
+fn block_find(method: &Symbol, args: &[crate::expr::Expr]) -> bool {
+    method.as_str() == "find" && args.is_empty()
 }
 
 fn array_find(method: &Symbol, args: &[crate::expr::Expr], block_ret: Option<&Ty>) -> bool {

@@ -1,0 +1,53 @@
+//! `relation.find { … }` is Enumerable's and answers nil when no record
+//! matches, unlike `find(id)`. Typed as the latter, `long_one.present?`
+//! was folded to true. And a parameter that one typed caller fills with
+//! nil is not nil for the callers the analyzer cannot type: its
+//! `present?` was folded to false for all of them. The script runs
+//! unchanged in the generated blog on Rails 8.1 (`bin/rails runner`).
+
+use super::emit_and_run;
+
+const SHELF: &str = r##"class Shelf
+  def initialize(articles) = @articles = articles
+
+  def long_one = Article.where(id: @articles).find { |article| article.body.length > 5000 }
+  def first_titled = Article.where(id: @articles).order(:id).find { it.title == "Second" }
+  def anything_long? = long_one.present?
+  def anything_titled? = first_titled.present?
+  def none_long? = long_one.blank?
+end
+"##;
+
+const GREETER: &str = r##"class Greeter
+  def hello(name)
+    return "hello, whoever you are" unless name.present?
+    "hello, #{name}"
+  end
+
+  def to_anyone = hello(nil)
+  def to(name) = hello(name)
+end
+"##;
+
+const SCRIPT: &str = r##"Article.destroy_all
+first = Article.create!(title: "First", body: "A body long enough.")
+second = Article.create!(title: "Second", body: "A body long enough.")
+shelf = Shelf.new([first.id, second.id])
+raise "found what is not there" unless shelf.long_one.nil?
+raise "present? of nothing found" if shelf.anything_long? || !shelf.none_long?
+raise "did not find" unless shelf.first_titled.id == second.id && shelf.anything_titled?
+greeter = Greeter.new
+raise "no name" unless greeter.to_anyone == "hello, whoever you are" && greeter.to(nil) == greeter.to_anyone
+raise "a name" unless greeter.to("Ann") == "hello, Ann"
+puts "found in a block"
+"##;
+
+#[test]
+fn a_find_with_a_block_answers_nil_when_nothing_matches() {
+    let run = emit_and_run::real_blog()
+        .write("app/models/shelf.rb", SHELF)
+        .write("app/models/greeter.rb", GREETER)
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("found in a block"), "{}", run.stdout);
+}

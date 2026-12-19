@@ -600,6 +600,13 @@ fn try_rewrite(
             (Grounding::Container { nilable: false, whitespace }, true) => {
                 Grounding::Container { nilable: true, whitespace }
             }
+            // The same join, folded all the way to a constant: `hello(nil)`
+            // is the one call the analyzer typed, `def to(name) =
+            // hello(name)` hands it a parameter it could not, and
+            // `name.present?` became `false` for both. Only the ruby family
+            // has the runtime predicate that asks the value.
+            (Grounding::NeverBlank { nilable: false }, true) => Grounding::NeverBlank { nilable: true },
+            (Grounding::AlwaysNil, true) if defs.runtime_strings => Grounding::Runtime,
             (g, _) => g,
         };
         (pred, grounding, r.ty.clone(), is_effect_free_reader(r))
