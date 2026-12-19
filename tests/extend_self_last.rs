@@ -82,3 +82,92 @@ end
         .assert_passes();
 }
 
+
+/// Ruby's alias names an instance method: not a `def self.` of the name, and the last `def` where one below the line
+/// redefines one above it.
+#[test]
+fn an_alias_after_extend_self_copies_the_instance_method_in_force() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/namer.rb",
+            "module Namer\n  def hello\n    \"instance\"\n  end\n\n  def self.hello\n    \"singleton\"\n  end\n\n  def again\n    \"old\"\n  end\n\n  extend self\n\n  alias hi hello\n\n  def again\n    \"new\"\n  end\n  alias once_more again\n  alias_method :and_again, :again\nend\n",
+        )
+        .write("app/models/named.rb", "class Named\n  include Namer\nend\n")
+        .write(
+            "test/models/namer_test.rb",
+            r##"require "test_helper"
+
+class NamerTest < ActiveSupport::TestCase
+  test "aliases copy the instance method in force" do
+    assert_equal "singleton", Namer.hello
+    assert_equal "instance", Namer.hi
+    assert_equal "instance", Named.new.hi
+    assert_equal "new", Namer.once_more
+    assert_equal "new", Namer.and_again
+  end
+end
+"##,
+        )
+        .run_test("test/models/namer_test.rb")
+        .assert_passes();
+}
+
+/// An `alias_method` of a def above the line answers on the module, and a `def self.` of the alias's name wins there.
+#[test]
+fn an_alias_method_above_extend_self_is_called_on_the_module() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/waver.rb",
+            "module Waver\n  def hello\n    \"hello\"\n  end\n  alias_method :hi, :hello\n  alias_method :hey, :hello\n\n  def self.hey\n    \"own\"\n  end\n\n  extend self\nend\n",
+        )
+        .write("app/models/waving.rb", "class Waving\n  include Waver\nend\n")
+        .write(
+            "test/models/waver_test.rb",
+            r##"require "test_helper"
+
+class WaverTest < ActiveSupport::TestCase
+  test "the module answers an alias_method" do
+    assert_equal "hello", Waver.hi
+    assert_equal "hello", Waving.new.hi
+    assert_equal "own", Waver.hey
+    assert_equal "hello", Waving.new.hey
+  end
+end
+"##,
+        )
+        .run_test("test/models/waver_test.rb")
+        .assert_passes();
+}
+
+/// The accessors are the module's own too, for the defs on either side of the line, and each object keeps its own value.
+/// A `def` of a reader's name replaces it.
+#[test]
+fn extend_self_answers_the_attribute_accessors() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/keeper.rb",
+            "module Keeper\n  attr_accessor :label\n  attr_reader :size\n\n  def size\n    3\n  end\n\n  def above\n    label\n  end\n\n  extend self\n\n  def below\n    label\n  end\nend\n",
+        )
+        .write("app/models/kept.rb", "class Kept\n  include Keeper\nend\n")
+        .write(
+            "test/models/keeper_test.rb",
+            r##"require "test_helper"
+
+class KeeperTest < ActiveSupport::TestCase
+  test "the module answers its accessors" do
+    assert_nil Keeper.above
+    Keeper.label = "module"
+    kept = Kept.new
+    kept.label = "object"
+    assert_equal "module", Keeper.above
+    assert_equal "module", Keeper.below
+    assert_equal "object", kept.above
+    assert_equal 3, Keeper.size
+    assert_equal 3, kept.size
+  end
+end
+"##,
+        )
+        .run_test("test/models/keeper_test.rb")
+        .assert_passes();
+}
