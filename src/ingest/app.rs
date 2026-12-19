@@ -19495,7 +19495,18 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
     // see the inherited constant already defined (and locally owned).
     let mut spliced: Vec<(Symbol, crate::expr::Expr)> = placed.into_iter().map(|i| offered[i].clone()).collect();
     spliced.append(&mut tm.constants);
-    tm.constants = spliced;
+    // Not the new ones simply ahead: RSpec splices again, and a constant an earlier round placed may be what a new one reads.
+    let mut ordered: Vec<(Symbol, crate::expr::Expr)> = Vec::with_capacity(spliced.len());
+    while !spliced.is_empty() {
+        let names: Vec<Symbol> = spliced.iter().map(|(n, _)| n.clone()).collect();
+        let ready = spliced.iter().position(|(name, value)| {
+            let mut reads = crate::det::HashSet::default();
+            collect_referenced_names(value, &mut crate::det::HashSet::default(), &mut reads);
+            !names.iter().any(|other| other != name && reads.contains(other))
+        });
+        ordered.push(spliced.remove(ready.unwrap_or(0)));
+    }
+    tm.constants = ordered;
 }
 
 /// Every method-ish and constant name an expression mentions.
