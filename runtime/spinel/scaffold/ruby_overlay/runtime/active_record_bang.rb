@@ -150,7 +150,12 @@ module ActiveRecord
       end
 
       def added?(attribute, type = :invalid, **options)
-        where(attribute, type, **options).any?
+        matches = where(attribute, type, **options)
+        if options.empty? && type.is_a?(Symbol)
+          matches.any? { |e| !e.respond_to?(:optionless) || e.optionless }
+        else
+          matches.any?
+        end
       end
 
       def delete(attribute, type = nil)
