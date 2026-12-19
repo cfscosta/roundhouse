@@ -4777,8 +4777,14 @@ fn block_rest_param(params_node: Option<Node<'_>>) -> Option<Symbol> {
     let bpn = params_node.as_block_parameters_node()?;
     let pn = bpn.parameters()?;
     let rest = pn.rest()?;
-    let rp = rest.as_rest_parameter_node()?;
-    Some(Symbol::from(constant_id_str(&rp.name()?)))
+    if let Some(name) = rest.as_rest_parameter_node().and_then(|rp| rp.name()) {
+        return Some(Symbol::from(constant_id_str(&name)));
+    }
+    // `|id, *|` and `|id,|` bind the first element of an array the block is
+    // given, `|id|` the array itself: beside a lone parameter the unnamed
+    // rest is what takes it apart, so it is kept under a name.
+    let lone = pn.requireds().iter().count() == 1 && pn.optionals().iter().next().is_none();
+    lone.then(|| Symbol::from("__rest"))
 }
 
 /// `block_rest_param` for a `->(...)` literal. A lambda counts its
