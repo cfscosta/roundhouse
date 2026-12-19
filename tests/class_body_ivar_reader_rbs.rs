@@ -37,3 +37,10 @@ fn the_class_bodys_ivar_does_not_type_an_instance_reader() {
     assert!(rbs.contains("def self.value: () -> Integer"), "{rbs}");
     assert!(!rbs.contains("def value: () -> Integer"), "{rbs}");
 }
+
+/// An instance write of the same type is the instance's own: `initialize`'s `@value = 2` still types the instance reader.
+#[test]
+fn an_instance_write_of_the_class_bodys_type_still_types_the_instance_reader() {
+    let rbs = rbs("class Store\n  @value = 1\n\n  def initialize\n    @value = 2\n  end\n\n  def value\n    @value\n  end\nend\n");
+    assert!(rbs.contains("def value: () -> Integer"), "{rbs}");
+}

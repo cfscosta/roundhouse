@@ -4923,15 +4923,13 @@ impl Analyzer {
             for initializer in &lc.class_ivar_initializers {
                 extract_ivar_assignments_in(initializer, &mut class_body_ivars, &ivar_set::IvarNameEnv::NONE);
             }
-            // Not started empty: a reader's index write (`stores[k] = v`) would type `@stores = Concurrent::Map.new` as a Hash.
-            let mut flow_ivars = class_body_ivars.clone();
+            let mut flow_ivars: HashMap<Symbol, Ty> = HashMap::default();
             extract_methods_ivar_assignments(&lc.methods, &lc.methods, &mut flow_ivars);
-            // The class object's own ivars, which no method changed: an instance reading the name reads another variable.
-            let class_body_only: crate::det::HashSet<Symbol> = class_body_ivars
-                .iter()
-                .filter(|(name, ty)| flow_ivars.get(*name) == Some(*ty))
-                .map(|(name, _)| name.clone())
-                .collect();
+            // Not started empty: a reader's index write (`stores[k] = v`) would type `@stores = Concurrent::Map.new` as a Hash.
+            // Only the class side reads it: an instance's ivar of the name is another variable.
+            let mut class_side_flow = class_body_ivars.clone();
+            extract_methods_ivar_assignments(&lc.methods, &lc.methods, &mut class_side_flow);
+            class_side_flow.retain(|name, _| class_body_ivars.contains_key(name));
             if mailer_names.contains(&lc_name) {
                 let mut pending: Vec<ClassId> = lc.includes.clone();
                 let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
@@ -5044,9 +5042,13 @@ impl Analyzer {
             }
 
             let initialized = ivars_initialized_by(lc.methods.iter());
-            if retype && !flow_ivars.is_empty() {
+            if retype && (!flow_ivars.is_empty() || !class_side_flow.is_empty()) {
+                let mut class_flow = flow_ivars.clone();
+                class_flow.extend(class_side_flow);
                 let mut reseeded: HashMap<Symbol, Ty> = HashMap::default();
-                for (name, ty) in flow_ivars {
+                let mut class_reseeded: HashMap<Symbol, Ty> = HashMap::default();
+                for (side_flow, out) in [(flow_ivars, &mut reseeded), (class_flow, &mut class_reseeded)] {
+                for (name, ty) in side_flow {
                     // Nil-widening is right for a class whose ivars are
                     // set by SOME path through its own methods; it is
                     // wrong for CurrentAttributes, where the writes are
@@ -5066,7 +5068,8 @@ impl Analyzer {
                     } else {
                         crate::analyze::body::union_of(ty, Ty::Nil)
                     };
-                    reseeded.insert(name, seeded);
+                    out.insert(name, seeded);
+                }
                 }
                 let reseeded_ctx = Ctx {
                     self_ty: class_ctx.self_ty.clone(),
@@ -5079,10 +5082,10 @@ impl Analyzer {
                     unseen_params: Default::default(),
                     constants: global_constants.clone(), annotate_self_dispatch: false, in_view: false, view_name: None, class_side: false, claimed_macro_template: false, instance_body: false, method_body: false, building_self: false, live_class_locals: Default::default(), has_many_locals: Default::default(), super_method: None, helper_body: class_ctx.helper_body,
                 };
-                let mut instance_ctx = reseeded_ctx.clone();
-                instance_ctx.ivar_bindings.retain(|name, _| !class_body_only.contains(name));
+                let mut class_side_ctx = reseeded_ctx.clone();
+                class_side_ctx.ivar_bindings = class_reseeded;
                 for method in &mut lc.methods {
-                    let side = if method.receiver == crate::dialect::MethodReceiver::Class { &reseeded_ctx } else { &instance_ctx };
+                    let side = if method.receiver == crate::dialect::MethodReceiver::Class { &class_side_ctx } else { &reseeded_ctx };
                     let mctx = self.seed_method_params(side, &lc_name, method, true);
                     self.body_typer().analyze_method_body(&mut method.body, &mctx);
                 }
