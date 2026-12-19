@@ -1979,6 +1979,10 @@ impl<'a> BodyTyper<'a> {
             && !matches!(method.as_str(), "freeze" | "itself" | "tap" | "dup" | "clone")
             && let Some(core) = self.core_ancestor(id, method)
         {
+            // Not dispatched as a String: the subclass keeps its nominal type, which the rewrite to `Time.zone.parse` does not see.
+            if core == "String" && method.as_str() == "in_time_zone" {
+                return unknown();
+            }
             let as_core = match core {
                 "Hash" => Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) },
                 "Array" => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },

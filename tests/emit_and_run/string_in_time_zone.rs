@@ -55,3 +55,32 @@ fn a_string_subclass_in_time_zone_is_reported() {
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("in_time_zone")), "{errors:#?}");
 }
+
+/// A String subclass the app defines dispatches its String methods through String, but keeps its nominal type for the
+/// rewrite: its `in_time_zone` stays reported.
+#[test]
+fn an_app_string_subclass_in_time_zone_is_reported() {
+    let (_, errors) = super::emit_and_run::real_blog()
+        .write("app/models/zone_text.rb", "class ZoneText < String\n  def marker\n    true\n  end\nend\n")
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  def self.text_zone\n    ZoneText.new(\"2026-12-01\").in_time_zone\n  end\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("in_time_zone")), "{errors:#?}");
+}
+
+/// `&nil` passes no block, as in Ruby: the call is rewritten like the bare one.
+#[test]
+fn string_in_time_zone_with_a_nil_block_argument_parses_in_the_apps_zone() {
+    let run = super::emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  def self.nil_block_probe(text)\n    \"#{text}\".in_time_zone(&nil).strftime(\"%F %T\")\n  end\n",
+        )
+        .run_ruby("got = Article.nil_block_probe(\"2026-12-02 10:00\")\nraise \"got #{got.inspect}\" unless got == \"2026-12-02 10:00:00\"\nputs \"nil block passed\"\n");
+    run.assert_passes();
+    assert!(run.stdout.contains("nil block passed"), "{}", run.stdout);
+}

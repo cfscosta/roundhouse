@@ -10069,7 +10069,11 @@ pub(crate) fn string_or_nil(ty: Option<&Ty>) -> bool {
 
 /// `x.in_time_zone`, or `x.send(:in_time_zone)` / `public_send` / `__send__` naming it: the receiver, when the call is zone-less.
 pub(crate) fn zoneless_in_time_zone(expr: &Expr) -> Option<&Expr> {
-    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else { return None };
+    let ExprNode::Send { recv: Some(r), method, args, block, .. } = &*expr.node else { return None };
+    // `&nil` passes no block, as in Ruby.
+    if block.as_ref().is_some_and(|b| !matches!(&*b.node, ExprNode::Lit { value: crate::expr::Literal::Nil })) {
+        return None;
+    }
     let named = match method.as_str() {
         "in_time_zone" => args.is_empty(),
         "send" | "public_send" | "__send__" => matches!(args.as_slice(), [a] if matches!(&*a.node,
