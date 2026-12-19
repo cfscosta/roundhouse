@@ -14059,6 +14059,15 @@ end
     [path.camelize, path.classify, path.dasherize, name.deconstantize, name.foreign_key].join("|")
   end
 
+  def self.first_letters
+    word = "gEAR box"
+    [word.upcase_first, word.capitalize, "GEAR".downcase_first, "".upcase_first, "élan".upcase_first, nullable_path(true).upcase_first].join("|")
+  end
+
+  def self.nil_upcase_first
+    nullable_path(false).upcase_first
+  end
+
   def self.nil_camelize
     nullable_path(false).camelize
   end
@@ -14093,6 +14102,8 @@ end
 const ISSUE_INFLECTIONS: &str = "GearBox GearBoxes gear_box Gear boxes gear-boxes";
 const NAMESPACED_INFLECTIONS: &str =
     "Admin::GearBoxes|Admin::GearBox|GearBox|Gear Boxes|admin/gear-boxes|Admin|gear_box_id|api_key_id";
+/// `upcase_first` leaves the rest of the word alone, where `capitalize` lowers it.
+const FIRST_LETTERS: &str = "GEAR box|Gear box|gEAR||Élan|Admin/gear_boxes";
 /// A `String | nil` receiver: the String arm answers, nil raises as in Rails.
 const NULLABLE_INFLECTIONS: &str = "Admin::GearBoxes|Admin::GearBox|admin/gear-boxes|Admin|gear_box_id";
 
@@ -14111,6 +14122,8 @@ class WidgetsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "{ISSUE_INFLECTIONS}", Article.issue_inflections
     assert_equal "{NAMESPACED_INFLECTIONS}", Article.namespaced_inflections
     assert_equal "{NULLABLE_INFLECTIONS}", Article.nullable_inflections
+    assert_equal "{FIRST_LETTERS}", Article.first_letters
+    assert_equal "undefined method 'upcase_first' for nil", assert_raises(NoMethodError) {{ Article.nil_upcase_first }}.message
     assert_equal "undefined method 'camelize' for nil", assert_raises(NoMethodError) {{ Article.nil_camelize }}.message
     assert_equal "undefined method 'classify' for nil", assert_raises(NoMethodError) {{ Article.nil_classify }}.message
     assert_equal "undefined method 'dasherize' for nil", assert_raises(NoMethodError) {{ Article.nil_dasherize }}.message
@@ -14133,6 +14146,7 @@ fn string_inflections_with_an_inflector_body_run_on_spinel() {
     let run = string_inflections_app().run_spinel(&format!(
         r#"raise "issue: " + Article.issue_inflections unless Article.issue_inflections == "{ISSUE_INFLECTIONS}"
 raise "namespaced: " + Article.namespaced_inflections unless Article.namespaced_inflections == "{NAMESPACED_INFLECTIONS}"
+raise "first letters: " + Article.first_letters unless Article.first_letters == "{FIRST_LETTERS}"
 raise "nullable: " + Article.nullable_inflections unless Article.nullable_inflections == "{NULLABLE_INFLECTIONS}"
 def nil_message
   yield
@@ -23350,6 +23364,8 @@ mod through_preload_readonly;
 mod held_has_many_default_scope_key;
 #[path = "emit_and_run/emitted_model_methods.rs"]
 mod emitted_model_methods;
+#[path = "emit_and_run/small_support_gaps.rs"]
+mod small_support_gaps;
 
 #[path = "emit_and_run/association_load_seats_inverse.rs"]
 mod association_load_seats_inverse;
