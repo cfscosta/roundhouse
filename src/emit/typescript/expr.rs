@@ -2325,17 +2325,47 @@ fn try_js_async_hof(
         }
         Some(params.first()?.as_str().to_string())
     };
+    // Not `value()` for a body of several statements: it wraps them in a sync IIFE, where an `await` does not
+    // parse and an assigned local is undeclared. `js_body` declares the block's locals and returns its last value.
+    let several = matches!(&*body.node, ExprNode::Seq { exprs } if exprs.len() > 1);
+    let value = || -> Js {
+        if several { async_iife_awaited(Span::synthetic(), js_body(body, &Ty::Untyped)) } else { js_expr(body) }
+    };
+    let cond = || -> Js {
+        if several {
+            Js::call(Span::synthetic(), arrow1("__v", ruby_truthy(Truth::Full, synth_ident("__v"))), vec![value()])
+        } else {
+            js_cond(body)
+        }
+    };
+    // Not the parameter as the loop's binding when the body assigns it: for-of binds a `const`.
+    let rebind = |binding: String, body_stmts: &mut Vec<JsStmt>| -> String {
+        let mut counts: HashMap<Symbol, usize> = HashMap::default();
+        count_var_assignments(body, &mut counts);
+        if several || !counts.contains_key(&Symbol::from(binding.as_str())) {
+            return binding;
+        }
+        body_stmts.insert(0, JsStmt::synth(JsStmtNode::VarDecl {
+            kind: VarKind::Let,
+            name: binding,
+            ty: None,
+            init: Some(synth_ident("__rh_el")),
+        }));
+        "__rh_el".to_string()
+    };
     let for_of = |binding: String, mut body_stmts: Vec<JsStmt>| {
         if splat && binding == "__row" {
             body_stmts.insert(0, const_decl(&row_pattern(params, rest_param.as_ref()), synth_ident("__row")));
         }
+        let binding = rebind(binding, &mut body_stmts);
         JsStmt::synth(JsStmtNode::ForOf { binding, iterable: js_expr(recv), body: body_stmts })
     };
 
     match method {
         "each" if args.is_empty() => {
             let p = single_param()?;
-            Some(async_iife_awaited(span, vec![for_of(p, expr_stmts(body))]))
+            let stmts = if several { vec![JsStmt::expr(value())] } else { expr_stmts(body) };
+            Some(async_iife_awaited(span, vec![for_of(p, stmts)]))
         }
         "map" | "collect" if args.is_empty() => {
             let p = single_param()?;
@@ -2343,7 +2373,7 @@ fn try_js_async_hof(
                 Span::synthetic(),
                 synth_ident("__r"),
                 "push",
-                vec![js_expr(body)],
+                vec![value()],
             );
             Some(async_iife_awaited(
                 span,
@@ -2363,7 +2393,7 @@ fn try_js_async_hof(
                 vec![synth_ident(&p)],
             );
             let guard = JsStmt::synth(JsStmtNode::If {
-                cond: js_cond(body),
+                cond: cond(),
                 then: vec![JsStmt::expr(push)],
                 else_: None,
             });
@@ -2385,7 +2415,7 @@ fn try_js_async_hof(
                 vec![synth_ident(&p)],
             );
             let guard = JsStmt::synth(JsStmtNode::If {
-                cond: Js::unary(Span::synthetic(), "!", js_cond(body)),
+                cond: Js::unary(Span::synthetic(), "!", cond()),
                 then: vec![JsStmt::expr(push)],
                 else_: None,
             });
@@ -2401,7 +2431,7 @@ fn try_js_async_hof(
         "find" | "detect" if args.is_empty() => {
             let p = single_param()?;
             let found = JsStmt::synth(JsStmtNode::If {
-                cond: js_cond(body),
+                cond: cond(),
                 then: vec![return_stmt(Some(synth_ident(&p)))],
                 else_: None,
             });
@@ -2413,7 +2443,7 @@ fn try_js_async_hof(
         "any?" if args.is_empty() => {
             let p = single_param()?;
             let hit = JsStmt::synth(JsStmtNode::If {
-                cond: js_cond(body),
+                cond: cond(),
                 then: vec![return_stmt(Some(Js::synth(JsExpr::Bool(true))))],
                 else_: None,
             });
@@ -2425,7 +2455,7 @@ fn try_js_async_hof(
         "all?" if args.is_empty() => {
             let p = single_param()?;
             let miss = JsStmt::synth(JsStmtNode::If {
-                cond: Js::unary(Span::synthetic(), "!", js_cond(body)),
+                cond: Js::unary(Span::synthetic(), "!", cond()),
                 then: vec![return_stmt(Some(Js::synth(JsExpr::Bool(false))))],
                 else_: None,
             });
@@ -2446,12 +2476,13 @@ fn try_js_async_hof(
             let step = JsStmt::expr(Js::synth(JsExpr::Assign {
                 target: synth_ident(&acc),
                 op: "=",
-                value: Js::binary(Span::synthetic(), "+", synth_ident(&acc), js_expr(body)),
+                value: Js::binary(Span::synthetic(), "+", synth_ident(&acc), value()),
             }));
             let mut loop_body = vec![step];
             if splat && p == "__row" {
                 loop_body.insert(0, const_decl(&row_pattern(params, rest_param.as_ref()), synth_ident("__row")));
             }
+            let p = rebind(p, &mut loop_body);
             let each = JsStmt::synth(JsStmtNode::ForOf { binding: p, iterable: synth_ident("__rh_sum_recv"), body: loop_body });
             Some(async_iife_awaited(span, vec![recv_decl, acc_decl, each, return_stmt(Some(synth_ident(&acc)))]))
         }
@@ -2470,7 +2501,7 @@ fn try_js_async_hof(
             let step = JsStmt::expr(Js::synth(JsExpr::Assign {
                 target: synth_ident(&acc),
                 op: "=",
-                value: js_expr(body),
+                value: value(),
             }));
             Some(async_iife_awaited(
                 span,
@@ -4952,6 +4983,51 @@ mod async_hof_tests {
         let out = with_async(&["save"], || emit_expr(&send));
         assert!(out.contains("for (const __rh_sum_el of __rh_sum_recv)"), "got: {out}");
         assert!(out.contains("__rh_sum = __rh_sum + await"), "got: {out}");
+    }
+
+    fn two_statement_body() -> Expr {
+        // `y = x.save; y.id`
+        let save = synth_send(Some(synth_var("x")), "save", vec![], None);
+        let assign = Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(7), name: Symbol::from("y") }, value: save },
+        );
+        let read = synth_send(Some(synth_var("y")), "id", vec![], None);
+        Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![assign, read] })
+    }
+
+    /// A body of several statements runs as an awaited async IIFE that declares its locals: a sync one would not
+    /// parse with the `await` inside, and `y` would be undeclared.
+    #[test]
+    fn several_statements_in_an_async_block_run_in_an_awaited_async_iife() {
+        let value = "await (async () => { const y = await x.save(); return y.id(); })()";
+        for m in ["map", "sum", "inject", "each"] {
+            let (args, params) = if m == "inject" { (vec![synth_var("init")], vec!["acc", "x"]) } else { (vec![], vec!["x"]) };
+            let send = synth_send(Some(synth_var("arr")), m, args, Some(synth_lambda(params, two_statement_body())));
+            let out = with_async(&["save"], || emit_expr(&send));
+            assert!(out.contains(value), "{m}: {out}");
+            assert!(!out.contains("(() => {"), "{m}: {out}");
+        }
+        for m in ["select", "reject", "find", "any?", "all?"] {
+            let send = synth_send(Some(synth_var("arr")), m, vec![], Some(synth_lambda(vec!["x"], two_statement_body())));
+            let out = with_async(&["save"], || emit_expr(&send));
+            assert!(out.contains("const y = await x.save()") && !out.contains("(() => {"), "{m}: {out}");
+        }
+    }
+
+    /// A body that assigns its parameter gets a `let` of it: the for-of binding is a `const`.
+    #[test]
+    fn an_assigned_block_parameter_is_rebound_with_let() {
+        let save = synth_send(Some(synth_var("x")), "save", vec![], None);
+        let body = Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("x") }, value: save },
+        );
+        for m in ["map", "sum", "each"] {
+            let send = synth_send(Some(synth_var("arr")), m, vec![], Some(synth_lambda(vec!["x"], body.clone())));
+            let out = with_async(&["save"], || emit_expr(&send));
+            assert!(out.contains("for (const __rh_el of") && out.contains("let x = __rh_el"), "{m}: {out}");
+        }
     }
 
     #[test]
