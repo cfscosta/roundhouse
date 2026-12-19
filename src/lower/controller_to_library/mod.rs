@@ -1377,20 +1377,15 @@ fn build_methods(
     let inlining_ordered =
         own_filter_inlining_is_ordered(controller, &privs) && !has_descendants && !pa_hooked;
     let own_skipped = own_skipped_before_targets(controller);
-    let resolve_own = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| {
-        if let Some(a) = privs
-            .iter()
-            .chain(publics.iter())
-            .find(|a| &a.name == name)
-        {
-            visit(&a.body);
-        }
-    };
+    // `before_action :only_by_admins` that says no through
+    // ApplicationController's `turn_away` has to halt too.
+    let ancestors = ancestor_chain(controller, all_controllers);
+    let resolve = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| visit_method(controller, &ancestors, name, visit);
     let publics_inlined: Vec<Action> = publics
         .iter()
         .map(|a| {
             if inlining_ordered {
-                inline_before_filters(a, &before_filters, &privs, &own_skipped, &resolve_own)
+                inline_before_filters(a, &before_filters, &privs, &own_skipped, &resolve)
             } else {
                 a.clone()
             }
@@ -2675,17 +2670,12 @@ fn build_filter_preamble(
         };
         preamble.push(PreambleStmt::Call {
             filter: f.clone(),
-            // Follows receiverless calls into the same controller's own
-            // methods — `find_target` is the resolver the chain already
-            // uses, so a filter that delegates its redirect (campfire's
+            // Follows receiverless calls into the controller's methods,
+            // so a filter that delegates its redirect (campfire's
             // `require_authentication`) still halts the chain.
             halt_check: can_respond_within(
                 &target.body,
-                &|name, visit| {
-                    if let Some(a) = find_target(name) {
-                        visit(&a.body);
-                    }
-                },
+                &|name, visit| visit_method(controller, &chain, name, visit),
                 &mut std::collections::BTreeSet::new(),
             ),
         });
@@ -2819,7 +2809,14 @@ fn build_filter_preamble(
                     }
                     let is_after = target.is_after();
                     let is_prepend = target.is_prepend();
-                    let halt_check = can_respond(&target.body);
+                    // A block that answers through the controller's own
+                    // method (`before_action { turn_away unless admin? }`)
+                    // halts the chain as a named filter does.
+                    let halt_check = can_respond_within(
+                        &target.body,
+                        &|name, visit| visit_method(controller, &chain, name, visit),
+                        &mut std::collections::BTreeSet::new(),
+                    );
                     let stmt = PreambleStmt::Block {
                         body: target.body,
                         only: target.only,
@@ -3354,14 +3351,6 @@ fn body_renders_partial(e: &Expr) -> bool {
     found
 }
 
-/// Does this filter body contain a respond-capable call (render /
-/// redirect_to / head / render_404)? Scopes the `return if performed?`
-/// halting check to filters that need it — pure-assignment filters
-/// (and every blog controller) add no dispatch noise.
-fn can_respond(body: &Expr) -> bool {
-    can_respond_within(body, &|_, _| {}, &mut std::collections::BTreeSet::new())
-}
-
 /// Whether this body can render/redirect/head — DIRECTLY, or through a
 /// method it calls that can.
 ///
@@ -3425,6 +3414,20 @@ fn can_respond_within(
     let mut found = false;
     walk(body, &mut found, resolve, seen);
     found
+}
+
+/// The body a receiverless call of `name` runs on this controller: its own
+/// method's, or its nearest ancestor's (`ancestors` is root first, as
+/// [`ancestor_chain`] gives them). One that calls `super` brings the next
+/// one with it.
+fn visit_method(controller: &Controller, ancestors: &[&Controller], name: &Symbol, visit: &mut dyn FnMut(&Expr)) {
+    for c in std::iter::once(controller).chain(ancestors.iter().rev().copied()) {
+        let Some(m) = c.actions().find(|m| &m.name == name) else { continue };
+        visit(&m.body);
+        if !calls_super(&m.body) {
+            break;
+        }
+    }
 }
 
 fn calls_super(body: &Expr) -> bool {
@@ -3908,15 +3911,7 @@ fn action_to_method(
     // definition that calls `super` brings the next one with it.
     let can_respond_via_helper = {
         let chain = ancestor_chain(controller, all_controllers_for_params);
-        let resolve = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| {
-            for c in std::iter::once(controller).chain(chain.iter().rev().copied()) {
-                let Some(m) = c.actions().find(|m| &m.name == name) else { continue };
-                visit(&m.body);
-                if !calls_super(&m.body) {
-                    break;
-                }
-            }
-        };
+        let resolve = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| visit_method(controller, &chain, name, visit);
         can_respond_within(&a.body, &resolve, &mut std::collections::BTreeSet::new())
     };
     let inheritor_modules = inheritor_view_modules(controller, all_controllers_for_params);
