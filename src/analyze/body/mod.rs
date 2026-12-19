@@ -4589,6 +4589,18 @@ impl<'a> BodyTyper<'a> {
                             && crate::lower::presence_in::grounded_list(&args[0]) => None,
                         _ if method.as_str() == "to_query" && args.is_empty() && block.is_none()
                             && matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped | Ty::Hash { .. })) => None,
+                        // When a polymorphic helper (e.g. `page_slice`) returns a union
+                        // whose members include classes/models defining their own `def as_json`,
+                        // do not stamp ActiveSupport's `Object#as_json` gap on the union call.
+                        _ if method.as_str() == "as_json"
+                            && matches!(
+                                recv_ty.as_ref(),
+                                Some(Ty::Union { variants })
+                                    if variants.iter().any(|v| self.owns_operator(Some(v), method, false))
+                            ) =>
+                        {
+                            None
+                        }
                         _ if matches!(method.as_str(), "to_query" | "instance_values" | "acts_like?" | "presence_in" | "as_json" | "with_options" | "pretty_inspect") => Some("Object extension"),
                         _ => None,
                     };
