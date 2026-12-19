@@ -494,7 +494,7 @@ end
 u = OneLogin::RubySaml::XmlUtil
 raise "fraction dropped" unless u.parse_iso8601_utc("2026-02-28T12:00:00.500Z") - u.parse_iso8601_utc("2026-02-28T12:00:00Z") == 0.5
 raise "Feb 30 accepted" unless u.parse_iso8601_utc("2026-02-30T00:00:00Z").nil?
-["&#xzz;", "&#0;", "&#x110000;"].each do |bad|
+["&#xzz;", "&#0;", "&#x110000;", "&#-1;", "&#x-41;"].each do |bad|
   begin
     u.unescape(bad)
     raise "invalid reference #{bad} accepted"

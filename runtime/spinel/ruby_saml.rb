@@ -94,6 +94,8 @@ module OneLogin
               break unless c == 35 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
               j += 1
             end
+            # A `&#` the scan stops in (`&#-1;`) is a character reference that cannot be one, not literal text.
+            raise ValidationError, "Invalid character reference" if semi.nil? && i + 1 < n && s.getbyte(i + 1) == 35
             if semi
               ent = s.byteslice(i + 1, semi - i - 1).to_s
               if ent == "amp"
