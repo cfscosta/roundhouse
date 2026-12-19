@@ -559,22 +559,60 @@ module Params
     if kind == "datetime" && !(sent[1] && sent[2] && sent[3])
       return "a datetime's multiparameter parts without its date are refused, as Rails raises for them"
     end
-    parts = Params.multiparameter_temporal_parts(text, kind)
+    parts = Params.multiparameter_temporal_given(text, kind)
     return "" if parts.empty?
-    limits = [[2, 1, 12], [3, 1, 31], [4, 0, 23], [5, 0, 59], [6, 0, 59]]
+    # Not 0..23 and 0..59: Rails' `Time.utc` takes 24:00:00 as the next day's midnight and second 60 as the next minute.
+    limits = [[2, 1, 12], [3, 1, 31], [4, 0, 24], [5, 0, 59], [6, 0, 60]]
     limits.each do |limit|
       v = parts[limit[0]]
       return "a #{kind}'s multiparameter part #{v} is outside its range, as Rails raises for it" if v < limit[1] || v > limit[2]
     end
+    return "a #{kind}'s multiparameter hour 24 is only midnight, as Rails raises for any other" if parts[4] == 24 && (parts[5] != 0 || parts[6] != 0)
     ""
   end
 
   # The parts as `[_, year, month, day, hour, min, sec]`, filled as Rails
-  # fills them, or [] for nil (every part blank, or a date part blank).
+  # fills them and carried as `Time.utc` carries them, or [] for nil.
   def self.multiparameter_temporal_parts(text, kind)
+    parts = Params.multiparameter_temporal_given(text, kind)
+    return parts if parts.empty?
+    if parts[6] == 60
+      parts[6] = 0
+      parts[5] = parts[5] + 1
+    end
+    if parts[5] == 60
+      parts[5] = 0
+      parts[4] = parts[4] + 1
+    end
+    if parts[4] == 24
+      parts[4] = 0
+      parts[3] = parts[3] + 1
+    end
+    # Rails' `Time.utc` / `Date` take a day past the month's end into the next month (February 30 is March 2).
+    leap = (parts[1] % 4 == 0 && parts[1] % 100 != 0) || parts[1] % 400 == 0
+    days = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][parts[2]]
+    if parts[3] > days
+      parts[3] = parts[3] - days
+      parts[2] = parts[2] + 1
+      if parts[2] > 12
+        parts[2] = 1
+        parts[1] = parts[1] + 1
+      end
+    end
+    # A time column keeps the time of day alone: Rails reads it back on 2000-01-01 whatever date was sent.
+    if kind == "time"
+      parts[1] = 2000
+      parts[2] = 1
+      parts[3] = 1
+    end
+    parts
+  end
+
+  # The parts as sent, a time's missing or blank date parts filled with
+  # 2000-01-01, or [] for nil (every part blank, or a date part blank).
+  def self.multiparameter_temporal_given(text, kind)
     parts = [0, 0, 0, 0, 0, 0, 0]
     given = [false, false, false, false, false, false, false]
-    sent = [false, false, false, false, false, false, false]
     body = text.length >= 2 ? text[1, text.length - 2].to_s : ""
     body.split(", ").each do |pair|
       at = pair.index(" => ")
@@ -582,7 +620,6 @@ module Params
       position = pair[0, at].to_i
       value = pair[at + 4, pair.length - at - 4].to_s
       next if position < 1 || position > 6
-      sent[position] = true
       next if value == "nil" || !Params.plain_integer(value)
       parts[position] = value.to_i
       given[position] = true
@@ -590,28 +627,19 @@ module Params
     empty = [0]
     empty.pop
     return empty unless given.include?(true)
-    if kind == "time" && !sent[1] && !sent[2] && !sent[3]
-      parts[1] = 2000
-      parts[2] = 1
-      parts[3] = 1
-      given[1] = true
-      given[2] = true
-      given[3] = true
-    end
-    return empty unless given[1] && given[2] && given[3]
-    # Rails' `Time.utc` / `Date` take a day past the month's end into the next month (February 30 is March 2).
-    if parts[2] >= 1 && parts[2] <= 12
-      leap = (parts[1] % 4 == 0 && parts[1] % 100 != 0) || parts[1] % 400 == 0
-      days = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][parts[2]]
-      if parts[3] > days && parts[3] <= 31
-        parts[3] = parts[3] - days
-        parts[2] = parts[2] + 1
-        if parts[2] > 12
-          parts[2] = 1
-          parts[1] = parts[1] + 1
+    # A time's date parts are each Rails' 2000-01-01 default when missing or blank (`values_hash[1] ||= 2000`).
+    if kind == "time"
+      defaults = [0, 2000, 1, 1]
+      position = 1
+      while position <= 3
+        unless given[position]
+          parts[position] = defaults[position]
+          given[position] = true
         end
+        position += 1
       end
     end
+    return empty unless given[1] && given[2] && given[3]
     parts
   end
 

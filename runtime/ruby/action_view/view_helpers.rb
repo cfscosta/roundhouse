@@ -1907,6 +1907,9 @@ module ActionView
       if s.length == 8 && s[2, 1] == ":"
         s = "2000-01-01 " + s
       end
+      if s.length == 5 && s[2, 1] == ":"
+        s = "2000-01-01 " + s + ":00"
+      end
       if s.length >= 16
         y = s[0, 4].to_i
         mo = s[5, 2].to_i
@@ -1920,27 +1923,25 @@ module ActionView
         h = hour.nil? ? now[11, 2].to_i : hour
         m = minute.nil? ? now[14, 2].to_i : minute
       end
-      out = +""
-      out << %(<input type="hidden" id="#{id}_1i" name="#{name}(1i)]" value="#{y}" autocomplete="off"#{hidden_attrs} />\n)
-      out << %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
-      out << %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
-      out << time_select_options(name, id, 4, h, 24, attrs)
-      out << " : "
-      out << time_select_options(name, id, 5, m, 60, attrs)
+      out = %(<input type="hidden" id="#{id}_1i" name="#{name}(1i)]" value="#{y}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + time_select_options(name, id, 4, h, 24, attrs)
+      out = out + " : "
+      out = out + time_select_options(name, id, 5, m, 60, attrs)
       out
     end
 
     # One of `time_select_html`'s selects: two-digit options 0...count, `selected` the one that matches.
     def self.time_select_options(name, id, part, selected, count, attrs)
-      out = +%(<select id="#{id}_#{part}i" name="#{name}(#{part}i)]"#{attrs}>\n)
+      out = %(<select id="#{id}_#{part}i" name="#{name}(#{part}i)]"#{attrs}>\n)
       i = 0
       while i < count
         text = i < 10 ? "0#{i}" : i.to_s
-        out << (i == selected ? %(<option value="#{text}" selected="selected">#{text}</option>\n) : %(<option value="#{text}">#{text}</option>\n))
+        out = out + (i == selected ? %(<option value="#{text}" selected="selected">#{text}</option>\n) : %(<option value="#{text}">#{text}</option>\n))
         i += 1
       end
-      out << "</select>\n"
-      out
+      out + "</select>\n"
     end
 
     # ` value="…"` for a `form.datetime_local_field` on a datetime or

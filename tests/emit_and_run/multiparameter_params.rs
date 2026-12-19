@@ -89,6 +89,28 @@ class MultiparameterControllerTest < ActionDispatch::IntegrationTest
     assert_equal "2026-03-02", article.reload.published_on.to_s
   end
 
+  test "hour 24 and second 60 carry into the next day and minute, as Rails' Time.utc takes them" do
+    article = articles(:one)
+    patch article_url(article), params: { article: {
+      "shown_at(1i)" => "2026", "shown_at(2i)" => "12", "shown_at(3i)" => "31", "shown_at(4i)" => "24", "shown_at(5i)" => "00"
+    } }
+    assert_equal "2027-01-01 00:00:00", article.reload.shown_at.strftime("%F %T")
+    patch article_url(article), params: { article: {
+      "shown_at(1i)" => "2026", "shown_at(2i)" => "1", "shown_at(3i)" => "1", "shown_at(4i)" => "00", "shown_at(5i)" => "00", "shown_at(6i)" => "60"
+    } }
+    assert_equal "2026-01-01 00:01:00", article.reload.shown_at.strftime("%F %T")
+  end
+
+  test "a time's blank or partial date parts take 2000-01-01, as Rails reads a time column" do
+    article = articles(:one)
+    patch article_url(article), params: { article: {
+      "starts_at(1i)" => "", "starts_at(2i)" => "", "starts_at(3i)" => "", "starts_at(4i)" => "09", "starts_at(5i)" => "30"
+    } }
+    assert_equal "09:30", article.reload.starts_at.strftime("%H:%M")
+    patch article_url(article), params: { article: { "starts_at(1i)" => "2026", "starts_at(4i)" => "10", "starts_at(5i)" => "15" } }
+    assert_equal "2000-01-01 10:15", article.reload.starts_at.strftime("%F %H:%M")
+  end
+
   test "an hour out of range is refused before anything changes, as Rails raises for it" do
     article = articles(:one)
     assert_raises(RuntimeError) do
