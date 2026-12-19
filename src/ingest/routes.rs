@@ -1434,7 +1434,20 @@ fn ingest_route_stmts<'pr>(
             continue;
         }
 
-        if call.receiver().is_some_and(|recv| recv.as_local_variable_read_node().is_some()) {
+        if let Some(local) = call.receiver().and_then(|recv| recv.as_local_variable_read_node()) {
+            // Not forgotten like a list: a forgotten String reads as an absent option (`controller: p` defaulted), and
+            // `p.replace("new")` may change the one a later `path: p` reads, an alias of it too.
+            if matches!(eval::get(constant_id_str(&local.name()).as_ref()), Some(eval::RVal::Str(_))) {
+                let err = IngestError::Unsupported {
+                    file: file.into(),
+                    message: format!(
+                        "a call on the String `{}` the routes read may change it in place; the walker reads it as bound",
+                        constant_id_str(&local.name())
+                    ),
+                };
+                // Not recorded and skipped: the statements after it in the loop would read the String as bound.
+                return Err(err);
+            }
             eval::forget_lists();
         }
         if call.receiver().is_some_and(|recv| cx.strict || recv.as_self_node().is_none()) {
@@ -3723,8 +3736,8 @@ mod eval {
         });
     }
 
-    /// A call on a local was passed over (`pages << "x"`, `pages.concat(…)`, `p.replace(…)`, through an alias too):
-    /// no list or String the frame holds is known any more, so a later read of one is a gap, not the old value.
+    /// A call on a local was passed over (`pages << "x"`, `pages.concat(…)`, through an alias too):
+    /// no list the frame holds is known any more, so a later loop over one is a gap, not the old list.
     pub(super) fn forget_lists() {
         // Down through the loop bodies' copies to the file's own frame, not the top one alone (a copy is
         // popped after its loop), and no further: an included file's frame is not its caller's.
@@ -3732,9 +3745,8 @@ mod eval {
         FRAMES.with(|f| {
             for (frame, copy) in f.borrow_mut().iter_mut().rev().zip(inherited.iter().rev()) {
                 for value in frame.values_mut() {
-                    // Not the lists alone: `patterns[:slug] = /…/` changes a Hash a later constraint reads, and
-                    // `p.replace("new")` the String a later `path: p` reads (an alias of it as well).
-                    if matches!(value, RVal::List(_) | RVal::Hash(_) | RVal::Str(_)) {
+                    // Not the lists alone: `patterns[:slug] = /…/` changes a Hash a later constraint reads.
+                    if matches!(value, RVal::List(_) | RVal::Hash(_)) {
                         *value = RVal::Unknown;
                     }
                 }
