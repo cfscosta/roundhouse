@@ -11181,6 +11181,9 @@ fn emit_library_class_decl_inner(
             let rendered = if matches!(&*value.node, ExprNode::Seq { exprs } if exprs.len() > 1) {
                 let inner: String = rendered.lines().map(|l| format!("  {l}\n")).collect();
                 format!("begin\n{inner}end")
+            } else if matches!(&*value.node, ExprNode::BoolOp { surface: crate::expr::BoolOpSurface::Word, .. }) {
+                // `NAME = (a or b)`: bare, `or` binds looser than `=` and the constant would hold `a`.
+                format!("({rendered})")
             } else {
                 rendered
             };
