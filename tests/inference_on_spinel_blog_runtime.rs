@@ -813,7 +813,10 @@ fn untyped_subexpressions_baseline() {
     // `values`, `texts` and `attr` as `enum_int` does (+9, in active_record/base.rb); base.rbs types them for the RBS-paired
     // gate.
     // MEASURED 1657 merging origin/main's sum_sql and sum_integer (+3) with the above.
-    const CEILING: usize = 1657;
+    // MEASURED 1662 on `ActiveRecord::Result.inserting` (1657): the inlined `insert_all` hands each given row, an
+    // attribute Hash of mixed values, to its block and keeps the Hash the block answers (+5, in
+    // active_record/connection.rb).
+    const CEILING: usize = 1662;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
