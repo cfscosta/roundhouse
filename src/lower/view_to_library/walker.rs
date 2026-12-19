@@ -154,7 +154,10 @@ fn refuses_param(p: &str, top: &[String], nested: &[String]) -> bool {
     !top.iter().any(|n| n == p) && nested.iter().any(|n| n == p)
 }
 
-fn capture_body_writes_erb_buf(expr: &Expr) -> bool {
+/// Whether `expr` writes to ERB's `_buf` accumulator (e.g. a template block
+/// `<% content_for :head do %>...<% end %>`, as opposed to a pure Ruby
+/// expression block `<% content_for(:title) { "Title" } %>`).
+fn body_writes_erb_buf(expr: &Expr) -> bool {
     let mut writes = false;
     fn walk(e: &Expr, writes: &mut bool) {
         if *writes {
@@ -295,7 +298,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             let cap = format!("__cap_{}", name.as_str());
             let cap_ctx = ViewCtx { accumulator: cap.clone(), ..ctx.inlined() };
             let mut out = vec![assign_accumulator_string_new(&cap)];
-            if capture_body_writes_erb_buf(body) {
+            if body_writes_erb_buf(body) {
                 out.extend(walk_body(body, &cap_ctx));
             } else {
                 out.extend(emit_io_append(body, &cap_ctx));
@@ -479,7 +482,23 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             let cap = format!("cf_{slot}");
             let cap_ctx = ViewCtx { accumulator: cap.clone(), ..ctx.inlined() };
             let mut out = vec![assign_accumulator_string_new(&cap)];
-            out.extend(walk_body(body, &cap_ctx));
+            if body_writes_erb_buf(body) {
+                out.extend(walk_body(body, &cap_ctx));
+            } else {
+                // Non-ERB Ruby block (`<% content_for(:title) { "Loops" } %>` or
+                // `<% content_for(:head) { tag.meta(...) } %>`): Rails' `capture`
+                // uses the block's return value when nothing wrote to the ERB buffer.
+                match &*body.node {
+                    ExprNode::Seq { exprs } if !exprs.is_empty() => {
+                        let (last, lead) = exprs.split_last().unwrap();
+                        for s in lead {
+                            out.extend(walk_stmt(s, &cap_ctx));
+                        }
+                        out.extend(emit_io_append(last, &cap_ctx));
+                    }
+                    _ => out.extend(emit_io_append(body, &cap_ctx)),
+                }
+            }
             // The capture is an ACCUMULATOR, and on a strict target
             // that is a builder, not a String — Crystal rejected
             // `content_for_set(:head, String::Builder)` the moment a
@@ -1400,6 +1419,12 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 {
                     return stmts;
                 }
+                if let ViewHelperKind::ContentForGetter { slot } = &kind {
+                    return vec![accumulator_append_call(
+                        view_helpers_call("get_slot", vec![lit_sym(Symbol::from(*slot))]),
+                        ctx,
+                    )];
+                }
                 return vec![accumulator_append_call(call, ctx)];
             }
         }
@@ -1725,7 +1750,12 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         && let Some(kind) = classify_template_helper(method.as_str(), args, *parenthesized, ctx)
         && let Some(call) = emit_view_helper_call(&kind, ctx)
     {
-        return vec![accumulator_append_call(call, ctx)];
+        let out = if let ViewHelperKind::ContentForGetter { slot } = &kind {
+            view_helpers_call("get_slot", vec![lit_sym(Symbol::from(*slot))])
+        } else {
+            call
+        };
+        return vec![accumulator_append_call(out, ctx)];
     }
     //
     // Before wrapping, recurse through the expression and rewrite
