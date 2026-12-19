@@ -54,3 +54,31 @@ end
         .assert_passes();
 }
 
+/// A def redefined above the line answers with its last definition on the module, as on an includer; an alias written
+/// after the line answers on the module too.
+#[test]
+fn extend_self_answers_the_last_def_and_an_alias_written_after_the_line() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/counter.rb",
+            "module Counter\n  def value\n    1\n  end\n\n  def value\n    2\n  end\n\n  def hello\n    \"hello\"\n  end\n\n  extend self\n\n  alias hi hello\nend\n",
+        )
+        .write("app/models/tallier.rb", "class Tallier\n  include Counter\nend\n")
+        .write(
+            "test/models/counter_test.rb",
+            r##"require "test_helper"
+
+class CounterTest < ActiveSupport::TestCase
+  test "the last def and the alias are answered on the module and by an includer" do
+    assert_equal 2, Counter.value
+    assert_equal 2, Tallier.new.value
+    assert_equal "hello", Counter.hi
+    assert_equal "hello", Tallier.new.hi
+  end
+end
+"##,
+        )
+        .run_test("test/models/counter_test.rb")
+        .assert_passes();
+}
+

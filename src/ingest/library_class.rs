@@ -4900,7 +4900,7 @@ fn walk_decl_body_hosted<'pr>(
                         end: alias.location().end_offset() as u32,
                     };
                     visibility.apply(&statement, &mut copy);
-                    if extend_self_ahead && !extend_self_active && receiver == MethodReceiver::Instance && copy.receiver == MethodReceiver::Instance {
+                    if extend_self_ahead && receiver == MethodReceiver::Instance && copy.receiver == MethodReceiver::Instance {
                         let mut singleton = copy.clone();
                         singleton.receiver = MethodReceiver::Class;
                         extend_self_copies.push(singleton);
@@ -5577,8 +5577,11 @@ fn walk_decl_body_hosted<'pr>(
             None => out.methods.push(copy),
         }
     }
+    // A class-method def of the body's own wins over a copy. Every copy of a name is queued, in order, as a repeated
+    // instance `def` is: the last one is the one Ruby runs.
+    let own_class_side: Vec<_> = out.methods.iter().filter(|e| e.receiver == MethodReceiver::Class).map(|e| e.name.clone()).collect();
     for copy in extend_self_copies {
-        if !out.methods.iter().any(|e| e.name == copy.name && e.receiver == MethodReceiver::Class) {
+        if !own_class_side.contains(&copy.name) {
             out.methods.push(copy);
         }
     }
