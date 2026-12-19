@@ -2136,6 +2136,14 @@ pub(super) fn bind_builder_index(form_param: &str, tag: u32, opts: &[(Expr, Expr
             })
         })
         .collect();
+    let last_given = keys.last().is_some_and(|last| {
+        opts.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == *last))
+    });
+    let mut given = given;
+    // Not the option as given: Rails reads `options[:index] || options[:child_index]`, so a lone `index: false` is nil.
+    if !given.is_empty() && !last_given {
+        given.push(Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
+    }
     let Some(value) = given.into_iter().reduce(|left, right| {
         Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left, right })
     }) else {
