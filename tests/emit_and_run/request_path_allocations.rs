@@ -131,3 +131,24 @@ n = objects { jar.raw_set(:last_room, value) }
 raise "writing a cookie under a Symbol key allocates #{n} objects, want 1" unless n == 1
 "##);
 }
+
+/// `get?`, `post?` and `head?` copy no verb, and answer as `request_method`
+/// does for every spelling, an app's own `request_method` included.
+#[test]
+fn a_request_verb_is_compared_without_a_copy() {
+    run(r##"
+[["GET", true, false, false], ["get", true, false, false], ["POST", false, true, false], ["HEAD", false, false, true],
+ ["head", false, false, true], ["PATCH", false, false, false], [nil, true, false, false]].each do |verb, get, post, head|
+  req = ActionDispatch::Request.new(verb.nil? ? {} : { "REQUEST_METHOD" => verb }, {})
+  got = [req.get?, req.post?, req.head?]
+  want = [req.request_method == "GET", req.request_method == "POST", req.request_method == "HEAD"]
+  raise "#{verb.inspect}: get/post/head #{got.inspect}, request_method says #{want.inspect}" unless got == want && got == [get, post, head]
+end
+req = ActionDispatch::Request.new({ "REQUEST_METHOD" => "POST" }, {})
+req.define_singleton_method(:request_method) { "GET" }
+raise "a request_method of the app's own is not asked" unless [req.get?, req.post?, req.head?] == [true, false, false]
+req = ActionDispatch::Request.new({ "REQUEST_METHOD" => "GET" }, {})
+n = objects { req.get? || req.head? }
+raise "get? || head? allocates #{n} objects, want 0" unless n == 0
+"##);
+}

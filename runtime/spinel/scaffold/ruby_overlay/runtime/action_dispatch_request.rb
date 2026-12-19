@@ -142,8 +142,14 @@ module ActionDispatch
       @path_parameters = RequestPathParameters.new(values)
     end
 
+    # A verb already upper case is the env's own String, as Rack answers it: `get?` and `head?` ask several times a
+    # request, and `upcase` copies.
     def request_method
-      (@env["REQUEST_METHOD"] || "GET").upcase
+      method = @env["REQUEST_METHOD"] || "GET"
+      case method
+      when "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS" then method
+      else method.upcase
+      end
     end
 
     def get? = request_method == "GET"
