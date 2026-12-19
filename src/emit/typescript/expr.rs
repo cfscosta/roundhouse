@@ -2325,11 +2325,24 @@ fn try_js_async_hof(
         }
         Some(params.first()?.as_str().to_string())
     };
-    // Not `value()` for a body of several statements: it wraps them in a sync IIFE, where an `await` does not
+    // Not `js_expr(body)` for a body of several statements: it wraps them in a sync IIFE, where an `await` does not
     // parse and an assigned local is undeclared. `js_body` declares the block's locals and returns its last value.
     let several = matches!(&*body.node, ExprNode::Seq { exprs } if exprs.len() > 1);
+    let assigned: HashSet<Symbol> = {
+        let mut counts: HashMap<Symbol, usize> = HashMap::default();
+        count_var_assignments(body, &mut counts);
+        params.iter().filter(|p| counts.contains_key(*p)).cloned().collect()
+    };
     let value = || -> Js {
-        if several { async_iife_awaited(Span::synthetic(), js_body(body, &Ty::Untyped)) } else { js_expr(body) }
+        if !several {
+            return js_expr(body);
+        }
+        // An assigned parameter is the loop's `let` (see `rebind`), not a `const` of the IIFE's own: one there would
+        // read itself before it is initialized (`const x = await x.save()`).
+        SCOPE_LOCALS.with(|c| c.borrow_mut().push(assigned.clone()));
+        let stmts = js_body(body, &Ty::Untyped);
+        SCOPE_LOCALS.with(|c| c.borrow_mut().pop());
+        async_iife_awaited(Span::synthetic(), stmts)
     };
     let cond = || -> Js {
         if several {
@@ -2340,9 +2353,7 @@ fn try_js_async_hof(
     };
     // Not the parameter as the loop's binding when the body assigns it: for-of binds a `const`.
     let rebind = |binding: String, body_stmts: &mut Vec<JsStmt>| -> String {
-        let mut counts: HashMap<Symbol, usize> = HashMap::default();
-        count_var_assignments(body, &mut counts);
-        if several || !counts.contains_key(&Symbol::from(binding.as_str())) {
+        if !assigned.contains(&Symbol::from(binding.as_str())) {
             return binding;
         }
         body_stmts.insert(0, JsStmt::synth(JsStmtNode::VarDecl {
@@ -2353,6 +2364,8 @@ fn try_js_async_hof(
         }));
         "__rh_el".to_string()
     };
+    // The element a filter keeps is the one iterated, not what the body assigned its parameter.
+    let element = |p: &str| if assigned.contains(&Symbol::from(p)) { "__rh_el".to_string() } else { p.to_string() };
     let for_of = |binding: String, mut body_stmts: Vec<JsStmt>| {
         if splat && binding == "__row" {
             body_stmts.insert(0, const_decl(&row_pattern(params, rest_param.as_ref()), synth_ident("__row")));
@@ -2390,7 +2403,7 @@ fn try_js_async_hof(
                 Span::synthetic(),
                 synth_ident("__r"),
                 "push",
-                vec![synth_ident(&p)],
+                vec![synth_ident(&element(&p))],
             );
             let guard = JsStmt::synth(JsStmtNode::If {
                 cond: cond(),
@@ -2412,7 +2425,7 @@ fn try_js_async_hof(
                 Span::synthetic(),
                 synth_ident("__r"),
                 "push",
-                vec![synth_ident(&p)],
+                vec![synth_ident(&element(&p))],
             );
             let guard = JsStmt::synth(JsStmtNode::If {
                 cond: Js::unary(Span::synthetic(), "!", cond()),
@@ -2432,7 +2445,7 @@ fn try_js_async_hof(
             let p = single_param()?;
             let found = JsStmt::synth(JsStmtNode::If {
                 cond: cond(),
-                then: vec![return_stmt(Some(synth_ident(&p)))],
+                then: vec![return_stmt(Some(synth_ident(&element(&p))))],
                 else_: None,
             });
             Some(async_iife_awaited(
@@ -5027,6 +5040,28 @@ mod async_hof_tests {
             let send = synth_send(Some(synth_var("arr")), m, vec![], Some(synth_lambda(vec!["x"], body.clone())));
             let out = with_async(&["save"], || emit_expr(&send));
             assert!(out.contains("for (const __rh_el of") && out.contains("let x = __rh_el"), "{m}: {out}");
+        }
+    }
+
+    /// `x = x.save; x` in a body of several statements assigns the loop's `let x`, not a `const x` of the IIFE
+    /// that would read itself uninitialized; a filter keeps the element it iterated, not what the body assigned.
+    #[test]
+    fn an_assigned_parameter_is_the_loops_and_a_filter_keeps_the_element() {
+        let assign_x = || {
+            let save = synth_send(Some(synth_var("x")), "save", vec![], None);
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("x") }, value: save },
+            )
+        };
+        let two = Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![assign_x(), synth_var("x")] });
+        let send = synth_send(Some(synth_var("arr")), "map", vec![], Some(synth_lambda(vec!["x"], two)));
+        let out = with_async(&["save"], || emit_expr(&send));
+        assert!(out.contains("let x = __rh_el") && out.contains("x = await x.save()") && !out.contains("const x ="), "{out}");
+        for m in ["select", "reject", "find"] {
+            let send = synth_send(Some(synth_var("arr")), m, vec![], Some(synth_lambda(vec!["x"], assign_x())));
+            let out = with_async(&["save"], || emit_expr(&send));
+            assert!(out.contains("(__rh_el)") || out.contains("return __rh_el;"), "{m}: {out}");
         }
     }
 
