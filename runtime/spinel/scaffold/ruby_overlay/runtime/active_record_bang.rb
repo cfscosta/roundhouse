@@ -115,8 +115,34 @@ module ActiveRecord
         args.size == 1 && (key.is_a?(Symbol) || key.is_a?(String)) ? @record.error_messages_for(key.to_s) : super
       end
 
+      def clear
+        super
+        @record.error_details.clear
+        self
+      end
+
       def messages
         ActiveSupport.errors_messages(@record.error_details)
+      end
+
+      def of_kind?(attribute, message = :invalid)
+        attr = attribute.to_s
+        if message.is_a?(Symbol)
+          kind = message.to_s
+          @record.error_details.any? { |d| d.attribute == attr && d.symbolic && d.kind == kind }
+        else
+          @record.error_messages_for(attr).include?(message.to_s)
+        end
+      end
+
+      def added?(attribute, message = :invalid)
+        attr = attribute.to_s
+        if message.is_a?(Symbol)
+          kind = message.to_s
+          @record.error_details.any? { |d| d.attribute == attr && d.symbolic && d.kind == kind && d.optionless }
+        else
+          @record.error_messages_for(attr).include?(message.to_s)
+        end
       end
 
       def full_messages
