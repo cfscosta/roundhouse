@@ -445,6 +445,20 @@ pub fn gates(target: crate::build_target::BuildTarget) -> bool {
     matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel)
 }
 
+/// Whether a finding is about the app's own code, not a gem's compiled in
+/// beside it. One with no place in any source is the lowering's, and stays.
+pub fn in_app(finding: &Diagnostic, sources: &[crate::span::SourceFile]) -> bool {
+    let file = (finding.span.file.0 as usize).checked_sub(1).and_then(|i| sources.get(i));
+    finding.span.is_synthetic() || file.is_none_or(|f| !of_a_gem(&f.path))
+}
+
+/// Whether `path` is under a directory gems are installed in: the copies
+/// the compiler reads (`.roundhouse/source_gems`) or a Bundler one.
+fn of_a_gem(path: &str) -> bool {
+    let path = format!("/{path}");
+    ["/.roundhouse/source_gems/", "/vendor/bundle/", "/vendor/cache/"].iter().any(|dir| path.contains(dir))
+}
+
 /// mocha's methods on every object, which its lowering (`lower::mocha`)
 /// rewrites where it can and leaves for the gem where it cannot: what
 /// it leaves is that pass's residue, which the Ruby family replays
@@ -459,7 +473,7 @@ const MOCHA_METHODS: &[&str] = &["any_instance", "expects", "mocha", "responds_l
 /// NoMethodError where Rails answers. That is the drift between what
 /// `check` believes and what the lowering wrote (a reader it skipped, a
 /// writer it dropped), which no analysis-time pass can see. The rest stay
-/// warnings, as the opt-in audit (`ROUNDHOUSE_AUDIT`) reports them: a
+/// warnings, as `--audit` and `ROUNDHOUSE_AUDIT` list them: a
 /// library class or a gem's runs into what the tree does not hold.
 pub fn audit(
     classes: &[crate::dialect::LibraryClass],
@@ -729,6 +743,14 @@ mod tests {
     fn a_macro_an_ancestors_mixin_supplies_runs_when_a_subclass_calls_it() {
         let found = findings("module Macros\n  def property(name)\n    define_method(name) { 1 }\n  end\nend\n\nclass Base\n  extend Macros\nend\n\nclass Note < Base\n  property :title\n\n  def label\n    title\n  end\nend\n");
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_gems_installed_source_is_not_the_apps() {
+        assert!(super::of_a_gem("/app/.roundhouse/source_gems/auto_html-2.2.1/lib/auto_html.rb"));
+        assert!(super::of_a_gem("vendor/bundle/ruby/4.0.0/gems/a-1.0/lib/a.rb"));
+        assert!(!super::of_a_gem("app/models/post.rb"));
+        assert!(!super::of_a_gem("gems/in_repo/lib/in_repo.rb"));
     }
 
     #[test]
