@@ -38,6 +38,7 @@ module ActiveRecord
     @affected_rows: Integer
 
     def initialize: (Array[Hash[String, untyped]] rows, ?Integer affected_rows, ?Array[String]? columns) -> void
+    def self.inserting: (Array[Hash[Symbol | String, untyped]] given, Array[String] columns) { (Hash[Symbol | String, untyped]) -> Hash[String, untyped]? } -> ActiveRecord::Result
     def affected_rows: () -> Integer
     def columns: () -> Array[String]
     def rows: () -> Array[Array[untyped]]

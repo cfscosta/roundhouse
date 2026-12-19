@@ -4066,17 +4066,13 @@ fn inserted_rows_result(span: crate::span::Span, m: &ClassId, rows: Expr, column
     if discarded {
         return send(rows, "each", vec![], Some(block), false);
     }
-    let mut mapped = send(rows, "map", vec![], Some(block), false);
-    if skips {
-        mapped = send(mapped, "compact", vec![], None, false);
-    }
     let result = syn(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("Result")] });
     let named = syn(span, ExprNode::Array {
         elements: columns.iter().map(|c| syn(span, ExprNode::Lit { value: Literal::Str { value: c.clone() } })).collect(),
         style: Default::default(),
     });
-    let every = syn(span, ExprNode::Lit { value: Literal::Int { value: -1 } });
-    send(result, "new", vec![mapped, every, named], None, true)
+    // Not `rows.map { … }.compact` handed to `Result.new`: the columns depend on whether any row was given, and `rows` is evaluated once.
+    send(result, "inserting", vec![rows, named], Some(block), true)
 }
 
 /// Wrap an inlined `insert_all` row-save in the conflict guard Rails'

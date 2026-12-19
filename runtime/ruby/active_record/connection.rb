@@ -256,6 +256,17 @@ module ActiveRecord
       @affected_rows < 0 ? @rows.length : @affected_rows
     end
 
+    # A bulk insert's answer, inlined: each given row's returned values (nil for a row it skipped), and `columns` named
+    # unless no row was given, as Rails answers `Result.empty` for an empty batch.
+    def self.inserting(given, columns)
+      returned = []
+      given.each do |attrs|
+        row = yield attrs
+        returned << row unless row.nil?
+      end
+      Result.new(returned, -1, given.empty? ? nil : columns)
+    end
+
     def columns
       return @rows[0].keys unless @rows.empty?
       @columns.nil? ? [] : @columns

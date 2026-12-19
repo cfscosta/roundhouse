@@ -203,6 +203,7 @@ class KeystoreInlinedInsertAllTest < ActiveSupport::TestCase
     skipped = Keystore.insert_all([{ key: "a", value: 9 }])
     assert_equal [], skipped.rows
     assert_equal ["id"], skipped.columns
+    assert_equal [], Keystore.insert_all([]).columns
     assert_equal 2, Keystore.count
     assert_equal 1, Keystore.where(key: "a").pick(:value)
     inserted = Keystore.insert_all!([{ key: "c", value: 3 }], returning: %w[id])
@@ -261,10 +262,10 @@ fn a_discarded_insert_all_stays_the_row_loop() {
     let add = &model[model.find("def self.add(").expect("add")..model.find("def self.nested(").expect("nested")];
     // The argument's call is read, so only the outer one stays the loop.
     let nested = &model[model.find("def self.nested(").expect("nested")..model.find("def self.added(").expect("added")];
-    assert!(nested.contains(".each") && nested.contains("ActiveRecord::Result.new"), "{nested}");
-    assert!(add.contains(".each") && !add.contains("ActiveRecord::Result.new"), "{add}");
+    assert!(nested.contains(".each") && nested.contains("ActiveRecord::Result.inserting"), "{nested}");
+    assert!(add.contains(".each") && !add.contains("ActiveRecord::Result"), "{add}");
     let added = &model[model.find("def self.added(").expect("added")..];
-    assert!(added.contains("ActiveRecord::Result.new"), "{added}");
+    assert!(added.contains("ActiveRecord::Result.inserting"), "{added}");
 }
 
 /// The lowering inlines only a call on a model constant it resolves: a
