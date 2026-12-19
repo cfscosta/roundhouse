@@ -4928,6 +4928,8 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         // bigdecimal/util's loose parse, which `lower::bigdecimal` spells through the runtime.
         "to_d" => Ty::Class { id: crate::ident::ClassId(Symbol::from("BigDecimal")), args: vec![].into() },
         "to_sym" | "intern" => Ty::Sym,
+        // ActiveSupport's `String#in_time_zone`: `Time.zone.parse(self)`, nil for a blank String.
+        "in_time_zone" => Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() },
         // Case-insensitive comparison: `casecmp` returns -1/0/1 (Int),
         // `casecmp?` returns Bool.
         "casecmp" => Ty::Int,

@@ -9350,6 +9350,18 @@ fn rewrite_time_parse(expr: &mut Expr) {
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node else {
         return;
     };
+    // `"…".in_time_zone`: ActiveSupport's `Time.zone.parse(self)`.
+    if method.as_str() == "in_time_zone" && args.is_empty() && matches!(r.ty, Some(Ty::Str)) {
+        let text = r.clone();
+        *expr.node = ExprNode::Send {
+            recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
+            method: Symbol::from("zone_parse"),
+            args: vec![text],
+            block: None,
+            parenthesized: true,
+        };
+        return;
+    }
     if method.as_str() != "parse" || args.len() != 1 {
         return;
     }

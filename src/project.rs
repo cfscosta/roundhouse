@@ -11465,6 +11465,24 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("the SQLite locking relation is supplied by the Ruby-family runtime; the {target} runtime ships none"),
             );
         }
+        // `String#in_time_zone` is the Ruby family's `ActiveSupport.zone_parse`; no strict runtime parses in the app's zone,
+        // and a zone named in the call is no zone_parse at all.
+        if let crate::expr::ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
+            && method.as_str() == "in_time_zone"
+            && matches!(r.ty, Some(crate::ty::Ty::Str))
+            && (!args.is_empty() || !matches!(target, "ruby" | "jruby" | "spinel" | "futamura"))
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "String extension",
+                if args.is_empty() {
+                    format!("`String#in_time_zone` parses in the app's zone through the Ruby-family runtime; the {target} runtime ships none")
+                } else {
+                    "`String#in_time_zone(zone)` with a zone of its own is not modeled; the zone-less form is `Time.zone.parse`".to_string()
+                },
+            );
+        }
         // `runtime/ruby/active_record/connection.rb` carries `upsert_all` and the
         // `insert_all` forms the lowering does not inline; no strict runtime transpiles it.
         let answers_result = matches!(&expr.ty, Some(crate::ty::Ty::Class { id, .. }) if id.0.as_str() == "ActiveRecord::Result");
