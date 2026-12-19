@@ -788,6 +788,61 @@ pub(super) fn push_schema_methods(
     // apply ISO8601-with-offset vs calendar-only without sniffing values.
     push_schema_symbol_list(methods, owner, "schema_columns", table, |_| true);
     push_schema_column_types(methods, owner, table, source);
+    let aliases = crate::ingest::alias_attribute::aliases_over(model, &table.columns);
+    if !aliases.is_empty() {
+        let name = Symbol::from("name");
+        let mut body = if runtime_relation == super::RuntimeRelation::Present {
+            with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Super { args: Some(vec![with_ty(var_ref(name.clone()), Ty::Str)]) }),
+                Ty::Str,
+            )
+        } else {
+            with_ty(var_ref(name.clone()), Ty::Str)
+        };
+        for (alias, column) in aliases.into_iter().rev() {
+            let cond = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(with_ty(var_ref(name.clone()), Ty::Str)),
+                        method: Symbol::from("=="),
+                        args: vec![lit_str(alias.as_str().to_string())],
+                        block: None,
+                        parenthesized: false,
+                    },
+                ),
+                Ty::Bool,
+            );
+            body = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond,
+                        then_branch: lit_str(column.as_str().to_string()),
+                        else_branch: body,
+                    },
+                ),
+                Ty::Str,
+            );
+        }
+        methods.push(MethodDef {
+            unsupported_formals: None,
+            has_anonymous_block: false,
+            name_span: Span::synthetic(),
+            name: Symbol::from("_resolve_attribute_alias"),
+            receiver: MethodReceiver::Class,
+            visibility: crate::dialect::MethodVisibility::Public,
+            params: vec![Param::positional(name.clone())],
+            body,
+            signature: Some(fn_sig(vec![(name, Ty::Str)], Ty::Str)),
+            effects: EffectSet::default(),
+            enclosing_class: Some(owner.0.clone()),
+            kind: AccessorKind::Method,
+            is_async: false,
+            mutates_self: false,
+            block_param: None,
+        });
+    }
     if runtime_relation == super::RuntimeRelation::Present {
         let api = attribute_api_names(model, table);
         if !api.is_empty() {

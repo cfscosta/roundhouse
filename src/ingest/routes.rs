@@ -1434,7 +1434,20 @@ fn ingest_route_stmts<'pr>(
             continue;
         }
 
-        if call.receiver().is_some_and(|recv| recv.as_local_variable_read_node().is_some()) {
+        if let Some(local) = call.receiver().and_then(|recv| recv.as_local_variable_read_node()) {
+            // Not forgotten like a list: a forgotten String reads as an absent option (`controller: p` defaulted), and
+            // `p.replace("new")` may change the one a later `path: p` reads, an alias of it too.
+            if matches!(eval::get(constant_id_str(&local.name()).as_ref()), Some(eval::RVal::Str(_))) {
+                let err = IngestError::Unsupported {
+                    file: file.into(),
+                    message: format!(
+                        "a call on the String `{}` the routes read may change it in place; the walker reads it as bound",
+                        constant_id_str(&local.name())
+                    ),
+                };
+                // Not recorded and skipped: the statements after it in the loop would read the String as bound.
+                return Err(err);
+            }
             eval::forget_lists();
         }
         if call.receiver().is_some_and(|recv| cx.strict || recv.as_self_node().is_none()) {
