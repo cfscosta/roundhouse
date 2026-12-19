@@ -11469,8 +11469,11 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         // `format.js` answers JavaScript, which Rails refuses to a GET no XMLHttpRequest asked for
         // (`verify_same_origin_request`); only the Ruby family's runtime has the request to tell.
         if !matches!(target, "ruby" | "jruby" | "spinel" | "futamura")
-            && let crate::expr::ExprNode::Send { recv: Some(r), method, .. } = &*expr.node
-            && method.as_str() == "js"
+            && let crate::expr::ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
+            // `format.any(:js)` / `format.all(:js)` register the same arm.
+            && (method.as_str() == "js"
+                || matches!(method.as_str(), "any" | "all")
+                    && args.iter().any(|a| matches!(&*a.node, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "js")))
             && matches!(&r.ty, Some(crate::ty::Ty::Class { id, .. }) if id.0.as_str() == "ActionController::MimeResponds::Collector")
         {
             emit::diagnostics::report_unsupported(

@@ -13,3 +13,16 @@ fn format_js_is_reported_where_no_runtime_checks_the_origin() {
     let (_, errors) = app().emit(roundhouse::project::BuildTarget::Rust);
     assert!(errors.iter().any(|e| e.contains("format.js")), "{errors:#?}");
 }
+
+/// `format.any(:js)` registers the same JavaScript arm, so it is reported the same way.
+#[test]
+fn format_any_js_is_reported_where_no_runtime_checks_the_origin() {
+    let (_, errors) = super::emit_and_run::real_blog()
+        .edit(
+            "app/controllers/articles_controller.rb",
+            "  def show\n  end\n",
+            "  def show\n    respond_to do |format|\n      format.html\n      format.any(:js) { render plain: \"alert(1)\" }\n    end\n  end\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("format.js")), "{errors:#?}");
+}
