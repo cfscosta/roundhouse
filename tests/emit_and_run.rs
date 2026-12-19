@@ -401,6 +401,8 @@ mod array_excluding_runs;
 mod integer_query_find_by;
 #[path = "emit_and_run/interpolated_constantize.rs"]
 mod interpolated_constantize;
+#[path = "emit_and_run/multi_constant_calls.rs"]
+mod multi_constant_calls;
 #[path = "support/interpolated_constantize_app.rs"]
 mod interpolated_constantize_app;
 #[path = "support/built_predicate_send_app.rs"]
