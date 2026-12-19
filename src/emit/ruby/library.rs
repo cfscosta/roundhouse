@@ -6334,6 +6334,8 @@ fn rewrite_helper_calls(
             if bare_helpers {
                 let path = match index.get(method) {
                     Some(module) => module.0.as_str().split("::").map(Symbol::from).collect(),
+                    // A route helper the view context answers (`helpers.images_path` in a component).
+                    None if route_helpers.contains(method) => vec![Symbol::from("RouteHelpers")],
                     None => view_helpers_path(),
                 };
                 *r.node = ExprNode::Const { path };
