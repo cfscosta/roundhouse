@@ -85,9 +85,11 @@ module ActionDispatch
     end
 
     # `request.headers["Accept-Encoding"]` — the shared
-    # `ActionDispatch::Http::Headers` over this request's env.
+    # `ActionDispatch::Http::Headers` over this request's env. One per request,
+    # as Rails keeps it (`@headers ||=`): it holds the env itself, so every
+    # read and write through it is the env's (Campfire asks five times a page).
     def headers
-      ActionDispatch::Http::Headers.new(env)
+      @headers ||= ActionDispatch::Http::Headers.new(env)
     end
 
     # Rack::Request::Env header accessors — see the twin in

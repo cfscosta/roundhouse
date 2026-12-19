@@ -152,3 +152,23 @@ n = objects { req.get? || req.head? }
 raise "get? || head? allocates #{n} objects, want 0" unless n == 0
 "##);
 }
+
+/// `request.headers` is one object per request, as Rails keeps it, reading
+/// and writing the request's env.
+#[test]
+fn request_headers_is_one_object_per_request() {
+    run(r##"
+env = { "HTTP_ACCEPT_ENCODING" => "gzip", "REQUEST_METHOD" => "GET" }
+req = ActionDispatch::Request.new(env, {})
+raise "request.headers is a new object on each call" unless req.headers.equal?(req.headers)
+raise "headers read #{req.headers["Accept-Encoding"].inspect}" unless req.headers["Accept-Encoding"] == "gzip"
+req.headers["X-Route"] = "a"
+raise "a header written through headers is not in the env" unless req.env["HTTP_X_ROUTE"] == "a"
+req.env["HTTP_X_LATER"] = "b"
+raise "an env written after the first read is not seen through headers" unless req.headers["X-Later"] == "b"
+other = ActionDispatch::Request.new({ "HTTP_ACCEPT_ENCODING" => "br" }, {})
+raise "two requests share their headers" if other.headers.equal?(req.headers) || other.headers["Accept-Encoding"] != "br"
+n = objects { req.headers }
+raise "request.headers allocates #{n} objects per call, want 0" unless n == 0
+"##);
+}
