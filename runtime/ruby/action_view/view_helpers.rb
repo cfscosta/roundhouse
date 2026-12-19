@@ -1221,7 +1221,17 @@ module ActionView
     # carried.
     def self.javascript_tag(content, opts = EMPTY_HTML_OPTS)
       body = content.to_s.gsub("]]>", "]]]]><![CDATA[>")
-      attrs = render_attrs(opts.to_h)
+      # Rails' `nonce: true` is the request's nonce, and `nonce: false` no attribute, not the words.
+      # Not an if/elsif: Rust's branches disagree on `delete`'s value, and a nil written in its place has no type.
+      given = opts.to_h.dup
+      if given.key?(:nonce)
+        # Not `fetch(:nonce, nil)`: Rust reads that as an Option, which the Boolean tests do not take.
+        nonce = given[:nonce]
+        # Not the `delete` last: Rust reads the block's value from it, an Option the bare `if` does not answer.
+        given.delete(:nonce) if nonce.is_a?(FalseClass)
+        given[:nonce] = content_security_policy_nonce if nonce.is_a?(TrueClass)
+      end
+      attrs = render_attrs(given)
       "<script#{attrs}>\n//<![CDATA[\n#{body}\n//]]>\n</script>"
     end
 
@@ -1544,7 +1554,25 @@ module ActionView
     # the only method that spells the suffix, and the reader
     # (`Turbo::Streams::StreamName.verified`) lives beside the reopen.
     def self.signed_stream_name(stream)
-      Base64.strict_encode64(JSON.generate(stream)) + "--unsigned"
+      Base64.strict_encode64(JSON.generate(stream_name_text(stream))) + "--unsigned"
+    end
+
+    # Rails' `stream_name_from`: an Array's parts joined with `:` (`turbo_stream_from 42, :updates` is "42:updates"),
+    # not the Array serialized, which the subscriber decodes to another name than the broadcast's.
+    def self.stream_name_text(stream)
+      parts = []
+      if stream.is_a?(Array)
+        stream.each { |part| parts << stream_part_text(part) }
+      else
+        # Not `stream.to_s` or an interpolation here: the branch narrows `stream` to a String while the strict targets
+        # still hold it untyped, so Go and Swift passed it on unconverted and Rust wrote its JSON quotes.
+        parts << stream_part_text(stream)
+      end
+      parts.join(":")
+    end
+
+    def self.stream_part_text(part)
+      part.to_s
     end
   
     # ── form_with primitives ─────────────────────────────────────────

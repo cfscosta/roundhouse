@@ -15,7 +15,7 @@ fn javascript_tag_writes_rails_cdata_script() {
         )
         .write(
             "app/controllers/probes_controller.rb",
-            "class ProbesController < ApplicationController\n  def show\n    render plain: [helpers.javascript_tag(\"x\", id: \"q\"), helpers.javascript_tag(\"a ]]> b\"), helpers.javascript_tag(\"var s = \\\"<b>\\\"\"), helpers.inline_script].join(\"|\")\n  end\nend\n",
+            "class ProbesController < ApplicationController\n  def show\n    render plain: [helpers.javascript_tag(\"x\", id: \"q\"), helpers.javascript_tag(\"a ]]> b\"), helpers.javascript_tag(\"var s = \\\"<b>\\\"\"), helpers.inline_script, helpers.javascript_tag(\"y\", nonce: false), helpers.javascript_tag(\"z\", nonce: true)].join(\"|\")\n  end\nend\n",
         )
         .edit(
             "config/routes.rb",
@@ -34,7 +34,9 @@ class ProbesControllerTest < ActionDispatch::IntegrationTest
       "<script id=\"q\">\n//<![CDATA[\nx\n//]]>\n</script>",
       "<script>\n//<![CDATA[\na ]]]]><![CDATA[> b\n//]]>\n</script>",
       "<script>\n//<![CDATA[\nvar s = \"<b>\"\n//]]>\n</script>",
-      "<script>\n//<![CDATA[\nwindow.a = 1;\n//]]>\n</script>"
+      "<script>\n//<![CDATA[\nwindow.a = 1;\n//]]>\n</script>",
+      "<script>\n//<![CDATA[\ny\n//]]>\n</script>",
+      "<script>\n//<![CDATA[\nz\n//]]>\n</script>"
     ].join("|"), response.body
   end
 end

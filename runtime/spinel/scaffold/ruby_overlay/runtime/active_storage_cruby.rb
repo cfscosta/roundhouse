@@ -38,6 +38,8 @@ module ActiveStorage
   # and `<attr>_attachments` proxies (e.g. `ActionText::RichText#embeds_attachments`).
   class AttachedMany
     include Enumerable
+    # Not the shared runtime's loops on CRuby: Enumerable's keep the blockless Enumerator and `find`'s fallback.
+    remove_method :select, :reject, :find, :filter_map
 
     def each(&block)
       return attachments.each unless block_given?
