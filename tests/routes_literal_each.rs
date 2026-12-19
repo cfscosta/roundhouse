@@ -177,6 +177,17 @@ fn any_other_receiver_block_is_a_located_gap() {
     }
 }
 
+/// A call that may change the loop's String in place (`p.replace`) leaves its value unknown: the reads after it are a
+/// gap, not the String as the loop bound it (Rails draws `/new` here).
+#[test]
+fn a_string_changed_in_the_loop_is_not_read_as_bound() {
+    let source = draw("  get \"plain\", to: \"pages#plain\"\n  [\"old\"].each { |p| p.replace(\"new\"); resources :widgets, only: :index, path: p }\n");
+    assert!(ingest(&source).is_err(), "strict ingest fails loud: {source}");
+    let (paths, gaps) = survey_ingest(&source);
+    assert!(!paths.iter().any(|p| p == "/old"), "the stale String draws no route: {paths:?}");
+    assert!(gaps.iter().any(|m| m.contains("path:")), "the read is ledgered: {gaps:?}");
+}
+
 /// `VERB /path controller#action name` for every flattened route, in order; `-` for a route without a helper.
 fn table_of(source: &str) -> Vec<String> {
     let mut app = App::default();

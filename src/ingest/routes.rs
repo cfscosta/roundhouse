@@ -3723,8 +3723,8 @@ mod eval {
         });
     }
 
-    /// A call on a local was passed over (`pages << "x"`, `pages.concat(…)`, through an alias too):
-    /// no list the frame holds is known any more, so a later loop over one is a gap, not the old list.
+    /// A call on a local was passed over (`pages << "x"`, `pages.concat(…)`, `p.replace(…)`, through an alias too):
+    /// no list or String the frame holds is known any more, so a later read of one is a gap, not the old value.
     pub(super) fn forget_lists() {
         // Down through the loop bodies' copies to the file's own frame, not the top one alone (a copy is
         // popped after its loop), and no further: an included file's frame is not its caller's.
@@ -3732,8 +3732,9 @@ mod eval {
         FRAMES.with(|f| {
             for (frame, copy) in f.borrow_mut().iter_mut().rev().zip(inherited.iter().rev()) {
                 for value in frame.values_mut() {
-                    // Not the lists alone: `patterns[:slug] = /…/` changes a Hash a later constraint reads.
-                    if matches!(value, RVal::List(_) | RVal::Hash(_)) {
+                    // Not the lists alone: `patterns[:slug] = /…/` changes a Hash a later constraint reads, and
+                    // `p.replace("new")` the String a later `path: p` reads (an alias of it as well).
+                    if matches!(value, RVal::List(_) | RVal::Hash(_) | RVal::Str(_)) {
                         *value = RVal::Unknown;
                     }
                 }
