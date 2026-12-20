@@ -2374,6 +2374,7 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: Some(LibraryClassOrigin::ResourceParams {
             resource: spec.resource.clone(),
             fields: spec.fields.clone(),
