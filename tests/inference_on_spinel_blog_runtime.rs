@@ -819,7 +819,9 @@ fn untyped_subexpressions_baseline() {
     // MEASURED 1672 on `merge!` carrying each condition's columns along (1662): it reads its unseeded `other` twice
     // more, for its columns and whether they are all known, and the clause list and the columns through locals (+10,
     // in active_record/relation.rb); relation.rbs types them for the RBS-paired gate.
-    const CEILING: usize = 1672;
+    // MEASURED 1678 on `merge!` asking whether a clause has any columns (1672): one without makes the relation one
+    // that `unscope(where:)` refuses (+6, there too).
+    const CEILING: usize = 1678;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

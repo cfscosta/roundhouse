@@ -103,6 +103,7 @@ module ActiveRecord
     # In-place steps behind the chain methods (each chain method is
     # `spawn` plus one of these); rest args arrive as one list.
     def where_args!: (Hash[String | Symbol, untyped] | String | nil condition, Array[untyped] args) -> Relation
+    def other_table_conditions?: (String | Symbol key, untyped value) -> bool
 
     # Query ivars the body reads after builders write them. Declared so
     # probes / RBS-seeded typing do not freeze on `initialize`'s `nil`
