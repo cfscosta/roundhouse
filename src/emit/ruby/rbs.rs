@@ -488,7 +488,8 @@ fn render_def(m: &MethodDef, enclosing: &[&str]) -> String {
     let sig = match &m.signature {
         Some(Ty::Fn(fn_ty)) if !m.params.iter().any(|p| p.forwarding) => {
             let FnTy { params, block, ret, .. } = &**fn_ty;
-            let params_str = render_typed_params(params, enclosing);
+            let params = with_defaults_covered(params, &m.params);
+            let params_str = render_typed_params(&params, enclosing);
             let block_str = match block.as_deref() {
                 Some(b) => format!(" {{ {} }}", render_block_ty(b, enclosing)),
                 None => String::new(),
@@ -529,6 +530,49 @@ fn render_untyped_fallback(m: &MethodDef) -> String {
         " ?{ (*untyped, **untyped) -> untyped }"
     } else { "" };
     format!("({}){block} -> untyped", parts.join(", "))
+}
+
+/// An optional parameter's declared type widened to `untyped` where it does not cover its own default: view_component's
+/// `render(options = {}, …)` typed `Ui::Button` from its calls, and Spinel refuses the `{}` in that slot.
+fn with_defaults_covered(params: &[Param], defs: &[crate::dialect::Param]) -> Vec<Param> {
+    fn covers(declared: &Ty, default: &Ty) -> bool {
+        let same_kind = |a: &Ty, b: &Ty| {
+            a == b
+                || matches!((a, b), (Ty::Hash { .. }, Ty::Hash { .. }) | (Ty::Array { .. }, Ty::Array { .. }))
+                || matches!((a, b), (Ty::Class { id: x, .. }, Ty::Class { id: y, .. }) if x == y)
+        };
+        match declared {
+            Ty::Untyped | Ty::Var { .. } => true,
+            Ty::Union { variants } => variants.iter().any(|v| same_kind(v, default) || matches!(v, Ty::Untyped)),
+            d => same_kind(d, default),
+        }
+    }
+    let positional: Vec<&crate::dialect::Param> = defs.iter().filter(|d| !d.keyword && !d.rest && !d.forwarding).collect();
+    let mut position = 0;
+    params
+        .iter()
+        .map(|p| {
+            let def = match p.kind {
+                ParamKind::Required | ParamKind::Optional => {
+                    let d = positional.get(position).copied();
+                    position += 1;
+                    d
+                }
+                ParamKind::Keyword { .. } => defs.iter().find(|d| d.keyword && d.name == p.name),
+                _ => None,
+            };
+            let default_ty = def.and_then(|d| d.default.as_ref()).and_then(|e| e.ty.clone());
+            match default_ty {
+                // Not for a nil default: Spinel keeps nil in an optional parameter's slot, as the lanes have run it.
+                Some(t) if !matches!(t, Ty::Untyped | Ty::Var { .. } | Ty::Nil) && !covers(&p.ty, &t) => {
+                    let mut widened = p.clone();
+                    widened.ty = std::sync::Arc::new(Ty::Untyped);
+                    widened
+                }
+                _ => p.clone(),
+            }
+        })
+        .collect()
 }
 
 fn render_typed_params(params: &[Param], enclosing: &[&str]) -> String {
