@@ -280,5 +280,34 @@ module ActiveRecord
         val
       end
     end
+
+    # Rails' `ignored_columns` filtering for CRuby schema reflection
+    # (`column_names`, `columns`, `columns_hash`). Kept on the CRuby overlay so
+    # shared `runtime/ruby/active_record/connection.rb` keeps its zero-delta
+    # inference baseline.
+    def self.ignored_columns
+      []
+    end
+
+    class << self
+      alias_method :_shared_column_names, :column_names
+      alias_method :_shared_columns_hash, :columns_hash
+    end
+
+    def self.column_names
+      ignored = ignored_columns
+      names = _shared_column_names
+      ignored.empty? ? names : names.reject { |name| ignored.include?(name) }
+    end
+
+    def self.columns_hash
+      ignored = ignored_columns
+      cols = _shared_columns_hash
+      ignored.empty? ? cols : cols.reject { |name, _col| ignored.include?(name) }
+    end
+
+    def self.columns
+      columns_hash.values
+    end
   end
 end
