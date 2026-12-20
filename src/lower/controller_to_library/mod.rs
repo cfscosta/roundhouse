@@ -314,9 +314,6 @@ pub struct LowerControllerOptions<'a> {
     pub concern_spliced_actions: Option<
         &'a crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, ClassId>>,
     >,
-    /// Callee parameter slots whose bodies refine their argument as a
-    /// relation (see [`crate::lower::arel::RelationArgCalleeSlots`]).
-    pub(crate) relation_arg_slots: Option<&'a crate::lower::arel::RelationArgCalleeSlots>,
 }
 
 /// The ivars the controller lowering itself writes for the runtime's own
@@ -329,6 +326,20 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     controllers: &[Controller],
     extras: Vec<(ClassId, crate::analyze::ClassInfo)>,
     opts: LowerControllerOptions,
+) -> Vec<LibraryClass> {
+    lower_controllers_with_arel_views_assocs_routes_and_relation_slots(
+        controllers,
+        extras,
+        opts,
+        None,
+    )
+}
+
+pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots(
+    controllers: &[Controller],
+    extras: Vec<(ClassId, crate::analyze::ClassInfo)>,
+    opts: LowerControllerOptions,
+    relation_arg_slots: Option<&crate::lower::arel::RelationArgCalleeSlots>,
 ) -> Vec<LibraryClass> {
     let LowerControllerOptions {
         ruby_read_values,
@@ -347,7 +358,6 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
         wrap_parameters_by_default,
         concern_spliced_actions,
         jbuilder_loaded,
-        relation_arg_slots,
     } = opts;
     // `None` (every wrapper's default) means the projection stays
     // purely shape-directed — what it was before this table existed.
@@ -639,6 +649,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
                         &mut method.body, schema, &classes, assocs, ruby_read_values.then_some(&string_enums),
                         &relation_scope_names,
                         arg_slots,
+                        Some((&controller.name, method.receiver)),
                         crate::lower::arel::SqliteVisitor { param_binds },
                     );
                 }
