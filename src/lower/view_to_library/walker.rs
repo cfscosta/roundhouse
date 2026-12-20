@@ -1335,13 +1335,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         && !ctx.is_local("tag")
         && !ctx.app_helper_names.contains("tag")
         && let Some(ExprNode::Lit { value: Literal::Sym { value: element } }) = sa.first().map(|a| &*a.node)
-        // Only the shapes the builder reads the same way: the element alone, or with a literal options Hash. A
-        // computed `opts` or the legacy `open` argument would be read as content, so those stay as written.
-        && match &sa[1..] {
-            [] => true,
-            [opts] => matches!(&*opts.node, ExprNode::Hash { .. }),
-            _ => false,
-        }
+        && tag_call_form_options_lowerable(&sa[1..])
     {
         return emit_tag_call_form(element.as_str(), &sa[1..], ctx);
     }
@@ -3887,4 +3881,25 @@ fn form_for_scope_args(args: &[Expr], ctx: &ViewCtx) -> Option<Vec<Expr>> {
     // Not without `url:`: Rails posts to the current URL, which the form_with expansion has no spelling for.
     let has_url = entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "url"));
     has_url.then(|| vec![Expr::new(first.span, ExprNode::Hash { entries, kwargs: true })])
+}
+
+/// Whether `tag(:element, <args>)` renders the same through the call-form emitter as through Rails: the element
+/// alone, or one literal options Hash the attribute renderer reads whole. A computed `opts` or the legacy `open`
+/// argument would be read as content; a key that is not a literal Symbol is skipped by the renderer, which would
+/// drop the attribute; a literal Hash `class:` (`class: {active: cond}`) would be stringified rather than
+/// selected by its conditions. Those stay as written.
+fn tag_call_form_options_lowerable(args: &[Expr]) -> bool {
+    match args {
+        [] => true,
+        [opts] => match &*opts.node {
+            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| match &*k.node {
+                ExprNode::Lit { value: Literal::Sym { value: key } } => {
+                    !(key.as_str() == "class" && matches!(&*v.node, ExprNode::Hash { .. }))
+                }
+                _ => false,
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
 }

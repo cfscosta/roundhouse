@@ -42,7 +42,7 @@ end
         .assert_passes();
 }
 
-/// A computed options argument, the legacy `open` flag and an app's own `tag` helper are not the builder's shapes:
+/// A computed options argument, the legacy `open` flag, keys that are not literal Symbols, a Hash `class:` and an app's own `tag` helper are not the builder's shapes:
 /// they must not be lowered to markup that drops the options or reads them as content.
 #[test]
 fn tag_call_form_leaves_shapes_the_builder_does_not_read_alone() {
@@ -64,6 +64,14 @@ fn tag_call_form_leaves_shapes_the_builder_does_not_read_alone() {
             "app/views/probes/legacy.html.erb",
             "<%= tag(:div, {class: \"a\"}, true) %>\n",
         )
+        .write(
+            "app/views/probes/keys.html.erb",
+            "<%= tag(:link, {\"href\" => \"/x\"}) %><% key = :src %><%= tag(:img, {key => \"/l.png\"}) %>\n",
+        )
+        .write(
+            "app/views/probes/class_hash.html.erb",
+            "<%= tag(:div, class: {active: true, hidden: false}) %>\n",
+        )
         .edit(
             "config/routes.rb",
             "Rails.application.routes.draw do\n",
@@ -76,4 +84,7 @@ fn tag_call_form_leaves_shapes_the_builder_does_not_read_alone() {
     // Computed options and the legacy `open` argument stay a `tag(...)` call rather than markup missing them.
     assert!(read("computed").contains("tag("), "{}", read("computed"));
     assert!(read("legacy").contains("tag("), "{}", read("legacy"));
+    // A key that is not a literal Symbol, and a Hash `class:`, are not read whole by the attribute renderer.
+    assert!(read("keys").contains("tag("), "{}", read("keys"));
+    assert!(read("class_hash").contains("tag("), "{}", read("class_hash"));
 }
