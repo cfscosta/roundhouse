@@ -2696,18 +2696,33 @@ fn redirect_block(block: ruby_prism::BlockNode<'_>, status: u16) -> Option<(Stri
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    if names.len() > 2 || names.iter().any(|name| name != "_" && name != "params" && name != "request" && name != "req") {
+    if names.len() > 2
+        || names
+            .iter()
+            .any(|name| !name.starts_with('_') && name != "params" && name != "request" && name != "req")
+    {
         return None;
     }
     let body = block.body()?;
-    let source = super::expr::ingest_expr(&body, "<redirect>").ok()?;
+    let mut source = super::expr::ingest_expr(&body, "<redirect>").ok()?;
     if !redirect_expression_is_string(&source) {
         return None;
     }
-    let mut rendered = crate::emit::ruby::emit_expr(&source);
     // The synthesized action reads the request as `request`. A block
-    // parameter named `req` is the same object.
-    rendered = rendered.replace("req.", "request.");
+    // parameter named `req` is the same object (both `req.path` and
+    // passing `req` to a helper like `LegacyPaths.location(req)`).
+    if names.iter().any(|n| n == "req") {
+        fn rename_req_var(expr: &mut crate::expr::Expr) {
+            if let crate::expr::ExprNode::Var { name, .. } = &mut *expr.node {
+                if name.as_str() == "req" {
+                    *name = Symbol::from("request");
+                }
+            }
+            expr.node.for_each_child_mut(&mut rename_req_var);
+        }
+        rename_req_var(&mut source);
+    }
+    let rendered = crate::emit::ruby::emit_expr(&source);
     Some((format!("\u{0}{rendered}"), status))
 }
 
@@ -2786,7 +2801,7 @@ fn redirect_expression_is_string_in(
             }
             ok
         }
-        ExprNode::Send { method, recv, args, .. } => {
+        ExprNode::Send { method, recv, args, block, .. } => {
             // `strip` returns a string. `empty?`, `present?`, and `!`
             // return booleans (`present?` lowers to the runtime predicate),
             // so a redirect whose value is that predicate stays unsupported.
@@ -2805,6 +2820,14 @@ fn redirect_expression_is_string_in(
                     redirect_expression_is_string_in(arg, strings);
                 }
                 return recv_ok;
+            }
+            // A class/module helper returning a redirect target (`LegacyPaths.location(request)`).
+            // Predicate methods (`foo?`) return booleans and stay excluded.
+            if !method.as_str().ends_with('?')
+                && block.is_none()
+                && matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::Const { .. }))
+            {
+                return true;
             }
             matches!(method.as_str(), "query_string" | "path" | "fullpath" | "to_s" | "+" | "[]")
         }

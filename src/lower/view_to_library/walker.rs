@@ -23,7 +23,7 @@ use super::form_with::{
 use super::helpers::{emit_inline_helper_block, emit_view_helper_call};
 use super::partial::{emit_flagged_collection_render, emit_render_partial, emit_yield};
 use super::turbo_drive::emit_turbo_drive_directive;
-use super::predicates::rewrite_predicates;
+use super::predicates::rewrite_predicates_in;
 use super::{
     accumulator_append_call, accumulator_result_ref, assign_accumulator_string_new, lit_str, lit_sym,
     nil_lit, seq, noop_io_append, send, todo_io_append, var_ref, view_helpers_call, ViewCtx,
@@ -233,12 +233,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 ExprNode::OpAssign {
                     target: LValue::Var { name: name.clone(), id: *id },
                     op: op.clone(),
-                    value: rewrite_predicates(
-                        &rewrite_helpers_in_expr(value, ctx),
-                        &ctx.nullable_locals,
-                        &ctx.reference_reads,
-                        &ctx.nilable_scalar_reads,
-                    ),
+                    value: rewrite_predicates_in(&rewrite_helpers_in_expr(value, ctx), ctx),
                 },
             )]
         }
@@ -254,12 +249,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         // going nowhere and campfire titled every page "Campfire".
         ExprNode::Assign { target: LValue::Ivar { name }, value } => {
             let local = Symbol::from(ctx.ivar_local(name.as_str()));
-            let rewritten = rewrite_predicates(
-                &rewrite_helpers_in_expr(value, ctx),
-                &ctx.nullable_locals,
-                &ctx.reference_reads,
-                &ctx.nilable_scalar_reads,
-            );
+            let rewritten = rewrite_predicates_in(&rewrite_helpers_in_expr(value, ctx), ctx);
             vec![
                 Expr::new(
                     stmt.span,
@@ -348,12 +338,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 stmt.span,
                 ExprNode::Assign {
                     target: LValue::Var { name: name.clone(), id: *id },
-                    value: rewrite_predicates(
-                        &rewrite_helpers_in_expr(value, ctx),
-                        &ctx.nullable_locals,
-                        &ctx.reference_reads,
-                        &ctx.nilable_scalar_reads,
-                    ),
+                    value: rewrite_predicates_in(&rewrite_helpers_in_expr(value, ctx), ctx),
                 },
             )]
         }
@@ -368,12 +353,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 stmt.span,
                 ExprNode::MultiAssign {
                     targets: targets.clone(),
-                    value: rewrite_predicates(
-                        &rewrite_helpers_in_expr(value, ctx),
-                        &ctx.nullable_locals,
-                        &ctx.reference_reads,
-                        &ctx.nilable_scalar_reads,
-                    ),
+                    value: rewrite_predicates_in(&rewrite_helpers_in_expr(value, ctx), ctx),
                 },
             )]
         }
@@ -403,7 +383,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             vec![Expr::new(
                 Span::synthetic(),
                 ExprNode::If {
-                    cond: rewrite_predicates(cond, &ctx.nullable_locals, &ctx.reference_reads, &ctx.nilable_scalar_reads),
+                    cond: rewrite_predicates_in(cond, ctx),
                     then_branch: then_body,
                     else_branch: else_body,
                 },
@@ -609,12 +589,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             vec![Expr::new(
                 Span::synthetic(),
                 ExprNode::While {
-                    cond: rewrite_predicates(
-                        cond,
-                        &ctx.nullable_locals,
-                        &ctx.reference_reads,
-                        &ctx.nilable_scalar_reads,
-                    ),
+                    cond: rewrite_predicates_in(cond, ctx),
                     body: inner_body,
                     until_form: *until_form,
                 },
@@ -988,12 +963,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                     // Same predicate rewrite as statement-level conds
                     // (see the value-position If arm in
                     // rewrite_helpers_in_expr).
-                    cond: rewrite_predicates(
-                        &rewrite_helpers_in_expr(cond, ctx),
-                        &ctx.nullable_locals,
-                        &ctx.reference_reads,
-                        &ctx.nilable_scalar_reads,
-                    ),
+                    cond: rewrite_predicates_in(&rewrite_helpers_in_expr(cond, ctx), ctx),
                     then_branch,
                     else_branch,
                 },
@@ -1681,10 +1651,22 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 let on_view_context = recv.is_none()
                     && ctx.view_context_helpers.contains(method.as_str())
                     && !ctx.app_helper_names.contains(method.as_str());
+                // Built-in HTML-wrapping view helpers whose block captures template markup
+                // (`link_to url, opts do ... end` when inline expansion declines): mark `_cap`
+                // via `ViewHelpers.raw` (SafeString on CRuby, String identity on strict targets)
+                // so the helper does not double-escape the captured markup.
+                let is_html_capturing_helper = recv.is_none()
+                    && matches!(
+                        method.as_str(),
+                        "link_to" | "button_to" | "form_tag" | "label_tag" | "content_tag"
+                    )
+                    && !ctx.app_helper_names.contains(method.as_str());
                 let mut cap_stmts = vec![assign_accumulator_string_new(cap)];
                 cap_stmts.extend(walk_body(body, &cap_ctx));
                 cap_stmts.push(if on_view_context {
                     Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(accumulator_result_ref(cap)), method: Symbol::from("html_safe"), args: Vec::new(), block: None, parenthesized: false })
+                } else if is_html_capturing_helper {
+                    view_helpers_call("raw", vec![accumulator_result_ref(cap)])
                 } else {
                     accumulator_result_ref(cap)
                 });
@@ -2467,12 +2449,7 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
             // title.present? … end) %>` (the lobsters layout <title>)
             // otherwise ships a verbatim `present?` no non-CRuby
             // runtime answers.
-            cond: rewrite_predicates(
-                &rewrite_helpers_in_expr(cond, ctx),
-                &ctx.nullable_locals,
-                &ctx.reference_reads,
-                &ctx.nilable_scalar_reads,
-            ),
+            cond: rewrite_predicates_in(&rewrite_helpers_in_expr(cond, ctx), ctx),
             then_branch: rewrite_helpers_in_expr(then_branch, ctx),
             else_branch: rewrite_helpers_in_expr(else_branch, ctx),
         },
@@ -3101,6 +3078,7 @@ mod tests {
             form_records: Vec::new(),
             nullable_locals: Default::default(),
             reference_reads: Default::default(),
+            model_classes: Default::default(),
             reference_targets: Default::default(),
             nested_record_classes: Default::default(),
             nilable_scalar_reads: Default::default(),

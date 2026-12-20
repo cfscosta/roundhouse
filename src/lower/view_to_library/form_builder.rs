@@ -3201,11 +3201,9 @@ fn emit_valueless_input_field(
         let mut include_hidden: Option<Expr> = None;
         if needs_source_order_bind {
             fn rewrite_opt_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
-                super::predicates::rewrite_predicates(
+                super::predicates::rewrite_predicates_in(
                     &super::walker::rewrite_helpers_in_expr(e, ctx),
-                    &ctx.nullable_locals,
-                    &ctx.reference_reads,
-                    &ctx.nilable_scalar_reads,
+                    ctx,
                 )
             }
             fn bind_opt_val(
@@ -3404,11 +3402,9 @@ fn ground_merged(v: Expr, ctx: &ViewCtx) -> Expr {
     if !v.span.is_synthetic() {
         return v;
     }
-    let cond = super::predicates::rewrite_predicates(
+    let cond = super::predicates::rewrite_predicates_in(
         &super::walker::rewrite_helpers_in_expr(cond, ctx),
-        &ctx.nullable_locals,
-        &ctx.reference_reads,
-        &ctx.nilable_scalar_reads,
+        ctx,
     );
     let then_branch = ground_merged(then_branch.clone(), ctx);
     let else_branch = ground_merged(else_branch.clone(), ctx);
@@ -4069,9 +4065,32 @@ fn emit_lexxy_editor(
             true,
         )
     };
+    let is_rich_text_expr = |e: &Expr| -> bool {
+        match e.ty.as_ref() {
+            Some(crate::ty::Ty::Class { id, .. }) => id.0.as_str() == "ActionText::RichText",
+            Some(crate::ty::Ty::Union { variants }) => variants.iter().any(|v| {
+                matches!(v, crate::ty::Ty::Class { id, .. } if id.0.as_str() == "ActionText::RichText")
+            }),
+            _ => false,
+        }
+    };
     let value = match super::attr_parts::take_opt(&mut opts, "value") {
         Some(v) if matches!(v.ty, Some(crate::ty::Ty::Str)) => Some(v),
-        Some(v) => Some(rich_text_value(v)),
+        Some(v) if is_rich_text_expr(&v) => Some(rich_text_value(v)),
+        // Untyped or nilable explicit `value:` (e.g. `value: board&.card_template_html`
+        // in a template): do not assume it answers `body_before_type_cast`, which raises
+        // on `nil` or a plain String. Passing `v.to_s` through `lexxy_editor_value`
+        // handles RichText (`to_s` renders its HTML), String, and `nil` (empty -> omitted).
+        Some(v) => Some(send(
+            Some(Expr::new(
+                Span::synthetic(),
+                ExprNode::Const { path: vec![Symbol::from("ActionText")] },
+            )),
+            "lexxy_editor_value",
+            vec![send(Some(v), "to_s", Vec::new(), None, false)],
+            None,
+            true,
+        )),
         None if binding.model_name.is_empty() => None,
         None => {
             let record_ref = Expr::new(
