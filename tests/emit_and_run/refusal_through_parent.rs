@@ -1,9 +1,8 @@
 //! A `before_action` that says no through a method of a parent controller,
 //! or a public one no route reaches, halts the chain as one that renders by
-//! itself does; so does a block that says no through a method of its own
-//! controller. All were spliced
-//! into the action without `return if performed?`: the answer was 404 and
-//! the action ran anyway. The tests pass unchanged in the generated blog
+//! itself does; so do a block that says no through a method of its own
+//! controller and a filter whose `super` says no. The action ran anyway,
+//! after the answer had been sent. The tests pass unchanged in the generated blog
 //! on Rails 8.1 (`bin/rails test`).
 
 use super::emit_and_run;
@@ -25,13 +24,17 @@ fn app() -> emit_and_run::Overlay {
   def turn_away
     head :not_found
   end
+
+  def only_when_paid
+    head :payment_required if params[:unpaid]
+  end
 end
 "#,
         )
         .write(
             "app/controllers/renamings_controller.rb",
             r#"class RenamingsController < OfficeController
-  before_action :only_by_editors, :only_while_open
+  before_action :only_by_editors, :only_while_open, :only_when_paid
 
   def close_up
     head :gone
@@ -50,6 +53,10 @@ end
 
   def only_while_open
     close_up if params[:closed]
+  end
+
+  def only_when_paid
+    super
   end
 end
 "#,
@@ -88,6 +95,13 @@ class RenamingsControllerTest < ActionDispatch::IntegrationTest
     before = Article.order(:id).first.title
     patch "/renaming", params: { as: "editor", closed: "1" }
     assert_response :gone
+    assert_equal before, Article.order(:id).first.title
+  end
+
+  test "a refusal made by the parent's method of the same name changes nothing" do
+    before = Article.order(:id).first.title
+    patch "/renaming", params: { as: "editor", unpaid: "1" }
+    assert_response :payment_required
     assert_equal before, Article.order(:id).first.title
   end
 

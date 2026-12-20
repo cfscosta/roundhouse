@@ -2322,6 +2322,9 @@ fn own_skipped_before_targets(controller: &Controller) -> crate::det::HashSet<Sy
 /// registered before it, which the preamble's hoist does and splicing
 /// in declaration order does not.
 ///
+/// Nor a filter whose method calls `super`: in the action it would be the
+/// action's own.
+///
 /// Nor a filter the controller's own `skip_before_action` names
 /// (`own_skipped_before_targets`): the preamble applies the skip's
 /// `only:`/`except:`/`if:` (`narrow`), and a splice would run the
@@ -2333,7 +2336,7 @@ fn filter_is_spliceable(f: &Filter, privs: &[Action], own_skipped: &crate::det::
         && !privs
             .iter()
             .find(|a| a.name == f.target)
-            .is_some_and(|a| crate::lower::model_to_library::contains_return(&a.body))
+            .is_some_and(|a| crate::lower::model_to_library::contains_return(&a.body) || calls_super(&a.body))
 }
 
 /// May this controller's own filters be inlined into its action bodies
@@ -2672,12 +2675,9 @@ fn build_filter_preamble(
             filter: f.clone(),
             // Follows receiverless calls into the controller's methods,
             // so a filter that delegates its redirect (campfire's
-            // `require_authentication`) still halts the chain.
-            halt_check: can_respond_within(
-                &target.body,
-                &|name, visit| visit_method(controller, &chain, name, visit),
-                &mut std::collections::BTreeSet::new(),
-            ),
+            // `require_authentication`) still halts the chain, and so
+            // does one whose `super` answers.
+            halt_check: method_can_respond(controller, &chain, &target.name),
         });
     };
 
@@ -3428,6 +3428,17 @@ fn visit_method(controller: &Controller, ancestors: &[&Controller], name: &Symbo
             break;
         }
     }
+}
+
+/// Whether a call of `name` on this controller can render/redirect/head,
+/// in its own body or in one its `super` reaches.
+fn method_can_respond(controller: &Controller, ancestors: &[&Controller], name: &Symbol) -> bool {
+    let mut seen = std::collections::BTreeSet::from([name.clone()]);
+    let mut found = false;
+    visit_method(controller, ancestors, name, &mut |body| {
+        found = found || can_respond_within(body, &|callee, visit| visit_method(controller, ancestors, callee, visit), &mut seen);
+    });
+    found
 }
 
 fn calls_super(body: &Expr) -> bool {
