@@ -388,6 +388,11 @@ require_relative "runtime/route_helpers_routes"
 # Rails 8.1.4 `send_data(filename:)`: the Content-Disposition escaping
 # works over UTF-8 bytes, so it is a Ruby-family reopen as well.
 require_relative "runtime/action_controller_send_data"
+# Rails puts `lib/` on `$LOAD_PATH` so initializers (`require "rails_ext/..."`)
+# resolve carried `lib/` files alongside compiled models. Append rather than
+# unshift so stdlib and bundled gems keep precedence.
+__rh_lib_dir = File.expand_path("lib", __dir__)
+$LOAD_PATH.push(__rh_lib_dir) if File.directory?(__rh_lib_dir) && !$LOAD_PATH.include?(__rh_lib_dir)
 # The app/models.rb aggregator (generated — see apply_models_aggregator)
 # loads every model/support class. Model files only require their own
 # LOAD-time deps (superclass, class-body consts); method-body references
