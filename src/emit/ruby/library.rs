@@ -10319,7 +10319,15 @@ pub(crate) fn apply_constant_rooting(
         // A parameter's default is evaluated in the method's lexical
         // scope, as its body is: `def tag(value = Util.tag)` in a
         // compact `class Gadget::Thing` reads `::Util`.
-        let unopened = lc.unopened_name_segments.clone();
+        // A value constant the declaration defines itself (`Thing = 1` in
+        // `module Gadget::Thing`) is the innermost lexical binding, as a
+        // class or module of its own is (`known` below), and keeps its read.
+        let unopened: Vec<Symbol> = lc
+            .unopened_name_segments
+            .iter()
+            .filter(|seg| !lc.constants.iter().any(|(name, _)| name == *seg))
+            .cloned()
+            .collect();
         for m in &mut lc.methods {
             root_shadowed_constants(&mut m.body, name, &shadowing, &unopened, &prefixes, &known, &top_level);
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {

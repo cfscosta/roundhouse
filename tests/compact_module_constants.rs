@@ -43,3 +43,11 @@ fn a_class_written_compact_reads_the_top_level_constant_too() {
     let out = emitted(&format!("{GEM}class Jquery::Rails::Probe\n  def offline\n    Rails.env\n  end\nend\n"));
     assert!(out.contains("::Rails.env"), "{out}");
 }
+
+#[test]
+fn a_constant_the_compact_module_defines_itself_keeps_its_binding() {
+    let out = emitted(&format!(
+        "{GEM}module Jquery::Rails\n  Rails = 1\n\n  def offline(x = Rails)\n    Rails\n  end\nend\n"
+    ));
+    assert!(!out.contains("::Rails\n") && !out.contains("::Rails)"), "{out}");
+}
