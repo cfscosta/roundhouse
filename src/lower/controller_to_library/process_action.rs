@@ -269,6 +269,8 @@ pub(super) fn synthesize_process_action(
         if after_inside || marked {
             // The around's `yield` answers nil, as it does for an action
             // that renders, and not an after filter's value or the mark.
+            // Rails answers the action's own value, which is not kept here
+            // (`head` answers true).
             inner = syn(ExprNode::Seq { exprs: vec![inner, syn(ExprNode::Lit { value: Literal::Nil })] });
         }
         let wrapped = around_call(f, inner.clone());

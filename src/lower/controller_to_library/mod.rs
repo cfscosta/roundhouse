@@ -2530,9 +2530,15 @@ fn spliced_halt_meets_an_after_filter(
         })
     };
     let own_skipped = own_skipped_before_targets(controller);
-    let resolve_own = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| {
-        if let Some(a) = controller.actions().find(|a| &a.name == name) {
+    let ancestors = ancestor_chain(controller, all_controllers);
+    // The refusal is often a method of the parent's, or one whose `super` is.
+    let resolve = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| {
+        for c in std::iter::once(controller).chain(ancestors.iter().rev().copied()) {
+            let Some(a) = c.actions().find(|a| &a.name == name) else { continue };
             visit(&a.body);
+            if !calls_super(&a.body) {
+                break;
+            }
         }
     };
     let may_halt = |f: &Filter| {
@@ -2541,10 +2547,9 @@ fn spliced_halt_meets_an_after_filter(
             && privs
                 .iter()
                 .find(|a| a.name == f.target)
-                .is_some_and(|a| can_respond_within(&a.body, &resolve_own, &mut std::collections::BTreeSet::new()))
+                .is_some_and(|a| can_respond_within(&a.body, &resolve, &mut std::collections::BTreeSet::new()))
     };
-    controller.filters().any(may_halt)
-        && (has_after(controller) || ancestor_chain(controller, all_controllers).into_iter().any(has_after))
+    controller.filters().any(may_halt) && (has_after(controller) || ancestors.iter().copied().any(has_after))
 }
 
 /// Assemble the before_action preamble for `controller`'s dispatcher —
@@ -3439,6 +3444,11 @@ fn can_respond_within(
                 None => true,
                 Some(r) => matches!(&*r.node, ExprNode::SelfRef),
             };
+            // A conditional GET that is fresh is answered 304, and that halts.
+            if self_call && matches!(method.as_str(), "fresh_when" | "stale?") {
+                *found = true;
+                return;
+            }
             if self_call && seen.insert(method.clone()) {
                 resolve(method, &mut |callee| {
                     if !*found {

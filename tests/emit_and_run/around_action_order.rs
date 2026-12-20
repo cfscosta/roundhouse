@@ -17,7 +17,7 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/visit\", to: \"visits#show\"\n  get \"/stay\", to: \"stays#show\"\n  get \"/meal\", to: \"meals#show\"\n",
+            "  root \"articles#index\"\n  get \"/visit\", to: \"visits#show\"\n  get \"/stay\", to: \"stays#show\"\n  get \"/meal\", to: \"meals#show\"\n  get \"/nap\", to: \"naps#show\"\n  get \"/doze\", to: \"dozes#show\"\n  get \"/leaflet\", to: \"leaflets#show\"\n",
         )
         .write(
             "app/controllers/guarded_controller.rb",
@@ -32,6 +32,8 @@ fn app() -> emit_and_run::Overlay {
   def arrive
     @stops = [ "arrive" ]
   end
+
+  def turn_away = head(:not_found)
 
   def report
     @stops << "reported"
@@ -136,6 +138,71 @@ end
 "#,
         )
         .write(
+            "app/controllers/naps_controller.rb",
+            r#"class NapsController < GuardedController
+  before_action :find_pillow
+
+  def show
+    @stops << "show"
+    render plain: "asleep"
+  end
+
+  private
+
+  def find_pillow
+    @stops << "pillow"
+    turn_away if params[:full]
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/dozes_controller.rb",
+            r#"class DozesController < GuardedController
+  before_action :find_chair
+
+  def show
+    @stops << "show"
+    render plain: "dozing"
+  end
+
+  private
+
+  def find_chair
+    turn_away if params[:full]
+  end
+
+  def turn_away
+    @stops << "sorry"
+    super
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/leaflets_controller.rb",
+            r#"class LeafletsController < GuardedController
+  before_action :count_copies
+  before_action :answer_from_the_cache
+
+  def show
+    @stops << "show"
+    render plain: "a leaflet"
+  end
+
+  private
+
+  def count_copies
+    head :not_found if params[:full]
+  end
+
+  def answer_from_the_cache
+    fresh_when etag: "first print", template: false
+  end
+end
+"#,
+        )
+        .write(
             FILE,
             r#"require "test_helper"
 
@@ -166,6 +233,30 @@ class VisitsControllerTest < ActionDispatch::IntegrationTest
     get "/stay", params: { full: "1" }
     assert_response :not_found
     assert_equal "arrive timed-in bed timed-out scoped-out", response.headers["X-Stops"]
+  end
+
+  test "nor one that answers through a method of the parent" do
+    get "/nap"
+    assert_response :success
+    assert_equal "arrive timed-in pillow show timed-out scoped-out reported", response.headers["X-Stops"]
+    get "/nap", params: { full: "1" }
+    assert_response :not_found
+    assert_equal "arrive timed-in pillow timed-out scoped-out", response.headers["X-Stops"]
+  end
+
+  test "nor one that answers through its own method's super" do
+    get "/doze", params: { full: "1" }
+    assert_response :not_found
+    assert_equal "arrive timed-in sorry timed-out scoped-out", response.headers["X-Stops"]
+  end
+
+  test "nor one that answers 304" do
+    get "/leaflet"
+    assert_response :success
+    assert_equal "a leaflet", response.body
+    get "/leaflet", headers: { "If-None-Match" => response.headers["ETag"] }
+    assert_response :not_modified
+    assert_equal "arrive timed-in timed-out scoped-out", response.headers["X-Stops"]
   end
 
   test "an around_action does not read what an after_action answered" do
