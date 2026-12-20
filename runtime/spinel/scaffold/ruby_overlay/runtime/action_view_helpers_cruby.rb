@@ -114,18 +114,18 @@ module ActionView
         # A blank name is no attribute, as in the shared body.
         next if name.empty?
         if v.is_a?(Hash) && name == "class"
-          out << " class=\"" << html_escape(v.filter_map { |ck, cv| ck.to_s if cv && !ck.to_s.empty? }.join(" ")) << "\""
+          out << " class=\"" << attr_escape(v.filter_map { |ck, cv| ck.to_s if cv && !ck.to_s.empty? }.join(" ")) << "\""
         elsif v.is_a?(Hash)
           v.each do |inner_k, inner_v|
             next if inner_v.nil?
             inner_name = nested_attribute_name(k, inner_k)
             next if inner_name.empty?
-            out << " " << inner_name << "=\"" << html_escape(inner_v.to_s) << "\""
+            out << " " << inner_name << "=\"" << attr_escape(inner_v.to_s) << "\""
           end
         elsif boolean_attr?(name)
           out << " " << name << "=\"" << name << "\"" unless v == false
         else
-          out << " " << name << "=\"" << html_escape(attr_value_text(name, v)) << "\""
+          out << " " << name << "=\"" << attr_escape(attr_value_text(name, v)) << "\""
         end
       end
       out

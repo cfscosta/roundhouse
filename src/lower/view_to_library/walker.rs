@@ -1333,11 +1333,24 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // `tag` with no arguments is the builder (`tag.meta`), handled below.
     if let ExprNode::Send { recv: None, method, args: sa, block: None, .. } = &*inner.node
         && method.as_str() == "tag"
-        && !sa.is_empty()
+        // At most `(name, opts, open)`: the fourth argument, `escape`, is not honored by `ViewHelpers.tag`, so that
+        // spelling stays as written (reported unsupported) rather than double-escaping what it meant to leave alone.
+        && (1..=3).contains(&sa.len())
         && !ctx.is_local("tag")
         && !ctx.app_helper_names.contains("tag")
     {
-        let args = sa.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect();
+        // The options are the positional `opts` Hash, not keyword arguments: the signature's last parameter is `open`,
+        // so the trailing-kwargs flip would not fire and a strict target would read `property:` as a named argument.
+        let args = sa
+            .iter()
+            .map(|a| {
+                let mut a = rewrite_helpers_in_expr(a, ctx);
+                if let ExprNode::Hash { kwargs, .. } = &mut *a.node {
+                    *kwargs = false;
+                }
+                a
+            })
+            .collect();
         return vec![accumulator_append_call(view_helpers_call("tag", args), ctx)];
     }
 
