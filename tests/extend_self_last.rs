@@ -171,3 +171,59 @@ end
         .run_test("test/models/keeper_test.rb")
         .assert_passes();
 }
+
+/// An `attr_*` after a `def` of the same name replaces it, as Ruby's `attr_reader` does: on the module through
+/// `extend self` and on an includer alike.
+#[test]
+fn an_accessor_after_a_def_of_its_name_replaces_it() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/labeled.rb",
+            "module Labeled\n  def title\n    \"def\"\n  end\n  attr_reader :title\n\n  def tag=(value)\n    @tag = \"def\"\n  end\n  attr_writer :tag\n\n  def tag\n    @tag\n  end\n\n  extend self\nend\n",
+        )
+        .write("app/models/badge.rb", "class Badge\n  include Labeled\nend\n")
+        .write(
+            "test/models/labeled_test.rb",
+            r##"require "test_helper"
+
+class LabeledTest < ActiveSupport::TestCase
+  test "the accessor written after the def is the one that answers" do
+    assert_nil Labeled.title
+    assert_nil Badge.new.title
+    Labeled.tag = "set"
+    assert_equal "set", Labeled.tag
+    badge = Badge.new
+    badge.tag = "set"
+    assert_equal "set", badge.tag
+  end
+end
+"##,
+        )
+        .run_test("test/models/labeled_test.rb")
+        .assert_passes();
+}
+
+/// An alias below `extend self` replaces a def of its name that also stands below the line, on the module as on an
+/// includer: the def above the line that calls the name runs the alias.
+#[test]
+fn an_alias_below_the_line_replaces_a_def_below_it() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/picker.rb",
+            "module Picker\n  def result\n    target\n  end\n\n  def source\n    1\n  end\n\n  extend self\n\n  def target\n    2\n  end\n  alias target source\nend\n",
+        )
+        .write(
+            "test/models/picker_test.rb",
+            r##"require "test_helper"
+
+class PickerTest < ActiveSupport::TestCase
+  test "the alias written last answers" do
+    assert_equal 1, Picker.target
+    assert_equal 1, Picker.result
+  end
+end
+"##,
+        )
+        .run_test("test/models/picker_test.rb")
+        .assert_passes();
+}
