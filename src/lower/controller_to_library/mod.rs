@@ -3594,7 +3594,7 @@ fn insert_baseline_controller_methods(info: &mut crate::analyze::ClassInfo) {
 /// and `with:` naming a handler method. A block PARAMETER binds the
 /// exception; a `with:` handler is called with it when the method takes
 /// one, and bare when it does not — Rails allows both arities and the
-/// method is on this controller, so the arity is known here.
+/// method is on this controller or above it, so the arity is known here.
 ///
 /// Anything else — a splat of classes, a String class name, a `with:`
 /// whose value is not a Symbol — is left alone rather than guessed at:
@@ -3610,10 +3610,12 @@ fn collect_rescue_handlers(
     // Inherited declarations precede subclass declarations; last wins.
     let mut chain = ancestor_chain(controller, all_controllers);
     chain.push(controller);
-    for c in chain {
-        let handler_arity = |name: &Symbol| -> Option<usize> {
-            c.actions().find(|a| &a.name == name).map(|a| a.params.fields.len())
-        };
+    // The method a `with:` names is called on this controller: its own, or
+    // the nearest ancestor's, whichever class declares the handler.
+    let handler_arity = |name: &Symbol| -> Option<usize> {
+        chain.iter().rev().find_map(|c| c.actions().find(|a| &a.name == name)).map(|a| a.params.fields.len())
+    };
+    for &c in &chain {
         // A declaration under a class-body `if`/`unless Rails.env.<env>?` is registered or not as the class loads; the
         // environment does not change after, so its handler re-raises where the condition says it was never declared.
         let mut guards: Vec<Expr> = Vec::new();

@@ -8146,7 +8146,6 @@ pub fn ingest_concern_filters(source: &[u8], file: &str) -> ConcernFilterScan {
         // `append_features`, which runs the block, has returned.
         let mut hook_filters = Vec::new();
         let super_is_inert = !singleton_ancestors_beyond_concern(flatten_statements(module.body().unwrap()));
-        let constants = constants_defined_by(&flatten_statements(module.body().unwrap()));
         for stmt in flatten_statements(body) {
             if read_filter_hook(&stmt, &id, file, super_is_inert, &mut hook_filters, &mut out) {
                 continue;
@@ -8158,7 +8157,7 @@ pub fn ingest_concern_filters(source: &[u8], file: &str) -> ConcernFilterScan {
             let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
             let Some(block_body) = block.body() else { continue };
             for inner in flatten_statements(block_body) {
-                ingest_included_filter_statement(&inner, file, &mut filters, &id, &constants, &mut out.refusals);
+                ingest_included_filter_statement(&inner, file, &mut filters, &id, &mut out.refusals);
             }
         }
         filters.extend(hook_filters);
@@ -8188,7 +8187,6 @@ fn ingest_included_filter_statement(
     file: &str,
     filters: &mut Vec<crate::dialect::Filter>,
     module: &ClassId,
-    constants: &HashSet<Symbol>,
     refusals: &mut Vec<(ClassId, String, String)>,
 ) {
     let refusal = |message: String| (module.clone(), file.to_string(), message);
@@ -8205,13 +8203,13 @@ fn ingest_included_filter_statement(
         Ok(None) => {
             if let Some(guarded) = controller_callback_guarded_body(inner) {
                 for stmt in guarded {
-                    ingest_included_filter_statement(&stmt, file, filters, module, constants, refusals);
+                    ingest_included_filter_statement(&stmt, file, filters, module, refusals);
                 }
             } else if let Some(f) = content_security_policy_filter(inner, file) {
                 filters.push(f);
             } else if let Some(f) = block_form_concern_filter(inner, file) {
                 filters.push(f);
-            } else if let Some(f) = concern_rescue_handler(inner, file, module, constants) {
+            } else if let Some(f) = concern_rescue_handler(inner, file) {
                 filters.push(f);
             } else if let Some(name) = callback_macro_name(inner) {
                 // A callback macro `parse_filter_call` does not model
@@ -8770,21 +8768,14 @@ fn block_form_concern_filter(stmt: &ruby_prism::Node<'_>, file: &str) -> Option<
 /// as a block-form filter is: a `Filter` whose `block` is the whole call,
 /// which the splice turns into the `Unknown` body item a controller's own
 /// `rescue_from` is. Dropped, the exception it answers reached the client
-/// as a 500. Its constants resolve from the concern, where it is written,
-/// so one the concern defines is named in full.
-fn concern_rescue_handler(
-    stmt: &ruby_prism::Node<'_>,
-    file: &str,
-    module: &ClassId,
-    constants: &HashSet<Symbol>,
-) -> Option<crate::dialect::Filter> {
+/// as a 500.
+fn concern_rescue_handler(stmt: &ruby_prism::Node<'_>, file: &str) -> Option<crate::dialect::Filter> {
     let call = stmt.as_call_node()?;
     if call.receiver().is_some() || constant_id_str(&call.name()) != "rescue_from" {
         return None;
     }
-    let mut expr = ingest_expr(stmt, file).ok()?;
-    super::app::qualify_lexical_consts(&mut expr, module, constants);
-    let mut carrier = crate::dialect::Filter {
+    let expr = ingest_expr(stmt, file).ok()?;
+    Some(crate::dialect::Filter {
         target_span: crate::span::Span::synthetic(),
         kind: crate::dialect::FilterKind::Before,
         target: Symbol::from("__block__"),
@@ -8800,29 +8791,10 @@ fn concern_rescue_handler(
         unread_guard: false,
         unread_options: false,
         only_present: false,
-        block: None,
+        block: Some(expr),
         prepend: false,
         forgery_strategy: None,
-    };
-    carrier.block = Some(expr);
-    Some(carrier)
-}
-
-/// The constants a module's body defines itself: its classes, its modules
-/// and what it assigns.
-fn constants_defined_by(body: &[Node<'_>]) -> HashSet<Symbol> {
-    body.iter()
-        .filter_map(|stmt| {
-            let path = stmt
-                .as_class_node()
-                .map(|c| c.constant_path())
-                .or_else(|| stmt.as_module_node().map(|m| m.constant_path()));
-            match path {
-                Some(path) => path.as_constant_read_node().map(|c| Symbol::from(constant_id_str(&c.name()))),
-                None => stmt.as_constant_write_node().map(|c| Symbol::from(constant_id_str(&c.name()))),
-            }
-        })
-        .collect()
+    })
 }
 
 /// A `content_security_policy do |p| … end` statement inside a

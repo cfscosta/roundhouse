@@ -6956,9 +6956,19 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     // controller's own is: an `Unknown` item holding the
                     // call, which `block_form_filter` lowers and
                     // `build_sourced_filter_chain` chains.
-                    let crate::expr::ExprNode::Send { .. } = &*call.node else { continue };
+                    let crate::expr::ExprNode::Send { method, .. } = &*call.node else { continue };
+                    let mut call = call.clone();
+                    if method.as_str() == "rescue_from" {
+                        // A concern the superclass's chain has runs its
+                        // block there alone: registered here again, its
+                        // handler would go ahead of the superclass's own.
+                        if inherited.contains(module) && !from_library.contains(module) {
+                            continue;
+                        }
+                        spell_constants_in_full(&mut call, resolver);
+                    }
                     filters.push((*at, module.clone(), ControllerBodyItem::Unknown {
-                        expr: call.clone(),
+                        expr: call,
                         leading_comments: Vec::new(),
                         leading_blank_line: false,
                     }));
@@ -8236,6 +8246,22 @@ mod controller_concern_surface_tests {
     }
 }
 
+/// The constants of a `rescue_from` that a concern's `included do` hands
+/// its includer. One that Ruby finds in the concern, or in a namespace
+/// around it, is written from the top level, since the includer's own
+/// nesting may not reach it.
+fn spell_constants_in_full(expr: &mut crate::expr::Expr, resolver: &crate::analyze::ConstResolver) {
+    let span = expr.span;
+    if let crate::expr::ExprNode::Const { path } = &mut *expr.node {
+        let written = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+        if let Some(full) = resolver.resolved_name(span, path).filter(|full| *full != written) {
+            *path = std::iter::once("").chain(full.split("::")).map(crate::ident::Symbol::from).collect();
+        }
+        return;
+    }
+    expr.node.for_each_child_mut(&mut |child| spell_constants_in_full(child, resolver));
+}
+
 /// Rails' `remove_duplicates`: declaring `before_action :set_room` a
 /// second time REPLACES the earlier callback rather than adding one.
 /// `ActiveSupport::Callbacks::CallbackChain#append` deletes every entry
@@ -8289,9 +8315,10 @@ fn dedup_repeated_filters(app: &mut App) {
 ///
 /// Only names `owner` actually defines are touched, so a concern method
 /// reading one of the INCLUDER's constants — or any global one — is left
-/// alone to resolve where it always did. A path goes by its first
-/// segment (`Errors::Torn`), which is the one looked up lexically.
-pub(super) fn qualify_lexical_consts(
+/// alone to resolve where it always did. Already-qualified paths are
+/// left alone too: a single segment is the only form whose meaning
+/// changes when the `def` moves.
+fn qualify_lexical_consts(
     expr: &mut crate::expr::Expr,
     owner: &crate::ident::ClassId,
     consts: &crate::det::HashSet<crate::ident::Symbol>,
@@ -8300,12 +8327,14 @@ pub(super) fn qualify_lexical_consts(
 
     expr.node.for_each_child_mut(&mut |child| qualify_lexical_consts(child, owner, consts));
     if let ExprNode::Const { path } = &mut *expr.node {
-        if path.first().is_some_and(|first| consts.contains(first)) {
-            // Rooted (`::Owner::NAME`): the includer's own constant named like the owner doesn't answer (#2614).
-            *path = std::iter::once(crate::ident::Symbol::from(""))
-                .chain(owner.0.as_str().split("::").map(crate::ident::Symbol::from))
-                .chain(path.iter().cloned())
-                .collect();
+        if let [segment] = &path[..] {
+            if consts.contains(segment) {
+                // Rooted (`::Owner::NAME`): the includer's own constant named like the owner doesn't answer (#2614).
+                *path = std::iter::once(crate::ident::Symbol::from(""))
+                    .chain(owner.0.as_str().split("::").map(crate::ident::Symbol::from))
+                    .chain(std::iter::once(segment.clone()))
+                    .collect();
+            }
         }
     }
 }
