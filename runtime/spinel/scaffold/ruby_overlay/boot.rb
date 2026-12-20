@@ -203,9 +203,10 @@ require_relative "runtime/multipart"
 # extensions through `Mime::Type` when `attach` omits `content_type:`.
 require_relative "runtime/mime"
 require_relative "runtime/active_storage"
-# Column list and metadata reads without per-load String building.
-require_relative "runtime/active_storage_cruby"
 require_relative "runtime/active_storage_disk"
+# Column list, metadata reads, IO/instrumented upload, and Enumerable parity.
+# Loaded after active_storage_disk so Service#upload extends DiskService's 2-arg form.
+require_relative "runtime/active_storage_cruby"
 # The video previewer over ffmpeg — see the file.
 require_relative "runtime/active_storage_previewer"
 # After action_controller: its require chain loads the shared
@@ -393,3 +394,29 @@ require_relative "runtime/action_controller_send_data"
 # between them count on this line having run before any dispatch.
 require_relative "app/models"
 require_relative "app/views"
+# In Rails, helper modules included into a view context can dynamically invoke
+# route helpers (e.g. `public_send("#{prefix}_memory_#{tab}_path", ...)`).
+# Delegate unknown `*_path` / `*_url` singleton calls on app helper modules to
+# `RouteHelpers` on CRuby.
+if defined?(RouteHelpers)
+  rh_helper_routes = Module.new do
+    def method_missing(name, *args, **kwargs, &block)
+      if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
+        RouteHelpers.public_send(name, *args, **kwargs, &block)
+      else
+        super
+      end
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      ((name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)) || super
+    end
+  end
+  ObjectSpace.each_object(Module) do |mod|
+    next if mod.is_a?(Class)
+    mname = mod.name
+    next unless mname && mname.end_with?("Helper") &&
+      !mname.start_with?("ActionView::", "ActionController::", "ActiveSupport::", "ActiveRecord::")
+    mod.extend(rh_helper_routes)
+  end
+end
