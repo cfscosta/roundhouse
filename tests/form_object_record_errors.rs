@@ -251,3 +251,30 @@ fn a_nested_class_reads_the_errors_its_superclass_has() {
         .run_ruby("raise 'problems' unless Host::Form.new(title: 'a').problems == []\nputs 'ok'\n")
         .assert_passes();
 }
+
+/// A reader that forwards to the inherited one shares its state: a failed validation still shows in `@errors`.
+#[test]
+fn an_errors_reader_that_calls_super_keeps_the_frameworks_state() {
+    emit_and_run::empty_app()
+        .write("app/forms/base_form.rb", "class BaseForm\n  include ActiveModel::Model\n  attr_accessor :name\n  validates :name, presence: true\nend\n")
+        .write("app/forms/child_form.rb", "class ChildForm < BaseForm\n  def reset\n    @errors = nil\n  end\n\n  def errors\n    super\n  end\n\n  def ok?\n    valid?\n    @errors.blank?\n  end\nend\n")
+        .run_ruby("raise 'blank' if ChildForm.new(name: '').ok?\nraise 'named' unless ChildForm.new(name: 'a').ok?\nputs 'ok'\n")
+        .assert_passes();
+}
+
+/// A `next` of a block inside the block is that block's own.
+#[test]
+fn a_nested_blocks_next_does_not_hide_the_import() {
+    let errors = app(&FORM.replace("          errors.import(error)\n", "          [1].each { |n| next if n }\n          errors.import(error)\n")).check_errors();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// The `errors` a module the nested class includes defines is the one it reads.
+#[test]
+fn a_nested_class_reads_the_errors_an_included_module_defines() {
+    emit_and_run::empty_app()
+        .write("app/services/error_reader.rb", "module ErrorReader\n  def errors\n    [\"x\"]\n  end\nend\n")
+        .write("app/services/host.rb", "class Host\n  def host\n    1\n  end\n\n  class Form\n    include ActiveModel::Model\n    include ErrorReader\n    attr_accessor :title\n\n    def problems\n      errors\n    end\n  end\nend\n")
+        .run_ruby("raise 'problems' unless Host::Form.new(title: 'a').problems == ['x']\nputs 'ok'\n")
+        .assert_passes();
+}

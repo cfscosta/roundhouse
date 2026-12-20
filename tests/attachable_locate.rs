@@ -452,3 +452,22 @@ fn a_tableless_attachable_below_a_form_keeps_its_content_type() {
         .collect();
     assert_eq!(bindings, vec![("Embed".to_string(), Some("application/x-embed".to_string()))]);
 }
+
+/// An ActiveRecord model that also includes the validations module is not tableless: it keeps its sgid.
+#[test]
+fn an_active_record_attachable_with_content_type_hooks_stays_on_its_sgid() {
+    let app = app_with(vec![
+        ("db/schema.rb", SCHEMA),
+        ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n"),
+        (
+            "app/models/user.rb",
+            "class User < ApplicationRecord\n  include ActiveModel::Validations\n  include ActionText::Attachable\n\n  def self.from_node(node)\n    nil\n  end\n\n  def attachable_content_type\n    \"application/x-user\"\n  end\n\n  def to_attachable_partial_path\n    \"users/mention\"\n  end\nend\n",
+        ),
+    ]);
+    let bindings: Vec<(String, Option<String>)> = roundhouse::lower::attachable::attachable_partial_bindings(&app)
+        .into_iter()
+        .map(|b| (b.class.0.as_str().to_string(), b.content_type))
+        .collect();
+    assert_eq!(bindings, vec![("User".to_string(), None)]);
+}

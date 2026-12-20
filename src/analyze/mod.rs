@@ -3202,8 +3202,11 @@ impl Analyzer {
                 // Memoizing ivars become `Union<T, Nil>` to reflect that
                 // the read can be nil before the first assignment.
                 // The framework fills `@errors` for the reader it supplies, which a model's own does not use.
+                // One that forwards to the inherited reader (`def errors; super; end`) answers the same state.
                 let defines_own_errors = model.methods().any(|m| {
-                    m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "errors"
+                    m.receiver == crate::dialect::MethodReceiver::Instance
+                        && m.name.as_str() == "errors"
+                        && !calls_super(&m.body)
                 });
                 let mut reseeded = class_ivars;
                 let initialized = ivars_initialized_by(model.methods());
@@ -15301,4 +15304,11 @@ fn sent_calls(app: &App) -> crate::det::HashSet<(Option<Symbol>, Symbol)> {
         walk(stmt, &mut out);
     }
     out
+}
+
+/// Does `expr` call the method it is in on the superclass (`super`)?
+fn calls_super(expr: &Expr) -> bool {
+    let mut found = matches!(&*expr.node, ExprNode::Super { .. });
+    expr.node.for_each_child(&mut |child| found = found || calls_super(child));
+    found
 }

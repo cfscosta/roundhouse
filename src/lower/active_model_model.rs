@@ -82,7 +82,7 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
                 }
                 parent = app.library_classes.iter().find(|c| &c.name == id).and_then(|c| c.parent.as_ref());
             }
-            defines_errors.contains(&lc.name)
+            defines_errors.contains(&lc.name) || includes_errors(app, lc, &defines_errors)
         })
         .map(|lc| lc.name.clone())
         .collect();
@@ -139,6 +139,28 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
         lc.includes.retain(|i| i.0.as_str() != MODULE);
     }
     diags
+}
+
+/// Does a module the class includes, or one its ancestors do, define `errors`?
+fn includes_errors(app: &App, lc: &LibraryClass, defines_errors: &crate::det::HashSet<ClassId>) -> bool {
+    let mut seen: crate::det::HashSet<ClassId> = Default::default();
+    let mut queue: Vec<ClassId> = Vec::new();
+    let mut class = Some(lc);
+    for _ in 0..32 {
+        let Some(current) = class else { break };
+        queue.extend(current.includes.iter().cloned());
+        class = current.parent.as_ref().and_then(|id| app.library_classes.iter().find(|c| &c.name == id));
+    }
+    while let Some(id) = queue.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if defines_errors.contains(&id) {
+            return true;
+        }
+        queue.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes.iter().cloned()));
+    }
+    false
 }
 
 /// `None` when the class can be synthesized; otherwise the reason the

@@ -113,13 +113,19 @@ fn rebinds(expr: &Expr, name: &Symbol) -> bool {
     found
 }
 
-/// Can `expr` end the block's pass early?
+/// Can `expr` end the block's pass early? A `next` or `break` in a block or loop nested in it ends that one's.
 fn may_leave(expr: &Expr) -> bool {
-    let here = matches!(
-        &*expr.node,
-        ExprNode::Return { .. } | ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Raise { .. } | ExprNode::Retry | ExprNode::Redo
-    );
+    leaves(expr, false)
+}
+
+fn leaves(expr: &Expr, nested: bool) -> bool {
+    let here = match &*expr.node {
+        ExprNode::Return { .. } | ExprNode::Raise { .. } => true,
+        ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Retry | ExprNode::Redo => !nested,
+        _ => false,
+    };
+    let owns = matches!(&*expr.node, ExprNode::Lambda { .. } | ExprNode::While { .. });
     let mut found = here;
-    expr.node.for_each_child(&mut |child| found = found || may_leave(child));
+    expr.node.for_each_child(&mut |child| found = found || leaves(child, nested || owns));
     found
 }
