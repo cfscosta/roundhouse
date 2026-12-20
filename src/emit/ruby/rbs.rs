@@ -323,11 +323,18 @@ fn plain_writer(m: &MethodDef) -> bool {
 /// A body answering an ivar typed only `nil`: the class itself never assigns it, and a subclass that does
 /// (`Dry::Monads::Result#dry_monads_value` reads the `@value` `Success` sets) would be answered nil by the seed.
 fn reads_unassigned_ivar(m: &MethodDef, ret: &Ty) -> bool {
-    let ExprNode::Ivar { name } = &*accessor_body(&m.body).node else { return false };
-    matches!(ret, Ty::Nil)
-        && ASSIGNED_IVARS.with(|a| a.borrow().as_ref().is_some_and(|sides| {
+    if !matches!(ret, Ty::Nil) {
+        return false;
+    }
+    match &*accessor_body(&m.body).node {
+        // A parameter answered as it came: nil only because no caller analysis saw passed a value
+        // (dry-struct's `To.dry_struct_keys(attributes)`), and its seed answered nil for every Hash.
+        ExprNode::Var { name, .. } => m.params.iter().any(|p| p.name == *name),
+        ExprNode::Ivar { name } => ASSIGNED_IVARS.with(|a| a.borrow().as_ref().is_some_and(|sides| {
             !sides[(m.receiver == MethodReceiver::Class) as usize].contains(name.as_str())
-        }))
+        })),
+        _ => false,
+    }
 }
 
 fn render_attr_reader(m: &MethodDef, enclosing: &[&str]) -> String {

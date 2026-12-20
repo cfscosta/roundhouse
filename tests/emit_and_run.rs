@@ -5973,6 +5973,17 @@ fn a_result_reader_of_its_subclasses_ivar_is_left_untyped_in_the_sidecar() {
     assert!(rbs.contains("def dry_monads_value: () -> untyped"), "{rbs}");
 }
 
+/// dry-struct's `Shop::Delivery::To.dry_struct_keys(attributes)` answers its parameter. Typed `nil` because no call
+/// analysis saw passed a value, its Spinel seed answered nil, and `To.new(to:)` read `key?` on nil.
+#[test]
+fn a_struct_key_reader_answering_its_parameter_is_left_untyped_in_the_sidecar() {
+    let (emitted, errors) = dry_struct::overlay().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let rbs = std::fs::read_to_string(emitted.join("app/models/shop/delivery.rbs")).unwrap();
+    let to = rbs.split("class To").nth(1).expect("class To");
+    assert!(to.contains("def self.dry_struct_keys: (untyped attributes) -> untyped"), "{rbs}");
+}
+
 /// What dry-monads lowering leaves as it was, ledgered: a monad it does
 /// not model that the app builds (`Some(1)`), a called form it does not
 /// read, and a do-notation method that takes a block (called with one,
