@@ -167,7 +167,18 @@ pub fn unwrap_respond_to_for_action(
     if breadth.negotiates {
         report_request_format_assignments(expr);
     }
-    unwrap_respond_to_inner(expr, /*with_format_dispatch=*/ true, breadth, ctx)
+    let mut locals = Vec::new();
+    collect_assigned(expr, &mut locals);
+    let saved = ACTION_LOCALS.with(|l| l.replace(locals));
+    let out = unwrap_respond_to_inner(expr, /*with_format_dispatch=*/ true, breadth, ctx);
+    ACTION_LOCALS.with(|l| l.replace(saved));
+    out
+}
+
+thread_local! {
+    /// The locals the action being lowered assigns outside any block: a transaction block's write to one is already
+    /// the action's, and hoisting it would reset the value it held.
+    static ACTION_LOCALS: std::cell::RefCell<Vec<Symbol>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// `request.format = :json` in an action. Rails re-pins the request's
@@ -739,7 +750,8 @@ fn flatten_registered(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_
     let span = body.span;
     let mut sites: Vec<NegotiatedArm> = Vec::new();
     let mut logged = body.clone();
-    log_registrations(&mut logged, &mut sites, &mut Vec::new());
+    let mut hoisted = Vec::new();
+    log_registrations(&mut logged, &mut sites, &mut Vec::new(), &mut hoisted);
     let logged = unwrap_respond_to_inner(&logged, true, breadth, ctx);
     let var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(REGISTERED_ARMS) });
     let int = |n: usize| Expr::new(span, ExprNode::Lit { value: Literal::Int { value: n as i64 } });
@@ -838,14 +850,27 @@ fn flatten_registered(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_
         span,
         ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: chosen_var }, value: chosen },
     );
-    Expr::new(span, ExprNode::Seq { exprs: vec![init, logged, pick, chain] })
+    let mut exprs: Vec<Expr> = hoisted
+        .into_iter()
+        .map(|name| {
+            Expr::new(
+                span,
+                ExprNode::Assign {
+                    target: LValue::Var { id: crate::ident::VarId(0), name },
+                    value: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                },
+            )
+        })
+        .collect();
+    exprs.extend([init, logged, pick, chain]);
+    Expr::new(span, ExprNode::Seq { exprs })
 }
 
 /// Replaces every arm call under `e` with `__rh_respond_arms << <site>`,
 /// pushing the site. `block_locals` holds the names bound by the blocks
 /// around `e`: an arm body that reads one would run after its block has
 /// returned, where Ruby no longer binds it, so it is refused.
-fn log_registrations(e: &mut Expr, sites: &mut Vec<NegotiatedArm>, block_locals: &mut Vec<Symbol>) {
+fn log_registrations(e: &mut Expr, sites: &mut Vec<NegotiatedArm>, block_locals: &mut Vec<Symbol>, hoisted: &mut Vec<Symbol>) {
     if is_arm_call(e) {
         let span = e.span;
         let mut push_site = |fmt: &str, body: Expr, sites: &mut Vec<NegotiatedArm>| -> Expr {
@@ -921,17 +946,42 @@ fn log_registrations(e: &mut Expr, sites: &mut Vec<NegotiatedArm>, block_locals:
         );
         return;
     }
+    // `Model.transaction do … end` (ActiveRecord's) yields exactly once, so its block's locals can live in the action instead, where an
+    // arm that reads one after the block still finds the value the block left.
+    let once = matches!(&*e.node, ExprNode::Send { recv: Some(recv), method, block: Some(block), .. }
+        if method.as_str() == "transaction"
+            && matches!(&*recv.node, ExprNode::Const { .. })
+            && matches!(&*block.node, ExprNode::Lambda { .. })
+            && lambda_bindings(block).is_empty());
+    if once && let ExprNode::Send { recv, args, block: Some(block), .. } = &mut *e.node {
+        for c in recv.iter_mut().chain(args.iter_mut()) {
+            log_registrations(c, sites, block_locals, hoisted);
+        }
+        if let ExprNode::Lambda { body, .. } = &mut *block.node {
+            let mut assigned = Vec::new();
+            collect_assigned(body, &mut assigned);
+            // A name an enclosing iterator already binds stays that iterator's.
+            let action_locals = ACTION_LOCALS.with(|l| l.borrow().clone());
+            for name in assigned.into_iter().filter(|n| !block_locals.contains(n) && !action_locals.contains(n)) {
+                if !hoisted.contains(&name) {
+                    hoisted.push(name);
+                }
+            }
+            log_registrations(body, sites, block_locals, hoisted);
+        }
+        return;
+    }
     if matches!(&*e.node, ExprNode::Lambda { .. }) {
         let before = block_locals.len();
         block_locals.extend(lambda_bindings(e));
         if let ExprNode::Lambda { body, .. } = &mut *e.node {
             collect_assigned(body, block_locals);
-            log_registrations(body, sites, block_locals);
+            log_registrations(body, sites, block_locals, hoisted);
         }
         block_locals.truncate(before);
         return;
     }
-    e.node.for_each_child_mut(&mut |c| log_registrations(c, sites, block_locals));
+    e.node.for_each_child_mut(&mut |c| log_registrations(c, sites, block_locals, hoisted));
 }
 
 /// The names a block binds itself: positional, `*rest`, optional / keyword / `**kwrest`, `&blk`, and `; locals`.

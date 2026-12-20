@@ -4,11 +4,12 @@
 #   gem install rails
 #   ruby tests/support/respond_to_nested/oracle.rb > tests/support/respond_to_nested/expected.json
 require_relative "../rails_oracle"
-COMPONENTS = ["railties", "actionpack", "actionview"].freeze
-abort "#{RailsOracle.label}: railties, actionpack, actionview not all installed" unless RailsOracle.available?(*COMPONENTS)
-RailsOracle.activate(*COMPONENTS)
+COMPONENTS = ["railties", "actionpack", "actionview", "activerecord"].freeze
+abort "#{RailsOracle.label}: railties, actionpack, actionview, activerecord, sqlite3 not all installed" unless RailsOracle.available?(*COMPONENTS, sqlite3: ">= 2.9")
+RailsOracle.activate(*COMPONENTS, sqlite3: ">= 2.9")
 require "rails"
 require "action_controller/railtie"
+require "active_record"
 require "rack/mock"
 require "json"
 
@@ -27,8 +28,12 @@ class OracleApp < Rails::Application
     PROBES.each { |a| match "/probes/#{a}", to: "probes##{a}", via: [:get, :post] }
   end
 end
-PROBES = %w[in_block rescued first_wins registration_order conditional branch_beside none_registered two_conditionals arm_locals]
+PROBES = %w[in_block rescued first_wins registration_order conditional branch_beside none_registered two_conditionals arm_locals tx_local tx_action_local]
 Rails.application.initialize!
+ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:")
+ActiveRecord::Schema.verbose = false
+ActiveRecord::Schema.define { create_table(:articles) { |t| t.string :title } }
+class Article < ActiveRecord::Base; end
 class ApplicationController < ActionController::Base; end
 require File.join(HERE, "probes_controller")
 
@@ -54,4 +59,5 @@ record = lambda do |name, path, accept|
 end
 PROBES.each { |a| ACCEPTS.each { |label, accept| record.call("#{a} #{label}", "/probes/#{a}", accept) } }
 %w[in_block registration_order].each { |a| record.call("#{a} .json", "/probes/#{a}.json", "text/html") }
+record.call("tx_action_local change html", "/probes/tx_action_local?change=1", "text/html")
 puts JSON.pretty_generate(rows)

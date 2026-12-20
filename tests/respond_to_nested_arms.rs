@@ -31,7 +31,8 @@ require "stringio"
 expected = JSON.parse(DATA_EXPECTED)
 failures = []
 expected.each do |row|
-  env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => row["path"] }
+  path, qs = row["path"].split("?", 2)
+  env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => path, "QUERY_STRING" => qs.to_s }
   env["HTTP_ACCEPT"] = row["accept"] unless row["accept"].nil?
   out = StringIO.new
   Main.run(env, StringIO.new(""), out)
@@ -58,7 +59,7 @@ fn replay_script() -> String {
 fn every_probe_answers_what_rails_answers_for_every_accept() {
     let run = probes().run_ruby(&replay_script());
     run.assert_passes();
-    assert!(run.stdout.contains("replayed 65 responses"), "stdout: {}", run.stdout);
+    assert!(run.stdout.contains("replayed 80 responses"), "stdout: {}", run.stdout);
 }
 
 #[test]

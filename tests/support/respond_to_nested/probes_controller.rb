@@ -113,4 +113,25 @@ class ProbesController < ApplicationController
       end
     end
   end
+
+  # A transaction block's local, read by its arm after the block.
+  def tx_local
+    respond_to do |format|
+      Article.transaction do
+        note = "from block"
+        format.html { render html: note }
+      end
+    end
+  end
+
+  # The action's own local, which the transaction block leaves alone.
+  def tx_action_local
+    note = "before"
+    respond_to do |format|
+      Article.transaction do
+        note = "changed" if params[:change]
+        format.html { render html: note }
+      end
+    end
+  end
 end
