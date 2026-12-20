@@ -563,6 +563,7 @@ module ActionView
     # epoch. The second time is the epoch when left out, so
     # `distance_of_time_in_words(95)` reads a duration.
     def self.distance_as_time(value)
+      return value if value.is_a?(Time)
       return Time.at(value.to_f) if value.is_a?(Numeric) || value.is_a?(ActiveSupport::Duration)
       value
     end
