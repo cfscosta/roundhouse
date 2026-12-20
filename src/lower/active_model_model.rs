@@ -80,7 +80,7 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
                 if defines_errors.contains(id) || app.models.iter().any(|m| &m.name == id) {
                     return true;
                 }
-                parent = app.library_classes.iter().find(|c| &c.name == id).and_then(|c| c.parent.as_ref());
+                parent = app.library_classes.iter().filter(|c| &c.name == id).find_map(|c| c.parent.as_ref());
             }
             defines_errors.contains(&lc.name) || includes_errors(app, lc, &defines_errors)
         })
@@ -145,11 +145,14 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
 fn includes_errors(app: &App, lc: &LibraryClass, defines_errors: &crate::det::HashSet<ClassId>) -> bool {
     let mut seen: crate::det::HashSet<ClassId> = Default::default();
     let mut queue: Vec<ClassId> = Vec::new();
-    let mut class = Some(lc);
+    // Each opening of a class, and of its superclasses, adds its own includes.
+    queue.extend(lc.includes.iter().cloned());
+    let mut parent = lc.parent.as_ref();
     for _ in 0..32 {
-        let Some(current) = class else { break };
-        queue.extend(current.includes.iter().cloned());
-        class = current.parent.as_ref().and_then(|id| app.library_classes.iter().find(|c| &c.name == id));
+        let Some(id) = parent else { break };
+        let openings = app.library_classes.iter().filter(|c| &c.name == id);
+        queue.extend(openings.clone().flat_map(|c| c.includes.iter().cloned()));
+        parent = openings.into_iter().find_map(|c| c.parent.as_ref());
     }
     while let Some(id) = queue.pop() {
         if !seen.insert(id.clone()) {

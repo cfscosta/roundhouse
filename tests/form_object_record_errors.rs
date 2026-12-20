@@ -278,3 +278,30 @@ fn a_nested_class_reads_the_errors_an_included_module_defines() {
         .run_ruby("raise 'problems' unless Host::Form.new(title: 'a').problems == ['x']\nputs 'ok'\n")
         .assert_passes();
 }
+
+/// A form whose `errors` calls `super` answers the framework's reader, which has the `error_details` an import is
+/// lowered to: it is no rival, with or without an `@errors` of its own.
+#[test]
+fn an_import_is_grounded_beside_a_form_whose_errors_calls_super() {
+    for body in [
+        "  def errors\n    super\n  end\n",
+        "  def initialize\n    @errors = [\"bad row\"]\n  end\n\n  def errors\n    super\n  end\n",
+    ] {
+        let errors = app(FORM)
+            .write("app/models/signup.rb", &format!("class Signup\n  include ActiveModel::Model\n  attr_accessor :name\n\n{body}end\n"))
+            .check_errors();
+        assert!(errors.is_empty(), "{body}: {errors:?}");
+    }
+}
+
+/// A superclass reopened later to include a module that defines `errors`.
+#[test]
+fn a_nested_class_reads_the_errors_a_later_opening_of_its_superclass_includes() {
+    emit_and_run::empty_app()
+        .write("app/services/error_reader.rb", "module ErrorReader\n  def errors\n    [\"x\"]\n  end\nend\n")
+        .write("app/services/base.rb", "class Base\n  def base\n    1\n  end\nend\n")
+        .write("app/services/base_more.rb", "class Base\n  include ErrorReader\nend\n")
+        .write("app/services/host.rb", "class Host\n  def host\n    1\n  end\n\n  class Form < Base\n    include ActiveModel::Model\n    attr_accessor :title\n\n    def problems\n      errors\n    end\n  end\nend\n")
+        .run_ruby("raise 'problems' unless Host::Form.new(title: 'a').problems == ['x']\nputs 'ok'\n")
+        .assert_passes();
+}

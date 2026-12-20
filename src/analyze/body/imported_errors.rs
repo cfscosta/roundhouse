@@ -76,7 +76,10 @@ impl BodyTyper<'_> {
         let errors = Symbol::from("errors");
         self.classes().values().any(|info| {
             let ty = info.instance_methods.get(&errors);
-            let own = info.source_instance_methods.contains(&errors) || (info.gem_boundary && ty.is_some());
+            // One that calls `super` answers what its superclass does: the framework's, whose `error_details` an
+            // iteration is lowered to.
+            let own = (info.source_instance_methods.contains(&errors) && !info.delegating_instance_methods.contains(&errors))
+                || (info.gem_boundary && ty.is_some());
             let ty = match ty {
                 Some(Ty::Fn(f)) => Some(&*f.ret),
                 ty => ty,
