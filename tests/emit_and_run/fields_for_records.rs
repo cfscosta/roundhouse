@@ -68,6 +68,29 @@ puts "unread passed"
     assert!(run.stdout.contains("unread passed"), "{}", run.stdout);
 }
 
+/// Under a builder that holds nil, a nested `fields_for` holds nil too: Rails asks nil whether it accepts nested
+/// attributes.
+#[test]
+fn a_fields_for_under_a_nil_builder_holds_nil() {
+    let run = super::emit_and_run::real_blog()
+        .write(
+            "app/views/articles/_form.html.erb",
+            "<% comment = article.comments.first %><%= form_with(model: comment, url: \"/x\") do |form| %><%= form.fields_for :article do |a| %><%= a.fields_for :comments do |c| %><%= c.label :body %><%= c.text_field :body %><% end %><% end %><% end %>\n",
+        )
+        .run_ruby(
+            r##"a = Article.create!(title: "T", body: "A body long enough for validation.")
+Comment.create!(article_id: a.id, commenter: "C", body: "C")
+io = +""
+Views::Articles.form_into(io, Article.find(a.id), nil, nil)
+want = '<label for="comment_article_comments_body">Body</label><input type="text" name="comment[article][comments][body]" id="comment_article_comments_body" />'
+raise "fields:\n#{io}" unless io.include?(want)
+puts "nil builder passed"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("nil builder passed"), "{}", run.stdout);
+}
+
 /// A form's record list held in a local or a partial local: the lowering reads scope and record from a literal list's
 /// elements only, and used to take the list itself for the record without a word.
 #[test]

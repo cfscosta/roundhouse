@@ -392,6 +392,118 @@
     "body": ""
   },
   {
+    "name": "two_conditionals html",
+    "path": "/probes/two_conditionals",
+    "accept": "text/html",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "two_conditionals json",
+    "path": "/probes/two_conditionals",
+    "accept": "application/json",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"from\":\"second\"}"
+  },
+  {
+    "name": "two_conditionals star",
+    "path": "/probes/two_conditionals",
+    "accept": "*/*",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"from\":\"second\"}"
+  },
+  {
+    "name": "two_conditionals none",
+    "path": "/probes/two_conditionals",
+    "accept": null,
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "two_conditionals json_html",
+    "path": "/probes/two_conditionals",
+    "accept": "application/json, text/html",
+    "status": 200,
+    "content_type": "application/json; charset=utf-8",
+    "body": "{\"from\":\"second\"}"
+  },
+  {
+    "name": "two_conditionals png",
+    "path": "/probes/two_conditionals",
+    "accept": "image/png",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "two_conditionals browser",
+    "path": "/probes/two_conditionals",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "arm_locals html",
+    "path": "/probes/arm_locals",
+    "accept": "text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html 1"
+  },
+  {
+    "name": "arm_locals json",
+    "path": "/probes/arm_locals",
+    "accept": "application/json",
+    "status": 406,
+    "content_type": "application/json; charset=UTF-8",
+    "body": "{\"status\":406,\"error\":\"Not Acceptable\"}"
+  },
+  {
+    "name": "arm_locals star",
+    "path": "/probes/arm_locals",
+    "accept": "*/*",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html 1"
+  },
+  {
+    "name": "arm_locals none",
+    "path": "/probes/arm_locals",
+    "accept": null,
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html 1"
+  },
+  {
+    "name": "arm_locals json_html",
+    "path": "/probes/arm_locals",
+    "accept": "application/json, text/html",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html 1"
+  },
+  {
+    "name": "arm_locals png",
+    "path": "/probes/arm_locals",
+    "accept": "image/png",
+    "status": 406,
+    "content_type": "text/html; charset=UTF-8",
+    "body": ""
+  },
+  {
+    "name": "arm_locals browser",
+    "path": "/probes/arm_locals",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "html 1"
+  },
+  {
     "name": "in_block .json",
     "path": "/probes/in_block.json",
     "accept": "text/html",

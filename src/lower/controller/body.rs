@@ -703,7 +703,9 @@ fn needs_registration_log(body: &Expr) -> bool {
     match &*body.node {
         ExprNode::Seq { exprs } => {
             let direct = exprs.iter().any(is_arm_call);
-            exprs.iter().any(|e| stmt_needs(e, direct))
+            // Two statements that each register only on some paths: which arms a request ends with is their union.
+            let partial = exprs.iter().filter(|e| !is_arm_call(e) && mentions_format_binding(e)).count();
+            (!direct && partial > 1) || exprs.iter().any(|e| stmt_needs(e, direct))
         }
         _ => stmt_needs(body, false),
     }
@@ -750,23 +752,65 @@ fn flatten_registered(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_
         },
     );
     let outcomes: Vec<ArmOutcome> = sites.iter().map(|a| lower_negotiated_arm(a, breadth, ctx)).collect();
-    let html_body = sites.iter().zip(&outcomes).find_map(|(a, o)| match o {
-        ArmOutcome::Body(b) if a.fmt == "html" => Some(b.clone()),
-        _ => None,
+    let table = || {
+        Expr::new(
+            span,
+            ExprNode::Array {
+                elements: sites.iter().map(|a| str_lit(&a.fmt)).collect(),
+                style: crate::expr::ArrayStyle::Brackets,
+            },
+        )
+    };
+    let site_is = |name: &Symbol, i: usize| {
+        Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() })),
+                method: Symbol::from("=="),
+                args: vec![int(i)],
+                block: None,
+                parenthesized: false,
+            },
+        )
+    };
+    // The html arm a json arm this tree cannot encode falls back to is the html site that REGISTERED first.
+    let html_var = Symbol::from("__rh_respond_html_arm");
+    let html_sites: Vec<(usize, Expr)> = sites
+        .iter()
+        .zip(&outcomes)
+        .enumerate()
+        .filter_map(|(i, (a, o))| match o {
+            ArmOutcome::Body(b) if a.fmt == "html" => Some((i, b.clone())),
+            _ => None,
+        })
+        .collect();
+    let html_body = (!html_sites.is_empty()).then(|| {
+        let mut chain = raise_unknown_format(span);
+        for (i, body) in html_sites.iter().rev() {
+            chain = Expr::new(span, ExprNode::If { cond: site_is(&html_var, *i), then_branch: body.clone(), else_branch: chain });
+        }
+        let first_html = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("registered_site"),
+                args: vec![var(), table(), str_lit("html")],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let assign = Expr::new(
+            span,
+            ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: html_var.clone() }, value: first_html },
+        );
+        Expr::new(span, ExprNode::Seq { exprs: vec![assign, chain] })
     });
-    let table = Expr::new(
-        span,
-        ExprNode::Array {
-            elements: sites.iter().map(|a| str_lit(&a.fmt)).collect(),
-            style: crate::expr::ArrayStyle::Brackets,
-        },
-    );
     let chosen = Expr::new(
         span,
         ExprNode::Send {
             recv: None,
             method: Symbol::from("negotiate_registered"),
-            args: vec![var(), table],
+            args: vec![var(), table()],
             block: None,
             parenthesized: true,
         },
@@ -788,17 +832,7 @@ fn flatten_registered(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_
                 }
             },
         };
-        let cond = Expr::new(
-            span,
-            ExprNode::Send {
-                recv: Some(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: chosen_var.clone() })),
-                method: Symbol::from("=="),
-                args: vec![int(i)],
-                block: None,
-                parenthesized: false,
-            },
-        );
-        chain = Expr::new(span, ExprNode::If { cond, then_branch: arm_body, else_branch: chain });
+        chain = Expr::new(span, ExprNode::If { cond: site_is(&chosen_var, i), then_branch: arm_body, else_branch: chain });
     }
     let pick = Expr::new(
         span,
@@ -873,34 +907,69 @@ fn log_registrations(e: &mut Expr, sites: &mut Vec<NegotiatedArm>, block_locals:
         *e = replacement;
         return;
     }
-    if let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &mut *e.node {
+    // An inner `respond_to` negotiates on its own; its arms are not the outer block's.
+    if let ExprNode::Send { recv: None, method, block: Some(_), .. } = &*e.node
+        && method.as_str() == "respond_to"
+    {
+        report_respond_to_error(
+            "respond_to",
+            e.span,
+            "nested respond_to",
+            "a `respond_to` inside the block of another whose arms register inside other code cannot be lowered: \
+             each negotiates its own arms"
+                .to_string(),
+        );
+        return;
+    }
+    if matches!(&*e.node, ExprNode::Lambda { .. }) {
         let before = block_locals.len();
-        block_locals.extend(params.iter().cloned());
-        block_locals.extend(rest_param.iter().cloned());
-        block_locals.extend(block_param.iter().cloned());
-        block_locals.extend(extra_params.iter().map(|p| p.name.clone()));
-        collect_assigned(body, block_locals);
-        log_registrations(body, sites, block_locals);
+        block_locals.extend(lambda_bindings(e));
+        if let ExprNode::Lambda { body, .. } = &mut *e.node {
+            collect_assigned(body, block_locals);
+            log_registrations(body, sites, block_locals);
+        }
         block_locals.truncate(before);
         return;
     }
     e.node.for_each_child_mut(&mut |c| log_registrations(c, sites, block_locals));
 }
 
+/// The names a block binds itself: positional, `*rest`, optional / keyword / `**kwrest`, `&blk`, and `; locals`.
+fn lambda_bindings(e: &Expr) -> Vec<Symbol> {
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*e.node else {
+        return Vec::new();
+    };
+    params
+        .iter()
+        .chain(rest_param.iter())
+        .chain(block_param.iter())
+        .chain(block_locals.iter())
+        .cloned()
+        .chain(extra_params.iter().map(|p| p.name.clone()))
+        .collect()
+}
+
+/// The locals a block's own statements assign, not those of a block nested in it or of an arm's body.
 fn collect_assigned(e: &Expr, out: &mut Vec<Symbol>) {
-    if let ExprNode::Assign { target: LValue::Var { name, .. }, .. }
-    | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } = &*e.node
-    {
-        out.push(name.clone());
+    if is_arm_call(e) || matches!(&*e.node, ExprNode::Lambda { .. }) {
+        return;
+    }
+    match &*e.node {
+        ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+        | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => out.push(name.clone()),
+        ExprNode::MultiAssign { targets, .. } => {
+            out.extend(targets.iter().filter_map(|t| match t {
+                LValue::Var { name, .. } => Some(name.clone()),
+                _ => None,
+            }))
+        }
+        _ => {}
     }
     e.node.for_each_child(&mut |c| collect_assigned(c, out));
 }
 
+/// Whether `e` reads one of `names` where a block inside it does not bind that name again.
 fn reads_any(e: &Expr, names: &[Symbol]) -> bool {
-    if names.is_empty() {
-        return false;
-    }
-    let mut found = false;
     fn walk(e: &Expr, names: &[Symbol], found: &mut bool) {
         if *found {
             return;
@@ -911,8 +980,21 @@ fn reads_any(e: &Expr, names: &[Symbol]) -> bool {
                 return;
             }
         }
+        if matches!(&*e.node, ExprNode::Lambda { .. }) {
+            let own = lambda_bindings(e);
+            let outer: Vec<Symbol> = names.iter().filter(|n| !own.contains(n)).cloned().collect();
+            if outer.is_empty() {
+                return;
+            }
+            e.node.for_each_child(&mut |c| walk(c, &outer, found));
+            return;
+        }
         e.node.for_each_child(&mut |c| walk(c, names, found));
     }
+    if names.is_empty() {
+        return false;
+    }
+    let mut found = false;
     walk(e, names, &mut found);
     found
 }

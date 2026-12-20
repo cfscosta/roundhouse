@@ -2551,10 +2551,12 @@ fn emit_fields_for(
     // Rails' `fields_for` reads the association only when the model accepts nested attributes for it; otherwise the
     // nested builder's object is nil (`Tags::Base#retrieve_object` finds no `@comment[article]`).
     // Only where no model of the app accepts nested attributes under this name: a parent class or a concern may.
-    let unread = owner.is_some()
-        && nested_kind.is_none()
-        && positional.get(1).is_none()
-        && !ctx.nested_attributes.keys().any(|(_, name)| name == nested.as_str());
+    // Under a builder that holds nil, Rails' `nested_attributes_association?` asks nil, and the nested builder holds nil too.
+    let unread = positional.get(1).is_none()
+        && (binding.recordless
+            || (owner.is_some()
+                && nested_kind.is_none()
+                && !ctx.nested_attributes.keys().any(|(_, name)| name == nested.as_str())));
     let record_expr = if unread {
         Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
     } else { positional.get(1).map(|e| (*e).clone()).unwrap_or_else(|| {

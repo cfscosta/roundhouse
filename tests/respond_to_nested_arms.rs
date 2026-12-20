@@ -58,7 +58,7 @@ fn replay_script() -> String {
 fn every_probe_answers_what_rails_answers_for_every_accept() {
     let run = probes().run_ruby(&replay_script());
     run.assert_passes();
-    assert!(run.stdout.contains("replayed 51 responses"), "stdout: {}", run.stdout);
+    assert!(run.stdout.contains("replayed 65 responses"), "stdout: {}", run.stdout);
 }
 
 #[test]
@@ -88,4 +88,71 @@ end
         "{}",
         errors.join("\n")
     );
+}
+
+fn probe_errors(controller: &str, target: BuildTarget) -> (emit_and_run::Emitted, Vec<String>) {
+    emit_and_run::real_blog()
+        .edit("config/routes.rb", "  root \"articles#index\"\n", &routes_for(&["probe"]))
+        .write("app/controllers/probes_controller.rb", controller)
+        .emit(target)
+}
+
+#[test]
+fn an_arm_reading_a_parallel_assignments_local_is_an_error() {
+    let controller = r#"class ProbesController < ApplicationController
+  def probe
+    respond_to do |format|
+      [1].each do |_i|
+        label, _unused = ["ok", 0]
+        format.html { render html: label }
+      end
+    end
+  end
+end
+"#;
+    let (_, errors) = probe_errors(controller, BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("reads a local of the block it is registered in")), "{}", errors.join("\n"));
+}
+
+/// An inner `respond_to` negotiates its own arms; absorbed into the outer log, it would raise UnknownFormat first.
+#[test]
+fn a_respond_to_nested_in_logged_arms_is_an_error() {
+    let controller = r#"class ProbesController < ApplicationController
+  def probe
+    respond_to do |format|
+      [1].each do |_i|
+        format.json { render json: { a: 1 } }
+      end
+      respond_to do |inner|
+        inner.html { render html: "inner" }
+      end
+    end
+  end
+end
+"#;
+    let (_, errors) = probe_errors(controller, BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("nested respond_to") || e.contains("each negotiates its own arms")), "{}", errors.join("\n"));
+}
+
+/// On the Spinel tree a json arm it cannot encode answers with the html arm, and that is the html site that
+/// registered, not the first in the source.
+#[test]
+fn a_json_fallback_runs_the_registered_html_arm() {
+    let controller = r#"class ProbesController < ApplicationController
+  def probe
+    respond_to do |format|
+      if params[:a]
+        format.html { render html: "A" }
+      else
+        format.html { render html: "B" }
+      end
+      format.json { render json: JSON.parse("{}") }
+    end
+  end
+end
+"#;
+    let (emitted, errors) = probe_errors(controller, BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let src = std::fs::read_to_string(emitted.join("app/controllers/probes_controller.rb")).expect("controller");
+    assert!(src.contains(r#"registered_site(__rh_respond_arms, ["html", "html", "json"], "html")"#), "{src}");
 }

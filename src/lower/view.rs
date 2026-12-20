@@ -1324,6 +1324,15 @@ pub fn nested_attribute_associations(app: &crate::App) -> crate::det::HashMap<(S
             }
         }
     }
+    // A module's writer, keyed by the module: no model's lookup names it, but a reader that asks whether any class
+    // accepts nested attributes under a name sees it (ingest does not splice a plain module's methods in).
+    for module in app.library_classes.iter().filter(|c| c.is_module) {
+        for method in &module.methods {
+            if let Some(assoc) = method.name.as_str().strip_suffix("_attributes=") {
+                out.entry((module.name.0.as_str().to_string(), assoc.to_string())).or_insert(false);
+            }
+        }
+    }
     out
 }
 

@@ -797,9 +797,13 @@ module ActionController
         fmt = formats[site]
         order << fmt unless order.include?(fmt)
       end
-      chosen = negotiate_format(order)
+      registered_site(sites, formats, negotiate_format(order))
+    end
+
+    # The first site in `sites` registered for `format`, or -1.
+    def registered_site(sites, formats, format)
       sites.each do |site|
-        return site if formats[site] == chosen
+        return site if formats[site] == format
       end
       -1
     end

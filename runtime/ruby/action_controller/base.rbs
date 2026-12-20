@@ -151,6 +151,7 @@ module ActionController
     def explicit_format_registered=: (bool) -> bool
     def negotiate_format: (Array[String] order) -> String
     def negotiate_registered: (Array[Integer] sites, Array[String] formats) -> Integer
+    def registered_site: (Array[Integer] sites, Array[String] formats, String format) -> Integer
     def negotiate_template_format: (Array[String] order) -> String
     def negotiate_in: (Array[String] order, bool template) -> String
     def accepted_format_names: () -> Array[String]

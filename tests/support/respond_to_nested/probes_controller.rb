@@ -86,4 +86,31 @@ class ProbesController < ApplicationController
       end
     end
   end
+
+  # Two statements that each register on some paths: the request sees what both registered.
+  def two_conditionals
+    first = false
+    second = true
+    respond_to do |format|
+      if first
+        format.html { render html: "html first" }
+      end
+      if second
+        format.json { render json: { from: "second" } }
+      end
+    end
+  end
+
+  # A local the arm assigns itself, and a nested block's own parameter shadowing the iterator's.
+  def arm_locals
+    respond_to do |format|
+      [1].each do |i|
+        @seen = i
+        format.html do
+          text = "html #{@seen}"
+          render html: [text].map { |i| i.to_s }.join
+        end
+      end
+    end
+  end
 end

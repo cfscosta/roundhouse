@@ -1,8 +1,12 @@
-# Regenerates expected.json: what actionpack 8.1 answers for
+# Regenerates expected.json: what the Rails oracle (8.1.4 by default, `RH_RAILS_ORACLE`) answers for
 # probes_controller.rb under each Accept header.
 #
 #   gem install rails
 #   ruby tests/support/respond_to_nested/oracle.rb > tests/support/respond_to_nested/expected.json
+require_relative "../rails_oracle"
+COMPONENTS = ["railties", "actionpack", "actionview"].freeze
+abort "#{RailsOracle.label}: railties, actionpack, actionview not all installed" unless RailsOracle.available?(*COMPONENTS)
+RailsOracle.activate(*COMPONENTS)
 require "rails"
 require "action_controller/railtie"
 require "rack/mock"
@@ -23,7 +27,7 @@ class OracleApp < Rails::Application
     PROBES.each { |a| match "/probes/#{a}", to: "probes##{a}", via: [:get, :post] }
   end
 end
-PROBES = %w[in_block rescued first_wins registration_order conditional branch_beside none_registered]
+PROBES = %w[in_block rescued first_wins registration_order conditional branch_beside none_registered two_conditionals arm_locals]
 Rails.application.initialize!
 class ApplicationController < ActionController::Base; end
 require File.join(HERE, "probes_controller")

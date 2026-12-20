@@ -795,7 +795,7 @@ impl<'a> BodyTyper<'a> {
             let given = args.get(1).filter(|a| !matches!(&*a.node, ExprNode::Hash { .. }));
             let record = match given {
                 Some(object) => object.ty.clone(),
-                None => Some(self.dispatch(Some(model), assoc, None, &[])),
+                None => Some(self.dispatch_on(Some(model), assoc, None, &[], true)),
             };
             // Rails' `nested_attributes_association?`: only then is a collection's builder each record's; otherwise the
             // builder is the collection's own.

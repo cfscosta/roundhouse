@@ -8,7 +8,7 @@ pub const EXPECTED: &str = include_str!("respond_to_nested/expected.json");
 
 pub const PROBE_ACTIONS: &[&str] = &[
     "in_block", "rescued", "first_wins", "registration_order", "conditional", "branch_beside",
-    "none_registered",
+    "none_registered", "two_conditionals", "arm_locals",
 ];
 
 pub fn routes_for(actions: &[&str]) -> String {
