@@ -14501,6 +14501,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
             m.kind == crate::dialect::AccessorKind::Method
                 && m.name.as_str().strip_suffix('=').is_some_and(|c| held.iter().any(|h| h.as_str() == c))
         };
+        let mut cast_cols: BTreeSet<Symbol> = BTreeSet::new();
         for m in &mut lc.methods {
             if m.receiver == MethodReceiver::Instance {
                 cast_stored_defaults(&mut m.body, &casts);
@@ -14546,15 +14547,8 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 continue;
             }
             cast_param_reads(value, &param, cast);
-            // Not the column's type for the parameter: the writer casts whatever it is handed, and a sidecar declaring
-            // `Integer?` makes Spinel trust a seed a caller outside the app contradicts (`w.count = "5"`).
-            if let Some(Ty::Fn(f)) = m.signature.as_mut() {
-                let mut params: Vec<crate::ty::Param> = f.params.to_vec();
-                if let Some(first) = params.first_mut() {
-                    first.ty = std::sync::Arc::new(Ty::Untyped);
-                }
-                f.params = params.into();
-            }
+            widen_cast_writer_signature(m);
+            cast_cols.insert(col.clone());
             if checked.contains(&col) {
                 let keep_raw = sp_expr(ExprNode::Assign {
                     target: crate::expr::LValue::Ivar { name: raw_ivar(&col) },
@@ -14564,7 +14558,24 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 m.body = sp_expr(ExprNode::Seq { exprs: vec![keep_raw, cast_write] });
             }
         }
+        // Not only the body that casts: a clone-shared writer keeps its public `<col>=` as a wrapper around it.
+        for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
+            if m.name.as_str().strip_suffix('=').is_some_and(|c| cast_cols.contains(&Symbol::from(c))) {
+                widen_cast_writer_signature(m);
+            }
+        }
     }
+}
+
+/// A casting writer's signature: it takes whatever it is handed, and answers the cast's result, which may be nil.
+fn widen_cast_writer_signature(m: &mut crate::dialect::MethodDef) {
+    let Some(Ty::Fn(f)) = m.signature.as_mut() else { return };
+    let mut params: Vec<crate::ty::Param> = f.params.to_vec();
+    if let Some(first) = params.first_mut() {
+        first.ty = std::sync::Arc::new(Ty::Untyped);
+    }
+    f.params = params.into();
+    f.ret = std::sync::Arc::new(crate::analyze::union_of((*f.ret).clone(), Ty::Nil));
 }
 
 /// `<enum>_before_type_cast` answers what was assigned until the record
