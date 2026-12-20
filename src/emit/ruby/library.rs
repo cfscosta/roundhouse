@@ -5375,7 +5375,7 @@ fn rewrite_helper_ivars(
                 .into_iter()
                 .map(|t| match t {
                     crate::expr::LValue::Ivar { name } if names.contains(&name) => {
-                        let temp = Symbol::from(format!("__rh_helper_{}", name.as_str()));
+                        let temp = Symbol::from(format!("__rh_helper_{}_{}", name.as_str(), span.start));
                         sets.push(Expr::new(
                             span,
                             ExprNode::Send {
@@ -5392,7 +5392,7 @@ fn rewrite_helper_ivars(
                 })
                 .collect();
             // Not the bare multiple assignment first: the Seq then answers the last write, where Ruby answers the right side.
-            let saved = Symbol::from("__rh_masgn_value");
+            let saved = Symbol::from(format!("__rh_masgn_value_{}", span.start));
             let saved_read = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: saved.clone() });
             let mut exprs = vec![
                 Expr::new(
