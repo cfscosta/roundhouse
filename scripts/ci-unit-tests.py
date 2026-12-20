@@ -199,10 +199,9 @@ def build(args: argparse.Namespace) -> int:
     archive = args.archive.resolve()
     inventory = args.inventory.resolve()
     archive.parent.mkdir(parents=True, exist_ok=True)
-    # Reduce the serial project build while keeping dependencies optimized.
+    # Not the project at opt-level 0: the slowest tests (a devise gem ingested from source) ran several times longer.
     selectors = [
         "--locked", "--lib", "--bins", "--test", "all_tests",
-        "--config", "profile.test.package.roundhouse.opt-level=0",
     ]
     command = nextest("archive", *selectors, "--profile", "ci", "--archive-file", str(archive))
     if args.timings:
