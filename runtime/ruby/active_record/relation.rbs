@@ -40,6 +40,8 @@ module ActiveRecord
     # would otherwise fail campfire AOT.
     def initialize: (Base model, ?bool scoped) -> void
     def apply_default_scope!: () -> nil
+    def apply_relation_scopes!: () -> nil
+    def join_scope_sql: () -> String
     def self.unscoped_tables: () -> Array[String]
     # Rails' current scope (`Relation#scoping`): the innermost scoping
     # relation of the model on this thread; see `relation.rb`.

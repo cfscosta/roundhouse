@@ -822,6 +822,8 @@ mod uniqueness_default_scoped;
 mod uniqueness_association_attribute;
 #[path = "emit_and_run/default_scope_static.rs"]
 mod default_scope_static;
+#[path = "emit_and_run/default_scope_relation.rs"]
+mod default_scope_relation;
 #[path = "emit_and_run/default_scope_dynamic.rs"]
 mod default_scope_dynamic;
 #[path = "emit_and_run/acts_as_tenant.rs"]

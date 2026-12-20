@@ -2860,6 +2860,16 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // them. Placement here (not inside push_scope_methods) is
     // load-bearing for the same reason.
     for lc in lcs.iter_mut() {
+        let default_scopes =
+            model_named.get(&lc.name).copied().and_then(crate::lower::default_scope::relation_scope_methods_source);
+        if let Some(source) = default_scopes {
+            let methods = crate::runtime_src::parse_methods(&source)
+                .unwrap_or_else(|e| panic!("default scope methods: generated source failed to parse: {e}\n{source}"));
+            for mut method in methods {
+                method.enclosing_class = Some(lc.name.0.clone());
+                lc.methods.push(method);
+            }
+        }
         if let Some(per_model) = scopes.get(&lc.name) {
             if !per_model.is_empty() {
                 crate::lower::model_to_library::push_scope_variants(
@@ -15313,7 +15323,8 @@ enum PreloadKind {
 
 /// Would `assoc`'s raw-SQL batch (belongs_to, `through:`) load rows of a
 /// model whose `default_scope` the runtime Relation applies
-/// (`lower::default_scope`): its target, or its `through:` model?
+/// (`lower::default_scope`): its target, or its `through:` model? An order
+/// is nothing to a `belongs_to`, which loads one row; `readonly` is.
 fn touches_default_scoped(model: &crate::dialect::Model, assoc: &crate::dialect::Association, app: &App) -> bool {
     use crate::dialect::Association;
     let scoped = |id: &ClassId| {
@@ -15331,7 +15342,8 @@ fn touches_default_scoped(model: &crate::dialect::Model, assoc: &crate::dialect:
     // that Relation, which applies the scope itself, when a default scope
     // applies (`batch_load`).
     let Some(thr) = through else {
-        return matches!(assoc, Association::BelongsTo { .. }) && scoped(target);
+        return matches!(assoc, Association::BelongsTo { .. })
+            && app.models.iter().any(|m| &m.name == target && crate::lower::default_scope::shows_in_one_row(m));
     };
     scoped(target) || {
         model.associations().any(|a| {

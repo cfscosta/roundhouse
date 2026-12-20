@@ -816,7 +816,13 @@ fn untyped_subexpressions_baseline() {
     // MEASURED 1662 on `ActiveRecord::Result.inserting` (1657): the inlined `insert_all` hands each given row, an
     // attribute Hash of mixed values, to its block and keeps the Hash the block answers (+5, in
     // active_record/connection.rb).
-    const CEILING: usize = 1662;
+    // MEASURED 1637 on a `default_scope` applied through its relation (1662): `apply_relation_scopes!` hands
+    // `copy_query_state_to` a Relation, which types that method's parameter and `take_query_scalars`', and reads the
+    // list of `Relation.unscoped_tables`, as `join_scope_sql` does `Relation.inline_sql`'s String, both unseeded here
+    // (-25 together, in active_record/relation.rb).
+    // MEASURED 1649 on `merge_through_scope` keeping the columns of each clause (1637): it reads both lists from its
+    // unseeded relation (+12, there too).
+    const CEILING: usize = 1649;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
