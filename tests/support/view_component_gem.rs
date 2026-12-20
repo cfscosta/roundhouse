@@ -79,6 +79,26 @@ pub const NATIVE_SCRIPT: &str = "ComponentReport.lines.each { |line| puts line }
 #[allow(dead_code)]
 pub const NATIVE_EXPECTED: &str = "<p class=\"greeting\">Hello, BLOG! (0 articles)</p>\n<div class=\"card card-warm\">\n  <h2>Title &lt;b&gt;</h2>\n  <ul><li>one</li><li>two</li></ul>\n  <div class=\"body\">\n  Body text\n</div>\n  <small>fine <print></small>\n</div>\n";
 
+/// A component collection whose items ask for their iteration. ViewComponent builds every item before it renders one, so
+/// each must keep its own `ActionView::PartialIteration`. Shared by the Ruby and the Spinel lane.
+#[allow(dead_code)]
+pub fn with_collection(overlay: emit_and_run::Overlay) -> emit_and_run::Overlay {
+    overlay
+        .write(
+            "app/components/item_component.rb",
+            "class ItemComponent < ViewComponent::Base\n  with_collection_parameter :item\n  def initialize(item:, item_iteration:)\n    @item = item\n    @item_iteration = item_iteration\n  end\n\n  def call\n    \"#{@item}#{@item_iteration.index}#{@item_iteration.first? ? 'F' : ''}#{@item_iteration.last? ? 'L' : ''} \"\n  end\nend\n",
+        )
+        .write(
+            "app/lib/collection_report.rb",
+            "class CollectionReport\n  def self.line\n    ItemComponent.with_collection([\"a\", \"b\", \"c\"]).render_in(ActionView::Base.new).to_s\n  end\nend\n",
+        )
+}
+
+#[allow(dead_code)]
+pub const COLLECTION_SCRIPT: &str = "puts CollectionReport.line.strip\n";
+#[allow(dead_code)]
+pub const COLLECTION_EXPECTED: &str = "a0F b1 c2L\n";
+
 fn gemfiles(fixture: &std::path::Path) -> (String, String) {
     let lock = std::fs::read_to_string(fixture.join("Gemfile.lock")).unwrap();
     let lock = lock

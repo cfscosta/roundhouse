@@ -1,4 +1,4 @@
-use super::view_component_gem::{app, KNOWN_GAPS, SCRIPT};
+use super::view_component_gem::{app, with_collection, COLLECTION_EXPECTED, COLLECTION_SCRIPT, KNOWN_GAPS, SCRIPT};
 
 #[test]
 fn a_component_renders_its_template_on_ruby() {
@@ -246,14 +246,9 @@ fn a_components_time_tag_is_lowered_to_the_builder() {
 #[test]
 fn a_component_collection_renders_each_item_with_its_iteration_on_ruby() {
     let Some(app) = app() else { return };
-    let run = app
-        .write(
-            "app/components/item_component.rb",
-            "class ItemComponent < ViewComponent::Base\n  with_collection_parameter :item\n  def initialize(item:, item_iteration:)\n    @item = item\n    @item_iteration = item_iteration\n  end\n\n  def call\n    \"#{@item}#{@item_iteration.index}#{@item_iteration.first? ? 'F' : ''}#{@item_iteration.last? ? 'L' : ''} \"\n  end\nend\n",
-        )
-        .run_ruby("puts ItemComponent.with_collection([\"a\", \"b\", \"c\"]).render_in(ActionView::Base.new)\n");
+    let run = with_collection(app).run_ruby(COLLECTION_SCRIPT);
     let unknown: Vec<_> = run.errors.iter().filter(|e| !KNOWN_GAPS.iter().any(|gap| e.contains(gap))).collect();
     assert!(unknown.is_empty(), "{unknown:#?}");
     assert!(run.program_succeeded(), "{}\n{}", run.stdout, run.stderr);
-    assert_eq!(run.stdout.trim(), "a0F b1 c2L");
+    assert_eq!(run.stdout, COLLECTION_EXPECTED);
 }
