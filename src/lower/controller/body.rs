@@ -579,6 +579,9 @@ fn flatten_respond_to_body(
 /// warning that drops it. A dropped arm answers the html branch to a
 /// request that asked for something else, with the strict gate green.
 fn flatten_negotiated(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_>) -> Expr {
+    if needs_registration_log(body) {
+        return flatten_registered(body, breadth, ctx);
+    }
     let recurse_outer = |e: &Expr| unwrap_respond_to_inner(e, true, breadth, ctx);
     match &*body.node {
         ExprNode::Seq { exprs } => {
@@ -677,6 +680,241 @@ fn flatten_negotiated(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_
             ),
         },
     }
+}
+
+/// True when an arm sits where the static flattening cannot see which
+/// arms a path registers: inside a block (`Model.transaction do`, a loop),
+/// a `rescue`, a modifier `if`, or an `if` beside direct arms.
+fn needs_registration_log(body: &Expr) -> bool {
+    fn stmt_needs(e: &Expr, beside_direct: bool) -> bool {
+        if is_arm_call(e) || !mentions_format_binding(e) {
+            return false;
+        }
+        match &*e.node {
+            ExprNode::If { cond, then_branch, else_branch } => {
+                beside_direct
+                    || mentions_format_binding(cond)
+                    || needs_registration_log(then_branch)
+                    || needs_registration_log(else_branch)
+            }
+            _ => true,
+        }
+    }
+    match &*body.node {
+        ExprNode::Seq { exprs } => {
+            let direct = exprs.iter().any(is_arm_call);
+            exprs.iter().any(|e| stmt_needs(e, direct))
+        }
+        _ => stmt_needs(body, false),
+    }
+}
+
+fn is_arm_call(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(recv), .. } if is_format_binding(recv))
+}
+
+const REGISTERED_ARMS: &str = "__rh_respond_arms";
+
+/// `respond_to` whose arms are registered from inside other code, as Rails
+/// registers them: the block runs to its end (a transaction commits, a
+/// rescue recovers), each `format.<x>` it reaches records its site in
+/// order, and only then is one arm chosen and run.
+///
+/// ```ruby
+/// __rh_respond_arms = []
+/// Model.transaction do
+///   __rh_respond_arms << 0   # format.html { … }
+///   __rh_respond_arms << 1   # format.json { … }
+/// end
+/// case negotiate_registered(__rh_respond_arms, ["html", "json"])
+/// when 0 then <html arm> when 1 then <json arm> else raise UnknownFormat
+/// ```
+///
+/// The site list, not a static order, because which arms register and in
+/// what order is only known when the block has run (`Collector#custom`
+/// keeps a mime's FIRST registration; `*/*` takes the first registered).
+fn flatten_registered(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_>) -> Expr {
+    let span = body.span;
+    let mut sites: Vec<NegotiatedArm> = Vec::new();
+    let mut logged = body.clone();
+    log_registrations(&mut logged, &mut sites, &mut Vec::new());
+    let logged = unwrap_respond_to_inner(&logged, true, breadth, ctx);
+    let var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(REGISTERED_ARMS) });
+    let int = |n: usize| Expr::new(span, ExprNode::Lit { value: Literal::Int { value: n as i64 } });
+    let str_lit = |s: &str| Expr::new(span, ExprNode::Lit { value: Literal::Str { value: s.to_string() } });
+    let init = Expr::new(
+        span,
+        ExprNode::Assign {
+            target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from(REGISTERED_ARMS) },
+            value: Expr::new(span, ExprNode::Array { elements: vec![], style: crate::expr::ArrayStyle::Brackets }),
+        },
+    );
+    let outcomes: Vec<ArmOutcome> = sites.iter().map(|a| lower_negotiated_arm(a, breadth, ctx)).collect();
+    let html_body = sites.iter().zip(&outcomes).find_map(|(a, o)| match o {
+        ArmOutcome::Body(b) if a.fmt == "html" => Some(b.clone()),
+        _ => None,
+    });
+    let table = Expr::new(
+        span,
+        ExprNode::Array {
+            elements: sites.iter().map(|a| str_lit(&a.fmt)).collect(),
+            style: crate::expr::ArrayStyle::Brackets,
+        },
+    );
+    let chosen = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: None,
+            method: Symbol::from("negotiate_registered"),
+            args: vec![var(), table],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    let chosen_var = Symbol::from("__rh_respond_arm");
+    let mut chain = raise_unknown_format(span);
+    for (i, (site, outcome)) in sites.iter().zip(outcomes).enumerate().rev() {
+        let arm_body = match outcome {
+            ArmOutcome::Body(b) => b,
+            ArmOutcome::Refused => continue,
+            ArmOutcome::FallsBackToHtml(reason) => match &html_body {
+                Some(h) => {
+                    report_dropped_format_arm(&site.fmt, site.span, reason);
+                    h.clone()
+                }
+                None => {
+                    report_unrunnable_arm(&site.fmt, site.span, reason);
+                    continue;
+                }
+            },
+        };
+        let cond = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: chosen_var.clone() })),
+                method: Symbol::from("=="),
+                args: vec![int(i)],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        chain = Expr::new(span, ExprNode::If { cond, then_branch: arm_body, else_branch: chain });
+    }
+    let pick = Expr::new(
+        span,
+        ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: chosen_var }, value: chosen },
+    );
+    Expr::new(span, ExprNode::Seq { exprs: vec![init, logged, pick, chain] })
+}
+
+/// Replaces every arm call under `e` with `__rh_respond_arms << <site>`,
+/// pushing the site. `block_locals` holds the names bound by the blocks
+/// around `e`: an arm body that reads one would run after its block has
+/// returned, where Ruby no longer binds it, so it is refused.
+fn log_registrations(e: &mut Expr, sites: &mut Vec<NegotiatedArm>, block_locals: &mut Vec<Symbol>) {
+    if is_arm_call(e) {
+        let span = e.span;
+        let mut push_site = |fmt: &str, body: Expr, sites: &mut Vec<NegotiatedArm>| -> Expr {
+            sites.push(NegotiatedArm { fmt: fmt.to_string(), body, span, dynamic: None });
+            let site = Expr::new(span, ExprNode::Lit { value: Literal::Int { value: (sites.len() - 1) as i64 } });
+            Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        span,
+                        ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(REGISTERED_ARMS) },
+                    )),
+                    method: Symbol::from("<<"),
+                    args: vec![site],
+                    block: None,
+                    parenthesized: false,
+                },
+            )
+        };
+        let reads_block_local = |body: &Expr| reads_any(body, block_locals);
+        let replacement = match classify_negotiated_stmt(e, false) {
+            NegotiatedStmt::Arm(fmt, body) if reads_block_local(&body) => {
+                report_unrunnable_arm(
+                    fmt.as_str(),
+                    span,
+                    "its block reads a local of the block it is registered in, which no longer \
+                     exists when the arm runs after the `respond_to` block",
+                );
+                Expr::new(span, ExprNode::Seq { exprs: vec![] })
+            }
+            NegotiatedStmt::Arm(fmt, body) => push_site(fmt.as_str(), body, sites),
+            NegotiatedStmt::Arms(fmts, body) => {
+                if reads_block_local(&body) {
+                    report_unrunnable_arm(
+                        "any",
+                        span,
+                        "its block reads a local of the block it is registered in, which no \
+                         longer exists when the arm runs after the `respond_to` block",
+                    );
+                    Expr::new(span, ExprNode::Seq { exprs: vec![] })
+                } else {
+                    let pushes = fmts.iter().map(|f| push_site(f.as_str(), body.clone(), sites)).collect();
+                    Expr::new(span, ExprNode::Seq { exprs: pushes })
+                }
+            }
+            NegotiatedStmt::Dynamic(..) => {
+                report_unrunnable_arm(
+                    "any",
+                    span,
+                    "a `format.any(*list)` arm registered inside other code; its formats are \
+                     only known when the request runs",
+                );
+                Expr::new(span, ExprNode::Seq { exprs: vec![] })
+            }
+            NegotiatedStmt::Refused | NegotiatedStmt::Other | NegotiatedStmt::Branches(_) => {
+                Expr::new(span, ExprNode::Seq { exprs: vec![] })
+            }
+        };
+        *e = replacement;
+        return;
+    }
+    if let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &mut *e.node {
+        let before = block_locals.len();
+        block_locals.extend(params.iter().cloned());
+        block_locals.extend(rest_param.iter().cloned());
+        block_locals.extend(block_param.iter().cloned());
+        block_locals.extend(extra_params.iter().map(|p| p.name.clone()));
+        collect_assigned(body, block_locals);
+        log_registrations(body, sites, block_locals);
+        block_locals.truncate(before);
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| log_registrations(c, sites, block_locals));
+}
+
+fn collect_assigned(e: &Expr, out: &mut Vec<Symbol>) {
+    if let ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+    | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } = &*e.node
+    {
+        out.push(name.clone());
+    }
+    e.node.for_each_child(&mut |c| collect_assigned(c, out));
+}
+
+fn reads_any(e: &Expr, names: &[Symbol]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    fn walk(e: &Expr, names: &[Symbol], found: &mut bool) {
+        if *found {
+            return;
+        }
+        if let ExprNode::Var { name, .. } = &*e.node {
+            if names.contains(name) {
+                *found = true;
+                return;
+            }
+        }
+        e.node.for_each_child(&mut |c| walk(c, names, found));
+    }
+    walk(e, names, &mut found);
+    found
 }
 
 /// What one statement of a negotiated `respond_to` block is.

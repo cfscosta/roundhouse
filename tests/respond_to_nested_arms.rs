@@ -1,0 +1,91 @@
+//! `respond_to` arms registered from inside other code: a transaction's
+//! block, a `rescue`, a loop, a modifier `if`, an `if` beside direct arms.
+//!
+//! Rails runs the `respond_to` block to its end, recording each
+//! `format.<x>` it reaches (a format's first registration wins), and only
+//! then negotiates and runs one arm. The lowering used to refuse every such
+//! arm, since the static flattening cannot tell which arms a path
+//! registers.
+//!
+//! The expected table is MEASURED: `tests/support/respond_to_nested/
+//! oracle.rb` runs the same probe controller under actionpack 8.1 against
+//! seven Accept headers and a pinned format, and `expected.json` is what it
+//! printed.
+
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
+#[path = "support/respond_to_nested.rs"]
+mod contract;
+
+use contract::{routes_for, EXPECTED};
+use roundhouse::project::BuildTarget;
+
+fn probes() -> emit_and_run::Overlay {
+    contract::overlay()
+}
+
+const REPLAY: &str = r##"
+require "json"
+require "stringio"
+expected = JSON.parse(DATA_EXPECTED)
+failures = []
+expected.each do |row|
+  env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => row["path"] }
+  env["HTTP_ACCEPT"] = row["accept"] unless row["accept"].nil?
+  out = StringIO.new
+  Main.run(env, StringIO.new(""), out)
+  head, body = out.string.split("\r\n\r\n", 2)
+  got = {
+    "status" => head[/^Status: (\d+)/, 1].to_i,
+    "content_type" => head[/^Content-Type: (.*?)\r?$/i, 1],
+    "body" => body.to_s,
+  }
+  want = { "status" => row["status"], "content_type" => row["content_type"], "body" => row["body"] }
+  # Header case and spacing are not behavior: `charset=UTF-8` vs `utf-8`.
+  norm = ->(h) { h.merge("content_type" => h["content_type"].to_s.downcase.delete(" ")) }
+  failures << "#{row["name"]} (Accept: #{row["accept"].inspect})\n  rails: #{want.inspect}\n  ours : #{got.inspect}" unless norm.(got) == norm.(want)
+end
+raise "#{failures.length} of #{expected.length} responses differ from Rails:\n" + failures.join("\n") unless failures.empty?
+puts "replayed #{expected.length} responses"
+"##;
+
+fn replay_script() -> String {
+    format!("DATA_EXPECTED = <<~'EXPECTED_JSON'\n{EXPECTED}\nEXPECTED_JSON\n{REPLAY}")
+}
+
+#[test]
+fn every_probe_answers_what_rails_answers_for_every_accept() {
+    let run = probes().run_ruby(&replay_script());
+    run.assert_passes();
+    assert!(run.stdout.contains("replayed 51 responses"), "stdout: {}", run.stdout);
+}
+
+#[test]
+fn the_spinel_tree_lowers_the_same_controller_without_errors() {
+    let (_emitted, errors) = probes().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "spinel tree reports errors:\n{}", errors.join("\n"));
+}
+
+#[test]
+fn an_arm_reading_its_blocks_own_local_is_an_error() {
+    let controller = r#"class ProbesController < ApplicationController
+  def probe
+    respond_to do |format|
+      [1].each do |i|
+        format.html { render html: "row #{i}" }
+      end
+    end
+  end
+end
+"#;
+    let (_emitted, errors) = emit_and_run::real_blog()
+        .edit("config/routes.rb", "  root \"articles#index\"\n", &routes_for(&["probe"]))
+        .write("app/controllers/probes_controller.rb", controller)
+        .emit(BuildTarget::Ruby);
+    assert!(
+        errors.iter().any(|e| e.contains("reads a local of the block it is registered in")),
+        "{}",
+        errors.join("\n")
+    );
+}

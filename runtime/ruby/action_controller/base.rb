@@ -786,6 +786,24 @@ module ActionController
       negotiate_in(order, false)
     end
 
+    # The site of the arm a `respond_to` runs when its arms registered from
+    # inside other code (a transaction, a rescue, a loop): `sites` in the
+    # order they registered, `formats[site]` each one's format. A format's
+    # first registration wins, as `Collector#custom` keeps it; -1 when no
+    # registered arm answers.
+    def negotiate_registered(sites, formats)
+      order = []
+      sites.each do |site|
+        fmt = formats[site]
+        order << fmt unless order.include?(fmt)
+      end
+      chosen = negotiate_format(order)
+      sites.each do |site|
+        return site if formats[site] == chosen
+      end
+      -1
+    end
+
     # The implicit render's selection (see `template` above). A separate
     # method rather than an optional argument: Spinel resolves calls by
     # arity and does not honour the default.
