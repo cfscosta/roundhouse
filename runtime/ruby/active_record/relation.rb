@@ -1604,6 +1604,7 @@ module ActiveRecord
       in_double = false
       in_line_comment = false
       in_block_comment = false
+      paren_depth = 0
       while i < n
         ch = frag[i].to_s
         nxt = (i + 1 < n) ? frag[i + 1].to_s : ""
@@ -1647,9 +1648,15 @@ module ActiveRecord
         elsif ch == "\""
           in_double = true
           i += 1
+        elsif ch == "("
+          paren_depth += 1
+          i += 1
+        elsif ch == ")"
+          paren_depth -= 1 if paren_depth > 0
+          i += 1
         else
           matched = false
-          if i > start
+          if i > start && paren_depth == 0
             markers.each do |marker|
               if frag[i, marker.length] == marker
                 raw_piece = frag[start, i - start].to_s

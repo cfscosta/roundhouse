@@ -1611,6 +1611,11 @@ fn build_methods(
         let stmt_selective = |p: &PreambleStmt| match p {
             PreambleStmt::Call { filter, .. } => selective(&filter.only, &filter.except),
             PreambleStmt::Block { only, except, .. } => selective(only, except),
+            PreambleStmt::PrependedAfter(inner) => match &**inner {
+                PreambleStmt::Call { filter, .. } => selective(&filter.only, &filter.except),
+                PreambleStmt::Block { only, except, .. } => selective(only, except),
+                _ => false,
+            },
             PreambleStmt::Lead { .. } => false,
         };
         let reads = reads
@@ -2801,7 +2806,7 @@ fn build_filter_preamble(
                     } else if matches!(f.kind, FilterKind::Around) {
                         wraps.entries.push(process_action::WrapEntry::Around(f));
                     } else if f.prepend {
-                        wraps.entries.insert(0, process_action::WrapEntry::After(PreambleStmt::Call { filter: f, halt_check: false }));
+                        prepends.push(PreambleStmt::PrependedAfter(Box::new(PreambleStmt::Call { filter: f, halt_check: false })));
                     } else {
                         wraps.entries.push(process_action::WrapEntry::After(PreambleStmt::Call { filter: f, halt_check: false }));
                     }
@@ -2836,7 +2841,7 @@ fn build_filter_preamble(
                     };
                     if is_after {
                         if is_prepend {
-                            wraps.entries.insert(0, process_action::WrapEntry::After(stmt));
+                            prepends.push(PreambleStmt::PrependedAfter(Box::new(stmt)));
                         } else {
                             wraps.entries.push(process_action::WrapEntry::After(stmt));
                         }
@@ -2867,7 +2872,7 @@ fn build_filter_preamble(
         check.target = Symbol::from("verify_same_origin_request");
         // A `skip_after_action :verify_same_origin_request` the app writes narrows it as it does any after callback.
         if let Some(check) = narrow(&check) {
-            wraps.after.insert(0, PreambleStmt::Call { filter: check, halt_check: false });
+            wraps.entries.insert(0, process_action::WrapEntry::After(PreambleStmt::Call { filter: check, halt_check: false }));
         }
     }
     (preamble, wraps)
