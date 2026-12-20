@@ -1030,13 +1030,21 @@ fn reads_any(e: &Expr, names: &[Symbol]) -> bool {
                 return;
             }
         }
-        if matches!(&*e.node, ExprNode::Lambda { .. }) {
+        if let ExprNode::Lambda { params, extra_params, body, .. } = &*e.node {
+            // A default reads the bindings declared before it, not the ones after (`|x = i, i = 0|`).
+            let mut bound: Vec<Symbol> = params.clone();
+            for p in extra_params {
+                if let Some(default) = &p.default {
+                    let visible: Vec<Symbol> = names.iter().filter(|n| !bound.contains(n)).cloned().collect();
+                    walk(default, &visible, found);
+                }
+                bound.push(p.name.clone());
+            }
             let own = lambda_bindings(e);
             let outer: Vec<Symbol> = names.iter().filter(|n| !own.contains(n)).cloned().collect();
-            if outer.is_empty() {
-                return;
+            if !outer.is_empty() {
+                walk(body, &outer, found);
             }
-            e.node.for_each_child(&mut |c| walk(c, &outer, found));
             return;
         }
         e.node.for_each_child(&mut |c| walk(c, names, found));

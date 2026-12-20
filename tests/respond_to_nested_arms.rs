@@ -157,3 +157,20 @@ end
     let src = std::fs::read_to_string(emitted.join("app/controllers/probes_controller.rb")).expect("controller");
     assert!(src.contains(r#"registered_site(__rh_respond_arms, ["html", "html", "json"], "html")"#), "{src}");
 }
+
+/// A block parameter's default reads the iterator's `i` before a later parameter of the same name shadows it.
+#[test]
+fn an_arm_whose_block_default_reads_the_iterators_local_is_an_error() {
+    let controller = r#"class ProbesController < ApplicationController
+  def probe
+    respond_to do |format|
+      [7].each do |i|
+        format.html { render html: [[]].map { |x = i, i = 0| x.to_s }.join }
+      end
+    end
+  end
+end
+"#;
+    let (_, errors) = probe_errors(controller, BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("reads a local of the block it is registered in")), "{}", errors.join("\n"));
+}

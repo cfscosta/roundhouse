@@ -1324,12 +1324,47 @@ pub fn nested_attribute_associations(app: &crate::App) -> crate::det::HashMap<(S
             }
         }
     }
-    // A module's writer, keyed by the module: no model's lookup names it, but a reader that asks whether any class
-    // accepts nested attributes under a name sees it (ingest does not splice a plain module's methods in).
-    for module in app.library_classes.iter().filter(|c| c.is_module) {
-        for method in &module.methods {
-            if let Some(assoc) = method.name.as_str().strip_suffix("_attributes=") {
-                out.entry((module.name.0.as_str().to_string(), assoc.to_string())).or_insert(false);
+    // A writer a plain module the model includes defines (ingest splices a concern's `included do`, not a module's
+    // methods): Rails' `nested_attributes_association?` answers by `respond_to?`, so the module's writer counts.
+    let modules: crate::det::HashMap<&str, &crate::dialect::LibraryClass> =
+        app.library_classes.iter().filter(|c| c.is_module).map(|c| (c.name.0.as_str(), c)).collect();
+    let models: crate::det::HashMap<&str, &crate::dialect::Model> = app.models.iter().map(|m| (m.name.0.as_str(), m)).collect();
+    let included = |model: &crate::dialect::Model| -> Vec<String> {
+        model.body.iter().filter_map(|item| match item {
+            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
+                crate::expr::ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "include" => Some(args.iter().filter_map(|a| match &*a.node {
+                    crate::expr::ExprNode::Const { path } => Some(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::")),
+                    _ => None,
+                }).collect::<Vec<_>>()),
+                _ => None,
+            },
+            _ => None,
+        }).flatten().collect()
+    };
+    for model in &app.models {
+        let mut writers: crate::det::HashSet<String> = Default::default();
+        let mut queue: Vec<String> = Vec::new();
+        let mut lineage = Some(model);
+        let mut seen_models = crate::det::HashSet::default();
+        while let Some(m) = lineage {
+            if !seen_models.insert(m.name.0.as_str()) { break; }
+            queue.extend(included(m));
+            lineage = m.parent.as_ref().and_then(|p| models.get(p.0.as_str()).copied());
+        }
+        let mut seen = crate::det::HashSet::default();
+        while let Some(name) = queue.pop() {
+            if !seen.insert(name.clone()) { continue; }
+            let Some(module) = modules.get(name.as_str()) else { continue };
+            writers.extend(module.methods.iter().filter_map(|m| m.name.as_str().strip_suffix("_attributes=").map(str::to_string)));
+            queue.extend(module.includes.iter().map(|i| i.0.as_str().to_string()));
+        }
+        for association in model.associations() {
+            let (name, collection) = match association {
+                Association::HasMany { name, .. } | Association::HasAndBelongsToMany { name, .. } => (name, true),
+                Association::HasOne { name, .. } | Association::BelongsTo { name, .. } => (name, false),
+            };
+            if writers.contains(name.as_str()) {
+                out.entry((model.name.0.as_str().to_string(), name.as_str().to_string())).or_insert(collection);
             }
         }
     }

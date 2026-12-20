@@ -68,6 +68,40 @@ puts "unread passed"
     assert!(run.stdout.contains("unread passed"), "{}", run.stdout);
 }
 
+/// A writer from a plain module the model includes makes the association a nested-attributes one, as Rails'
+/// `respond_to?` sees it; the same writer in a module the model does not include changes nothing.
+#[test]
+fn a_nested_writer_from_an_included_module_reads_the_association() {
+    let view = "<% comment = article.comments.first %><%= form_with(model: comment, url: \"/x\") do |form| %><%= form.fields_for :article do |a| %><%= a.text_field :title %><% end %><% end %>\n";
+    let script = |want: &str| {
+        format!(
+            r##"a = Article.create!(title: "T", body: "A body long enough for validation.")
+c = Comment.create!(article_id: a.id, commenter: "C", body: "C")
+io = +""
+Views::Articles.form_into(io, Article.find(a.id), nil, nil)
+got = io.scan(/<input type="(?:text|hidden)" [^>]*(?:title|article_attributes)[^>]*>/)
+want = {want}
+raise "fields: #{{got.inspect}}" unless got == want
+puts "module writer passed"
+"##
+        )
+    };
+    let writer = "module ArticleWriter\n  def article_attributes=(attributes)\n    attributes\n  end\nend\n";
+    let included = super::emit_and_run::real_blog()
+        .write("app/models/article_writer.rb", writer)
+        .edit("app/models/comment.rb", "  belongs_to :article\n", "  include ArticleWriter\n  belongs_to :article\n")
+        .write("app/views/articles/_form.html.erb", view)
+        .run_ruby(&script(r##"['<input type="text" value="T" name="comment[article_attributes][title]" id="comment_article_attributes_title" />', %(<input type="hidden" value="#{a.id}" name="comment[article_attributes][id]" id="comment_article_attributes_id" />)]"##));
+    included.assert_passes();
+    assert!(included.stdout.contains("module writer passed"), "{}", included.stdout);
+    let unrelated = super::emit_and_run::real_blog()
+        .write("app/models/article_writer.rb", writer)
+        .write("app/views/articles/_form.html.erb", view)
+        .run_ruby(&script(r#"['<input type="text" name="comment[article][title]" id="comment_article_title" />']"#));
+    unrelated.assert_passes();
+    assert!(unrelated.stdout.contains("module writer passed"), "{}", unrelated.stdout);
+}
+
 /// Under a builder that holds nil, a nested `fields_for` holds nil too: Rails asks nil whether it accepts nested
 /// attributes.
 #[test]
