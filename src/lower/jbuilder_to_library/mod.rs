@@ -816,6 +816,7 @@ enum JbStmt<'a> {
         key: Symbol,
         collection: &'a Expr,
         item_var: Symbol,
+        rest_var: Option<Symbol>,
         body: &'a Expr,
     },
     /// `json.array! col do |x| … end` — the same array as the whole
@@ -823,6 +824,7 @@ enum JbStmt<'a> {
     ArrayBlock {
         collection: &'a Expr,
         item_var: Symbol,
+        rest_var: Option<Symbol>,
         body: &'a Expr,
     },
     /// `json.array! col, :a, :b` — the same array, each element the
@@ -1053,8 +1055,8 @@ fn emit_object_filled(raw_stmts: &[&Expr], ctx: &Ctx) -> (Vec<Expr>, bool) {
                 let locals = locals.iter().map(|(k, v)| (k.clone(), (*v).clone())).collect();
                 Some(emit_partial_call(partial_path, locals, ctx))
             }
-            JbStmt::ArrayBlock { collection, item_var, body } => {
-                Some(emit_array_block(collection, item_var, body, ctx))
+            JbStmt::ArrayBlock { collection, item_var, rest_var, body } => {
+                Some(emit_array_block(collection, item_var, rest_var.as_ref(), body, ctx))
             }
             JbStmt::ArrayExtract { collection, attrs } => Some(emit_array_extract(collection, attrs, ctx)),
             JbStmt::PartialRecord { arg, as_name, locals, evals } => {
@@ -1454,7 +1456,9 @@ fn array_value_appends(stmt: &Expr, ctx: &Ctx) -> Vec<Expr> {
         JbStmt::ArrayPartial { collection, partial_path, item_var } => {
             nil_collection_guard(collection, ctx, |read| emit_array_partial(&read, &partial_path, &item_var, ctx))
         }
-        JbStmt::ArrayBlock { collection, item_var, body } => emit_array_block(collection, &item_var, body, ctx),
+        JbStmt::ArrayBlock { collection, item_var, rest_var, body } => {
+            emit_array_block(collection, &item_var, rest_var.as_ref(), body, ctx)
+        }
         JbStmt::ArrayExtract { collection, attrs } => emit_array_extract(collection, &attrs, ctx),
         _ => Vec::new(),
     }
@@ -1689,13 +1693,13 @@ fn emit_pairs(
                     }
                 };
             }
-            JbStmt::PairBlock { key, collection, item_var, body } => {
+            JbStmt::PairBlock { key, collection, item_var, rest_var, body } => {
                 push_separator(out, ctx, sep);
                 out.push(io_append_lit(
                     &ctx.accumulator,
                     &format!("\"{}\":", key.as_str()),
                 ));
-                out.extend(emit_array_block(collection, item_var, body, ctx));
+                out.extend(emit_array_block(collection, item_var, rest_var.as_ref(), body, ctx));
                 sep = Sep::After;
             }
             // `json.partial!` next to pairs, or under a condition: the
@@ -3108,8 +3112,8 @@ fn classify<'a>(stmt: &'a Expr) -> JbStmt<'a> {
             // element. Only with no options: Jbuilder renders a
             // `partial:` before it looks at a block.
             if args.len() == 1 {
-                if let Some((item_var, body)) = item_block(block) {
-                    return JbStmt::ArrayBlock { collection, item_var, body };
+                if let Some((item_var, rest_var, body)) = item_block(block) {
+                    return JbStmt::ArrayBlock { collection, item_var, rest_var, body };
                 }
             }
             // `json.array! col, :a, :b` — no options, attribute names:
@@ -3421,13 +3425,14 @@ fn classify_key<'a>(key: &str, args: &'a [Expr], block: &'a Option<Expr>) -> JbS
                 .and_then(extract_hash)
                 .is_some_and(|opts| hash_has_key(opts, "partial") && hash_has_key(opts, "as")) =>
         {
-            let Some((item_var, body)) = item_block(block) else {
+            let Some((item_var, rest_var, body)) = item_block(block) else {
                 return JbStmt::Unknown;
             };
             JbStmt::PairBlock {
                 key: Symbol::from(key),
                 collection: &args[0],
                 item_var,
+                rest_var,
                 body,
             }
         }
@@ -3495,11 +3500,12 @@ fn block_names_a_parameter(block: &Option<Expr>) -> bool {
         if !params.is_empty() || rest_param.is_some() || !extra_params.is_empty() || block_param.is_some())
 }
 
-/// The element variable and body of a one-parameter block,
-/// `do |x| … end` / `{ |x| … }`. Anything else is not the shape.
-fn item_block(block: &Option<Expr>) -> Option<(Symbol, &Expr)> {
+/// The element variable, the rest beside it and the body of a
+/// one-parameter block, `do |x| … end` / `{ |x, *| … }`. Anything else is
+/// not the shape.
+fn item_block(block: &Option<Expr>) -> Option<(Symbol, Option<Symbol>, &Expr)> {
     let block = block.as_ref()?;
-    let ExprNode::Lambda { extra_params, params, rest_param: None, body, .. } = &*block.node else {
+    let ExprNode::Lambda { extra_params, params, rest_param, body, .. } = &*block.node else {
         return None;
     };
     if !extra_params.is_empty() {
@@ -3508,7 +3514,7 @@ fn item_block(block: &Option<Expr>) -> Option<(Symbol, &Expr)> {
     let [item_var] = params.as_slice() else {
         return None;
     };
-    Some((item_var.clone(), body))
+    Some((item_var.clone(), rest_param.clone(), body))
 }
 
 /// `json` parsed as a bare method call: `Send { recv: None, method:
@@ -3599,7 +3605,7 @@ fn emit_array_extract(collection: &Expr, attrs: &[Symbol], ctx: &Ctx) -> Vec<Exp
     inner.arg_name = item.as_str().to_string();
     inner.arg_columns = ctx.model_columns.get(&model).cloned().unwrap_or_default();
     inner.arg_model = Some(model);
-    emit_array_block(collection, &item, &body, &inner)
+    emit_array_block(collection, &item, None, &body, &inner)
 }
 
 /// The records `value` reads when it is an association reader on a
@@ -3664,7 +3670,7 @@ fn record_value_or_refusal(value: Expr, record: Option<&RecordValue>, span: Span
         RecordValue::Many(model) => {
             let item = Symbol::from("__item");
             return match extract(&item, model) {
-                Ok((stmt, inner)) => emit_array_block(&value, &item, &stmt, &inner),
+                Ok((stmt, inner)) => emit_array_block(&value, &item, None, &stmt, &inner),
                 Err(why) => refuse(why),
             };
         }
@@ -4038,7 +4044,13 @@ fn emit_array_partial(
 /// accumulator around it. The collection is bound once to a `__col<n>`
 /// local, so an expression (`@widget.parts`) is not evaluated twice by
 /// the nil check and the `map`.
-fn emit_array_block(collection: &Expr, item_var: &Symbol, body: &Expr, ctx: &Ctx) -> Vec<Expr> {
+fn emit_array_block(
+    collection: &Expr,
+    item_var: &Symbol,
+    rest_var: Option<&Symbol>,
+    body: &Expr,
+    ctx: &Ctx,
+) -> Vec<Expr> {
     let stmts = flatten_cache_blocks(stmts_of(body));
     let single_partial = match stmts.as_slice() {
         [only] => match classify(only) {
@@ -4085,7 +4097,7 @@ fn emit_array_block(collection: &Expr, item_var: &Symbol, body: &Expr, ctx: &Ctx
     let block = Expr::new(
         Span::synthetic(),
         ExprNode::Lambda { extra_params: Vec::new(),
-            rest_param: None,
+            rest_param: rest_var.cloned(),
             params: vec![item_var.clone()],
             block_param: None,
             block_locals: Vec::new(),
