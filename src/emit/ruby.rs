@@ -1983,6 +1983,16 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                     .unwrap_or(anchor.as_str());
                 writeln!(preamble, "require_relative \"../fixtures/{stem}\"").unwrap();
             }
+            if cruby
+                && let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name)
+                && !tm.file_requires.is_empty()
+            {
+                let depth = emitted.path.parent().map(|p| p.components().count()).unwrap_or(0);
+                let prefix = "../".repeat(depth);
+                for req in &tm.file_requires {
+                    writeln!(preamble, "require_relative \"{prefix}{req}\"").unwrap();
+                }
+            }
             emitted.content = format!("{preamble}{}", emitted.content);
             // A base with no tests of its own is loaded by its subclasses'
             // files; a driver there would report on it once per require.

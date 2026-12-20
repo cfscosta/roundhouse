@@ -6521,6 +6521,13 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
+    // tests (`require Rails.root.join("db/migrate/...")`) can load and
+    // execute them against `ActiveRecord::Migration` at runtime.
+    let migrate_dir = fixture.join("db/migrate");
+    if migrate_dir.is_dir() {
+        walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
+    }
     // `CableSolid`: config/cable.yml's solid_cable, over the sqlite3 gem
     // the CRuby Db shim loads. JRuby has no sqlite3 gem, so its tree
     // keeps the façade and broadcasts stay in each process there.
