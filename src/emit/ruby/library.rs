@@ -15359,6 +15359,13 @@ fn direct_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialect::As
         // may be an app model all the same.
         Association::BelongsTo { target, foreign_key, scope: None, polymorphic: false, .. } => {
             let target_model = app.models.iter().find(|m| &m.name == target)?;
+            // The batch loads and seats by `id`. One that finds by another
+            // column (`primary_key: :code`, or a target whose own key is not
+            // `id`) keeps its lazy reader.
+            let key = crate::lower::scope_chain::association_primary_key(&app.models, target, assoc.declared_primary_key());
+            if key.as_str() != "id" {
+                return None;
+            }
             // A uuid / string key is a quoted literal in `IN (...)`;
             // the integer helper would `to_i` it to its leading
             // digits and find nothing (cf. #310 for `Relation#ids`).
@@ -15753,7 +15760,8 @@ fn preload_methods_source(model: &crate::dialect::Model, app: &App) -> String {
             // from `by_id.values` (Spinel can't add a separately built one).
             PreloadKind::BelongsTo { fk, target, table, key_list, default_scoped } => {
                 let load = if *default_scoped {
-                    format!("ActiveRecord::Relation.new({target}).where({{id: ids}}).to_a")
+                    // Not what a `scoping { … }` around it narrows to: Rails' preloader reads no current scope.
+                    format!("ActiveRecord::Relation.new({target}).drop_inherited_scope!.where({{id: ids}}).to_a")
                 } else {
                     format!(
                         "{target}._hydrate_all(\"SELECT \" + {target}._columns_sql + \" FROM {table} WHERE {table}.id IN (\" + Db.{key_list}(ids) + \")\")"
