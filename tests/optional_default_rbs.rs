@@ -35,3 +35,11 @@ fn a_type_taken_from_its_literal_default_alone_is_left_untyped() {
     assert!(rbs.contains("?size: untyped") || rbs.contains("?untyped size"), "{rbs}");
     assert!(!rbs.contains("String size") && !rbs.contains("size: String"), "{rbs}");
 }
+
+/// A method answering such a parameter answers whatever the caller passed, so its return is untyped too.
+#[test]
+fn a_method_answering_a_default_typed_parameter_returns_untyped() {
+    let rbs = rbs("class Renderer\n  def self.echo(size: \"md\")\n    size\n  end\nend\n");
+    assert!(rbs.contains("-> untyped"), "{rbs}");
+    assert!(!rbs.contains("-> String"), "{rbs}");
+}

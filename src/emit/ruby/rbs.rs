@@ -409,8 +409,13 @@ fn answers_an_untyped_parameter(m: &MethodDef) -> bool {
             .map(|p| (*p.ty).clone()),
             _ => None,
         };
-        // A nil-only parameter is written `untyped` too (`render_typed_params`).
-        declared.is_none_or(|t| matches!(t, Ty::Untyped | Ty::Var { .. } | Ty::Nil))
+        // A nil-only parameter is written `untyped` too (`render_typed_params`), and so is one typed only from its
+        // literal default (`with_defaults_covered`).
+        let literal_default_alone = param.default.as_ref().is_some_and(|e| {
+            matches!(&*e.node, ExprNode::Lit { value } if !matches!(value, crate::expr::Literal::Nil))
+                && declared.as_ref().is_some_and(|t| e.ty.as_ref() == Some(t))
+        });
+        literal_default_alone || declared.is_none_or(|t| matches!(t, Ty::Untyped | Ty::Var { .. } | Ty::Nil))
     };
     some_exit_answers(&m.body, &|e| matches!(&*e.node, ExprNode::Var { name, .. } if untyped_param(name)))
 }
