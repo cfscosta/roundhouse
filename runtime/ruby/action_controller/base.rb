@@ -802,14 +802,9 @@ module ActionController
 
     # The first site in `sites` registered for `format`, or -1.
     def registered_site(sites, formats, format)
-      # Not a `return` from inside `each`: Swift emits the block as a closure whose result is Void.
-      found = -1
-      i = 0
-      while i < sites.length && found < 0
-        found = sites[i] if formats[sites[i]] == format
-        i += 1
-      end
-      found
+      # Not a `return` from inside `each` (a Void closure in Swift) nor a `while` (a loop helper Elixir drops here).
+      found = sites.find { |site| formats[site] == format }
+      found.nil? ? -1 : found
     end
 
     # The implicit render's selection (see `template` above). A separate
