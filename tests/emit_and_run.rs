@@ -5984,6 +5984,17 @@ fn a_struct_key_reader_answering_its_parameter_is_left_untyped_in_the_sidecar() 
     assert!(to.contains("def self.dry_struct_keys: (untyped attributes) -> untyped"), "{rbs}");
 }
 
+/// dry-schema's `json_date(value)` answers its parameter where it is no String or fails to parse, and `params_date`
+/// answers `json_date(value)`. Typed `Date?`, their seeds handed a String back as a Date on Spinel.
+#[test]
+fn a_date_coercion_answering_its_parameter_is_left_untyped_in_the_sidecar() {
+    let (emitted, errors) = dry_validation::overlay().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let rbs = std::fs::read_to_string(emitted.join("app/models/dry/schema/lowered.rbs")).unwrap();
+    assert!(rbs.contains("def self.json_date: (untyped value) -> untyped"), "{rbs}");
+    assert!(rbs.contains("def self.params_date: (untyped value) -> untyped"), "{rbs}");
+}
+
 /// What dry-monads lowering leaves as it was, ledgered: a monad it does
 /// not model that the app builds (`Some(1)`), a called form it does not
 /// read, and a do-notation method that takes a block (called with one,

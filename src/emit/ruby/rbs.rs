@@ -26,6 +26,8 @@ thread_local! {
     static WRITTEN: RefCell<Option<crate::rbs::Spellings>> = const { RefCell::new(None) };
     /// The ivars the class being rendered assigns anywhere in its own body.
     static ASSIGNED_IVARS: RefCell<Option<[std::collections::BTreeSet<String>; 2]>> = const { RefCell::new(None) };
+    /// The class's methods whose return is widened to `untyped` (`widened_returns`).
+    static WIDENED_RETURNS: RefCell<Option<std::collections::BTreeSet<(bool, String)>>> = const { RefCell::new(None) };
 }
 
 /// The ivars the class assigns, `[instance side, class side]`: a class-body `@x = …` sets the class object's.
@@ -210,6 +212,7 @@ fn render_class(
     }
 
     let previous = ASSIGNED_IVARS.with(|a| a.replace(Some(assigned_ivars(lc))));
+    let previous_widened = WIDENED_RETURNS.with(|w| w.replace(Some(widened_returns(lc))));
     for (index, m) in lc.methods.iter().enumerate() {
         if lc.data_define().is_some() && lc.methods[index + 1..].iter().any(|later| later.name == m.name && later.receiver == m.receiver) { continue; }
         let line = render_method(m, &segments);
@@ -217,6 +220,7 @@ fn render_class(
         writeln!(s, "{body_pad}{visibility}{line}").unwrap();
     }
     ASSIGNED_IVARS.with(|a| a.replace(previous));
+    WIDENED_RETURNS.with(|w| w.replace(previous_widened));
 
     for i in (0..depth).rev() {
         writeln!(s, "{}end", "  ".repeat(i)).unwrap();
@@ -323,18 +327,109 @@ fn plain_writer(m: &MethodDef) -> bool {
 /// A body answering an ivar typed only `nil`: the class itself never assigns it, and a subclass that does
 /// (`Dry::Monads::Result#dry_monads_value` reads the `@value` `Success` sets) would be answered nil by the seed.
 fn reads_unassigned_ivar(m: &MethodDef, ret: &Ty) -> bool {
+    let widened = WIDENED_RETURNS.with(|w| {
+        w.borrow().as_ref().is_some_and(|set| set.contains(&(m.receiver == MethodReceiver::Class, m.name.as_str().to_string())))
+    });
+    if widened && !matches!(ret, Ty::Untyped) {
+        return true;
+    }
     if !matches!(ret, Ty::Nil) {
         return false;
     }
     match &*accessor_body(&m.body).node {
-        // A parameter answered as it came: nil only because no caller analysis saw passed a value
-        // (dry-struct's `To.dry_struct_keys(attributes)`), and its seed answered nil for every Hash.
-        ExprNode::Var { name, .. } => m.params.iter().any(|p| p.name == *name),
         ExprNode::Ivar { name } => ASSIGNED_IVARS.with(|a| a.borrow().as_ref().is_some_and(|sides| {
             !sides[(m.receiver == MethodReceiver::Class) as usize].contains(name.as_str())
         })),
         _ => false,
     }
+}
+
+/// Whether some exit of `body` answers an expression `hit` accepts: the tail, a `return`, a branch or a rescue's value.
+fn some_exit_answers(body: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
+    fn tail_answers(e: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
+        match &*e.node {
+            ExprNode::Seq { exprs } => exprs.last().is_some_and(|x| tail_answers(x, hit)),
+            ExprNode::If { then_branch, else_branch, .. } => tail_answers(then_branch, hit) || tail_answers(else_branch, hit),
+            ExprNode::Case { arms, .. } => arms.iter().any(|a| tail_answers(&a.body, hit)),
+            ExprNode::BeginRescue { body, rescues, else_branch, .. } => {
+                (else_branch.is_none() && tail_answers(body, hit))
+                    || else_branch.as_ref().is_some_and(|x| tail_answers(x, hit))
+                    || rescues.iter().any(|r| tail_answers(&r.body, hit))
+            }
+            ExprNode::Return { value } => tail_answers(value, hit),
+            _ => hit(e),
+        }
+    }
+    fn returns_answer(e: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
+        if let ExprNode::Return { value } = &*e.node
+            && tail_answers(value, hit)
+        {
+            return true;
+        }
+        // Not into a block: its `return`/`next` answers the block, a lambda's its own call.
+        if matches!(&*e.node, ExprNode::Lambda { .. }) {
+            return false;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found = found || returns_answer(c, hit));
+        found
+    }
+    tail_answers(body, hit) || returns_answer(body, hit)
+}
+
+/// Some exit answers an untyped parameter as it came. Its return is then whatever a caller passes, which no
+/// narrower declaration covers (dry-struct's `To.dry_struct_keys(attributes)` typed nil, dry-schema's
+/// `json_date(value)` typed `Date?`).
+fn answers_an_untyped_parameter(m: &MethodDef) -> bool {
+    let untyped_param = |name: &crate::ident::Symbol| {
+        let declared = match &m.signature {
+            Some(Ty::Fn(fn_ty)) => fn_ty.params.iter().find(|p| p.name == *name).map(|p| (*p.ty).clone()),
+            _ => None,
+        };
+        m.params.iter().any(|p| p.name == *name)
+            && declared.is_none_or(|t| matches!(t, Ty::Untyped | Ty::Var { .. }))
+    };
+    some_exit_answers(&m.body, &|e| matches!(&*e.node, ExprNode::Var { name, .. } if untyped_param(name)))
+}
+
+/// The class's methods whose return is a caller's untyped value, `(class side?, name)`: those answering an untyped
+/// parameter, and those answering a call to one on the same receiver (`params_date(value) = json_date(value)`).
+fn widened_returns(lc: &LibraryClass) -> std::collections::BTreeSet<(bool, String)> {
+    let side = |m: &MethodDef| m.receiver == MethodReceiver::Class;
+    let mut out: std::collections::BTreeSet<(bool, String)> = lc
+        .methods
+        .iter()
+        .filter(|m| answers_an_untyped_parameter(m))
+        .map(|m| (side(m), m.name.as_str().to_string()))
+        .collect();
+    loop {
+        let mut grew = false;
+        for m in &lc.methods {
+            let key = (side(m), m.name.as_str().to_string());
+            if out.contains(&key) {
+                continue;
+            }
+            let calls_widened = |e: &Expr| match &*e.node {
+                ExprNode::Send { recv, method, .. } => {
+                    let own = recv.as_ref().is_none_or(|r| match &*r.node {
+                        ExprNode::SelfRef => true,
+                        ExprNode::Const { path } => side(m) && path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::") == lc.name.0.as_str(),
+                        _ => false,
+                    });
+                    own && out.contains(&(side(m), method.as_str().to_string()))
+                }
+                _ => false,
+            };
+            if some_exit_answers(&m.body, &calls_widened) {
+                out.insert(key);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    out
 }
 
 fn render_attr_reader(m: &MethodDef, enclosing: &[&str]) -> String {
