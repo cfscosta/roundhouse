@@ -25,10 +25,11 @@ thread_local! {
     /// class names. `type_name` keeps an author's spelling.
     static WRITTEN: RefCell<Option<crate::rbs::Spellings>> = const { RefCell::new(None) };
     /// The ivars the class being rendered assigns anywhere in its own body.
-    static ASSIGNED_IVARS: RefCell<Option<std::collections::BTreeSet<String>>> = const { RefCell::new(None) };
+    static ASSIGNED_IVARS: RefCell<Option<[std::collections::BTreeSet<String>; 2]>> = const { RefCell::new(None) };
 }
 
-fn assigned_ivars(lc: &LibraryClass) -> std::collections::BTreeSet<String> {
+/// The ivars the class assigns, `[instance side, class side]`: a class-body `@x = …` sets the class object's.
+fn assigned_ivars(lc: &LibraryClass) -> [std::collections::BTreeSet<String>; 2] {
     fn walk(e: &Expr, out: &mut std::collections::BTreeSet<String>) {
         match &*e.node {
             ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, .. }
@@ -46,12 +47,18 @@ fn assigned_ivars(lc: &LibraryClass) -> std::collections::BTreeSet<String> {
         }
         e.node.for_each_child(&mut |c| walk(c, out));
     }
-    let mut out = std::collections::BTreeSet::new();
+    let mut out = [std::collections::BTreeSet::new(), std::collections::BTreeSet::new()];
     for m in &lc.methods {
-        walk(&m.body, &mut out);
+        let side = &mut out[(m.receiver == MethodReceiver::Class) as usize];
+        walk(&m.body, side);
+        for p in &m.params {
+            if let Some(default) = &p.default {
+                walk(default, side);
+            }
+        }
     }
     for init in &lc.class_ivar_initializers {
-        walk(init, &mut out);
+        walk(init, &mut out[1]);
     }
     out
 }
@@ -318,7 +325,9 @@ fn plain_writer(m: &MethodDef) -> bool {
 fn reads_unassigned_ivar(m: &MethodDef, ret: &Ty) -> bool {
     let ExprNode::Ivar { name } = &*accessor_body(&m.body).node else { return false };
     matches!(ret, Ty::Nil)
-        && ASSIGNED_IVARS.with(|a| a.borrow().as_ref().is_some_and(|set| !set.contains(name.as_str())))
+        && ASSIGNED_IVARS.with(|a| a.borrow().as_ref().is_some_and(|sides| {
+            !sides[(m.receiver == MethodReceiver::Class) as usize].contains(name.as_str())
+        }))
 }
 
 fn render_attr_reader(m: &MethodDef, enclosing: &[&str]) -> String {
