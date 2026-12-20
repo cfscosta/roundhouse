@@ -181,6 +181,7 @@ pub(super) fn synthesize_process_action(
     if emit_entry_guards && reads_action_name {
         stmts.push(assign_action_name_stmt(param));
     }
+    let fsel = if !emit_entry_guards && reads_action_name { Selector::ActionName } else { Selector::Param(param) };
 
     // A route naming an action this controller does not define (no
     // method here or on an ancestor, no template) is Rails'
@@ -206,7 +207,7 @@ pub(super) fn synthesize_process_action(
                 continue;
             }
             PreambleStmt::Call { filter, halt_check } => {
-                (filter_dispatch_stmt(filter, param), *halt_check)
+                (filter_dispatch_stmt(filter, fsel), *halt_check)
             }
             PreambleStmt::Block {
                 body,
@@ -225,7 +226,7 @@ pub(super) fn synthesize_process_action(
                     unless_cond,
                     if_cond_expr,
                     unless_cond_expr,
-                    param,
+                    fsel,
                 ) {
                     Some(cond) => syn(ExprNode::If {
                         cond,
@@ -254,7 +255,7 @@ pub(super) fn synthesize_process_action(
         let mut dispatch = case_dispatch(publics, inherited, deferred_tails, param);
         for f in wraps.around.iter().rev() {
             let wrapped = around_call(f, dispatch.clone());
-            dispatch = match filter_cond(f, param) {
+            dispatch = match filter_cond(f, fsel) {
                 Some(cond) => syn(ExprNode::If { cond, then_branch: wrapped, else_branch: dispatch }),
                 None => wrapped,
             };
@@ -264,7 +265,7 @@ pub(super) fn synthesize_process_action(
         // returned above; an action that raised is in the rescue).
         for a in wraps.after.iter().rev() {
             stmts.push(match a {
-                PreambleStmt::Call { filter, .. } => filter_dispatch_stmt(filter, param),
+                PreambleStmt::Call { filter, .. } => filter_dispatch_stmt(filter, fsel),
                 PreambleStmt::Block {
                     body,
                     only,
@@ -281,7 +282,7 @@ pub(super) fn synthesize_process_action(
                     unless_cond,
                     if_cond_expr,
                     unless_cond_expr,
-                    param,
+                    fsel,
                 ) {
                     Some(cond) => syn(ExprNode::If {
                         cond,
@@ -304,7 +305,7 @@ pub(super) fn synthesize_process_action(
     for (at, f) in prepended_arounds.into_iter().rev() {
         let inner = halts_as_branches(stmts.split_off(at));
         let wrapped = around_call(f, inner.clone());
-        stmts.push(match filter_cond(f, param) {
+        stmts.push(match filter_cond(f, fsel) {
             Some(cond) => syn(ExprNode::If { cond, then_branch: wrapped, else_branch: inner }),
             None => wrapped,
         });
@@ -471,7 +472,7 @@ fn action_not_found_guard(missing: &[Symbol], enclosing_class: &Symbol, param: &
             parenthesized: false,
         });
         syn(ExprNode::If {
-            cond: include_check(missing, &[], param),
+            cond: include_check(missing, &[], Selector::Param(param)),
             then_branch: raise,
             else_branch: empty_seq(),
         })
@@ -1112,6 +1113,88 @@ fn rename_unshadowed_local(expr: &mut Expr, from: &Symbol, to: &Symbol) {
     }
 }
 
+/// Report a `super(:name)` in a user `process_action` hook whose literal action has no arm in this controller's
+/// dispatcher: Rails would run that public method, while the dispatcher's `case` falls through and the request
+/// answers with nothing.
+pub(super) fn report_unrouted_super_targets(expr: &Expr, arms: &crate::det::HashSet<Symbol>) {
+    if let ExprNode::Super { args: Some(list) } = &*expr.node
+        && let Some(first) = list.first()
+        && let ExprNode::Lit { value: Literal::Sym { value } } = &*first.node
+        && !arms.contains(value)
+    {
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic {
+            span: expr.span,
+            severity: crate::diagnostic::Severity::Error,
+            message: format!(
+                "unsupported process_action override: `super(:{})` names an action no route reaches, which the dispatcher has no arm for",
+                value.as_str()
+            ),
+            kind: crate::diagnostic::DiagnosticKind::Unsupported {
+                construct: Symbol::from("process_action"),
+                detail: "process_action `super` hands the dispatcher an unrouted action".to_string(),
+                target: None,
+            },
+        });
+    }
+    // A String action never matches the dispatcher's Symbol arms, routed or not.
+    if let ExprNode::Super { args: Some(list) } = &*expr.node
+        && let Some(first) = list.first()
+        && let ExprNode::Lit { value: Literal::Str { value } } = &*first.node
+    {
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic {
+            span: expr.span,
+            severity: crate::diagnostic::Severity::Error,
+            message: format!(
+                "unsupported process_action override: `super(\"{value}\")` hands the dispatcher a String, which its Symbol arms do not match"
+            ),
+            kind: crate::diagnostic::DiagnosticKind::Unsupported {
+                construct: Symbol::from("process_action"),
+                detail: "process_action `super` hands the dispatcher a String action".to_string(),
+                target: None,
+            },
+        });
+    }
+    expr.node.for_each_child(&mut |c| report_unrouted_super_targets(c, arms));
+}
+
+/// Whether a hook can hand the dispatcher an action other than the routed one: any `super` but a bare one, `super(...)`
+/// or `super(<first parameter>)` with that parameter never reassigned, and any `super` in a parameter default.
+pub(super) fn hook_may_redirect(body: &Expr, first: Option<&Symbol>, defaults: &[&Expr]) -> bool {
+    if defaults.iter().any(|d| expr_has_super(d)) {
+        return true;
+    }
+    let reassigned = first.is_some_and(|p| expr_writes_local(body, p));
+    fn walk(e: &Expr, first: Option<&Symbol>, reassigned: bool) -> bool {
+        if let ExprNode::Super { args } = &*e.node {
+            let passes_through = match args {
+                None => !reassigned,
+                Some(list) => match list.first().map(|a| &*a.node) {
+                    Some(ExprNode::ForwardArgs) => true,
+                    Some(ExprNode::Var { name, .. }) => list.len() == 1 && !reassigned && first == Some(name),
+                    _ => false,
+                },
+            };
+            if !passes_through {
+                return true;
+            }
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found = found || walk(c, first, reassigned));
+        found
+    }
+    walk(body, first, reassigned)
+}
+
+/// Whether `expr` calls `super` in any form (bare, with arguments, or `super()`).
+pub(super) fn expr_has_super(expr: &Expr) -> bool {
+    if matches!(&*expr.node, ExprNode::Super { .. }) {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| found = found || expr_has_super(c));
+    found
+}
+
 fn expr_has_bare_super(expr: &Expr) -> bool {
     if matches!(&*expr.node, ExprNode::Super { args: None }) {
         return true;
@@ -1121,7 +1204,7 @@ fn expr_has_bare_super(expr: &Expr) -> bool {
     found
 }
 
-fn expr_writes_local(expr: &Expr, target: &Symbol) -> bool {
+pub(super) fn expr_writes_local(expr: &Expr, target: &Symbol) -> bool {
     let mut found = false;
     fn walk(e: &Expr, target: &Symbol, found: &mut bool) {
         if *found {
@@ -1652,10 +1735,20 @@ pub(super) fn halt_if_performed() -> Expr {
     })
 }
 
+/// What a filter's `only:`/`except:` tests: the dispatcher's action parameter, or the request's `action_name`.
+#[derive(Clone, Copy)]
+enum Selector<'a> {
+    Param(&'a str),
+    /// Behind a user `process_action` hook, the parameter is the action the hook handed to `super`; Rails selects
+    /// filters by `action_name`, which stays on the routed action, so a hook's `super(:show)` cannot skip
+    /// `before_action :authenticate, only: :index`.
+    ActionName,
+}
+
 /// `set_X if [:a, :b, ...].include?(action_name)` — or unconditionally
 /// (no filter `only:` / `except:`) just `set_X`. `param` names the
 /// dispatcher parameter that holds the action Symbol.
-fn filter_dispatch_stmt(f: &Filter, param: &str) -> Expr {
+fn filter_dispatch_stmt(f: &Filter, sel: Selector<'_>) -> Expr {
     let target_call = syn(ExprNode::Send {
         recv: None,
         method: f.target.clone(),
@@ -1663,7 +1756,7 @@ fn filter_dispatch_stmt(f: &Filter, param: &str) -> Expr {
         block: None,
         parenthesized: false,
     });
-    match filter_cond(f, param) {
+    match filter_cond(f, sel) {
         Some(cond) => syn(ExprNode::If {
             cond,
             then_branch: target_call,
@@ -1674,7 +1767,7 @@ fn filter_dispatch_stmt(f: &Filter, param: &str) -> Expr {
 }
 
 /// The guard a filter runs under, `None` when it always runs.
-fn filter_cond(f: &Filter, param: &str) -> Option<Expr> {
+fn filter_cond(f: &Filter, sel: Selector<'_>) -> Option<Expr> {
     cond_from_guards(
         &f.only,
         &f.except,
@@ -1682,7 +1775,7 @@ fn filter_cond(f: &Filter, param: &str) -> Option<Expr> {
         &f.unless_cond,
         &f.if_cond_expr,
         &f.unless_cond_expr,
-        param,
+        sel,
     )
 }
 
@@ -1716,11 +1809,11 @@ fn cond_from_guards(
     unless_cond: &Option<Symbol>,
     if_cond_expr: &Option<Expr>,
     unless_cond_expr: &Option<Expr>,
-    param: &str,
+    sel: Selector<'_>,
 ) -> Option<Expr> {
     let mut conds: Vec<Expr> = Vec::new();
     if !(only.is_empty() && except.is_empty()) {
-        conds.push(include_check(only, except, param));
+        conds.push(include_check(only, except, sel));
     }
     let predicate = |name: &Symbol| {
         syn(ExprNode::Send {
@@ -1770,20 +1863,31 @@ fn cond_from_guards(
 /// `[:a, :b].include?(action_name)` — or for `except:`,
 /// `![:a, :b].include?(action_name)` (we pass the list through `not`
 /// upstream; this helper just builds the include? form).
-fn include_check(only: &[Symbol], except: &[Symbol], param: &str) -> Expr {
+fn include_check(only: &[Symbol], except: &[Symbol], sel: Selector<'_>) -> Expr {
     let (syms, negate) = if !only.is_empty() {
         (only, false)
     } else {
         (except, true)
     };
-    let array = syn(ExprNode::Array {
-        elements: syms.iter().map(|s| sym_lit(s.as_str())).collect(),
-        style: ArrayStyle::Brackets,
-    });
+    let (elements, subject) = match sel {
+        Selector::Param(param) => (syms.iter().map(|s| sym_lit(s.as_str())).collect(), var_ref(param)),
+        Selector::ActionName => (
+            syms.iter().map(|s| syn(ExprNode::Lit { value: Literal::Str { value: s.as_str().to_string() } })).collect(),
+            // `self.` so a block filter's local `action_name` in the same dispatcher does not answer for the reader.
+            syn(ExprNode::Send {
+                recv: Some(syn(ExprNode::SelfRef)),
+                method: Symbol::from("action_name"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            }),
+        ),
+    };
+    let array = syn(ExprNode::Array { elements, style: ArrayStyle::Brackets });
     let include = syn(ExprNode::Send {
         recv: Some(array),
         method: Symbol::from("include?"),
-        args: vec![var_ref(param)],
+        args: vec![subject],
         block: None,
         parenthesized: true,
     });

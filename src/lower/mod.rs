@@ -175,6 +175,7 @@ pub mod view_test_case;
 pub mod controller_test_case;
 pub mod current_set;
 pub mod update_writer_check;
+pub mod uploaded_copy_stream;
 pub mod unscope_check;
 pub mod route_format_suffix;
 pub mod route_url_options;
@@ -229,6 +230,7 @@ pub mod column_ops;
 pub mod generated_write_guard;
 pub mod signed_id;
 pub(crate) mod secure_token;
+mod active_model_name;
 pub mod rich_text;
 pub mod known_super_forwarding;
 pub mod plain_text_attr;
@@ -417,6 +419,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // calls `where_range_split` later consumes. Empty runs_after of its
     // own — the dependent is the later pass.
     ("time_calendar", &[]),
+    // Reads a class's `include ActiveModel::Model`, which the
+    // `active_model_model` pass below drops.
+    ("active_model_name", &[]),
     ("route_param_recall", &[]),
     ("expect_string_key", &[]),
     ("blank", &[]),
@@ -517,6 +522,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Last in the fused pre-tag walk so new `to_a`/`sum` children are
     // not fed to the other fused rewrites.
     ("sum_symbol", &[]),
+    // `IO.copy_stream(src, dst)` → `ActionDispatch::Http::UploadedFile.copy_stream(src, dst)`
+    // on Ruby-family targets (splat-free 2-arg calls only).
+    ("uploaded_copy_stream", &[]),
     // `tag.div(…)` → the HTML string it builds. BEFORE `html_safe`
     // (whose fold would erase the `.html_safe` marker it reads on
     // content, and which must SEE the marker this pass writes so the
@@ -676,8 +684,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // `include ActiveModel::Model` on a library class → a synthesized
     // `initialize(attributes = {})` / `valid?` / `persisted?`, and the
     // include dropped. Reads only the class's own writer surface and
-    // writes only new methods, so no ordering constraints.
-    ("active_model_model", &[]),
+    // writes only new methods; `active_model_name` must have read the
+    // include first.
+    ("active_model_model", &["active_model_name"]),
     ("update_kwargs", &["generated_write_guard"]),
     // `record.update!(creator: user)` -> `update!(creator_id: user.id)`.
     // AFTER `update_kwargs`, which INLINES the same shape into typed
@@ -857,6 +866,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
             table.remove(name);
         }
     }
+    crate::ingest::class_new_factory::restore_runtime_fallbacks(app, target);
+    // The restored bodies are from before target preparation, where JRuby's `Ractor.make_shareable` was rewritten.
+    if target == crate::build_target::BuildTarget::Jruby {
+        crate::lower::ractor_shareable::lower(app);
+    }
     debug_assert!(
         post_analyze_pass_order_is_sound(),
         "POST_ANALYZE_PASS_ORDER violates a declared runs_after constraint",
@@ -919,7 +933,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     // Not fused: a local bound to `arel_table` is a whole-body fact, which a per-node rewrite cannot see
     arel_attribute::apply_arel_attribute_lowering(app);
     crate::timings::phase("post-analyze: fused send rewrites", || {
-        fused::apply_fused_independent_rewrites(app);
+        fused::apply_fused_independent_rewrites(app, target);
     });
     save_without_validation::apply_bare_model_saves(app);
     defined_ivar_read::apply_defined_ivar_read_lowering(app);
@@ -954,6 +968,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("errors_full_messages");
     ran!("each_with_index");
     ran!("time_calendar");
+    active_model_name::lower_active_model_name(app);
+    ran!("active_model_name");
     route_param_recall::apply_route_param_recall(app);
     ran!("route_param_recall");
     expect_string_key::apply_expect_string_keys(app);
@@ -1019,6 +1035,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("test_cookie_jar");
     ran!("controller_class_render");
     ran!("sum_symbol");
+    ran!("uploaded_copy_stream");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
@@ -1319,6 +1336,11 @@ pub(crate) fn for_each_test_body(
             f(&mut t.body);
         }
         for h in &mut tm.helpers {
+            for p in &mut h.params {
+                if let Some(default) = &mut p.default {
+                    f(default);
+                }
+            }
             f(&mut h.body);
         }
     }
@@ -1422,6 +1444,15 @@ pub(crate) fn for_each_sided_hook_body(
                     }
                     if let Some(cond) = &mut validation.unless_cond {
                         f(cond);
+                    }
+                    for rule in &mut validation.rules {
+                        if let crate::dialect::ValidationRule::Uniqueness {
+                            conditions: Some(cond),
+                            ..
+                        } = rule
+                        {
+                            f(&mut cond.body);
+                        }
                     }
                 }
                 // Unrecognized class-body exprs (constant procs and
@@ -1602,6 +1633,15 @@ pub(crate) fn for_each_sided_hook_body_ref(
                     }
                     if let Some(cond) = &validation.unless_cond {
                         f(cond);
+                    }
+                    for rule in &validation.rules {
+                        if let crate::dialect::ValidationRule::Uniqueness {
+                            conditions: Some(cond),
+                            ..
+                        } = rule
+                        {
+                            f(&cond.body);
+                        }
                     }
                 }
                 crate::dialect::ModelBodyItem::Unknown { expr, .. } => f(expr),

@@ -440,6 +440,21 @@ module ActionView
       pairs.join("&")
     end
 
+    # Attribute-context escape for `button_to ..., params:` hidden inputs:
+    # `html_escape` passes `SafeString` (`raw(...)`) through unchanged on CRuby,
+    # so always escape double quotes afterwards to prevent attribute breakout.
+    def self.button_to_attr_escape(s)
+      html_escape(s).gsub("\"", "&quot;")
+    end
+
+    def self.button_to_params_opt(opts)
+      # Not `opts.fetch(:params, nil)`: Rust reads that as an Option the untyped parameter does not take. Not `opts[...]`:
+      # Crystal refuses a NamedTuple key it lacks; `to_h` makes it a Hash, as `link_to` reads its options.
+      given = opts.to_h
+      return "" unless given.key?(:params)
+      button_to_params(given[:params])
+    end
+
     # The SECOND url encoding. `URL_ESCAPES` above is `CGI.escape` —
     # FORM encoding, what `Hash#to_query` runs, where a space is `+`. A
     # `mailto:` URI is a URI COMPONENT, which Rails encodes with
@@ -1019,6 +1034,7 @@ module ActionView
       inner_opts = opts.to_h.dup
       inner_opts.delete(:method)
       inner_opts.delete(:form_class)
+      inner_opts.delete(:params)
       # Rails' `button_to` defaults the form class to `button_to` when
       # the caller doesn't pass one, and writes `class`, `method`,
       # `action` in that order (its `form_options`). Written as text, as
@@ -1039,7 +1055,8 @@ module ActionView
       # Through the one choke point, so the broadcast-render omission
       # above covers button_to forms too.
       auth_token_input = form_method == "get" ? "" : csrf_token_hidden_input_for(href.to_s, method_text)
-      %(<form class="#{html_escape(form_class_text)}" method="#{form_method}" action="#{html_escape(href)}">#{method_override_input(method_text)}<button#{button_attrs}>#{text}</button>#{auth_token_input}</form>)
+      params_inputs = button_to_params_opt(opts)
+      %(<form class="#{html_escape(form_class_text)}" method="#{form_method}" action="#{html_escape(href)}">#{method_override_input(method_text)}<button#{button_attrs}>#{text}</button>#{auth_token_input}#{params_inputs}</form>)
     end
 
     # ── Asset / meta tag helpers (stubs for now) ─────────────────────
@@ -1197,6 +1214,25 @@ module ActionView
       src = name.start_with?("/") || name.include?("://") ? name : digested_asset_path(name)
       attrs = render_attrs({ src: src }.merge(opts.to_h))
       "<script#{attrs}></script>"
+    end
+
+    # `javascript_tag(content, html_options)`: an inline script, the content in the CDATA section Rails wraps it in.
+    # The content is not escaped; a `]]>` in it is split so it cannot close the section early. The block form is not
+    # carried.
+    def self.javascript_tag(content, opts = EMPTY_HTML_OPTS)
+      body = content.to_s.gsub("]]>", "]]]]><![CDATA[>")
+      # Rails' `nonce: true` is the request's nonce, and `nonce: false` no attribute, not the words.
+      # Not an if/elsif: Rust's branches disagree on `delete`'s value, and a nil written in its place has no type.
+      given = opts.to_h.dup
+      if given.key?(:nonce)
+        # Not `fetch(:nonce, nil)`: Rust reads that as an Option, which the Boolean tests do not take.
+        nonce = given[:nonce]
+        # Not the `delete` last: Rust reads the block's value from it, an Option the bare `if` does not answer.
+        given.delete(:nonce) if nonce.is_a?(FalseClass)
+        given[:nonce] = content_security_policy_nonce if nonce.is_a?(TrueClass)
+      end
+      attrs = render_attrs(given)
+      "<script#{attrs}>\n//<![CDATA[\n#{body}\n//]]>\n</script>"
     end
 
     # Asset path for an image source. `skip_pipeline: true` (and any
@@ -1397,10 +1433,12 @@ module ActionView
       attrs = opts.to_h.dup
       attrs.delete(:method)
       attrs.delete(:form_class)
+      attrs.delete(:params)
       # Rails' GET form carries neither a method override nor the token.
       form_method = method == "get" ? "get" : "post"
       token = method == "get" ? "" : csrf_token_hidden_input_for(url.to_s, method)
-      "<form class=\"#{html_escape(form_class)}\" method=\"#{form_method}\" action=\"#{html_escape(url.to_s)}\">#{method_override_input(method)}<button type=\"submit\"#{render_attrs(attrs)}>#{html}</button>#{token}</form>"
+      params_inputs = button_to_params_opt(opts)
+      "<form class=\"#{html_escape(form_class)}\" method=\"#{form_method}\" action=\"#{html_escape(url.to_s)}\">#{method_override_input(method)}<button type=\"submit\"#{render_attrs(attrs)}>#{html}</button>#{token}#{params_inputs}</form>"
     end
 
     # Rails' `ensure_valid_html5_tag_name` (`/\A[a-zA-Z][^\s\/>]*\z/`):
@@ -1516,7 +1554,25 @@ module ActionView
     # the only method that spells the suffix, and the reader
     # (`Turbo::Streams::StreamName.verified`) lives beside the reopen.
     def self.signed_stream_name(stream)
-      Base64.strict_encode64(JSON.generate(stream)) + "--unsigned"
+      Base64.strict_encode64(JSON.generate(stream_name_text(stream))) + "--unsigned"
+    end
+
+    # Rails' `stream_name_from`: an Array's parts joined with `:` (`turbo_stream_from 42, :updates` is "42:updates"),
+    # not the Array serialized, which the subscriber decodes to another name than the broadcast's.
+    def self.stream_name_text(stream)
+      parts = []
+      if stream.is_a?(Array)
+        stream.each { |part| parts << stream_part_text(part) }
+      else
+        # Not `stream.to_s` or an interpolation here: the branch narrows `stream` to a String while the strict targets
+        # still hold it untyped, so Go and Swift passed it on unconverted and Rust wrote its JSON quotes.
+        parts << stream_part_text(stream)
+      end
+      parts.join(":")
+    end
+
+    def self.stream_part_text(part)
+      part.to_s
     end
   
     # ── form_with primitives ─────────────────────────────────────────
@@ -1555,47 +1611,28 @@ module ActionView
     # The token input of a form that posts to `action` with `method` (its override, `delete` for a `method: :delete`
     # button): that form's own token, as Rails' `token_tag(nil, form_options:)` writes it.
     # `button_to url, params: { … }`'s hidden inputs, after the button
-    # and the token: Rails' `to_form_params`, which names a nested Hash's
-    # keys `outer[inner]` and an Array's elements `name[]`, writes each
-    # value's `to_param`, omits a nil value's attribute, and sorts the
-    # pairs by name. A nil `params:` writes nothing. Three levels (a Hash
-    # or Array value, and an Array inside that Hash), the forms written in
-    # the corpus; a deeper value is written as its string.
+    # and the token. Flat and in insertion order, as `to_query` is: a
+    # nested Hash or Array value is written as its string. Rails'
+    # `to_form_params` grammar (`outer[inner]`, `name[]`, each value's
+    # `to_param`) and its sort by name are the ruby family's
+    # (runtime/spinel/hash_to_query.rb reopens this), since a poly walk
+    # over untyped values and an `Array#sort` are not shapes every
+    # strict target's emit answers. A nil `params:` writes nothing.
     def self.button_to_params(params)
-      # Each input behind its name and its position, NUL-separated, so
-      # sorting the strings sorts by name and keeps an Array's elements in
-      # their order (a Range, a `sort_by` block and a `while` are not every
-      # target's).
-      entries = [""].drop(1)
-      return "" if params.nil?
-      params.each do |key, value|
-        if value.is_a?(Hash)
-          value.each do |inner_key, inner|
-            if inner.is_a?(Array)
-              inner.each do |element|
-                entries << button_to_param_entry("#{key}[#{inner_key}][]", entries.length, element)
-              end
-            else
-              entries << button_to_param_entry("#{key}[#{inner_key}]", entries.length, inner)
-            end
-          end
-        elsif value.is_a?(Array)
-          value.each do |inner|
-            entries << button_to_param_entry("#{key}[]", entries.length, inner)
-          end
-        else
-          entries << button_to_param_entry(key.to_s, entries.length, value)
+      # Not a Hash parameter, nor an early return: an option's value reaches here untyped, and the strict targets
+      # narrow it to a Hash only inside the test's own branch (as `radio_button_tag_build`'s options).
+      inputs = []
+      if params.is_a?(Hash)
+        params.each do |key, value|
+          inputs << "#{button_to_param_input(key.to_s, value)}"
         end
       end
-      entries.sort.map { |entry| entry.split("\u0000", 3).last.to_s }.join
+      inputs.join
     end
 
-    def self.button_to_param_entry(name, position, value)
-      value_attr = value.nil? ? "" : %( value="#{html_escape(value.to_s)}")
-      # A NUL in the name would split the sort prefix early; the prefix
-      # drops it (the attribute keeps it, escaped). `split`/`join`, not
-      # `delete`, which not every target maps.
-      "#{name.split("\u0000").join}\u0000#{position.to_s.rjust(9, "0")}\u0000<input type=\"hidden\" name=\"#{html_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
+    def self.button_to_param_input(name, value)
+      value_attr = value.nil? ? "" : %( value="#{button_to_attr_escape(value.to_s)}")
+      "<input type=\"hidden\" name=\"#{button_to_attr_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
     end
 
     def self.csrf_token_hidden_input_for(action, method)
@@ -1813,15 +1850,21 @@ module ActionView
     # Rust, TS, Go, Crystal, Python, Elixir, C#, Kotlin, Swift). Ruby-family
     # boots reopen `radio_button_tag` (with `*args`) and `radio_button_tag_build`
     # (for mixed String/Symbol option key normalization) in `view_helpers_ext.rb`.
+    def self.untyped_attrs
+      {}
+    end
+
     def self.radio_button_tag_build(name, value, is_checked, opts)
-      attrs = {}
+      # Not `{}`: its first write types the values String on some strict targets, which then refuse an option's value.
+      attrs = untyped_attrs
       attrs[:type] = "radio"
       attrs[:name] = name unless name.nil?
       attrs[:id] = "#{sanitize_to_id(name.to_s)}_#{sanitize_to_id(value.to_s)}"
       attrs[:value] = value unless value.nil?
       if opts.is_a?(Hash)
         opts.each do |k, v|
-          attrs[k] = v
+          # Not `attrs[k]`: a narrowed option Hash's key is untyped on strict targets.
+          attrs[k.to_s.to_sym] = v
         end
       end
       attrs[:checked] = "checked" if is_checked
@@ -1886,6 +1929,77 @@ module ActionView
       else
         %( value="#{html_escape(option.to_s)}")
       end
+    end
+
+    # Rails' `escape_javascript` (`JS_ESCAPE_MAP`): a backslash, `</`, a
+    # line break (`\r\n`, `\n`, `\r`), a quote, a backquote and `$` are
+    # escaped for a JavaScript string literal, U+2028 and U+2029 written
+    # as HTML entities. nil is "".
+    JS_ESCAPES = {
+      "\\" => "\\\\",
+      "</" => "<\\/",
+      "\r\n" => "\\n",
+      "\n" => "\\n",
+      "\r" => "\\n",
+      "\"" => "\\\"",
+      "'" => "\\'",
+      "`" => "\\`",
+      "$" => "\\$",
+    }.freeze
+
+    # Not in the pattern: emitters spell U+2028 in a regexp as escapes Go, Crystal and Python refuse, so the two are replaced as Strings.
+    JS_ESCAPE_PATTERN = /(\\|<\/|\r\n|[\n\r"']|[`]|[$])/.freeze
+
+    def self.escape_javascript(text)
+      return "" if text.nil?
+      text.gsub(JS_ESCAPE_PATTERN, JS_ESCAPES).gsub("\u2028", "&#x2028;").gsub("\u2029", "&#x2029;")
+    end
+
+    # Rails' `time_select` (`Tags::TimeSelect`, actionview 8.1): the date as
+    # three hidden fields, then the hour select, " : ", and the minute
+    # select, each select carrying `attrs`. `value` is the record's as text
+    # (a column's text or a Time's `to_s`); blank takes `now` (the request's
+    # time, `YYYY-MM-DD HH:MM:SS`) with the `default:` hour and minute
+    # given (-1 when not), as Rails' `default_datetime` fills what `default:` leaves out.
+    # `hidden_attrs` is the html options' `disabled`, which Rails' hidden
+    # date fields carry too.
+    def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs)
+      s = value
+      if s.length == 8 && s[2, 1] == ":"
+        s = "2000-01-01 " + s
+      end
+      if s.length == 5 && s[2, 1] == ":"
+        s = "2000-01-01 " + s + ":00"
+      end
+      # Not assigned in each branch: Go scopes a variable to the branch that declares it.
+      given = s.length >= 16
+      src = given ? s : now
+      y = src[0, 4].to_i
+      mo = src[5, 2].to_i
+      d = src[8, 2].to_i
+      h = src[11, 2].to_i
+      m = src[14, 2].to_i
+      h = hour if !given && hour >= 0
+      m = minute if !given && minute >= 0
+      out = %(<input type="hidden" id="#{id}_1i" name="#{name}(1i)]" value="#{y}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + time_select_options(name, id, 4, h, 24, attrs)
+      out = out + " : "
+      out = out + time_select_options(name, id, 5, m, 60, attrs)
+      out
+    end
+
+    # One of `time_select_html`'s selects: two-digit options 0...count, `selected` the one that matches.
+    def self.time_select_options(name, id, part, selected, count, attrs)
+      out = %(<select id="#{id}_#{part}i" name="#{name}(#{part}i)]"#{attrs}>\n)
+      i = 0
+      while i < count
+        text = i < 10 ? "0#{i}" : i.to_s
+        out = out + (i == selected ? %(<option value="#{text}" selected="selected">#{text}</option>\n) : %(<option value="#{text}">#{text}</option>\n))
+        i += 1
+      end
+      out + "</select>\n"
     end
 
     # ` value="…"` for a `form.datetime_local_field` on a datetime or

@@ -108,7 +108,7 @@ pub(crate) use session_keys::app_session_key_types;
 pub(crate) use diagnostic::some_operands_take_it;
 mod const_resolution;
 mod lambda_local;
-pub(crate) use const_resolution::{ConstResolver, ConstResolverTask, definition_index, has_ambiguous_namespace, is_core_value_constant, platform_constant_type};
+pub(crate) use const_resolution::{ConstResolver, ConstResolverTask, definition_index, has_ambiguous_namespace, is_core_runtime_namespace, is_core_value_constant, platform_constant_type};
 pub use const_resolution::DefinitionIndex;
 pub use const_resolution::PreparedConstResolver;
 use const_resolution::ResolvedConstant;
@@ -282,6 +282,9 @@ pub struct ClassInfo {
     pub table: Option<crate::ident::TableRef>,
     /// Source ancestry grants ActiveRecord's query API; a table name alone does not.
     pub active_record_model: bool,
+    /// Lowered from `class X < ActiveSupport::CurrentAttributes`: `X.set(k: v) { ... }`
+    /// is lowered at compile time by `lower::current_set`.
+    pub is_current_attributes: bool,
     /// A graphql-ruby input object: `object[:name]` reads its declared argument `name`.
     pub reads_arguments_by_key: bool,
     /// An include already has a load-time refusal; its method ownership is unknown.
@@ -2490,7 +2493,23 @@ impl<'a> BodyTyper<'a> {
                     None if indexed_source
                         && (generated || expr.decisions & crate::expr::UNINDEXED_SCOPE_CONST_REF != 0) =>
                     {
-                        exact_modeled_class(path)
+                        let ty = exact_modeled_class(path);
+                        if !matches!(ty, Ty::Var { .. }) {
+                            ty
+                        } else {
+                            let name = written_class_id(path);
+                            self.typed_constants
+                                .and_then(|values| {
+                                    values.get(&declaration_id_from_lookup_name(name.0.as_str()))
+                                })
+                                .cloned()
+                                .or_else(|| const_resolution::core_value_constant_type(name.0.as_str()))
+                                .or_else(|| {
+                                    const_resolution::is_core_runtime_namespace(name.0.as_str())
+                                        .then(|| Ty::Class { id: name, args: vec![].into() })
+                                })
+                                .unwrap_or(ty)
+                        }
                     }
                     None if indexed_source => self.mixed_in_constant(path, ctx, expr.decisions).unwrap_or_else(unknown),
                     // Views and generated IR have no Rubydex answer. A
@@ -3265,6 +3284,20 @@ impl<'a> BodyTyper<'a> {
                     Some(r) => Some(self.analyze_receiver(r, ctx)),
                     None => ctx.self_ty.clone(),
                 };
+                // `Time.find_zone("UTC").iso8601(…)`: a lookup by a literal Rails zone name, called on
+                // directly with a method only a zone answers, dispatches on the zone. Where no zone
+                // file resolves, the call is on nil and raises the NoMethodError Rails raises, after
+                // its arguments, as CRuby and Spinel both dispatch it. A method nil answers too
+                // (`to_s`, `nil?`, `presence`), and the lookup anywhere else, stays zone-or-nil.
+                let recv_ty = match recv.as_mut() {
+                    Some(r) if crate::lower::time_calendar::zone_only_method(method.as_str())
+                        && crate::lower::time_calendar::literal_zone_lookup(r) => {
+                        let zone = Ty::Class { id: ClassId(Symbol::from("ActiveSupport::TimeZone")), args: vec![].into() };
+                        r.ty = Some(zone.clone());
+                        Some(zone)
+                    }
+                    _ => recv_ty,
+                };
                 // `t("term.js").to_json`: the Hash a key naming a node of Strings answers, written as JSON, which `lower::i18n_translate` folds to its text.
                 if method.as_str() == "to_json" && args.is_empty() && block.is_none()
                     && let Some(r) = recv.as_mut()
@@ -3551,6 +3584,21 @@ impl<'a> BodyTyper<'a> {
                 } else {
                     None
                 };
+                // `Current.set(attr: val) { |ctx| ... }` is lowered by
+                // `lower::current_set` after analysis, so type the exact
+                // lowered shape here (const receiver, literal keyword hash,
+                // inline block, known attribute writers) rather than reporting
+                // `no known method 'set'` during `check`.
+                if class_object_receiver
+                    && method.as_str() == "set"
+                    && recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Const { .. }))
+                    && let Some(block_expr) = block.as_ref()
+                    && let ExprNode::Lambda { body, .. } = &*block_expr.node
+                    && let Some(Ty::Class { id, .. }) = recv_ty.as_ref()
+                    && self.current_set_attrs_valid(id, args)
+                {
+                    return current_set_block_ret(body);
+                }
                 // The runtime's TimeZoneInfo answers only `name`/`identifier` of Rails'
                 // TZInfo::Timezone; any other method (its `to_s` is "Asia - Tokyo") is refused.
                 if matches!(&recv_ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveSupport::TimeZoneInfo")
@@ -3876,6 +3924,16 @@ impl<'a> BodyTyper<'a> {
                     recv_ty.as_ref(),
                     method,
                     args,
+                    ctx.instance_body.then_some(ctx.self_ty.as_ref()).flatten(),
+                ) {
+                    return t;
+                }
+                if let Some(t) = self.relation_sum_ty(
+                    recv.as_ref(),
+                    recv_ty.as_ref(),
+                    method,
+                    args,
+                    block.as_ref(),
                     ctx.instance_body.then_some(ctx.self_ty.as_ref()).flatten(),
                 ) {
                     return t;
@@ -9234,6 +9292,37 @@ fn filter_map_and_value(body: &Expr) -> Option<Ty> {
         return None;
     }
     yielded.into_iter().reduce(union_of)
+}
+
+/// Return type of a `Current.set(...) { ... }` block: normal body completion
+/// joined with every escaping `next` and `break` value owned by this block
+/// (skipping inner lambdas and loops, which own their own `next`/`break`).
+fn current_set_block_ret(body: &Expr) -> Ty {
+    fn collect_jumps(e: &Expr, out: &mut Vec<Ty>) {
+        match &*e.node {
+            ExprNode::Next { value } | ExprNode::Break { value } => match value {
+                None => out.push(Ty::Nil),
+                Some(v) => {
+                    out.push(super::Analyzer::class_object_expr_ty(v).unwrap_or(Ty::Untyped));
+                    collect_jumps(v, out);
+                }
+            },
+            ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
+            _ => e.node.for_each_child(&mut |child| collect_jumps(child, out)),
+        }
+    }
+    let mut exits = Vec::new();
+    collect_jumps(body, &mut exits);
+    if let Some(ty) = super::Analyzer::class_object_expr_ty(body)
+        && !matches!(ty, Ty::Bottom)
+    {
+        exits.push(ty);
+    }
+    if exits.is_empty() {
+        body.ty.clone().unwrap_or(Ty::Nil)
+    } else {
+        union_many(exits)
+    }
 }
 
 /// Collect this block's `next` values, leaving out inner blocks and loops,

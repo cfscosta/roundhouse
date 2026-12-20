@@ -425,6 +425,86 @@ impl<'a> BodyTyper<'a> {
         Some(union_of(value_ty, Ty::Nil))
     }
 
+    /// Schema-indexed type for `Model.sum(:column)` / `relation.sum(:column)`.
+    /// Integer and bigint columns return `Integer` (never nil: `sum_integer`
+    /// casts empty SQL SUM to 0); float/decimal columns and SQL string
+    /// expressions return `Float`. Grouped chains stay `None` because
+    /// `Relation#sum` does not implement `GROUP BY` yet.
+    pub(super) fn relation_sum_ty(
+        &self,
+        recv: Option<&Expr>,
+        recv_ty: Option<&Ty>,
+        method: &Symbol,
+        args: &[Expr],
+        block: Option<&Expr>,
+        instance_self: Option<&Ty>,
+    ) -> Option<Ty> {
+        if method.as_str() != "sum" || block.is_some() {
+            return None;
+        }
+        let [column_arg] = args else { return None };
+        let (model, is_const_class) = match recv_ty? {
+            Ty::Relation { of } => (of, false),
+            Ty::Array { elem } => match &**elem {
+                Ty::Class { id, .. } => (id, false),
+                _ => return None,
+            },
+            Ty::Class { id, .. }
+                if recv.is_some_and(|r| matches!(&*r.node, ExprNode::Const { .. }))
+                    && !self.class_side_defines(id, method) =>
+            {
+                (id, true)
+            }
+            _ => return None,
+        };
+        if recv.and_then(Self::group_args_in_count_chain).is_some() {
+            return None;
+        }
+        if !is_const_class && !recv.is_some_and(|expr| self.direct_relation_chain(expr, model, instance_self)) {
+            return None;
+        }
+        let cls = self.classes().get(model)?;
+        if cls.attributes.fields.is_empty() {
+            return None;
+        }
+        let (column, is_str) = match &*column_arg.node {
+            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => (Some(value.clone()), false),
+            ExprNode::Lit { value: crate::expr::Literal::Str { value } } => (
+                crate::lower::sum_symbol::normalize_sum_column(
+                    value,
+                    cls.table.as_ref().map(|t| t.0.as_str()),
+                ),
+                true,
+            ),
+            _ => return None,
+        };
+        if let Some(column) = column
+            && let Some(field_ty) = cls.attributes.fields.get(&column)
+        {
+            return Self::numeric_sum_ty(field_ty);
+        }
+        if is_str {
+            return Some(Ty::Float);
+        }
+        None
+    }
+
+    fn numeric_sum_ty(field_ty: &Ty) -> Option<Ty> {
+        match field_ty {
+            Ty::Int => Some(Ty::Int),
+            Ty::Float => Some(Ty::Float),
+            Ty::Class { id, .. } if id.0.as_str() == "BigDecimal" => Some(Ty::Float),
+            Ty::Union { variants } => {
+                let non_nil: Vec<&Ty> = variants.iter().filter(|v| !matches!(v, Ty::Nil)).collect();
+                match non_nil.as_slice() {
+                    [only] => Self::numeric_sum_ty(only),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn schema_grouped_key_ty(&self, model: &ClassId, args: &[Expr]) -> Option<Ty> {
         let [arg] = args else { return None };
         let ExprNode::Lit { value: crate::expr::Literal::Sym { value: col } } = &*arg.node else {
@@ -574,6 +654,60 @@ impl<'a> BodyTyper<'a> {
     }
 
     /// Build the Ctx used to analyze a block passed to `recv.method(...) { |p1, p2| ... }`.
+    /// True when `id` is an app `CurrentAttributes` class (without a custom
+    /// `def self.set`) and `args` matches the literal non-empty keyword hash
+    /// that `lower::current_set` lowers, with every named attribute backed by
+    /// a known writer on `id` or its mixins/ancestors.
+    pub(super) fn current_set_attrs_valid(&self, id: &ClassId, args: &[Expr]) -> bool {
+        let Some(cls) = self.classes().get(id) else {
+            return false;
+        };
+        if !cls.is_current_attributes || cls.source_class_methods.contains(&Symbol::from("set")) {
+            return false;
+        }
+        let [opts] = args else { return false };
+        let ExprNode::Hash { entries, .. } = &*opts.node else {
+            return false;
+        };
+        if entries.is_empty() {
+            return false;
+        }
+        let has_writer = |writer: &Symbol| -> bool {
+            let mut seen = crate::det::HashSet::default();
+            let mut queue = vec![id.clone()];
+            while let Some(cid) = queue.pop() {
+                if !seen.insert(cid.clone()) {
+                    continue;
+                }
+                let Some(info) = self.classes().get(&cid) else {
+                    continue;
+                };
+                if info.source_class_methods.contains(writer)
+                    || info.class_methods.contains_key(writer)
+                    || info.source_instance_methods.contains(writer)
+                    || info.instance_methods.contains_key(writer)
+                {
+                    return true;
+                }
+                if let Some(parent) = &info.parent {
+                    queue.push(parent.clone());
+                }
+                for inc in &info.includes {
+                    queue.push(inc.clone());
+                }
+            }
+            false
+        };
+        entries.iter().all(|(k, _)| {
+            let attr = match &*k.node {
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
+                ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
+                _ => None,
+            };
+            attr.is_some_and(|name| has_writer(&Symbol::from(format!("{name}="))))
+        })
+    }
+
     /// Seeds the block's local_bindings with parameter types derived from the receiver
     /// and method (e.g. `array.each { |x| }` binds `x` to the array's element type).
     pub(super) fn block_ctx_for(
@@ -600,10 +734,19 @@ impl<'a> BodyTyper<'a> {
         // Required parameters come first, so the extra ones (optional,
         // keyword, keyword rest) leave their positions alone; the Lambda
         // arm binds the extras themselves from their defaults.
-        let ExprNode::Lambda { params, .. } = &*block.node else {
+        let ExprNode::Lambda { params, rest_param, block_param, block_locals, .. } = &*block.node else {
             return new_ctx;
         };
-        for name in params { new_ctx.class_objects.remove(name); new_ctx.query_class_objects.remove(name); }
+        for name in params
+            .iter()
+            .chain(rest_param.iter())
+            .chain(block_param.iter())
+            .chain(block_locals.iter())
+        {
+            new_ctx.local_bindings.remove(name);
+            new_ctx.class_objects.remove(name);
+            new_ctx.query_class_objects.remove(name);
+        }
         super::forget_class_object_writes(block, &mut new_ctx);
         if class_object_receiver && matches!(method.as_str(), "tap" | "then" | "yield_self")
             && !self.owns_operator(recv_ty, method, true)
@@ -669,6 +812,22 @@ impl<'a> BodyTyper<'a> {
                 if let Some(ty) = &arg.ty {
                     new_ctx.local_bindings.insert(name.clone(), ty.clone());
                 }
+            }
+            return new_ctx;
+        }
+        // `Current.set(attr: val) { |context| ... }` yields `Current.instance`,
+        // matching `lower::current_set` (which lowers parameterized blocks via
+        // `Current.instance.then`).
+        if class_object_receiver
+            && method.as_str() == "set"
+            && let Some(Ty::Class { id, .. }) = recv_ty
+            && self.current_set_attrs_valid(id, args)
+        {
+            if let Some(name) = params.first() {
+                new_ctx.local_bindings.insert(
+                    name.clone(),
+                    Ty::Class { id: id.clone(), args: vec![].into() },
+                );
             }
             return new_ctx;
         }
@@ -1820,6 +1979,10 @@ impl<'a> BodyTyper<'a> {
             && !matches!(method.as_str(), "freeze" | "itself" | "tap" | "dup" | "clone")
             && let Some(core) = self.core_ancestor(id, method)
         {
+            // Not dispatched as a String: the subclass keeps its nominal type, which the rewrite to `Time.zone.parse` does not see.
+            if core == "String" && method.as_str() == "in_time_zone" {
+                return unknown();
+            }
             let as_core = match core {
                 "Hash" => Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) },
                 "Array" => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
@@ -1879,6 +2042,10 @@ impl<'a> BodyTyper<'a> {
                 return self.dispatch(Some(&of[0]), method, block_ret, args);
             }
             if id.0.as_str() == PARAM_VALUE {
+                // Not typed as a String's: a parameter read by `&.` reaches the emitter untyped, where the rewrite to `Time.zone.parse` cannot see it.
+                if method.as_str() == "in_time_zone" {
+                    return unknown();
+                }
                 return param_value_method(method, block_ret).unwrap_or_else(|| str_method(method));
             }
         }
@@ -3378,6 +3545,16 @@ impl<'a> BodyTyper<'a> {
             // A method the app adds by reopening `String` (campfire's
             // `all_emoji?`) answers where the builtin table has nothing.
             Some(Ty::Str) if method.as_str() == "bytes" && block_ret.is_some() => Ty::Str,
+            // Not typed with a zone of its own or a block: only `Time.zone.parse(self)` lowers (invariant 6).
+            // Not on every String-like receiver: a subclass (`Rails.env`'s StringInquirer) keeps its nominal type, which the
+            // rewrite to `Time.zone.parse` does not see, so only a plain String's zone-less, blockless call is typed.
+            Some(Ty::Str) if method.as_str() == "in_time_zone" => {
+                if args.is_empty() && block_ret.is_none() {
+                    Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }
+                } else {
+                    unknown()
+                }
+            }
             Some(Ty::Str) => match str_method(method) {
                 Ty::Var { .. } => self
                     .lookup_string_instance(method)
@@ -3427,6 +3604,14 @@ impl<'a> BodyTyper<'a> {
                 // Mirrors TypeScript's `any | T → any` semantics.
                 if variants.iter().any(|v| matches!(v, Ty::Untyped)) {
                     return Ty::Untyped;
+                }
+                // Not answered by its String arm alone: a parameter (`String | Array | Parameters | …`) read by `&.`
+                // reaches the emitter untyped, where `String#in_time_zone` cannot be spelled `Time.zone.parse`.
+                if method.as_str() == "in_time_zone"
+                    && variants.contains(&Ty::Str)
+                    && variants.iter().any(|v| !matches!(v, Ty::Str | Ty::Nil))
+                {
+                    return unknown();
                 }
                 let mut resolved: Vec<Ty> = Vec::new();
                 for v in variants {
@@ -5509,3 +5694,4 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         _ => return None,
     })
 }
+

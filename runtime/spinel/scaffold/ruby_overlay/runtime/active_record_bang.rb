@@ -115,10 +115,109 @@ module ActiveRecord
         args.size == 1 && (key.is_a?(Symbol) || key.is_a?(String)) ? @record.error_messages_for(key.to_s) : super
       end
 
+      def clear
+        super
+        @record.error_details.clear
+        self
+      end
+
       def messages
         ActiveSupport.errors_messages(@record.error_details)
       end
+
+      def of_kind?(attribute, message = :invalid)
+        attr = attribute.to_s
+        if message.is_a?(Symbol)
+          kind = message.to_s
+          @record.error_details.any? { |d| d.attribute == attr && d.symbolic && d.kind == kind }
+        else
+          @record.error_messages_for(attr).include?(message.to_s)
+        end
+      end
+
+      def added?(attribute, message = :invalid)
+        attr = attribute.to_s
+        if message.is_a?(Symbol)
+          kind = message.to_s
+          @record.error_details.any? { |d| d.attribute == attr && d.symbolic && d.kind == kind && d.optionless }
+        else
+          @record.error_messages_for(attr).include?(message.to_s)
+        end
+      end
+
+      def full_messages
+        to_a
+      end
+
+      def clear
+        @record.error_details.clear
+        super
+      end
+
+      # Runtime fallback for `errors.add(attribute, type = :invalid, **options)`
+      # when a dynamic attribute or unlowered keyword form (`errors.add(:url, :invalid, message: "...")`)
+      # reaches CRuby without compile-time `lower::errors_add` expansion.
+      DEFAULT_ERROR_MESSAGES = {
+        invalid: "is invalid",
+        blank: "can't be blank",
+        empty: "can't be empty",
+        taken: "has already been taken",
+        present: "must be blank",
+        accepted: "must be accepted",
+        inclusion: "is not included in the list",
+        exclusion: "is reserved",
+        confirmation: "doesn't match"
+      }.freeze
+
+      def add(attribute, type = :invalid, **options)
+        attr = attribute.to_s
+        symbolic = type.is_a?(Symbol)
+        kind = type.to_s
+        msg = if !options[:message].nil?
+          raw = options[:message]
+          raw = raw.call if raw.respond_to?(:call)
+          raw.is_a?(Symbol) ? _resolve_error_symbol(raw, options) : raw.to_s
+        elsif symbolic
+          _resolve_error_symbol(type, options)
+        elsif type.respond_to?(:call)
+          type.call.to_s
+        else
+          kind
+        end
+        full = if attr == "base"
+          msg
+        else
+          human = @record.class.respond_to?(:human_attribute_name) ? @record.class.human_attribute_name(attr) : ActiveSupport.humanize(attr.tr(".", "_"))
+          "#{human} #{msg}"
+        end
+        self << full
+        optionless = options.all? { |k, _| k == :message || k == :strict }
+        detail = ActiveRecord::ErrorDetail.new(attr, kind, msg, full, symbolic, optionless)
+        @record.error_details << detail
+        detail
+      end
+
+      private
+
+      def _resolve_error_symbol(sym, options)
+        if defined?(::I18n) && ::I18n.respond_to?(:t)
+          opts = options.reject { |k, _| k == :message || k == :strict }
+          translated = begin
+            ::I18n.t(:"errors.messages.#{sym}", **opts, default: :"__rh_missing__")
+          rescue StandardError
+            :"__rh_missing__"
+          end
+          return translated.to_s unless translated == :"__rh_missing__"
+        end
+        DEFAULT_ERROR_MESSAGES.fetch(sym) { sym.to_s.tr("_", " ") }
+      end
     end
+
+    # Rails' `ActiveRecord::AutosaveAssociation#destroyed_by_association`:
+    # nil on direct destroys, or the parent association reflection during
+    # dependent destruction. Avoids NameError in `before_destroy`/`after_destroy`
+    # callbacks that guard on `unless destroyed_by_association`.
+    attr_accessor :destroyed_by_association
 
     # Base's constructor without the two error lists: a record makes them when one is first read,
     # as Rails' `errors` does (`@errors ||= Errors.new(self)`). A page builds many records it never
@@ -156,6 +255,30 @@ module ActiveRecord
     def _attributes_snapshot
       snap = attributes.transform_values { |value| value.is_a?(Array) ? value.dup : value }
       snap.instance_of?(Hash) && !snap.compare_by_identity? ? snap : {}.merge!(snap)
+    end
+
+    # Rails' `ActiveModel::AttributeMethods::BeforeTypeCast#read_attribute_before_type_cast`:
+    # returns the raw stored ivar (`@<attr>_raw` for temporal columns, `@<attr>`
+    # for serialized / rich-text columns like `ActionText::RichText#body`, or
+    # `self[attr]` fallback) before type-casting wrappers like `ActionText::Content`.
+    def read_attribute_before_type_cast(attr_name)
+      key = attr_name.to_s
+      raw_ivar = :"@#{key}_raw"
+      return instance_variable_get(raw_ivar) if instance_variable_defined?(raw_ivar)
+      ivar = :"@#{key}"
+      return instance_variable_get(ivar) if instance_variable_defined?(ivar)
+      self[key]
+    end
+
+    # Rails' `attribute_in_database`: parse temporal columns' stored timestamp
+    # strings into zoned `Time` objects, matching `#slice` and column readers.
+    def attribute_in_database(name)
+      val = attribute_was(name.to_s)
+      if val.is_a?(String) && self.class.schema_time_columns.include?(name.to_sym)
+        ActiveSupport.present_db(ActiveSupport.parse_db_time(val))
+      else
+        val
+      end
     end
   end
 end
