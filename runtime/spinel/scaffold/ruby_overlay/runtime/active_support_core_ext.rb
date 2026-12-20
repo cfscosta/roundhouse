@@ -64,6 +64,18 @@ module Enumerable
   def compact_blank
     reject(&:blank?)
   end
+
+  def many?(&block)
+    cnt = 0
+    if block
+      any? do |element|
+        cnt += 1 if yield element
+        cnt > 1
+      end
+    else
+      any? { (cnt += 1) > 1 }
+    end
+  end
 end
 
 class Hash
@@ -72,6 +84,12 @@ class Hash
   # which is how campfire's `SetCurrentRequest` builds default_url_options.
   def compact_blank
     reject { |_k, v| v.blank? }
+  end
+
+  # Rails' `Hash#to_query(namespace = nil)` (core_ext/object/to_query.rb),
+  # delegating to the ruby family's nested/sorted query serializer.
+  def to_query(namespace = nil)
+    ActionView::ViewHelpers.to_query_pairs(self, namespace.nil? ? "" : namespace.to_s)
   end
 end
 
@@ -443,6 +461,12 @@ class String
     end
   end
 
+  unless method_defined?(:dasherize)
+    def dasherize
+      tr("_", "-")
+    end
+  end
+
   unless method_defined?(:demodulize)
     def demodulize
       (i = rindex("::")) ? self[(i + 2)..] : dup
@@ -509,6 +533,38 @@ class Array
     def extract_options!
       last.is_a?(Hash) && last.extractable_options? ? pop : {}
     end
+  end
+
+  # When an app helper or test passes an already-materialized Array into a
+  # method expecting a Relation that calls `find_each`, iterate cleanly.
+  unless method_defined?(:find_each)
+    def find_each(start: nil, finish: nil, batch_size: 1000, error_on_ignore: nil, order: :asc, &block)
+      return enum_for(:find_each, start: start, finish: finish, batch_size: batch_size, error_on_ignore: error_on_ignore, order: order) unless block_given?
+      each(&block)
+    end
+  end
+end
+
+# ActiveSupport's Numeric byte-size helpers (core_ext/numeric/bytes.rb):
+# `5.megabytes`, `1.megabyte`, `512.kilobytes`, etc.
+class Numeric
+  unless method_defined?(:bytes)
+    def bytes = self
+    alias_method :byte, :bytes
+    def kilobytes = self * 1024
+    alias_method :kilobyte, :kilobytes
+    def megabytes = self * 1024**2
+    alias_method :megabyte, :megabytes
+    def gigabytes = self * 1024**3
+    alias_method :gigabyte, :gigabytes
+    def terabytes = self * 1024**4
+    alias_method :terabyte, :terabytes
+    def petabytes = self * 1024**5
+    alias_method :petabyte, :petabytes
+    def exabytes = self * 1024**6
+    alias_method :exabyte, :exabytes
+    def zettabytes = self * 1024**7
+    alias_method :zettabyte, :zettabytes
   end
 end
 
