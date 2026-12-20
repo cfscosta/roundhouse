@@ -6670,8 +6670,6 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         crate::ident::ClassId,
         crate::det::HashSet<crate::ident::Symbol>,
     > = HashMap::default();
-    let mut module_includes: HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> =
-        HashMap::default();
     // An `included do … delegate … end` runs in the includer: its forwarders are the controller's (`controller_delegates`).
     // So does its `alias_method :to, :from` of two literal symbols (#2349): lowering copies the controller's `from`.
     // One block's calls keep their source order.
@@ -6754,7 +6752,6 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             methods.extend(opened);
         }
         module_constants.entry(lc.name.clone()).or_default().extend(lc.constants.iter().map(|(n, _)| n.clone()));
-        module_includes.entry(lc.name.clone()).or_default().extend(lc.includes.iter().cloned());
         // An opening read while the module isn't a concern yet: its
         // statements ahead of its `extend ActiveSupport::Concern`, or all of
         // them without one, include as plain ones. A statement without a
@@ -6772,7 +6769,12 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             concerns.insert(lc.name.clone());
         }
     }
-    let filter_edges = filter_dependency_edges(app, &module_includes);
+    // `include A, B` inside a concern runs B's hook first too.
+    let hook_edges: HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> = module_statements
+        .iter()
+        .map(|(m, statements)| (m.clone(), statements.iter().flat_map(|group| group.iter().rev().cloned()).collect()))
+        .collect();
+    let filter_edges = filter_dependency_edges(app, &hook_edges);
     let ancestry = Ancestry {
         statements: &module_statements,
         concerns: &concerns,
@@ -7943,9 +7945,10 @@ fn filter_dependency_edges(
 /// dependent's. A module already registered (Ruby `include` is
 /// idempotent) is not registered again.
 ///
-/// The dependency list is a module's `includes` as ingested — a flat
-/// list, so a multi-argument `include` INSIDE a concern is walked as
-/// written rather than reversed; the grouping isn't kept at that level.
+/// A module's dependencies are walked in the order the edges give them:
+/// the controller splice gives them in hook order, a multi-argument
+/// `include` inside a concern reversed as well; the class-body expansion
+/// gives the flat list as ingested.
 pub(super) fn filter_registration_order(
     include_groups: &[Vec<crate::ident::ClassId>],
     module_includes: &HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,

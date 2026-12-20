@@ -3,7 +3,8 @@
 //! handler method (its own, the includer's or one above it), and for an
 //! exception that the concern or the namespace around it defines. It was
 //! dropped, so the exception reached the client as a 500. The last handler
-//! registered goes first: `include A, B` registers B's ahead of A's, and a
+//! registered goes first: `include A, B` registers B's ahead of A's, in a
+//! concern as well, and a
 //! subclass that includes the concern once more registers nothing. The
 //! tests pass unchanged in the generated blog on Rails 8.1
 //! (`bin/rails test`).
@@ -17,7 +18,7 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/stamp\", to: \"stamps#show\"\n  get \"/franked\", to: \"franked#show\"\n  get \"/ledger\", to: \"ledgers#show\"\n",
+            "  root \"articles#index\"\n  get \"/stamp\", to: \"stamps#show\"\n  get \"/franked\", to: \"franked#show\"\n  get \"/ledger\", to: \"ledgers#show\"\n  get \"/parcel\", to: \"parcels#show\"\n",
         )
         .write(
             "app/controllers/concerns/stamped.rb",
@@ -31,7 +32,7 @@ fn app() -> emit_and_run::Overlay {
   end
 
   included do
-    rescue_from(Smudged) { render plain: "smudged: #{it.message}", status: :unprocessable_content }
+    rescue_from(Smudged) { |error| render plain: "smudged by #{error.message}", status: :conflict }
     rescue_from Errors::Folded, ArgumentError, with: :unreadable
     rescue_from(FloatDomainError) { render plain: "stamped: domain", status: :bad_request }
   end
@@ -72,6 +73,49 @@ end
 
   included do
     rescue_from(IOError) { render plain: "weighed io", status: :conflict }
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/concerns/tracked.rb",
+            r#"module Tracked
+  extend ActiveSupport::Concern
+  include Weighed, Delayed
+
+  included do
+    before_action { stops << "tracked" }
+    rescue_from KeyError, with: :not_tracked
+  end
+
+  private
+
+  def stops = @stops ||= []
+  def not_tracked(error = nil) = render(plain: "not tracked: #{error&.message}", status: :not_found)
+end
+"#,
+        )
+        .write(
+            "app/controllers/concerns/delayed.rb",
+            r#"module Delayed
+  extend ActiveSupport::Concern
+
+  included do
+    before_action { stops << "delayed" }
+    rescue_from(StandardError) { render plain: "delayed", status: :service_unavailable }
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/parcels_controller.rb",
+            r#"class ParcelsController < ApplicationController
+  include Tracked
+
+  def show
+    raise IOError, "closed" if params[:closed]
+    raise KeyError, "P-1" if params[:lost]
+    render plain: stops.join(" ")
   end
 end
 "#,
@@ -132,8 +176,8 @@ class StampsControllerTest < ActionDispatch::IntegrationTest
 
   test "an exception of the concern's own is answered by its block" do
     get "/stamp", params: { ink: "1" }
-    assert_response :unprocessable_content
-    assert_equal "smudged: ink", response.body
+    assert_response :conflict
+    assert_equal "smudged by ink", response.body
   end
 
   test "and one by the method it names" do
@@ -159,6 +203,20 @@ class StampsControllerTest < ActionDispatch::IntegrationTest
   test "of two concerns in one include the first one's handler wins" do
     get "/ledger", params: { closed: "1" }
     assert_equal "weighed io", response.body
+  end
+
+  test "nor does it matter that the two are included by a concern" do
+    get "/parcel", params: { closed: "1" }
+    assert_response :conflict
+    assert_equal "weighed io", response.body
+    get "/parcel"
+    assert_equal "delayed tracked", response.body
+  end
+
+  test "a handler method whose parameter is optional is given the exception" do
+    get "/parcel", params: { lost: "1" }
+    assert_response :not_found
+    assert_equal "not tracked: P-1", response.body
   end
 
   test "a subclass that includes it again registers nothing anew" do
