@@ -139,5 +139,142 @@ module ActiveRecord
       return to_a.select(&block) if block && specs.empty?
       rh_shared_select(*specs)
     end
+
+    # Rails' `Calculations#pluck` with arbitrary `Arel::Nodes::Node` expressions
+    # (e.g. `Arel::Nodes::NamedFunction.new("LOWER", [...])`, `Arel::Attribute`).
+    # Convert non-`SqlLiteral` nodes to `SqlLiteral` so shared `pluck_sql` can
+    # project them without rejecting `NamedFunction` in `sql_ident`.
+    alias_method :rh_shared_pluck, :pluck
+
+    def pluck(*cols)
+      if cols.any? { |c| c.is_a?(Arel::Nodes::Node) && !c.is_a?(Arel::Nodes::SqlLiteral) }
+        mapped = cols.map do |c|
+          if c.is_a?(Arel::Nodes::Node) && !c.is_a?(Arel::Nodes::SqlLiteral)
+            Arel::Nodes::SqlLiteral.new(c.respond_to?(:to_sql) ? c.to_sql : c.to_s)
+          else
+            c
+          end
+        end
+        return pluck_sql(mapped)
+      end
+      rh_shared_pluck(*cols)
+    end
+
+    # Expand polymorphic (`where(item: record)`) and belongs_to association
+    # (`where(board: @board)`) Hash conditions, plus named `:key` Hash binds
+    # (`where("email = :email", email: addr)`), in both `where_args!` (so
+    # `merge_seedable_scope` seeds the expanded FK columns) and `add_condition`
+    # (so `where.not(item: record)` expands too).
+    alias_method :rh_shared_where_args!, :where_args!
+    alias_method :rh_shared_add_condition, :add_condition
+
+    def where_args!(condition, args)
+      if condition.is_a?(String) && args.length == 1 && args[0].is_a?(Hash)
+        return rh_shared_where_args!(ActiveRecord::Base.sanitize_sql([condition, args[0]]), [])
+      end
+      if condition.is_a?(Hash) && !condition.empty?
+        return rh_shared_where_args!(_expand_association_conditions(condition), args)
+      end
+      rh_shared_where_args!(condition, args)
+    end
+
+    def add_condition(condition, args, negated)
+      if condition.is_a?(String) && args.length == 1 && args[0].is_a?(Hash)
+        return rh_shared_add_condition(ActiveRecord::Base.sanitize_sql([condition, args[0]]), [], negated)
+      end
+      if condition.is_a?(Hash) && !condition.empty?
+        return rh_shared_add_condition(_expand_association_conditions(condition), args, negated)
+      end
+      rh_shared_add_condition(condition, args, negated)
+    end
+
+    alias_method :rh_shared_find_by, :find_by
+
+    def find_by(conditions = nil, *args, **kwargs)
+      if conditions.is_a?(String) || conditions.is_a?(Array)
+        return where(conditions, *args).limit(1).first
+      end
+      if conditions.nil? && !kwargs.empty?
+        return where(kwargs).limit(1).first
+      end
+      if conditions.is_a?(Hash)
+        conds = kwargs.empty? ? conditions : conditions.merge(kwargs)
+        return where(conds).limit(1).first
+      end
+      rh_shared_find_by(conditions)
+    end
+
+    def find_by!(conditions = nil, *args, **kwargs)
+      result = find_by(conditions, *args, **kwargs)
+      raise RecordNotFound.new("Couldn't find #{@model.name}", @model.name, @model.primary_key) if result.nil?
+      result
+    end
+
+    def first_or_initialize(attrs = nil, &block)
+      found = first
+      return found unless found.nil?
+      merged = scope_attributes
+      merged = merged.merge(attrs) if attrs.is_a?(Hash)
+      rec = @model.new(merged)
+      yield(rec) if block_given?
+      rec
+    end
+
+    def extending(*modules, &block)
+      rel = spawn
+      modules.flatten.each { |m| rel.extend(m) }
+      rel.extend(Module.new(&block)) if block_given?
+      rel
+    end
+
+    private
+
+    def _expand_association_conditions(hash)
+      cols = @model.schema_columns
+      changed = false
+      out = {}
+      hash.each do |k, v|
+        ksym = k.to_sym
+        if !cols.include?(ksym)
+          type_col = :"#{ksym}_type"
+          id_col = :"#{ksym}_id"
+          if cols.include?(type_col) && cols.include?(id_col)
+            changed = true
+            if v.is_a?(ActiveRecord::Base)
+              out[type_col] = v.class.name
+              out[id_col] = v._primary_key_value
+            elsif v.nil?
+              out[type_col] = nil
+              out[id_col] = nil
+            elsif v.is_a?(Array) && !v.empty? && v.all? { |item| item.is_a?(ActiveRecord::Base) }
+              types = v.map { |item| item.class.name }.uniq
+              if types.length == 1
+                out[type_col] = types[0]
+                out[id_col] = v.map(&:_primary_key_value)
+              else
+                out[k] = v
+                changed = false
+              end
+            else
+              out[k] = v
+            end
+          elsif cols.include?(id_col)
+            changed = true
+            if v.is_a?(ActiveRecord::Base)
+              out[id_col] = v._primary_key_value
+            elsif v.is_a?(Array)
+              out[id_col] = v.map { |item| item.is_a?(ActiveRecord::Base) ? item._primary_key_value : item }
+            else
+              out[id_col] = v
+            end
+          else
+            out[k] = v
+          end
+        else
+          out[k] = v
+        end
+      end
+      changed ? out : hash
+    end
   end
 end

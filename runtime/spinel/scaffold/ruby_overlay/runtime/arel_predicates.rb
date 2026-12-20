@@ -10,6 +10,10 @@
 # bind substitution from compiling. Spinel's String handles are being
 # redesigned; this moves there once they land.
 module Arel
+  class Table
+    alias_method :[], :attribute unless method_defined?(:[])
+  end
+
   class Attribute
     # A subquery (anything with `to_sql`), or a list of values, which an
     # empty list makes match nothing, as Rails renders it.
