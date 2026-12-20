@@ -358,6 +358,8 @@ fn some_exit_answers(body: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
             }
             ExprNode::Return { value } => tail_answers(value, hit),
             ExprNode::RescueModifier { expr, fallback } => tail_answers(expr, hit) || tail_answers(fallback, hit),
+            // `copy = size` answers what it assigns.
+            ExprNode::Assign { target: crate::expr::LValue::Var { .. } | crate::expr::LValue::Ivar { .. }, value } => tail_answers(value, hit),
             ExprNode::BoolOp { left, right, .. } => tail_answers(left, hit) || tail_answers(right, hit),
             ExprNode::CaseMatch { arms, else_body, .. } => {
                 arms.iter().any(|a| tail_answers(&a.body, hit)) || else_body.as_ref().is_some_and(|x| tail_answers(x, hit))
@@ -409,8 +411,13 @@ fn answers_an_untyped_parameter(m: &MethodDef) -> bool {
             .map(|p| (*p.ty).clone()),
             _ => None,
         };
-        // A nil-only parameter is written `untyped` too (`render_typed_params`).
-        declared.is_none_or(|t| matches!(t, Ty::Untyped | Ty::Var { .. } | Ty::Nil))
+        // A nil-only parameter is written `untyped` too (`render_typed_params`), and so is one typed only from its
+        // literal default (`with_defaults_covered`).
+        let literal_default_alone = param.default.as_ref().is_some_and(|e| {
+            matches!(&*e.node, ExprNode::Lit { value } if !matches!(value, crate::expr::Literal::Nil))
+                && declared.as_ref().is_some_and(|t| e.ty.as_ref() == Some(t))
+        });
+        literal_default_alone || declared.is_none_or(|t| matches!(t, Ty::Untyped | Ty::Var { .. } | Ty::Nil))
     };
     some_exit_answers(&m.body, &|e| matches!(&*e.node, ExprNode::Var { name, .. } if untyped_param(name)))
 }
@@ -562,6 +569,17 @@ fn with_defaults_covered(params: &[Param], defs: &[crate::dialect::Param]) -> Ve
                 _ => None,
             };
             let default_ty = def.and_then(|d| d.default.as_ref()).and_then(|e| e.ty.clone());
+            // A type no wider than its literal default says only what the default is, not what callers pass:
+            // view_component's `icon(key, size: "md")` declared `?size: String`, and `icon(…, size: :sm)` handed a Symbol.
+            let from_default_alone = def
+                .and_then(|d| d.default.as_ref())
+                .is_some_and(|e| matches!(&*e.node, ExprNode::Lit { value } if !matches!(value, crate::expr::Literal::Nil)))
+                && default_ty.as_ref() == Some(&*p.ty);
+            if from_default_alone {
+                let mut widened = p.clone();
+                widened.ty = std::sync::Arc::new(Ty::Untyped);
+                return widened;
+            }
             match default_ty {
                 // Not for a nil default: Spinel keeps nil in an optional parameter's slot, as the lanes have run it.
                 Some(t) if !matches!(t, Ty::Untyped | Ty::Var { .. } | Ty::Nil) && !covers(&p.ty, &t) => {
