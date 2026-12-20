@@ -17,7 +17,7 @@ use super::form_builder::{
     emit_submit_tag,
 };
 use super::form_with::{
-    emit_form_tag_inline, emit_form_with_blockless, emit_form_with_inline, emit_tag_builder_inline, emit_tag_builder_void_or_content, emit_tag_call_form, is_errors_each,
+    emit_form_tag_inline, emit_form_with_blockless, emit_form_with_inline, emit_tag_builder_inline, emit_tag_builder_void_or_content, is_errors_each,
     rewrite_errors_each_body,
 };
 use super::helpers::{emit_inline_helper_block, emit_view_helper_call};
@@ -1327,17 +1327,18 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         }
     }
 
-    // The call form of the builder, `<%= tag(:meta, property: "og:title") %>`: `tag.meta(...)` with the element
-    // named by the first argument. Rails' `tag(:br)` writes `<br />` where the builder writes `<br>`, so
-    // the call form is its own emitter: one self-closed element, whatever the element.
+    // The call form of the helper, `<%= tag(:meta, property: "og:title") %>`: the runtime's `ViewHelpers.tag`, which
+    // renders the options as Rails does (computed Hash, nested `data:`, a `class:` Hash, the legacy `open`) and
+    // writes the element self-closed (`<br />`). Its result is html-safe markup, so it is appended as it is. A bare
+    // `tag` with no arguments is the builder (`tag.meta`), handled below.
     if let ExprNode::Send { recv: None, method, args: sa, block: None, .. } = &*inner.node
         && method.as_str() == "tag"
+        && !sa.is_empty()
         && !ctx.is_local("tag")
         && !ctx.app_helper_names.contains("tag")
-        && let Some(ExprNode::Lit { value: Literal::Sym { value: element } }) = sa.first().map(|a| &*a.node)
-        && tag_call_form_options_lowerable(&sa[1..])
     {
-        return emit_tag_call_form(element.as_str(), &sa[1..], ctx);
+        let args = sa.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect();
+        return vec![accumulator_append_call(view_helpers_call("tag", args), ctx)];
     }
 
     // ActionView dynamic tag builder: `<%= tag.<element>(opts) do
@@ -3881,25 +3882,4 @@ fn form_for_scope_args(args: &[Expr], ctx: &ViewCtx) -> Option<Vec<Expr>> {
     // Not without `url:`: Rails posts to the current URL, which the form_with expansion has no spelling for.
     let has_url = entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "url"));
     has_url.then(|| vec![Expr::new(first.span, ExprNode::Hash { entries, kwargs: true })])
-}
-
-/// Whether `tag(:element, <args>)` renders the same through the call-form emitter as through Rails: the element
-/// alone, or one literal options Hash the attribute renderer reads whole. A computed `opts` or the legacy `open`
-/// argument would be read as content; a key that is not a literal Symbol is skipped by the renderer, which would
-/// drop the attribute; a literal Hash `class:` (`class: {active: cond}`) would be stringified rather than
-/// selected by its conditions. Those stay as written.
-fn tag_call_form_options_lowerable(args: &[Expr]) -> bool {
-    match args {
-        [] => true,
-        [opts] => match &*opts.node {
-            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| match &*k.node {
-                ExprNode::Lit { value: Literal::Sym { value: key } } => {
-                    !(key.as_str() == "class" && matches!(&*v.node, ExprNode::Hash { .. }))
-                }
-                _ => false,
-            }),
-            _ => false,
-        },
-        _ => false,
-    }
 }

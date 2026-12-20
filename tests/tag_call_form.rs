@@ -1,6 +1,7 @@
-//! The call form of the tag helper, `tag(:meta, property: "…")`, renders as the builder's `tag.meta(…)` does.
+//! The call form of the tag helper, `tag(:meta, property: "…")`, renders through the runtime's `ViewHelpers.tag`.
 //! It stayed a bare `tag(…)` send that nothing defined, and its markup was escaped as text.
-//! Rails writes `<br />` for the call form and the builder `<br>`; the call form is always one self-closed element (`<div />` too), as Rails writes it.
+//! Rails writes the call form as one self-closed element (`<br />`, `<div class="a" />`), whatever the options:
+//! a computed Hash, keys that are not literal Symbols, a `class:` Hash, nested `data:`, and the legacy `open` flag.
 
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
@@ -13,7 +14,19 @@ fn tag_call_form_in_a_view_writes_the_element_unescaped() {
         .write("app/controllers/probes_controller.rb", CONTROLLER)
         .write(
             "app/views/probes/show.html.erb",
-            "<%= tag(:meta, property: \"og:title\", content: \"A & B\") %>\n<%= tag(:link, rel: \"canonical\", href: \"/x\") %>\n<%= tag(:br) %>\n<%= tag(:div, class: \"a\") %>\n",
+            r##"<%= tag(:meta, property: "og:title", content: "A & B") %>
+<%= tag(:link, rel: "canonical", href: "/x") %>
+<%= tag(:br) %>
+<%= tag(:div, class: "a") %>
+<% opts = { rel: "x" } %><%= tag(:link, opts) %>
+<%= tag(:link, {"href" => "/s"}) %>
+<% key = :src %><%= tag(:img, {key => "/l.png"}) %>
+<%= tag(:div, class: {active: true, hidden: false}) %>
+<%= tag(:div, data: {controller: "menu"}) %>
+<% k = :controller %><%= tag(:div, data: {k => "dyn"}) %>
+<% classes = {on: true, off: false} %><%= tag(:div, class: classes) %>
+<%= tag(:div, {class: "o"}, true) %>
+"##,
         )
         .edit(
             "config/routes.rb",
@@ -25,15 +38,26 @@ fn tag_call_form_in_a_view_writes_the_element_unescaped() {
             r##"require "test_helper"
 
 class ProbesControllerTest < ActionDispatch::IntegrationTest
-  test "tag(:meta, opts) is an element, not escaped text" do
+  test "tag(:name, opts) is a self-closed element, as Rails writes it" do
     get "/probes/show"
     assert_response :success
-    assert_includes response.body, '<meta property="og:title" content="A &amp; B"'
-    assert_includes response.body, '<link rel="canonical" href="/x"'
-    assert_includes response.body, "<br />"
-    assert_includes response.body, '<div class="a" />'
-    refute_includes response.body, "</div>"
-    refute_includes response.body, "&lt;meta"
+    body = response.body
+    [
+      '<meta property="og:title" content="A &amp; B" />',
+      '<link rel="canonical" href="/x" />',
+      "<br />",
+      '<div class="a" />',
+      '<link rel="x" />',
+      '<link href="/s" />',
+      '<img src="/l.png" />',
+      '<div class="active" />',
+      '<div data-controller="menu" />',
+      '<div data-controller="dyn" />',
+      '<div class="on" />',
+      '<div class="o">',
+    ].each { |markup| assert_includes body, markup }
+    refute_includes body, "&lt;"
+    refute_includes body, "</div>"
   end
 end
 "##,
@@ -42,49 +66,22 @@ end
         .assert_passes();
 }
 
-/// A computed options argument, the legacy `open` flag, keys that are not literal Symbols, a Hash `class:` and an app's own `tag` helper are not the builder's shapes:
-/// they must not be lowered to markup that drops the options or reads them as content.
+/// An app's own `tag` helper owns the call: it is not written as an element.
 #[test]
-fn tag_call_form_leaves_shapes_the_builder_does_not_read_alone() {
+fn an_app_defined_tag_helper_owns_the_call() {
     let (emitted, _errors) = emit_and_run::real_blog()
         .write("app/controllers/probes_controller.rb", CONTROLLER)
         .write(
             "app/helpers/tag_helper.rb",
             "module TagHelper\n  def tag(name, *rest)\n    \"override\"\n  end\nend\n",
         )
-        .write(
-            "app/views/probes/show.html.erb",
-            "<%= tag(:link, {rel: \"x\"}) %>\n",
-        )
-        .write(
-            "app/views/probes/computed.html.erb",
-            "<% opts = {rel: \"x\"} %><%= tag(:link, opts) %>\n",
-        )
-        .write(
-            "app/views/probes/legacy.html.erb",
-            "<%= tag(:div, {class: \"a\"}, true) %>\n",
-        )
-        .write(
-            "app/views/probes/keys.html.erb",
-            "<%= tag(:link, {\"href\" => \"/x\"}) %><% key = :src %><%= tag(:img, {key => \"/l.png\"}) %>\n",
-        )
-        .write(
-            "app/views/probes/class_hash.html.erb",
-            "<%= tag(:div, class: {active: true, hidden: false}) %>\n",
-        )
+        .write("app/views/probes/show.html.erb", "<%= tag(:link, {rel: \"x\"}) %>\n")
         .edit(
             "config/routes.rb",
             "Rails.application.routes.draw do\n",
             "Rails.application.routes.draw do\n  get \"probes/show\", to: \"probes#show\", as: :probe\n",
         )
         .emit(roundhouse::project::BuildTarget::Ruby);
-    let read = |name: &str| std::fs::read_to_string(emitted.join(format!("app/views/probes/{name}.rb"))).expect(name);
-    // The app's own `tag` owns the call, so it is not written as an element.
-    assert!(!read("show").contains("<link"), "{}", read("show"));
-    // Computed options and the legacy `open` argument stay a `tag(...)` call rather than markup missing them.
-    assert!(read("computed").contains("tag("), "{}", read("computed"));
-    assert!(read("legacy").contains("tag("), "{}", read("legacy"));
-    // A key that is not a literal Symbol, and a Hash `class:`, are not read whole by the attribute renderer.
-    assert!(read("keys").contains("tag("), "{}", read("keys"));
-    assert!(read("class_hash").contains("tag("), "{}", read("class_hash"));
+    let view = std::fs::read_to_string(emitted.join("app/views/probes/show.rb")).expect("view");
+    assert!(!view.contains("<link"), "{view}");
 }

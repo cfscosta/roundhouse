@@ -971,7 +971,7 @@ pub(super) fn emit_tag_builder_inline(
     }
 
     let mut out: Vec<Expr> = Vec::new();
-    out.push(emit_open_builder_tag(element, &opts, false, ctx));
+    out.push(emit_open_builder_tag(element, &opts, ctx));
     let inner_ctx = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
     out.extend(walk_body(body, &inner_ctx));
     out.push(accumulator_append_call(lit_str(format!("</{element}>")), ctx));
@@ -1004,7 +1004,7 @@ pub(super) fn emit_tag_builder_void_or_content(
         }
     }
 
-    let mut out: Vec<Expr> = vec![emit_open_builder_tag(element, &opts, false, ctx)];
+    let mut out: Vec<Expr> = vec![emit_open_builder_tag(element, &opts, ctx)];
     if is_void_element(element) {
         return out;
     }
@@ -1020,21 +1020,6 @@ pub(super) fn emit_tag_builder_void_or_content(
     }
     out.push(accumulator_append_call(lit_str(format!("</{element}>")), ctx));
     out
-}
-
-/// The call form of the helper, `tag(:meta, opts)`: one self-closed element, `<meta ... />`, whatever the element.
-/// Unlike the builder it has no content and no closing tag (`tag(:div)` is `<div />`), so it shares only the
-/// attribute rendering. `args` is the options Hash, or empty (the walker admits no other shape).
-pub(super) fn emit_tag_call_form(element: &str, args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
-    let opts: Vec<(Expr, Expr)> = args
-        .iter()
-        .filter_map(|a| match &*a.node {
-            ExprNode::Hash { entries, .. } => Some(entries.iter().map(|(k, v)| (k.clone(), v.clone()))),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    vec![emit_open_builder_tag(element, &opts, true, ctx)]
 }
 
 /// Rails' `TagBuilder::VOID_ELEMENTS` — elements that never take
@@ -1073,7 +1058,7 @@ fn is_void_element(name: &str) -> bool {
 /// forty message menus as `<details class="position-relative" data>`
 /// where Rails writes four `data-*` pairs. Values are helper-rewritten
 /// first, which the old loop did only on the branch it guarded.
-fn emit_open_builder_tag(element: &str, opts: &[(Expr, Expr)], self_closing: bool, ctx: &ViewCtx) -> Expr {
+fn emit_open_builder_tag(element: &str, opts: &[(Expr, Expr)], ctx: &ViewCtx) -> Expr {
     let mut parts: Vec<InterpPart> = Vec::new();
     parts.push(InterpPart::Text { value: format!("<{element}") });
     let rewritten: Vec<(Expr, Expr)> = opts
@@ -1081,7 +1066,7 @@ fn emit_open_builder_tag(element: &str, opts: &[(Expr, Expr)], self_closing: boo
         .map(|(k, v)| (k.clone(), rewrite_helpers_in_expr(&simplify_opts_value(k, v), ctx)))
         .collect();
     super::attr_parts::append_attr_parts(&mut parts, &rewritten);
-    parts.push(InterpPart::Text { value: if self_closing { " />" } else { ">" }.to_string() });
+    parts.push(InterpPart::Text { value: ">".to_string() });
     accumulator_append_call(
         Expr::new(Span::synthetic(), ExprNode::StringInterp { parts }),
         ctx,
