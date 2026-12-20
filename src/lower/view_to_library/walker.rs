@@ -17,7 +17,7 @@ use super::form_builder::{
     emit_submit_tag,
 };
 use super::form_with::{
-    emit_form_tag_inline, emit_form_with_blockless, emit_form_with_inline, emit_tag_builder_inline, emit_tag_builder_void_or_content, is_errors_each,
+    emit_form_tag_inline, emit_form_with_blockless, emit_form_with_inline, emit_tag_builder_inline, emit_tag_builder_void_or_content, emit_tag_call_form, is_errors_each,
     rewrite_errors_each_body,
 };
 use super::helpers::{emit_inline_helper_block, emit_view_helper_call};
@@ -1329,7 +1329,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
 
     // The call form of the builder, `<%= tag(:meta, property: "og:title") %>`: `tag.meta(...)` with the element
     // named by the first argument. Rails' `tag(:br)` writes `<br />` where the builder writes `<br>`, so
-    // the call form closes a void element with ` />`.
+    // the call form is its own emitter: one self-closed element, whatever the element.
     if let ExprNode::Send { recv: None, method, args: sa, block: None, .. } = &*inner.node
         && method.as_str() == "tag"
         && !ctx.is_local("tag")
@@ -1343,7 +1343,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             _ => false,
         }
     {
-        return emit_tag_builder_void_or_content(element.as_str(), &sa[1..], true, ctx);
+        return emit_tag_call_form(element.as_str(), &sa[1..], ctx);
     }
 
     // ActionView dynamic tag builder: `<%= tag.<element>(opts) do
@@ -1390,7 +1390,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 if m.as_str() == "tag" && args.is_empty()
         );
         if is_bare_tag && !ctx.is_local("tag") {
-            return emit_tag_builder_void_or_content(method.as_str(), sa, false, ctx);
+            return emit_tag_builder_void_or_content(method.as_str(), sa, ctx);
         }
     }
 

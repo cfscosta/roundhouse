@@ -985,13 +985,9 @@ pub(super) fn emit_tag_builder_inline(
 /// Shares `emit_open_builder_tag` with the block form above, so the two
 /// spellings render attributes identically; only what follows the `>`
 /// differs.
-///
-/// `call_form` is `tag(:br, ...)`, which Rails writes `<br />` where the builder writes `<br>`; a void element in
-/// the call form closes with ` />` so the markup matches ActionView byte for byte.
 pub(super) fn emit_tag_builder_void_or_content(
     element: &str,
     args: &[Expr],
-    call_form: bool,
     ctx: &ViewCtx,
 ) -> Vec<Expr> {
     let mut opts: Vec<(Expr, Expr)> = Vec::new();
@@ -1008,7 +1004,7 @@ pub(super) fn emit_tag_builder_void_or_content(
         }
     }
 
-    let mut out: Vec<Expr> = vec![emit_open_builder_tag(element, &opts, call_form && is_void_element(element), ctx)];
+    let mut out: Vec<Expr> = vec![emit_open_builder_tag(element, &opts, false, ctx)];
     if is_void_element(element) {
         return out;
     }
@@ -1024,6 +1020,21 @@ pub(super) fn emit_tag_builder_void_or_content(
     }
     out.push(accumulator_append_call(lit_str(format!("</{element}>")), ctx));
     out
+}
+
+/// The call form of the helper, `tag(:meta, opts)`: one self-closed element, `<meta ... />`, whatever the element.
+/// Unlike the builder it has no content and no closing tag (`tag(:div)` is `<div />`), so it shares only the
+/// attribute rendering. `args` is the options Hash, or empty (the walker admits no other shape).
+pub(super) fn emit_tag_call_form(element: &str, args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
+    let opts: Vec<(Expr, Expr)> = args
+        .iter()
+        .filter_map(|a| match &*a.node {
+            ExprNode::Hash { entries, .. } => Some(entries.iter().map(|(k, v)| (k.clone(), v.clone()))),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    vec![emit_open_builder_tag(element, &opts, true, ctx)]
 }
 
 /// Rails' `TagBuilder::VOID_ELEMENTS` — elements that never take
