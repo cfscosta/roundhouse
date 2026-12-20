@@ -3982,7 +3982,7 @@ fn ingest_call_block(
                 {
                     if let Some(blk) = call.block() {
                         if let Some(b) = blk.as_block_node() {
-                            let mut lambda = ingest_block_node_as_lambda(&b, file, false)?;
+                            let mut lambda = ingest_block_node_as_lambda(&b, file, true)?;
                             if constant_id_str(&call.name()) == "lambda" {
                                 lambda.set_hint(Some(crate::expr::IrHint::StrictLambdaBlock));
                             }
@@ -4054,8 +4054,13 @@ fn ingest_call_block(
             message: "scoped find-or-create cannot be lowered safely: block locals and optional, post, keyword, block or anonymous-rest parameters are not represented in initialization-block IR".into(),
         });
     }
-    // `define_method(name) { |*args, &block| … }`: the block becomes a method's own block parameter, which a `def` carries.
-    let keeps_block = matches!(enclosing_method, "define_method" | "define_singleton_method");
+    // `define_method(name) { |*args, &block| … }` and `lambda`/`proc` literals
+    // keep their named `&block` parameter so block forwarding works identically
+    // to stabby `->(name, &block) { … }`.
+    let keeps_block = matches!(
+        enclosing_method,
+        "define_method" | "define_singleton_method" | "lambda" | "proc"
+    );
     Ok(Some(ingest_block_node_as_lambda(&b, file, keeps_block)?))
 }
 

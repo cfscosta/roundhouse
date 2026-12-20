@@ -140,4 +140,19 @@ module ActiveRecord
       rh_shared_select(*specs)
     end
   end
+
+  # Allow both compiled lambda-arg `after_commit(-> { ... })` and dynamic
+  # block-form `connection.current_transaction.after_commit { ... }` on CRuby.
+  class Connection
+    def current_transaction
+      ActiveRecord::Base.current_transaction
+    end
+  end
+
+  class Transaction
+    def after_commit(work = nil, &block)
+      cb = work || block
+      ActiveRecord::Base._after_commit(cb) unless cb.nil?
+    end
+  end
 end
