@@ -69,7 +69,13 @@ module ActiveStorage
         col = k.to_s
         raise ArgumentError, "Unknown ActiveStorage::Blob column: #{col}" unless BLOB_COLUMNS.include?(col) && col != "id"
         db_val = if col == "metadata" && !v.is_a?(String)
-          v.nil? ? "{}" : JSON.generate(v)
+          if v.nil?
+            "{}"
+          elsif v.respond_to?(:to_json) && !v.is_a?(Hash)
+            v.to_json
+          else
+            JSON.generate(v)
+          end
         else
           v
         end
@@ -79,7 +85,14 @@ module ActiveStorage
         when "filename" then @filename = db_val.to_s
         when "content_type" then @content_type = db_val&.to_s
         when "byte_size" then @byte_size = db_val.to_i
-        when "metadata" then @metadata = db_val.to_s
+        when "metadata"
+          @metadata = if v.is_a?(BlobMetadata)
+            v
+          elsif v.is_a?(Hash)
+            BlobMetadata.from_hash(v)
+          else
+            BlobMetadata.parse(db_val.to_s)
+          end
         when "checksum" then @checksum = db_val&.to_s
         end
       end
@@ -100,6 +113,75 @@ module ActiveStorage
       pattern = (INT_FIELD_PATTERNS[name] ||= /"#{Regexp.escape(name)}":(\d+)/)
       m = pattern.match(json)
       m.nil? ? 0 : m[1].to_i
+    end
+
+    def self.parse(json)
+      text = json.to_s
+      parsed = begin
+        text.empty? ? {} : JSON.parse(text)
+      rescue JSON::ParserError
+        {}
+      end
+      parsed = {} unless parsed.is_a?(Hash)
+      from_hash(parsed)
+    end
+
+    def self.from_hash(hash)
+      extra = {}
+      hash.each { |k, v| extra[k.to_s] = v } if hash.is_a?(Hash)
+      meta = new(extra["width"].to_i, extra["height"].to_i)
+      meta.instance_variable_set(:@extra, extra)
+      meta
+    end
+
+    alias_method :_shared_aref, :[]
+
+    def [](key)
+      return _shared_aref(key) if key == :width || key == :height
+      extra = @extra
+      return nil unless extra
+      s = key.to_s
+      extra.key?(s) ? extra[s] : nil
+    end
+
+    def []=(key, value)
+      @extra ||= {}
+      s = key.to_s
+      @extra[s] = value
+      @width = value.to_i if s == "width"
+      @height = value.to_i if s == "height"
+      value
+    end
+
+    def key?(key)
+      s = key.to_s
+      return true if @extra && @extra.key?(s)
+      (s == "width" && @width != 0) || (s == "height" && @height != 0)
+    end
+    alias_method :include?, :key?
+
+    def fetch(key, *rest, &block)
+      return self[key] if key?(key)
+      return yield(key) if block
+      return rest[0] unless rest.empty?
+      raise KeyError, "key not found: #{key.inspect}"
+    end
+
+    def merge(other)
+      merged = to_h
+      other.each { |k, v| merged[k.to_s] = v } if other.is_a?(Hash)
+      self.class.from_hash(merged)
+    end
+
+    def to_h
+      h = @extra ? @extra.dup : {}
+      h["width"] = @width if @width && @width != 0 && !h.key?("width")
+      h["height"] = @height if @height && @height != 0 && !h.key?("height")
+      h
+    end
+
+    def to_json(*_args)
+      JSON.generate(to_h)
     end
   end
 
