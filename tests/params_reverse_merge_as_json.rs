@@ -113,3 +113,101 @@ fn reverse_merge_defaults_beside_the_request_on_ruby() {
         .run_test("test/controllers/defaults_controller_test.rb")
         .assert_passes();
 }
+
+/// A model built from a value-map helper (`Widget.new(widget_params)`)
+/// takes what the helper holds, as Rails' `Parameters` gives it. The
+/// helper's `as_json` puts its class on the value map.
+fn widget_probe(helper: &str, cases: &[(&str, &str)]) -> emit_and_run::Run {
+    const SCHEMA: &str = r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table "widgets", force: :cascade do |t|
+    t.string "name"
+    t.integer "count", default: 0
+    t.boolean "flag", default: true
+    t.string "note", default: "dflt"
+    t.json "extras"
+  end
+end
+"#;
+    let attr = ["count", "flag", "note", "extras"].into_iter()
+        .find(|a| helper.contains(&format!("reverse_merge({a}:"))).expect("a defaulted column");
+    let mut script = String::from(r##"
+def post(body)
+  env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/widgets", "QUERY_STRING" => "", "CONTENT_TYPE" => "application/json", "CONTENT_LENGTH" => body.bytesize.to_s, "rack.input" => StringIO.new(body) }
+  status, _headers, out = Main.run_rack(env)
+  text = +""
+  out.each { |part| text << part }
+  [status, text]
+end
+"##);
+    let got: Vec<String> = cases.iter().map(|(body, _)| format!("post(%q({body}))")).collect();
+    let want: Vec<String> = cases.iter().map(|(_, want)| format!("[200, %q({want})]")).collect();
+    script.push_str(&format!("got = [{}]\nwant = [{}]\nraise got.inspect unless got == want\nputs \"ALL OK\"\n", got.join(", "), want.join(", ")));
+    emit_and_run::empty_app()
+        .write("db/schema.rb", SCHEMA)
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+        .write("app/models/widget.rb", "class Widget < ApplicationRecord\nend\n")
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  skip_forgery_protection\nend\n")
+        .write(
+            "app/controllers/widgets_controller.rb",
+            &format!("class WidgetsController < ApplicationController\n  def create\n    render json: {{ as_json: widget_params.as_json, model: Widget.new(widget_params).{attr} }}\n  end\n\n  private\n\n  def widget_params\n    {helper}\n  end\nend\n"),
+        )
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :widgets, only: %i[create]\nend\n")
+        .run_ruby(&script)
+}
+
+/// A default for a key the chain permits reaches the model whatever its
+/// value: a number, `false` and nil (#2795 review). The value map holds
+/// it as written, so its read is the written one, not the request
+/// String's.
+#[test]
+fn a_permitted_keys_default_reaches_a_model_built_from_the_helper() {
+    widget_probe(
+        "params.require(:widget).permit(:name, :count).reverse_merge(count: 7)",
+        &[
+            (r#"{"widget":{"name":"a"}}"#, r#"{"as_json":{"count":7,"name":"a"},"model":7}"#),
+            (r#"{"widget":{"name":"a","count":3}}"#, r#"{"as_json":{"count":3,"name":"a"},"model":3}"#),
+        ],
+    ).assert_passes();
+    widget_probe(
+        "params.require(:widget).permit(:name, :flag).reverse_merge(flag: false)",
+        &[
+            (r#"{"widget":{"name":"a"}}"#, r#"{"as_json":{"flag":false,"name":"a"},"model":false}"#),
+            (r#"{"widget":{"name":"a","flag":true}}"#, r#"{"as_json":{"flag":true,"name":"a"},"model":true}"#),
+        ],
+    ).assert_passes();
+    widget_probe(
+        "params.require(:widget).permit(:name, :note).reverse_merge(note: nil)",
+        &[
+            (r#"{"widget":{"name":"a"}}"#, r#"{"as_json":{"note":null,"name":"a"},"model":null}"#),
+            (r#"{"widget":{"name":"a","note":"s"}}"#, r#"{"as_json":{"note":"s","name":"a"},"model":"s"}"#),
+        ],
+    ).assert_passes();
+}
+
+/// A scalar default for a permitted hash key (`extras: {}`) reaches the
+/// model when the request leaves the key out (#2795 review).
+#[test]
+fn a_nested_keys_scalar_default_reaches_a_model_built_from_the_helper() {
+    widget_probe(
+        "params.require(:widget).permit(:name, extras: {}).reverse_merge(extras: false)",
+        &[
+            (r#"{"widget":{"name":"a"}}"#, r#"{"as_json":{"extras":false,"name":"a"},"model":false}"#),
+            (r#"{"widget":{"name":"a","extras":{"x":"1"}}}"#, r#"{"as_json":{"extras":{"x":"1"},"name":"a"},"model":{"x":"1"}}"#),
+        ],
+    ).assert_passes();
+}
+
+/// A String the request sends for a permitted hash key is not permitted,
+/// so the key's default stands, in `as_json` and in a model (#2795
+/// review).
+#[test]
+fn a_string_sent_for_a_permitted_hash_key_keeps_its_default() {
+    widget_probe(
+        r#"params.require(:widget).permit(:name, extras: {}).reverse_merge(extras: "fallback")"#,
+        &[
+            (r#"{"widget":{"name":"a","extras":"submitted"}}"#, r#"{"as_json":{"extras":"fallback","name":"a"},"model":"fallback"}"#),
+            (r#"{"widget":{"name":"a"}}"#, r#"{"as_json":{"extras":"fallback","name":"a"},"model":"fallback"}"#),
+            (r#"{"widget":{"name":"a","extras":{"x":"1"}}}"#, r#"{"as_json":{"extras":{"x":"1"},"name":"a"},"model":{"x":"1"}}"#),
+        ],
+    ).assert_passes();
+}

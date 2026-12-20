@@ -149,6 +149,11 @@ pub struct ParamsSpec {
     /// `.reverse_merge(k: v)` default adds: the request never carries
     /// them, so their type is what the merges write.
     pub merged_only: std::collections::BTreeSet<Symbol>,
+    /// What a `.reverse_merge(k: v)` default other than a String writes
+    /// to a key the chain permits (`7`, `false`, nil). Only the value
+    /// map holds it as written, so only there does the key's type take
+    /// it in (`field_ty`); the record keeps the request's String.
+    pub defaulted: BTreeMap<Symbol, Vec<Ty>>,
     pub wants_assign: bool,
 }
 
@@ -409,8 +414,10 @@ pub(crate) fn field_ty(spec: &ParamsSpec, field: &Symbol) -> Ty {
         return written;
     }
     let base = request_field_ty(spec, field);
+    let defaulted = spec.defaulted.get(field).filter(|_| spec.value_map()).into_iter().flatten();
     let written = match spec.written.get(field) {
-        Some(written) if spec.ruby_values => written,
+        Some(written) if spec.ruby_values => written.iter().chain(defaulted).collect::<Vec<_>>(),
+        _ if spec.value_map() && spec.defaulted.contains_key(field) => defaulted.collect(),
         _ => return base,
     };
     let mut variants: Vec<Ty> = match base {
@@ -815,6 +822,7 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     let mut calls = Vec::new();
     let mut blocked = Vec::new();
     let mut written: Vec<(ClassId, Symbol, Ty)> = Vec::new();
+    let mut defaulted: Vec<(ClassId, Symbol, Ty)> = Vec::new();
     let mut merged: Vec<(ClassId, Symbol, Ty)> = Vec::new();
     let mut direct: Vec<(ClassId, Symbol)> = Vec::new();
     for controller in controllers {
@@ -862,9 +870,9 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node
                     && method.as_str() == "merge"
                     && let [arg] = args.as_slice()
-                    && let Some((entries, chain)) = match (&*recv.node, &*arg.node) {
-                        (_, ExprNode::Hash { entries, .. }) => Some((entries, recv)),
-                        (ExprNode::Hash { entries, .. }, _) => Some((entries, arg)),
+                    && let Some((entries, chain, reverse)) = match (&*recv.node, &*arg.node) {
+                        (_, ExprNode::Hash { entries, .. }) => Some((entries, recv, false)),
+                        (ExprNode::Hash { entries, .. }, _) => Some((entries, arg, true)),
                         _ => None,
                     }
                     && let Some((_, permitted, _)) = match_permit_call_full(chain)
@@ -874,10 +882,17 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     })
                 {
                     for (k, v) in entries {
-                        if let (Some(key), Some(ty)) = (literal_key(k), v.ty.clone())
-                            && !permitted.contains(&key)
-                        {
-                            merged.push((class.clone(), key, ty));
+                        // A merge's value replaces a permitted key's
+                        // request String. A reverse_merge default for a
+                        // permitted key the request leaves out stays as
+                        // written (`7`, `false`, nil) on a value map
+                        // (`ParamsSpec::defaulted`).
+                        if let (Some(key), Some(ty)) = (literal_key(k), v.ty.clone()) {
+                            if !permitted.contains(&key) {
+                                merged.push((class.clone(), key, ty));
+                            } else if reverse && ty != Ty::Str && !ty.mentions_unknown() {
+                                defaulted.push((class.clone(), key, ty));
+                            }
                         }
                     }
                 }
@@ -967,6 +982,14 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     for (class, key, ty) in written {
         if let Some(spec) = specs.specs.iter_mut().find(|spec| spec.class_id == class) {
             let tys = spec.written.entry(key).or_default();
+            if !tys.contains(&ty) {
+                tys.push(ty);
+            }
+        }
+    }
+    for (class, key, ty) in defaulted {
+        if let Some(spec) = specs.specs.iter_mut().find(|spec| spec.class_id == class) {
+            let tys = spec.defaulted.entry(key).or_default();
             if !tys.contains(&ty) {
                 tys.push(ty);
             }
@@ -1185,6 +1208,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
                 nested_fields: BTreeMap::new(),
                 written: BTreeMap::new(),
                 merged_only: Default::default(),
+                defaulted: BTreeMap::new(),
                 wants_assign: false,
             })
             .collect(),
@@ -1247,6 +1271,7 @@ fn record(
                 nested_fields: BTreeMap::new(),
                 written: BTreeMap::new(),
                 merged_only: Default::default(),
+                defaulted: BTreeMap::new(),
                 wants_assign: false,
             });
         }
@@ -2804,7 +2829,14 @@ fn synth_from_raw(spec: &ParamsSpec) -> MethodDef {
         let array = |elements| with_ty(Expr::new(Span::synthetic(), ExprNode::Array {
             elements, style: Default::default(),
         }), Ty::Array { elem: Ty::Str.into() });
-        let names = array(spec.key_fields.iter().map(|field| str_lit(field.as_str())).collect());
+        // A reverse_merge default puts its key among `key_fields`; a key
+        // the value map filters as a hash or an array (`extras: {}`) is
+        // not a scalar one too, or a String the request sent there would
+        // pass and win over the default.
+        let carried = |field: &Symbol| spec.value_map() && spec.nested_fields.contains_key(field)
+            && spec.nested_candidates.iter().any(|candidate| &candidate.name == field);
+        let names = array(spec.key_fields.iter().filter(|field| !carried(field))
+            .map(|field| str_lit(field.as_str())).collect());
         let children = spec.nested_candidates.iter().filter_map(|candidate|
             spec.nested_fields.get(&candidate.name)).map(|nested| {
             (str_lit(nested.name.as_str()), array(nested.allowed.iter().map(|field| str_lit(field)).collect()))
@@ -3359,8 +3391,14 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
     }), params_hash_ty());
     let mut reads = Vec::new();
     for field in &spec.fields {
+        // A hash or array key (`extras: {}`) a reverse_merge writes: the
+        // map holds the request's value already filtered, or the default
+        // as written (`false`, a String), which `Params.nested` rejects.
+        let written_nested = spec.nested_fields.get(field)
+            .is_some_and(|nested| nested.mode != "scalars" && nested.mode != "list")
+            && spec.written.get(field).is_some_and(|written| !written.is_empty());
         let (provided, value) = if spec.lookup_methods.contains(&Symbol::from("reverse_merge"))
-            && written_scalar_ty(spec, field).is_some()
+            && (written_scalar_ty(spec, field).is_some() || written_nested)
         {
             // A reverse_merge default other than a String (`7`, `false`,
             // nil) is in the map as written: present, whatever its value.
