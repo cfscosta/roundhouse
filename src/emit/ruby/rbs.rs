@@ -357,6 +357,11 @@ fn some_exit_answers(body: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
                     || rescues.iter().any(|r| tail_answers(&r.body, hit))
             }
             ExprNode::Return { value } => tail_answers(value, hit),
+            ExprNode::RescueModifier { expr, fallback } => tail_answers(expr, hit) || tail_answers(fallback, hit),
+            ExprNode::BoolOp { left, right, .. } => tail_answers(left, hit) || tail_answers(right, hit),
+            ExprNode::CaseMatch { arms, else_body, .. } => {
+                arms.iter().any(|a| tail_answers(&a.body, hit)) || else_body.as_ref().is_some_and(|x| tail_answers(x, hit))
+            }
             _ => hit(e),
         }
     }
@@ -366,7 +371,16 @@ fn some_exit_answers(body: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
         {
             return true;
         }
-        // Not into a block: its `return`/`next` answers the block, a lambda's its own call.
+        // An attached block's `return` leaves the method; a `->` lambda elsewhere answers its own call.
+        if let ExprNode::Send { recv, args, block, .. } = &*e.node {
+            let in_block = block.as_ref().is_some_and(|b| match &*b.node {
+                ExprNode::Lambda { body, .. } => returns_answer(body, hit),
+                _ => returns_answer(b, hit),
+            });
+            return in_block
+                || recv.as_ref().is_some_and(|r| returns_answer(r, hit))
+                || args.iter().any(|a| returns_answer(a, hit));
+        }
         if matches!(&*e.node, ExprNode::Lambda { .. }) {
             return false;
         }
@@ -381,13 +395,22 @@ fn some_exit_answers(body: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
 /// narrower declaration covers (dry-struct's `To.dry_struct_keys(attributes)` typed nil, dry-schema's
 /// `json_date(value)` typed `Date?`).
 fn answers_an_untyped_parameter(m: &MethodDef) -> bool {
+    // Not by name alone: an RBS-declared positional parameter is named `arg0`; it sits at the same position.
     let untyped_param = |name: &crate::ident::Symbol| {
+        let Some(index) = m.params.iter().position(|p| p.name == *name) else { return false };
+        let param = &m.params[index];
         let declared = match &m.signature {
-            Some(Ty::Fn(fn_ty)) => fn_ty.params.iter().find(|p| p.name == *name).map(|p| (*p.ty).clone()),
+            Some(Ty::Fn(fn_ty)) => if param.keyword {
+                fn_ty.params.iter().find(|p| p.name == *name)
+            } else {
+                let position = m.params[..index].iter().filter(|p| !p.keyword).count();
+                fn_ty.params.iter().filter(|p| matches!(p.kind, ParamKind::Required | ParamKind::Optional | ParamKind::Rest)).nth(position)
+            }
+            .map(|p| (*p.ty).clone()),
             _ => None,
         };
-        m.params.iter().any(|p| p.name == *name)
-            && declared.is_none_or(|t| matches!(t, Ty::Untyped | Ty::Var { .. }))
+        // A nil-only parameter is written `untyped` too (`render_typed_params`).
+        declared.is_none_or(|t| matches!(t, Ty::Untyped | Ty::Var { .. } | Ty::Nil))
     };
     some_exit_answers(&m.body, &|e| matches!(&*e.node, ExprNode::Var { name, .. } if untyped_param(name)))
 }
