@@ -24,6 +24,36 @@ thread_local! {
     /// How the declaration of the method being rendered spelled its
     /// class names. `type_name` keeps an author's spelling.
     static WRITTEN: RefCell<Option<crate::rbs::Spellings>> = const { RefCell::new(None) };
+    /// The ivars the class being rendered assigns anywhere in its own body.
+    static ASSIGNED_IVARS: RefCell<Option<std::collections::BTreeSet<String>>> = const { RefCell::new(None) };
+}
+
+fn assigned_ivars(lc: &LibraryClass) -> std::collections::BTreeSet<String> {
+    fn walk(e: &Expr, out: &mut std::collections::BTreeSet<String>) {
+        match &*e.node {
+            ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, .. }
+            | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { name }, .. } => {
+                out.insert(name.as_str().to_string());
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let crate::expr::LValue::Ivar { name } = t {
+                        out.insert(name.as_str().to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for m in &lc.methods {
+        walk(&m.body, &mut out);
+    }
+    for init in &lc.class_ivar_initializers {
+        walk(init, &mut out);
+    }
+    out
 }
 
 /// Sets [`CLASS_SIDE_SIG`] for its scope and restores the previous value
@@ -172,12 +202,14 @@ fn render_class(
         render_data_factory(&mut s, lc, name.as_str(), value, &body_pad, factory);
     }
 
+    let previous = ASSIGNED_IVARS.with(|a| a.replace(Some(assigned_ivars(lc))));
     for (index, m) in lc.methods.iter().enumerate() {
         if lc.data_define().is_some() && lc.methods[index + 1..].iter().any(|later| later.name == m.name && later.receiver == m.receiver) { continue; }
         let line = render_method(m, &segments);
         let visibility = if lc.data_define().is_some() && m.visibility != MethodVisibility::Public { "private " } else { "" };
         writeln!(s, "{body_pad}{visibility}{line}").unwrap();
     }
+    ASSIGNED_IVARS.with(|a| a.replace(previous));
 
     for i in (0..depth).rev() {
         writeln!(s, "{}end", "  ".repeat(i)).unwrap();
@@ -284,7 +316,9 @@ fn plain_writer(m: &MethodDef) -> bool {
 /// A body answering an ivar typed only `nil`: the class itself never assigns it, and a subclass that does
 /// (`Dry::Monads::Result#dry_monads_value` reads the `@value` `Success` sets) would be answered nil by the seed.
 fn reads_unassigned_ivar(m: &MethodDef, ret: &Ty) -> bool {
-    matches!(ret, Ty::Nil) && matches!(&*accessor_body(&m.body).node, ExprNode::Ivar { .. })
+    let ExprNode::Ivar { name } = &*accessor_body(&m.body).node else { return false };
+    matches!(ret, Ty::Nil)
+        && ASSIGNED_IVARS.with(|a| a.borrow().as_ref().is_some_and(|set| !set.contains(name.as_str())))
 }
 
 fn render_attr_reader(m: &MethodDef, enclosing: &[&str]) -> String {
