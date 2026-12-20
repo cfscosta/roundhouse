@@ -1066,7 +1066,9 @@ class ActionResponse
     @location = location
     @flash    = flash
     @cookies  = cookies
-    @content_type = content_type
+    # Not the rendered type alone: a `headers["Content-Type"]` the action set is what the dispatcher sends, as in Rails.
+    set = headers.find { |k, _| k.to_s.downcase == "content-type" }
+    @content_type = set.nil? || set[1].nil? ? content_type : set[1].to_s
     @cache_control_max_age = cache_control_max_age
     @cache_control_public = cache_control_public
     # The full typed store, when the caller has one — `cache_control`
@@ -1099,8 +1101,8 @@ class ActionResponse
 
   def headers
     out = {}
-    @extra_headers.each { |k, v| out[k.to_s.downcase] = v }
     out["content-type"] = @content_type
+    @extra_headers.each { |k, v| out[k.to_s.downcase] = v unless k.to_s.downcase == "content-type" }
     out["location"] = @location unless @location.nil?
     out
   end
@@ -2975,6 +2977,7 @@ module RequestDispatch
     CgiIo.parse_form_into(query, from_query) unless query.empty?
     from_caller = stringify_keys({})
     request_body = +""
+    stringify_scalars = as != :json || wire_method == "GET"
     if params.is_a?(String)
       request_body = params.to_s
       # Rack parses a form-urlencoded String body into the params, as
@@ -2984,9 +2987,11 @@ module RequestDispatch
     else
       params.each do |k, v|
         if v.is_a?(Hash)
-          from_caller[k.to_s] = stringify_keys(v)
+          from_caller[k.to_s] = stringify_keys(v, stringify_scalars)
+        elsif v.is_a?(Array)
+          from_caller[k.to_s] = stringify_list(v, stringify_scalars)
         else
-          from_caller[k.to_s] = v
+          from_caller[k.to_s] = stringify_scalars ? stringify_scalar(v) : v
         end
       end
     end
@@ -3143,13 +3148,14 @@ module RequestDispatch
     # raises into the test, as does every exception under `:none`
     # (campfire's setting). `:all`'s 500 page is not modeled.
     rescues = Rails.application.config_test_show_exceptions != "none"
+    handled_error = false
     begin
       if Db.in_lease?
         cached = Db.query_cache_enabled?
         Db.query_cache_begin unless cached
         Db.read_snapshot_begin if snapshot
         begin
-          controller.process_action(action)
+          dispatch_controller_action(controller, action)
         ensure
           Db.read_snapshot_end if snapshot
           Db.query_cache_end unless cached
@@ -3160,7 +3166,7 @@ module RequestDispatch
           Db.query_cache_begin unless cached
           Db.read_snapshot_begin if snapshot
           begin
-            controller.process_action(action)
+            dispatch_controller_action(controller, action)
           ensure
             Db.read_snapshot_end if snapshot
             Db.query_cache_end unless cached
@@ -3169,6 +3175,7 @@ module RequestDispatch
       end
     rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound => e
       raise e unless rescues
+      handled_error = true
       if controller.request_format == :json
         controller.render(%({"status":404,"error":"Not Found"}), status: 404, content_type: "application/json; charset=UTF-8")
       else
@@ -3176,12 +3183,15 @@ module RequestDispatch
       end
     rescue ActionController::ParameterMissing, ActionController::BadRequest => e
       raise e unless rescues
+      handled_error = true
       controller.render("<h1>400 Bad Request</h1>", status: 400, content_type: "text/html; charset=utf-8")
     rescue ActionController::UnknownFormat => e
       raise e unless rescues
+      handled_error = true
       controller.render(controller.unacceptable_body, status: 406, content_type: controller.unacceptable_content_type)
-    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved => e
+    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidCrossOriginRequest => e
       raise e unless rescues
+      handled_error = true
       controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")
     end
     @__flash = controller.flash
@@ -3197,7 +3207,9 @@ module RequestDispatch
     hi = 0
     hn = controller.headers.size
     while hi < hn
-      copied_headers[controller.headers.key_at(hi)] = controller.headers.val_at(hi)
+      key = controller.headers.key_at(hi)
+      # Not kept for a rescued error: its page answers its own type, as the dispatcher sends it with no extra headers.
+      copied_headers[key] = controller.headers.val_at(hi) unless handled_error && key.to_s.downcase == "content-type"
       hi += 1
     end
     @__response = ActionResponse.new(
@@ -3223,6 +3235,10 @@ module RequestDispatch
     @request = @__request
     @response = @__response
     @__response
+  end
+
+  def dispatch_controller_action(controller, action)
+    controller.process_action(action)
   end
 
   # A `headers:` key as the env spells it — Rails' `Http::Headers#
@@ -3267,31 +3283,39 @@ module RequestDispatch
   # the spinel #585 early-return-vs-Hash-build unification gap, and
   # the Rust/Crystal/Kotlin equivalent of "force the whole signature
   # to Value-everywhere").
-  def stringify_keys(hash)
+  def stringify_keys(hash, stringify_scalars = false)
     out = {}
     hash.each do |k, v|
       if v.is_a?(Hash)
-        out[k.to_s] = stringify_keys(v)
+        out[k.to_s] = stringify_keys(v, stringify_scalars)
       elsif v.is_a?(Array)
         # A form's `items[][name]` arrives as String-keyed hashes too,
         # at any depth of nesting.
-        out[k.to_s] = stringify_list(v)
+        out[k.to_s] = stringify_list(v, stringify_scalars)
       else
-        out[k.to_s] = v
+        out[k.to_s] = stringify_scalars ? stringify_scalar(v) : v
       end
     end
     out
   end
 
-  def stringify_list(list)
+  def stringify_list(list, stringify_scalars = false)
     list.map do |item|
       if item.is_a?(Hash)
-        stringify_keys(item)
+        stringify_keys(item, stringify_scalars)
       elsif item.is_a?(Array)
-        stringify_list(item)
+        stringify_list(item, stringify_scalars)
       else
-        item
+        stringify_scalars ? stringify_scalar(item) : item
       end
+    end
+  end
+
+  def stringify_scalar(v)
+    if v.is_a?(Integer) || v.is_a?(Float) || v.is_a?(Symbol) || v == true || v == false
+      v.to_s
+    else
+      v
     end
   end
 

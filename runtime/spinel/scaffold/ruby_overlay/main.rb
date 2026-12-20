@@ -353,10 +353,14 @@ module Main
     begin
       # Not the class name built per request: only a start_processing / process_action listener reads it.
       processing = ActiveSupport::Notifications.process_listening? ? ActiveSupport::Notifications.start_processing(controller.class.name, matched.action.to_s) : 0.0
+      action_exception = nil
       begin
         controller.process_action(matched.action)
+      rescue Exception => ex
+        action_exception = ex
+        raise
       ensure
-        ActiveSupport::Notifications.process_action(controller.class.name, matched.action.to_s, processing) unless processing == 0.0
+        ActiveSupport::Notifications.process_action(controller.class.name, matched.action.to_s, processing, controller, action_exception) unless processing == 0.0
       end
     rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound
       # The routed format (extension, route default) is the `format`
@@ -378,7 +382,7 @@ module Main
       # Rails' rescue_responses answer :not_acceptable, and
       # PublicExceptions renders the status page in the requested format.
       return [406, controller.unacceptable_body, controller.unacceptable_content_type, nil, {}, {}, {}, {}, {}]
-    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken
+    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken, ActionController::InvalidCrossOriginRequest
       # Not a 500: Rails' rescue_responses answer these with 422.
       return [422, "<h1>422 Unprocessable Content</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
     rescue ActionController::UnknownFormat
