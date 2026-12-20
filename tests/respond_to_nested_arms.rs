@@ -174,3 +174,41 @@ end
     let (_, errors) = probe_errors(controller, BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("reads a local of the block it is registered in")), "{}", errors.join("\n"));
 }
+
+/// A `rescue_from` block's own local stays its value when the transaction block in its `respond_to` leaves it alone.
+#[test]
+fn a_rescue_handlers_local_is_not_reset_by_a_transaction_block() {
+    let controller = r#"class ProbesController < ApplicationController
+  skip_forgery_protection
+  rescue_from ArgumentError do |_error|
+    note = "before"
+    respond_to do |format|
+      Article.transaction do
+        note = "changed" if params[:change]
+        format.html { render html: note }
+      end
+    end
+  end
+
+  def probe
+    raise ArgumentError, "boom"
+  end
+end
+"#;
+    let run = emit_and_run::real_blog()
+        .edit("config/routes.rb", "  root \"articles#index\"\n", &routes_for(&["probe"]))
+        .write("app/controllers/probes_controller.rb", controller)
+        .run_ruby(
+            r##"require "stringio"
+bodies = ["", "change=1"].map do |qs|
+  out = StringIO.new
+  Main.run({ "REQUEST_METHOD" => "POST", "PATH_INFO" => "/probes/probe", "QUERY_STRING" => qs, "HTTP_ACCEPT" => "text/html" }, StringIO.new(""), out)
+  out.string.split("\r\n\r\n", 2)[1]
+end
+raise "bodies: #{bodies.inspect}" unless bodies == ["before", "changed"]
+puts "handler passed"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("handler passed"), "{}", run.stdout);
+}

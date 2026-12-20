@@ -154,7 +154,17 @@ impl FormatBreadth {
 /// structural variants so anything already at the top level is
 /// preserved.
 pub fn unwrap_respond_to_with_format_dispatch(expr: &Expr, breadth: FormatBreadth) -> Expr {
-    unwrap_respond_to_inner(expr, /*with_format_dispatch=*/ true, breadth, ActionFormats::NONE)
+    with_action_locals(expr, || unwrap_respond_to_inner(expr, /*with_format_dispatch=*/ true, breadth, ActionFormats::NONE))
+}
+
+/// Runs `f` with `ACTION_LOCALS` holding the locals `body` assigns outside any block.
+fn with_action_locals(body: &Expr, f: impl FnOnce() -> Expr) -> Expr {
+    let mut locals = Vec::new();
+    collect_assigned(body, &mut locals);
+    let saved = ACTION_LOCALS.with(|l| l.replace(locals));
+    let out = f();
+    ACTION_LOCALS.with(|l| l.replace(saved));
+    out
 }
 
 /// `unwrap_respond_to_with_format_dispatch` for a body that is a public
@@ -167,12 +177,7 @@ pub fn unwrap_respond_to_for_action(
     if breadth.negotiates {
         report_request_format_assignments(expr);
     }
-    let mut locals = Vec::new();
-    collect_assigned(expr, &mut locals);
-    let saved = ACTION_LOCALS.with(|l| l.replace(locals));
-    let out = unwrap_respond_to_inner(expr, /*with_format_dispatch=*/ true, breadth, ctx);
-    ACTION_LOCALS.with(|l| l.replace(saved));
-    out
+    with_action_locals(expr, || unwrap_respond_to_inner(expr, /*with_format_dispatch=*/ true, breadth, ctx))
 }
 
 thread_local! {
