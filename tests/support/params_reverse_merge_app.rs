@@ -32,6 +32,7 @@ class GadgetsControllerTest < ActionDispatch::IntegrationTest
     assert_equal({ "kind" => "basic", "name" => "a" }, body["as_json"])
     assert_equal(["kind", "name"], body["as_json"].keys)
     assert_equal({ "kind" => "basic", "name" => "a" }, body["to_h"])
+    assert_equal(["kind", "name"], body["to_h"].keys)
   end
 
   test "a sent key wins over its default" do
