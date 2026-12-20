@@ -570,7 +570,11 @@ pub(super) fn ingest_app_file_beside(
         .flat_map(|class| std::mem::take(&mut class.constants))
         .filter(|(_, value)| written.iter().any(|(start, end)| (*start..*end).contains(&value.span.start)))
         .collect();
-    classes.retain(|class| class.name.0.as_str() != model && !nested.iter().any(|n| n.name == class.name));
+    // What the model's body nests is the caller's (`nested_under`), as is the model itself.
+    let outer = ClassId(Symbol::from(model));
+    let inside: Vec<ClassId> =
+        super::app::nested_under(source, &outer, nested).into_iter().map(|class| class.name).collect();
+    classes.retain(|class| class.name != outer && !inside.contains(&class.name));
     Ok((classes, hoisted))
 }
 

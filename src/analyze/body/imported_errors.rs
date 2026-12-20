@@ -41,27 +41,31 @@ impl BodyTyper<'_> {
         Some(Ty::Class { id: ClassId(Symbol::from(ERRORS)), args: vec![].into() })
     }
 
-    /// Does `body` hand the block parameter `error` to an `ActiveModel::Errors`' `import`?
+    /// Does `body` always hand the block parameter `error` to an `ActiveModel::Errors`' `import`?
+    ///
+    /// Only a statement the block reaches on every pass is evidence: an
+    /// import under an `if`, a `case` or a nested block may never run, and
+    /// an element the block skips need not be an `ActiveModel::Error`. Nor
+    /// is one after the name is rebound, or after a statement that may leave
+    /// the block, as what it imports is then another value.
     fn imports(&self, body: &Expr, error: &Symbol, ctx: &Ctx) -> bool {
-        if let ExprNode::Send { recv: Some(into), method, args, block: None, .. } = &*body.node
-            && method.as_str() == "import"
-            && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Var { name, .. }) if name == error)
-            && matches!(self.analyze_receiver(&mut into.clone(), ctx), Ty::Class { id, .. } if id.0.as_str() == ERRORS)
-        {
-            return true;
-        }
-        // Not past a rebinding of the name: what is imported there is another value.
-        let rebinds = match &*body.node {
-            ExprNode::Lambda { params, .. } => params.contains(error),
-            ExprNode::Assign { target: LValue::Var { name, .. }, .. } => name == error,
-            _ => false,
+        let statements = match &*body.node {
+            ExprNode::Seq { exprs } => exprs.as_slice(),
+            _ => std::slice::from_ref(body),
         };
-        if rebinds {
-            return false;
+        for statement in statements {
+            if let ExprNode::Send { recv: Some(into), method, args, block: None, .. } = &*statement.node
+                && method.as_str() == "import"
+                && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Var { name, .. }) if name == error)
+                && matches!(self.analyze_receiver(&mut into.clone(), ctx), Ty::Class { id, .. } if id.0.as_str() == ERRORS)
+            {
+                return true;
+            }
+            if rebinds(statement, error) || may_leave(statement) {
+                return false;
+            }
         }
-        let mut found = false;
-        body.node.for_each_child(&mut |child| found = found || self.imports(child, error, ctx));
-        found
+        false
     }
 
     /// Does a class define an `errors` of its own that may be an
@@ -92,4 +96,30 @@ fn yields_no_error(ty: &Ty) -> bool {
         }
         _ => matches!(ty, Ty::Hash { .. } | Ty::Str),
     }
+}
+
+/// Does `expr` write the local `name`, or bind it anew (a block parameter, a `let`)?
+fn rebinds(expr: &Expr, name: &Symbol) -> bool {
+    let writes = |target: &LValue| matches!(target, LValue::Var { name: written, .. } if written == name);
+    let here = match &*expr.node {
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => writes(target),
+        ExprNode::MultiAssign { targets, .. } => targets.iter().any(writes),
+        ExprNode::Lambda { params, .. } => params.contains(name),
+        ExprNode::Let { name: bound, .. } => bound == name,
+        _ => false,
+    };
+    let mut found = here;
+    expr.node.for_each_child(&mut |child| found = found || rebinds(child, name));
+    found
+}
+
+/// Can `expr` end the block's pass early?
+fn may_leave(expr: &Expr) -> bool {
+    let here = matches!(
+        &*expr.node,
+        ExprNode::Return { .. } | ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Raise { .. } | ExprNode::Retry | ExprNode::Redo
+    );
+    let mut found = here;
+    expr.node.for_each_child(&mut |child| found = found || may_leave(child));
+    found
 }

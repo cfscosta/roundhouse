@@ -207,3 +207,47 @@ fn a_nested_class_reads_the_errors_another_opening_defines() {
         .run_ruby("raise 'problems' unless Host::Form.new(title: 'a').problems == ['x']\nputs 'ok'\n")
         .assert_passes();
 }
+
+/// An import the block may not reach is no evidence of what the collection yields.
+#[test]
+fn an_import_the_block_may_skip_stays_an_error() {
+    for (from, to) in [
+        ("          errors.import(error)\n", "          errors.import(error) if error.respond_to?(:attribute)\n"),
+        ("          errors.import(error)\n", "          next if topic.nil?\n          errors.import(error)\n"),
+        ("          errors.import(error)\n", "          error = topic.wrap(error) if topic\n          errors.import(error)\n"),
+    ] {
+        let errors = app(&FORM.replace(from, to)).check_errors();
+        assert!(errors.iter().any(|e| e.contains("import")), "{to}: {errors:?}");
+    }
+}
+
+/// A model's own `errors` reader answers what its initializer wrote, not the framework's list.
+#[test]
+fn a_class_with_its_own_errors_reader_over_its_ivar_is_a_string_collection() {
+    let errors = app(FORM)
+        .write(
+            "app/models/rows.rb",
+            "class Rows\n  include ActiveModel::Model\n  attr_accessor :name\n\n  def initialize\n    @errors = [\"bad row\"]\n  end\n\n  def errors\n    @errors\n  end\nend\n",
+        )
+        .check_errors();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Beside a top-level constant, a sibling of the form's module stays.
+#[test]
+fn a_class_beside_the_form_in_its_module_survives_a_file_level_constant() {
+    emit_and_run::empty_app()
+        .write("app/services/signup.rb", "LIMIT = 1\n\nmodule Forms\n  class Signup\n    include ActiveModel::Model\n    attr_accessor :name\n\n    def limit\n      LIMIT\n    end\n  end\n\n  class Result\n    def ok\n      \"yes\"\n    end\n  end\nend\n")
+        .run_ruby("raise 'limit' unless Forms::Signup.new(name: 'a').limit == 1\nraise 'result' unless Forms::Result.new.ok == 'yes'\nputs 'ok'\n")
+        .assert_passes();
+}
+
+/// A nested class under a superclass that has `errors` reads it.
+#[test]
+fn a_nested_class_reads_the_errors_its_superclass_has() {
+    emit_and_run::empty_app()
+        .write("app/services/base_form.rb", "class BaseForm\n  include ActiveModel::Model\n  attr_accessor :name\nend\n")
+        .write("app/services/host.rb", "class Host\n  def host\n    1\n  end\n\n  class Form < BaseForm\n    include ActiveModel::Model\n    attr_accessor :title\n\n    def problems\n      errors\n    end\n  end\nend\n")
+        .run_ruby("raise 'problems' unless Host::Form.new(title: 'a').problems == []\nputs 'ok'\n")
+        .assert_passes();
+}

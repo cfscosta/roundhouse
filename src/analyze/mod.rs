@@ -3201,6 +3201,10 @@ impl Analyzer {
                 // Re-seed ctx with discovered ivars alongside @attributes.
                 // Memoizing ivars become `Union<T, Nil>` to reflect that
                 // the read can be nil before the first assignment.
+                // The framework fills `@errors` for the reader it supplies, which a model's own does not use.
+                let defines_own_errors = model.methods().any(|m| {
+                    m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "errors"
+                });
                 let mut reseeded = class_ivars;
                 let initialized = ivars_initialized_by(model.methods());
                 for (name, ty) in flow_ivars {
@@ -3212,7 +3216,7 @@ impl Analyzer {
                         crate::analyze::body::union_of(ty, Ty::Nil)
                     };
                     // The app's own `@errors = nil` adds to what `errors` fills, and does not replace it.
-                    let framework = reseeded.get(&name).filter(|_| tableless && name.as_str() == "errors").cloned();
+                    let framework = reseeded.get(&name).filter(|_| tableless && !defines_own_errors && name.as_str() == "errors").cloned();
                     let union_ty = match framework {
                         Some(seed) => crate::analyze::body::union_of(seed, union_ty),
                         None => union_ty,

@@ -433,3 +433,22 @@ fn a_tableless_attachable_keeps_its_content_type() {
         );
     }
 }
+
+/// A form that inherits from another form is as tableless as its parent.
+#[test]
+fn a_tableless_attachable_below_a_form_keeps_its_content_type() {
+    let app = app_with(vec![
+        ("db/schema.rb", SCHEMA),
+        ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ("app/services/base_form.rb", "class BaseForm\n  include ActiveModel::Model\n  attr_accessor :href\nend\n"),
+        (
+            "app/services/embed.rb",
+            "class Embed < BaseForm\n  include ActionText::Attachable\n\n  def self.from_node(node)\n    new(href: node[\"href\"])\n  end\n\n  def attachable_content_type\n    \"application/x-embed\"\n  end\n\n  def to_attachable_partial_path\n    \"embeds/embed\"\n  end\nend\n",
+        ),
+    ]);
+    let bindings: Vec<(String, Option<String>)> = roundhouse::lower::attachable::attachable_partial_bindings(&app)
+        .into_iter()
+        .map(|b| (b.class.0.as_str().to_string(), b.content_type))
+        .collect();
+    assert_eq!(bindings, vec![("Embed".to_string(), Some("application/x-embed".to_string()))]);
+}

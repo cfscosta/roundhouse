@@ -279,7 +279,7 @@ pub fn attachable_partial_bindings(app: &App) -> Vec<AttachablePartial> {
     // `include ActiveModel::Model` class is a tableless model, any other a
     // library class.
     let mut by_content_type: Vec<AttachablePartial> = Vec::new();
-    let tableless = app.models.iter().filter(|m| m.parent.is_none()).map(|m| (&m.name, m.methods().collect::<Vec<_>>(), model_constants(m)));
+    let tableless = app.models.iter().filter(|m| m.parent.is_none() || crate::lower::model_to_library::validations::includes_active_model_validations(m)).map(|m| (&m.name, m.methods().collect::<Vec<_>>(), model_constants(m)));
     let library = app
         .library_classes
         .iter()

@@ -13141,7 +13141,7 @@ fn record_library_ingest_failure(app: &mut App, path: &str, err: &IngestError) {
 /// in a model is top-level, though only this walk reaches it). The
 /// generated base of a kept `class X < Struct.new(...)` or `class X < Data.define(...)` is kept with it,
 /// whatever its name.
-fn nested_under(
+pub(super) fn nested_under(
     source: &[u8],
     outer: &crate::ident::ClassId,
     classes: Vec<crate::dialect::LibraryClass>,
