@@ -1333,7 +1333,7 @@ pub fn nested_attribute_associations(app: &crate::App) -> crate::det::HashMap<(S
         model.body.iter().filter_map(|item| match item {
             ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
                 crate::expr::ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "include" => Some(args.iter().filter_map(|a| match &*a.node {
-                    crate::expr::ExprNode::Const { path } => Some(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::")),
+                    crate::expr::ExprNode::Const { path } => Some(path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::")),
                     _ => None,
                 }).collect::<Vec<_>>()),
                 _ => None,
@@ -1355,7 +1355,13 @@ pub fn nested_attribute_associations(app: &crate::App) -> crate::det::HashMap<(S
         while let Some(name) = queue.pop() {
             if !seen.insert(name.clone()) { continue; }
             let Some(module) = modules.get(name.as_str()) else { continue };
-            writers.extend(module.methods.iter().filter_map(|m| m.name.as_str().strip_suffix("_attributes=").map(str::to_string)));
+            writers.extend(
+                module
+                    .methods
+                    .iter()
+                    .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.visibility == crate::dialect::MethodVisibility::Public)
+                    .filter_map(|m| m.name.as_str().strip_suffix("_attributes=").map(str::to_string)),
+            );
             queue.extend(module.includes.iter().map(|i| i.0.as_str().to_string()));
         }
         for association in model.associations() {

@@ -212,3 +212,75 @@ puts "handler passed"
     run.assert_passes();
     assert!(run.stdout.contains("handler passed"), "{}", run.stdout);
 }
+
+/// A name the action assigns only after its `respond_to` is no action local yet: the transaction's write is hoisted.
+#[test]
+fn a_local_assigned_after_the_respond_to_still_hoists() {
+    let controller = r#"class ProbesController < ApplicationController
+  skip_forgery_protection
+
+  def probe
+    respond_to do |format|
+      Article.transaction do
+        note = "inside"
+        format.html { render html: note }
+      end
+    end
+    note = "after"
+  end
+end
+"#;
+    let run = emit_and_run::real_blog()
+        .edit("config/routes.rb", "  root \"articles#index\"\n", &routes_for(&["probe"]))
+        .write("app/controllers/probes_controller.rb", controller)
+        .run_ruby(
+            r##"require "stringio"
+out = StringIO.new
+Main.run({ "REQUEST_METHOD" => "POST", "PATH_INFO" => "/probes/probe", "HTTP_ACCEPT" => "text/html" }, StringIO.new(""), out)
+body = out.string.split("\r\n\r\n", 2)[1]
+raise "body: #{body.inspect}" unless body == "inside"
+puts "after passed"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("after passed"), "{}", run.stdout);
+}
+
+/// Two transaction blocks assigning one name each hold their own local; joined into one, the arm would read the
+/// second block's value, so an arm reading it is refused.
+#[test]
+fn a_name_two_transaction_blocks_assign_is_not_joined() {
+    let controller = r#"class ProbesController < ApplicationController
+  def probe
+    respond_to do |format|
+      Article.transaction do
+        note = "first"
+        format.html { render html: note }
+      end
+      Article.transaction do
+        note = "second"
+      end
+    end
+  end
+end
+"#;
+    let (_, errors) = probe_errors(controller, BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("reads a local of the block it is registered in")), "{}", errors.join("\n"));
+}
+
+/// A keyword default sees the nested block's own `*rest`, declared before it, not the iterator's binding.
+#[test]
+fn a_keyword_default_reading_the_blocks_own_rest_is_lowered() {
+    let controller = r#"class ProbesController < ApplicationController
+  def probe
+    respond_to do |format|
+      [7].each do |i|
+        format.html { render html: [[1]].map { |*i, x: i| x.to_s }.join }
+      end
+    end
+  end
+end
+"#;
+    let (_, errors) = probe_errors(controller, BuildTarget::Ruby);
+    assert!(!errors.iter().any(|e| e.contains("reads a local of the block it is registered in")), "{}", errors.join("\n"));
+}

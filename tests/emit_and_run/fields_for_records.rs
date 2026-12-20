@@ -89,7 +89,7 @@ puts "module writer passed"
     let writer = "module ArticleWriter\n  def article_attributes=(attributes)\n    attributes\n  end\nend\n";
     let included = super::emit_and_run::real_blog()
         .write("app/models/article_writer.rb", writer)
-        .edit("app/models/comment.rb", "  belongs_to :article\n", "  include ArticleWriter\n  belongs_to :article\n")
+        .edit("app/models/comment.rb", "  belongs_to :article\n", "  include ::ArticleWriter\n  belongs_to :article\n")
         .write("app/views/articles/_form.html.erb", view)
         .run_ruby(&script(r##"['<input type="text" value="T" name="comment[article_attributes][title]" id="comment_article_attributes_title" />', %(<input type="hidden" value="#{a.id}" name="comment[article_attributes][id]" id="comment_article_attributes_id" />)]"##));
     included.assert_passes();
@@ -100,6 +100,34 @@ puts "module writer passed"
         .run_ruby(&script(r#"['<input type="text" name="comment[article][title]" id="comment_article_title" />']"#));
     unrelated.assert_passes();
     assert!(unrelated.stdout.contains("module writer passed"), "{}", unrelated.stdout);
+}
+
+/// Only a public instance writer makes a Comment respond to `article_attributes=`; a module's private or singleton
+/// writer leaves the association without nested attributes.
+#[test]
+fn only_a_public_instance_writer_from_a_module_counts() {
+    let view = "<% comment = article.comments.first %><%= form_with(model: comment, url: \"/x\") do |form| %><%= form.fields_for :article do |a| %><%= a.text_field :title %><% end %><% end %>\n";
+    for writer in [
+        "module ArticleWriter\n  def self.article_attributes=(attributes)\n    attributes\n  end\nend\n",
+        "module ArticleWriter\n  private\n\n  def article_attributes=(attributes)\n    attributes\n  end\nend\n",
+    ] {
+        let run = super::emit_and_run::real_blog()
+            .write("app/models/article_writer.rb", writer)
+            .edit("app/models/comment.rb", "  belongs_to :article\n", "  include ::ArticleWriter\n  belongs_to :article\n")
+            .write("app/views/articles/_form.html.erb", view)
+            .run_ruby(
+                r##"a = Article.create!(title: "T", body: "A body long enough for validation.")
+Comment.create!(article_id: a.id, commenter: "C", body: "C")
+io = +""
+Views::Articles.form_into(io, Article.find(a.id), nil, nil)
+got = io.scan(/<input type="text"[^>]*>/)
+raise "fields: #{got.inspect}" unless got == ['<input type="text" name="comment[article][title]" id="comment_article_title" />']
+puts "writer passed"
+"##,
+            );
+        run.assert_passes();
+        assert!(run.stdout.contains("writer passed"), "{writer}: {}", run.stdout);
+    }
 }
 
 /// Under a builder that holds nil, a nested `fields_for` holds nil too: Rails asks nil whether it accepts nested

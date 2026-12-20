@@ -157,11 +157,9 @@ pub fn unwrap_respond_to_with_format_dispatch(expr: &Expr, breadth: FormatBreadt
     with_action_locals(expr, || unwrap_respond_to_inner(expr, /*with_format_dispatch=*/ true, breadth, ActionFormats::NONE))
 }
 
-/// Runs `f` with `ACTION_LOCALS` holding the locals `body` assigns outside any block.
-fn with_action_locals(body: &Expr, f: impl FnOnce() -> Expr) -> Expr {
-    let mut locals = Vec::new();
-    collect_assigned(body, &mut locals);
-    let saved = ACTION_LOCALS.with(|l| l.replace(locals));
+/// Runs `f` with `ACTION_LOCALS` filled as its statements are walked in order.
+fn with_action_locals(_body: &Expr, f: impl FnOnce() -> Expr) -> Expr {
+    let saved = ACTION_LOCALS.with(|l| l.replace(Vec::new()));
     let out = f();
     ACTION_LOCALS.with(|l| l.replace(saved));
     out
@@ -367,8 +365,19 @@ fn unwrap_respond_to_inner(
     }
     let recurse = |e: &Expr| unwrap_respond_to_inner(e, with_format_dispatch, breadth, ctx);
     let new_node = match &*expr.node {
+        // In source order, each statement adding the locals it assigns: a later `respond_to` sees them as the
+        // action's, an earlier one does not (Ruby binds a local from its first assignment on).
         ExprNode::Seq { exprs } => ExprNode::Seq {
-            exprs: exprs.iter().map(&recurse).collect(),
+            exprs: exprs
+                .iter()
+                .map(|e| {
+                    let out = recurse(e);
+                    let mut assigned = Vec::new();
+                    collect_assigned(e, &mut assigned);
+                    ACTION_LOCALS.with(|l| l.borrow_mut().extend(assigned));
+                    out
+                })
+                .collect(),
         },
         ExprNode::If { cond, then_branch, else_branch } => ExprNode::If {
             cond: recurse(cond),
@@ -756,7 +765,11 @@ fn flatten_registered(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_
     let mut sites: Vec<NegotiatedArm> = Vec::new();
     let mut logged = body.clone();
     let mut hoisted = Vec::new();
-    log_registrations(&mut logged, &mut sites, &mut Vec::new(), &mut hoisted);
+    // A name two transaction blocks assign is a local of each in Ruby; one action local would join them.
+    let mut shared = Vec::new();
+    transaction_assignments(body, &mut Vec::new(), &mut shared);
+    log_registrations(&mut logged, &mut sites, &mut shared.clone(), &mut hoisted);
+    hoisted.retain(|n| !shared.contains(n));
     let logged = unwrap_respond_to_inner(&logged, true, breadth, ctx);
     let var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(REGISTERED_ARMS) });
     let int = |n: usize| Expr::new(span, ExprNode::Lit { value: Literal::Int { value: n as i64 } });
@@ -878,7 +891,7 @@ fn flatten_registered(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_
 fn log_registrations(e: &mut Expr, sites: &mut Vec<NegotiatedArm>, block_locals: &mut Vec<Symbol>, hoisted: &mut Vec<Symbol>) {
     if is_arm_call(e) {
         let span = e.span;
-        let mut push_site = |fmt: &str, body: Expr, sites: &mut Vec<NegotiatedArm>| -> Expr {
+        let push_site = |fmt: &str, body: Expr, sites: &mut Vec<NegotiatedArm>| -> Expr {
             sites.push(NegotiatedArm { fmt: fmt.to_string(), body, span, dynamic: None });
             let site = Expr::new(span, ExprNode::Lit { value: Literal::Int { value: (sites.len() - 1) as i64 } });
             Expr::new(
@@ -989,6 +1002,29 @@ fn log_registrations(e: &mut Expr, sites: &mut Vec<NegotiatedArm>, block_locals:
     e.node.for_each_child_mut(&mut |c| log_registrations(c, sites, block_locals, hoisted));
 }
 
+/// Names assigned by more than one `Model.transaction` block under `e`, into `shared`.
+fn transaction_assignments(e: &Expr, seen: &mut Vec<Symbol>, shared: &mut Vec<Symbol>) {
+    if let ExprNode::Send { recv: Some(recv), method, block: Some(block), .. } = &*e.node
+        && method.as_str() == "transaction"
+        && matches!(&*recv.node, ExprNode::Const { .. })
+        && let ExprNode::Lambda { body, .. } = &*block.node
+    {
+        let mut assigned = Vec::new();
+        collect_assigned(body, &mut assigned);
+        assigned.dedup();
+        for name in assigned {
+            if seen.contains(&name) {
+                if !shared.contains(&name) {
+                    shared.push(name);
+                }
+            } else {
+                seen.push(name);
+            }
+        }
+    }
+    e.node.for_each_child(&mut |c| transaction_assignments(c, seen, shared));
+}
+
 /// The names a block binds itself: positional, `*rest`, optional / keyword / `**kwrest`, `&blk`, and `; locals`.
 fn lambda_bindings(e: &Expr) -> Vec<Symbol> {
     let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*e.node else {
@@ -1035,10 +1071,14 @@ fn reads_any(e: &Expr, names: &[Symbol]) -> bool {
                 return;
             }
         }
-        if let ExprNode::Lambda { params, extra_params, body, .. } = &*e.node {
-            // A default reads the bindings declared before it, not the ones after (`|x = i, i = 0|`).
+        if let ExprNode::Lambda { params, extra_params, rest_param, body, .. } = &*e.node {
+            // A default reads the bindings declared before it, not the ones after (`|x = i, i = 0|`); `*rest` comes
+            // before the keywords.
             let mut bound: Vec<Symbol> = params.clone();
             for p in extra_params {
+                if p.keyword {
+                    bound.extend(rest_param.iter().cloned());
+                }
                 if let Some(default) = &p.default {
                     let visible: Vec<Symbol> = names.iter().filter(|n| !bound.contains(n)).cloned().collect();
                     walk(default, &visible, found);
