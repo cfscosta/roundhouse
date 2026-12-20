@@ -172,7 +172,14 @@ enum Kind {
     BelongsTo,
 }
 
-fn targets(model: &Model, names: &[Symbol], options: &Options, models: &[Model], sources: &[crate::span::SourceFile]) -> Option<Vec<Target>> {
+fn targets(
+    model: &Model,
+    names: &[Symbol],
+    options: &Options,
+    models: &[Model],
+    sti_bases: &crate::det::HashMap<String, String>,
+    sources: &[crate::span::SourceFile],
+) -> Option<Vec<Target>> {
     // A Symbol `reject_if:` names one of the model's own instance
     // methods; one it doesn't define (inherited, or from a concern not
     // spliced in) keeps the declaration a reported gap.
@@ -211,7 +218,11 @@ fn targets(model: &Model, names: &[Symbol], options: &Options, models: &[Model],
             };
             // The target is one of the app's models (its constructor and
             // `save!` are the ones the generated source calls).
-            let target_model = models.iter().find(|m| &m.name == class)?;
+            // An STI subclass (a library class under a model) is built as itself, keyed and inversed as its base.
+            let target_model = models.iter().find(|m| &m.name == class).or_else(|| {
+                let base = sti_bases.get(class.0.as_str())?;
+                models.iter().find(|m| m.name.0.as_str() == base)
+            })?;
             // A model keyed by another column (`self.primary_key = …`) too.
             let custom_key = |m: &Model| m.primary_key.as_ref().is_some_and(|k| k.as_str() != "id");
             if custom_key(model) || custom_key(target_model) {
@@ -469,6 +480,7 @@ fn source(target: &Target) -> String {
 /// `included do` declaration has been spliced into its includers.
 pub(crate) fn expand(app: &mut App) {
     let snapshot: Vec<Model> = app.models.clone();
+    let sti_bases = sti_bases(app);
     for model in &mut app.models {
         // Each declaration's generated items, keyed by its index: they take
         // its place, as Rails adds the validation and save callbacks where
@@ -478,7 +490,7 @@ pub(crate) fn expand(app: &mut App) {
         for (index, item) in model.body.iter().enumerate() {
             let ModelBodyItem::Unknown { expr, .. } = item else { continue };
             let Some((names, options)) = declaration(expr) else { continue };
-            let Some(targets) = targets(model, &names, &options, &snapshot, &app.sources) else { continue };
+            let Some(targets) = targets(model, &names, &options, &snapshot, &sti_bases, &app.sources) else { continue };
             let src = format!(
                 "class {}\n{}end\n",
                 model.name.0.as_str().replace("::", "__"),
@@ -509,6 +521,34 @@ pub(crate) fn expand(app: &mut App) {
             }
         }
     }
+}
+
+/// Each library class whose ancestry reaches a model, to that model: an STI subclass and its base.
+fn sti_bases(app: &App) -> crate::det::HashMap<String, String> {
+    let models: crate::det::HashSet<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
+    let parents: crate::det::HashMap<&str, &str> = app
+        .library_classes
+        .iter()
+        .filter(|c| !c.is_module)
+        .filter_map(|c| c.parent.as_ref().map(|p| (c.name.0.as_str(), p.0.as_str())))
+        .collect();
+    let mut out = crate::det::HashMap::default();
+    for (&class, _) in &parents {
+        let mut current = class;
+        let mut steps = 0;
+        while let Some(&parent) = parents.get(current) {
+            if models.contains(parent) {
+                out.insert(class.to_string(), parent.to_string());
+                break;
+            }
+            current = parent;
+            steps += 1;
+            if steps > 16 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// `has_many :x, autosave: true` without `accepts_nested_attributes_for`

@@ -602,3 +602,33 @@ fn a_reject_if_method_the_model_lacks_stays_reported() {
     );
     assert!(stderr.contains("accepts_nested_attributes_for not supported"), "{stderr}");
 }
+
+/// An association whose `class_name:` is an STI subclass (oracle `nested_attributes_sti/oracle.rb`): the writer
+/// builds that subclass, its `type` written, and updates and destroys among the subclass's records. The target
+/// used to be no model of the app, and the declaration was refused.
+fn sti_app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit("db/schema.rb", "    t.string \"commenter\"\n", "    t.string \"commenter\"\n    t.string \"type\"\n")
+        .edit(
+            "app/models/article.rb",
+            "  has_many :comments, dependent: :destroy\n",
+            "  has_many :comments, dependent: :destroy\n  has_many :special_comments, class_name: \"SpecialComment\"\n  has_one :pinned_comment, class_name: \"PinnedComment\", dependent: :destroy\n  accepts_nested_attributes_for :special_comments, allow_destroy: true\n  accepts_nested_attributes_for :pinned_comment\n",
+        )
+        .write("app/models/special_comment.rb", "class SpecialComment < Comment\nend\n")
+        .write("app/models/pinned_comment.rb", "class PinnedComment < Comment\nend\n")
+}
+
+#[test]
+fn nested_attributes_over_sti_targets_on_ruby() {
+    let run = sti_app().run_ruby(include_str!("support/nested_attributes_sti/script.rb"));
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), include_str!("support/nested_attributes_sti/expected.txt").trim());
+}
+
+#[test]
+#[ignore = "requires Spinel; run in its CI lane"]
+fn nested_attributes_over_sti_targets_on_spinel() {
+    let run = sti_app().run_spinel(include_str!("support/nested_attributes_sti/script.rb"));
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), include_str!("support/nested_attributes_sti/expected.txt").trim());
+}
