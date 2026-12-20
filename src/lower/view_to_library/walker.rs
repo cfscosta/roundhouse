@@ -1328,8 +1328,8 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     }
 
     // The call form of the builder, `<%= tag(:meta, property: "og:title") %>`: `tag.meta(...)` with the element
-    // named by the first argument. Rails' `tag(:br)` writes `<br />` where the builder writes `<br>`; nothing reads
-    // the difference in HTML.
+    // named by the first argument. Rails' `tag(:br)` writes `<br />` where the builder writes `<br>`, so
+    // the call form closes a void element with ` />`.
     if let ExprNode::Send { recv: None, method, args: sa, block: None, .. } = &*inner.node
         && method.as_str() == "tag"
         && !ctx.is_local("tag")
@@ -1343,7 +1343,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             _ => false,
         }
     {
-        return emit_tag_builder_void_or_content(element.as_str(), &sa[1..], ctx);
+        return emit_tag_builder_void_or_content(element.as_str(), &sa[1..], true, ctx);
     }
 
     // ActionView dynamic tag builder: `<%= tag.<element>(opts) do
@@ -1390,7 +1390,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 if m.as_str() == "tag" && args.is_empty()
         );
         if is_bare_tag && !ctx.is_local("tag") {
-            return emit_tag_builder_void_or_content(method.as_str(), sa, ctx);
+            return emit_tag_builder_void_or_content(method.as_str(), sa, false, ctx);
         }
     }
 

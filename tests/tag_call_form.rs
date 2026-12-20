@@ -1,6 +1,6 @@
 //! The call form of the tag helper, `tag(:meta, property: "…")`, renders as the builder's `tag.meta(…)` does.
 //! It stayed a bare `tag(…)` send that nothing defined, and its markup was escaped as text.
-//! Rails writes `<br />` for the call form and the builder `<br>`; the test reads only what both write.
+//! Rails writes `<br />` for the call form and the builder `<br>`; the call form closes a void element with ` />` as Rails does.
 
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
@@ -13,7 +13,7 @@ fn tag_call_form_in_a_view_writes_the_element_unescaped() {
         .write("app/controllers/probes_controller.rb", CONTROLLER)
         .write(
             "app/views/probes/show.html.erb",
-            "<%= tag(:meta, property: \"og:title\", content: \"A & B\") %>\n<%= tag(:link, rel: \"canonical\", href: \"/x\") %>\n",
+            "<%= tag(:meta, property: \"og:title\", content: \"A & B\") %>\n<%= tag(:link, rel: \"canonical\", href: \"/x\") %>\n<%= tag(:br) %>\n",
         )
         .edit(
             "config/routes.rb",
@@ -30,6 +30,7 @@ class ProbesControllerTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_includes response.body, '<meta property="og:title" content="A &amp; B"'
     assert_includes response.body, '<link rel="canonical" href="/x"'
+    assert_includes response.body, "<br />"
     refute_includes response.body, "&lt;meta"
   end
 end
