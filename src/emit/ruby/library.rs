@@ -3569,7 +3569,7 @@ fn sti_dispatch(type_read: &Expr, subs: &[ClassId], new_args: &[Expr], span: Spa
 /// rewrite in `lower::has_one_builder`; CRuby models expose the real methods
 /// so dynamic/untyped receivers, blocks, positional hashes, and association
 /// caching all match Rails.
-pub(crate) fn apply_has_one_builders(lcs: &mut [LibraryClass], app: &App) {
+pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
     use crate::dialect::Association;
     use std::fmt::Write;
 
@@ -3577,6 +3577,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut [LibraryClass], app: &App) {
         return;
     }
 
+    let mut generated: Vec<LibraryClass> = Vec::new();
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
         let mut assocs: Vec<(Symbol, ClassId, Symbol, Symbol, Option<Symbol>, Span)> = Vec::new();
@@ -3607,6 +3608,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut [LibraryClass], app: &App) {
             continue;
         }
         let owner = model.name.0.as_str();
+        let mut module: Option<LibraryClass> = None;
         for (name, target, fk, owner_key, as_interface, span) in assocs {
             let n = name.as_str();
             let fk = fk.as_str();
@@ -3617,7 +3619,9 @@ pub(crate) fn apply_has_one_builders(lcs: &mut [LibraryClass], app: &App) {
                 None => String::new(),
             };
             let mut src = String::new();
-            let _ = writeln!(src, "class {owner}");
+            // Not the model class itself: as Rails' GeneratedAssociationMethods, a module the model includes first, so
+            // the model's own def and its concerns override a builder and reach it through `super`.
+            let _ = writeln!(src, "module {owner}::GeneratedAssociationMethods");
             let _ = write!(
                 src,
                 "  def build_{n}(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
@@ -3669,27 +3673,29 @@ pub(crate) fn apply_has_one_builders(lcs: &mut [LibraryClass], app: &App) {
             if !diags.is_empty() {
                 continue;
             }
-            for mut m in classes.into_iter().flat_map(|c| c.methods) {
-                if lc
-                    .methods
-                    .iter()
-                    .any(|x| x.name == m.name && x.receiver == MethodReceiver::Instance)
-                {
-                    continue;
+            for mut c in classes {
+                for m in &mut c.methods {
+                    m.body.inherit_span(span);
                 }
-                // Not only the class's own methods: a class-local builder would shadow an included concern's override.
-                if crate::app::model_includes(model).iter().any(|id| {
-                    app.library_classes.iter().any(|c| {
-                        c.name == *id && c.methods.iter().any(|x| x.name == m.name && x.receiver == MethodReceiver::Instance)
-                    })
-                }) {
-                    continue;
+                match module.as_mut() {
+                    Some(existing) => existing.methods.append(&mut c.methods),
+                    None => module = Some(c),
                 }
-                m.body.inherit_span(span);
-                lc.methods.push(m);
             }
         }
+        if let Some(mut module) = module {
+            module.origin = Some(crate::dialect::LibraryClassOrigin::GeneratedAssociationMethods);
+            lc.includes.insert(0, module.name.clone());
+            if !lc.include_spans.is_empty() {
+                lc.include_spans.insert(0, Span::synthetic());
+            }
+            if lc.include_statements.len() + 1 == lc.includes.len() {
+                lc.include_statements.insert(0, u32::MAX);
+            }
+            generated.push(module);
+        }
     }
+    lcs.extend(generated);
 }
 
 pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
@@ -11285,7 +11291,10 @@ fn emit_library_class_decl_inner(
         // own root, matched nothing, and campfire's guarded channel
         // included a module with no require to load it.
         let path: Vec<String> = inc.0.as_str().split("::").map(str::to_string).collect();
-        if let Some(anchor) = require_path_for_body_const(&path, app, classes, name) {
+        // Not only the ingested classes: a synthesized module the class includes (a model's generated
+        // association methods) is no library class of the app, so the body-const resolver cannot name its file.
+        let synthesized_anchor = synthesized_siblings.iter().find(|(n, _)| n == inc.0.as_str()).map(|(_, a)| a.clone());
+        if let Some(anchor) = synthesized_anchor.or_else(|| require_path_for_body_const(&path, app, classes, name)) {
             if anchor != self_anchor {
                 let nested_prefix = format!("{self_anchor}/");
                 if anchor.starts_with(&nested_prefix)

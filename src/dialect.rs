@@ -1441,6 +1441,9 @@ pub struct RepresentableField {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "template", rename_all = "snake_case")]
 pub enum LibraryClassOrigin {
+    /// The `has_one` builders of a model (ruby family), in the module the model includes first, as Rails'
+    /// GeneratedAssociationMethods: the model's own methods and its concerns override them and reach them by `super`.
+    GeneratedAssociationMethods,
     /// Methods lifted from a constant-assigned `Data.define` block. The call span
     /// links this class to its owner's constant so emission restores the block
     /// without changing its declaration order or lexical scope.
