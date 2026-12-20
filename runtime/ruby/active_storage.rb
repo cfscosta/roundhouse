@@ -1976,14 +1976,28 @@ module ActiveStorage
         next if kept.include?(bid)
         kept.push(bid)
         blob = Blob.find(bid)
-        attach_blob(blob) unless blob.nil?
+        _insert_attachment(blob) unless blob.nil?
       end
       nil
     end
 
     # APPEND — prior attachments under `@name` stay. One's `attach_blob`
-    # purges first; Many must not.
+    # purges first; Many must not. A blob that is attached already stays
+    # attached once, as Rails keeps it: the index of its migration is
+    # unique for a record, a name and a blob.
     def attach_blob(blob)
+      @rows_loaded = false
+      rows = attachments
+      i = 0
+      while i < rows.length
+        held = rows[i].blob
+        return nil if !(held.nil?) && held.id == blob.id
+        i += 1
+      end
+      _insert_attachment(blob)
+    end
+
+    def _insert_attachment(blob)
       # Rails keeps the attachment of a record that is not saved yet
       # until `save`. This proxy keeps no such changes, and a row for
       # record 0 would belong to no record.
