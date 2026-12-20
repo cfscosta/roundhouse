@@ -153,3 +153,57 @@ fn an_import_is_grounded_beside_a_class_whose_errors_are_strings() {
         .check_errors();
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// Elements that may be errors, or that nothing types, are a rival's.
+#[test]
+fn an_import_stays_an_error_beside_a_class_whose_errors_may_be_errors() {
+    for body in ["t = Topic.new(title: \"\")\n    t.valid?\n    t.errors.objects", "@errors ||= []"] {
+        let errors = app(FORM)
+            .write("app/models/wrapper.rb", &format!("class Wrapper\n  include ActiveModel::Model\n  attr_accessor :x\n\n  def errors\n    {body}\n  end\nend\n"))
+            .check_errors();
+        assert!(errors.iter().any(|e| e.contains("import")), "{body}: {errors:?}");
+    }
+}
+
+/// `@errors` is the framework's in a form's subclass, and beside the app's own write of it.
+#[test]
+fn a_read_of_the_errors_ivar_sees_what_the_framework_wrote() {
+    emit_and_run::empty_app()
+        .write("app/forms/base_form.rb", "class BaseForm\n  include ActiveModel::Model\n  attr_accessor :name\n  validates :name, presence: true\nend\n")
+        .write("app/forms/signup_form.rb", "class SignupForm < BaseForm\n  def ok?\n    valid?\n    @errors.blank?\n  end\nend\n")
+        .write("app/services/step_form.rb", "class StepForm\n  include ActiveModel::Model\n  attr_accessor :user\n\n  def initialize(user)\n    @user = user\n    @errors = nil\n  end\n\n  def update\n    errors.add(:base, \"no user\") if @user.nil?\n  end\n\n  def success?\n    @errors.blank?\n  end\nend\n")
+        .run_ruby("raise 'inherited' if SignupForm.new(name: '').ok?\nraise 'named' unless SignupForm.new(name: 'a').ok?\ns = StepForm.new(nil)\nraise 'before' unless s.success?\ns.update\nraise 'after' if s.success?\nputs 'ok'\n")
+        .assert_passes();
+}
+
+/// A file's classes and constants written beside the form, where the
+/// library walk took them before the form was a model.
+#[test]
+fn what_a_file_writes_beside_its_form_is_kept() {
+    for dir in ["app/services", "lib"] {
+        emit_and_run::empty_app()
+            .write(&format!("{dir}/submit_form.rb"), "SubmissionError = Class.new(StandardError)\nLIMITS = [1, 2].freeze\nOutcome = Data.define(:code)\nclass SubmitForm\n  include ActiveModel::Model\n  attr_accessor :name\n\n  def submit\n    raise SubmissionError, \"no name\" if name.nil?\n    Outcome.new(code: LIMITS.last)\n  end\nend\n")
+            .run_ruby("raise 'code' unless SubmitForm.new(name: 'a').submit.code == 2\nbegin\n  SubmitForm.new.submit\n  raise 'passed'\nrescue SubmissionError => e\n  raise e.message unless e.message == 'no name'\nend\nputs 'ok'\n")
+            .assert_passes();
+    }
+}
+
+/// The module that makes a parent a form may follow another in one `include`.
+#[test]
+fn a_subclass_inherits_from_a_parent_that_includes_two_modules_at_once() {
+    emit_and_run::empty_app()
+        .write("app/forms/base_form.rb", "class BaseForm\n  include ActiveModel::Attributes, ActiveModel::Model\n  attribute :name, :string\n  validates :name, presence: true\nend\n")
+        .write("app/forms/signup_form.rb", "class SignupForm < BaseForm\n  attr_accessor :email\nend\n")
+        .run_ruby("f = SignupForm.new(name: '', email: 'e')\nraise 'valid' if f.valid?\nraise f.email.inspect unless f.email == 'e'\nputs 'ok'\n")
+        .assert_passes();
+}
+
+/// A nested class whose `errors` another file's opening defines.
+#[test]
+fn a_nested_class_reads_the_errors_another_opening_defines() {
+    emit_and_run::empty_app()
+        .write("app/services/host.rb", "class Host\n  def host\n    1\n  end\n\n  class Form\n    include ActiveModel::Model\n    attr_accessor :title\n\n    def problems\n      errors\n    end\n  end\nend\n")
+        .write("app/services/host_more.rb", "class Host\n  class Form\n    def errors\n      [\"x\"]\n    end\n  end\nend\n")
+        .run_ruby("raise 'problems' unless Host::Form.new(title: 'a').problems == ['x']\nputs 'ok'\n")
+        .assert_passes();
+}

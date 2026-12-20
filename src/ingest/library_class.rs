@@ -533,6 +533,47 @@ pub fn ingest_library_classes_beside(
     ingest_library_classes_impl(source, file, Walk::Beside(model))
 }
 
+/// [`ingest_library_classes_beside`] for an app's own file, with what it
+/// writes at file level: the `Class.new` and `Data.define` classes too, and
+/// the constants the library walk hoists onto the model's class, for the
+/// model's body to take.
+///
+/// That walk reads the model's class as well, to see which class reads which
+/// constant. One it refuses (an alias of a method the model synthesizes)
+/// leaves the declarations out, and a read of them reported.
+pub(super) fn ingest_app_file_beside(
+    source: &[u8],
+    file: &str,
+    model: &str,
+) -> IngestResult<(Vec<LibraryClass>, Vec<(Symbol, Expr)>)> {
+    let beside = ingest_library_classes_beside(source, file, model)?;
+    let result = super::prism::parse_silent(source);
+    let root = result.node();
+    let written: Vec<(u32, u32)> = root
+        .as_program_node()
+        .into_iter()
+        .flat_map(|program| program.statements().body().iter().collect::<Vec<_>>())
+        .filter(|stmt| stmt.as_constant_write_node().is_some() || stmt.as_constant_path_write_node().is_some())
+        .map(|stmt| (stmt.location().start_offset() as u32, stmt.location().end_offset() as u32))
+        .collect();
+    if written.is_empty() {
+        return Ok((beside, Vec::new()));
+    }
+    let (Ok(nested), Ok(mut classes)) =
+        (ingest_nested_library_classes(source, file, model), ingest_app_library_classes(source, file))
+    else {
+        return Ok((beside, Vec::new()));
+    };
+    let hoisted = classes
+        .iter_mut()
+        .filter(|class| class.name.0.as_str() == model)
+        .flat_map(|class| std::mem::take(&mut class.constants))
+        .filter(|(_, value)| written.iter().any(|(start, end)| (*start..*end).contains(&value.span.start)))
+        .collect();
+    classes.retain(|class| class.name.0.as_str() != model && !nested.iter().any(|n| n.name == class.name));
+    Ok((classes, hoisted))
+}
+
 #[derive(Clone, Copy)]
 enum Walk<'a> {
     All,

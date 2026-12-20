@@ -3102,10 +3102,11 @@ impl Analyzer {
             }
             // A tableless model's `errors` fills `@errors`, which no source
             // line writes: unseeded, a read of it was nil alone, and
-            // `@errors.blank?` folded to true.
-            if model.parent.is_none()
-                && crate::lower::model_to_library::validations::includes_active_model_validations(model)
-            {
+            // `@errors.blank?` folded to true. A form's subclass carries the
+            // parent's `include` (`inherit_tableless_parents`).
+            let tableless = !self.classes.get(&model.name).is_some_and(|cls| cls.active_record_model)
+                && crate::lower::model_to_library::validations::includes_active_model_validations(model);
+            if tableless {
                 class_ivars.entry(Symbol::from("errors")).or_insert(Ty::Union {
                     variants: vec![Ty::Class { id: ClassId(Symbol::from("ActiveModel::Errors")), args: vec![].into() }, Ty::Nil].into(),
                 });
@@ -3209,6 +3210,12 @@ impl Analyzer {
                         ty
                     } else {
                         crate::analyze::body::union_of(ty, Ty::Nil)
+                    };
+                    // The app's own `@errors = nil` adds to what `errors` fills, and does not replace it.
+                    let framework = reseeded.get(&name).filter(|_| tableless && name.as_str() == "errors").cloned();
+                    let union_ty = match framework {
+                        Some(seed) => crate::analyze::body::union_of(seed, union_ty),
+                        None => union_ty,
                     };
                     reseeded.insert(name, union_ty);
                 }

@@ -275,8 +275,54 @@ pub struct AttachablePartial {
 /// (`attachable_partials`); classes named by content type are read
 /// directly. Deterministic: models in app order, then library classes.
 pub fn attachable_partial_bindings(app: &App) -> Vec<AttachablePartial> {
+    // A class the node names by content type has no table: a file's own
+    // `include ActiveModel::Model` class is a tableless model, any other a
+    // library class.
+    let mut by_content_type: Vec<AttachablePartial> = Vec::new();
+    let tableless = app.models.iter().filter(|m| m.parent.is_none()).map(|m| (&m.name, m.methods().collect::<Vec<_>>(), model_constants(m)));
+    let library = app
+        .library_classes
+        .iter()
+        .filter(|lc| !lc.is_module)
+        .map(|lc| (&lc.name, lc.methods.iter().collect::<Vec<_>>(), lc.constants.clone()));
+    for (class, methods, constants) in tableless.chain(library) {
+        if by_content_type.iter().any(|b| b.class == *class) {
+            continue;
+        }
+        let partial = methods
+            .iter()
+            .find_map(|m| partial_path_literal(m))
+            .or_else(|| methods.iter().find_map(|m| literal_of(m, "to_partial_path")));
+        let Some(partial) = partial else { continue };
+        let content_type = methods
+            .iter()
+            .find_map(|m| literal_or_constant_of(m, "attachable_content_type", &constants, Some(class)));
+        // Only a class the framework could hand a node to: one the
+        // sgid names (a model, handled below) or one that builds
+        // itself from the node by content type. A class with
+        // a `to_partial_path` and neither is some other partial owner.
+        if content_type.is_none() {
+            continue;
+        }
+        let has_from_node =
+            methods.iter().any(|m| m.name.as_str() == "from_node" && m.receiver == MethodReceiver::Class);
+        if !has_from_node {
+            continue;
+        }
+        by_content_type.push(AttachablePartial {
+            local: element_of(class),
+            class: class.clone(),
+            partial,
+            content_type,
+            plain_text: methods.iter().any(|m| plain_text_representation(m).is_some()),
+        });
+    }
     let mut out = Vec::new();
     for (class, partial) in attachable_partials(app) {
+        // It builds itself from the node, which has no sgid to find it by.
+        if by_content_type.iter().any(|b| b.class == class) {
+            continue;
+        }
         let plain_text = app
             .models
             .iter()
@@ -290,47 +336,7 @@ pub fn attachable_partial_bindings(app: &App) -> Vec<AttachablePartial> {
             plain_text,
         });
     }
-    // A class the node names by content type has no table: a file's own
-    // `include ActiveModel::Model` class is a tableless model, any other a
-    // library class.
-    let tableless = app.models.iter().map(|m| (&m.name, m.methods().collect::<Vec<_>>(), model_constants(m)));
-    let library = app
-        .library_classes
-        .iter()
-        .filter(|lc| !lc.is_module)
-        .map(|lc| (&lc.name, lc.methods.iter().collect::<Vec<_>>(), lc.constants.clone()));
-    for (class, methods, constants) in tableless.chain(library) {
-        if out.iter().any(|b| b.class == *class) {
-            continue;
-        }
-        let partial = methods
-            .iter()
-            .find_map(|m| partial_path_literal(m))
-            .or_else(|| methods.iter().find_map(|m| literal_of(m, "to_partial_path")));
-        let Some(partial) = partial else { continue };
-        let content_type = methods
-            .iter()
-            .find_map(|m| literal_or_constant_of(m, "attachable_content_type", &constants, Some(class)));
-        // Only a class the framework could hand a node to: one the
-        // sgid names (a model, handled above) or one that builds
-        // itself from the node by content type. A class with
-        // a `to_partial_path` and neither is some other partial owner.
-        if content_type.is_none() {
-            continue;
-        }
-        let has_from_node =
-            methods.iter().any(|m| m.name.as_str() == "from_node" && m.receiver == MethodReceiver::Class);
-        if !has_from_node {
-            continue;
-        }
-        out.push(AttachablePartial {
-            local: element_of(class),
-            class: class.clone(),
-            partial,
-            content_type,
-            plain_text: methods.iter().any(|m| plain_text_representation(m).is_some()),
-        });
-    }
+    out.extend(by_content_type);
     out
 }
 

@@ -1599,6 +1599,9 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     Ok(Some(model)) => {
                         let outer = model.name.clone();
                         app.models.push(model);
+                        if !gem_libs.iter().any(|lib| entry.starts_with(lib)) {
+                            boot_required_gem_files(vfs, &mut app, &gem_libs, &source, &path_str);
+                        }
                         let mut beside_names: Vec<crate::ident::ClassId> = Vec::new();
                         // A gem's file runs more than its declaration when
                         // it loads: a require written below the class runs
@@ -1620,7 +1623,18 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                         // takes the file's program out with it, as
                         // the program would name the refused class.
                         let (beside, aliases) = super::inherited_alias::capturing(|| {
-                            super::library_class::ingest_library_classes_beside(&source, &path_str, outer.0.as_str())
+                            if gem_libs.iter().any(|lib| entry.starts_with(lib)) {
+                                super::library_class::ingest_library_classes_beside(&source, &path_str, outer.0.as_str())
+                                    .map(|classes| (classes, Vec::new()))
+                            } else {
+                                super::library_class::ingest_app_file_beside(&source, &path_str, outer.0.as_str())
+                            }
+                        });
+                        let beside = beside.map(|(classes, constants)| {
+                            if let Some(model) = app.models.last_mut() {
+                                model.body.splice(0..0, constants.into_iter().map(|(name, value)| file_constant_item(name, value)));
+                            }
+                            classes
                         });
                         match beside {
                             Ok(beside) if !beside.is_empty() => {
@@ -1732,17 +1746,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     // A gem's file runs more than its declarations when it
                     // loads (`file_program`).
                     if !gem_libs.iter().any(|lib| entry.starts_with(lib)) {
-                        // An app file loads at boot; the gem files it
-                        // requires load with it.
-                        for feature in super::file_program::literal_requires(&source, &path_str) {
-                            let file = if feature.ends_with(".rb") { feature } else { format!("{feature}.rb") };
-                            let found = gem_libs.iter().map(|lib| lib.join(&file)).find(|path| vfs.exists(path));
-                            if let Some(found) = found.map(|f| f.display().to_string()) {
-                                if !app.boot_gem_entries.contains(&found) {
-                                    app.boot_gem_entries.push(found);
-                                }
-                            }
-                        }
+                        boot_required_gem_files(vfs, &mut app, &gem_libs, &source, &path_str);
                     }
                     // Not a gem's `lib/` alone: its `app/` holds them too (devise's `if defined?(ActionMailer)
                     // class Devise::Mailer …`), which no program loads but Rails' autoload.
@@ -13503,6 +13507,30 @@ fn required_ignored_lib_files<V: Vfs + ?Sized>(
     }
     out.sort();
     out
+}
+
+/// An app file loads at boot; the gem files it requires load with it.
+fn boot_required_gem_files<V: Vfs + ?Sized>(vfs: &V, app: &mut App, gem_libs: &[PathBuf], source: &[u8], path: &str) {
+    for feature in super::file_program::literal_requires(source, path) {
+        let file = if feature.ends_with(".rb") { feature } else { format!("{feature}.rb") };
+        let found = gem_libs.iter().map(|lib| lib.join(&file)).find(|path| vfs.exists(path));
+        if let Some(found) = found.map(|f| f.display().to_string())
+            && !app.boot_gem_entries.contains(&found)
+        {
+            app.boot_gem_entries.push(found);
+        }
+    }
+}
+
+/// A constant written at file level, as the first of a model's body.
+fn file_constant_item(name: crate::ident::Symbol, value: crate::expr::Expr) -> crate::dialect::ModelBodyItem {
+    let span = value.span;
+    let target = crate::expr::LValue::Const { path: vec![name].into() };
+    crate::dialect::ModelBodyItem::Unknown {
+        expr: crate::expr::Expr::new(span, crate::expr::ExprNode::Assign { target, value }),
+        leading_comments: Vec::new(),
+        leading_blank_line: false,
+    }
 }
 
 /// The gem-source files the boot loads (`App::boot_gem_entries`), in

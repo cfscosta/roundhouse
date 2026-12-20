@@ -65,12 +65,15 @@ const MODULE: &str = "ActiveModel::Model";
 
 pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
+    // Each opening of a class is an entry of its own.
+    let defines_errors: crate::det::HashSet<ClassId> =
+        app.library_classes.iter().filter(|lc| defines(lc, "errors")).map(|lc| lc.name.clone()).collect();
     for lc in &mut app.library_classes {
         if !lc.includes.iter().any(|i| i.0.as_str() == MODULE) {
             continue;
         }
         let errors_read = lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).find_map(|m| reads_errors(&m.body));
-        if let Some(span) = errors_read.filter(|_| !defines(lc, "errors")) {
+        if let Some(span) = errors_read.filter(|_| !defines_errors.contains(&lc.name)) {
             let reason = "class reads `errors`, which only a file's own tableless model has";
             let mut diag = crate::lower::residue_diagnostic(
                 "active_model_model",

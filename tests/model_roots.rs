@@ -181,3 +181,22 @@ fn a_tableless_active_model_is_one_in_any_directory() {
         assert!(!emitted.contains("def note"), "{path}:\n{emitted}");
     }
 }
+
+/// A gem file a form requires loads at boot, as one a plain service requires does.
+#[test]
+fn a_gem_file_a_form_requires_is_loaded_at_boot() {
+    for include in ["", "  include ActiveModel::Model\n"] {
+        let form = format!("require \"tally/extras\"\n\nclass CountForm\n{include}  attr_accessor :name\n\n  def label\n    \"n\"\n  end\nend\n");
+        let files = [
+            ("Gemfile", "gem \"tally\", path: \"vendor/tally\", require: false\n"),
+            ("Gemfile.lock", "PATH\n  remote: vendor/tally\n  specs:\n    tally (0.1.0)\n\nGEM\n  specs:\n\nDEPENDENCIES\n  tally!\n"),
+            ("vendor/tally/tally.gemspec", "Gem::Specification.new do |s|\n  s.name = \"tally\"\n  s.version = \"0.1.0\"\nend\n"),
+            ("vendor/tally/lib/tally.rb", "module Tally\n  LOADED = []\nend\n"),
+            ("vendor/tally/lib/tally/extras.rb", "require \"tally\"\nTally::LOADED << :extras\n"),
+            ("app/services/count_form.rb", form.as_str()),
+        ];
+        let tree = files.iter().map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec())).collect();
+        let app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+        assert!(app.boot_gem_entries.iter().any(|e| e.ends_with("tally/extras.rb")), "{include:?}: {:?}", app.boot_gem_entries);
+    }
+}

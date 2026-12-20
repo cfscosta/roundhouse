@@ -77,7 +77,19 @@ impl BodyTyper<'_> {
                 Some(Ty::Fn(f)) => Some(&*f.ret),
                 ty => ty,
             };
-            own && !matches!(ty, Some(Ty::Array { .. } | Ty::Hash { .. } | Ty::Str))
+            own && !ty.is_some_and(yields_no_error)
         })
+    }
+}
+
+/// Can nothing `errors` of this type yields be an `ActiveModel::Error`? An
+/// Array of errors (`record.errors.objects`), or of elements nothing types,
+/// may hand another object's on.
+fn yields_no_error(ty: &Ty) -> bool {
+    match ty {
+        Ty::Array { elem } => {
+            matches!(&**elem, Ty::Str | Ty::Sym | Ty::Int | Ty::Float | Ty::Bool | Ty::Nil | Ty::Array { .. } | Ty::Hash { .. })
+        }
+        _ => matches!(ty, Ty::Hash { .. } | Ty::Str),
     }
 }
