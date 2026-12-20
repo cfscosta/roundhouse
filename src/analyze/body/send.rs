@@ -784,6 +784,50 @@ impl<'a> BodyTyper<'a> {
                 }
             }
         }
+        // `form.fields_for :detail do |detail|`: Rails builds the nested builder, of the parent's class, for the record a
+        // nested-attributes association answers (each record of a collection), or for the object given after the name.
+        if method.as_str() == "fields_for"
+            && let Some(Ty::Class { id, args: model_args }) = recv_ty.map(super::narrowing::remove_nil).as_ref()
+            && let [model] = model_args.as_slice()
+            && let Some(name) = params.first()
+            && let Some(ExprNode::Lit { value: crate::expr::Literal::Sym { value: assoc } }) = args.first().map(|a| &*a.node)
+        {
+            let given = args.get(1).filter(|a| !matches!(&*a.node, ExprNode::Hash { .. }));
+            let record = match given {
+                Some(object) => object.ty.clone(),
+                None => Some(self.dispatch(Some(model), assoc, None, &[])),
+            };
+            // Rails' `nested_attributes_association?`: only then is a collection's builder each record's; otherwise the
+            // builder is the collection's own.
+            let writer = Symbol::from(format!("{}_attributes=", assoc.as_str()));
+            let nested = matches!(model, Ty::Class { id, .. } if {
+                let mut seen = crate::det::HashSet::default();
+                let mut queue = vec![id.clone()];
+                let mut found = false;
+                while let Some(cid) = queue.pop() {
+                    if !seen.insert(cid.clone()) { continue; }
+                    let Some(info) = self.classes().get(&cid) else { continue };
+                    if info.source_instance_methods.contains(&writer) || info.instance_methods.contains_key(&writer) {
+                        found = true;
+                        break;
+                    }
+                    queue.extend(info.parent.iter().cloned());
+                    queue.extend(info.includes.iter().cloned());
+                }
+                found
+            });
+            // Without nested attributes and no object given, Rails' nested builder holds nil.
+            let record = if nested || given.is_some() { record } else { None };
+            let child = record.map(|t| match super::narrowing::remove_nil(&t) {
+                Ty::Relation { of } if nested => Ty::Class { id: of.clone(), args: vec![].into() },
+                Ty::Array { elem } if nested => (*elem).clone(),
+                other => other,
+            });
+            if let Some(child @ Ty::Class { .. }) = child {
+                new_ctx.local_bindings.insert(name.clone(), Ty::Class { id: id.clone(), args: vec![child].into() });
+                return new_ctx;
+            }
+        }
         // `each_with_object(memo) { |elem, memo| … }` yields the seed object itself beside each element.
         if !class_object_receiver
             && matches!(method.as_str(), "each_with_object" | "with_object")
