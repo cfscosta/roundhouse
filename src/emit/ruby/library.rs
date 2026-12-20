@@ -14546,6 +14546,15 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 continue;
             }
             cast_param_reads(value, &param, cast);
+            // Not the column's type for the parameter: the writer casts whatever it is handed, and a sidecar declaring
+            // `Integer?` makes Spinel trust a seed a caller outside the app contradicts (`w.count = "5"`).
+            if let Some(Ty::Fn(f)) = m.signature.as_mut() {
+                let mut params: Vec<crate::ty::Param> = f.params.to_vec();
+                if let Some(first) = params.first_mut() {
+                    first.ty = std::sync::Arc::new(Ty::Untyped);
+                }
+                f.params = params.into();
+            }
             if checked.contains(&col) {
                 let keep_raw = sp_expr(ExprNode::Assign {
                     target: crate::expr::LValue::Ivar { name: raw_ivar(&col) },
