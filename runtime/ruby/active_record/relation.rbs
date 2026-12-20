@@ -58,6 +58,7 @@ module ActiveRecord
         bool none,
         bool opaque,
         String? from,
+        String? from_name,
         bool readonly,
         String lock_clause,
         bool friendly,
@@ -114,6 +115,7 @@ module ActiveRecord
     @includes: Array[Symbol | Hash[Symbol, Symbol | EagerFilter]]
 
     @from: String?
+    @from_name: String?
     @ctes: Array[String]
     @shared_wheres: bool
     @shared_joins: bool

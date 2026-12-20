@@ -5399,7 +5399,9 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
         // (`k: v, **opts` is the send `{ k: v }.merge(opts)`), so whatever
         // takes the position takes the mark.
         let splat = a.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
-        if ctx.relation_params.is_some_and(|p| p.chains(&method, i)) {
+        // `Comment.from(comments, :comments)` reads from the association's relation, not its loaded records.
+        let reads_from = i == 0 && method.as_str() == "from";
+        if reads_from || ctx.relation_params.is_some_and(|p| p.chains(&method, i)) {
             relation_argument(a, ctx, locals);
         }
         rewrite(a, &arg_ctx, locals);

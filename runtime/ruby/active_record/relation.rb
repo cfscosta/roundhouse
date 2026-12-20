@@ -211,6 +211,8 @@ module ActiveRecord
       @opaque_wheres = false
       @hash_columns = []
       @from = nil
+      # The name a relation given to `from` goes by there (`from(rel, :recent)`).
+      @from_name = nil
       @ctes = []
       # `readonly`: every record this relation loads is read-only.
       @readonly = false
@@ -301,6 +303,7 @@ module ActiveRecord
         @none,
         @opaque_wheres,
         @from,
+        @from_name,
         @readonly,
         @lock_clause,
         @friendly,
@@ -308,7 +311,7 @@ module ActiveRecord
       )
     end
 
-    def take_query_scalars(select_sql, distinct, hints, limit, offset, skip_preloading, null, none, opaque, from, readonly, lock_clause, friendly, reordering)
+    def take_query_scalars(select_sql, distinct, hints, limit, offset, skip_preloading, null, none, opaque, from, from_name, readonly, lock_clause, friendly, reordering)
       @select_sql = select_sql
       @distinct = distinct
       @optimizer_hints = hints
@@ -319,6 +322,7 @@ module ActiveRecord
       @none = none
       @opaque_wheres = opaque
       @from = from
+      @from_name = from_name
       @readonly = readonly
       @lock_clause = lock_clause
       @friendly = friendly
@@ -641,7 +645,13 @@ module ActiveRecord
 
     def from!(source, subquery_name = nil)
       unload_records
-      @from = source.is_a?(Relation) ? "(#{source.bound_sql}) #{subquery_name || "subquery"}" : source
+      if source.is_a?(Relation)
+        @from_name = (subquery_name || "subquery").to_s
+        @from = "(#{source.bound_sql}) #{@from_name}"
+      else
+        @from_name = nil
+        @from = source
+      end
       self
     end
 
@@ -1008,6 +1018,7 @@ module ActiveRecord
         @includes = []
       elsif part == :from
         @from = nil
+        @from_name = nil
       elsif part == :with
         @ctes = []
       elsif part == :lock
@@ -1520,10 +1531,12 @@ module ActiveRecord
       # `GROUP BY "tags"."id"`), so a grouped column stays unambiguous
       # once a join brings in a second table carrying the same column
       # name. Raw strings (expressions, pre-qualified columns) ride
-      # verbatim.
+      # verbatim. Bare where the FROM source is not this table, as in
+      # `aggregate_column`.
+      owner = from_names_table? ? "#{@table}." : ""
       own_groups
       parts.each do |p|
-        @groups << (p.is_a?(Symbol) ? "#{@table}.#{p}" : p.to_s)
+        @groups << (p.is_a?(Symbol) ? "#{owner}#{p}" : p.to_s)
       end
       self
     end
@@ -1635,9 +1648,10 @@ module ActiveRecord
 
     def select_specs!(specs)
       unload_records
+      owner = from_names_table? ? "#{@table}." : ""
       cols = []
       specs.each do |spec|
-        cols << (spec.is_a?(Symbol) ? "#{@table}.#{spec}" : spec.to_s)
+        cols << (spec.is_a?(Symbol) ? "#{owner}#{spec}" : spec.to_s)
       end
       @select_sql = cols.join(", ")
       self
@@ -1818,7 +1832,7 @@ module ActiveRecord
     # Rails' `Merger#merge_multi_values`: the other relation's orderings
     # follow this one's, each term once (`order!`), so a query can order
     # rows ahead of a scope's own ordering and merge the scope's back
-    # after; a reordered other replaces this one's (`reorder!`). A column term here is unqualified (it reads the
+    # after; a reordered other replaces this one's (`reorder!`). A String term here is unqualified (it reads the
     # receiver's output alias), so another table's would sort this
     # relation by the wrong column: that merge raises rather than order
     # the rows wrongly.
@@ -3545,8 +3559,8 @@ module ActiveRecord
     # SQLite and PostgreSQL visitors (`ToSql#prepare_update_statement`)
     # move them into that key subquery, so `owner.items.limit(3)
     # .update_all(...)` writes three rows, not every row the WHERE
-    # matches. The key keeps its own name as an alias: an ordering term
-    # here is unqualified (`order(:id)` is `ORDER BY id`) and reads
+    # matches. The key keeps its own name as an alias: a String ordering
+    # term is unqualified (`order("id")` is `ORDER BY id`) and reads
     # resolve it against the aliases `_columns_sql` gives every column,
     # so under a JOIN the subquery needs the same aliases: a joined table
     # can have a column of the same name (`created_at`), which a bare
@@ -3633,7 +3647,9 @@ module ActiveRecord
         table, column = name.split(".", 2)
         "#{ActiveRecord.adapter.quote_column_name(table)}.#{ActiveRecord.adapter.quote_column_name(column)}"
       else
-        "#{@table}.#{ActiveRecord.adapter.quote_column_name(name)}"
+        # Bare where the FROM source is not this table, as in `aggregate_column`.
+        quoted = ActiveRecord.adapter.quote_column_name(name)
+        from_names_table? ? "#{@table}.#{quoted}" : quoted
       end
     end
 
@@ -3759,7 +3775,7 @@ module ActiveRecord
       end
       prior = @select_sql
       key = @model.primary_key
-      @select_sql = "#{@table}.#{key} AS v"
+      @select_sql = from_names_table? ? "#{@table}.#{key} AS v" : "#{key} AS v"
       rows = ActiveRecord.adapter.select_rows(bound_sql)
       @select_sql = prior
       rows.map { |row| @model._cast_primary_key(row["v"]) }
@@ -4328,14 +4344,15 @@ module ActiveRecord
       from_names_table? ? "#{quoted_table}.#{quoted}" : quoted
     end
 
-    # Rails' `table_name_matches?(from)`: the source names this table, as
+    # Rails' `table_name_matches?(from)`: the source, or the name a relation
+    # given as the source goes by, names this table, as
     # `widgets` or `"widgets"` at the start or after whitespace that does
     # not follow `FROM` (so a subquery's own `FROM widgets` doesn't
     # count), and not as a `widgets.` qualifier. Case-insensitive, like
     # Rails' regexp, written out with `index` rather than a lookbehind.
     def from_names_table?
       return true if @from.nil?
-      src = @from.to_s.downcase
+      src = (@from_name || @from).to_s.downcase
       table = @table.to_s.downcase
       [table, "\"#{table}\""].each do |name|
         at = src.index(name)

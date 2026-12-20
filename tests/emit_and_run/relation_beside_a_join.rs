@@ -1,6 +1,7 @@
 //! Three relation calls: `order(:id)` beside a join names its own table
 //! (`id` is a column of both), `from` takes a relation and the name it
-//! goes by, and `owner.association.where.not(…)` stays a relation. The
+//! goes by, which is what a column is written on (`recent` has no
+//! `comments.id`), and `owner.association.where.not(…)` stays a relation. The
 //! tests pass unchanged in the generated blog on Rails 8.1
 //! (`bin/rails test`).
 
@@ -20,12 +21,38 @@ fn relation_calls_beside_a_join_run_as_on_rails() {
 
   def self.by_id = Comment.joins(:article).order(:id).pluck(:commenter)
   def self.joined_later = Comment.order(:body, :id).joins(:article).pluck(:commenter)
-  def self.by_title = Comment.joins(:article).select("comments.*, articles.title AS place").order("place DESC, commenter").map(&:commenter)
+  def self.by_title = Comment.joins(:article).select("comments.*, articles.title AS about").order("about DESC, commenter").map(&:commenter)
   def self.agreed = said(Comment.from(Comment.where(body: "Agreed."), :comments).order(:id))
   def self.agreed_of(model) = said(model.from(model.where(body: "Agreed."), model.table_name).order(:id))
+  def self.discussed = Article.joins(:comments).select("comments.*")
+  def self.recent = Comment.from(discussed, :recent)
+  def self.recent_by_id = recent.select("recent.*").order(:id).map(&:commenter)
+  def self.recent_by_body = recent.select("recent.*").order(body: :desc, id: :desc).map(&:commenter)
+  def self.recent_names = recent.select(:commenter, :article_id).map(&:commenter).sort
+  def self.recent_per_article = recent.group(:article_id).count
+  def self.recently_discussed = Article.where(id: recent.select(:article_id)).order(:title).pluck(:title)
+  def self.quoted = Comment.from(Comment.where("body <> ?", "no comments here"))
   def self.others_on(article) = article.comments.where.not(commenter: "ann").order(:id).pluck(:commenter)
 end
 "##,
+        )
+        .edit(
+            "app/models/comment.rb",
+            "  belongs_to :article\n",
+            r##"  belongs_to :article
+
+  def self.agreed_names = Comment.from(Comment.where(body: "Agreed."), :comments).order(:id).pluck(:commenter)
+  def self.agreed_count = from(where(body: "Agreed.")).count
+  def self.first_two
+    first = order(:id).limit(2)
+    from(first, :first_two).order(id: :desc).pluck(:commenter)
+  end
+"##,
+        )
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  def said_last = Comment.from(comments, :comments).order(id: :desc).pluck(:commenter)\n",
         )
         .write(
             FILE,
@@ -54,6 +81,44 @@ class CommentListsTest < ActiveSupport::TestCase
   test "from takes a relation and its name" do
     assert_equal [ "ann/One", "bob/One" ], CommentLists.agreed
     assert_equal [ "ann/One", "bob/One" ], CommentLists.agreed_of(Comment)
+  end
+
+  test "so it does in the model itself" do
+    assert_equal [ "ann", "bob" ], Comment.agreed_names
+    assert_equal 2, Comment.agreed_count
+    assert_equal [ "bob", "ann" ], Comment.first_two
+  end
+
+  test "an association is read from as a relation" do
+    assert_equal [ "bob", "ann" ], @one.said_last
+  end
+
+  test "a relation under another name has that name's columns alone" do
+    assert_equal [ "ann", "bob", "ann" ], CommentLists.recent_by_id
+    assert_equal [ "ann", "bob", "ann" ], CommentLists.recent_by_body
+    assert_equal @two.id, CommentLists.recent.maximum(:article_id)
+    assert_equal [ "ann", "bob", "ann" ], CommentLists.recent.order(:id).pluck(:commenter)
+    assert_equal Comment.order(:id).ids, CommentLists.recent.order(:id).ids
+    assert_equal [ "bob", "Agreed." ], CommentLists.recent.where("commenter = ?", "bob").pluck(:commenter, :body).first
+  end
+
+  test "select and group on it write that name's columns" do
+    assert_equal [ "ann", "ann", "bob" ], CommentLists.recent_names
+    assert_equal({ @one.id => 2, @two.id => 1 }, CommentLists.recent_per_article)
+    assert_equal [ "One", "Two" ], CommentLists.recently_discussed
+  end
+
+  test "a relation without a name does not take the table's from a value" do
+    assert_equal "bob", CommentLists.quoted.maximum(:commenter)
+    assert_equal [ "ann", "bob", "ann" ], CommentLists.quoted.order(:id).pluck(:commenter)
+  end
+
+  test "a String source is asked for its own columns" do
+    assert_equal [ "ann", "bob" ], Comment.from("(SELECT * FROM comments WHERE body = 'Agreed.') agreed").order(:id).pluck(:commenter)
+  end
+
+  test "except leaves the name of the source out with it" do
+    assert_equal [ "ann", "bob", "ann" ], CommentLists.recent.except(:from).order(:id).pluck(:commenter)
   end
 
   test "where.not on an association stays a relation" do

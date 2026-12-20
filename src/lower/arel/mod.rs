@@ -620,8 +620,23 @@ fn collect_relation_refined_names(
             }
         }
     }
+    // `Song.from(inner, :shown)` writes `inner`'s SQL into its own.
+    if let Some(ExprNode::Ivar { name } | ExprNode::Var { name, .. }) = from_source(expr).map(|source| source.node.as_ref()) {
+        out.always.insert(name.clone());
+    }
     expr.node
         .for_each_child(&mut |c| collect_relation_refined_names(c, scopes, out));
+}
+
+/// What `from` reads from: a relation, or an SQL String. An Integer is
+/// `Array#from`'s.
+fn from_source(expr: &Expr) -> Option<&Expr> {
+    match expr.node.as_ref() {
+        ExprNode::Send { method, args, block: None, .. } if method.as_str() == "from" => args
+            .first()
+            .filter(|a| a.ty != Some(Ty::Int) && !matches!(a.node.as_ref(), ExprNode::Lit { value: crate::expr::Literal::Int { .. } })),
+        _ => None,
+    }
 }
 
 /// The ivars/locals a body later refines with a relation method, so
@@ -743,16 +758,8 @@ fn rewrite_arel_inner(
                 || is_id_finder(method.as_str(), args)
                 || is_column_calculation(method.as_str(), args)
     );
-    if unlifted_relation_consumer {
-        let mut changed = normalized;
-        let ExprNode::Send { recv: Some(recv), args, .. } = &mut *expr.node else {
-            unreachable!("matched Send with recv above");
-        };
-        changed |= rewrite_arel_spine_args(recv, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
-        for a in args {
-            changed |= rewrite_arel_inner(a, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
-        }
-        return changed;
+    if unlifted_relation_consumer || from_source(expr).is_some() {
+        return normalized | rewrite_arel_spine_args(expr, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
     }
     // Conditional expressions mixing a liftable query (`Card.all`) with an
     // unlifted relation (`Card.where(board_id: accessible_boards.select(:id))`):
@@ -905,7 +912,8 @@ fn rewrite_arel_branch_keeping_relation(
 /// claiming the spine itself: every Send along the receiver path feeds
 /// its value to an unlifted relation refiner, so materializing one
 /// would strand the chain on a hydrated Array. The spine Sends' args
-/// and blocks are ordinary value positions and rewrite normally.
+/// and blocks are ordinary value positions and rewrite normally, but for
+/// the relation that `from` reads from.
 /// Non-Send spine roots (a Const, an Ivar, an If picking a branch, …)
 /// stay untouched for the same reason — anything materialized inside
 /// them still becomes the chain's receiver value.
@@ -920,12 +928,14 @@ fn rewrite_arel_spine_args(
     visitor: SqliteVisitor,
 ) -> bool {
     let mut changed = false;
+    let reads_from = from_source(expr).is_some();
     if let ExprNode::Send { recv, args, block, .. } = &mut *expr.node {
         if let Some(r) = recv {
             changed |= rewrite_arel_spine_args(r, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
         }
-        for a in args {
-            changed |= rewrite_arel_inner(a, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
+        for (i, a) in args.iter_mut().enumerate() {
+            let rewrite = if reads_from && i == 0 { rewrite_arel_branch_keeping_relation } else { rewrite_arel_inner };
+            changed |= rewrite(a, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
         }
         if let Some(b) = block {
             changed |= rewrite_arel_inner(b, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
