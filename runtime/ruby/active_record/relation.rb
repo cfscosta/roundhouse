@@ -4639,7 +4639,8 @@ module ActiveRecord
     # A hash condition's value as Rails casts it through the column's
     # type: a boolean against an integer column (`is_not_deleted
     # smallint`, `where(is_not_deleted: true)`) is 1 or 0, which
-    # PostgreSQL's integer compares with and its TRUE does not. Every
+    # PostgreSQL's integer compares with and its TRUE does not, and what
+    # was sent for a boolean column ("false") is that boolean. Every
     # other value, and a column of another table, binds as given. The
     # boolean test comes first: `schema_column_types` builds its hash on
     # each call, and every `where(id: ids)` element passes through here.
@@ -4650,6 +4651,7 @@ module ActiveRecord
       return val if val.is_a?(Integer)
       return 1 if val == true && integer_column?(col)
       return 0 if val == false && integer_column?(col)
+      return ActiveSupport.cast_boolean(val) if val.is_a?(String) && boolean_column?(col)
       val
     end
 
@@ -4726,6 +4728,10 @@ module ActiveRecord
       return list_predicate(col, qcol, cast + known) unless known.empty?
       return "#{qcol} IN (NULL)" if cast.empty?
       "(#{qcol} IN (NULL) OR #{list_predicate(col, qcol, cast)})"
+    end
+
+    def boolean_column?(col)
+      !col.include?(".") && @model.schema_column_types[col.to_sym] == :boolean
     end
 
     def integer_column?(col)

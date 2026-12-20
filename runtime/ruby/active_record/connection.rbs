@@ -307,6 +307,7 @@ module ActiveRecord
     def self.decode_plucked: (String | Symbol column, untyped value) -> untyped
     def self.encode_written: (String | Symbol column, untyped value) -> untyped
     def self._written_sql: (String | Symbol column, untyped value) -> String
+    def self._cast_written: (Symbol column, String text) -> (String | Integer | bool | nil)
     def save: () -> bool
     def error_full_messages_for: (String attribute) -> Array[String]
     def valid?: () -> bool

@@ -3217,7 +3217,7 @@ fn overlaid(controller: &Controller, all: &[Controller]) -> bool {
         .any(|c| c.actions().any(|a| a.name.as_str() == name))
 }
 
-fn ancestor_chain<'a>(controller: &Controller, all: &'a [Controller]) -> Vec<&'a Controller> {
+pub(crate) fn ancestor_chain<'a>(controller: &Controller, all: &'a [Controller]) -> Vec<&'a Controller> {
     let mut chain: Vec<&'a Controller> = Vec::new();
     let mut cur = controller.parent.as_ref();
     while let Some(pid) = cur {

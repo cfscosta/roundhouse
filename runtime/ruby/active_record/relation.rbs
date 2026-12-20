@@ -525,6 +525,7 @@ module ActiveRecord
     def substitute_named_binds: (String sql, Hash[Symbol, untyped] binds) -> String
     def bound_text: (untyped value) -> String
     def column_bound_value: (String col, untyped val) -> untyped
+    def boolean_column?: (String col) -> bool
     def integer_column?: (String col) -> bool
     def coded_column?: (String col) -> bool
     def coded_predicate: (String col, String qcol, untyped val) -> String

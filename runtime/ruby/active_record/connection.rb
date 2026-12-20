@@ -2426,10 +2426,30 @@ module ActiveRecord
     end
 
     # One value of a bulk write as SQL: an Array through `encode_written`
-    # first, every value through the adapter's quoting.
+    # and a String through the column's type first, every value through the
+    # adapter's quoting.
     def self._written_sql(column, value)
       value = encode_written(column, value) if value.is_a?(Array)
+      value = _cast_written(column.to_sym, value) if value.is_a?(String)
       ActiveRecord.adapter.escape_value(value)
+    end
+
+    # What was sent (`update_all(article_id: params[:to])`) as Rails casts
+    # it for an enum, a boolean or an integer column: "2-a-slug" is 2, and a
+    # text with no number at its start nil. One the column can't hold is
+    # left for the database to refuse. A text for an enum that stores text
+    # is written as given: it may be the stored one already, which
+    # `lower::enum_symbols` writes for a literal label.
+    def self._cast_written(column, text)
+      if schema_enum_columns.include?(column)
+        stored = _enum_where_value(column.to_s, text)
+        return stored.is_a?(String) ? text : stored
+      end
+      return ActiveSupport.cast_boolean(text) if schema_boolean_columns.include?(column)
+      return text unless schema_integer_query_limits.key?(column)
+      cast = IntegerKeyCast.parse(text)
+      return cast.value if cast.valid
+      text.to_i == 0 ? nil : text
     end
 
     # Not in base.rb: a block here would put one on every strict target's runtime.
