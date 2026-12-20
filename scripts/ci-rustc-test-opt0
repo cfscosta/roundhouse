@@ -1,0 +1,9 @@
+#!/bin/sh
+# Not a profile setting: a Cargo profile cannot tell the library from the test crates of the same package.
+rustc="$1"
+shift
+case " $* " in
+  *" --crate-name all_tests "*) exec "$rustc" "$@" -C opt-level=0 ;;
+  *" --crate-name roundhouse "*" --test "*) exec "$rustc" "$@" -C opt-level=0 ;;
+esac
+exec "$rustc" "$@"
