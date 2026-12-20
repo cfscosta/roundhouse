@@ -255,14 +255,22 @@ pub(super) fn synthesize_process_action(
     // since Rails runs none once the chain is halted.
     let mut halts_inside = false;
     for (at, outer_afters, f) in arounds.into_iter().rev() {
-        push_afters(&mut stmts, afters.split_off(outer_afters), halts_inside);
+        let inner_afters = afters.split_off(outer_afters);
+        let after_inside = !inner_afters.is_empty();
+        push_afters(&mut stmts, inner_afters, halts_inside);
         let inner = stmts.split_off(at);
         if inner.is_empty() {
             continue;
         }
         let marks = !afters.is_empty();
-        halts_inside |= marks && inner.iter().any(is_halt_if_performed);
-        let inner = halts_as_branches(inner, marks);
+        let marked = marks && inner.iter().any(is_halt_if_performed);
+        halts_inside |= marked;
+        let mut inner = halts_as_branches(inner, marks);
+        if after_inside || marked {
+            // The around's `yield` answers nil, as it does for an action
+            // that renders, and not an after filter's value or the mark.
+            inner = syn(ExprNode::Seq { exprs: vec![inner, syn(ExprNode::Lit { value: Literal::Nil })] });
+        }
         let wrapped = around_call(f, inner.clone());
         stmts.push(match filter_cond(f, fsel) {
             Some(cond) => syn(ExprNode::If { cond, then_branch: wrapped, else_branch: inner }),

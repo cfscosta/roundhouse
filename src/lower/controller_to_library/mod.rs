@@ -1375,8 +1375,10 @@ fn build_methods(
                 a.name.as_str() == "process_action" && process_action::hook_may_redirect(&a.body, first, &defaults)
             })
         });
-    let inlining_ordered =
-        own_filter_inlining_is_ordered(controller, &privs) && !has_descendants && !pa_hooked;
+    let inlining_ordered = own_filter_inlining_is_ordered(controller, &privs)
+        && !has_descendants
+        && !pa_hooked
+        && !spliced_halt_meets_an_after_filter(controller, all_controllers, &privs);
     let own_skipped = own_skipped_before_targets(controller);
     // `before_action :only_by_admins` that says no through
     // ApplicationController's `turn_away` has to halt too.
@@ -2504,6 +2506,45 @@ fn inline_before_filters(
         ExprNode::Seq { exprs: combined },
     );
     new_action
+}
+
+/// Whether an own before filter that may respond would be spliced into the
+/// actions of a controller with an after filter. The splice halts by
+/// returning from the action, which the dispatcher cannot tell from an
+/// action that ran, so it would run the after filters Rails skips once the
+/// chain is halted.
+fn spliced_halt_meets_an_after_filter(
+    controller: &Controller,
+    all_controllers: &[Controller],
+    privs: &[Action],
+) -> bool {
+    let has_after = |c: &Controller| {
+        let consts = crate::ingest::controller::ScopeConsts::for_controller(c);
+        c.body.iter().any(|item| match item {
+            ControllerBodyItem::Filter { filter, .. } => matches!(filter.kind, FilterKind::After),
+            ControllerBodyItem::Unknown { expr, .. } => {
+                crate::ingest::controller::lambda_filter_target_with_consts(expr, Some(&c.name), &consts)
+                    .is_some_and(|t| t.is_after())
+            }
+            _ => false,
+        })
+    };
+    let own_skipped = own_skipped_before_targets(controller);
+    let resolve_own = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| {
+        if let Some(a) = controller.actions().find(|a| &a.name == name) {
+            visit(&a.body);
+        }
+    };
+    let may_halt = |f: &Filter| {
+        matches!(f.kind, FilterKind::Before)
+            && filter_is_spliceable(f, privs, &own_skipped)
+            && privs
+                .iter()
+                .find(|a| a.name == f.target)
+                .is_some_and(|a| can_respond_within(&a.body, &resolve_own, &mut std::collections::BTreeSet::new()))
+    };
+    controller.filters().any(may_halt)
+        && (has_after(controller) || ancestor_chain(controller, all_controllers).into_iter().any(has_after))
 }
 
 /// Assemble the before_action preamble for `controller`'s dispatcher —

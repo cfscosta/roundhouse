@@ -3,8 +3,10 @@
 //! block, and one registered before it runs outside, after filters too. A
 //! parent's `around_action :scoped` stands around the record a child's
 //! `before_action` looks up. A filter that halts inside it returns to its
-//! code after `yield`, and no after filter runs. The test below passes unchanged in the generated
-//! blog on Rails 8.1 (`bin/rails test`).
+//! code after `yield`, and no after filter runs, its parent's neither. An
+//! after filter's value is not what the around's `yield` answers. The tests
+//! below pass unchanged in the generated blog on Rails 8.1
+//! (`bin/rails test`).
 
 use super::emit_and_run;
 
@@ -15,7 +17,7 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/visit\", to: \"visits#show\"\n",
+            "  root \"articles#index\"\n  get \"/visit\", to: \"visits#show\"\n  get \"/stay\", to: \"stays#show\"\n  get \"/meal\", to: \"meals#show\"\n",
         )
         .write(
             "app/controllers/guarded_controller.rb",
@@ -84,6 +86,56 @@ end
 "#,
         )
         .write(
+            "app/controllers/stays_controller.rb",
+            r#"class StaysController < GuardedController
+  before_action :find_bed
+
+  def show
+    @stops << "show"
+    render plain: @bed
+  end
+
+  private
+
+  def find_bed
+    @bed = "bed"
+    @stops << @bed
+    head :not_found if params[:full]
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/meals_controller.rb",
+            r#"class MealsController < GuardedController
+  around_action :weigh
+  before_action :find_table
+  after_action :sweep
+
+  def show
+    @stops << "show"
+    render plain: "served"
+  end
+
+  private
+
+  def weigh
+    answer = yield
+    @stops << (answer == "swept" ? "weighed-after" : "weighed")
+  end
+
+  def find_table
+    head :not_found if params[:full]
+  end
+
+  def sweep
+    @stops << "swept"
+    "swept"
+  end
+end
+"#,
+        )
+        .write(
             FILE,
             r#"require "test_helper"
 
@@ -105,6 +157,24 @@ class VisitsControllerTest < ActionDispatch::IntegrationTest
     get "/visit", params: { full: "1" }
     assert_response :not_found
     assert_equal "arrive timed-in room-scoped timed-out scoped-out", response.headers["X-Stops"]
+  end
+
+  test "a before_action that halts runs no after_action of a parent" do
+    get "/stay"
+    assert_response :success
+    assert_equal "arrive timed-in bed show timed-out scoped-out reported", response.headers["X-Stops"]
+    get "/stay", params: { full: "1" }
+    assert_response :not_found
+    assert_equal "arrive timed-in bed timed-out scoped-out", response.headers["X-Stops"]
+  end
+
+  test "an around_action does not read what an after_action answered" do
+    get "/meal"
+    assert_response :success
+    assert_equal "arrive timed-in show swept weighed timed-out scoped-out reported", response.headers["X-Stops"]
+    get "/meal", params: { full: "1" }
+    assert_response :not_found
+    assert_equal "arrive timed-in weighed timed-out scoped-out", response.headers["X-Stops"]
   end
 end
 "#,
