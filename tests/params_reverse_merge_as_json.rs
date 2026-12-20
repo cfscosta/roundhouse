@@ -125,10 +125,12 @@ fn widget_probe(helper: &str, cases: &[(&str, &str)]) -> emit_and_run::Run {
     t.boolean "flag", default: true
     t.string "note", default: "dflt"
     t.json "extras"
+    t.json "tags"
+    t.json "items"
   end
 end
 "#;
-    let attr = ["count", "flag", "note", "extras"].into_iter()
+    let attr = ["count", "flag", "note", "extras", "tags", "items"].into_iter()
         .find(|a| helper.contains(&format!("reverse_merge({a}:"))).expect("a defaulted column");
     let mut script = String::from(r##"
 def post(body)
@@ -208,6 +210,27 @@ fn a_string_sent_for_a_permitted_hash_key_keeps_its_default() {
             (r#"{"widget":{"name":"a","extras":"submitted"}}"#, r#"{"as_json":{"extras":"fallback","name":"a"},"model":"fallback"}"#),
             (r#"{"widget":{"name":"a"}}"#, r#"{"as_json":{"extras":"fallback","name":"a"},"model":"fallback"}"#),
             (r#"{"widget":{"name":"a","extras":{"x":"1"}}}"#, r#"{"as_json":{"extras":{"x":"1"},"name":"a"},"model":{"x":"1"}}"#),
+        ],
+    ).assert_passes();
+}
+
+/// A scalar default for a permitted array key, a list of scalars
+/// (`tags: []`) or of records (`items: [[:a]]`), reaches the model when
+/// the request leaves the key out (#2795 review).
+#[test]
+fn an_array_keys_scalar_default_reaches_a_model_built_from_the_helper() {
+    widget_probe(
+        "params.require(:widget).permit(:name, tags: []).reverse_merge(tags: false)",
+        &[
+            (r#"{"widget":{"name":"a"}}"#, r#"{"as_json":{"tags":false,"name":"a"},"model":false}"#),
+            (r#"{"widget":{"name":"a","tags":["t"]}}"#, r#"{"as_json":{"tags":["t"],"name":"a"},"model":["t"]}"#),
+        ],
+    ).assert_passes();
+    widget_probe(
+        "params.require(:widget).permit(:name, items: [[:a]]).reverse_merge(items: false)",
+        &[
+            (r#"{"widget":{"name":"a"}}"#, r#"{"as_json":{"items":false,"name":"a"},"model":false}"#),
+            (r#"{"widget":{"name":"a","items":[{"a":"1","b":"2"}]}}"#, r#"{"as_json":{"items":[{"a":"1"}],"name":"a"},"model":[{"a":"1"}]}"#),
         ],
     ).assert_passes();
 }

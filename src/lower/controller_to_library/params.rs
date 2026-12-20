@@ -3391,11 +3391,12 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
     }), params_hash_ty());
     let mut reads = Vec::new();
     for field in &spec.fields {
-        // A hash or array key (`extras: {}`) a reverse_merge writes: the
-        // map holds the request's value already filtered, or the default
-        // as written (`false`, a String), which `Params.nested` rejects.
-        let written_nested = spec.nested_fields.get(field)
-            .is_some_and(|nested| nested.mode != "scalars" && nested.mode != "list")
+        // A hash or array key (`extras: {}`, `tags: []`, `items: [[:a]]`)
+        // a reverse_merge writes: the map holds the request's value
+        // already filtered, or the default as written (`false`, a
+        // String), which `Params.nested`, `scalar_list` and
+        // `record_list` reject.
+        let written_nested = spec.nested_fields.contains_key(field)
             && spec.written.get(field).is_some_and(|written| !written.is_empty());
         let (provided, value) = if spec.lookup_methods.contains(&Symbol::from("reverse_merge"))
             && (written_scalar_ty(spec, field).is_some() || written_nested)
