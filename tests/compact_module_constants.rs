@@ -51,3 +51,15 @@ fn a_constant_the_compact_module_defines_itself_keeps_its_binding() {
     ));
     assert!(!out.contains("::Rails\n") && !out.contains("::Rails)"), "{out}");
 }
+
+#[test]
+fn a_name_a_source_opened_scope_owns_is_not_rooted() {
+    let out = emitted("module X\n  module Y; end\n  module Y::Y\n    def m\n      Y\n    end\n  end\nend\n");
+    assert!(!out.contains("::Y\n"), "{out}");
+}
+
+#[test]
+fn a_repeated_name_with_no_owning_scope_stays_rooted() {
+    let out = emitted("module Y; end\nmodule Y::Y\n  def m\n    Y\n  end\nend\n");
+    assert!(out.contains("::Y\n"), "{out}");
+}

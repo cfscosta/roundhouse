@@ -3205,6 +3205,16 @@ fn record_unopened_name_segments(lc: &mut LibraryClass, scope: &[String], path: 
     opened.push(full.join("::"));
     lc.unopened_name_segments = (1..full.len())
         .filter(|&i| !opened.contains(&full[..i].join("::")))
+        // A name an opened scope owns is not the top-level one. In `module X; module Y::Y`, the bare `Y` of a
+        // method is `X::Y`, found through `X` (which the declaration's own path goes through, so it exists),
+        // not `::Y`: rooting it would be as wrong as the nest's `X::Y::Y`. It is left unrecorded, and rooted
+        // only where nothing the source opened owns the name.
+        .filter(|&i| {
+            !nesting.iter().any(|open| {
+                let owned = format!("{open}::{}", full[i]);
+                (1..=full.len()).any(|j| full[..j].join("::") == owned)
+            })
+        })
         .map(|i| Symbol::from(full[i]))
         .collect();
 }
