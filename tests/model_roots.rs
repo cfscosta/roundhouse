@@ -200,3 +200,16 @@ fn a_gem_file_a_form_requires_is_loaded_at_boot() {
         assert!(app.boot_gem_entries.iter().any(|e| e.ends_with("tally/extras.rb")), "{include:?}: {:?}", app.boot_gem_entries);
     }
 }
+
+/// Where a class sits in a namespace does not decide whether it is a model: campfire's
+/// `ActionText::Attachment::OpengraphEmbed` in `lib/` is one, as the same form in `app/services` is.
+#[test]
+fn a_form_under_a_framework_namespace_is_a_model() {
+    let form = "class ActionText::Attachment::OpengraphEmbed\n  include ActiveModel::Model\n  attr_accessor :href\nend\n";
+    for path in ["lib/rails_ext/opengraph_embed.rb", "app/services/opengraph_embed.rb"] {
+        let tree = [(PathBuf::from(path), form.as_bytes().to_vec())].into_iter().collect();
+        let app = ingest_app_from_tree(tree).expect("ingest");
+        let models: Vec<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
+        assert_eq!(models, ["ActionText::Attachment::OpengraphEmbed"], "{path}");
+    }
+}
