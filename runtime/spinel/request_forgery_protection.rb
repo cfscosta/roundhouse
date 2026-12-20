@@ -70,6 +70,27 @@ module ActionController
         expected, req.path.to_s, routed_verb(verb))
     end
 
+    # The strategy of `protect_from_forgery with:`. A controller with another than its parent's has a method of its own
+    # (`lower::forgery_strategy`).
+    def _forgery_strategy
+      "exception"
+    end
+
+    # Rails' `verify_authenticity_token`. An app may call it, or end its own override in it, in a method that controllers
+    # with several strategies inherit, so the one that runs says what a forged request gets.
+    def verify_authenticity_token
+      strategy = _forgery_strategy
+      if strategy == "null_session"
+        verify_authenticity_token_or_null_session
+      elsif strategy == "reset_session"
+        verify_authenticity_token_or_reset_session
+      else
+        mark_for_same_origin_verification!
+        render("<h1>422 Unprocessable Content</h1>", status: :unprocessable_content) unless verified_request?
+      end
+      nil
+    end
+
     # Rails' `:null_session` (`NullSession#handle_unverified_request`): the action runs against an empty session,
     # flash and cookie jar, and none of them is written back.
     def verify_authenticity_token_or_null_session
