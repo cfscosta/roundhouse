@@ -43,3 +43,10 @@ fn a_method_answering_a_default_typed_parameter_returns_untyped() {
     assert!(rbs.contains("-> untyped"), "{rbs}");
     assert!(!rbs.contains("-> String"), "{rbs}");
 }
+
+/// A tail assignment answers what it assigns.
+#[test]
+fn a_tail_assignment_of_a_default_typed_parameter_returns_untyped() {
+    let rbs = rbs("class Renderer\n  def self.echo(size: \"md\")\n    copy = size\n  end\nend\n");
+    assert!(!rbs.contains("-> String"), "{rbs}");
+}

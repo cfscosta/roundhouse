@@ -358,6 +358,8 @@ fn some_exit_answers(body: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
             }
             ExprNode::Return { value } => tail_answers(value, hit),
             ExprNode::RescueModifier { expr, fallback } => tail_answers(expr, hit) || tail_answers(fallback, hit),
+            // `copy = size` answers what it assigns.
+            ExprNode::Assign { target: crate::expr::LValue::Var { .. } | crate::expr::LValue::Ivar { .. }, value } => tail_answers(value, hit),
             ExprNode::BoolOp { left, right, .. } => tail_answers(left, hit) || tail_answers(right, hit),
             ExprNode::CaseMatch { arms, else_body, .. } => {
                 arms.iter().any(|a| tail_answers(&a.body, hit)) || else_body.as_ref().is_some_and(|x| tail_answers(x, hit))
