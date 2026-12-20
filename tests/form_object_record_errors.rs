@@ -39,6 +39,10 @@ end
 "#;
 
 fn app(form: &str) -> emit_and_run::Overlay {
+    app_at("app/models/post_form.rb", form)
+}
+
+fn app_at(path: &str, form: &str) -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write("db/schema.rb", SCHEMA)
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
@@ -47,13 +51,10 @@ fn app(form: &str) -> emit_and_run::Overlay {
             "class Topic < ApplicationRecord\n  has_many :posts\n  validates :title, presence: true\n\n  def shout\n    \"#{title}!\"\n  end\nend\n",
         )
         .write("app/models/post.rb", "class Post < ApplicationRecord\n  validates :content, presence: true\nend\n")
-        .write("app/models/post_form.rb", form)
+        .write(path, form)
 }
 
-#[test]
-fn a_form_object_delegates_to_its_accessors_and_imports_their_errors() {
-    let run = app(FORM).run_ruby(
-        r#"form = PostForm.new(topic: Topic.new(title: "Hi"), post: Post.new(content: "Body"))
+const SCRIPT: &str = r#"form = PostForm.new(topic: Topic.new(title: "Hi"), post: Post.new(content: "Body"))
 raise "delegated: #{[form.title, form.shout, form.content].inspect}" unless [form.title, form.shout, form.content] == ["Hi", "Hi!", "Body"]
 raise "valid: #{form.errors.inspect}" unless form.valid?
 form.topic = Topic.new(title: "")
@@ -68,10 +69,45 @@ form.topic = Topic.new(title: "Back")
 form.post = Post.new(content: "Again")
 raise "still invalid" unless form.valid? && form.errors.empty?
 puts "form object passed"
-"#,
-    );
+"#;
+
+#[test]
+fn a_form_object_delegates_to_its_accessors_and_imports_their_errors() {
+    let run = app(FORM).run_ruby(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("form object passed"));
+}
+
+/// The same class where mei keeps it. A result class above it in the file
+/// is carried too.
+#[test]
+fn a_form_object_in_app_services_runs_as_in_app_models() {
+    for module in ["Model", "API"] {
+        let form = FORM.replace("ActiveModel::Model", &format!("ActiveModel::{module}"));
+        let run = app_at("app/services/post_form.rb", &format!("{form}\nclass PostFormResult\n  def ok\n    \"yes\"\n  end\nend\n"))
+            .run_ruby(&format!("{SCRIPT}raise 'beside' unless PostFormResult.new.ok == 'yes'\nputs 'beside passed'\n"));
+        run.assert_passes();
+        assert!(run.stdout.contains("beside passed"), "{module}: {}", run.stdout);
+    }
+}
+
+/// A subclass of a form outside `app/models`, in another directory.
+#[test]
+fn a_subclass_of_a_form_outside_app_models_is_a_form() {
+    emit_and_run::empty_app()
+        .write("app/forms/base_form.rb", "class BaseForm\n  include ActiveModel::Model\n  attr_accessor :name\n  validates :name, presence: true\nend\n")
+        .write("app/services/signup_form.rb", "class SignupForm < BaseForm\n  attr_accessor :email\n  validates :email, presence: true\nend\n")
+        .run_ruby("f = SignupForm.new(name: '', email: '')\nraise 'valid' if f.valid?\nraise f.errors.inspect unless f.errors == [\"Name can't be blank\", \"Email can't be blank\"]\nraise 'invalid' unless SignupForm.new(name: 'a', email: 'b').valid?\nputs 'ok'\n")
+        .assert_passes();
+}
+
+/// Its own constructor and ivars are kept (discourse's `Wizard::StepUpdater`).
+#[test]
+fn a_form_in_lib_keeps_its_own_initialize() {
+    emit_and_run::empty_app()
+        .write("lib/step_updater.rb", "class StepUpdater\n  include ActiveModel::Model\n  attr_accessor :refresh_required, :fields\n\n  def initialize(user, fields)\n    @user = user\n    @refresh_required = false\n    @fields = fields\n  end\n\n  def update\n    errors.add(:base, \"no user\") if @user.nil?\n  end\n\n  def success?\n    @errors.blank?\n  end\nend\n")
+        .run_ruby("s = StepUpdater.new(nil, [1])\nraise 'before' unless s.success? && s.fields == [1]\ns.update\nraise 'after' if s.success?\nraise s.errors.inspect unless s.errors == ['no user']\nputs 'ok'\n")
+        .assert_passes();
 }
 
 /// `attr_writer` alone gives the delegate nothing to read.

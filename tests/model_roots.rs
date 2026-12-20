@@ -168,23 +168,16 @@ fn a_sorbet_annotation_on_a_model_is_not_reported_as_unlowered_dsl() {
 }
 
 #[test]
-fn a_tableless_active_model_under_lib_stays_a_library_class() {
-    // The narrower rule, and why it is narrower. `classify_class_file`
-    // also answers `Model` for a superclass-less class that includes
-    // `ActiveModel::Model` — a TABLELESS model. Outside `app/models`
-    // that is left as a library class on purpose: a reopen of a
-    // framework class from `lib/` includes things the emit handles its
-    // own way, and routing it to the model path breaks that. The
-    // existing `active_model_model_library_class` cases caught this
-    // when the first version of this change was too broad.
-    let emitted = emitted(
-        &[(
-            "lib/rails_ext/embed.rb",
-            "class Embed\n  include ActiveModel::Model\n\n  def label\n    \"x\"\n  end\nend\n",
-        )],
-        "embed.rb",
-    );
-    assert!(emitted.contains("def label"), "got:\n{emitted}");
-    // A model would have been given a table's accessors; this has none.
-    assert!(!emitted.contains("def note"), "got:\n{emitted}");
+fn a_tableless_active_model_is_one_in_any_directory() {
+    for path in ["app/models/embed.rb", "app/services/embed.rb", "lib/rails_ext/embed.rb"] {
+        let emitted = emitted(
+            &[(path, "class Embed\n  include ActiveModel::Model\n\n  attr_accessor :href\n  validates :href, presence: true\n\n  def label\n    \"x\"\n  end\nend\n")],
+            "embed.rb",
+        );
+        assert!(emitted.contains("def label"), "{path}:\n{emitted}");
+        assert!(emitted.contains("def error_details"), "{path}:\n{emitted}");
+        assert!(!emitted.contains("include ActiveModel"), "{path}:\n{emitted}");
+        // No table, so no table's accessors.
+        assert!(!emitted.contains("def note"), "{path}:\n{emitted}");
+    }
 }

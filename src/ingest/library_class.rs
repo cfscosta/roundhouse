@@ -7440,7 +7440,7 @@ impl ModelBases {
         // file is not ingested, but Writebook's
         // `lib/rails_ext/action_text_markdown.rb` subclasses the
         // lexical bare `Record` under `module ActionText`. Seeding the
-        // qualified name lets `has_active_record_base` + lexical
+        // qualified name lets `classify_class_file` + lexical
         // resolution classify that class as a model rather than a
         // library class that emits `class Markdown < Record`.
         names.insert("ActionText::Record".to_string());
@@ -7765,86 +7765,13 @@ fn superclass_lookup_scope<'a>(
     }
 }
 
-/// Does this file's first class descend from an ActiveRecord base?
+/// What a file's primary class is, wherever the file lives: a model on the
+/// model path, or a library class. `None` is a file with no class to ask
+/// (a bare constant), which only `app/models` itself says is a model's.
 ///
-/// NARROWER than `classify_class_file`, deliberately. That also
-/// answers `Model` for a superclass-less class that includes
-/// `ActiveModel::Model` — a TABLELESS model, which outside
-/// `app/models` is left as a library class on purpose: a reopen of a
-/// framework class from `lib/` includes things the emit handles its
-/// own way, and routing it to the model path breaks that.
-///
-/// So the rule outside `app/models` is ancestry to ActiveRecord, and
-/// nothing else. Lexical superclass resolution applies: bare `Record`
-/// under `module ActionText` matches the seeded `ActionText::Record`
-/// base (Writebook Markdown).
-pub fn has_active_record_base(source: &[u8], bases: &ModelBases) -> bool {
-    let result = parse(source);
-    let root = result.node();
-    let Some((scope, nesting, class)) = super::util::primary_class_with_nesting(&root) else {
-        return false;
-    };
-    bases
-        .resolve_class_superclass(&scope, &nesting, &class)
-        .is_some_and(|p| bases.contains(&p))
-}
-
-/// A file whose primary class has no superclass and includes
-/// `ActiveModel::Model` or `ActiveModel::Validations`, as
-/// `classify_class_file` reads a tableless model under `app/models`. A
-/// gem's `class Node; include ActiveModel::Validations; validate :check`
-/// carried as a library class emitted the include of a module no runtime
-/// port defines, a NameError as the file loaded.
-pub fn is_tableless_active_model(source: &[u8]) -> bool {
-    let result = parse(source);
-    let root = result.node();
-    let Some((_, class)) = super::util::primary_class_with_scope(&root) else {
-        return false;
-    };
-    class.superclass().is_none() && includes_active_model(&class)
-}
-
-/// `is_tableless_active_model` for an app `lib/` file whose class is the app's own (maybe's `Money`), not one it opens
-/// under a framework namespace (`ActionText::Attachment::OpengraphEmbed`), which `lower::active_model_model` keeps.
-pub fn is_app_tableless_active_model(source: &[u8]) -> bool {
-    let result = parse(source);
-    let root = result.node();
-    let Some((scope, class)) = super::util::primary_class_with_scope(&root) else {
-        return false;
-    };
-    let Some(path) = class_name_path(&class) else { return false };
-    let top = scope.first().or(path.first()).map(String::as_str).unwrap_or("");
-    let framework = matches!(
-        top,
-        "Rails" | "ActiveSupport" | "ActiveRecord" | "ActiveModel" | "ActiveJob" | "ActionPack" | "ActionController"
-            | "ActionDispatch" | "AbstractController" | "ActionView" | "ActionMailer" | "ActionCable" | "ActionText"
-            | "ActiveStorage" | "ActionMailbox"
-    );
-    // Not `ActiveModel::Model` (discourse's `Wizard::StepUpdater`): its own `initialize` and ivars keep
-    // `lower::active_model_model`'s treatment, which the model path would replace.
-    let validations_only = class.body().and_then(|b| b.as_statements_node()).is_some_and(|stmts| {
-        stmts.body().iter().any(|stmt| {
-            stmt.as_call_node().is_some_and(|call| {
-                call.receiver().is_none() && call.name().as_slice() == b"include"
-                    && call.arguments().is_some_and(|args| args.arguments().iter().any(|arg| {
-                        constant_path_of(&arg).is_some_and(|path| path.join("::") == "ActiveModel::Validations")
-                    }))
-            })
-        })
-    });
-    let includes_model = class.body().and_then(|b| b.as_statements_node()).is_some_and(|stmts| {
-        stmts.body().iter().any(|stmt| {
-            stmt.as_call_node().is_some_and(|call| {
-                call.receiver().is_none() && call.name().as_slice() == b"include"
-                    && call.arguments().is_some_and(|args| args.arguments().iter().any(|arg| {
-                        constant_path_of(&arg).is_some_and(|path| path.join("::") == "ActiveModel::Model")
-                    }))
-            })
-        })
-    });
-    !framework && class.superclass().is_none() && validations_only && !includes_model && includes_active_model(&class)
-}
-
+/// One answer for `app/models`, the other `app/` layers, `lib/` and a gem's
+/// `lib/`: Rails asks what a class descends from and includes, not which
+/// directory holds it.
 pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKind> {
     let result = parse(source);
     let root = result.node();
@@ -7931,8 +7858,8 @@ fn includes_active_model(class: &ruby_prism::ClassNode<'_>) -> bool {
         call.arguments().is_some_and(|args| {
             args.arguments().iter().any(|arg| {
                 constant_path_of(&arg).is_some_and(|path| {
-                    path.join("::") == "ActiveModel::Validations"
-                        || path.join("::") == "ActiveModel::Model"
+                    matches!(path.as_slice(), [ns, leaf] if ns == "ActiveModel"
+                        && crate::dialect::ACTIVE_MODEL_VALIDATIONS.contains(&leaf.as_str()))
                 })
             })
         })

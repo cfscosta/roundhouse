@@ -4408,6 +4408,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // `MessageVerifier` the mint runs through.
     let _span = crate::timings::begin("scope lowering: preload");
     let attachable = crate::lower::attachable::attachable_models(app);
+    let by_content_type: crate::det::HashSet<ClassId> = crate::lower::attachable::attachable_partial_bindings(app)
+        .into_iter()
+        .filter(|binding| binding.content_type.is_some())
+        .map(|binding| binding.class)
+        .collect();
     // Per-class lookups by name, indexed once: a scan of `app.models`
     // (and, for the STI walk below, of `app.library_classes`) per class
     // made this pass quadratic in the class count. First entry wins, as
@@ -4430,6 +4435,9 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             }
             crate::lower::attached::push_preload_scope_methods(&mut lc.methods, model);
             crate::lower::attachable::push_attachable_sgid(&mut lc.methods, model, &attachable);
+            if by_content_type.contains(&model.name) {
+                crate::lower::attachable::push_attachment_delegation(&mut lc.methods, &model.name);
+            }
             crate::lower::broadcasts::push_to_gid_param(&mut lc.methods, model);
             crate::lower::job_payload::push_model_to_gid_uri(&mut lc.methods, model);
         }

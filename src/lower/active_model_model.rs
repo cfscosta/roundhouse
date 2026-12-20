@@ -29,15 +29,14 @@
 //! ingest has already lowered to `AttributeWriter` methods) is exactly
 //! the set of keys `new` accepts.
 //!
-//! WHY LIBRARY CLASSES ONLY. A superclass-less class under
-//! `app/models/` that includes this is classified `ClassKind::Model` at
-//! ingest (`library_class::includes_active_model`) and rides the
-//! tableless-model path, which lowers its `validates` DSL into a real
-//! `valid?`/`errors` pair. That path is strictly better and already
-//! exists; this one covers the classes it cannot see — campfire's
-//! `ActionText::Attachment::OpengraphEmbed` lives in `lib/rails_ext/`,
-//! so it is a library class no matter what it includes, and the
-//! surviving `include` was a `NameError` at load time.
+//! WHY LIBRARY CLASSES ONLY. A file's primary class that includes this
+//! and has no superclass is classified `ClassKind::Model` at ingest
+//! (`library_class::classify_class_file`), in whatever directory it
+//! lives, and rides the tableless-model path, which lowers its
+//! `validates` DSL into a real `valid?`/`errors` pair. That path is
+//! strictly better; this one covers the classes it does not reach: one
+//! nested in another class's body, or declared beside the file's
+//! primary class. An `include` left on those is a `NameError` at load.
 //!
 //! DECLINES, each with a `lower_residue` entry naming the reason:
 //!   * the class defines its own `initialize` — Rails' would be
@@ -49,7 +48,10 @@
 //!     would answer *yes* for a record the app wrote rules to reject,
 //!     which is the one failure mode worth refusing outright;
 //!   * the class has no attribute writers — nothing to assign, so the
-//!     `include` is doing something this pass does not model.
+//!     `include` is doing something this pass does not model;
+//!   * the class reads `errors`, which this pass does not supply. That one
+//!     is an error: analysis types the read from the module, so nothing
+//!     else would report a method that is missing at run time.
 
 use crate::app::App;
 use crate::diagnostic::Diagnostic;
@@ -65,6 +67,24 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     for lc in &mut app.library_classes {
         if !lc.includes.iter().any(|i| i.0.as_str() == MODULE) {
+            continue;
+        }
+        let errors_read = lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).find_map(|m| reads_errors(&m.body));
+        if let Some(span) = errors_read.filter(|_| !defines(lc, "errors")) {
+            let reason = "class reads `errors`, which only a file's own tableless model has";
+            let mut diag = crate::lower::residue_diagnostic(
+                "active_model_model",
+                "include ActiveModel::Model",
+                span,
+                reason,
+                format!(
+                    "`{}` includes `{MODULE}` and reads `errors`, which is not synthesized for a class nested in \
+                     or declared beside another; move it to a file of its own",
+                    lc.name.0.as_str()
+                ),
+            );
+            diag.severity = crate::diagnostic::Severity::Error;
+            diags.push(diag);
             continue;
         }
         if let Some(reason) = decline_reason(lc) {
@@ -113,6 +133,20 @@ fn decline_reason(lc: &LibraryClass) -> Option<&'static str> {
         return Some("class declares no attribute writers to assign through");
     }
     None
+}
+
+/// A read of the instance's own `errors`.
+fn reads_errors(e: &Expr) -> Option<Span> {
+    if let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node
+        && method.as_str() == "errors"
+        && args.is_empty()
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    {
+        return Some(e.span);
+    }
+    let mut found = None;
+    e.node.for_each_child(&mut |child| found = found.or_else(|| reads_errors(child)));
+    found
 }
 
 fn defines(lc: &LibraryClass, name: &str) -> bool {

@@ -1317,6 +1317,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             isolated_prefixes.extend(super::model::ingest_isolated_namespace_prefixes(&source, &entry.display().to_string()));
             class_prefixes.extend(super::model::ingest_class_table_prefixes(&source, &entry.display().to_string()));
             model_bases.record(&source, &mut base_pairs);
+            model_bases.record_tableless(&source);
             if sub != "lib" || !ignored_lib_file(&entry) {
                 enum_constants.record(&source, &entry.display().to_string());
                 enum_input_files.insert(entry);
@@ -1581,22 +1582,16 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             // validations and scopes — replayed by the ruby emitter,
             // dropped by a strict target.
             //
-            // So is a gem's own ActiveModel class (`include
-            // ActiveModel::Validations` with no superclass): no runtime
-            // port defines the module to include, and the gem's
-            // validations compile as a model's do, and so do an app `lib/`
-            // class's of its own (maybe's `Money`); one under a framework
-            // namespace keeps `lower::active_model_model`'s treatment (it
-            // may reopen a framework class).
+            // So is a tableless model (`include ActiveModel::Model` or
+            // `Validations`, no superclass): no runtime port defines the
+            // module to include, and a form object's validations compile
+            // the same in `app/services` as in `app/models`.
             //
             // Only an explicit `Model` classification routes this way.
             // `None` — a file with no class, a bare module — stays a
             // library class here, unlike under `app/models` where the
             // directory itself is the app saying what the file is.
-            if super::library_class::has_active_record_base(&source, &model_bases)
-                || (gem_libs.iter().any(|lib| entry.starts_with(lib)) && super::library_class::is_tableless_active_model(&source))
-                || (sub == "lib" && super::library_class::is_app_tableless_active_model(&source))
-            {
+            if classify_class_file(&source, &model_bases) == Some(ClassKind::Model) {
                 match ingest_model_with_enum_constants(
                     &source, &path_str, &app.schema, &table_prefixes, &base_prefixes, &enum_constants,
                     &model_bases,
@@ -1608,61 +1603,63 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                         // A gem's file runs more than its declaration when
                         // it loads: a require written below the class runs
                         // after it (`file_program`), a model's file as any.
-                        // An app `lib/` model file (maybe's `Money`) keeps
-                        // the declarations beside it too.
-                        if gem_libs.iter().any(|lib| entry.starts_with(lib)) || sub == "lib" {
-                            let mut carried: crate::det::HashSet<String> = Default::default();
-                            carried.insert(outer.0.as_str().to_string());
-                            if let Ok(nested) = ingest_nested_library_classes(&source, &path_str, outer.0.as_str()) {
-                                carried.extend(nested_under(&source, &outer, nested).iter().map(|c| c.name.0.as_str().to_string()));
-                            }
-                            // A declaration beside the model (`Helpers`
-                            // beside `Node` in `module Tessera`) is the
-                            // file's too, a library class as it was
-                            // before the file became a model's, held and
-                            // registered as one. A refused alias in it
-                            // takes the file's program out with it, as
-                            // the program would name the refused class.
-                            let (beside, aliases) = super::inherited_alias::capturing(|| {
-                                super::library_class::ingest_library_classes_beside(&source, &path_str, outer.0.as_str())
-                            });
-                            match beside {
-                                Ok(beside) if !beside.is_empty() => {
-                                    carried.extend(beside.iter().map(|c| c.name.0.as_str().to_string()));
-                                    beside_names = beside.iter().map(|c| c.name.clone()).collect();
-                                    let conditional: crate::det::HashSet<&crate::ident::ClassId> = beside
-                                        .iter()
-                                        .flat_map(|c| c.conditional_definitions.iter().flat_map(|d| d.declared_names()))
-                                        .collect();
-                                    let unconditional =
-                                        beside_names.iter().filter(|name| !conditional.contains(name)).cloned().collect();
-                                    app.library_class_files.push((path_str.clone(), unconditional));
-                                    let start = app.library_classes.len();
-                                    app.library_classes.extend(beside);
-                                    if !aliases.is_empty() {
-                                        held_aliases.push(super::inherited_alias::Held {
-                                            path: path_str.clone(),
-                                            classes: start..app.library_classes.len(),
-                                            spans: aliases,
-                                        });
-                                    }
+                        // Any file keeps the declarations beside its model
+                        // (maybe's `lib/money.rb`, a service's result class
+                        // above the form it answers).
+                        let runs_program = gem_libs.iter().any(|lib| entry.starts_with(lib)) || sub == "lib";
+                        let mut carried: crate::det::HashSet<String> = Default::default();
+                        carried.insert(outer.0.as_str().to_string());
+                        if let Ok(nested) = ingest_nested_library_classes(&source, &path_str, outer.0.as_str()) {
+                            carried.extend(nested_under(&source, &outer, nested).iter().map(|c| c.name.0.as_str().to_string()));
+                        }
+                        // A declaration beside the model (`Helpers`
+                        // beside `Node` in `module Tessera`) is the
+                        // file's too, a library class as it was
+                        // before the file became a model's, held and
+                        // registered as one. A refused alias in it
+                        // takes the file's program out with it, as
+                        // the program would name the refused class.
+                        let (beside, aliases) = super::inherited_alias::capturing(|| {
+                            super::library_class::ingest_library_classes_beside(&source, &path_str, outer.0.as_str())
+                        });
+                        match beside {
+                            Ok(beside) if !beside.is_empty() => {
+                                carried.extend(beside.iter().map(|c| c.name.0.as_str().to_string()));
+                                beside_names = beside.iter().map(|c| c.name.clone()).collect();
+                                let conditional: crate::det::HashSet<&crate::ident::ClassId> = beside
+                                    .iter()
+                                    .flat_map(|c| c.conditional_definitions.iter().flat_map(|d| d.declared_names()))
+                                    .collect();
+                                let unconditional =
+                                    beside_names.iter().filter(|name| !conditional.contains(name)).cloned().collect();
+                                app.library_class_files.push((path_str.clone(), unconditional));
+                                let start = app.library_classes.len();
+                                app.library_classes.extend(beside);
+                                if !aliases.is_empty() {
+                                    held_aliases.push(super::inherited_alias::Held {
+                                        path: path_str.clone(),
+                                        classes: start..app.library_classes.len(),
+                                        spans: aliases,
+                                    });
                                 }
-                                Ok(_) => {}
-                                Err(err) => record_library_ingest_failure(&mut app, &path_str, &err),
                             }
-                            let list_dir = |dir: &Path| -> Vec<(String, bool)> {
-                                vfs.read_dir(dir)
-                                    .map(|entries| {
-                                        entries
-                                            .into_iter()
-                                            .filter_map(|e| Some((e.file_name()?.to_str()?.to_string(), vfs.is_dir(&e))))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
-                            };
-                            if let Some(program) = super::file_program::file_program(&source, &path_str, &carried, &list_dir) {
-                                app.file_programs.push(program);
-                            }
+                            Ok(_) => {}
+                            Err(err) => record_library_ingest_failure(&mut app, &path_str, &err),
+                        }
+                        let list_dir = |dir: &Path| -> Vec<(String, bool)> {
+                            vfs.read_dir(dir)
+                                .map(|entries| {
+                                    entries
+                                        .into_iter()
+                                        .filter_map(|e| Some((e.file_name()?.to_str()?.to_string(), vfs.is_dir(&e))))
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        if runs_program
+                            && let Some(program) = super::file_program::file_program(&source, &path_str, &carried, &list_dir)
+                        {
+                            app.file_programs.push(program);
                         }
                         // Classes nested in the model's body are classes
                         // of their own, exactly as under `app/models` —

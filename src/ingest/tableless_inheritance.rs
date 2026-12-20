@@ -187,7 +187,7 @@ fn resolve_parent(index: &crate::det::HashMap<String, usize>, child: &str, paren
 /// class's source, on its ingested body.
 fn is_tableless_parent(model: &Model) -> bool {
     let includes = model.body.iter().any(|item| {
-        active_model_include(item).is_some_and(|leaf| leaf == "Model" || leaf == "Validations")
+        active_model_include(item).is_some_and(|leaf| crate::dialect::ACTIVE_MODEL_VALIDATIONS.contains(&leaf))
     });
     includes && !defines_initialize(model)
 }

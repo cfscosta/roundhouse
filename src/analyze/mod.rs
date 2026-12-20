@@ -3100,6 +3100,16 @@ impl Analyzer {
             for name in collect_attr_accessor_names(&model.body) {
                 class_ivars.entry(name).or_insert(Ty::Untyped);
             }
+            // A tableless model's `errors` fills `@errors`, which no source
+            // line writes: unseeded, a read of it was nil alone, and
+            // `@errors.blank?` folded to true.
+            if model.parent.is_none()
+                && crate::lower::model_to_library::validations::includes_active_model_validations(model)
+            {
+                class_ivars.entry(Symbol::from("errors")).or_insert(Ty::Union {
+                    variants: vec![Ty::Class { id: ClassId(Symbol::from("ActiveModel::Errors")), args: vec![].into() }, Ty::Nil].into(),
+                });
+            }
 
             // Phase 0: type the model's `Unknown` body items so the
             // RHS of in-class constant assignments (`FLAGGABLE_DAYS = 7`,
