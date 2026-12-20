@@ -10519,6 +10519,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::UnknownFormat",
     "ActionController::BadRequest",
     "ActionController::InvalidAuthenticityToken",
+    "ActionController::InvalidCrossOriginRequest",
     "ActionController::RoutingError",
     "ActionDispatch::Http::Parameters::ParseError",
     "AbstractController::ActionNotFound",
@@ -11468,6 +11469,23 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
             emit::diagnostics::report_unsupported(
                 expr.span, target, "locking relation",
                 format!("the SQLite locking relation is supplied by the Ruby-family runtime; the {target} runtime ships none"),
+            );
+        }
+        // `format.js` answers JavaScript, which Rails refuses to a GET no XMLHttpRequest asked for
+        // (`verify_same_origin_request`); only the Ruby family's runtime has the request to tell.
+        if !matches!(target, "ruby" | "jruby" | "spinel" | "futamura")
+            && let crate::expr::ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
+            // `format.any(:js)` / `format.all(:js)` register the same arm.
+            && (method.as_str() == "js"
+                || matches!(method.as_str(), "any" | "all")
+                    && args.iter().any(|a| matches!(&*a.node, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "js")))
+            && matches!(&r.ty, Some(crate::ty::Ty::Class { id, .. }) if id.0.as_str() == "ActionController::MimeResponds::Collector")
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "format.js",
+                format!("a `format.js` arm needs Rails' same-origin check of the request, which only the Ruby-family runtime makes; the {target} runtime ships none"),
             );
         }
         // `String#in_time_zone` is the Ruby family's `ActiveSupport.zone_parse`; no strict runtime parses in the app's zone.

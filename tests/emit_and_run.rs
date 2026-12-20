@@ -744,6 +744,10 @@ mod sti_global_id;
 mod sti_has_many;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
+#[path = "emit_and_run/format_js.rs"]
+mod format_js;
+#[path = "support/format_js_app.rs"]
+mod format_js_app;
 #[path = "emit_and_run/string_in_time_zone.rs"]
 mod string_in_time_zone;
 #[path = "support/string_in_time_zone_app.rs"]
