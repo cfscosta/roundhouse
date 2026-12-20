@@ -169,7 +169,7 @@ module ActiveRecord
     alias_method :rh_shared_add_condition, :add_condition
 
     def where_args!(condition, args)
-      if condition.is_a?(String) && args.length == 1 && args[0].is_a?(Hash)
+      if condition.is_a?(String) && args.length == 1 && args[0].is_a?(Hash) && args[0].each_key.any? { |k| k.is_a?(String) }
         return rh_shared_where_args!(ActiveRecord::Base.sanitize_sql([condition, args[0]]), [])
       end
       if condition.is_a?(Hash) && !condition.empty?
@@ -179,7 +179,7 @@ module ActiveRecord
     end
 
     def add_condition(condition, args, negated)
-      if condition.is_a?(String) && args.length == 1 && args[0].is_a?(Hash)
+      if condition.is_a?(String) && args.length == 1 && args[0].is_a?(Hash) && args[0].each_key.any? { |k| k.is_a?(String) }
         return rh_shared_add_condition(ActiveRecord::Base.sanitize_sql([condition, args[0]]), [], negated)
       end
       if condition.is_a?(Hash) && !condition.empty?
@@ -235,7 +235,7 @@ module ActiveRecord
       out = {}
       hash.each do |k, v|
         ksym = k.to_sym
-        if !cols.include?(ksym)
+        if !cols.include?(ksym) && !v.is_a?(Hash)
           type_col = :"#{ksym}_type"
           id_col = :"#{ksym}_id"
           if cols.include?(type_col) && cols.include?(id_col)
