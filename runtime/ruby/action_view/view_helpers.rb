@@ -1963,7 +1963,7 @@ module ActionView
     # given (-1 when not), as Rails' `default_datetime` fills what `default:` leaves out.
     # `hidden_attrs` is the html options' `disabled`, which Rails' hidden
     # date fields carry too.
-    def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs)
+    def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs, separator)
       s = value
       if s.length == 8 && s[2, 1] == ":"
         s = "2000-01-01 " + s
@@ -1985,7 +1985,7 @@ module ActionView
       out = out + %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
       out = out + %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
       out = out + time_select_options(name, id, 4, h, 24, attrs)
-      out = out + " : "
+      out = out + separator
       out = out + time_select_options(name, id, 5, m, 60, attrs)
       out
     end

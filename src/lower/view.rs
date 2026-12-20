@@ -1530,8 +1530,14 @@ pub fn time_select_refusal(args: &[Expr]) -> Option<&'static str> {
         let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
             return Some("an option keyed by anything but a Symbol literal is not modeled");
         };
+        if key.as_str() == "time_separator" {
+            if !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Nil }) {
+                return Some("a `time_separator:` that is not a String literal or nil is not modeled");
+            }
+            continue;
+        }
         if key.as_str() != "default" {
-            return Some("only `default:` is modeled among time_select's options (no `minute_step:`, `ignore_date:`, `prompt:` …)");
+            return Some("only `default:` and `time_separator:` are modeled among time_select's options (no `minute_step:`, `ignore_date:`, `prompt:` …)");
         }
         let ExprNode::Hash { entries, .. } = &*v.node else { return Some("a `default:` that is not a Hash literal is not modeled") };
         for (dk, dv) in entries {
