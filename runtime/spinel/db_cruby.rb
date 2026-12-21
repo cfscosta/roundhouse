@@ -2129,11 +2129,13 @@ module Db
   end
 
   def self.column_binary(stmt, i)
-    column_text(stmt, i)
+    v = stmt[:row][i]
+    v.nil? ? "" : v.to_s
   end
 
   def self.column_binary_opt(stmt, i)
-    column_text_opt(stmt, i)
+    v = stmt[:row][i]
+    v.nil? ? nil : v.to_s
   end
 
   def self.escape_int_opt(n)
