@@ -220,6 +220,46 @@ puts "orders passed"
         .assert_passes();
 }
 
+/// An eager load with a condition on the association's table joins it, and
+/// the scope goes into that join too: a row it hides is not found through
+/// its owner. By the association's name Rails joins the table under that
+/// name, where a scope that names the table in SQL is an error of its own.
+#[test]
+fn a_joined_eager_load_narrows_by_the_default_scope_like_rails() {
+    for (scope, hidden, by) in [("where(\"songs.seconds > 0\")", "hush", "opened_by"), ("where(language: \"en\")", "chant", "with_opener")] {
+        app()
+            .write(
+                "app/models/album.rb",
+                r##"class Album < ApplicationRecord
+  has_one :opener, class_name: "Song"
+
+  def self.opened_by(name) = all.includes(:opener).where(songs: { name: name }).map(&:name)
+  def self.with_opener(name) = all.includes(:opener).where(opener: { name: name }).map(&:name)
+  def self.unopened = all.includes(:opener).where(songs: { id: nil }).order(:id).map(&:name)
+end
+"##,
+            )
+            .write(
+                "app/models/song.rb",
+                &format!("class Song < ApplicationRecord\n  belongs_to :album, optional: true\n  default_scope {{ {scope} }}\nend\n"),
+            )
+            .run_ruby(&format!(
+                r##"shut = Album.create!(name: "shut")
+open = Album.create!(name: "open")
+Album.create!(name: "bare")
+Song.create!(name: "drum", seconds: 90, album_id: open.id)
+hidden = Song.create!(name: "{hidden}", seconds: 90, album_id: shut.id)
+Song.unscoped.where(id: hidden.id).update_all(seconds: 0, language: "fr")
+got = ["drum", "{hidden}"].map {{ |name| [Album.opened_by(name), Album.{by}(name)] }} << Album.unopened
+want = [[["open"], ["open"]], [[], []], ["shut", "bare"]]
+raise "got: #{{got.inspect}}" unless got == want
+puts "joined eager loads passed"
+"##
+            ))
+            .assert_passes();
+    }
+}
+
 /// `readonly` has no condition for a join either, but an eager load has to
 /// keep it: the song would be saved.
 #[test]
