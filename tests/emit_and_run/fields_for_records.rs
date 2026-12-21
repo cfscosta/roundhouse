@@ -110,6 +110,8 @@ fn only_a_public_instance_writer_from_a_module_counts() {
     for writer in [
         "module ArticleWriter\n  def self.article_attributes=(attributes)\n    attributes\n  end\nend\n",
         "module ArticleWriter\n  private\n\n  def article_attributes=(attributes)\n    attributes\n  end\nend\n",
+        // A private writer shadows the public one of a module it includes, as Ruby's lookup meets it first.
+        "module BaseWriter\n  def article_attributes=(attributes)\n    attributes\n  end\nend\n\nmodule ArticleWriter\n  include BaseWriter\n\n  private\n\n  def article_attributes=(attributes)\n    attributes\n  end\nend\n",
     ] {
         let run = super::emit_and_run::real_blog()
             .write("app/models/article_writer.rb", writer)

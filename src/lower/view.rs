@@ -1342,34 +1342,39 @@ pub fn nested_attribute_associations(app: &crate::App) -> crate::det::HashMap<(S
         }).flatten().collect()
     };
     for model in &app.models {
-        let mut writers: crate::det::HashSet<String> = Default::default();
-        let mut queue: Vec<String> = Vec::new();
+        // Ruby's lookup order: the model's later includes first, each followed by what it includes, then the parent
+        // model's. The first definition of a name decides it.
+        let mut order: Vec<String> = Vec::new();
         let mut lineage = Some(model);
         let mut seen_models = crate::det::HashSet::default();
         while let Some(m) = lineage {
             if !seen_models.insert(m.name.0.as_str()) { break; }
-            queue.extend(included(m));
+            let mut stack: Vec<String> = included(m);
+            while let Some(name) = stack.pop() {
+                if order.contains(&name) { continue; }
+                order.push(name.clone());
+                if let Some(module) = modules.get(name.as_str()) {
+                    stack.extend(module.includes.iter().map(|i| i.0.as_str().to_string()));
+                }
+            }
             lineage = m.parent.as_ref().and_then(|p| models.get(p.0.as_str()).copied());
         }
-        let mut seen = crate::det::HashSet::default();
-        while let Some(name) = queue.pop() {
-            if !seen.insert(name.clone()) { continue; }
-            let Some(module) = modules.get(name.as_str()) else { continue };
-            writers.extend(
-                module
-                    .methods
-                    .iter()
-                    .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.visibility == crate::dialect::MethodVisibility::Public)
-                    .filter_map(|m| m.name.as_str().strip_suffix("_attributes=").map(str::to_string)),
-            );
-            queue.extend(module.includes.iter().map(|i| i.0.as_str().to_string()));
-        }
+        let writes = |assoc: &str| -> bool {
+            let writer = format!("{assoc}_attributes=");
+            for name in &order {
+                let Some(module) = modules.get(name.as_str()) else { continue };
+                if let Some(m) = module.methods.iter().find(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == writer) {
+                    return m.visibility == crate::dialect::MethodVisibility::Public;
+                }
+            }
+            false
+        };
         for association in model.associations() {
             let (name, collection) = match association {
                 Association::HasMany { name, .. } | Association::HasAndBelongsToMany { name, .. } => (name, true),
                 Association::HasOne { name, .. } | Association::BelongsTo { name, .. } => (name, false),
             };
-            if writers.contains(name.as_str()) {
+            if writes(name.as_str()) {
                 out.entry((model.name.0.as_str().to_string(), name.as_str().to_string())).or_insert(collection);
             }
         }

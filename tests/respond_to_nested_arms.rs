@@ -284,3 +284,41 @@ end
     let (_, errors) = probe_errors(controller, BuildTarget::Ruby);
     assert!(!errors.iter().any(|e| e.contains("reads a local of the block it is registered in")), "{}", errors.join("\n"));
 }
+
+fn probe_body(action_body: &str) -> String {
+    let controller = format!(
+        "class ProbesController < ApplicationController\n  skip_forgery_protection\n\n  def probe\n{action_body}  end\nend\n"
+    );
+    let run = emit_and_run::real_blog()
+        .edit("config/routes.rb", "  root \"articles#index\"\n", &routes_for(&["probe"]))
+        .write("app/controllers/probes_controller.rb", &controller)
+        .run_ruby(
+            r##"require "stringio"
+out = StringIO.new
+Main.run({ "REQUEST_METHOD" => "POST", "PATH_INFO" => "/probes/probe", "HTTP_ACCEPT" => "text/html" }, StringIO.new(""), out)
+puts "BODY=" + out.string.split("\r\n\r\n", 2)[1].to_s
+"##,
+        );
+    run.assert_passes();
+    run.stdout.lines().find_map(|l| l.strip_prefix("BODY=")).unwrap_or_default().to_string()
+}
+
+/// What Ruby binds where the transaction's arm reads `note`, in the shapes that decide whether it is hoisted.
+#[test]
+fn transaction_locals_follow_rubys_scoping() {
+    // A condition's assignment binds the action's `note` before the branch runs.
+    assert_eq!(
+        probe_body("    if (note = \"before\")\n      respond_to do |format|\n        Article.transaction do\n          note = \"changed\" if params[:change]\n          format.html { render html: note }\n        end\n      end\n    end\n"),
+        "before"
+    );
+    // An earlier iterator's `note` is its own; the transaction's is hoisted.
+    assert_eq!(
+        probe_body("    [1].each { note = \"iterator\"; nil }\n    respond_to do |format|\n      Article.transaction do\n        note = \"inside\"\n        format.html { render html: note }\n      end\n    end\n"),
+        "inside"
+    );
+    // One transaction assigning a name twice is no sibling.
+    assert_eq!(
+        probe_body("    respond_to do |format|\n      Article.transaction do\n        note = \"first\"\n        spare = 0\n        note = \"last\"\n        format.html { render html: note + spare.to_s }\n      end\n    end\n"),
+        "last0"
+    );
+}

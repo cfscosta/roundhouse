@@ -379,11 +379,14 @@ fn unwrap_respond_to_inner(
                 })
                 .collect(),
         },
-        ExprNode::If { cond, then_branch, else_branch } => ExprNode::If {
-            cond: recurse(cond),
-            then_branch: recurse(then_branch),
-            else_branch: recurse(else_branch),
-        },
+        // The condition runs, and binds what it assigns, before either branch.
+        ExprNode::If { cond, then_branch, else_branch } => {
+            let cond = recurse(cond);
+            let mut assigned = Vec::new();
+            collect_assigned(&cond, &mut assigned);
+            ACTION_LOCALS.with(|l| l.borrow_mut().extend(assigned));
+            ExprNode::If { cond, then_branch: recurse(then_branch), else_branch: recurse(else_branch) }
+        }
         ExprNode::Send { recv, method, args, block, parenthesized } => ExprNode::Send {
             recv: recv.as_ref().map(&recurse),
             method: method.clone(),
@@ -401,7 +404,13 @@ fn unwrap_respond_to_inner(
             params: params.clone(),
             block_param: block_param.clone(),
             block_locals: block_locals.clone(),
-            body: recurse(body),
+            // A block's own assignments are its locals, not the action's.
+            body: {
+                let saved = ACTION_LOCALS.with(|l| l.borrow().clone());
+                let out = recurse(body);
+                ACTION_LOCALS.with(|l| l.replace(saved));
+                out
+            },
             block_style: *block_style,
         },
         ExprNode::Assign { target, value } => {
@@ -1011,8 +1020,13 @@ fn transaction_assignments(e: &Expr, seen: &mut Vec<Symbol>, shared: &mut Vec<Sy
     {
         let mut assigned = Vec::new();
         collect_assigned(body, &mut assigned);
-        assigned.dedup();
+        let mut once: Vec<Symbol> = Vec::new();
         for name in assigned {
+            if !once.contains(&name) {
+                once.push(name);
+            }
+        }
+        for name in once {
             if seen.contains(&name) {
                 if !shared.contains(&name) {
                     shared.push(name);
