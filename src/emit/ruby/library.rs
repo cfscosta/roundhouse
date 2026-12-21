@@ -6076,12 +6076,13 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
         return false;
     }
     // Not looked up as `send`: a private helper is called as `Helper.send(:name, ...)`, and an unknown name counts as safe.
-    let (method, args) = match (method.as_str(), args.split_first()) {
+    let (method, args): (Symbol, &[Expr]) = match (method.as_str(), args.split_first()) {
         ("send" | "__send__", Some((first, rest))) => match &*first.node {
-            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => (value, rest),
+            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => (value.clone(), rest),
+            ExprNode::Lit { value: crate::expr::Literal::Str { value } } => (Symbol::from(value.as_str()), rest),
             _ => return false,
         },
-        _ => (method, args.as_slice()),
+        _ => (method.clone(), args.as_slice()),
     };
     match PLAIN_HELPERS.with(|p| p.borrow().get(&(joined.clone(), method.as_str().to_string())).cloned()) {
         None => true,
