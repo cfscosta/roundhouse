@@ -362,7 +362,8 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     // Each unique resource yields one `<Resource>Params` synthesized
     // class plus the (resource, fields, class_id) record we need to
     // rewrite controller bodies + register the class with the typer.
-    let mut params_specs = self::params::collect_specs(controllers);
+    let mut params_specs =
+        self::params::collect_specs_with_strict_expect(controllers, format_breadth.json_any);
     params_specs.mark_file_fields(models);
     params_specs.carry_nested(carry_nested_params, true);
     self::typed_update::mark_model_resources(&mut params_specs, models, schema);
@@ -1309,7 +1310,7 @@ fn build_methods(
         // so no ancestor can speak for it.
         let settled: crate::det::HashSet<Symbol> = privs
             .iter()
-            .filter(|a| self::params::first_permit_in(&a.body).is_some())
+            .filter(|a| self::params::first_permit_in_with(&a.body, params_specs.strict_dynamic_expect).is_some())
             .map(|a| a.name.clone())
             .collect();
         let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
@@ -1627,6 +1628,7 @@ fn build_methods(
             &missing,
             controller.csp_header,
             /*emit_entry_guards=*/ !wrapped_pa,
+            format_breadth.json_any,
         );
         // Assembly adds expressions after action lowering. Route-helper
         // rewriting is idempotent and must still cover the final dispatcher;
@@ -3116,10 +3118,14 @@ fn resolve_formats_only_render(e: &mut Expr, template: &Symbol) {
 /// The ancestors' `<x>_params` helpers `controller` reaches and does not
 /// declare a permit list for itself, nearest ancestor first: the
 /// inherited half of the helper set its call sites are rewritten with.
-pub(super) fn inherited_params_helpers(controller: &Controller, all: &[Controller]) -> Vec<Action> {
+pub(super) fn inherited_params_helpers(
+    controller: &Controller,
+    all: &[Controller],
+    strict_dynamic_expect: bool,
+) -> Vec<Action> {
     let settled: crate::det::HashSet<Symbol> = controller
         .actions()
-        .filter(|a| self::params::first_permit_in(&a.body).is_some())
+        .filter(|a| self::params::first_permit_in_with(&a.body, strict_dynamic_expect).is_some())
         .map(|a| a.name.clone())
         .collect();
     let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
@@ -4152,7 +4158,7 @@ fn action_to_method(
         // The request's path parameters, which its views take: the same Hash the runtime's `path_parameters` is.
         Ty::Hash { key: Ty::Str.into(), value: Ty::Str.into() }
     } else if !is_public && method_name.ends_with("_params") {
-        let spec = self::params::first_permit_in(&a.body)
+        let spec = self::params::first_permit_in_with(&a.body, params_specs.strict_dynamic_expect)
             .and_then(|(resource, fields, nested)| params_specs.find(&resource, &fields, &nested));
         if let Some(spec) = spec {
             Ty::Class { id: spec.class_id.clone(), args: vec![].into() }
@@ -4622,7 +4628,7 @@ fn lower_action_body(
     let with_nested_params = self::params::rewrite_nested_lookups(
         &with_response_location, params_privs, &json_privs, params_specs,
     );
-    let with_params = rewrite_params(&with_nested_params);
+    let with_params = rewrite_params(&with_nested_params, format_breadth.json_any);
     // After bare `params.expect(...)` / `params.require(:r).permit(...)`
     // canonicalize via `rewrite_params`, replace each permit chain with
     // the typed factory `<Resource>Params.from_raw(@params)`. The

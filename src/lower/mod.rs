@@ -926,7 +926,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("params_residue");
     params_permit::apply_params_permit_lowering(app);
     ran!("params_permit");
-    controller_to_library::params::lower_value_reads(app);
+    controller_to_library::params::lower_value_reads(
+        app,
+        matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
+    );
     ran!("params_value_reads");
     diags.extend(indifferent_access::apply_indifferent_access_lowering(app));
     ran!("indifferent_access");
