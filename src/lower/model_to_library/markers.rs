@@ -334,64 +334,120 @@ pub(crate) fn is_abstract_class(model: &Model) -> bool {
 /// virtual-attribute story when an app that uses them is brought up there).
 /// Skips any name a column/def/association already defined, and skips
 /// abstract base classes.
-/// The symbols in `X = %i[a b c]` declared in this model's own body.
-/// Empty for anything that is not a literal array of symbols — a
-/// computed list is not something to guess at.
-fn const_symbol_array(model: &Model, path: &[Symbol]) -> Vec<Symbol> {
+/// The symbols in `X = %i[a b c]` in effect at `before_idx` in this model's
+/// own body (evaluating assignments in body order up to `before_idx`). Empty
+/// when unassigned before `before_idx`, reassigned to a non-literal expression,
+/// or mutated before `before_idx`.
+fn const_symbol_array_at(model: &Model, path: &[Symbol], before_idx: usize) -> Vec<Symbol> {
     let Some(wanted) = path.last() else { return Vec::new() };
-    for item in &model.body {
+    let limit = before_idx.min(model.body.len());
+    let mut resolved: Option<Vec<Symbol>> = None;
+    for item in &model.body[..limit] {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        let ExprNode::Assign { target: LValue::Const { path: target }, value } = &*expr.node else {
-            continue;
-        };
-        if target.last() != Some(wanted) {
-            continue;
-        }
-        // `%i(a b).freeze` is the same list; `freeze` returns its receiver.
-        let value = match &*value.node {
-            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
-                if method.as_str() == "freeze" && args.is_empty() =>
+        match &*expr.node {
+            ExprNode::Assign { target: LValue::Const { path: target }, value }
+                if target.last() == Some(wanted) =>
             {
-                recv
+                // `%i(a b).freeze` is the same list; `freeze` returns its receiver.
+                let value = match &*value.node {
+                    ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                        if method.as_str() == "freeze" && args.is_empty() =>
+                    {
+                        recv
+                    }
+                    _ => value,
+                };
+                if let ExprNode::Array { elements, .. } = &*value.node {
+                    // `attr_accessor` takes a Symbol or a String name (`%w[a b]`).
+                    // Any other element raises `TypeError` there, so treat as unresolved.
+                    resolved = elements
+                        .iter()
+                        .map(|e| match &*e.node {
+                            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                            ExprNode::Lit { value: Literal::Str { value } } => {
+                                Some(Symbol::from(value.as_str()))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>();
+                } else {
+                    resolved = None;
+                }
             }
-            _ => value,
-        };
-        let ExprNode::Array { elements, .. } = &*value.node else { continue };
-        // `attr_accessor` takes a Symbol or a String name (`%w[a b]`).
-        // Any other element raises `TypeError` there, after the names
-        // before it are defined, so a list holding one expands to nothing
-        // rather than to the names around it.
-        return elements
-            .iter()
-            .map(|e| match &*e.node {
-                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
-                ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
+            ExprNode::OpAssign { target: LValue::Const { path: target }, .. }
+                if target.last() == Some(wanted) =>
+            {
+                resolved = None;
+            }
+            ExprNode::MultiAssign { targets, .. }
+                if targets.iter().any(|t| matches!(t, LValue::Const { path: target } if target.last() == Some(wanted))) =>
+            {
+                resolved = None;
+            }
+            ExprNode::Send { recv: Some(recv), method, .. }
+                if matches!(&*recv.node, ExprNode::Const { path: target } if target.last() == Some(wanted))
+                    && matches!(
+                        method.as_str(),
+                        "<<" | "push" | "append" | "concat" | "pop" | "shift" | "unshift"
+                            | "prepend" | "delete" | "delete_at" | "clear" | "replace"
+                            | "insert" | "[]="
+                    ) =>
+            {
+                resolved = None;
+            }
+            _ => {
+                // Any nested write/mutation (e.g. `if cond; NAMES = [:other]; end`)
+                // leaves the value at `before_idx` unknown.
+                fn touches_const(e: &Expr, wanted: &Symbol) -> bool {
+                    let direct = match &*e.node {
+                        ExprNode::Assign { target: LValue::Const { path: target }, .. }
+                        | ExprNode::OpAssign { target: LValue::Const { path: target }, .. } => {
+                            target.last() == Some(wanted)
+                        }
+                        ExprNode::MultiAssign { targets, .. } => targets.iter().any(|t| {
+                            matches!(t, LValue::Const { path: target } if target.last() == Some(wanted))
+                        }),
+                        ExprNode::Send { recv: Some(recv), method, .. } => {
+                            matches!(&*recv.node, ExprNode::Const { path: target } if target.last() == Some(wanted))
+                                && matches!(
+                                    method.as_str(),
+                                    "<<" | "push" | "append" | "concat" | "pop" | "shift" | "unshift"
+                                        | "prepend" | "delete" | "delete_at" | "clear" | "replace"
+                                        | "insert" | "[]="
+                                )
+                        }
+                        _ => false,
+                    };
+                    if direct {
+                        return true;
+                    }
+                    let mut hit = false;
+                    e.node.for_each_child(&mut |child| {
+                        if !hit && touches_const(child, wanted) {
+                            hit = true;
+                        }
+                    });
+                    hit
+                }
+                if touches_const(expr, wanted) {
+                    resolved = None;
+                }
+            }
+        }
     }
-    Vec::new()
+    resolved.unwrap_or_default()
 }
 
-/// The names one `attr_accessor` / `attr_reader` / `attr_writer` call
-/// declares, splat included.
-///
-/// `attr_accessor *ATTRIBUTES` — the splat form, which campfire's
-/// `Opengraph::Metadata` uses to name its four fields from the constant
-/// right above it. Expanded from that constant's own literal in this
-/// class body: a model has no `constants` map (an `X = [...]` lands in
-/// `ModelBodyItem::Unknown`), so the fold reads the assignment where it
-/// sits. Unexpanded, the class emitted NO accessors at all and every
-/// read of `title` was a NoMethodError.
-pub(super) fn accessor_names(model: &Model, args: &[Expr]) -> Vec<Symbol> {
+/// The names one `attr_accessor` / `attr_reader` / `attr_writer` call at
+/// `item_idx` in `model.body` declares, splat included.
+pub(super) fn accessor_names_at(model: &Model, args: &[Expr], item_idx: usize) -> Vec<Symbol> {
     let mut names: Vec<Symbol> = Vec::new();
     for arg in args {
         match &*arg.node {
             ExprNode::Lit { value: Literal::Sym { value } } => names.push(value.clone()),
             ExprNode::Splat { value } => {
                 if let ExprNode::Const { path } = &*value.node {
-                    names.extend(const_symbol_array(model, path));
+                    names.extend(const_symbol_array_at(model, path, item_idx));
                 }
             }
             _ => {}
@@ -400,10 +456,12 @@ pub(super) fn accessor_names(model: &Model, args: &[Expr]) -> Vec<Symbol> {
     names
 }
 
-/// Instance method names (readers and/or `=` writers) declared by a single
-/// `attr_accessor` / `attr_reader` / `attr_writer` model body item.
-pub(crate) fn body_item_accessor_methods(model: &Model, item: &ModelBodyItem) -> Vec<String> {
-    let ModelBodyItem::Unknown { expr, .. } = item else { return Vec::new() };
+/// Instance method names (readers and/or `=` writers) declared by the single
+/// `attr_accessor` / `attr_reader` / `attr_writer` model body item at `item_idx`.
+pub(crate) fn body_item_accessor_methods_at(model: &Model, item_idx: usize) -> Vec<String> {
+    let Some(ModelBodyItem::Unknown { expr, .. }) = model.body.get(item_idx) else {
+        return Vec::new();
+    };
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
         return Vec::new();
     };
@@ -414,7 +472,7 @@ pub(crate) fn body_item_accessor_methods(model: &Model, item: &ModelBodyItem) ->
         _ => return Vec::new(),
     };
     let mut out = Vec::new();
-    for name in accessor_names(model, args) {
+    for name in accessor_names_at(model, args, item_idx) {
         if want_reader {
             out.push(name.as_str().to_string());
         }
@@ -435,7 +493,7 @@ pub(crate) fn body_item_accessor_methods(model: &Model, item: &ModelBodyItem) ->
 /// second copy of that would go stale the first time either moved.
 pub(crate) fn declared_attr_names(model: &Model) -> Vec<Symbol> {
     let mut out: Vec<Symbol> = Vec::new();
-    for item in &model.body {
+    for (idx, item) in model.body.iter().enumerate() {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
         let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
             continue;
@@ -443,7 +501,7 @@ pub(crate) fn declared_attr_names(model: &Model) -> Vec<Symbol> {
         if !matches!(method.as_str(), "attr_accessor" | "attr_reader" | "attr_writer") {
             continue;
         }
-        for name in accessor_names(model, args) {
+        for name in accessor_names_at(model, args, idx) {
             if !out.contains(&name) {
                 out.push(name);
             }
@@ -455,7 +513,7 @@ pub(crate) fn declared_attr_names(model: &Model) -> Vec<Symbol> {
 /// The names `attr_reader`/`attr_accessor` (readers) or `attr_writer`/`attr_accessor` (writers) declare.
 pub(crate) fn attr_declared(model: &Model, readers: bool) -> Vec<Symbol> {
     let mut out: Vec<Symbol> = Vec::new();
-    for item in &model.body {
+    for (idx, item) in model.body.iter().enumerate() {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
         let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
         let wanted = match method.as_str() {
@@ -465,7 +523,7 @@ pub(crate) fn attr_declared(model: &Model, readers: bool) -> Vec<Symbol> {
             _ => false,
         };
         if wanted {
-            out.extend(accessor_names(model, args));
+            out.extend(accessor_names_at(model, args, idx));
         }
     }
     out
@@ -474,10 +532,10 @@ pub(crate) fn attr_declared(model: &Model, readers: bool) -> Vec<Symbol> {
 pub(crate) fn readonly_attr_types(model: &Model) -> crate::det::HashMap<Symbol, Ty> {
     let mut readers = crate::det::HashSet::default();
     let mut writers = crate::det::HashSet::default();
-    for item in &model.body {
+    for (idx, item) in model.body.iter().enumerate() {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
         let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
-        let names = accessor_names(model, args);
+        let names = accessor_names_at(model, args, idx);
         match method.as_str() {
             "attr_reader" => readers.extend(names),
             "attr_accessor" | "attr_writer" => writers.extend(names),
@@ -529,7 +587,7 @@ pub(super) fn push_attr_accessor_methods(methods: &mut Vec<MethodDef>, model: &M
         return;
     }
     let reader_types = readonly_attr_types(model);
-    for item in &model.body {
+    for (idx, item) in model.body.iter().enumerate() {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
         let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
             continue;
@@ -570,7 +628,7 @@ pub(super) fn push_attr_accessor_methods(methods: &mut Vec<MethodDef>, model: &M
         // writer in `schema.rs` already performs, and what
         // `push_synth_instance_method` documents as the rule for every
         // late synthesizer. This one never got it.
-        let names = accessor_names(model, args);
+        let names = accessor_names_at(model, args, idx);
         for name in &names {
             let setter = Symbol::from(format!("{}=", name.as_str()));
             let defines = |n: &Symbol| {
@@ -1315,13 +1373,35 @@ fn rewrite_column_or_assign(e: &mut Expr, model: &Model) {
 /// fold preserves source order; broadcasts_to runs first so its calls
 /// lead any block-form callback bodies that the next pass would add.
 pub(crate) fn fold_into_or_push(methods: &mut Vec<MethodDef>, model: &Model, hook_name: &str, call: Expr) {
+    fold_into_or_push_at(methods, model, hook_name, call, false, Some(fn_sig(vec![], Ty::Nil)));
+}
+
+fn fold_into_or_push_at(
+    methods: &mut Vec<MethodDef>,
+    model: &Model,
+    hook_name: &str,
+    call: Expr,
+    prepend: bool,
+    signature: Option<Ty>,
+) {
     let hook = Symbol::from(hook_name);
     if let Some(existing) = methods.iter_mut().find(|m| m.name == hook) {
-        let mut stmts = match &*existing.body.node {
+        let existing_stmts = match &*existing.body.node {
             ExprNode::Seq { exprs } => exprs.clone(),
             _ => vec![existing.body.clone()],
         };
-        stmts.push(call);
+        let new_stmts = match &*call.node {
+            ExprNode::Seq { exprs } => exprs.clone(),
+            _ => vec![call],
+        };
+        let mut stmts = Vec::with_capacity(existing_stmts.len() + new_stmts.len());
+        if prepend {
+            stmts.extend(new_stmts);
+            stmts.extend(existing_stmts);
+        } else {
+            stmts.extend(existing_stmts);
+            stmts.extend(new_stmts);
+        }
         existing.body = seq(stmts);
     } else {
         methods.push(MethodDef {
@@ -1333,7 +1413,7 @@ pub(crate) fn fold_into_or_push(methods: &mut Vec<MethodDef>, model: &Model, hoo
             receiver: MethodReceiver::Instance,
             params: Vec::new(),
             body: call,
-            signature: Some(fn_sig(vec![], Ty::Nil)),
+            signature,
             effects: EffectSet::default(),
             enclosing_class: Some(model.name.0.clone()),
             kind: AccessorKind::Method,
@@ -1913,6 +1993,7 @@ pub(super) const BLOCK_CALLBACK_HOOKS: &[&str] = &[
     "after_update_commit",
     "after_destroy_commit",
     "after_save_commit",
+    "after_touch",
 ];
 
 /// Lower lifecycle callbacks — both the symbol-form declarations
@@ -2000,6 +2081,25 @@ fn push_symbol_callback(
         ),
         None => call,
     };
+    let wrap_target = |target: &Symbol| -> Option<Expr> {
+        let call = guarded(self_call(target));
+        if matches!(cb.hook, Hook::BeforeValidation | Hook::AfterValidation) && cb.on.is_some() {
+            // Validations never run on destroy; ingest rejects this.
+            let on = cb.on?;
+            guard_validation_on(call, on, span)
+        } else {
+            Some(call)
+        }
+    };
+    if cb.prepend {
+        // ActiveSupport prepends each target in turn (`filters.each { |f| prepend(f) }`),
+        // so `before_destroy :a, :b, prepend: true` runs `:b`, then `:a`, then existing hooks.
+        for target in &cb.targets {
+            let Some(stmt) = wrap_target(target) else { return };
+            fold_into_or_push_at(methods, model, hook_name, stmt, true, Some(fn_sig(vec![], Ty::Nil)));
+        }
+        return;
+    }
     let mut body = match cb.targets.as_slice() {
         [only] => guarded(self_call(only)),
         targets => seq(targets.iter().map(|t| guarded(self_call(t))).collect()),
@@ -2139,7 +2239,7 @@ pub(super) fn chain_parent_hooks(methods: &mut [MethodDef], reversed: bool, pare
         {
             continue;
         }
-        let call = Expr::new(Span::synthetic(), ExprNode::Super { args: Some(Vec::new()) });
+        let call = Expr::new(Span::synthetic(), ExprNode::Super { args: Some(Vec::new()), block: None });
         let mut stmts = match &*method.body.node {
             ExprNode::Seq { exprs } => exprs.clone(),
             _ => vec![method.body.clone()],
@@ -2227,30 +2327,262 @@ fn hook_method_name(hook: crate::dialect::CallbackHook) -> &'static str {
         Hook::AfterSaveCommit => "after_save_commit",
         Hook::AfterRollback => "after_rollback",
         Hook::AfterInitialize => "after_initialize",
+        Hook::AfterTouch => "after_touch",
     }
 }
 
-/// The `on:` restriction from a block-form callback's option hash.
-/// None means "a shape this lowering won't run": not an `on:` hash at
-/// all, an unmodeled value, or extra options (`if:`/`unless:`) whose
-/// conditions would be silently dropped.
-fn block_callback_on(arg: &Expr) -> Option<crate::dialect::CallbackOn> {
-    use crate::dialect::CallbackOn as On;
+/// Parsed shape of a block-form or lambda-argument lifecycle callback
+/// (`before_save -> { … }, if: -> { … }`, `after_commit on: %i[create update] do … end`).
+pub(crate) struct BlockCallbackShape<'a> {
+    pub callback: &'a Expr,
+    pub hook_name: &'static str,
+    pub on: Option<crate::dialect::CallbackOn>,
+    pub condition: Option<Expr>,
+    pub prepend: bool,
+}
 
-    let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
-    let [(k, v)] = &entries[..] else { return None };
-    let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return None };
-    let ExprNode::Lit { value: Literal::Sym { value: val } } = &*v.node else { return None };
-    if key.as_str() != "on" {
-        return None;
-    }
-    match val.as_str() {
-        "create" => Some(On::Create),
-        "update" => Some(On::Update),
-        "destroy" => Some(On::Destroy),
-        // `on: [:create, :update]` array form: not modeled.
+#[derive(Clone, Copy)]
+enum BlockCallbackOn {
+    Single(crate::dialect::CallbackOn),
+    SaveCommit,
+    AllCommit,
+}
+
+fn block_callback_on_value(value: &Expr, hook: &str) -> Option<BlockCallbackOn> {
+    use crate::dialect::CallbackOn as On;
+    match &*value.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => match value.as_str() {
+            "create" => Some(BlockCallbackOn::Single(On::Create)),
+            "update" => Some(BlockCallbackOn::Single(On::Update)),
+            "destroy" => Some(BlockCallbackOn::Single(On::Destroy)),
+            _ => None,
+        },
+        ExprNode::Array { elements, .. } if hook == "after_commit" && !elements.is_empty() => {
+            let mut names = Vec::with_capacity(elements.len());
+            for e in elements {
+                let ExprNode::Lit { value: Literal::Sym { value } } = &*e.node else { return None };
+                names.push(value.as_str());
+            }
+            names.sort();
+            names.dedup();
+            match names.as_slice() {
+                ["create", "destroy", "update"] => Some(BlockCallbackOn::AllCommit),
+                ["create", "update"] => Some(BlockCallbackOn::SaveCommit),
+                ["create"] => Some(BlockCallbackOn::Single(On::Create)),
+                ["update"] => Some(BlockCallbackOn::Single(On::Update)),
+                ["destroy"] => Some(BlockCallbackOn::Single(On::Destroy)),
+                _ => None,
+            }
+        }
         _ => None,
     }
+}
+
+fn block_callback_condition_expr(value: &Expr) -> Option<Expr> {
+    fn has_escape_or_jump(e: &Expr, bound: &mut Vec<Symbol>, record: Option<&Symbol>) -> bool {
+        match &*e.node {
+            ExprNode::Return { .. }
+            | ExprNode::Next { .. }
+            | ExprNode::Break { .. }
+            | ExprNode::Redo
+            | ExprNode::Retry => return true,
+            ExprNode::Var { name, .. } => return !bound.iter().any(|b| b == name),
+            ExprNode::Defined { operand } => {
+                // `defined?(r)` evaluates to `"local-variable"` in the parameterized
+                // lambda (vs `"self"` if rewritten to `self`, or `nil` if left as `r`),
+                // so decline bare record-parameter `defined?` and still inspect the
+                // operand for outer-local captures (`defined?(outer)`).
+                if let Some(rec) = record
+                    && matches!(&*operand.node, ExprNode::Var { name, .. } if name == rec)
+                {
+                    return true;
+                }
+                return has_escape_or_jump(operand, bound, record);
+            }
+            ExprNode::Send { recv: None, method, args, block: None, .. }
+                if method.as_str() == "defined?" && args.len() == 1 =>
+            {
+                let operand = &args[0];
+                if let Some(rec) = record
+                    && matches!(&*operand.node, ExprNode::Var { name, .. } if name == rec)
+                {
+                    return true;
+                }
+                return has_escape_or_jump(operand, bound, record);
+            }
+            ExprNode::Assign { target: LValue::Var { .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Var { .. }, .. } => return true,
+            ExprNode::MultiAssign { targets, .. }
+                if targets.iter().any(|t| matches!(t, LValue::Var { .. })) =>
+            {
+                return true;
+            }
+            ExprNode::BeginRescue { rescues, .. }
+                if rescues.iter().any(|r| r.binding.is_some()) =>
+            {
+                return true;
+            }
+            ExprNode::CaseMatch { .. }
+            | ExprNode::MatchPredicate { .. }
+            | ExprNode::MatchRequired { .. }
+            | ExprNode::Let { .. } => return true,
+            ExprNode::Lambda {
+                params,
+                extra_params,
+                rest_param,
+                block_param,
+                block_locals,
+                body,
+                ..
+            } => {
+                for p in extra_params {
+                    if let Some(d) = &p.default
+                        && has_escape_or_jump(d, bound, record)
+                    {
+                        return true;
+                    }
+                }
+                let mark = bound.len();
+                bound.extend(params.iter().cloned());
+                bound.extend(extra_params.iter().map(|p| p.name.clone()));
+                if let Some(r) = rest_param {
+                    bound.push(r.clone());
+                }
+                if let Some(b) = block_param {
+                    bound.push(b.clone());
+                }
+                bound.extend(block_locals.iter().cloned());
+                let shadowed = record.is_some_and(|rec| bound[mark..].iter().any(|b| b == rec));
+                let inner_record = if shadowed { None } else { record };
+                let bad = has_escape_or_jump(body, bound, inner_record);
+                bound.truncate(mark);
+                return bad;
+            }
+            _ => {}
+        }
+        let mut bad = false;
+        e.node.for_each_child(&mut |c| {
+            if !bad && has_escape_or_jump(c, bound, record) {
+                bad = true;
+            }
+        });
+        bad
+    }
+    match &*value.node {
+        ExprNode::Lit { value: Literal::Sym { value: method } } => Some(Expr::new(
+            value.span,
+            ExprNode::Send {
+                recv: None,
+                method: method.clone(),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        )),
+        ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. }
+            if extra_params.is_empty() =>
+        {
+            match params.as_slice() {
+                [] => {
+                    let mut bound = Vec::new();
+                    (!has_escape_or_jump(body, &mut bound, None)).then(|| body.clone())
+                }
+                [record] if !rebinds(body, record) => {
+                    let mut bound = vec![record.clone()];
+                    (!has_escape_or_jump(body, &mut bound, Some(record)))
+                        .then(|| record_as_self(body, record))
+                }
+                _ => None,
+            }
+        }
+        ExprNode::Send { recv: None, method, args, block: Some(block), .. }
+            if args.is_empty() && matches!(method.as_str(), "lambda" | "proc") =>
+        {
+            block_callback_condition_expr(block)
+        }
+        _ => None,
+    }
+}
+
+fn block_callback_options(
+    arg: &Expr,
+    hook: &str,
+) -> Option<(Option<BlockCallbackOn>, Option<Expr>, bool)> {
+    let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
+    let mut on: Option<BlockCallbackOn> = None;
+    let mut if_cond: Option<Expr> = None;
+    let mut unless_cond: Option<Expr> = None;
+    let mut prepend = false;
+    for (k, v) in entries {
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return None };
+        match key.as_str() {
+            "on" => {
+                if on.is_some() {
+                    return None;
+                }
+                on = Some(block_callback_on_value(v, hook)?);
+            }
+            "if" => {
+                if if_cond.is_some() {
+                    return None;
+                }
+                if_cond = Some(block_callback_condition_expr(v)?);
+            }
+            "unless" => {
+                if unless_cond.is_some() {
+                    return None;
+                }
+                unless_cond = Some(block_callback_condition_expr(v)?);
+            }
+            "prepend" => {
+                let ExprNode::Lit { value: Literal::Bool { value: flag } } = &*v.node else {
+                    return None;
+                };
+                if *flag
+                    && !matches!(
+                        hook,
+                        "before_validation"
+                            | "before_save"
+                            | "before_create"
+                            | "before_update"
+                            | "before_destroy"
+                    )
+                {
+                    return None;
+                }
+                prepend = *flag;
+            }
+            _ => return None,
+        }
+    }
+    let negate = |c: Expr| {
+        let span = c.span;
+        Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(c),
+                method: Symbol::from("!"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        )
+    };
+    let condition = match (if_cond, unless_cond) {
+        (None, None) => None,
+        (Some(c), None) => Some(c),
+        (None, Some(c)) => Some(negate(c)),
+        (Some(a), Some(b)) => Some(Expr::new(
+            a.span,
+            ExprNode::BoolOp {
+                op: crate::expr::BoolOpKind::And,
+                surface: crate::expr::BoolOpSurface::Symbol,
+                left: a,
+                right: negate(b),
+            },
+        )),
+    };
+    Some((on, condition, prepend))
 }
 
 /// Rails means the same thing by both of these, and so does this —
@@ -2322,13 +2654,15 @@ pub(super) fn block_defaults_bindable(block: &Expr) -> bool {
 /// disagree about which callbacks become hooks.
 pub(crate) fn block_callback_shape(
     expr: &Expr,
-) -> Option<(&Expr, &str, Option<crate::dialect::CallbackOn>)> {
+) -> Option<BlockCallbackShape<'_>> {
     let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
         return None;
     };
+    let hook = method.as_str();
+    let &hook_static = BLOCK_CALLBACK_HOOKS.iter().find(|&&h| h == hook)?;
     // The callback body is a BLOCK or a LAMBDA ARGUMENT (see the
     // doc comment). Either way what follows it is the option hash,
-    // so both spellings share one `on:` parse below.
+    // so both spellings share one option parse below.
     let (callback, opt_args): (&Expr, &[Expr]) = match (block.as_ref(), &args[..]) {
         // A block declaring optional/keyword parameters binds names
         // the spliced hook body has none for, unless every one has a
@@ -2346,33 +2680,32 @@ pub(crate) fn block_callback_shape(
         }
         _ => return None,
     };
-    // `before_validation on: :create do … end` — the block form
-    // carries its restriction as an option hash where the symbol
-    // form carries it as a keyword. Anything else in that hash
-    // (`if:`/`unless:`) drops the callback, matching ingest's
-    // rejection for the symbol form.
-    let on = match opt_args {
-        [] => None,
-        [opts] => Some(block_callback_on(opts)?),
+    let (parsed_on, condition, prepend) = match opt_args {
+        [] => (None, None, false),
+        [opts] => block_callback_options(opts, hook)?,
         _ => return None,
     };
-    let hook = method.as_str();
-    if !BLOCK_CALLBACK_HOOKS.contains(&hook) {
-        return None;
-    }
     // Same structural lowering as the symbol form: after_commit
     // retargets the per-lifecycle hook, validation hooks keep
     // their name and gain a `new_record?` guard below. Rails
     // doesn't accept `on:` on the remaining hooks.
-    let hook_name = match (hook, on) {
-        (_, None) => hook,
-        ("after_commit", Some(crate::dialect::CallbackOn::Create)) => "after_create_commit",
-        ("after_commit", Some(crate::dialect::CallbackOn::Update)) => "after_update_commit",
-        ("after_commit", Some(crate::dialect::CallbackOn::Destroy)) => "after_destroy_commit",
-        ("before_validation" | "after_validation", Some(_)) => hook,
+    let (hook_name, on) = match (hook_static, parsed_on) {
+        (h, None) => (h, None),
+        ("after_commit", Some(BlockCallbackOn::AllCommit)) => ("after_commit", None),
+        ("after_commit", Some(BlockCallbackOn::SaveCommit)) => ("after_save_commit", None),
+        ("after_commit", Some(BlockCallbackOn::Single(crate::dialect::CallbackOn::Create))) => {
+            ("after_create_commit", Some(crate::dialect::CallbackOn::Create))
+        }
+        ("after_commit", Some(BlockCallbackOn::Single(crate::dialect::CallbackOn::Update))) => {
+            ("after_update_commit", Some(crate::dialect::CallbackOn::Update))
+        }
+        ("after_commit", Some(BlockCallbackOn::Single(crate::dialect::CallbackOn::Destroy))) => {
+            ("after_destroy_commit", Some(crate::dialect::CallbackOn::Destroy))
+        }
+        ("before_validation" | "after_validation", Some(BlockCallbackOn::Single(on))) => (hook_static, Some(on)),
         _ => return None,
     };
-    Some((callback, hook_name, on))
+    Some(BlockCallbackShape { callback, hook_name, on, condition, prepend })
 }
 
 /// Whether a nested block or lambda binds `name` again.
@@ -2383,11 +2716,13 @@ fn rebinds(expr: &Expr, name: &Symbol) -> bool {
 /// The body with each read of the record parameter as `self`.
 fn record_as_self(body: &Expr, record: &Symbol) -> Expr {
     fn swap(e: &mut Expr, record: &Symbol) {
-        if matches!(&*e.node, ExprNode::Var { name, .. } if name == record) {
-            *e.node = ExprNode::SelfRef;
-            return;
+        match &mut *e.node {
+            ExprNode::Var { name, .. } if name == record => {
+                *e.node = ExprNode::SelfRef;
+            }
+            ExprNode::Defined { operand } => swap(operand, record),
+            _ => e.node.for_each_child_mut(&mut |c| swap(c, record)),
         }
-        e.node.for_each_child_mut(&mut |c| swap(c, record));
     }
     let mut out = body.clone();
     swap(&mut out, record);
@@ -2509,7 +2844,7 @@ fn push_block_callback(
     stems: &crate::lower::view_to_library::PartialStems,
 ) {
     {
-        let Some((callback, hook_name, on)) = block_callback_shape(expr) else {
+        let Some(BlockCallbackShape { callback, hook_name, on, condition, prepend }) = block_callback_shape(expr) else {
             return;
         };
         let hook = match &*expr.node {
@@ -2608,6 +2943,17 @@ fn push_block_callback(
         // spliced through keep their exact spans.
         lambda_body.inherit_span(expr.span);
 
+        if let Some(cond) = condition {
+            lambda_body = Expr::new(
+                expr.span,
+                ExprNode::If {
+                    cond,
+                    then_branch: lambda_body,
+                    else_branch: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+                },
+            );
+        }
+
         if matches!(hook, "before_validation" | "after_validation") {
             if let Some(on) = on {
                 let Some(guarded) = guard_validation_on(lambda_body, on, expr.span) else {
@@ -2664,38 +3010,7 @@ fn push_block_callback(
             }
             return;
         }
-        let hook_sym = Symbol::from(hook_name);
-        if let Some(existing) = methods.iter_mut().find(|m| m.name == hook_sym) {
-            // Fold this block's body into the existing method, preserving
-            // source order (existing body's stmts first, then this block's).
-            let mut stmts = match &*existing.body.node {
-                ExprNode::Seq { exprs } => exprs.clone(),
-                _ => vec![existing.body.clone()],
-            };
-            match &*lambda_body.node {
-                ExprNode::Seq { exprs } => stmts.extend(exprs.clone()),
-                _ => stmts.push(lambda_body.clone()),
-            }
-            existing.body = seq(stmts);
-        } else {
-            methods.push(MethodDef {
-                visibility: crate::dialect::MethodVisibility::Public,
-                unsupported_formals: None,
-                has_anonymous_block: false,
-                name_span: crate::span::Span::synthetic(),
-                name: hook_sym,
-                receiver: MethodReceiver::Instance,
-                params: Vec::new(),
-                body: lambda_body,
-                signature: None,
-                effects: EffectSet::default(),
-                enclosing_class: Some(model.name.0.clone()),
-                kind: AccessorKind::Method,
-                is_async: false,
-            mutates_self: false,
-            block_param: None,
-            });
-        }
+        fold_into_or_push_at(methods, model, hook_name, lambda_body, prepend, None);
     }
 }
 

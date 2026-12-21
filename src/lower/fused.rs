@@ -27,12 +27,12 @@ use crate::ident::Symbol;
 use std::collections::BTreeSet;
 use crate::det::HashSet;
 
-pub fn apply_fused_independent_rewrites(app: &mut App) {
+pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_target::BuildTarget) {
     let skip_exclude = super::exclude_predicate::app_defines_exclude(app);
     let skip_in = super::in_predicate::app_defines_in(app);
     let skip_including = super::including::app_defines_including(app);
     let token_generators = super::secure_token::Generators::of(app);
-    let fold = super::errors_full_messages::Fold::of(app);
+    let fold = super::errors_full_messages::Fold::of(app, target == crate::build_target::BuildTarget::Ruby);
 
     let controllers: HashSet<crate::ident::ClassId> = app.controllers.iter().map(|c| c.name.clone()).collect();
     let own_redirect_back = app.controllers.iter().any(|c| c.actions().any(|a| a.name.as_str() == "redirect_back"));
@@ -203,6 +203,12 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
     let sti_names = super::sti_is_a::subclass_type_names(app);
     let contracts = super::controller_class_render::call_contracts(app);
     let none = HashSet::default();
+    let ruby_family = matches!(
+        target,
+        crate::build_target::BuildTarget::Ruby
+            | crate::build_target::BuildTarget::Spinel
+            | crate::build_target::BuildTarget::Jruby
+    );
 
     for model in &mut app.models {
         for item in &mut model.body {
@@ -262,12 +268,18 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
             super::attribute_aliases::rewrite_node(e, &models, false);
             super::sti_is_a::rewrite_node(e, &sti_names);
             super::controller_class_render::rewrite_node(e, &contracts, &none);
+            if ruby_family {
+                super::uploaded_copy_stream::rewrite_node(e);
+            }
         });
     });
     for view in &mut app.views {
         walk_postorder(&mut view.body, &mut |e| {
             super::attribute_aliases::rewrite_node(e, &models, false);
             super::sti_is_a::rewrite_node(e, &sti_names);
+            if ruby_family {
+                super::uploaded_copy_stream::rewrite_node(e);
+            }
         });
     }
     for tm in &mut app.test_modules {
@@ -279,6 +291,9 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
                 super::job_test_only::rewrite_node(e);
                 super::test_cookie_jar::rewrite_node(e);
                 super::controller_class_render::rewrite_node(e, &contracts, &locals);
+                if ruby_family {
+                    super::uploaded_copy_stream::rewrite_node(e);
+                }
             });
         }
         for t in &mut tm.tests {
@@ -288,6 +303,9 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
                 super::job_test_only::rewrite_node(e);
                 super::test_cookie_jar::rewrite_node(e);
                 super::controller_class_render::rewrite_node(e, &contracts, &locals);
+                if ruby_family {
+                    super::uploaded_copy_stream::rewrite_node(e);
+                }
             });
         }
         for h in &mut tm.helpers {
@@ -297,23 +315,19 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
                 super::job_test_only::rewrite_node(e);
                 super::test_cookie_jar::rewrite_node(e);
                 super::controller_class_render::rewrite_node(e, &contracts, &locals);
+                if ruby_family {
+                    super::uploaded_copy_stream::rewrite_node(e);
+                }
             });
         }
     }
 
-    for model in &mut app.models {
-        for item in &mut model.body {
-            match item {
-                crate::dialect::ModelBodyItem::Method { method, .. } => {
-                    walk_postorder(&mut method.body, &mut super::sum_symbol::rewrite_node);
-                }
-                crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
-                    walk_postorder(expr, &mut super::sum_symbol::rewrite_node);
-                }
-                _ => {}
-            }
-        }
-    }
+    let sums = super::sum_symbol::SumContext::of(app);
+    super::for_each_sided_hook_body(app, &mut |owner, side, body| {
+        // `self` is a record in a model's instance method.
+        let record = owner.filter(|_| side == Some(crate::dialect::MethodReceiver::Instance));
+        walk_postorder(body, &mut |e| super::sum_symbol::rewrite_node(e, &sums, record));
+    });
 }
 
 /// Controller/library/model-only independent rewrites. Surfaces match

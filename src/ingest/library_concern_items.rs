@@ -25,7 +25,9 @@ const THREAD_DECLS: &[&str] = &[
 pub(super) fn splice(
     app: &mut App,
     hook_include_origins: &crate::det::HashMap<(usize, usize), (Span, usize, usize)>,
+    hook_include_hops: &crate::det::HashMap<ClassId, Vec<ClassId>>,
     concerns: &crate::det::HashSet<ClassId>,
+    concern_deps: &crate::det::HashMap<ClassId, Vec<ClassId>>,
 ) {
     // The defs each class writes itself, before this splice copies any hook
     // def onto one of its openings: an earlier opening's copy is not the
@@ -35,6 +37,15 @@ pub(super) fn splice(
         .iter()
         .filter(|c| !c.is_module)
         .flat_map(|c| c.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(move |m| (c.name.clone(), m.name.clone())))
+        .collect();
+    // Classes that already carry concern-driven or inherited visibility
+    // directives in an earlier opening so a later `class Tool; public :token`
+    // opening still carries its override even when no hook runs there.
+    let mut classes_with_carried_visibility: crate::det::HashSet<ClassId> = app
+        .library_classes
+        .iter()
+        .filter(|c| !c.is_module && c.unknown_calls.iter().any(|u| u.decisions & crate::expr::INHERITED_VISIBILITY != 0))
+        .map(|c| c.name.clone())
         .collect();
     // The hook defs copied so far, by opening: a later opening's copy of the
     // name replaces them, as its hook runs later.
@@ -96,18 +107,20 @@ pub(super) fn splice(
         let effective_parent = app
             .library_classes
             .iter()
-            .find_map(|c| (!c.is_module && c.name == class).then_some(c.parent.as_ref()).flatten());
-        let inherited = inherited_modules(app, effective_parent);
+            .find_map(|c| (!c.is_module && c.name == class).then_some(c.parent.as_ref()).flatten())
+            .cloned();
+        let inherited = inherited_modules(app, effective_parent.as_ref(), hook_include_hops);
         // Nor one an earlier opening of this class includes (or pulls in via a
-        // concern's module-body dependencies): the repeated include runs no
-        // hook either. A def any opening writes is the class's own
-        // (`written_by_class`), as is one the block's accessors define (below).
+        // concern's module-body dependencies or `included do` includes): the
+        // repeated include runs no hook either. A def any opening writes is the
+        // class's own (`written_by_class`), as is one the block's accessors
+        // define (below).
         let mut earlier: crate::det::HashSet<ClassId> = app.library_classes[..i]
             .iter()
             .filter(|c| !c.is_module && c.name == class)
             .flat_map(|c| c.includes.iter().cloned())
             .collect();
-        expand_module_deps(app, &mut earlier);
+        expand_module_deps(app, hook_include_hops, &mut earlier);
         // Where a direct include runs its hook: statement order, and within
         // one `include A, B` the last argument first. A repeated include runs
         // no hook again, so a module's first include is where it ran. A
@@ -178,15 +191,17 @@ pub(super) fn splice(
         // Collect inherited visibility markers ONLY from modules whose hooks
         // actually execute on this opening, in actual Ruby hook execution order:
         // source order across `include` statements, reverse argument order within
-        // one `include A, B`, module-body concern dependencies before the
-        // dependent hook, and DFS when an `included do` block includes another
-        // module. Synthetic includes added by plain `self.included` hooks stay
-        // at their triggering include's position rather than sorting to offset 0.
-        let mut marker_order: Vec<(Option<Span>, Expr)> = Vec::new();
+        // one `include A, B`, deferred Concern dependencies before the
+        // dependent hook, ordinary module-body ancestors entering effective
+        // ancestry without replaying their hooks, and DFS when an `included do`
+        // block includes another module. Synthetic includes added by plain
+        // `self.included` hooks stay at their triggering include's position
+        // rather than sorting to offset 0.
+        let mut marker_order: Vec<(Option<Span>, Expr, crate::det::HashSet<ClassId>)> = Vec::new();
+        let mut direct_exec: Vec<(ClassId, Option<Span>)> = Vec::new();
         {
             let has_spans = direct.include_spans.len() == direct.includes.len();
             let stmt_first = super::included_hook_includes::include_stmt_first_indices(direct);
-            let mut direct_exec: Vec<(ClassId, Option<Span>)> = Vec::new();
             let mut seen_direct: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
             // For a module mentioned more than once, its first execution point wins.
             let mut ordered_indices: Vec<usize> = (0..direct.includes.len()).collect();
@@ -217,65 +232,74 @@ pub(super) fn splice(
                 };
                 direct_exec.push((module.clone(), span));
             }
+            let mut ancestry: crate::det::HashSet<ClassId> = inherited.union(&earlier).cloned().collect();
             let mut ran_hooks: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+            #[allow(clippy::too_many_arguments)]
             fn walk_hook_markers(
                 app: &App,
                 module: &ClassId,
                 exec_span: Option<Span>,
                 concerns: &crate::det::HashSet<ClassId>,
-                inherited: &crate::det::HashSet<ClassId>,
-                earlier: &crate::det::HashSet<ClassId>,
+                concern_deps: &crate::det::HashMap<ClassId, Vec<ClassId>>,
+                ancestry: &mut crate::det::HashSet<ClassId>,
                 ran_hooks: &mut crate::det::HashSet<ClassId>,
-                out: &mut Vec<(Option<Span>, Expr)>,
+                out: &mut Vec<(Option<Span>, Expr, crate::det::HashSet<ClassId>)>,
             ) {
-                if inherited.contains(module) || earlier.contains(module) || !ran_hooks.insert(module.clone()) {
+                if ancestry.contains(module) {
                     return;
                 }
-                // Visit resolved deferred Concern dependencies before this
-                // Concern's own hook (`ActiveSupport::Concern` only defers
-                // Concern includes into `@_dependencies`; a plain module runs
-                // any included Concern's hook on itself, not on its includers).
                 if concerns.contains(module) {
-                    let mut deps: Vec<ClassId> = Vec::new();
-                    for opening in app.library_classes.iter().filter(|o| o.is_module && o.name == *module) {
-                        for idx in super::included_hook_includes::include_exec_order(opening) {
-                            let dep = resolve_module_ref(app, module, opening.includes[idx].0.as_str());
-                            if dep != *module && concerns.contains(&dep) && !deps.contains(&dep) {
-                                deps.push(dep);
+                    // Visit post-`extend ActiveSupport::Concern` Concern
+                    // dependencies first (`@_dependencies`).
+                    if let Some(deps) = concern_deps.get(module) {
+                        for dep in deps {
+                            walk_hook_markers(app, dep, exec_span, concerns, concern_deps, ancestry, ran_hooks, out);
+                        }
+                    }
+                    // `module` and any non-deferred module-body ancestors now
+                    // enter effective ancestry without replaying their hooks.
+                    ancestry.insert(module.clone());
+                    add_plain_module_ancestors(app, module, concern_deps.get(module), ancestry);
+                    if !ran_hooks.insert(module.clone()) {
+                        return;
+                    }
+                    let Some(items) = app.concern_model_items.get(module) else { return };
+                    for item in items {
+                        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+                        let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
+                        if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0 {
+                            out.push((exec_span, expr.clone(), ancestry.clone()));
+                            continue;
+                        }
+                        if method.as_str() == "include" {
+                            // Within one `include A, B`, Ruby runs B's hook before A's.
+                            for arg in args.iter().rev() {
+                                let ExprNode::Const { path } = &*arg.node else { continue };
+                                let segs: Vec<&str> = path.iter().map(|p| p.as_str()).collect();
+                                if crate::ingest::util::is_view_helper_marker_include(&segs)
+                                    || crate::ingest::util::is_serialization_marker_include(&segs)
+                                    || crate::ingest::util::is_concern_marker_include(&segs)
+                                {
+                                    continue;
+                                }
+                                let id = resolve_include_const_arg(app, module, arg, path);
+                                walk_hook_markers(app, &id, exec_span, concerns, concern_deps, ancestry, ran_hooks, out);
                             }
                         }
                     }
-                    for dep in deps {
-                        walk_hook_markers(app, &dep, exec_span, concerns, inherited, earlier, ran_hooks, out);
-                    }
-                }
-                let Some(items) = app.concern_model_items.get(module) else { return };
-                for item in items {
-                    let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-                    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
-                    if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0 {
-                        out.push((exec_span, expr.clone()));
-                        continue;
-                    }
-                    if method.as_str() == "include" {
-                        // Within one `include A, B`, Ruby runs B's hook before A's.
-                        for arg in args.iter().rev() {
-                            let ExprNode::Const { path } = &*arg.node else { continue };
-                            let segs: Vec<&str> = path.iter().map(|p| p.as_str()).collect();
-                            if crate::ingest::util::is_view_helper_marker_include(&segs)
-                                || crate::ingest::util::is_serialization_marker_include(&segs)
-                                || crate::ingest::util::is_concern_marker_include(&segs)
-                            {
-                                continue;
-                            }
-                            let id = resolve_module_ref(app, module, &segs.join("::"));
-                            walk_hook_markers(app, &id, exec_span, concerns, inherited, earlier, ran_hooks, out);
-                        }
-                    }
+                } else {
+                    // Plain module (e.g. `Wrapper` including `HideToken`):
+                    // enters effective ancestry along with its ordinary
+                    // module-body ancestors without replaying their hooks, so
+                    // a later `include HideToken` skips the already-inherited
+                    // hook. Plain `def self.included` hops are separate entries
+                    // in `direct_exec` and still execute right after this.
+                    ancestry.insert(module.clone());
+                    add_plain_module_ancestors(app, module, None, ancestry);
                 }
             }
-            for (module, span) in direct_exec {
-                walk_hook_markers(app, &module, span, concerns, &inherited, &earlier, &mut ran_hooks, &mut marker_order);
+            for (module, span) in &direct_exec {
+                walk_hook_markers(app, module, *span, concerns, concern_deps, &mut ancestry, &mut ran_hooks, &mut marker_order);
             }
         }
         let lc = &mut app.library_classes[i];
@@ -338,8 +362,9 @@ pub(super) fn splice(
         // Always drain transient local-only visibility markers from
         // `unknown_calls` so they never leak to emission; evaluate them in
         // source order with concern hook markers whenever this opening has any
-        // hook visibility markers so a later `public :token` overrides an
-        // earlier concern hook.
+        // hook visibility markers OR an earlier opening of the same class
+        // carried visibility overrides (so `class Tool; public :token; end`
+        // overrides an earlier opening's concern-hidden method).
         let is_direct_named_marker_ir = |expr: &Expr| -> bool {
             matches!(
                 &*expr.node,
@@ -393,6 +418,9 @@ pub(super) fn splice(
             }
         });
         if !marker_order.is_empty() {
+            classes_with_carried_visibility.insert(class.clone());
+        }
+        if !marker_order.is_empty() || classes_with_carried_visibility.contains(&class) {
             let mut local_inherited_markers: Vec<Expr> = Vec::new();
             lc.unknown_calls.retain(|c| {
                 if c.decisions & crate::expr::INHERITED_VISIBILITY == 0 && is_direct_named_marker_ir(c) {
@@ -402,31 +430,36 @@ pub(super) fn splice(
                     true
                 }
             });
-            // (exec_span, is_local, is_local_inherited, seq, expr)
-            let mut events: Vec<(Option<Span>, bool, bool, usize, Expr)> = Vec::new();
+            // (exec_span, is_local, is_local_inherited, seq, expr, hook_ancestry)
+            let mut events: Vec<(Option<Span>, bool, bool, usize, Expr, Option<crate::det::HashSet<ClassId>>)> = Vec::new();
             let mut seq = 0usize;
-            for (inc_span, expr) in marker_order {
-                events.push((inc_span, false, false, seq, expr));
+            for (inc_span, expr, anc) in marker_order {
+                events.push((inc_span, false, false, seq, expr, Some(anc)));
                 seq += 1;
             }
             for expr in local_markers {
                 let s = (!expr.span.is_synthetic()).then_some(expr.span);
-                events.push((s, true, false, seq, expr));
+                events.push((s, true, false, seq, expr, None));
                 seq += 1;
             }
             for expr in local_inherited_markers {
                 let s = (!expr.span.is_synthetic()).then_some(expr.span);
-                events.push((s, true, true, seq, expr));
+                events.push((s, true, true, seq, expr, None));
                 seq += 1;
             }
-            events.sort_by_key(|(span, _, _, order, _)| {
+            events.sort_by_key(|(span, _, _, order, _, _)| {
                 let pos = match span {
                     Some(s) if !s.is_synthetic() => (0u8, s.start),
                     _ => (1u8, u32::MAX),
                 };
                 (pos, *order)
             });
-            for (event_span, is_local, is_local_inherited, _, marker_expr) in events {
+            // Release mutable borrow of `app.library_classes[i]` while
+            // checking whether a target overridden later in this opening
+            // already existed on an ancestor/module at the event's position.
+            let mut method_vis_updates: Vec<(usize, crate::dialect::MethodVisibility)> = Vec::new();
+            let mut carried_calls: Vec<Expr> = Vec::new();
+            for (event_span, is_local, is_local_inherited, _, marker_expr, hook_ancestry) in events {
                 let ExprNode::Send { method, args, .. } = &*marker_expr.node else { continue };
                 let visibility = match method.as_str() {
                     "public" | "public_class_method" => crate::dialect::MethodVisibility::Public,
@@ -446,6 +479,7 @@ pub(super) fn splice(
                             && m.name_span.start > s.start
                     })
                 };
+                let lc_ro = &app.library_classes[i];
                 let mut unmatched_args: Vec<Expr> = Vec::new();
                 for arg in args {
                     let target_name = match &*arg.node {
@@ -455,19 +489,56 @@ pub(super) fn splice(
                     };
                     let mut matched_live = false;
                     let mut defined_later = false;
-                    for m in lc.methods.iter_mut().filter(|m| m.receiver == side && m.name.as_str() == target_name) {
-                        if is_after_event(m) {
-                            defined_later = true;
-                        } else {
-                            m.visibility = visibility;
-                            matched_live = true;
+                    for (m_idx, m) in lc_ro.methods.iter().enumerate() {
+                        if m.receiver == side && m.name.as_str() == target_name {
+                            if is_after_event(m) {
+                                defined_later = true;
+                            } else {
+                                method_vis_updates.push((m_idx, visibility));
+                                matched_live = true;
+                            }
                         }
                     }
-                    // A target not defined locally on this opening (e.g. defined
-                    // only on the concern module or a superclass) must still apply
-                    // locally to this includer without changing the ancestor.
-                    if (!is_local || is_local_inherited) && !matched_live && !defined_later {
-                        unmatched_args.push(arg.clone());
+                    // A target not defined locally before this event (e.g.
+                    // defined on a concern module, earlier opening, or
+                    // superclass) must still apply locally at this point even
+                    // if redefined later in the opening, while true forward-
+                    // only references with no existing target are dropped.
+                    if (!is_local || is_local_inherited) && !matched_live {
+                        let keep = if !defined_later {
+                            true
+                        } else {
+                            let modules_here = match &hook_ancestry {
+                                Some(anc) => anc.clone(),
+                                None => {
+                                    let mut mods: crate::det::HashSet<ClassId> = inherited.union(&earlier).cloned().collect();
+                                    for (m_id, m_span) in &direct_exec {
+                                        let before = match (m_span, event_span) {
+                                            (Some(ms), Some(es)) if ms.file == es.file => ms.start < es.start,
+                                            _ => true,
+                                        };
+                                        if before {
+                                            mods.insert(m_id.clone());
+                                        }
+                                    }
+                                    expand_module_deps(app, hook_include_hops, &mut mods);
+                                    mods
+                                }
+                            };
+                            target_exists_before_event(
+                                app,
+                                i,
+                                &class,
+                                effective_parent.as_ref(),
+                                &modules_here,
+                                side,
+                                target_name,
+                                event_span,
+                            )
+                        };
+                        if keep {
+                            unmatched_args.push(arg.clone());
+                        }
                     }
                 }
                 if !unmatched_args.is_empty() {
@@ -479,11 +550,16 @@ pub(super) fn splice(
                         *carried_args = unmatched_args;
                     }
                     carried.decisions |= crate::expr::INHERITED_VISIBILITY;
-                    lc.unknown_calls.push(carried);
+                    carried_calls.push(carried);
                 }
             }
+            let lc = &mut app.library_classes[i];
+            for (m_idx, vis) in method_vis_updates {
+                lc.methods[m_idx].visibility = vis;
+            }
+            lc.unknown_calls.extend(carried_calls);
         }
-        let class = lc.name.clone();
+        let class = app.library_classes[i].name.clone();
         for name in hook_names {
             for (j, earlier) in copied.iter().filter(|(_, n)| *n == name) {
                 let other = &mut app.library_classes[*j];
@@ -552,8 +628,8 @@ fn reader_above(app: &App, module: &ClassId, def: &MethodDef) -> bool {
     readers.iter().any(|r| r.end <= at.start) && !readers.iter().any(|r| r.start >= at.end)
 }
 
-/// Resolve a module include path written inside `scope` from `scope` outward
-/// against the app's module openings.
+/// Resolve a module include path written inside `scope` without re-applying
+/// lexical prefix search to an ID `written_names` already canonicalized.
 fn resolve_module_ref(app: &App, scope: &ClassId, written: &str) -> ClassId {
     if let Some(top) = written.strip_prefix("::") {
         return ClassId(Symbol::from(top));
@@ -561,6 +637,9 @@ fn resolve_module_ref(app: &App, scope: &ClassId, written: &str) -> ClassId {
     let is_known = |name: &str| {
         app.library_classes.iter().any(|o| o.is_module && o.name.0.as_str() == name)
     };
+    if is_known(written) {
+        return ClassId(Symbol::from(written));
+    }
     let mut prefix = Some(scope.0.as_str());
     while let Some(p) = prefix {
         let candidate = format!("{p}::{written}");
@@ -572,7 +651,87 @@ fn resolve_module_ref(app: &App, scope: &ClassId, written: &str) -> ClassId {
     ClassId(Symbol::from(written))
 }
 
-fn expand_module_deps(app: &App, out: &mut crate::det::HashSet<ClassId>) {
+fn resolve_include_const_arg(app: &App, scope: &ClassId, arg: &Expr, path: &[Symbol]) -> ClassId {
+    if path.first().is_some_and(|s| s.as_str().is_empty()) {
+        let joined = path
+            .iter()
+            .filter(|s| !s.as_str().is_empty())
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        return ClassId(Symbol::from(joined));
+    }
+    let written = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+    if arg.decisions & crate::expr::RESOLVED_MIXIN != 0
+        && app.library_classes.iter().any(|o| o.is_module && o.name.0.as_str() == written)
+    {
+        return ClassId(Symbol::from(written));
+    }
+    resolve_module_ref(app, scope, &written)
+}
+
+/// Add `module`'s ordinary (non-deferred) module-body ancestors into `out`
+/// without running their hooks or expanding plain `self.included` hops.
+fn add_plain_module_ancestors(
+    app: &App,
+    module: &ClassId,
+    skip_deferred: Option<&Vec<ClassId>>,
+    out: &mut crate::det::HashSet<ClassId>,
+) {
+    let mut queue: Vec<ClassId> = Vec::new();
+    for opening in app.library_classes.iter().filter(|o| o.is_module && o.name == *module) {
+        for included in &opening.includes {
+            let resolved = resolve_module_ref(app, module, included.0.as_str());
+            if resolved == *module || skip_deferred.is_some_and(|d| d.contains(&resolved)) {
+                continue;
+            }
+            if out.insert(resolved.clone()) {
+                queue.push(resolved);
+            }
+        }
+    }
+    while let Some(cur) = queue.pop() {
+        for opening in app.library_classes.iter().filter(|o| o.is_module && o.name == cur) {
+            for included in &opening.includes {
+                let resolved = resolve_module_ref(app, &cur, included.0.as_str());
+                if out.insert(resolved.clone()) {
+                    queue.push(resolved);
+                }
+            }
+        }
+        if let Some(items) = app.concern_model_items.get(&cur) {
+            for item in items {
+                let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+                let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
+                    continue;
+                };
+                if method.as_str() != "include" {
+                    continue;
+                }
+                for arg in args {
+                    let ExprNode::Const { path } = &*arg.node else { continue };
+                    let segs: Vec<&str> = path.iter().map(|p| p.as_str()).collect();
+                    if crate::ingest::util::is_view_helper_marker_include(&segs)
+                        || crate::ingest::util::is_serialization_marker_include(&segs)
+                        || crate::ingest::util::is_concern_marker_include(&segs)
+                    {
+                        continue;
+                    }
+                    let id = resolve_include_const_arg(app, &cur, arg, path);
+                    if out.insert(id.clone()) {
+                        queue.push(id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn expand_module_deps(
+    app: &App,
+    hook_include_hops: &crate::det::HashMap<ClassId, Vec<ClassId>>,
+    out: &mut crate::det::HashSet<ClassId>,
+) {
     let mut queue: Vec<ClassId> = out.iter().cloned().collect();
     while let Some(module) = queue.pop() {
         for opening in app.library_classes.iter().filter(|o| o.is_module && o.name == module) {
@@ -583,12 +742,172 @@ fn expand_module_deps(app: &App, out: &mut crate::det::HashSet<ClassId>) {
                 }
             }
         }
+        if let Some(hops) = hook_include_hops.get(&module) {
+            for hop in hops {
+                if out.insert(hop.clone()) {
+                    queue.push(hop.clone());
+                }
+            }
+        }
+        if let Some(items) = app.concern_model_items.get(&module) {
+            for item in items {
+                let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+                let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
+                    continue;
+                };
+                if method.as_str() != "include" {
+                    continue;
+                }
+                for arg in args {
+                    let ExprNode::Const { path } = &*arg.node else { continue };
+                    let segs: Vec<&str> = path.iter().map(|p| p.as_str()).collect();
+                    if crate::ingest::util::is_view_helper_marker_include(&segs)
+                        || crate::ingest::util::is_serialization_marker_include(&segs)
+                        || crate::ingest::util::is_concern_marker_include(&segs)
+                    {
+                        continue;
+                    }
+                    let id = resolve_include_const_arg(app, &module, arg, path);
+                    if out.insert(id.clone()) {
+                        queue.push(id);
+                    }
+                }
+            }
+        }
     }
 }
 
+/// Whether `(side, target_name)` already exists on `class` at `event_span` via
+/// an earlier opening, a superclass, an already-included module, or an
+/// extended module — distinct from a forward-only reference to a later `def`.
+#[allow(clippy::too_many_arguments)]
+fn target_exists_before_event(
+    app: &App,
+    opening_idx: usize,
+    class: &ClassId,
+    effective_parent: Option<&ClassId>,
+    modules_here: &crate::det::HashSet<ClassId>,
+    side: MethodReceiver,
+    target_name: &str,
+    event_span: Option<Span>,
+) -> bool {
+    if app.library_classes[..opening_idx]
+        .iter()
+        .filter(|c| !c.is_module && c.name == *class)
+        .any(|c| c.methods.iter().any(|m| m.receiver == side && m.name.as_str() == target_name))
+    {
+        return true;
+    }
+    let mut extended_mods: Vec<ClassId> = Vec::new();
+    let collect_extends = |c: &LibraryClass, before: Option<Span>, out: &mut Vec<ClassId>| {
+        for call in &c.unknown_calls {
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
+                continue;
+            };
+            if method.as_str() != "extend" {
+                continue;
+            }
+            if let Some(es) = before
+                && !es.is_synthetic()
+                && !call.span.is_synthetic()
+                && call.span.file == es.file
+                && call.span.start >= es.start
+            {
+                continue;
+            }
+            for arg in args {
+                let ExprNode::Const { path } = &*arg.node else { continue };
+                out.push(resolve_include_const_arg(app, &c.name, arg, path));
+            }
+        }
+    };
+    if side == MethodReceiver::Class {
+        for c in app.library_classes[..opening_idx].iter().filter(|c| !c.is_module && c.name == *class) {
+            collect_extends(c, None, &mut extended_mods);
+        }
+        collect_extends(&app.library_classes[opening_idx], event_span, &mut extended_mods);
+    }
+    let mut walked: Vec<ClassId> = Vec::new();
+    let mut next = effective_parent.cloned();
+    while let Some(parent_id) = next.take() {
+        if walked.contains(&parent_id) {
+            break;
+        }
+        for c in app.library_classes.iter().filter(|c| !c.is_module && c.name == parent_id) {
+            if c.methods.iter().any(|m| m.receiver == side && m.name.as_str() == target_name) {
+                return true;
+            }
+            if side == MethodReceiver::Class {
+                collect_extends(c, None, &mut extended_mods);
+            }
+            next = next.or_else(|| c.parent.clone());
+        }
+        for model in app.models.iter().filter(|m| m.name == parent_id) {
+            if model.methods().any(|m| m.receiver == side && m.name.as_str() == target_name) {
+                return true;
+            }
+            if side == MethodReceiver::Class
+                && model.scopes().any(|s| s.name.as_str() == target_name)
+            {
+                return true;
+            }
+            if side == MethodReceiver::Instance {
+                if model.associations().any(|a| a.name().as_str() == target_name) {
+                    return true;
+                }
+                if (0..model.body.len()).any(|idx| {
+                    crate::lower::model_to_library::body_item_accessor_methods_at(model, idx)
+                        .iter()
+                        .any(|n| n == target_name)
+                }) {
+                    return true;
+                }
+            }
+            next = next.or_else(|| model.parent.clone());
+        }
+        walked.push(parent_id);
+    }
+    if side == MethodReceiver::Instance {
+        for mod_id in modules_here {
+            if app
+                .library_classes
+                .iter()
+                .filter(|o| o.is_module && o.name == *mod_id)
+                .any(|o| o.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    for mod_id in modules_here {
+        extended_mods.push(ClassId(Symbol::from(format!("{}::ClassMethods", mod_id.0.as_str()))));
+    }
+    let mut seen_mods: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+    while let Some(mod_id) = extended_mods.pop() {
+        if !seen_mods.insert(mod_id.clone()) {
+            continue;
+        }
+        for o in app.library_classes.iter().filter(|o| o.is_module && o.name == mod_id) {
+            if o.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
+                return true;
+            }
+            for inc in &o.includes {
+                extended_mods.push(resolve_module_ref(app, &mod_id, inc.0.as_str()));
+            }
+        }
+    }
+    false
+}
+
 /// The modules the classes above `parent` and `parent` itself include, with
-/// what those modules include in turn: a library class's or a controller's.
-fn inherited_modules(app: &App, parent: Option<&ClassId>) -> crate::det::HashSet<ClassId> {
+/// what those modules include in turn: a library class's, model's, or
+/// controller's.
+fn inherited_modules(
+    app: &App,
+    parent: Option<&ClassId>,
+    hook_include_hops: &crate::det::HashMap<ClassId, Vec<ClassId>>,
+) -> crate::det::HashSet<ClassId> {
     let mut out: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
     let mut walked: Vec<ClassId> = Vec::new();
     let mut next = parent.cloned();
@@ -600,12 +919,16 @@ fn inherited_modules(app: &App, parent: Option<&ClassId>) -> crate::det::HashSet
             out.extend(lc.includes.iter().cloned());
             next = next.or_else(|| lc.parent.clone());
         }
+        for model in app.models.iter().filter(|m| m.name == class) {
+            out.extend(crate::analyze::model_includes(model));
+            next = next.or_else(|| model.parent.clone());
+        }
         for controller in app.controllers.iter().filter(|c| c.name == class) {
             out.extend(crate::analyze::controller_include_statements(controller).into_iter().flat_map(|(_, group)| group));
             next = next.or_else(|| controller.parent.clone());
         }
         walked.push(class);
     }
-    expand_module_deps(app, &mut out);
+    expand_module_deps(app, hook_include_hops, &mut out);
     out
 }

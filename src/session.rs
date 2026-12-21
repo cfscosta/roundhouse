@@ -144,6 +144,9 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     if target != crate::build_target::BuildTarget::Ruby {
         crate::lower::ractor_shareable::lower(app);
     }
+    if !matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby) {
+        crate::ingest::class_new_factory::install_aot_base_attrs(app);
+    }
     if target.stores_array_columns() {
         crate::lower::array_columns::store_arrays(app);
     }
@@ -170,6 +173,9 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found.extend(crate::ingest::mailer_callbacks::refuse(app, target.as_str()));
         found.extend(crate::ingest::has_one_write::refuse(app, false));
         found.extend(crate::ingest::validate_block::refuse(app, target.as_str()));
+        if !matches!(target, crate::build_target::BuildTarget::Blog | crate::build_target::BuildTarget::Futamura) {
+            found.extend(crate::lower::encrypts::refuse_non_ruby(app, target.as_str()));
+        }
         found
     };
     if !target.parses_numericality_input() {

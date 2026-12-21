@@ -197,3 +197,46 @@ fn a_slot_class_reads_the_namespaces_its_declaration_opens() {
     assert!(run.program_succeeded(), "{}\n{}", run.stdout, run.stderr);
     assert_eq!(run.stdout.trim(), "<b>t</b>|<s>g</s>");
 }
+
+/// A component's template renders other components by keyword, beside a class of the app whose instance method is named
+/// as a reader the gem's `inherited` has (`identifier`, as CarrierWave's storage and files do) and calls what is not
+/// known. That method never runs on a component's class, so the components' `new` stays the one Ruby runs.
+#[test]
+fn a_component_renders_a_component_beside_an_unrelated_identifier_method() {
+    let Some(app) = app() else { return };
+    let run = app
+        .write(
+            "app/lib/stored_file.rb",
+            "class StoredFile\n  def initialize(reader)\n    @reader = reader\n  end\n\n  def name = \"kept.png\"\n\n  def identifier\n    public_send(@reader)\n  end\nend\n",
+        )
+        .write("app/components/list_component.rb", "class ListComponent < ViewComponent::Base\n  def initialize(names:)\n    @names = names\n  end\nend\n")
+        .write(
+            "app/components/list_component.html.erb",
+            "<section><%= render GreetingComponent.new(name: @names.first, count: 1) %></section>\n",
+        )
+        .run_ruby("puts ListComponent.new(names: [\"a<b\", \"c\"]).render_in(ActionView::Base.new)\nputs StoredFile.new(:name).identifier\n");
+    let unknown: Vec<_> = run.errors.iter().filter(|e| !KNOWN_GAPS.iter().any(|gap| e.contains(gap))).collect();
+    assert!(unknown.is_empty(), "{unknown:#?}");
+    assert!(run.program_succeeded(), "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(
+        run.stdout,
+        "<section><p class=\"greeting\">Hello, A&lt;B! (1 article)</p>\n</section>\nkept.png\n",
+    );
+}
+
+/// A component's `time_tag` is lowered to the builder as a view's is: its template is compiled after the pass that
+/// lowers a view's, so the call stayed a bare `time_tag(…)` that the Spinel tree could not resolve.
+#[test]
+fn a_components_time_tag_is_lowered_to_the_builder() {
+    let Some(app) = app() else { return };
+    let (emitted, _errors) = app
+        .write(
+            "app/components/stamp_component.rb",
+            "class StampComponent < ViewComponent::Base\n  def initialize(at:)\n    @at = at\n  end\nend\n",
+        )
+        .write("app/components/stamp_component.html.erb", "<%= time_tag(@at, \"noon\", class: \"t\") %>\n")
+        .emit(roundhouse::project::BuildTarget::Spinel);
+    let source = std::fs::read_to_string(emitted.join("app/models/stamp_component.rb")).expect("component");
+    assert!(source.contains("<time"), "{source}");
+    assert!(!source.contains("time_tag("), "{source}");
+}

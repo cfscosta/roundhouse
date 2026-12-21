@@ -315,6 +315,34 @@ pub(crate) fn is_core_value_constant(name: &str) -> bool {
     core_value_type(name).is_some()
 }
 
+/// Whether `name` is a built-in Ruby core class or module declared in `core_rbs()`.
+pub(crate) fn is_core_runtime_namespace(name: &str) -> bool {
+    matches!(
+        name,
+        "BasicObject"
+            | "Object"
+            | "Module"
+            | "Class"
+            | "Kernel"
+            | "Numeric"
+            | "Integer"
+            | "String"
+            | "Array"
+            | "Hash"
+            | "Symbol"
+            | "Data"
+            | "TrueClass"
+            | "FalseClass"
+            | "NilClass"
+            | "Regexp"
+            | "Exception"
+            | "StandardError"
+            | "LocalJumpError"
+            | "Enumerator"
+    ) || CORE_VALUE_CLASSES.iter().any(|(c, _)| *c == name)
+        || CORE_VALUE_MODULES.iter().any(|m| *m == name)
+}
+
 /// The type of a value constant `core_rbs()` declares (`Math::PI`), for a reference no source document answers.
 pub(crate) fn core_value_constant_type(name: &str) -> Option<Ty> {
     core_value_type(name)
@@ -1406,7 +1434,14 @@ fn multi_write_values(text: &str) -> HashMap<u32, u32> {
             {
                 for (target, value) in node.lefts().iter().zip(array.elements().iter()) {
                     if target.as_constant_target_node().is_some() || target.as_constant_path_target_node().is_some() {
-                        self.0.insert(value.location().start_offset() as u32, target.location().end_offset() as u32);
+                        let target = target.location().end_offset() as u32;
+                        self.0.insert(value.location().start_offset() as u32, target);
+                        // `A, B = (3..5), 6`: the value read out of its parentheses starts inside them.
+                        let mut value = value;
+                        while let Some(inner) = crate::ingest::model::single_parenthesized(&value) {
+                            self.0.insert(inner.location().start_offset() as u32, target);
+                            value = inner;
+                        }
                     }
                 }
             }

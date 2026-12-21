@@ -813,10 +813,11 @@ end
         vec!["mark_submitter"]
     );
 
-    // Rails doesn't accept `on:` on before_save, and an `if:`
-    // condition drops the callback rather than run it unguarded.
+    // Rails doesn't accept `on:` on before_save; `after_validation if: :active?`
+    // now lowers with its `if:` guard.
     assert!(!names.contains(&"before_save"), "{names:?}");
-    assert!(!names.contains(&"after_validation"), "{names:?}");
+    let av = lc.methods.iter().find(|m| m.name.as_str() == "after_validation").expect("after_validation");
+    assert!(matches!(&*body_stmts(av)[0].node, roundhouse::ExprNode::If { .. }), "{av:?}");
 }
 
 /// A column's SCHEMA default is the value Rails gives an unset
@@ -1394,7 +1395,7 @@ fn collect_untyped_lowered(
         ExprNode::Return { value } => {
             collect_untyped_lowered(value, &format!("{path}/return.value"), out)
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, .. } => {
             if let Some(args) = args {
                 for (i, a) in args.iter().enumerate() {
                     collect_untyped_lowered(a, &format!("{path}/super.arg[{i}]"), out);

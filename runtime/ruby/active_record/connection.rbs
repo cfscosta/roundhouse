@@ -37,7 +37,8 @@ module ActiveRecord
     @rows: Array[Hash[String, untyped]]
     @affected_rows: Integer
 
-    def initialize: (Array[Hash[String, untyped]] rows, ?Integer affected_rows) -> void
+    def initialize: (Array[Hash[String, untyped]] rows, ?Integer affected_rows, ?Array[String]? columns) -> void
+    def self.inserting: (Array[Hash[Symbol | String, untyped]] given, Array[String] columns) { (Hash[Symbol | String, untyped]) -> Hash[String, untyped]? } -> ActiveRecord::Result
     def affected_rows: () -> Integer
     def columns: () -> Array[String]
     def rows: () -> Array[Array[untyped]]
@@ -267,6 +268,7 @@ module ActiveRecord
     def self.reorder: (*(String | Symbol | Hash[Symbol, Symbol | Hash[Symbol, Symbol]]) parts) -> Relation
     def self.select: (*(String | Symbol) specs) -> Relation
     def self.sum: (String | Symbol expr) -> Float
+    def self.sum_integer: (String | Symbol expr) -> Integer
     def self.touch_all: (?Symbol? name) -> Integer
     def self.unscope: (?where: Symbol | String | Array[Symbol | String]?) -> Relation
     def self.update_all: (Hash[Symbol, untyped] | String | Array[untyped] updates) -> Integer

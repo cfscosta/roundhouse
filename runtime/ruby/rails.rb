@@ -472,11 +472,20 @@ module Rails
       nil
     end
 
+    # Atomic write-if-absent in the typed store (backs `write(..., unless_exist: true,
+    # expires_in: ...)`). Returns true when stored, false when an unexpired entry exists.
+    def write_if_absent_str(key, value, ttl)
+      k = key.to_s
+      hit = read_str(k)
+      return false unless hit.nil?
+      write_str(k, value, ttl)
+      true
+    end
+
     # `opts` is Rails' entry-options Hash (`expires_in:`, `raw:`,
-    # `namespace:` ...) on every entry call, as on `fetch`. This store
-    # keeps nothing, so there is nothing to read them against; taking
-    # them is what keeps `write(k, v, expires_in: 30.minutes)` from
-    # raising on arity.
+    # `namespace:`, `unless_exist:` ...) on every entry call, as on `fetch`.
+    # The Spinel and CRuby overlays reopen `write` with synchronized storage
+    # and `unless_exist: true` compare-and-set semantics.
     def read(key, opts = {})
       nil
     end
@@ -828,6 +837,15 @@ module Rails
     # test harness answers a mapped exception with its status unless "none".
     def config_test_show_exceptions
       "all"
+    end
+
+    # Whether `capture_turbo_stream_broadcasts` with a block returns only
+    # the broadcasts emitted during the block (`turbo-rails >= 2.0.21`)
+    # instead of the cumulative stream log (`turbo-rails <= 2.0.20`).
+    # Ingest overrides this to `true` when `Gemfile.lock` pins
+    # `turbo-rails >= 2.0.21`.
+    def config_turbo_broadcast_delta
+      false
     end
 
     # `config.filter_parameters`: the keys `request.filtered_parameters`

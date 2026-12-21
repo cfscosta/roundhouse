@@ -906,11 +906,15 @@ it exists only between the two hops the lowering erases.
 
 ### `insert_all` / `insert_all!` issue one INSERT per row
 
-`Model.insert_all(rows)` is INLINED at the call site (Ruby family,
-`scope_chain.rs`) as `rows.each { |a| Model.new(a)._insert_row }`, and
-`Model.insert_all!(rows, returning: cols)` as
-`ActiveRecord::Result.new(rows.map { |a| r = Model.new(a); r._insert_row;
-{ "id" => r.id, … } })`. Rails issues ONE multi-row INSERT; this issues
+`Model.insert_all(rows)` and `Model.insert_all!(rows, returning: cols)`
+are INLINED at the call site (Ruby family, `scope_chain.rs`) as
+`ActiveRecord::Result.inserting(rows, ["id"]) { |a| r = Model.new(a);
+r._insert_row; { "id" => r.id, … } }`, `insert_all` guarding each row; a
+row it skips answers nil and is left out, as Rails' `ON CONFLICT DO NOTHING
+… RETURNING` answers no row for it. The columns are the model's primary key
+(or `returning:`), and none for an empty batch, as Rails' `Result.empty`.
+An `insert_all` statement whose value nothing reads stays the row loop
+(`rows.each { … }`), which needs no `ActiveRecord::Result`. Rails issues ONE multi-row INSERT; this issues
 one per row. Like Rails, neither runs validations or callbacks, and both
 fill timestamps.
 
@@ -3883,13 +3887,38 @@ With that, the rest of the app compiles. Integration tests of the emitted
 harness call the router directly, so the middleware is not in their path
 on either tree; Rails' integration tests go through it.
 
+### Request admission on Spinel
+
+The threaded, fiber-scheduled and blocking Tep servers call
+`RequestHooks.admit` for hooks [registered for admission](../guide/spinel.md)
+after the parser and `body_refusal` accept the headers, even on a bodyless
+request. The header read may already have buffered body or pipeline bytes.
+The first refusal closes the connection without draining or dispatching
+either request. An invalid status or a raised `StandardError` or
+`ScriptError` goes through Tep’s error logger and answers 500.
+
+On acceptance Tep reads the body, then checks the cache. A hit uses the
+cached response and skips the database lease and all later hooks. On a miss
+Tep takes the lease and runs `request_begin` until a hook answers or the
+list ends. If none answers, the outermost app middleware (`insert_before 0`),
+when present, wraps `Main.dispatch_app`. It sets the request ID before gem
+middleware and routing, and restores the session there unless
+`Main.static_asset?` matches. On a normal return, `request_end` runs in
+reverse for the hooks begun. Tep releases the lease before storing a
+cacheable response.
+
+Only admission needs an early request ID. Dispatch reuses it unless Tep’s
+parsed `X-Request-Id` value changed. A controller may still replace it. A
+refusal, or an outermost middleware that answers before dispatch, gets no
+automatic ID or runtime header.
+
 ### rack-mini-profiler: the panel, request, SQL and render timings on Spinel, nothing on CRuby
 
 On the Spinel tree the gem is a package, `runtime/gems/rack_mini_profiler/`
 (registered by `src/gems/rack_mini_profiler.rs`, shipped when
 `Gemfile.lock` pins the gem). It ports the gem 4.0.0's middleware over
 the framework's gem-agnostic request hooks (`runtime/spinel/request_hooks.rb`,
-run by `Main.dispatch` outside everything else, where the Railtie inserts
+run by `Main.dispatch` inside the database lease, where the Railtie inserts
 the middleware) and vendors the gem's `includes.js`, `includes.css` and
 `vendor.js`. Its Railtie's production setup applies (`:allow_authorized`,
 the file store under `tmp/miniprofiler`), and the app's literal

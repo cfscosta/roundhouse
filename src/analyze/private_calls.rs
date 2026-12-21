@@ -20,12 +20,54 @@ impl<'a> Owners<'a> {
         for model in &app.models {
             // Walk model.body in source order so a marker (`private :foo`)
             // changes visibility for earlier/synthesized/inherited methods,
-            // while a later `def foo` or `attr_*` replaces it with its own visibility.
+            // while a later `def foo`, `scope :foo`, `alias`, or `attr_*`
+            // replaces it with its own visibility.
+            let mut declared_instance_later_only: crate::det::HashSet<&str> = crate::det::HashSet::default();
             for item in &model.body {
+                match item {
+                    crate::dialect::ModelBodyItem::Method { method, .. }
+                        if method.receiver == MethodReceiver::Instance =>
+                    {
+                        declared_instance_later_only.insert(method.name.as_str());
+                    }
+                    crate::dialect::ModelBodyItem::Association { assoc, .. } => {
+                        declared_instance_later_only.insert(assoc.name().as_str());
+                    }
+                    _ => {}
+                }
+            }
+            for (idx, item) in model.body.iter().enumerate() {
                 match item {
                     crate::dialect::ModelBodyItem::Method { method, .. } => {
                         let key = (&model.name, method.receiver == MethodReceiver::Class, Cow::Borrowed(method.name.as_str()));
                         out.defined.insert(key, method.visibility);
+                    }
+                    crate::dialect::ModelBodyItem::Scope { scope, .. } => {
+                        out.defined.insert(
+                            (&model.name, true, Cow::Borrowed(scope.name.as_str())),
+                            MethodVisibility::Public,
+                        );
+                    }
+                    crate::dialect::ModelBodyItem::Association { assoc, .. } => {
+                        out.defined.insert(
+                            (&model.name, false, Cow::Borrowed(assoc.name().as_str())),
+                            MethodVisibility::Public,
+                        );
+                    }
+                    crate::dialect::ModelBodyItem::Alias { new, old, .. } => {
+                        let old_key = (&model.name, false, Cow::Borrowed(old.as_str()));
+                        let source_vis = match out.defined.get(&old_key).copied() {
+                            Some(vis) => Some(vis),
+                            // Skip forward-only aliases to a local def/assoc declared below.
+                            None if declared_instance_later_only.contains(old.as_str()) => None,
+                            None => Some(MethodVisibility::Public),
+                        };
+                        if let Some(vis) = source_vis {
+                            out.defined.insert(
+                                (&model.name, false, Cow::Borrowed(new.as_str())),
+                                vis,
+                            );
+                        }
                     }
                     crate::dialect::ModelBodyItem::Unknown { expr, .. }
                         if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0 =>
@@ -48,7 +90,7 @@ impl<'a> Owners<'a> {
                         }
                     }
                     crate::dialect::ModelBodyItem::Unknown { .. } => {
-                        for name in crate::lower::model_to_library::body_item_accessor_methods(model, item) {
+                        for name in crate::lower::model_to_library::body_item_accessor_methods_at(model, idx) {
                             out.defined.insert((&model.name, false, Cow::Owned(name)), MethodVisibility::Public);
                         }
                     }
@@ -78,7 +120,17 @@ impl<'a> Owners<'a> {
                                 ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
                                 _ => continue,
                             };
-                            out.defined.insert((&lc.name, class_side, Cow::Borrowed(name)), visibility);
+                            let redefined_later = lc.methods.iter().any(|m| {
+                                (m.receiver == MethodReceiver::Class) == class_side
+                                    && m.name.as_str() == name
+                                    && !m.name_span.is_synthetic()
+                                    && !call.span.is_synthetic()
+                                    && m.name_span.file == call.span.file
+                                    && m.name_span.start > call.span.start
+                            });
+                            if !redefined_later {
+                                out.defined.insert((&lc.name, class_side, Cow::Borrowed(name)), visibility);
+                            }
                         }
                     }
                 }

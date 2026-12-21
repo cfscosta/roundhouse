@@ -91,12 +91,18 @@ pub(super) fn include_exec_order(lc: &crate::dialect::LibraryClass) -> Vec<usize
     ordered_indices
 }
 
-/// Returns triggering include origins for synthetic includes added to library
-/// classes: `(lc_index, inc_index) -> (trigger_span, trigger_direct_idx, seq)`
-/// so `library_concern_items::splice` orders hook-added includes at the
-/// triggering include's execution point without moving their synthetic spans
-/// into the source-ordered emitted body.
-pub(super) fn carry(app: &mut App) -> HashMap<(usize, usize), (crate::span::Span, usize, usize)> {
+/// Returns `(lib_origins, hops)` where `lib_origins` maps synthetic includes
+/// added to library classes `(lc_index, inc_index) -> (trigger_span, trigger_direct_idx, seq)`
+/// and `hops` maps each module whose `def self.included` calls `base.include(...)`
+/// to the modules it includes in execution order, so both `library_concern_items::splice`
+/// and `splice_concerns_into_models` run hook effects at the triggering argument's
+/// exact execution point without reordering method lookup.
+pub(super) fn carry(
+    app: &mut App,
+) -> (
+    HashMap<(usize, usize), (crate::span::Span, usize, usize)>,
+    HashMap<ClassId, Vec<ClassId>>,
+) {
     let mut hops: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
     for lc in app.library_classes.iter().filter(|lc| lc.is_module) {
         // The LAST definition of `self.included` is the live hook: a
@@ -127,7 +133,7 @@ pub(super) fn carry(app: &mut App) -> HashMap<(usize, usize), (crate::span::Span
         hops.insert(lc.name.clone(), included);
     }
     if hops.is_empty() {
-        return HashMap::default();
+        return (HashMap::default(), hops);
     }
     for model in &mut app.models {
         let mut executed: HashSet<ClassId> = HashSet::default();
@@ -138,6 +144,7 @@ pub(super) fn carry(app: &mut App) -> HashMap<(usize, usize), (crate::span::Span
                 continue;
             };
             let mut added: Vec<ModelBodyItem> = Vec::new();
+            // `include_statement` already returns arguments in Ruby's execution order (last-argument first).
             for direct in mixins {
                 if !executed.insert(direct.clone()) {
                     continue;
@@ -229,7 +236,7 @@ pub(super) fn carry(app: &mut App) -> HashMap<(usize, usize), (crate::span::Span
         lc.include_spans.push(crate::span::Span::synthetic());
         origins.insert((index, new_inc_idx), (trigger_span, trigger_idx, seq));
     }
-    origins
+    (origins, hops)
 }
 
 /// The modules an `include X, Y` model body item names, in the order

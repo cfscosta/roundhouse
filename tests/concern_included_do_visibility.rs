@@ -866,13 +866,13 @@ end
     // [CR#11] Inherited association `parts` stays carried on both model and library subclasses
     let hidden_model_rb = find_file(&model_files, "app/models/hidden_parts_model.rb");
     assert!(
-        hidden_model_rb.contains("private :parts"),
-        "[CR#11] model subclass must emit private :parts for inherited association:\n{hidden_model_rb}"
+        hidden_model_rb.lines().any(|l| l.trim() == "private :parts"),
+        "[CR#11] model subclass must emit exact `private :parts` directive for inherited association reader:\n{hidden_model_rb}"
     );
     let hidden_lib_rb = find_file(&lib_files, "hidden_parts_lib.rb");
     assert!(
-        hidden_lib_rb.contains("private :parts"),
-        "[CR#11] library subclass must emit private :parts for inherited association:\n{hidden_lib_rb}"
+        hidden_lib_rb.lines().any(|l| l.trim() == "private :parts"),
+        "[CR#11] library subclass must emit exact `private :parts` directive for inherited association reader:\n{hidden_lib_rb}"
     );
 
     // [CR#17] Emitted AttrAfterModel keeps token/token= public; AttrBeforeModel marks both private
@@ -881,4 +881,420 @@ end
     let attr_before_rb = find_file(&model_files, "app/models/attr_before_model.rb");
     assert!(attr_before_rb.contains("private :token\n"), "[CR#17] emitted AttrBeforeModel must mark token private:\n{attr_before_rb}");
     assert!(attr_before_rb.contains("private :token="), "[CR#17] emitted AttrBeforeModel must mark token= private:\n{attr_before_rb}");
+}
+
+#[test]
+fn included_do_visibility_fourth_round_regressions() {
+    use roundhouse::analyze::{diagnose, Analyzer, DiagnosticKind};
+    use roundhouse::emit::ruby;
+
+    let schema = r#"ActiveRecord::Schema.define do
+  create_table "gadgets", force: :cascade do |t|
+  end
+  create_table "parts", force: :cascade do |t|
+    t.integer "gadget_id"
+  end
+end
+"#;
+
+    // [13] Forward-only DSL targets in `included do` stay rejected while
+    // post-DSL targets stay supported.
+    let fwd_assoc = gadget_app("    private :items\n    has_many :items\n")
+        .expect_err("[13] forward-only private :items before has_many :items must be rejected");
+    assert!(format!("{fwd_assoc:?}").contains("not modeled"), "{fwd_assoc:?}");
+
+    let fwd_delegate = gadget_app("    private :email\n    delegate :email, to: :owner\n")
+        .expect_err("[13] forward-only private :email before delegate must be rejected");
+    assert!(format!("{fwd_delegate:?}").contains("not modeled"), "{fwd_delegate:?}");
+
+    let after_delegate = gadget_app("    delegate :email, to: :owner\n    private :email\n");
+    assert!(after_delegate.is_ok(), "[13] delegate followed by private :email stays supported: {after_delegate:?}");
+
+    // [12] Nested rooted `class ::Gadget` reopening the same owner must keep
+    // `NAME` tainted instead of folding the stale `:parts` value.
+    let rooted_reopen = ingest_app_from_tree(tree(&[
+        ("db/schema.rb", schema),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n"),
+        (
+            "app/models/gadget.rb",
+            concat!(
+                "class Gadget < ApplicationRecord\n",
+                "  NAME = :parts\n",
+                "  class ::Gadget\n",
+                "    NAME = :spares\n",
+                "  end\n",
+                "  has_many NAME\n",
+                "end\n",
+            ),
+        ),
+    ]))
+    .expect("ingest rooted reopen");
+    let gadget = rooted_reopen.models.iter().find(|m| m.name.0.as_str() == "Gadget").unwrap();
+    assert!(
+        !gadget.associations().any(|a| a.name().as_str() == "parts"),
+        "[12] nested `class ::Gadget` reassignment must taint NAME and not fold stale :parts"
+    );
+
+    // [1]..[11], [14]..[16] End-to-end model + library visibility/hook/alias regressions.
+    let app_tree = tree(&[
+        ("db/schema.rb", schema),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n"),
+        (
+            "app/lib/hide_token.rb",
+            "module HideToken\n  extend ActiveSupport::Concern\n  included do\n    private :token\n  end\n  def token\n    \"secret\"\n  end\nend\n",
+        ),
+        (
+            "app/lib/show_token.rb",
+            "module ShowToken\n  extend ActiveSupport::Concern\n  included do\n    public :token\n  end\nend\n",
+        ),
+        (
+            "app/lib/hide_recent.rb",
+            "module HideRecent\n  extend ActiveSupport::Concern\n  included do\n    private_class_method :recent\n  end\nend\n",
+        ),
+        (
+            "app/lib/hide_build.rb",
+            "module HideBuild\n  extend ActiveSupport::Concern\n  included do\n    private_class_method :build\n  end\nend\n",
+        ),
+        (
+            "app/lib/hide_loader.rb",
+            "module HideLoader\n  def self.included(base)\n    base.include(HideToken)\n  end\nend\n",
+        ),
+        // [1] Model with scope :recent + library subclass hiding :recent
+        (
+            "app/models/scope_parent_model.rb",
+            "class ScopeParentModel < ApplicationRecord\n  self.table_name = \"gadgets\"\n  scope :recent, -> { all }\nend\n",
+        ),
+        (
+            "app/lib/hide_recent_sub.rb",
+            "class HideRecentSub < ScopeParentModel\n  include HideRecent\nend\n",
+        ),
+        // [2] Model inheriting recent, hiding it, then declaring scope :recent (stays public)
+        //     vs declaring scope :recent BEFORE include HideRecent (becomes private).
+        (
+            "app/models/parent_with_recent.rb",
+            "class ParentWithRecent < ApplicationRecord\n  self.abstract_class = true\n  def self.recent\n    all\n  end\nend\n",
+        ),
+        (
+            "app/models/scope_after_model.rb",
+            "class ScopeAfterModel < ParentWithRecent\n  self.table_name = \"gadgets\"\n  include HideRecent\n  scope :recent, -> { all }\nend\n",
+        ),
+        (
+            "app/models/scope_before_model.rb",
+            "class ScopeBeforeModel < ApplicationRecord\n  self.table_name = \"gadgets\"\n  scope :recent, -> { all }\n  include HideRecent\nend\n",
+        ),
+        // [3] Abstract parent includes HideToken; concrete child overrides token and repeats include HideToken
+        (
+            "app/models/abstract_hidden_parent.rb",
+            "class AbstractHiddenParent < ApplicationRecord\n  self.abstract_class = true\n  include HideToken\nend\n",
+        ),
+        (
+            "app/models/concrete_repeat_child.rb",
+            "class ConcreteRepeatChild < AbstractHiddenParent\n  self.table_name = \"gadgets\"\n  def token\n    \"public\"\n  end\n  include HideToken\nend\n",
+        ),
+        // [4] cattr_accessor default order relative to nested include D inside included do
+        (
+            "app/lib/d_attr.rb",
+            "module DAttr\n  extend ActiveSupport::Concern\n  included do\n    cattr_accessor :mode, default: 1\n  end\nend\n",
+        ),
+        (
+            "app/lib/c_attr_after.rb",
+            "module CAttrAfter\n  extend ActiveSupport::Concern\n  included do\n    include DAttr\n    cattr_accessor :mode, default: 2\n  end\nend\n",
+        ),
+        (
+            "app/lib/c_attr_before.rb",
+            "module CAttrBefore\n  extend ActiveSupport::Concern\n  included do\n    cattr_accessor :mode, default: 2\n    include DAttr\n  end\nend\n",
+        ),
+        (
+            "app/models/c_attr_after_model.rb",
+            "class CAttrAfterModel < ApplicationRecord\n  self.table_name = \"gadgets\"\n  include CAttrAfter\nend\n",
+        ),
+        (
+            "app/models/c_attr_before_model.rb",
+            "class CAttrBeforeModel < ApplicationRecord\n  self.table_name = \"gadgets\"\n  include CAttrBefore\nend\n",
+        ),
+        // [5] include HideToken BEFORE extend ActiveSupport::Concern must not replay onto includers
+        (
+            "app/lib/pre_ext_concern.rb",
+            "module PreExtConcern\n  include HideToken\n  extend ActiveSupport::Concern\nend\n",
+        ),
+        (
+            "app/models/pre_ext_model.rb",
+            "class PreExtModel < ApplicationRecord\n  self.table_name = \"gadgets\"\n  def token\n    \"public\"\n  end\n  include PreExtConcern\nend\n",
+        ),
+        (
+            "app/lib/pre_ext_tool.rb",
+            "class PreExtTool\n  def token\n    \"public\"\n  end\n  include PreExtConcern\nend\n",
+        ),
+        // [6] Model `include ShowToken, HideLoader` runs HideLoader -> HideToken BEFORE ShowToken
+        (
+            "app/models/model_hook_order.rb",
+            "class ModelHookOrder < ApplicationRecord\n  self.table_name = \"gadgets\"\n  def token\n    \"public\"\n  end\n  include ShowToken, HideLoader\nend\n",
+        ),
+        // [7] a_child.rb sorts before z_parent.rb; ZParent includes HideToken via IncludedDoLoader's included do
+        (
+            "app/lib/included_do_loader.rb",
+            "module IncludedDoLoader\n  extend ActiveSupport::Concern\n  included do\n    include HideToken\n  end\nend\n",
+        ),
+        (
+            "app/lib/a_child.rb",
+            "class AChild < ZParent\n  def token\n    \"public\"\n  end\n  include HideToken\nend\n",
+        ),
+        (
+            "app/lib/z_parent.rb",
+            "class ZParent\n  include IncludedDoLoader\nend\n",
+        ),
+        // [8] Plain wrapper adds HideToken to Tool's ancestry; later include HideToken must not rerun hook
+        (
+            "app/lib/plain_hide_wrapper.rb",
+            "module PlainHideWrapper\n  include HideToken\nend\n",
+        ),
+        (
+            "app/lib/wrapper_repeat_tool.rb",
+            "class WrapperRepeatTool\n  def token\n    \"public\"\n  end\n  include PlainHideWrapper\n  include HideToken\nend\n",
+        ),
+        // [9] Reopened class running `public :token` overrides earlier opening's concern hook
+        (
+            "app/lib/reopened_tool.rb",
+            "class ReopenedTool\n  include HideToken\nend\n",
+        ),
+        (
+            "app/lib/reopened_tool_ext.rb",
+            "class ReopenedTool\n  public :token\nend\n",
+        ),
+        (
+            "app/lib/unreopened_tool.rb",
+            "class UnreopenedTool\n  include HideToken\nend\n",
+        ),
+        // [10] Marker stays at include point when inherited `build` exists, before later `def self.build`
+        (
+            "app/lib/base_builder.rb",
+            "class BaseBuilder\n  def self.build\n    1\n  end\nend\n",
+        ),
+        (
+            "app/lib/sub_builder_redef.rb",
+            concat!(
+                "class SubBuilderRedef < BaseBuilder\n",
+                "  include HideBuild\n",
+                "  HAS_BUILD = respond_to?(:build)\n",
+                "  def self.build\n",
+                "    2\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        // [11] Compact `module N::Outer; include HideToken` resolves to top-level HideToken even when N::HideToken exists
+        (
+            "app/lib/n/hide_token.rb",
+            "module N\n  module HideToken\n    extend ActiveSupport::Concern\n    included do\n      private :other\n    end\n  end\nend\n",
+        ),
+        (
+            "app/lib/n/outer.rb",
+            "module N::Outer\n  extend ActiveSupport::Concern\n  include HideToken\nend\n",
+        ),
+        (
+            "app/lib/compact_ns_tool.rb",
+            "class CompactNsTool\n  def token\n    \"public\"\n  end\n  include N::Outer\nend\n",
+        ),
+        // [14] Reassigned splat constant at attr_reader position does not falsely reset `token` to public
+        (
+            "app/models/splat_reassign_model.rb",
+            concat!(
+                "class SplatReassignModel < ApplicationRecord\n",
+                "  self.table_name = \"gadgets\"\n",
+                "  NAMES = [:token]\n",
+                "  NAMES = [:other]\n",
+                "  def token\n",
+                "    \"secret\"\n",
+                "  end\n",
+                "  include HideToken\n",
+                "  attr_reader *NAMES\n",
+                "end\n",
+            ),
+        ),
+        // [15] Alias copies visibility in effect at the alias statement
+        (
+            "app/models/alias_after_hide_model.rb",
+            concat!(
+                "class AliasAfterHideModel < ApplicationRecord\n",
+                "  self.table_name = \"gadgets\"\n",
+                "  def token\n",
+                "    \"secret\"\n",
+                "  end\n",
+                "  include HideToken\n",
+                "  alias exposed token\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/alias_before_hide_model.rb",
+            concat!(
+                "class AliasBeforeHideModel < ApplicationRecord\n",
+                "  self.table_name = \"gadgets\"\n",
+                "  def token\n",
+                "    \"public\"\n",
+                "  end\n",
+                "  alias exposed token\n",
+                "  include HideToken\n",
+                "end\n",
+            ),
+        ),
+        // [16] Earlier marker must not hide a later alias definition; later marker hides earlier alias
+        (
+            "app/models/alias_redef_after_hide_model.rb",
+            concat!(
+                "class AliasRedefAfterHideModel < ApplicationRecord\n",
+                "  self.table_name = \"gadgets\"\n",
+                "  def replacement\n",
+                "    \"public\"\n",
+                "  end\n",
+                "  include HideToken\n",
+                "  alias token replacement\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/alias_redef_before_hide_model.rb",
+            concat!(
+                "class AliasRedefBeforeHideModel < ApplicationRecord\n",
+                "  self.table_name = \"gadgets\"\n",
+                "  def replacement\n",
+                "    \"public\"\n",
+                "  end\n",
+                "  alias token replacement\n",
+                "  include HideToken\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/lib/probe4.rb",
+            concat!(
+                "class Probe4\n",
+                "  #: (ConcreteRepeatChild, PreExtModel, PreExtTool, ModelHookOrder, AChild, WrapperRepeatTool, ReopenedTool, UnreopenedTool, CompactNsTool, SplatReassignModel, AliasAfterHideModel, AliasBeforeHideModel, AliasRedefAfterHideModel, AliasRedefBeforeHideModel) -> void\n",
+                "  def check(conc_child, pre_m, pre_t, hook_m, a_child, wrap_t, reopen_t, unreopen_t, ns_t, splat_m, alias_after, alias_before, redef_after, redef_before)\n",
+                "    ScopeAfterModel.recent\n",
+                "    ScopeBeforeModel.recent\n",
+                "    SubBuilderRedef.build\n",
+                "    conc_child.token\n",
+                "    pre_m.token\n",
+                "    pre_t.token\n",
+                "    hook_m.token\n",
+                "    a_child.token\n",
+                "    wrap_t.token\n",
+                "    reopen_t.token\n",
+                "    unreopen_t.token\n",
+                "    ns_t.token\n",
+                "    splat_m.token\n",
+                "    alias_after.exposed\n",
+                "    alias_before.exposed\n",
+                "    redef_after.token\n",
+                "    redef_before.token\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+    ]);
+
+    let mut app = ingest_app_from_tree(app_tree).expect("ingest fourth-round regressions");
+    Analyzer::new(&app).analyze(&mut app);
+    let diags = diagnose(&app);
+    let priv_error = |class: &str, method: &str| {
+        diags.iter().any(|d| {
+            matches!(&d.kind, DiagnosticKind::SendDispatchFailed { method: m, .. } if m.as_str() == method)
+                && d.message.contains("private method")
+                && d.message.contains(class)
+        })
+    };
+
+    assert!(!priv_error("ScopeAfterModel", "recent"), "[2] later scope :recent must stay public: {diags:#?}");
+    assert!(priv_error("ScopeBeforeModel", "recent"), "[2] scope :recent before include HideRecent must be private: {diags:#?}");
+    assert!(!priv_error("ConcreteRepeatChild", "token"), "[3] repeated include HideToken on concrete child must not replay hook: {diags:#?}");
+    assert!(!priv_error("PreExtModel", "token"), "[5] pre-extend include must not replay onto model: {diags:#?}");
+    assert!(!priv_error("PreExtTool", "token"), "[5] pre-extend include must not replay onto library class: {diags:#?}");
+    assert!(!priv_error("ModelHookOrder", "token"), "[6] include ShowToken, HideLoader must end public on model: {diags:#?}");
+    assert!(!priv_error("AChild", "token"), "[7] a_child.rb sorting before z_parent.rb must still skip ZParent's included-do concern: {diags:#?}");
+    assert!(!priv_error("WrapperRepeatTool", "token"), "[8] include PlainHideWrapper then include HideToken must not rerun hook: {diags:#?}");
+    assert!(!priv_error("ReopenedTool", "token"), "[9] reopened class running public :token must restore public visibility: {diags:#?}");
+    assert!(priv_error("UnreopenedTool", "token"), "[9] without reopening public :token, token must stay private: {diags:#?}");
+    assert!(!priv_error("SubBuilderRedef", "build"), "[10] later def self.build must stay public: {diags:#?}");
+    assert!(priv_error("CompactNsTool", "token"), "[11] compact N::Outer must resolve HideToken to top-level HideToken: {diags:#?}");
+    assert!(priv_error("SplatReassignModel", "token"), "[14] reassigned NAMES splat must leave token private: {diags:#?}");
+    assert!(priv_error("AliasAfterHideModel", "exposed"), "[15] alias after include HideToken must copy private visibility: {diags:#?}");
+    assert!(!priv_error("AliasBeforeHideModel", "exposed"), "[15] alias before include HideToken must keep public visibility: {diags:#?}");
+    assert!(!priv_error("AliasRedefAfterHideModel", "token"), "[16] later alias token replacement must stay public: {diags:#?}");
+    assert!(priv_error("AliasRedefBeforeHideModel", "token"), "[16] alias before include HideToken must become private: {diags:#?}");
+
+    let model_files = ruby::emit_lowered_models(&app);
+    let lib_files = ruby::emit_library(&app);
+    let find_file = |files: &[roundhouse::emit::EmittedFile], suffix: &str| -> String {
+        files
+            .iter()
+            .find(|f| f.path.to_string_lossy().ends_with(suffix))
+            .map(|f| f.content.clone())
+            .unwrap_or_else(|| {
+                let paths: Vec<_> = files.iter().map(|f| f.path.display().to_string()).collect();
+                panic!("missing emitted file {suffix}; have: {paths:?}")
+            })
+    };
+
+    // [1] Library subclass of model with `scope :recent` carries `private_class_method :recent`
+    let hide_recent_sub_rb = find_file(&lib_files, "hide_recent_sub.rb");
+    assert!(
+        hide_recent_sub_rb.lines().any(|l| l.trim() == "private_class_method :recent"),
+        "[1] library subclass of scoped model must emit private_class_method :recent:\n{hide_recent_sub_rb}"
+    );
+
+    // [2] ScopeAfterModel emits `private_class_method :recent` BEFORE `def self.recent`;
+    //     ScopeBeforeModel emits `def self.recent` BEFORE `private_class_method :recent`.
+    let scope_after_rb = find_file(&model_files, "app/models/scope_after_model.rb");
+    let after_priv = scope_after_rb.find("private_class_method :recent").expect("marker in scope_after_model.rb");
+    let after_def = scope_after_rb.find("def self.recent").expect("def self.recent in scope_after_model.rb");
+    assert!(
+        after_priv < after_def,
+        "[2] ScopeAfterModel must emit private_class_method :recent before later scope :recent:\n{scope_after_rb}"
+    );
+    let scope_before_rb = find_file(&model_files, "app/models/scope_before_model.rb");
+    let before_def = scope_before_rb.find("def self.recent").expect("def self.recent in scope_before_model.rb");
+    let before_priv = scope_before_rb.find("private_class_method :recent").expect("marker in scope_before_model.rb");
+    assert!(
+        before_def < before_priv,
+        "[2] ScopeBeforeModel must emit scope :recent before private_class_method :recent:\n{scope_before_rb}"
+    );
+
+    // [4] CAttrAfterModel seeds @@mode = 2; CAttrBeforeModel seeds @@mode = 1.
+    let cattr_after_rb = find_file(&model_files, "app/models/cattr_after_model.rb");
+    assert!(cattr_after_rb.contains("@@mode = 2"), "[4] include DAttr then cattr_accessor :mode, default: 2 must seed 2:\n{cattr_after_rb}");
+    let cattr_before_rb = find_file(&model_files, "app/models/cattr_before_model.rb");
+    assert!(cattr_before_rb.contains("@@mode = 1"), "[4] cattr_accessor :mode, default: 2 then include DAttr must seed 1:\n{cattr_before_rb}");
+
+    // [10] SubBuilderRedef emits private_class_method :build BEFORE HAS_BUILD BEFORE def self.build
+    let sub_builder_rb = find_file(&lib_files, "sub_builder_redef.rb");
+    let sb_priv = sub_builder_rb.find("private_class_method :build").expect("private_class_method :build in sub_builder_redef.rb");
+    let sb_const = sub_builder_rb.find("HAS_BUILD =").expect("HAS_BUILD in sub_builder_redef.rb");
+    let sb_def = sub_builder_rb.find("def self.build").expect("def self.build in sub_builder_redef.rb");
+    assert!(
+        sb_priv < sb_const && sb_const < sb_def,
+        "[10] SubBuilderRedef must emit marker before HAS_BUILD before def self.build:\n{sub_builder_rb}"
+    );
+
+    // [15] & [16] Emitted alias visibility matches declaration order
+    let alias_after_rb = find_file(&model_files, "app/models/alias_after_hide_model.rb");
+    assert!(
+        alias_after_rb.contains("private :exposed") || alias_after_rb.contains("private def exposed"),
+        "[15] AliasAfterHideModel must emit exposed as private:\n{alias_after_rb}"
+    );
+    let alias_before_rb = find_file(&model_files, "app/models/alias_before_hide_model.rb");
+    assert!(
+        !alias_before_rb.contains("private :exposed") && !alias_before_rb.contains("private def exposed"),
+        "[15] AliasBeforeHideModel must emit exposed as public:\n{alias_before_rb}"
+    );
+    let redef_after_rb = find_file(&model_files, "app/models/alias_redef_after_hide_model.rb");
+    assert!(
+        !redef_after_rb.contains("private :token") && !redef_after_rb.contains("private def token"),
+        "[16] AliasRedefAfterHideModel must emit token as public:\n{redef_after_rb}"
+    );
+    let redef_before_rb = find_file(&model_files, "app/models/alias_redef_before_hide_model.rb");
+    assert!(
+        redef_before_rb.contains("private :token") || redef_before_rb.contains("private def token"),
+        "[16] AliasRedefBeforeHideModel must emit token as private:\n{redef_before_rb}"
+    );
 }
