@@ -5221,8 +5221,22 @@ fn collect_library_partial_keys(e: &Expr, out: &mut Vec<(String, String)>) {
 }
 
 fn collect_ivar_reads(e: &Expr, out: &mut std::collections::BTreeSet<Symbol>) {
-    if let ExprNode::Ivar { name } = &*e.node {
-        out.insert(name.clone());
+    match &*e.node {
+        ExprNode::Ivar { name } => {
+            out.insert(name.clone());
+        }
+        ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, .. }
+        | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { name }, .. } => {
+            out.insert(name.clone());
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for target in targets {
+                if let crate::expr::LValue::Ivar { name } = target {
+                    out.insert(name.clone());
+                }
+            }
+        }
+        _ => {}
     }
     e.node.for_each_child(&mut |c| collect_ivar_reads(c, out));
 }
@@ -5361,7 +5375,7 @@ fn rewrite_helper_ivars(
                 .into_iter()
                 .map(|t| match t {
                     crate::expr::LValue::Ivar { name } if names.contains(&name) => {
-                        let temp = Symbol::from(format!("__rh_helper_{}", name.as_str()));
+                        let temp = Symbol::from(format!("__rh_helper_{}_{}", name.as_str(), span.start));
                         sets.push(Expr::new(
                             span,
                             ExprNode::Send {
@@ -5378,7 +5392,7 @@ fn rewrite_helper_ivars(
                 })
                 .collect();
             // Not the bare multiple assignment first: the Seq then answers the last write, where Ruby answers the right side.
-            let saved = Symbol::from("__rh_masgn_value");
+            let saved = Symbol::from(format!("__rh_masgn_value_{}", span.start));
             let saved_read = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: saved.clone() });
             let mut exprs = vec![
                 Expr::new(
@@ -13411,7 +13425,7 @@ fn app_partial_call_contracts(
     app: &App,
 ) -> std::rc::Rc<crate::det::HashMap<(String, String), crate::lower::view_to_library::PartialCallContract>> {
     crate::app_answers::of(app, "partial call contracts", || {
-        crate::lower::view_to_library::partial_call_contracts(&app.views, &app.controllers, &app.library_classes)
+        crate::lower::view_to_library::partial_call_contracts(&app.views, &app.controllers, &app.library_classes, &app.models)
     })
 }
 
