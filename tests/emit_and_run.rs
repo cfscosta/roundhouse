@@ -39,6 +39,8 @@ mod nullable_column_to_s;
 mod find_or_create_block_before_hook;
 #[path = "emit_and_run/eager_load_conditions.rs"]
 mod eager_load_conditions;
+#[path = "emit_and_run/default_scope_preload.rs"]
+mod default_scope_preload;
 #[path = "emit_and_run/eager_load_keyword_table.rs"]
 mod eager_load_keyword_table;
 #[path = "emit_and_run/zeitwerk_eager_gem.rs"]
@@ -23665,6 +23667,8 @@ mod unreachable_partials;
 mod mixed_in_constants;
 #[path = "emit_and_run/struct_predicate_members.rs"]
 mod struct_predicate_members;
+#[path = "emit_and_run/data_class_shapes.rs"]
+mod data_class_shapes;
 #[path = "emit_and_run/params_compact_blank.rs"]
 mod params_compact_blank;
 #[path = "emit_and_run/computed_partial_render.rs"]

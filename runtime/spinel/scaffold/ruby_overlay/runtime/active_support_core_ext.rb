@@ -971,6 +971,61 @@ if defined?(ActiveSupport::Notifications)
   end
 end
 
+# Rails' `ActionText::Content#attachables`: resolve each `<action-text-attachment>`
+# node back to its attachable record in document order, batching `ActiveStorage::Blob`
+# lookups into a single query.
+if defined?(ActionText::Content)
+  module ActionText
+    class Content
+      def attachables
+        nodes = attachments
+        return [] if nodes.empty?
+
+        pre_resolved = []
+        blob_ids = []
+        nodes.each do |att|
+          built = ActionText::Content.content_type_attachable(att)
+          if !built.nil?
+            pre_resolved << built
+          else
+            pre_resolved << nil
+            if att.resolved_model_name == "ActiveStorage::Blob"
+              id = att.resolved_id
+              blob_ids << id if id && id != 0
+            end
+          end
+        end
+        blob_ids.uniq!
+
+        blobs_by_id = if !blob_ids.empty? && defined?(ActiveStorage::Blob)
+          sql = "SELECT #{ActiveStorage::Blob.columns("b")} FROM active_storage_blobs b WHERE b.id IN (#{blob_ids.map(&:to_i).join(",")})"
+          ActiveRecord.adapter.select_rows(sql).each_with_object({}) do |row, h|
+            blob = ActiveStorage::Blob.from_row(row)
+            h[blob.id] = blob
+          end
+        else
+          {}
+        end
+
+        out = []
+        nodes.each_with_index do |att, idx|
+          rec = pre_resolved[idx]
+          if rec.nil?
+            model_name = att.resolved_model_name
+            rec = if model_name == "ActiveStorage::Blob"
+              blobs_by_id[att.resolved_id] || ActionText::Attachables::MissingAttachable.new(att["sgid"])
+            else
+              att.attachable
+            end
+          end
+          out << rec unless rec.nil?
+        end
+        out
+      end
+    end
+  end
+end
+
 module ActiveSupport
   # Rails' `ActiveSupport::CurrentAttributes.reset_all`: reset every
   # thread-local CurrentAttributes instance (stored by `ingest::current_attributes`
