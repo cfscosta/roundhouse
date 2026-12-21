@@ -198,3 +198,18 @@ fn a_vetoed_partial_does_not_report_a_form_on_a_rebound_local() {
     at.dedup();
     assert_eq!(at.len(), 1, "{errors:#?}");
 }
+
+/// `local_assigns[:other]` reads another local and leaves the partial copied; `local_assigns[:model]` reads the list
+/// itself, which a copy no longer receives, and keeps it reported.
+#[test]
+fn local_assigns_vetoes_only_a_read_of_the_list() {
+    let form = "<%= form_with(model: model) do |f| %><%= f.text_field :title %><% end %>\n";
+    let (_, errors) = app()
+        .write("app/views/articles/_list_form.html.erb", &format!("<% if local_assigns[:note] %>n<% end %>{form}"))
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(!errors.iter().any(|e| e.contains("form record list")), "{errors:#?}");
+    let (_, errors) = app()
+        .write("app/views/articles/_list_form.html.erb", &format!("<% if local_assigns[:model] %>m<% end %>{form}"))
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("form record list")), "{errors:#?}");
+}

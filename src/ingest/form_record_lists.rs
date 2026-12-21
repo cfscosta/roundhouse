@@ -134,7 +134,7 @@ pub(super) fn specialize(app: &mut App) {
             let body = &app.views[i].body;
             assigns_local(body, &local)
                 || mutates(body, &local)
-                || reads_local_assigns(body)
+                || reads_local_assigns(body, &local)
                 || names
                     .iter()
                     .any(|n| assigns_local(body, n) || binds(body, n))
@@ -557,13 +557,39 @@ fn mutates(e: &Expr, local: &Symbol) -> bool {
     found
 }
 
-fn reads_local_assigns(e: &Expr) -> bool {
+/// `local_assigns` read for `local` (`local_assigns[:model]`), or in a way that may reach it (`local_assigns` passed
+/// on, or keyed by anything but a Symbol literal). `local_assigns[:other]` reads another local and is no concern.
+fn reads_local_assigns(e: &Expr, local: &Symbol) -> bool {
+    if let ExprNode::Send {
+        recv: Some(r),
+        method,
+        args,
+        ..
+    } = &*e.node
+        && local_read(r).is_some_and(|n| n.as_str() == "local_assigns")
+        && matches!(
+            method.as_str(),
+            "[]" | "fetch" | "key?" | "has_key?" | "include?" | "dig"
+        )
+        && let Some(ExprNode::Lit {
+            value: Literal::Sym { value },
+        }) = args.first().map(|a| &*a.node)
+    {
+        if value == local {
+            return true;
+        }
+        let mut found = false;
+        for a in &args[1..] {
+            found = found || reads_local_assigns(a, local);
+        }
+        return found;
+    }
     if local_read(e).is_some_and(|n| n.as_str() == "local_assigns") {
         return true;
     }
     let mut found = false;
     e.node
-        .for_each_child(&mut |c| found = found || reads_local_assigns(c));
+        .for_each_child(&mut |c| found = found || reads_local_assigns(c, local));
     found
 }
 
