@@ -317,7 +317,7 @@ module ActiveRecord
           unquoted.to_i
         elsif ctype == :float || ctype == :decimal || sql_type.include?("real") || sql_type.include?("float") || sql_type.include?("dec")
           unquoted.to_f
-        elsif ctype == :json || json_cols.include?(col_sym)
+        elsif ctype == :json || json_cols.include?(col_sym) || sql_type.include?("json")
           begin
             JSON.parse(unquoted)
           rescue StandardError
@@ -344,28 +344,4 @@ module ActiveRecord
     end
   end
   Base.prepend(DirtyCreateDefaultsBaseline)
-end
-
-# Emitted CRuby apps run directly with `ruby` without `bundle exec`, so
-# `Bundler` may not be loaded when application code invokes
-# `Bundler.unbundled_env` / `Bundler.with_unbundled_env` before spawning
-# external commands (e.g. `git http-backend`).
-unless defined?(::Bundler)
-  module ::Bundler
-    def self.unbundled_env
-      ENV.to_h
-    end
-
-    def self.original_env
-      ENV.to_h
-    end
-
-    def self.with_unbundled_env
-      yield
-    end
-
-    def self.with_original_env
-      yield
-    end
-  end
 end

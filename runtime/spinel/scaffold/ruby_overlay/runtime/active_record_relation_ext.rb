@@ -281,8 +281,14 @@ module ActiveRecord
         return rows
       end
       unsaved = owner_id.nil? || (owner_id == 0 && owner.respond_to?(:new_record?) && owner.new_record?)
+      saved_rel = if !unsaved && !owner.nil? && !assoc_name.nil? && owner.instance_variable_defined?(:@__rh_assoc_relations)
+        rels = owner.instance_variable_get(:@__rh_assoc_relations)
+        rels.is_a?(Hash) ? rels[assoc_name] : nil
+      end
       rel = if unsaved
         ActiveRecord::Relation.new(model).none
+      elsif saved_rel
+        saved_rel.unloaded_spawn
       else
         base = ActiveRecord::Relation.new(model)
         base = base.unscope(where: fk_col) if unscope_fk
@@ -689,6 +695,14 @@ module ActiveRecord
          !(@__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?)
         preload_m = :"_preload_#{@__assoc_name}"
         if @__assoc_owner.respond_to?(preload_m)
+          saved = if @__assoc_owner.instance_variable_defined?(:@__rh_assoc_relations)
+            @__assoc_owner.instance_variable_get(:@__rh_assoc_relations)
+          end
+          unless saved
+            saved = {}
+            @__assoc_owner.instance_variable_set(:@__rh_assoc_relations, saved)
+          end
+          saved[@__assoc_name] = unloaded_spawn
           @__assoc_owner.public_send(preload_m, rows)
           auto = if @__assoc_owner.instance_variable_defined?(:@__rh_auto_cached_assocs)
             @__assoc_owner.instance_variable_get(:@__rh_auto_cached_assocs)
@@ -706,6 +720,30 @@ module ActiveRecord
     def unload_records
       res = super
       if @__assoc_root && @__assoc_owner && @__assoc_name
+        @__assoc_owner.instance_variable_set(:"@#{@__assoc_name}_loaded", false)
+      end
+      res
+    end
+
+    def update_all(*args, **kwargs)
+      res = kwargs.empty? ? super(*args) : super(*args, **kwargs)
+      if @__assoc_owner && @__assoc_name
+        @__assoc_owner.instance_variable_set(:"@#{@__assoc_name}_loaded", false)
+      end
+      res
+    end
+
+    def delete_all(*args)
+      res = super
+      if @__assoc_owner && @__assoc_name
+        @__assoc_owner.instance_variable_set(:"@#{@__assoc_name}_loaded", false)
+      end
+      res
+    end
+
+    def destroy_all(*args)
+      res = super
+      if @__assoc_owner && @__assoc_name
         @__assoc_owner.instance_variable_set(:"@#{@__assoc_name}_loaded", false)
       end
       res

@@ -94,7 +94,7 @@ class BoardsController < ApplicationController
 
   def echo_ct
     ct = request.content_type.to_s
-    render plain: "#{ct}|#{response.successful?}|#{Bundler.unbundled_env.is_a?(Hash)}"
+    render plain: "#{ct}|#{response.successful?}"
   end
 end
 "##;
@@ -156,10 +156,10 @@ class Wave24ParityTest < ActionDispatch::IntegrationTest
     assert_select "div.wrapped span.first", text: "Alpha"
   end
 
-  test "request.content_type, response.successful?, and Bundler.unbundled_env work" do
+  test "request.content_type and response.successful? work" do
     post "/boards/echo_ct", headers: { "CONTENT_TYPE" => "application/x-git-upload-pack-request" }
     assert_response :success
-    assert_equal "application/x-git-upload-pack-request|true|true", response.body
+    assert_equal "application/x-git-upload-pack-request|true", response.body
   end
 
   test "Db.column_value decodes valid UTF-8 SQLite text with NUL bytes as UTF-8" do
