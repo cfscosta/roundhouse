@@ -278,3 +278,28 @@ end
         .run_test("test/models/seven_test.rb")
         .assert_passes();
 }
+
+/// A body that sets an ivar is emitted in source order, so a constant between a def and a reader of its name still
+/// calls the def: the reader is added after it rather than over it.
+#[test]
+fn a_constant_between_a_def_and_its_reader_calls_the_def() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/seeded.rb",
+            "module Seeded\n  @seed = 0\n\n  def x\n    7\n  end\n\n  extend self\n\n  BEFORE = x\n  attr_reader :x\nend\n",
+        )
+        .write(
+            "test/models/seeded_test.rb",
+            r##"require "test_helper"
+
+class SeededTest < ActiveSupport::TestCase
+  test "the constant saw the def, the module answers the reader" do
+    assert_equal 7, Seeded::BEFORE
+    assert_nil Seeded.x
+  end
+end
+"##,
+        )
+        .run_test("test/models/seeded_test.rb")
+        .assert_passes();
+}

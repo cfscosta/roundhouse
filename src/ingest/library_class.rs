@@ -5354,8 +5354,7 @@ fn walk_decl_body_hosted<'pr>(
                                 };
                                 method.name_span = name_span;
                                 visibility.apply(&statement, &mut method);
-                                let copied = module_function_named.iter().any(|n| n == method.name.as_str());
-                                place_accessor(&mut out.methods, method, copied, extend_self_ahead, &extend_self_promoted, &mut extend_self_copies);
+                                place_accessor(&mut out.methods, method, extend_self_ahead, &extend_self_promoted, &mut extend_self_copies);
                             }
                             if want_writer {
                                 let mut method = if is_class_attr {
@@ -5365,8 +5364,7 @@ fn walk_decl_body_hosted<'pr>(
                                 };
                                 method.name_span = name_span;
                                 visibility.apply(&statement, &mut method);
-                                let copied = module_function_named.iter().any(|n| n == method.name.as_str());
-                                place_accessor(&mut out.methods, method, copied, extend_self_ahead, &extend_self_promoted, &mut extend_self_copies);
+                                place_accessor(&mut out.methods, method, extend_self_ahead, &extend_self_promoted, &mut extend_self_copies);
                             }
                             // Rails' instance copies, which a module's includer or extender calls (Doorkeeper's
                             // `extend Registry` then `register`, which reads `flows`): the owner's value.
@@ -6330,32 +6328,26 @@ fn queue_alias_class_copy(methods: &mut [MethodDef], copy: &MethodDef, extend_se
 fn place_accessor(
     methods: &mut Vec<MethodDef>,
     method: MethodDef,
-    copied_by_module_function: bool,
     extend_self_ahead: bool,
     extend_self_promoted: &[usize],
     extend_self_copies: &mut Vec<MethodDef>,
 ) {
     let existing = methods.iter().rposition(|e| e.name == method.name && e.receiver == method.receiver);
-    let queue_copy = |copies: &mut Vec<MethodDef>| {
-        if extend_self_ahead && method.receiver == MethodReceiver::Instance {
-            copies.retain(|copy| copy.name != method.name);
-            copies.push(class_side_copy(&method));
-        }
-    };
+    let queue_copy = extend_self_ahead && method.receiver == MethodReceiver::Instance;
     match existing {
         None => {
-            queue_copy(extend_self_copies);
+            if queue_copy {
+                extend_self_copies.retain(|copy| copy.name != method.name);
+                extend_self_copies.push(class_side_copy(&method));
+            }
             methods.push(method);
         }
-        // Not skipped after a real `def`: Ruby's `attr_reader` replaces it. An accessor half, or a def below `extend self` kept in its class-method form alone, keeps the earlier walk.
+        // Not skipped after a real `def`: Ruby's `attr_reader` replaces it. Nor replaced in place: a source-ordered body can call the def between the two (`BEFORE = x`), and `module_function :name` already copied it, so both stay and the later one wins. An accessor half, or a def below `extend self` kept in its class-method form alone, keeps the earlier walk.
         Some(idx) if methods[idx].kind == crate::dialect::AccessorKind::Method && !extend_self_promoted.contains(&idx) => {
-            queue_copy(extend_self_copies);
-            // Not replaced in place after `module_function :name`: Ruby copied that def to the module already, and the promotion reads it from this slot.
-            if copied_by_module_function {
-                methods.push(method);
-            } else {
-                methods[idx] = method;
+            if queue_copy {
+                extend_self_copies.push(class_side_copy(&method));
             }
+            methods.push(method);
         }
         Some(_) => {}
     }
