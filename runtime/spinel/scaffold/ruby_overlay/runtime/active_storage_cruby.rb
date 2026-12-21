@@ -2,6 +2,8 @@
 require "digest"
 require "securerandom"
 
+require "json"
+
 # Active Storage's per-load string work, on the CRuby/JRuby trees.
 #
 # `Blob.columns(alias)` built the same projection with a chain of String#+
@@ -10,6 +12,44 @@ require "securerandom"
 # every avatar and attachment the page touches. Shared runtime/ruby keeps
 # the portable versions for the strict targets and Spinel.
 module ActiveStorage
+  class << self
+    def analyzers
+      @analyzers ||= []
+    end
+
+    attr_writer :analyzers
+  end
+
+  class Analyzer
+    def self.accept?(_blob)
+      false
+    end
+
+    def self.analyze_later?
+      true
+    end
+
+    attr_reader :blob
+
+    def initialize(blob)
+      @blob = blob
+    end
+
+    def metadata
+      {}
+    end
+
+    class NullAnalyzer < Analyzer
+      def self.accept?(_blob)
+        true
+      end
+
+      def self.analyze_later?
+        false
+      end
+    end
+  end
+
   class Blob
     COLUMNS_BY_ALIAS = {} # rubocop:disable Style/MutableConstant -- a memo, filled once per alias
 
@@ -351,6 +391,33 @@ module ActiveStorage
       end
     end
 
+    def metadata=(value)
+      @metadata = value.is_a?(BlobMetadata) ? value : BlobMetadata.from_hash(value)
+    end
+
+    def analyzed?
+      !!(@metadata && @metadata[:analyzed])
+    end
+
+    def analyze
+      analyzer_class = ActiveStorage.analyzers.detect { |klass| klass.accept?(self) } || ActiveStorage::Analyzer::NullAnalyzer
+      extracted = analyzer_class.new(self).metadata
+      merged = (@metadata ? @metadata.to_h : {}).merge(extracted).merge("analyzed" => true)
+      @metadata = BlobMetadata.from_hash(merged)
+      if @id && @id != 0
+        ActiveRecord.adapter.update("active_storage_blobs", @id, { "metadata" => @metadata.to_json })
+      end
+      nil
+    end
+
+    def analyze_later
+      analyze
+    end
+
+    def persisted?
+      !@id.nil? && @id != 0
+    end
+
     # Rails ActiveRecord value equality: two Blob hydrations of the same
     # persisted row compare equal and hash identically.
     def ==(other)
@@ -432,22 +499,26 @@ module ActiveStorage
     end
 
     def to_h
-      if defined?(@extra) && @extra
-        @extra.dup
-      else
-        h = { "identified" => true, "analyzed" => true }
-        h["width"] = @width if @width && @width != 0
-        h["height"] = @height if @height && @height != 0
-        h
-      end
+      base = if defined?(@extra) && @extra
+               @extra.dup
+             else
+               h = { "identified" => true, "analyzed" => true }
+               h["width"] = @width if @width && @width != 0
+               h["height"] = @height if @height && @height != 0
+               h
+             end
+      base
     end
 
-    def to_json(*args)
-      if defined?(@extra) && @extra
-        JSON.generate(@extra)
-      else
-        rh_shared_to_json
-      end
+    def merge(other)
+      merged = to_h
+      (other || {}).each { |k, v| merged[k.to_s] = v }
+      self.class.from_hash(merged)
+    end
+
+    def to_json(*_args)
+      return rh_shared_to_json unless defined?(@extra) && @extra
+      JSON.generate(@extra)
     end
   end
 

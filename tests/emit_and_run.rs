@@ -125,6 +125,8 @@ mod attribute_name_escape;
 mod multiparameter_params;
 #[path = "emit_and_run/fields_for_records.rs"]
 mod fields_for_records;
+#[path = "emit_and_run/form_record_lists.rs"]
+mod form_record_lists;
 #[path = "emit_and_run/time_select.rs"]
 mod time_select;
 #[path = "support/time_select_app.rs"]

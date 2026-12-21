@@ -1470,7 +1470,9 @@ module Db
   QC_NOT_SQL_WORDS = %r{'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|/\*.*?\*/|--[^\n]*}m
 
   def self.write_sql?(sql)
-    s = sql.to_s.sub(QC_LEADING_TRIVIA, "")
+    raw = sql.to_s
+    raw = raw.b unless raw.valid_encoding?
+    s = raw.sub(QC_LEADING_TRIVIA, "")
     return true if s.match?(QC_WRITE_VERB)
     return false if !s.match?(/\AWITH\b/i)
     # A CTE's own statement is the first verb outside its parenthesised
@@ -1493,14 +1495,17 @@ module Db
   # replays and marks the ones reading on from an open statement stale, as
   # `Db.write` does.
   def self.note_prepared_write(sql)
-    if write_sql?(sql)
+    is_write = write_sql?(sql)
+    if is_write
       Fiber[:rh_exec_rowid] = nil
       Fiber[:rh_exec_changes] = nil
     end
     partials = own_partials(false)
-    return nil if partials.nil? || partials.empty? || !write_sql?(sql)
+    return nil if partials.nil? || partials.empty? || !is_write
     # A ROLLBACK runs even when a completion fails, as through `Db.write`.
-    complete_before_write(sql.to_s.sub(QC_LEADING_TRIVIA, ""))
+    raw = sql.to_s
+    raw = raw.b unless raw.valid_encoding?
+    complete_before_write(raw.sub(QC_LEADING_TRIVIA, ""))
   end
 
 
