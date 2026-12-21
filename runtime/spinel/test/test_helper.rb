@@ -3279,7 +3279,7 @@ module RequestDispatch
         controller.render("<h1>404 Not Found</h1>", status: 404, content_type: "text/html; charset=utf-8")
       end
     rescue ActionController::ParameterMissing, ActionController::BadRequest => e
-      raise e unless rescues
+      raise e if !rescues || e.is_a?(ActionController::ExpectedParameterMissing)
       handled_error = true
       controller.render("<h1>400 Bad Request</h1>", status: 400, content_type: "text/html; charset=utf-8")
     rescue ActionController::UnknownFormat => e
