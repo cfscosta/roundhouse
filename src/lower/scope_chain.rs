@@ -3104,8 +3104,8 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
             // is a NoMethodError today and a query after. It is the one
             // member of the family that is a CHAIN method rather than a
             // terminal, so it is admitted beside the terminal check
-            // instead of through it — with an argument and no block,
-            // which is the only spelling that reaches a relation.
+            // instead of through it — with no block. Bare, it opens
+            // `owner.items.where.not(…)`.
             // …and every other chain method an Array does not answer.
             // Current lobsters pages its inbox with
             // `@user.notifications.offset(n).limit(25).order(…)`; with
@@ -3113,7 +3113,7 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
             // left on the has_many reader's Array and died on `offset`.
             // `select` stays out: Array answers it (with a block), so
             // the site could mean either.
-            let is_where = (method.as_str() == "where" && !args.is_empty() && block.is_none())
+            let is_where = (method.as_str() == "where" && block.is_none())
                 || (block.is_none()
                     && matches!(
                         method.as_str(),
@@ -5490,6 +5490,12 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
 
 fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
     let span = expr.span;
+    let classes = &ctx.assocs.finder_classes;
+    let reads_from = crate::lower::arel::from_source(expr, classes, |from| {
+        let model = ctx.scope_body.as_ref().map(|(model, _)| model).or(ctx.class_self.as_ref());
+        model.is_some_and(|model| crate::lower::arel::queried_by(classes, model, from))
+    })
+    .is_some();
     let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
     let ExprNode::Send { recv, mut method, mut args, mut block, parenthesized } = node else {
         unreachable!()
@@ -5550,7 +5556,8 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
         // (`k: v, **opts` is the send `{ k: v }.merge(opts)`), so whatever
         // takes the position takes the mark.
         let splat = a.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
-        if ctx.relation_params.is_some_and(|p| p.chains(&method, i)) {
+        // `Comment.from(comments, :comments)` reads from the association's relation, not its loaded records.
+        if reads_from && i == 0 || ctx.relation_params.is_some_and(|p| p.chains(&method, i)) {
             relation_argument(a, ctx, locals);
         }
         rewrite(a, &arg_ctx, locals);
