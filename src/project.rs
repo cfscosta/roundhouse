@@ -1830,6 +1830,27 @@ fn report_unsupported_keys(app: &App, target: BuildTarget) {
 /// True when the app schema or emitted roots mention a date-only value
 /// (or `DateTime`). Shared by the unsupported-target gate and Spinel's
 /// conditional load of its `date` package.
+/// The Ruby family's Date package also carries `ActiveSupport.zone_strptime`, which `Time.zone.strptime` grounds to.
+// Not part of `app_uses_date`: a strict target refuses an app wholesale on that, where this call is reported alone.
+fn app_needs_date_package(app: &App) -> bool {
+    fn calls_zone_strptime(e: &crate::expr::Expr) -> bool {
+        if matches!(&*e.node, crate::expr::ExprNode::Send { recv: Some(r), method, args, .. }
+            if method.as_str() == "strptime" && args.len() == 2 && crate::emit::ruby::is_time_zone_call(r))
+        {
+            return true;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |child| found |= calls_zone_strptime(child));
+        found
+    }
+    if app_uses_date(app) {
+        return true;
+    }
+    let mut found = false;
+    crate::lower::for_each_emit_body_ref(app, &mut |e| found |= calls_zone_strptime(e));
+    found
+}
+
 fn app_uses_date(app: &App) -> bool {
     fn expr_has_date(e: &crate::expr::Expr) -> bool {
         if e.ty.as_ref().is_some_and(crate::ty::Ty::contains_date)
@@ -6640,7 +6661,7 @@ fn ruby_family_runtime_files(
     // `spinel_files`. Re-inject only the shared `date_*` helpers — not
     // Spinel's Date polyfill or date-JSON reopen (see
     // `inject_cruby_date_calendar_helpers`).
-    if app_uses_date(app) {
+    if app_needs_date_package(app) {
         inject_cruby_date_calendar_boot_requires(&mut files)?;
     }
     inject_array_column_require(&mut files, app)?;
@@ -11587,6 +11608,19 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("a `format.js` arm needs Rails' same-origin check of the request, which only the Ruby-family runtime makes; the {target} runtime ships none"),
             );
         }
+        if !matches!(target, "jruby" | "spinel" | "futamura")
+            && let crate::expr::ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
+            && method.as_str() == "strptime"
+            && args.len() == 2
+            && crate::emit::ruby::is_time_zone_call(r)
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "Time.zone.strptime",
+                format!("`Time.zone.strptime` reads the format's fields in the app's zone through the Ruby-family runtime's `Date._strptime`; the {target} runtime ships none"),
+            );
+        }
         // `String#in_time_zone` is the Ruby family's `ActiveSupport.zone_parse`; no strict runtime parses in the app's zone.
         if crate::emit::ruby::zoneless_in_time_zone(expr).is_some()
             && !matches!(target, "jruby" | "spinel" | "futamura")
@@ -12497,7 +12531,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         *main = main.replacen(CALL, "    unless RequestHooks.request_begin(req, res)\n      OutermostMiddleware.dispatch(req, res)\n", 1);
     }
 
-    let needs_date = app_uses_date(app);
+    let needs_date = app_needs_date_package(app);
 
     // Temporal-intrinsics sidecar — the flat walk above picks only .rb,
     // and spinel's strict unresolved-call gate needs `parse_db_time`'s
