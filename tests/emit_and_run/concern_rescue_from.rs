@@ -344,3 +344,29 @@ end
 fn a_concerns_rescue_from_answers_for_its_includers() {
     app().run_test(FILE).assert_passes();
 }
+
+/// A `rescue_from` that is not read calls nothing, so it keeps no filter's method either: on Go, C# and Rust one that
+/// redirects does not compile by itself.
+#[test]
+fn a_handler_that_is_not_read_keeps_no_method() {
+    let (emitted, _) = emit_and_run::real_blog()
+        .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  resource :seal, only: %i[show edit]\n")
+        .write(
+            "app/controllers/seals_controller.rb",
+            r#"class SealsController < ApplicationController
+  before_action :broken, only: :edit
+  rescue_from "KeyError", with: :broken
+
+  def show = head(:ok)
+  def edit = head(:ok)
+
+  private
+
+  def broken = redirect_to(articles_path, alert: "The seal is broken")
+end
+"#,
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    let controller = std::fs::read_to_string(emitted.join("app/controllers/seals_controller.rb")).unwrap();
+    assert!(controller.contains("The seal is broken") && !controller.contains("def broken"), "{controller}");
+}

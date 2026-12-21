@@ -1426,8 +1426,8 @@ fn build_methods(
     // Every own method counts, routed or not, and so do its parameter
     // defaults. A dynamic send whose name is not a literal
     // (`send(params[:step])`) may reach any of them, so it keeps every
-    // target. A `rescue_from`, here or above, calls the method it names and
-    // those its block does, and an alias needs the method it copies.
+    // target. A handler of `rescue_from`, here or above, calls the method it
+    // names or those its block does, and an alias needs the method it copies.
     let mut called_by_bodies: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     let mut sends_dynamically = false;
     for a in publics.iter().chain(helper_publics.iter()).chain(privs.iter()) {
@@ -1436,12 +1436,8 @@ fn build_methods(
             collect_self_send_names(default, &mut called_by_bodies, &mut sends_dynamically);
         }
     }
-    for c in ancestor_chain(controller, all_controllers).into_iter().chain([controller]) {
-        for item in &c.body {
-            if let ControllerBodyItem::Unknown { expr, .. } = item {
-                collect_rescue_from_names(expr, &mut called_by_bodies);
-            }
-        }
+    for handler in collect_rescue_handlers(controller, all_controllers, format_breadth) {
+        collect_self_send_names(&handler.body, &mut called_by_bodies, &mut false);
     }
     for (new_name, old_name) in alias_method_pairs(controller).into_iter().rev() {
         if called_by_bodies.contains(&new_name) {
@@ -2453,26 +2449,6 @@ fn collect_self_send_names(
         _ => {}
     }
     body.node.for_each_child(&mut |c| collect_self_send_names(c, out, dynamic));
-}
-
-/// The names a class-body `rescue_from` calls on the controller: the method
-/// `with:` gives it, and those its block does.
-fn collect_rescue_from_names(expr: &Expr, out: &mut crate::det::HashSet<Symbol>) {
-    let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
-        return expr.node.for_each_child(&mut |c| collect_rescue_from_names(c, out));
-    };
-    if method.as_str() != "rescue_from" {
-        return;
-    }
-    if let Some(ExprNode::Hash { entries, .. }) = args.last().map(|a| &*a.node) {
-        out.extend(entries.iter().filter_map(|(_, v)| match &*v.node {
-            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
-            _ => None,
-        }));
-    }
-    if let Some(block) = block {
-        collect_self_send_names(block, out, &mut false);
-    }
 }
 
 /// Return a copy of `action` with every applicable before_action
