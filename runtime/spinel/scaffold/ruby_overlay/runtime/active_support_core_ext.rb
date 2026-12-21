@@ -866,6 +866,40 @@ if defined?(ActiveSupport::Notifications)
         now
       end
 
+      class Event
+        def initialize(name, start, ending, transaction_id, payload, span = nil, cpu_time = 0.0, gc_time = 0.0)
+          @name = name
+          @time = start
+          @end = ending
+          @transaction_id = transaction_id
+          @payload = payload
+          @span = if !span.nil?
+            span.to_f
+          elsif !start.nil? && !ending.nil? && ending.respond_to?(:-)
+            (ending - start).to_f
+          else
+            0.0
+          end
+          @cpu_time = cpu_time
+          @gc_time = gc_time
+        end
+      end
+
+      EXCEPTION_STATUS_CODES = {
+        "ActiveRecord::RecordNotFound" => 404,
+        "ActionController::RoutingError" => 404,
+        "AbstractController::ActionNotFound" => 404,
+        "ActionController::ParameterMissing" => 400,
+        "ActionController::BadRequest" => 400,
+        "ActionController::UnknownFormat" => 406,
+        "ActionController::MissingExactTemplate" => 406,
+        "ActiveRecord::RecordInvalid" => 422,
+        "ActiveRecord::RecordNotSaved" => 422,
+        "ActionController::InvalidAuthenticityToken" => 422,
+        "ActionController::InvalidCrossOriginRequest" => 422,
+        "ActiveRecord::StaleObjectError" => 409
+      }.freeze
+
       def self.process_action(controller, action, started, controller_obj = nil, exception = nil)
         return nil if started == 0.0
         stack = Thread.current[:active_support_process_stack]
@@ -898,6 +932,8 @@ if defined?(ActiveSupport::Notifications)
         if exception
           payload[:exception] = [exception.class.name, exception.message]
           payload[:exception_object] = exception
+          mapped = EXCEPTION_STATUS_CODES[exception.class.name]
+          payload[:status] = mapped if mapped
         elsif !controller_obj.nil?
           payload[:status] = controller_obj.status
         end
@@ -916,5 +952,79 @@ if defined?(ActiveSupport::Notifications)
         end
       end
     end
+  end
+end
+
+# Rails' `ActionText::Content#attachables`: resolve each `<action-text-attachment>`
+# node back to its attachable record in document order, batching `ActiveStorage::Blob`
+# lookups into a single query.
+if defined?(ActionText::Content)
+  module ActionText
+    class Content
+      def attachables
+        nodes = attachments
+        return [] if nodes.empty?
+
+        pre_resolved = []
+        blob_ids = []
+        nodes.each do |att|
+          built = ActionText::Content.content_type_attachable(att)
+          if !built.nil?
+            pre_resolved << built
+          else
+            pre_resolved << nil
+            if att.resolved_model_name == "ActiveStorage::Blob"
+              id = att.resolved_id
+              blob_ids << id if id && id != 0
+            end
+          end
+        end
+        blob_ids.uniq!
+
+        blobs_by_id = if !blob_ids.empty? && defined?(ActiveStorage::Blob)
+          sql = "SELECT #{ActiveStorage::Blob.columns("b")} FROM active_storage_blobs b WHERE b.id IN (#{blob_ids.map(&:to_i).join(",")})"
+          ActiveRecord.adapter.select_rows(sql).each_with_object({}) do |row, h|
+            blob = ActiveStorage::Blob.from_row(row)
+            h[blob.id] = blob
+          end
+        else
+          {}
+        end
+
+        out = []
+        nodes.each_with_index do |att, idx|
+          rec = pre_resolved[idx]
+          if rec.nil?
+            model_name = att.resolved_model_name
+            rec = if model_name == "ActiveStorage::Blob"
+              blobs_by_id[att.resolved_id] || ActionText::Attachables::MissingAttachable.new(att["sgid"])
+            else
+              att.attachable
+            end
+          end
+          out << rec unless rec.nil?
+        end
+        out
+      end
+    end
+  end
+end
+
+module ActiveSupport
+  # Rails' `ActiveSupport::CurrentAttributes.reset_all`: reset every
+  # thread-local CurrentAttributes instance (stored by `ingest::current_attributes`
+  # under `:__current_attrs_*`) after each request and around each test.
+  def self.reset_current_attributes!
+    thread = Thread.current
+    thread.keys.each do |key|
+      next unless key.to_s.start_with?("__current_attrs_")
+      instance = thread[key]
+      if instance.respond_to?(:reset)
+        instance.reset
+      else
+        thread[key] = nil
+      end
+    end
+    nil
   end
 end

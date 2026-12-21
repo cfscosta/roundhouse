@@ -332,6 +332,18 @@ module Main
     # controller sees.
     env["RAW_POST_DATA"] = request.fetch(:raw_body, "")
     controller.request = ActionDispatch::Request.new(env.to_h, merged)
+    req_ext = explicit_format.empty? && !matched.req_format.nil? ? matched.req_format.to_s : explicit_format
+    controller.request.format = req_ext unless req_ext.empty?
+    if explicit_format.empty? && matched.req_format.nil? &&
+       controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
+       controller.request_format == :html
+      first_accepted = controller.accepted_format_names.first
+      controller.request_format = :json if first_accepted == "json"
+      controller.request_format = :turbo_stream if first_accepted == "turbo_stream"
+      controller.request_format = :rss if first_accepted == "rss"
+      controller.request_format = :xml if first_accepted == "xml"
+      controller.request_format = :js if first_accepted == "js"
+    end
     # Not read back from the controller: Devise's FailureApp delegates `flash` to the request.
     controller.request.flash = flash
     # The env's own request, which a gem's `ActionDispatch::Request.new(env)` is (`Request.for_env`).
@@ -477,16 +489,17 @@ module Main
       # keeps that type: the default is only the default. Same rule
       # the spinel dispatcher applies.
       # Not read back from the controller: a controller may answer `request_format` itself (Devise's FailureApp), as the spinel twin takes the dispatch's.
+      res_body = controller.respond_to?(:__rh_response_body) ? controller.__rh_response_body : controller.body
       if request_format == :json ||
          request_format == :turbo_stream ||
          controller.content_type != "text/html; charset=utf-8"
-        [controller.status, controller.body,
+        [controller.status, res_body,
          controller.content_type, controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       elsif request_format == :rss
-        [controller.status, controller.body,
+        [controller.status, res_body,
          "application/rss+xml; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       else
-        [controller.status, controller.body,
+        [controller.status, res_body,
          "text/html; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       end
     end
@@ -503,6 +516,8 @@ module Main
       content_type: content_type, location: location, set_cookies: set_cookies,
       extra_headers: extra_headers)
     nil
+  ensure
+    ActiveSupport.reset_current_attributes!
   end
 
   # Rack entry point — the Puma serving path (config.ru). Returns a
@@ -532,6 +547,8 @@ module Main
     headers["x-request-id"] = env["action_dispatch.request_id"].to_s
     headers["x-runtime"] = ActionDispatch::Runtime.header_value(started) unless headers.key?("x-runtime")
     [status, headers, body]
+  ensure
+    ActiveSupport.reset_current_attributes!
   end
 
   # SIGNED — see the spinel main.rb twin: `roundhouse.session.in` is the
