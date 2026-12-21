@@ -548,7 +548,11 @@ fn emit_node(n: &ExprNode) -> String {
             let rhs = emit_expr(value);
             // `x = (y if c)`: bare, `x = y if c` assigns only when `c`
             // holds, where the `if` without an else gives nil.
-            let rhs = if is_multi_seq(value) || assigns_as_modifier_if(value) || is_word_bool_op(value) {
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
                 format!("({rhs})")
             } else {
                 rhs
@@ -562,7 +566,15 @@ fn emit_node(n: &ExprNode) -> String {
             // `x ||= (y if c)`, every form below: bare, the modifier
             // guards the assignment.
             let rhs = emit_expr(value);
-            let rhs = if assigns_as_modifier_if(value) || is_word_bool_op(value) { format!("({rhs})") } else { rhs };
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
             // `ENV[k] ||= v`: spinel models ENV only as a call receiver,
             // and an op-assign target reads it as a value. Expand to the
             // read-then-write Ruby defines it as.
@@ -1005,6 +1017,9 @@ fn emit_bool_op_operand(
         ExprNode::Seq { exprs } if exprs.len() > 1 => {
             return format!("({s})");
         }
+        ExprNode::Let { .. } => {
+            return format!("({s})");
+        }
         // `..`/`...` bind looser than `&&`/`||`: `r || a..b` is
         // `(r || a)..b`.
         ExprNode::Range { .. } => {
@@ -1337,6 +1352,7 @@ fn recv_needs_parens(r: &Expr) -> bool {
     }
     match &*r.node {
         ExprNode::Seq { exprs } if exprs.len() > 1 => true,
+        ExprNode::Let { .. } => true,
         ExprNode::BoolOp { .. } | ExprNode::Range { .. } | ExprNode::RescueModifier { .. } => true,
         // `raise E.new(m).f` raises `E.new(m).f`: the call would bind inside the raise's argument.
         ExprNode::Raise { .. } | ExprNode::Return { .. } => true,
@@ -1909,7 +1925,7 @@ fn with_block_locals(ps: Vec<String>, block_locals: &[Symbol]) -> String {
 /// body; `do … end` spans multiple lines when the body has newlines.
 pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
     use crate::expr::BlockStyle;
-    let ExprNode::Lambda { params, rest_param, extra_params, block_locals, body, block_style, .. } = &*block.node else {
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, block_style, .. } = &*block.node else {
         // A non-Lambda block expression is a Proc FORWARD (`&block` —
         // ingest lowers the block-pass arg to a bare Var in the block
         // slot). Rendering it as a literal `{ block }` block made the
@@ -1933,7 +1949,10 @@ pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
     // The splat has to survive to the emitted source: the body reads
     // `args`, and an emitted module answers a bare name from its own
     // functions when no local binds it.
-    let ps = lambda_params(params, extra_params, rest_param.as_ref());
+    let mut ps = lambda_params(params, extra_params, rest_param.as_ref());
+    if let Some(b) = block_param {
+        ps.push(format!("&{b}"));
+    }
     let params_str = if ps.is_empty() && block_locals.is_empty() {
         String::new()
     } else {
