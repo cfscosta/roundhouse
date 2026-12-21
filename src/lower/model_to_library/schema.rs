@@ -70,11 +70,114 @@ fn push_schema_symbol_list(
 }
 
 /// `def self.decode_plucked(column, value)`: a plucked stored array
-/// column's JSON text, decoded as hydration decodes it; every other value
-/// as read. Only a model with a stored array column overrides `Base`'s
-/// identity, so only its tree names `ArrayColumn`.
-fn push_decode_plucked(methods: &mut Vec<MethodDef>, owner: &ClassId, table: &Table) {
-    push_array_column_switch(methods, owner, table, "decode_plucked", |col| array_load_method(col), |col| super::ty_of_column_stored(col));
+/// column's JSON text (or, when the runtime carries `RoundhouseJsonColumn`,
+/// a `t.json`/`t.jsonb` column's JSON text), decoded as hydration decodes
+/// it; every other value as read. Only a model with such a column overrides
+/// `Base`'s identity, so only its tree names `ArrayColumn` /
+/// `RoundhouseJsonColumn`.
+fn push_decode_plucked(
+    methods: &mut Vec<MethodDef>,
+    owner: &ClassId,
+    table: &Table,
+    runtime_relation: super::RuntimeRelation,
+) {
+    let array_cols: Vec<&Column> = table.columns.iter().filter(|c| c.array_stored).collect();
+    let json_cols: Vec<&Column> = if runtime_relation == super::RuntimeRelation::Present {
+        table
+            .columns
+            .iter()
+            .filter(|c| !c.array_stored && matches!(c.col_type, crate::schema::ColumnType::Json))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if array_cols.is_empty() && json_cols.is_empty() {
+        return;
+    }
+    let column = Symbol::from("column");
+    let value = Symbol::from("value");
+    let mut body = with_ty(var_ref(value.clone()), Ty::Untyped);
+    let col_eq = |col: &Column| {
+        let name = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(var_ref(column.clone())),
+                method: Symbol::from("to_s"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(with_ty(name, Ty::Str)),
+                    method: Symbol::from("=="),
+                    args: vec![lit_str(col.name.as_str().to_string())],
+                    block: None,
+                    parenthesized: false,
+                },
+            ),
+            Ty::Bool,
+        )
+    };
+    let str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+    for col in json_cols.into_iter().rev() {
+        let load = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(class_const(&ClassId(Symbol::from("RoundhouseJsonColumn")))),
+                method: Symbol::from("load"),
+                args: vec![with_ty(var_ref(value.clone()), str_or_nil.clone())],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        body = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::If { cond: col_eq(col), then_branch: load, else_branch: body }),
+            Ty::Untyped,
+        );
+    }
+    for col in array_cols.into_iter().rev() {
+        let load = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(class_const(&ClassId(Symbol::from("ArrayColumn")))),
+                method: Symbol::from(array_load_method(col)),
+                args: vec![with_ty(var_ref(value.clone()), super::ty_of_column_stored(col))],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        body = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::If { cond: col_eq(col), then_branch: load, else_branch: body }),
+            Ty::Untyped,
+        );
+    }
+    methods.push(MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: Span::synthetic(),
+        name: Symbol::from("decode_plucked"),
+        receiver: MethodReceiver::Class,
+        params: vec![Param::positional(column.clone()), Param::positional(value.clone())],
+        body,
+        signature: Some(fn_sig(
+            vec![
+                (column, Ty::Union { variants: vec![Ty::Str, Ty::Sym].into() }),
+                (value, Ty::Untyped),
+            ],
+            Ty::Untyped,
+        )),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    });
 }
 
 /// `def self.encode_written(column, value)`: an Array a bulk write
@@ -569,18 +672,7 @@ pub(super) fn push_schema_methods(
     if runtime_relation == super::RuntimeRelation::Present
         && !model.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name")
     {
-        let name = owner.0.as_str();
-        let underscored = crate::naming::snake_case(&name.replace("::", "/"));
-        let singular = underscored.replace('/', "_");
-        let element = crate::naming::snake_case(name.rsplit("::").next().unwrap_or(name));
-        let args = vec![
-            lit_str(name.to_string()),
-            lit_str(model.i18n.model_human_name()),
-            lit_str(element),
-            lit_str(singular.clone()),
-            lit_str(crate::naming::pluralize(&singular)),
-            Expr::new(crate::span::Span::synthetic(), ExprNode::Lit { value: Literal::Sym { value: Symbol::from(underscored.as_str()) } }),
-        ];
+        let args = crate::lower::active_model_name::runtime_name_args(owner.0.as_str(), model.i18n.model_human_name());
         let mut class = Expr::new(crate::span::Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveModel"), Symbol::from("Name")] });
         class.decisions |= crate::expr::GENERATED_CONST_REF;
         let name_ty = Ty::Class { id: ClassId(Symbol::from("ActiveModel::Name")), args: vec![].into() };
@@ -906,7 +998,7 @@ pub(super) fn push_schema_methods(
     if table.columns.iter().any(|c| json_coder.contains(&c.name)) {
         push_schema_symbol_list(methods, owner, "schema_json_coder_columns", table, |c| json_coder.contains(&c.name));
     }
-    push_decode_plucked(methods, owner, table);
+    push_decode_plucked(methods, owner, table, runtime_relation);
     push_encode_written(methods, owner, table);
     push_schema_symbol_list(methods, owner, "schema_time_columns", table, |c| {
         matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time)
@@ -1532,10 +1624,74 @@ fn params_field_write(
     {
         return (Symbol::from(setter), value);
     }
+    let value = match table.and_then(|table| table.columns.iter().find(|c| c.name == *field)) {
+        Some(col) => multiparameter_temporal_value(col, field, value),
+        None => value,
+    };
     match table {
         Some(table) => (field_storage_setter(table, field), typed_param_value(model, table, field, value)),
         None => (Symbol::from(format!("{}=", field.as_str())), typed_store_param_value(model, field, value)),
     }
+}
+
+/// A date, time or datetime column's value when the request sent its multiparameter parts (`start_time(4i)`):
+/// `Params.multiparameter_temporal`'s wall-clock text, which the writer casts as a form String, as Rails builds the
+/// value from the parts in the app's zone. `value` is the params object's read (`p.<field>`).
+fn multiparameter_temporal_value(col: &crate::schema::Column, field: &Symbol, value: Expr) -> Expr {
+    use crate::schema::ColumnType;
+    let kind = match col.col_type {
+        ColumnType::Date => "date",
+        ColumnType::DateTime => "datetime",
+        ColumnType::Time => "time",
+        _ => return value,
+    };
+    let ExprNode::Send { recv: Some(p), .. } = &*value.node else { return value };
+    let strs = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+    let params = || Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Params")] });
+    let fields = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(p.clone()),
+                method: crate::lower::controller_to_library::params::multiparameter_fields_field(),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        ),
+        strs.clone(),
+    );
+    let named = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Array { elements: vec![with_ty(lit_str(field.as_str().to_string()), Ty::Str)], style: Default::default() },
+        ),
+        strs,
+    );
+    let given = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: Some(params()), method: Symbol::from("any_of"), args: vec![fields, named], block: None, parenthesized: true },
+        ),
+        Ty::Bool,
+    );
+    let built = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(params()),
+                method: Symbol::from("multiparameter_temporal"),
+                args: vec![with_ty(value.clone(), Ty::Str), with_ty(lit_str(kind.to_string()), Ty::Str)],
+                block: None,
+                parenthesized: true,
+            },
+        ),
+        Ty::Str,
+    );
+    let ty = value.ty.clone();
+    let mut out = Expr::new(Span::synthetic(), ExprNode::If { cond: given, then_branch: built, else_branch: value });
+    out.ty = ty;
+    out
 }
 
 /// A typed params DTO holds form Strings, while a schema writer takes
@@ -6063,7 +6219,14 @@ fn multiparameter_guard(
         }
         table.columns.iter().any(|c| {
             c.name == *field
-                && matches!(c.col_type, crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text)
+                && matches!(
+                    c.col_type,
+                    crate::schema::ColumnType::String { .. }
+                        | crate::schema::ColumnType::Text
+                        | crate::schema::ColumnType::Date
+                        | crate::schema::ColumnType::DateTime
+                        | crate::schema::ColumnType::Time
+                )
         })
     };
     let read = |field: Symbol, ty: Ty| {
@@ -6116,6 +6279,68 @@ fn multiparameter_guard(
             Ty::Bool,
         );
     }
+    // A date, time or datetime field's parts are checked before anything is assigned, as the String fields' are.
+    for field in fields {
+        let Some(col) = table.and_then(|t| t.columns.iter().find(|c| c.name == *field)) else { continue };
+        let kind = match col.col_type {
+            crate::schema::ColumnType::Date => "date",
+            crate::schema::ColumnType::DateTime => "datetime",
+            crate::schema::ColumnType::Time => "time",
+            _ => continue,
+        };
+        let params = || Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Params")] });
+        let strs = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+        let given = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(params()),
+                    method: Symbol::from("any_of"),
+                    args: vec![
+                        read(multiparameter_fields_field(), strs.clone()),
+                        with_ty(
+                            Expr::new(
+                                Span::synthetic(),
+                                ExprNode::Array { elements: vec![with_ty(lit_str(field.as_str().to_string()), Ty::Str)], style: Default::default() },
+                            ),
+                            strs,
+                        ),
+                    ],
+                    block: None,
+                    parenthesized: true,
+                },
+            ),
+            Ty::Bool,
+        );
+        let refusal = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(params()),
+                    method: Symbol::from("multiparameter_temporal_refusal"),
+                    args: vec![read(field.clone(), Ty::Str), with_ty(lit_str(kind.to_string()), Ty::Str)],
+                    block: None,
+                    parenthesized: true,
+                },
+            ),
+            Ty::Str,
+        );
+        let refused = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(refusal), method: Symbol::from("!="), args: vec![with_ty(lit_str(String::new()), Ty::Str)], block: None, parenthesized: false },
+            ),
+            Ty::Bool,
+        );
+        let this = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: Default::default(), left: given, right: refused }),
+            Ty::Bool,
+        );
+        cond = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left: cond, right: this }),
+            Ty::Bool,
+        );
+    }
     Expr::new(
         Span::synthetic(),
         ExprNode::If { cond, then_branch: multiparameter_refusal(&model.name, doing), else_branch: nil_lit() },
@@ -6127,7 +6352,7 @@ fn multiparameter_guard(
 /// one form every target's emitter renders.
 fn multiparameter_refusal(owner: &ClassId, doing: &str) -> Expr {
     let text = format!(
-        "{} {doing} from a multiparameter key (`attr(N)`) is not modeled for this attribute or value: roundhouse reproduces Rails' value only for a String or Text attribute whose parts are plain text or integers",
+        "{} {doing} from a multiparameter key (`attr(N)`) is not modeled for this attribute or value: roundhouse reproduces Rails' value only for a String, Text, date, time or datetime attribute whose parts are plain text or integers",
         owner.0.as_str()
     );
     Expr::new(
