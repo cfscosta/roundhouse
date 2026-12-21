@@ -255,14 +255,24 @@ pub(super) fn synthesize_process_action(
     // since Rails runs none once the chain is halted.
     let mut halts_inside = false;
     for (at, outer_afters, f) in arounds.into_iter().rev() {
-        push_afters(&mut stmts, afters.split_off(outer_afters), halts_inside);
+        let inner_afters = afters.split_off(outer_afters);
+        let after_inside = !inner_afters.is_empty();
+        push_afters(&mut stmts, inner_afters, halts_inside);
         let inner = stmts.split_off(at);
         if inner.is_empty() {
             continue;
         }
         let marks = !afters.is_empty();
-        halts_inside |= marks && inner.iter().any(is_halt_if_performed);
-        let inner = halts_as_branches(inner, marks);
+        let marked = marks && inner.iter().any(is_halt_if_performed);
+        halts_inside |= marked;
+        let mut inner = halts_as_branches(inner, marks);
+        if after_inside || marked {
+            // The around's `yield` answers nil, as it does for an action
+            // that renders, and not an after filter's value or the mark.
+            // Rails answers the action's own value, which is not kept here
+            // (`head` answers true).
+            inner = syn(ExprNode::Seq { exprs: vec![inner, syn(ExprNode::Lit { value: Literal::Nil })] });
+        }
         let wrapped = around_call(f, inner.clone());
         stmts.push(match filter_cond(f, fsel) {
             Some(cond) => syn(ExprNode::If { cond, then_branch: wrapped, else_branch: inner }),
@@ -278,7 +288,13 @@ pub(super) fn synthesize_process_action(
     // yield. Only a chain that narrowed (or consulted)
     // `content_security_policy` pays for the call; `write_header`
     // no-ops when the request has no policy.
+    // A halted chain returns before it gets there, so it writes its own.
     if dispatches && (csp_header || chain_mentions_csp(chain)) {
+        for stmt in stmts.iter_mut().filter(|stmt| is_halt_if_performed(stmt)) {
+            if let ExprNode::If { then_branch, .. } = &mut *stmt.node {
+                *then_branch = syn(ExprNode::Seq { exprs: vec![csp_header_stmt(), then_branch.clone()] });
+            }
+        }
         stmts.push(csp_header_stmt());
     }
 
@@ -930,7 +946,7 @@ fn collect_expr_local_names(expr: &Expr, out: &mut crate::det::HashSet<Symbol>) 
 fn block_shadows_local_around_implicit_super(expr: &Expr, target: &Symbol) -> bool {
     fn walk(e: &Expr, target: &Symbol, shadowed: bool) -> bool {
         match &*e.node {
-            ExprNode::Super { args } if shadowed => match args {
+            ExprNode::Super { args, .. } if shadowed => match args {
                 None => return true,
                 Some(list)
                     if list.first().is_some_and(|a| matches!(&*a.node, ExprNode::ForwardArgs)) =>
@@ -1080,7 +1096,7 @@ fn rename_unshadowed_local(expr: &mut Expr, from: &Symbol, to: &Symbol) {
 /// dispatcher: Rails would run that public method, while the dispatcher's `case` falls through and the request
 /// answers with nothing.
 pub(super) fn report_unrouted_super_targets(expr: &Expr, arms: &crate::det::HashSet<Symbol>) {
-    if let ExprNode::Super { args: Some(list) } = &*expr.node
+    if let ExprNode::Super { args: Some(list), .. } = &*expr.node
         && let Some(first) = list.first()
         && let ExprNode::Lit { value: Literal::Sym { value } } = &*first.node
         && !arms.contains(value)
@@ -1100,7 +1116,7 @@ pub(super) fn report_unrouted_super_targets(expr: &Expr, arms: &crate::det::Hash
         });
     }
     // A String action never matches the dispatcher's Symbol arms, routed or not.
-    if let ExprNode::Super { args: Some(list) } = &*expr.node
+    if let ExprNode::Super { args: Some(list), .. } = &*expr.node
         && let Some(first) = list.first()
         && let ExprNode::Lit { value: Literal::Str { value } } = &*first.node
     {
@@ -1128,7 +1144,7 @@ pub(super) fn hook_may_redirect(body: &Expr, first: Option<&Symbol>, defaults: &
     }
     let reassigned = first.is_some_and(|p| expr_writes_local(body, p));
     fn walk(e: &Expr, first: Option<&Symbol>, reassigned: bool) -> bool {
-        if let ExprNode::Super { args } = &*e.node {
+        if let ExprNode::Super { args, .. } = &*e.node {
             let passes_through = match args {
                 None => !reassigned,
                 Some(list) => match list.first().map(|a| &*a.node) {
@@ -1159,7 +1175,7 @@ pub(super) fn expr_has_super(expr: &Expr) -> bool {
 }
 
 fn expr_has_bare_super(expr: &Expr) -> bool {
-    if matches!(&*expr.node, ExprNode::Super { args: None }) {
+    if matches!(&*expr.node, ExprNode::Super { args: None, .. }) {
         return true;
     }
     let mut found = false;
@@ -1323,7 +1339,7 @@ fn rewrite_process_action_super(
             }
             *args = rewritten;
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, .. } => {
             let call_first = |target: Expr| {
                 syn(ExprNode::Send {
                     recv: Some(target),
@@ -1626,7 +1642,7 @@ fn handler_search_clause(rescues: &[RescueHandler], exc: &Symbol) -> RescueClaus
 fn around_call(f: &Filter, body: Expr) -> Expr {
     syn(ExprNode::Send {
         recv: None,
-        method: f.target.clone(),
+        method: Symbol::from(method_name_for_action(f.target.as_str())),
         args: vec![],
         block: Some(syn(ExprNode::Lambda {
             extra_params: Vec::new(),
@@ -1742,7 +1758,7 @@ enum Selector<'a> {
 fn filter_dispatch_stmt(f: &Filter, sel: Selector<'_>) -> Expr {
     let target_call = syn(ExprNode::Send {
         recv: None,
-        method: f.target.clone(),
+        method: Symbol::from(method_name_for_action(f.target.as_str())),
         args: vec![],
         block: None,
         parenthesized: false,

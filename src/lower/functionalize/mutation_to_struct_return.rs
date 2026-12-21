@@ -1390,6 +1390,7 @@ mod tests {
             include_statements: Vec::new(),
             methods,
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants: Vec::new(),
             conditional_definitions: Vec::new(),
@@ -1452,7 +1453,7 @@ mod tests {
     fn constructor_drops_super_and_threads_attr_writers() {
         // def initialize(attrs = {}); super; self.title = attrs[:title]; end
         // → `new` with super dropped and the attr-writer as a struct update.
-        let super_call = syn(ExprNode::Super { args: None });
+        let super_call = syn(ExprNode::Super { args: None, block: None });
         let write = send(
             Some(syn(ExprNode::SelfRef)),
             "title=",
@@ -1625,6 +1626,7 @@ mod tests {
             include_statements: Vec::new(),
             methods: vec![init],
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants: Vec::new(),
             conditional_definitions: Vec::new(),

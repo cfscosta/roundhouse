@@ -1306,6 +1306,11 @@ pub struct LibraryClass {
     /// emitter to re-derive it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nullable_columns: Vec<Symbol>,
+    /// Segments of this class's own name that the source never opened as a lexical scope. A compact
+    /// `module Jquery::Rails` goes through `Jquery` and `Rails`, yet its body is inside only `Jquery::Rails`, so
+    /// a bare `Rails` there is the top-level one. Emitters that nest every segment need this to keep that reading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unopened_name_segments: Vec<Symbol>,
     /// Provenance tag for synthesized classes. `None` for source-derived
     /// classes; populated when the lowerer creates per-resource
     /// specializations (e.g. `<Model>Row`, `<Resource>Params`) so future
@@ -2677,6 +2682,12 @@ pub struct TestModule {
     /// the app ingest leaves it out with a warning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unharnessed: Option<ClassId>,
+    /// Top-level `load` statements (including `load ... unless defined?(Const)`)
+    /// at file scope outside the test class body — e.g. script tests that load a
+    /// standalone Ruby script before declaring the test class. Replayed at file
+    /// scope on CRuby before the test class body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_level_loads: Vec<Expr>,
     /// Top-level `require Rails.root.join("db/migrate/...")` /
     /// `require_relative ".../db/migrate/..."` targets (root-relative
     /// paths without `.rb`) loaded by this test file. Emitted on CRuby

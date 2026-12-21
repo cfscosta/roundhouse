@@ -2207,7 +2207,7 @@ fn add_format_kwarg(args: &[Expr], fmt: &str, span: Span) -> Vec<Expr> {
 /// action with both a jbuilder and a `.turbo_stream.erb` template gets
 /// both. Empty means html only.
 pub fn synthesize_implicit_render(body: &Expr, action_name: &str, variants: &[&str]) -> Expr {
-    synthesize_implicit_render_with_html(body, action_name, variants, true, true, false)
+    synthesize_implicit_render_with_html(body, action_name, variants, true, true, false, false)
 }
 
 /// `html_template_exists = false` makes the HTML fallback `head
@@ -2222,6 +2222,9 @@ pub fn synthesize_implicit_render(body: &Expr, action_name: &str, variants: &[&s
 ///
 /// The explicit path keeps raising, which is what lobsters' about/privacy
 /// actions rescue as their normal flow.
+///
+/// `may_have_responded` guards the render where no terminal is in sight:
+/// a conditional GET may have answered 304.
 pub fn synthesize_implicit_render_with_html(
     body: &Expr,
     action_name: &str,
@@ -2229,6 +2232,7 @@ pub fn synthesize_implicit_render_with_html(
     html_template_exists: bool,
     html_exists: bool,
     negotiate: bool,
+    may_have_responded: bool,
 ) -> Expr {
     synthesize_implicit_render_inner(
         body,
@@ -2237,7 +2241,7 @@ pub fn synthesize_implicit_render_with_html(
         html_template_exists,
         html_exists,
         negotiate,
-        false,
+        may_have_responded,
     )
 }
 
@@ -2354,7 +2358,7 @@ fn synthesize_implicit_render_inner(
     // `performed?`, not syntax. Guard the synthesized render the same
     // way. Bodies with no terminal at all (the common case — every
     // conventional index/show) keep the bare unguarded shape unless a
-    // helper may respond (`always_guard`).
+    // helper or conditional GET may have responded (`always_guard`).
     let terminal = if always_guard || contains_terminal(body) {
         performed_guard(body.span, terminal)
     } else {
