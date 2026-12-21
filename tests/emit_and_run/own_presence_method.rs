@@ -33,3 +33,36 @@ fn a_class_s_own_presence_answers_its_bare_call() {
         )
         .assert_passes();
 }
+
+/// A module's `presence(str)` called on the module, through a method that
+/// hands its value back, is the module's too: the value is a String or
+/// nil, not the module. ActiveSupport's `presence` takes no argument, so a
+/// call given one is never it. `--audit` read `origin(task)&.downcase` as
+/// `Coercion#downcase`.
+#[test]
+fn a_module_s_presence_given_an_argument_is_the_module_s() {
+    let dir = super::scratch::dir("own-presence-audit");
+    let app = dir.join("app");
+    for (path, text) in [
+        ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ("db/schema.rb", "ActiveRecord::Schema[8.0].define(version: 1) do\nend\n"),
+        ("app/models/coercion.rb", "module Coercion\n  module_function\n\n  def presence(str)\n    s = str.to_s.strip\n    s.empty? ? nil : s\n  end\nend\n"),
+        ("app/models/origin.rb", "class Origin\n  def run(task) = origin(task)&.downcase\n\n  def origin(task) = Coercion.presence(task.payload[\"origin\"])\nend\n"),
+    ] {
+        let file = app.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_roundhouse"))
+        .args(["--target", "ruby", "--audit"])
+        .arg(&app)
+        .arg("-o")
+        .arg(dir.join("out"))
+        .env_remove("ROUNDHOUSE_AUDIT")
+        .output()
+        .expect("run roundhouse");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(!stderr.contains("Coercion#downcase"), "{stderr}");
+}

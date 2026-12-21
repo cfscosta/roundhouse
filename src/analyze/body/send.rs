@@ -2269,7 +2269,9 @@ impl<'a> BodyTyper<'a> {
         //
         // A class defining its own `presence` (a helper taking the value,
         // `presence(str)`) is not ActiveSupport's: its declaration answers.
-        if method.as_str() == "presence" && !self.owns_operator(recv_ty, method, !instance_receiver) {
+        // ActiveSupport's takes no argument, so a call given one is never
+        // it, even before the owner's method table is complete.
+        if method.as_str() == "presence" && args.is_empty() && !self.owns_operator(recv_ty, method, !instance_receiver) {
             if let Some(ty) = recv_ty.filter(|ty| {
                 !matches!(ty, Ty::Var { .. } | Ty::Array { .. } | Ty::Untyped)
             }) {
