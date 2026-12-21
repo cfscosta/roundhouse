@@ -125,6 +125,8 @@ mod attribute_name_escape;
 mod multiparameter_params;
 #[path = "emit_and_run/fields_for_records.rs"]
 mod fields_for_records;
+#[path = "emit_and_run/form_record_lists.rs"]
+mod form_record_lists;
 #[path = "emit_and_run/time_select.rs"]
 mod time_select;
 #[path = "support/time_select_app.rs"]
@@ -439,6 +441,8 @@ mod relation_fork_contract;
 mod relation_fork;
 #[path = "emit_and_run/controller_sibling_classes.rs"]
 mod controller_sibling_classes;
+#[path = "emit_and_run/concern_rescue_from.rs"]
+mod concern_rescue_from;
 #[path = "emit_and_run/i18n_locales.rs"]
 mod i18n_locales;
 #[path = "emit_and_run/i18n_runtime.rs"]
@@ -455,6 +459,8 @@ mod helper_translate;
 mod helper_escape;
 #[path = "emit_and_run/helper_escape_args.rs"]
 mod helper_escape_args;
+#[path = "emit_and_run/helper_memo_per_request.rs"]
+mod helper_memo_per_request;
 #[path = "emit_and_run/controller_view_assigns.rs"]
 mod controller_view_assigns;
 #[path = "emit_and_run/controller_test_case.rs"]
