@@ -2429,6 +2429,12 @@ struct ConstTaint {
     top_level: crate::det::HashSet<usize>,
     top_writes: crate::det::HashMap<String, usize>,
     tainted: crate::det::HashSet<String>,
+    /// Constant names rebound anywhere outside plain top-level `NAME = …`
+    /// (operator/or/and/multi/path writes, non-top-level `NAME = …`, or
+    /// `const_set`/`remove_const`). Unlike `tainted`, value escapes and
+    /// calls on an object held by a constant do not taint immutable values
+    /// such as `Regexp` constants.
+    rebinding_tainted: crate::det::HashSet<String>,
     /// `ALIAS = MODES` / `ALIAS = MODES.freeze` (any constant whose object
     /// the right-hand side may share): the two may be one object, so a
     /// mutation through either taints both.
@@ -2751,6 +2757,7 @@ impl ConstTaint {
                 .collect(),
             top_writes: Default::default(),
             tainted: Default::default(),
+            rebinding_tainted: Default::default(),
             aliases: Vec::new(),
             derived: Vec::new(),
             snapshot_aliases: Vec::new(),
@@ -2781,6 +2788,9 @@ impl ConstTaint {
         crate::det::HashSet<String>,
         crate::det::HashSet<String>,
         crate::det::HashSet<String>,
+        crate::det::HashSet<String>,
+        Vec<(String, String)>,
+        Vec<(String, String)>,
         Vec<(String, String)>,
         Vec<(String, String)>,
     ) {
@@ -2789,6 +2799,7 @@ impl ConstTaint {
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
+            rebinding_tainted: Default::default(),
             aliases: Vec::new(),
             derived: Vec::new(),
             snapshot_aliases: Vec::new(),
@@ -2800,6 +2811,7 @@ impl ConstTaint {
         ruby_prism::Visit::visit(&mut scan, root);
         let ConstTaint {
             mut tainted,
+            mut rebinding_tainted,
             aliases,
             derived,
             snapshot_aliases,
@@ -2809,9 +2821,19 @@ impl ConstTaint {
             ..
         } = scan;
         let mut snapshot_taint = tainted.clone();
-        snapshot_taint.extend(named_writes);
+        snapshot_taint.extend(named_writes.iter().cloned());
+        rebinding_tainted.extend(named_writes);
         Self::alias_closure(&mut tainted, &aliases, &derived);
-        (tainted, reflected, snapshot_taint, snapshot_aliases, snapshot_derived)
+        (
+            tainted,
+            rebinding_tainted,
+            reflected,
+            snapshot_taint,
+            snapshot_aliases,
+            snapshot_derived,
+            aliases,
+            derived,
+        )
     }
 
     /// The names a source that runs at boot may leave with another value:
@@ -2825,12 +2847,18 @@ impl ConstTaint {
         root: &Node<'_>,
         direct_writes: crate::det::HashSet<usize>,
         namespaces: crate::det::HashSet<String>,
-    ) -> (crate::det::HashSet<String>, Vec<(String, String)>, Vec<(String, String)>) {
+    ) -> (
+        crate::det::HashSet<String>,
+        crate::det::HashSet<String>,
+        Vec<(String, String)>,
+        Vec<(String, String)>,
+    ) {
         let mut scan = ConstTaint {
             proven_reads: Default::default(),
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
+            rebinding_tainted: Default::default(),
             aliases: Vec::new(),
             derived: Vec::new(),
             snapshot_aliases: Vec::new(),
@@ -2840,12 +2868,13 @@ impl ConstTaint {
             boot_namespaces: Some(namespaces),
         };
         ruby_prism::Visit::visit(&mut scan, root);
-        let ConstTaint { mut tainted, aliases, derived, named_writes, .. } = scan;
-        tainted.extend(named_writes);
+        let ConstTaint { mut tainted, mut rebinding_tainted, aliases, derived, named_writes, .. } = scan;
+        tainted.extend(named_writes.iter().cloned());
+        rebinding_tainted.extend(named_writes);
         // Unclosed: an alias one boot source writes and another mutates
         // through is one object, so the caller closes over every boot
         // source's edges together (`EnumConstants::finish`).
-        (tainted, aliases, derived)
+        (tainted, rebinding_tainted, aliases, derived)
     }
 
     /// [`Self::alias_closure`] for a caller that collects taints, alias edges,
@@ -2916,7 +2945,9 @@ impl ConstTaint {
 
     fn taint(&mut self, name: Option<ruby_prism::ConstantId<'_>>) {
         if let Some(name) = name {
-            self.tainted.insert(constant_id_str(&name).to_string());
+            let s = constant_id_str(&name).to_string();
+            self.rebinding_tainted.insert(s.clone());
+            self.tainted.insert(s);
         }
     }
 }
@@ -2954,6 +2985,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
             }
             *self.top_writes.entry(name).or_default() += 1;
         } else {
+            self.rebinding_tainted.insert(name.clone());
             self.tainted.insert(name);
         }
         ruby_prism::visit_constant_write_node(self, node);
@@ -3629,35 +3661,45 @@ impl ClassConsts {
             {
                 continue;
             }
-            let Some((owner, member, table)) = constants.owner_constant(&key, owners) else { continue };
-            if Some(owner.as_str()) == own {
-                continue;
-            }
-            if let Some(value) = table.scalars.get(&member) {
-                self.scalars.insert(key.clone(), value.clone());
-            }
-            if let Some(value) = table.atoms.get(&member) {
-                self.atoms.insert(key.clone(), value.clone());
-            }
-            if let Some(value) = table.truth_values.get(&member) {
-                self.truth_values.insert(key.clone(), *value);
-            }
-            if let Some(value) = table.lists.get(&member) {
-                self.lists.insert(key.clone(), value.clone());
-            }
-            if let Some(value) = table.ranges.get(&member) {
-                self.ranges.insert(key.clone(), value.clone());
-            }
-            if let Some(value) = table.hash_keys.get(&member) {
-                self.hash_keys.insert(key.clone(), value.clone());
-            }
-            if let Some(value) = table.integers.get(&member) {
-                self.integers.insert(key.clone(), *value);
-            }
-            if let Some(value) = table.regexes.get(&member)
-                && !(self.regexp_shadowed && table.from_union.contains(&member))
-            {
-                self.regexes.insert(key.clone(), value.clone());
+            if let Some((owner, member, table)) = constants.owner_constant(&key, owners) {
+                if Some(owner.as_str()) == own {
+                    continue;
+                }
+                if let Some(value) = table.scalars.get(&member) {
+                    self.scalars.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.atoms.get(&member) {
+                    self.atoms.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.truth_values.get(&member) {
+                    self.truth_values.insert(key.clone(), *value);
+                }
+                if let Some(value) = table.lists.get(&member) {
+                    self.lists.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.ranges.get(&member) {
+                    self.ranges.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.hash_keys.get(&member) {
+                    self.hash_keys.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.integers.get(&member) {
+                    self.integers.insert(key.clone(), *value);
+                }
+                if let Some(value) = table.regexes.get(&member)
+                    && !(self.regexp_shadowed && table.from_union.contains(&member))
+                {
+                    self.regexes.insert(key.clone(), value.clone());
+                }
+            } else if let Some((owner, member, table)) = constants.owner_regex_constant(&key, owners) {
+                if Some(owner.as_str()) == own {
+                    continue;
+                }
+                if let Some(value) = table.regexes.get(&member)
+                    && !(self.regexp_shadowed && table.from_union.contains(&member))
+                {
+                    self.regexes.insert(key.clone(), value.clone());
+                }
             }
         }
     }
