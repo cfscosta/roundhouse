@@ -60,7 +60,7 @@ fn a_public_helper_s_unmarked_string_stays_escaped() {
         )
         .write(
             "app/helpers/shouts_helper.rb",
-            "module ShoutsHelper\n  def shout(name)\n    name.upcase\n  end\n\n  def framed(name)\n    content_tag(:b, name) + \"!\"\n  end\nend\n",
+            "module ShoutsHelper\n  def shout(name)\n    name.upcase.strip\n  end\n\n  def framed(name)\n    content_tag(:b, name) + \"!\"\n  end\nend\n",
         )
         .write(
             "app/views/shouts/show.html.erb",

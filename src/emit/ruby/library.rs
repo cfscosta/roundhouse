@@ -5830,6 +5830,15 @@ enum HelperReturn {
 }
 
 /// A framework element for the stricter evidence: not `options_for_select`, which hands a String argument back as given.
+/// A String method on a String variable, or on such a call (`name.upcase.strip`), that a SafeBuffer would answer plain.
+fn plain_string_chain(e: &Expr) -> bool {
+    let ExprNode::Send { recv: Some(r), method, block: None, .. } = &*e.node else { return false };
+    matches!(e.ty, Some(crate::ty::Ty::Str))
+        && matches!(r.ty, Some(crate::ty::Ty::Str))
+        && !matches!(method.as_str(), "+" | "concat" | "<<" | "safe_concat" | "to_s" | "to_str" | "html_safe" | "dup" | "itself")
+        && (matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) || plain_string_chain(r))
+}
+
 fn is_strict_view_element(method: &str) -> bool {
     method != "options_for_select" && is_view_helper_element(method)
 }
@@ -6005,12 +6014,7 @@ fn plain_text_helpers(
                 ExprNode::StringInterp { .. } => true,
                 // A String method on a String variable (`name.upcase`): a SafeBuffer's answers it with a plain String too.
                 // Not the ones a SafeBuffer keeps safe through (`+`, `concat`, `<<`), nor `to_s` / `html_safe`.
-                ExprNode::Send { recv: Some(r), method, block: None, .. } => {
-                    matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. })
-                        && matches!(r.ty, Some(crate::ty::Ty::Str))
-                        && matches!(e.ty, Some(crate::ty::Ty::Str))
-                        && !matches!(method.as_str(), "+" | "concat" | "<<" | "safe_concat" | "to_s" | "to_str" | "html_safe" | "dup" | "itself")
-                }
+                ExprNode::Send { recv: Some(_), block: None, .. } => plain_string_chain(e),
                 ExprNode::Send { recv: None, method, .. } => methods.iter().any(|(md, other)| md == module && other.name == *method)
                     && read.get(&(module.clone(), method.as_str().to_string())) == Some(&HelperReturn::Plain),
                 _ => false,
