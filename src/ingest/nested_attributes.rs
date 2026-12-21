@@ -94,8 +94,13 @@ fn declaration(expr: &Expr) -> Option<(Vec<Symbol>, Options)> {
                                 parenthesized: false,
                             }));
                         }
-                        ("limit", ExprNode::Lambda { .. }) => return None,
-                        ("limit", _) if !reads_implicit_self(value) => options.limit = Some(value.clone()),
+                        ("limit", ExprNode::Lit { value: Literal::Int { .. } }) => options.limit = Some(value.clone()),
+                        // Only a call that answers an Integer: a constant may hold a Symbol, which Rails would send.
+                        ("limit", ExprNode::Send { recv: Some(_), method, args, block: None, .. })
+                            if args.is_empty() && matches!(method.as_str(), "size" | "length" | "count") && !reads_implicit_self(value) =>
+                        {
+                            options.limit = Some(value.clone())
+                        }
                         ("reject_if", ExprNode::Lit { value: Literal::Sym { value } }) => {
                             options.reject_if = Some(if value.as_str() == "all_blank" {
                                 RejectIf::AllBlank
@@ -416,7 +421,7 @@ fn source(target: &Target) -> String {
     };
     // Rails' `check_record_limit!`, ahead of any entry.
     let limit_check = if limit.is_some() {
-        format!("    limit = __nested_{name}_limit\n    raise ActiveRecord::NestedAttributes::TooManyRecords, \"Maximum #{{limit}} records are allowed. Got #{{entries.size}} records instead.\" if entries.size > limit\n")
+        format!("    limit = __nested_{name}_limit\n    raise ActiveRecord::NestedAttributes::TooManyRecords, \"Maximum #{{limit}} records are allowed. Got #{{entries.size}} records instead.\" if limit && entries.size > limit\n")
     } else {
         String::new()
     };

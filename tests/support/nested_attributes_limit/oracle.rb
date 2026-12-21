@@ -11,10 +11,10 @@ ActiveRecord::Schema.define do
 end
 class Comment < ActiveRecord::Base; end
 class Article < ActiveRecord::Base
-  MAX_COMMENTS = [1, 2].size
+  COMMENT_LIMITS = [1, 2]
   has_many :comments
   has_many :notes, class_name: "Comment"
-  accepts_nested_attributes_for :comments, limit: MAX_COMMENTS
+  accepts_nested_attributes_for :comments, limit: COMMENT_LIMITS.size
   accepts_nested_attributes_for :notes, limit: :note_limit
   def note_limit
     1

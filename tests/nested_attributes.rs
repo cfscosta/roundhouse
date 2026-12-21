@@ -690,7 +690,7 @@ fn limit_app() -> emit_and_run::Overlay {
     emit_and_run::real_blog().edit(
         "app/models/article.rb",
         "  has_many :comments, dependent: :destroy\n",
-        "  MAX_COMMENTS = [1, 2].size\n  has_many :comments, dependent: :destroy\n  has_many :notes, class_name: \"Comment\"\n  accepts_nested_attributes_for :comments, limit: MAX_COMMENTS\n  accepts_nested_attributes_for :notes, limit: :note_limit\n\n  def note_limit\n    1\n  end\n",
+        "  COMMENT_LIMITS = [1, 2]\n  has_many :comments, dependent: :destroy\n  has_many :notes, class_name: \"Comment\"\n  accepts_nested_attributes_for :comments, limit: COMMENT_LIMITS.size\n  accepts_nested_attributes_for :notes, limit: :note_limit\n\n  def note_limit\n    1\n  end\n",
     )
 }
 
