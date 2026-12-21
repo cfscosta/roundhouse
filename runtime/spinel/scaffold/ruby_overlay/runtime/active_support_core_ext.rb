@@ -804,6 +804,14 @@ class Symbol
   end
 end
 
+module Enumerable
+  unless method_defined?(:as_json, false)
+    def as_json(options = nil)
+      to_a.as_json(options)
+    end
+  end
+end
+
 class Array
   unless method_defined?(:as_json, false)
     def as_json(options = nil)
