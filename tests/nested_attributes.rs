@@ -682,3 +682,29 @@ fn update_only_on_a_belongs_to_stays_reported() {
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("accepts_nested_attributes_for")), "{errors:#?}");
 }
+
+/// `limit:` (oracle `nested_attributes_limit/oracle.rb`): an expression the class body evaluates or a method's
+/// name, checked before any entry; more entries raise `TooManyRecords` with Rails' message, a Hash of hashes counts
+/// its entries.
+fn limit_app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog().edit(
+        "app/models/article.rb",
+        "  has_many :comments, dependent: :destroy\n",
+        "  MAX_COMMENTS = [1, 2].size\n  has_many :comments, dependent: :destroy\n  has_many :notes, class_name: \"Comment\"\n  accepts_nested_attributes_for :comments, limit: MAX_COMMENTS\n  accepts_nested_attributes_for :notes, limit: :note_limit\n\n  def note_limit\n    1\n  end\n",
+    )
+}
+
+#[test]
+fn nested_attributes_limit_on_ruby() {
+    let run = limit_app().run_ruby(include_str!("support/nested_attributes_limit/script.rb"));
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), include_str!("support/nested_attributes_limit/expected.txt").trim());
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn nested_attributes_limit_on_spinel() {
+    let run = limit_app().run_spinel_with_db(include_str!("support/nested_attributes_limit/script.rb"));
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), include_str!("support/nested_attributes_limit/expected.txt").trim());
+}

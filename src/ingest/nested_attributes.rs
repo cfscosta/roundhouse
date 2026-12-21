@@ -44,6 +44,8 @@ struct Options {
     reject_if: Option<RejectIf>,
     /// `update_only: true`, which Rails reads for a one-to-one association only.
     update_only: bool,
+    /// `limit:`: an Integer, a method's name, or an expression the class body evaluates.
+    limit: Option<Expr>,
 }
 
 /// `reject_if:` (Rails 8.1.4): `:all_blank` skips an entry whose values,
@@ -81,6 +83,19 @@ fn declaration(expr: &Expr) -> Option<(Vec<Symbol>, Options)> {
                     match (key.as_str(), &*value.node) {
                         ("allow_destroy", ExprNode::Lit { value: Literal::Bool { value } }) => options.allow_destroy = *value,
                         ("update_only", ExprNode::Lit { value: Literal::Bool { value } }) => options.update_only = *value,
+                        // Rails calls a Symbol's method on the record; a Proc it calls bare, which here would see the
+                        // record as `self`, so it stays reported.
+                        ("limit", ExprNode::Lit { value: Literal::Sym { value: sym } }) => {
+                            options.limit = Some(Expr::new(value.span, ExprNode::Send {
+                                recv: None,
+                                method: sym.clone(),
+                                args: vec![],
+                                block: None,
+                                parenthesized: false,
+                            }));
+                        }
+                        ("limit", ExprNode::Lambda { .. }) => return None,
+                        ("limit", _) if !reads_implicit_self(value) => options.limit = Some(value.clone()),
                         ("reject_if", ExprNode::Lit { value: Literal::Sym { value } }) => {
                             options.reject_if = Some(if value.as_str() == "all_blank" {
                                 RejectIf::AllBlank
@@ -154,6 +169,8 @@ struct Target {
     /// has_one: what an entry without an `id` does to the record already
     /// there, by the association's `dependent:`.
     replace: Replace,
+    /// A collection's `limit:` (Rails checks it in the collection writer only).
+    limit: Option<Expr>,
 }
 
 /// Rails' has_one replacement (`HasOneAssociation#remove_target!`).
@@ -168,7 +185,7 @@ enum Replace {
     Nullify,
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 enum Kind {
     HasMany,
     HasOne,
@@ -287,6 +304,7 @@ fn targets(
                 owner: model.name.0.as_str().to_string(),
                 polymorphic_type,
                 replace,
+                limit: if kind == Kind::HasMany { options.limit.clone() } else { None },
             })
         })
         .collect()
@@ -351,7 +369,7 @@ pub(crate) fn autosave_source(name: &str, class: &str, human: &str, skip_inverse
 /// has_many/has_one ones after it, with their foreign key, belongs_to
 /// ones before it, the parent carrying the id.
 fn source(target: &Target) -> String {
-    let Target { name, class, foreign_key, kind, inverse, allow_destroy, owner, reject_if, polymorphic_type, replace } = target;
+    let Target { name, class, foreign_key, kind, inverse, allow_destroy, owner, reject_if, polymorphic_type, replace, limit } = target;
     let ivar = format!("@__nested_{name}");
     let doomed = format!("@__nested_{name}_destroy");
     let replaced = format!("@__nested_{name}_replaced");
@@ -396,9 +414,15 @@ fn source(target: &Target) -> String {
     } else {
         String::new()
     };
+    // Rails' `check_record_limit!`, ahead of any entry.
+    let limit_check = if limit.is_some() {
+        format!("    limit = __nested_{name}_limit\n    raise ActiveRecord::NestedAttributes::TooManyRecords, \"Maximum #{{limit}} records are allowed. Got #{{entries.size}} records instead.\" if entries.size > limit\n")
+    } else {
+        String::new()
+    };
     let writer = if *kind == Kind::HasMany {
         format!(
-            "  def {name}_attributes=(attributes)\n    {ivar} = [] if {ivar}.nil?\n    {doomed} = [] if {doomed}.nil?\n    entries = attributes.is_a?(Hash) ? attributes.values : attributes\n    entries.each do |entry|\n      {decode}      if id.nil? || id.to_s.empty?\n{skip_inner}        unless destroy\n          child = {class}.new(attrs)\n          child.{foreign_key} = self.id unless new_record?\n          {ivar} << child\n        end\n      else\n        existing = nil\n        {name}.each {{ |record| existing = record if record.id.to_s == id.to_s }}\n        {not_found} if existing.nil?\n{skip_inner}        if destroy\n          {doomed} << existing\n        else\n          attrs.each {{ |key, value| existing[key] = value }}\n          {ivar} << existing\n        end\n      end\n    end\n  end\n\n"
+            "  def {name}_attributes=(attributes)\n    {ivar} = [] if {ivar}.nil?\n    {doomed} = [] if {doomed}.nil?\n    entries = attributes.is_a?(Hash) ? attributes.values : attributes\n{limit_check}    entries.each do |entry|\n      {decode}      if id.nil? || id.to_s.empty?\n{skip_inner}        unless destroy\n          child = {class}.new(attrs)\n          child.{foreign_key} = self.id unless new_record?\n          {ivar} << child\n        end\n      else\n        existing = nil\n        {name}.each {{ |record| existing = record if record.id.to_s == id.to_s }}\n        {not_found} if existing.nil?\n{skip_inner}        if destroy\n          {doomed} << existing\n        else\n          attrs.each {{ |key, value| existing[key] = value }}\n          {ivar} << existing\n        end\n      end\n    end\n  end\n\n"
         )
     } else {
         // has_one: the record already there is replaced by the one built.
@@ -479,7 +503,9 @@ fn source(target: &Target) -> String {
     } else {
         String::new()
     };
-    writer + &reject_method + &validate + &save
+    // The declaration's limit replaces this placeholder's body once ingested (`expand`).
+    let limit_method = if limit.is_some() { format!("  def __nested_{name}_limit\n    0\n  end\n\n") } else { String::new() };
+    writer + &reject_method + &limit_method + &validate + &save
 }
 
 /// Expand every reproducible declaration into model source, in place.
@@ -505,6 +531,17 @@ pub(crate) fn expand(app: &mut App) {
                 targets.iter().map(source).collect::<String>()
             );
             let Some(mut items) = ingest_source(&src, &model.name) else { continue };
+            for target in &targets {
+                let Some(limit) = &target.limit else { continue };
+                let method_name = format!("__nested_{}_limit", target.name);
+                for item in &mut items {
+                    if let ModelBodyItem::Method { method, .. } = item
+                        && method.name.as_str() == method_name
+                    {
+                        method.body = limit.clone();
+                    }
+                }
+            }
             for target in &targets {
                 let Some(RejectIf::Lambda(param, body)) = &target.reject_if else { continue };
                 let method_name = format!("__nested_{}_reject", target.name);
