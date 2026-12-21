@@ -12347,6 +12347,10 @@ fn emit_library_class_decl_inner(
         }
     }
 
+    if app.native_object_extend {
+        emit_cruby_struct_methods(&mut s, lc, &body_pad);
+    }
+
     // Finite class-side initialization is lowered IR, not replay of a
     // framework DSL. Runs after class methods (a Concern macro may write
     // its `class_attribute`). Per-class `@ivar` seeds leave unset
@@ -12394,6 +12398,186 @@ fn emit_library_class_decl_inner(
     }
 
     EmittedFile { path: out_path, content: s }
+}
+
+/// CRuby-only Ruby `Struct` instance/class methods (`[]`, `[]=`, `members`,
+/// `values`/`to_a`, `to_h`, `dig`, `==`, `deconstruct`, `deconstruct_keys`)
+/// on lowered `Struct.new(...)` classes and `StructSuperclass` bases.
+/// Skips any method name the struct body already defines.
+fn emit_cruby_struct_methods(s: &mut String, lc: &LibraryClass, pad: &str) {
+    let members = match lc.origin.as_ref() {
+        Some(LibraryClassOrigin::StructConstant { members, .. })
+        | Some(LibraryClassOrigin::StructSuperclass { members, .. }) => members,
+        _ => return,
+    };
+    let has_instance = |name: &str| {
+        lc.methods
+            .iter()
+            .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name)
+    };
+    let has_class = |name: &str| {
+        lc.methods
+            .iter()
+            .any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == name)
+    };
+    let slot_of = |member: &str| -> String {
+        if let Some(stem) = member.strip_suffix('?') {
+            format!("__q_{stem}")
+        } else if let Some(stem) = member.strip_suffix('!') {
+            format!("__b_{stem}")
+        } else {
+            member.to_string()
+        }
+    };
+    let sym_list = members
+        .iter()
+        .map(|m| format!(":{:?}", m.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let n = members.len();
+
+    if !has_class("members") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def self.members").unwrap();
+        writeln!(s, "{pad}  [{sym_list}]").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("members") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def members").unwrap();
+        writeln!(s, "{pad}  [{sym_list}]").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("[]") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def [](key)").unwrap();
+        writeln!(s, "{pad}  _rh_struct_read(key)").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("[]=") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def []=(key, value)").unwrap();
+        writeln!(s, "{pad}  if key.is_a?(Symbol) || key.is_a?(String)").unwrap();
+        writeln!(s, "{pad}    case key.to_sym").unwrap();
+        for m in members {
+            writeln!(s, "{pad}    when :{:?} then @{} = value", m.as_str(), slot_of(m.as_str())).unwrap();
+        }
+        writeln!(s, "{pad}    else raise NameError, \"no member '#{{key}}' in struct\"").unwrap();
+        writeln!(s, "{pad}    end").unwrap();
+        writeln!(s, "{pad}  else").unwrap();
+        writeln!(s, "{pad}    i = key.is_a?(Integer) ? key : (key.respond_to?(:to_int) ? key.to_int : (raise TypeError, \"no implicit conversion of #{{key.class}} into Integer\"))").unwrap();
+        writeln!(s, "{pad}    idx = i < 0 ? i + {n} : i").unwrap();
+        writeln!(s, "{pad}    case idx").unwrap();
+        for (i, m) in members.iter().enumerate() {
+            writeln!(s, "{pad}    when {i} then @{} = value", slot_of(m.as_str())).unwrap();
+        }
+        writeln!(s, "{pad}    else raise IndexError, \"offset #{{i}} too small for struct(size:{n})\"").unwrap();
+        writeln!(s, "{pad}    end").unwrap();
+        writeln!(s, "{pad}  end").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    let vals = members
+        .iter()
+        .map(|m| format!("@{}", slot_of(m.as_str())))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pairs = members
+        .iter()
+        .map(|m| format!(":{:?} => @{}", m.as_str(), slot_of(m.as_str())))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !has_instance("values") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def values").unwrap();
+        writeln!(s, "{pad}  [{vals}]").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("to_a") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def to_a").unwrap();
+        writeln!(s, "{pad}  [{vals}]").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("deconstruct") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def deconstruct").unwrap();
+        writeln!(s, "{pad}  [{vals}]").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("to_h") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def to_h(&block)").unwrap();
+        writeln!(s, "{pad}  h = {{ {pairs} }}").unwrap();
+        writeln!(s, "{pad}  block ? h.to_h(&block) : h").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("deconstruct_keys") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def deconstruct_keys(keys)").unwrap();
+        writeln!(s, "{pad}  return {{ {pairs} }} if keys.nil?").unwrap();
+        writeln!(s, "{pad}  return {{}} if keys.length > {n}").unwrap();
+        writeln!(s, "{pad}  h = {{}}").unwrap();
+        writeln!(s, "{pad}  keys.each do |k|").unwrap();
+        writeln!(s, "{pad}    h[k] = _rh_struct_read(k)").unwrap();
+        writeln!(s, "{pad}  rescue NameError, IndexError").unwrap();
+        writeln!(s, "{pad}    next").unwrap();
+        writeln!(s, "{pad}  end").unwrap();
+        writeln!(s, "{pad}  h").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("dig") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def dig(key, *rest)").unwrap();
+        writeln!(s, "{pad}  val = begin").unwrap();
+        writeln!(s, "{pad}    _rh_struct_read(key)").unwrap();
+        writeln!(s, "{pad}  rescue NameError, IndexError").unwrap();
+        writeln!(s, "{pad}    return nil").unwrap();
+        writeln!(s, "{pad}  end").unwrap();
+        writeln!(s, "{pad}  rest.empty? || val.nil? ? val : val.dig(*rest)").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("==") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def ==(other)").unwrap();
+        writeln!(s, "{pad}  return true if equal?(other)").unwrap();
+        writeln!(s, "{pad}  return false unless other.instance_of?(self.class)").unwrap();
+        writeln!(s, "{pad}  pair = [object_id, other.object_id]").unwrap();
+        writeln!(s, "{pad}  seen = (Thread.current[:__rh_struct_eq] ||= {{}})").unwrap();
+        writeln!(s, "{pad}  return true if seen[pair]").unwrap();
+        writeln!(s, "{pad}  seen[pair] = true").unwrap();
+        writeln!(s, "{pad}  begin").unwrap();
+        writeln!(s, "{pad}    _rh_struct_values == other._rh_struct_values").unwrap();
+        writeln!(s, "{pad}  ensure").unwrap();
+        writeln!(s, "{pad}    seen.delete(pair)").unwrap();
+        writeln!(s, "{pad}  end").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    writeln!(s).unwrap();
+    writeln!(s, "{pad}def _rh_struct_read(key)").unwrap();
+    writeln!(s, "{pad}  if key.is_a?(Symbol) || key.is_a?(String)").unwrap();
+    writeln!(s, "{pad}    case key.to_sym").unwrap();
+    for m in members {
+        writeln!(s, "{pad}    when :{:?} then @{}", m.as_str(), slot_of(m.as_str())).unwrap();
+    }
+    writeln!(s, "{pad}    else raise NameError, \"no member '#{{key}}' in struct\"").unwrap();
+    writeln!(s, "{pad}    end").unwrap();
+    writeln!(s, "{pad}  else").unwrap();
+    writeln!(s, "{pad}    i = key.is_a?(Integer) ? key : (key.respond_to?(:to_int) ? key.to_int : (raise TypeError, \"no implicit conversion of #{{key.class}} into Integer\"))").unwrap();
+    writeln!(s, "{pad}    idx = i < 0 ? i + {n} : i").unwrap();
+    writeln!(s, "{pad}    case idx").unwrap();
+    for (i, m) in members.iter().enumerate() {
+        writeln!(s, "{pad}    when {i} then @{}", slot_of(m.as_str())).unwrap();
+    }
+    writeln!(s, "{pad}    else raise IndexError, \"offset #{{i}} too small for struct(size:{n})\"").unwrap();
+    writeln!(s, "{pad}    end").unwrap();
+    writeln!(s, "{pad}  end").unwrap();
+    writeln!(s, "{pad}end").unwrap();
+    writeln!(s, "{pad}private :_rh_struct_read").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "{pad}def _rh_struct_values").unwrap();
+    writeln!(s, "{pad}  [{vals}]").unwrap();
+    writeln!(s, "{pad}end").unwrap();
+    writeln!(s, "{pad}protected :_rh_struct_values").unwrap();
 }
 
 /// `text`, the emitted `expr`, inside a `class << self` when the source
