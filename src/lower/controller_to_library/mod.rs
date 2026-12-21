@@ -612,8 +612,10 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             }
             // Not the framework's alone: an ivar a filter writes that is not spliced into this body (one whose target
             // returns early stays a preamble call) was typed by the analyzer from the filter's binding, and retyping
-            // from scratch would leave every read of it unresolved.
-            let method_ivars = with_analyzed_ivar_reads(&framework_ivars, &method.body);
+            // from scratch would leave every read of it unresolved. One that only the template reads takes its type
+            // from the template.
+            let mut method_ivars = with_analyzed_ivar_reads(&framework_ivars, &method.body);
+            seed_ivars_only_a_template_reads(&method.body, &classes, &mut method_ivars);
             crate::lower::typing::type_method_body(method, &classes, &method_ivars);
             // Bracket, broadcast, and arel all need the first typing
             // pass and do not consume each other's newly-stamped types,
@@ -673,6 +675,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             include_statements: Vec::new(),
             methods,
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants: collect_class_constants(controller),
             conditional_definitions: Vec::new(),
@@ -759,6 +762,7 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: collect_class_constants(controller),
         conditional_definitions: Vec::new(),
@@ -1375,8 +1379,10 @@ fn build_methods(
                 a.name.as_str() == "process_action" && process_action::hook_may_redirect(&a.body, first, &defaults)
             })
         });
-    let inlining_ordered =
-        own_filter_inlining_is_ordered(controller, &privs) && !has_descendants && !pa_hooked;
+    let inlining_ordered = own_filter_inlining_is_ordered(controller, &privs)
+        && !has_descendants
+        && !pa_hooked
+        && !spliced_halt_meets_an_after_filter(controller, all_controllers, &privs);
     let own_skipped = own_skipped_before_targets(controller);
     // `before_action :only_by_admins` that says no through
     // ApplicationController's `turn_away` has to halt too.
@@ -1583,7 +1589,7 @@ fn build_methods(
             lower_action_body(
                 body, controller, "process_action", &privs, &params_privs,
                 /*is_public=*/ false, params_specs, assocs, &[], view_ivars, partials,
-                format_breadth, &shadows, route_id_segments, false, false, None, None, &[],
+                format_breadth, &shadows, route_id_segments, false, false, false, None, None, &[],
                 /*preserve_named_layout=*/ true, overlaid(controller, all_controllers),
                 &descendant_method_names(controller, all_controllers),
                 &ancestor_view_modules(controller, all_controllers),
@@ -2482,7 +2488,7 @@ fn inline_before_filters(
         }
         // Same resolver-following check the preamble uses, so a filter
         // that delegates its redirect still halts.
-        if can_respond_within(&target.body, resolve, &mut std::collections::BTreeSet::new()) {
+        if can_halt_within(&target.body, resolve, &mut std::collections::BTreeSet::new()) {
             prepended.push(halt_if_performed());
         }
     }
@@ -2504,6 +2510,50 @@ fn inline_before_filters(
         ExprNode::Seq { exprs: combined },
     );
     new_action
+}
+
+/// Whether an own before filter that may respond would be spliced into the
+/// actions of a controller with an after filter. The splice halts by
+/// returning from the action, which the dispatcher cannot tell from an
+/// action that ran, so it would run the after filters Rails skips once the
+/// chain is halted.
+fn spliced_halt_meets_an_after_filter(
+    controller: &Controller,
+    all_controllers: &[Controller],
+    privs: &[Action],
+) -> bool {
+    let has_after = |c: &Controller| {
+        let consts = crate::ingest::controller::ScopeConsts::for_controller(c);
+        c.body.iter().any(|item| match item {
+            ControllerBodyItem::Filter { filter, .. } => matches!(filter.kind, FilterKind::After),
+            ControllerBodyItem::Unknown { expr, .. } => {
+                crate::ingest::controller::lambda_filter_target_with_consts(expr, Some(&c.name), &consts)
+                    .is_some_and(|t| t.is_after())
+            }
+            _ => false,
+        })
+    };
+    let own_skipped = own_skipped_before_targets(controller);
+    let ancestors = ancestor_chain(controller, all_controllers);
+    // The refusal is often a method of the parent's, or one whose `super` is.
+    let resolve = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| {
+        for c in std::iter::once(controller).chain(ancestors.iter().rev().copied()) {
+            let Some(a) = c.actions().find(|a| &a.name == name) else { continue };
+            visit(&a.body);
+            if !calls_super(&a.body) {
+                break;
+            }
+        }
+    };
+    let may_halt = |f: &Filter| {
+        matches!(f.kind, FilterKind::Before)
+            && filter_is_spliceable(f, privs, &own_skipped)
+            && privs
+                .iter()
+                .find(|a| a.name == f.target)
+                .is_some_and(|a| can_halt_within(&a.body, &resolve, &mut std::collections::BTreeSet::new()))
+    };
+    controller.filters().any(may_halt) && (has_after(controller) || ancestors.iter().copied().any(has_after))
 }
 
 /// Assemble the before_action preamble for `controller`'s dispatcher —
@@ -2678,7 +2728,7 @@ fn build_filter_preamble(
             // so a filter that delegates its redirect (campfire's
             // `require_authentication`) still halts the chain, and so
             // does one whose `super` answers.
-            halt_check: method_can_respond(controller, &chain, &target.name),
+            halt_check: method_can_halt(controller, &chain, &target.name),
         });
     };
 
@@ -2813,7 +2863,7 @@ fn build_filter_preamble(
                     // A block that answers through the controller's own
                     // method (`before_action { turn_away unless admin? }`)
                     // halts the chain as a named filter does.
-                    let halt_check = can_respond_within(
+                    let halt_check = can_halt_within(
                         &target.body,
                         &|name, visit| visit_method(controller, &chain, name, visit),
                         &mut std::collections::BTreeSet::new(),
@@ -3374,8 +3424,30 @@ fn can_respond_within(
     resolve: &dyn Fn(&Symbol, &mut dyn FnMut(&Expr)),
     seen: &mut std::collections::BTreeSet<Symbol>,
 ) -> bool {
+    answers_within(body, false, resolve, seen)
+}
+
+/// Whether a filter with this body can halt the chain: it responds, or it
+/// asks for a conditional GET, which is answered 304 when it is fresh. An
+/// action that asks for one is not called responding above, since it
+/// renders its template unless it was.
+fn can_halt_within(
+    body: &Expr,
+    resolve: &dyn Fn(&Symbol, &mut dyn FnMut(&Expr)),
+    seen: &mut std::collections::BTreeSet<Symbol>,
+) -> bool {
+    answers_within(body, true, resolve, seen)
+}
+
+fn answers_within(
+    body: &Expr,
+    conditional_get: bool,
+    resolve: &dyn Fn(&Symbol, &mut dyn FnMut(&Expr)),
+    seen: &mut std::collections::BTreeSet<Symbol>,
+) -> bool {
     fn walk(
         e: &Expr,
+        conditional_get: bool,
         found: &mut bool,
         resolve: &dyn Fn(&Symbol, &mut dyn FnMut(&Expr)),
         seen: &mut std::collections::BTreeSet<Symbol>,
@@ -3398,10 +3470,14 @@ fn can_respond_within(
                 None => true,
                 Some(r) => matches!(&*r.node, ExprNode::SelfRef),
             };
+            if conditional_get && self_call && matches!(method.as_str(), "fresh_when" | "stale?") {
+                *found = true;
+                return;
+            }
             if self_call && seen.insert(method.clone()) {
                 resolve(method, &mut |callee| {
                     if !*found {
-                        walk(callee, found, resolve, seen);
+                        walk(callee, conditional_get, found, resolve, seen);
                     }
                 });
                 if *found {
@@ -3409,10 +3485,10 @@ fn can_respond_within(
                 }
             }
         }
-        e.node.for_each_child(&mut |c| walk(c, found, resolve, seen));
+        e.node.for_each_child(&mut |c| walk(c, conditional_get, found, resolve, seen));
     }
     let mut found = false;
-    walk(body, &mut found, resolve, seen);
+    walk(body, conditional_get, &mut found, resolve, seen);
     found
 }
 
@@ -3430,13 +3506,13 @@ fn visit_method(controller: &Controller, ancestors: &[&Controller], name: &Symbo
     }
 }
 
-/// Whether a call of `name` on this controller can render/redirect/head,
-/// in its own body or in one its `super` reaches.
-fn method_can_respond(controller: &Controller, ancestors: &[&Controller], name: &Symbol) -> bool {
+/// Whether a filter named `name` can halt this controller's chain, in its
+/// own body or in one its `super` reaches.
+fn method_can_halt(controller: &Controller, ancestors: &[&Controller], name: &Symbol) -> bool {
     let mut seen = std::collections::BTreeSet::from([name.clone()]);
     let mut found = false;
     visit_method(controller, ancestors, name, &mut |body| {
-        found = found || can_respond_within(body, &|callee, visit| visit_method(controller, ancestors, callee, visit), &mut seen);
+        found = found || can_halt_within(body, &|callee, visit| visit_method(controller, ancestors, callee, visit), &mut seen);
     });
     found
 }
@@ -3808,6 +3884,57 @@ fn with_analyzed_ivar_reads(
     out
 }
 
+/// Each ivar `body` hands a template and does not write itself, typed as the template's own parameter where `ivars`
+/// has nothing for it: `def show; end` behind a `before_action :set_article` that stays a call reads `@article`
+/// nowhere but in the synthesized `Views::Articles.show(@article)`.
+fn seed_ivars_only_a_template_reads(
+    body: &Expr,
+    classes: &crate::det::HashMap<ClassId, crate::analyze::ClassInfo>,
+    ivars: &mut crate::det::HashMap<Symbol, Ty>,
+) {
+    fn walk<'a>(
+        e: &'a Expr,
+        classes: &'a crate::det::HashMap<ClassId, crate::analyze::ClassInfo>,
+        passed: &mut Vec<(&'a Symbol, &'a Ty)>,
+        written: &mut crate::det::HashSet<&'a Symbol>,
+    ) {
+        let mut writes = |target: &'a crate::expr::LValue| {
+            if let crate::expr::LValue::Ivar { name } = target {
+                written.insert(name);
+            }
+        };
+        match &*e.node {
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => writes(target),
+            ExprNode::MultiAssign { targets, .. } => targets.iter().for_each(writes),
+            ExprNode::Send { recv: Some(recv), method, args, .. } => {
+                if let ExprNode::Const { path } = &*recv.node
+                    && path.first().is_some_and(|root| root.as_str() == "Views")
+                    && let Some(view) = classes.get(&ClassId(Symbol::from(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::"))))
+                    && let Some(Ty::Fn(sig)) = view.class_methods.get(method)
+                {
+                    for (arg, param) in args.iter().zip(sig.params.iter()) {
+                        if let ExprNode::Ivar { name } = &*arg.node
+                            && !param.ty.is_open()
+                            && !param.ty.is_unknown()
+                        {
+                            passed.push((name, &param.ty));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, classes, passed, written));
+    }
+    let (mut passed, mut written) = (Vec::new(), crate::det::HashSet::default());
+    walk(body, classes, &mut passed, &mut written);
+    for (name, ty) in passed {
+        if !written.contains(name) {
+            ivars.entry(name.clone()).or_insert_with(|| ty.clone());
+        }
+    }
+}
+
 /// `from` → `to` for every bare local read in `body`.
 fn rename_local(body: &Expr, from: &Symbol, to: &Symbol) -> Expr {
     fn walk(e: &Expr, from: &Symbol, to: &Symbol) -> Expr {
@@ -3920,10 +4047,13 @@ fn action_to_method(
     // it. Each receiverless call resolves to its nearest definition —
     // the controller's own, then its ancestors' — and is followed. A
     // definition that calls `super` brings the next one with it.
-    let can_respond_via_helper = {
+    let (can_respond_via_helper, may_be_fresh) = {
         let chain = ancestor_chain(controller, all_controllers_for_params);
         let resolve = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| visit_method(controller, &chain, name, visit);
-        can_respond_within(&a.body, &resolve, &mut std::collections::BTreeSet::new())
+        (
+            can_respond_within(&a.body, &resolve, &mut std::collections::BTreeSet::new()),
+            can_halt_within(&a.body, &resolve, &mut std::collections::BTreeSet::new()),
+        )
     };
     let inheritor_modules = inheritor_view_modules(controller, all_controllers_for_params);
     let ancestor_modules = ancestor_view_modules(controller, all_controllers_for_params);
@@ -3980,6 +4110,7 @@ fn action_to_method(
         route_id_segments,
         deferred_renders.contains(&a.name),
         can_respond_via_helper,
+        may_be_fresh,
         inherited_spec,
         formats_template.as_ref(),
         &inheritor_modules,
@@ -4177,6 +4308,7 @@ fn synthesize_default_render_method(
             route_id_segments,
             /*defer_implicit_render=*/ true,
             /*can_respond_via_helper=*/ false,
+            /*may_be_fresh=*/ false,
             None,
             formats_template.as_ref(),
             &inheritor_modules,
@@ -4337,6 +4469,7 @@ fn lower_action_body(
     route_id_segments: &crate::det::HashMap<String, Vec<bool>>,
     defer_implicit_render: bool,
     can_respond_via_helper: bool,
+    may_be_fresh: bool,
     inherited_params_spec: Option<&ParamsSpec>,
     formats_only_render: Option<&Symbol>,
     inheritor_modules: &[String],
@@ -4451,7 +4584,7 @@ fn lower_action_body(
         )
     } else {
         crate::lower::controller::body::synthesize_implicit_render_with_html(
-            &unwrapped, action_name, variants, any_template_exists, html_exists, format_breadth.negotiates,
+            &unwrapped, action_name, variants, any_template_exists, html_exists, format_breadth.negotiates, may_be_fresh,
         )
     };
     let module_name = views_module_name(controller);
