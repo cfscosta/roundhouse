@@ -1,12 +1,12 @@
 //! `rescue_from` in a concern's `included do` answers for every controller
 //! that includes it, as if written there: in its block form, with a
-//! handler method (its own, the includer's or one above it), and for an
-//! exception that the concern or the namespace around it defines. It was
-//! dropped, so the exception reached the client as a 500. The last handler
-//! registered goes first: `include A, B` registers B's ahead of A's, in a
-//! concern as well, and a subclass that includes the concern once more
-//! registers nothing. The tests pass unchanged in the generated blog on
-//! Rails 8.1 (`bin/rails test`).
+//! handler method (its own, the includer's or one above it, given the
+//! exception if it takes one), and for an exception that the concern or
+//! the namespace around it defines. The last handler registered goes
+//! first: `include A, B` registers B's ahead of A's, in a concern as well,
+//! and a subclass that includes the concern once more registers nothing.
+//! The tests pass unchanged in the generated blog on Rails 8.1
+//! (`bin/rails test`).
 
 use super::emit_and_run;
 

@@ -7084,18 +7084,14 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     // call, which `block_form_filter` lowers and
                     // `build_sourced_filter_chain` chains.
                     let crate::expr::ExprNode::Send { method, .. } = &*call.node else { continue };
-                    let mut call = call.clone();
-                    if method.as_str() == "rescue_from" {
-                        // A concern a superclass has runs its block there
-                        // alone: registered here again, its handler would
-                        // go ahead of the superclass's own.
-                        if hooked_above.contains(module) {
-                            continue;
-                        }
-                        spell_constants_in_full(&mut call, resolver);
+                    // A concern a superclass has runs its block there
+                    // alone: registered here again, its handler would go
+                    // ahead of the superclass's own.
+                    if method.as_str() == "rescue_from" && hooked_above.contains(module) {
+                        continue;
                     }
                     filters.push((*at, module.clone(), ControllerBodyItem::Unknown {
-                        expr: call,
+                        expr: call.clone(),
                         leading_comments: Vec::new(),
                         leading_blank_line: false,
                     }));
@@ -8372,22 +8368,6 @@ mod controller_concern_surface_tests {
             app.controllers.reverse();
         }
     }
-}
-
-/// The constants of a `rescue_from` that a concern's `included do` hands
-/// its includer. One that Ruby finds in the concern, or in a namespace
-/// around it, is written from the top level, since the includer's own
-/// nesting may not reach it.
-fn spell_constants_in_full(expr: &mut crate::expr::Expr, resolver: &crate::analyze::ConstResolver) {
-    let span = expr.span;
-    if let crate::expr::ExprNode::Const { path } = &mut *expr.node {
-        let written = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
-        if let Some(full) = resolver.resolved_name(span, path).filter(|full| *full != written) {
-            *path = std::iter::once("").chain(full.split("::")).map(crate::ident::Symbol::from).collect();
-        }
-        return;
-    }
-    expr.node.for_each_child_mut(&mut |child| spell_constants_in_full(child, resolver));
 }
 
 /// Rails' `remove_duplicates`: declaring `before_action :set_room` a
