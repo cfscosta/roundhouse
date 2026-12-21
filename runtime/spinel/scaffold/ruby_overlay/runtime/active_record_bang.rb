@@ -478,6 +478,12 @@ module ActiveRecord
       broadcast_remove_to(self, **_default_broadcast_target_options(rendering))
     end
 
+    # Rails' `ActiveRecord::AttributeMethods#values_at(*methods)`: returns an
+    # Array of values read via each attribute/method name in order.
+    def values_at(*methods)
+      methods.flatten.map { |method| public_send(method) }
+    end
+
     # Rails' `ActiveRecord::Transactions#transaction` instance delegate
     # (`board.transaction { ... }` -> `Board.transaction { ... }`).
     def transaction(isolation: nil, requires_new: nil, joinable: true, &block)
@@ -977,6 +983,16 @@ if defined?(Rails::AppPath)
       def relative_path_from(base_directory)
         to_pathname.relative_path_from(Pathname.new(base_directory.to_s))
       end
+    end
+  end
+end
+
+module ActiveRecord
+  class Connection
+    # Rails' `ActiveRecord::ConnectionAdapters::DatabaseStatements#select_one`:
+    # returns the first row as a column-name Hash, or `nil` when no row matches.
+    def select_one(sql, _name = nil)
+      select_all(sql).to_a.first
     end
   end
 end
