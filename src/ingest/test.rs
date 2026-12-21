@@ -17,7 +17,7 @@ use crate::{ClassId, Symbol};
 
 use super::expr::ingest_expr;
 use super::library_class::{
-    ingest_library_method_with_keywords, library_class_from_node, library_class_from_node_with_scope,
+    ingest_test_helper_method, library_class_from_node, library_class_from_node_with_scope,
 };
 use super::util::{
     class_name_path, constant_id_str, constant_path_of, flatten_statements, module_name_path,
@@ -77,6 +77,7 @@ fn ingest_test_classes(
     super::sources::register(file, &String::from_utf8_lossy(source));
     let result = super::prism::parse(source, file);
     let root = result.node();
+    let file_requires = collect_migration_requires(&root, file);
     let mut top_classes: Vec<ScopedClass<'_>> = Vec::new();
     collect_top_level_classes(&root, &[], &mut top_classes);
     if top_classes.is_empty() {
@@ -97,7 +98,7 @@ fn ingest_test_classes(
             return Ok(Vec::new());
         };
         test_nodes.push(helper_nodes.remove(first));
-        return ingest_test_class(&test_nodes[0], &helper_nodes, file).map(|tm| vec![tm]);
+        return ingest_test_class(&test_nodes[0], &helper_nodes, &file_requires, file).map(|tm| vec![tm]);
     }
     // A later class in this file on one of these (or reopening it) sees
     // it left out or kept. Only for this file: the caller's lists are
@@ -106,7 +107,7 @@ fn ingest_test_classes(
     let modules: IngestResult<Vec<TestModule>> = test_nodes
         .iter()
         .map(|class| {
-            let tm = ingest_test_class(class, &helper_nodes, file)?;
+            let tm = ingest_test_class(class, &helper_nodes, &file_requires, file)?;
             let name = tm.name.0.as_str().to_string();
             TEST_CONCERNS.with(|c| {
                 let mut c = c.borrow_mut();
@@ -123,9 +124,105 @@ fn ingest_test_classes(
     modules
 }
 
+fn collect_migration_requires(root: &Node<'_>, file: &str) -> Vec<String> {
+    let Some(program) = root.as_program_node() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for stmt in program.statements().body().iter() {
+        let Some(call) = stmt.as_call_node() else { continue };
+        if call.receiver().is_some() {
+            continue;
+        }
+        let Some(args) = call.arguments() else { continue };
+        let arg_list: Vec<_> = args.arguments().iter().collect();
+        if arg_list.len() != 1 {
+            continue;
+        }
+        let candidate = match call.name().as_slice() {
+            b"require" => rails_root_join_path(&arg_list[0]),
+            b"require_relative" => arg_list[0]
+                .as_string_node()
+                .and_then(|s| {
+                    std::str::from_utf8(s.unescaped())
+                        .ok()
+                        .and_then(|rel| resolve_relative_migration_path(file, rel))
+                }),
+            _ => None,
+        };
+        if let Some(path) = candidate.and_then(normalize_migration_path)
+            && !out.contains(&path)
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn rails_root_join_path(node: &Node<'_>) -> Option<String> {
+    let call = node.as_call_node()?;
+    if call.name().as_slice() != b"join" {
+        return None;
+    }
+    let recv = call.receiver()?.as_call_node()?;
+    if recv.name().as_slice() != b"root" {
+        return None;
+    }
+    let rails = recv.receiver()?;
+    let path = constant_path_of(&rails)?;
+    if path.as_slice() != ["Rails"] {
+        return None;
+    }
+    let args = call.arguments()?;
+    let mut parts = Vec::new();
+    for arg in args.arguments().iter() {
+        let s = arg.as_string_node()?;
+        parts.push(std::str::from_utf8(s.unescaped()).ok()?.to_string());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn resolve_relative_migration_path(file: &str, rel: &str) -> Option<String> {
+    let base = std::path::Path::new(file).parent().unwrap_or_else(|| std::path::Path::new(""));
+    let joined = base.join(rel);
+    Some(joined.to_string_lossy().replace('\\', "/"))
+}
+
+fn normalize_migration_path(raw: String) -> Option<String> {
+    let absolute = raw.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            other => stack.push(other),
+        }
+    }
+    let joined = stack.join("/");
+    let trimmed = joined.strip_suffix(".rb").unwrap_or(&joined);
+    let candidate = if trimmed.starts_with("db/migrate/") {
+        trimmed
+    } else if absolute && let Some(at) = trimmed.rfind("/db/migrate/") {
+        &trimmed[at + 1..]
+    } else {
+        return None;
+    };
+    if candidate.len() > "db/migrate/".len() {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
 fn ingest_test_class(
     (scope, class): &ScopedClass<'_>,
     top_level_helper_nodes: &[ScopedClass<'_>],
+    file_requires: &[String],
     file: &str,
 ) -> IngestResult<TestModule> {
     let mut name_path = scope.clone();
@@ -338,6 +435,7 @@ fn ingest_test_class(
         includes,
         prepends,
         unharnessed: unharnessed_base.map(|b| ClassId(Symbol::from(b.as_str()))),
+        file_requires: file_requires.to_vec(),
     })
 }
 
@@ -789,9 +887,11 @@ pub fn ingest_test_case_setup(source: &[u8], file: &str) -> IngestResult<Option<
     let root = result.node();
     let mut classes: Vec<ScopedClass<'_>> = Vec::new();
     collect_top_level_classes(&root, &[], &mut classes);
-    for (_, class) in classes {
+    for (scope, class) in classes {
         let Some(path) = class_name_path(&class) else { continue };
-        if path.last().map(String::as_str) != Some("TestCase") {
+        // Not any `…::TestCase`: an `ActionController::TestCase` reopen's callbacks would run on model tests too.
+        let full: Vec<&str> = scope.iter().chain(path.iter()).map(String::as_str).collect();
+        if full != ["ActiveSupport", "TestCase"] {
             continue;
         }
         let Some(body) = class.body() else { continue };
@@ -835,9 +935,11 @@ pub fn ingest_test_case_teardown(source: &[u8], file: &str) -> IngestResult<Opti
     let mut classes: Vec<ScopedClass<'_>> = Vec::new();
     collect_top_level_classes(&root, &[], &mut classes);
     let mut teardowns: Vec<Expr> = Vec::new();
-    for (_, class) in classes {
+    for (scope, class) in classes {
         let Some(path) = class_name_path(&class) else { continue };
-        if path.last().map(String::as_str) != Some("TestCase") {
+        // Not any `…::TestCase`: an `ActionController::TestCase` reopen's callbacks would run on model tests too.
+        let full: Vec<&str> = scope.iter().chain(path.iter()).map(String::as_str).collect();
+        if full != ["ActiveSupport", "TestCase"] {
             continue;
         }
         let Some(body) = class.body() else { continue };
@@ -1252,10 +1354,7 @@ fn class_body_statement(
     // can `self.<helper>(...)` it. Definitions of `def
     // setup` and `def test_*` already short-circuited above.
     if let Some(def) = stmt.as_def_node() {
-        let preserve_kw = def.parameters().is_some_and(|pn| {
-            !pn.keywords().is_empty() && pn.keyword_rest().is_some()
-        });
-        let m = ingest_library_method_with_keywords(&def, name, file, preserve_kw)?;
+        let m = ingest_test_helper_method(&def, name, file)?;
         acc.helpers.push(m);
         return Ok(true);
     }
@@ -1724,7 +1823,13 @@ fn ingest_teardown_block(stmt: &Node<'_>, file: &str) -> IngestResult<Option<Exp
     let block = call.block().and_then(|b| b.as_block_node());
     match block {
         Some(block) if call.arguments().is_none() => Ok(Some(match block.body() {
-            Some(body_node) => ingest_expr(&body_node, file)?,
+            // Not the block body as written: composed into `def teardown`, a `next` would leave the method, skipping the other callbacks.
+            Some(body_node) => super::controller::restructure_next_in_block(&ingest_expr(&body_node, file)?).ok_or_else(|| {
+                IngestError::Unsupported {
+                    file: file.into(),
+                    message: "test teardown not modeled: a `next` the teardown block cannot end at as an if/unless".into(),
+                }
+            })?,
             None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
         })),
         _ => Err(IngestError::Unsupported {

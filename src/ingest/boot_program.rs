@@ -148,6 +148,24 @@ pub(super) fn build<V: Vfs + ?Sized>(
                     continue;
                 }
             }
+            // Only admit `ActiveSupport::Notifications.subscribe` / `monotonic_subscribe`
+            // when every constant referenced in the subscriber body is known to the
+            // runtime or the app itself (skipping subscribers that name unmodeled gems).
+            if is_notifications_subscribe(&node)
+                && !constant_roots(&node).iter().all(|root| {
+                    app_namespaces.contains(root)
+                        || defined.contains(root)
+                        || matches!(
+                            root.as_str(),
+                            "ActiveSupport" | "Rails" | "ENV" | "Process" | "Time" | "Date" | "DateTime"
+                                | "ActiveRecord" | "ActionController" | "ActionView" | "ActionDispatch"
+                                | "ActionMailer" | "ActiveJob" | "ActiveStorage" | "ActionCable" | "Logger"
+                                | "JSON" | "File" | "Pathname" | "Thread" | "Fiber" | "GC"
+                        )
+                })
+            {
+                continue;
+            }
             // Rails runs initializers before a class body can autoload, but the emitted boot loads app/ first.
             if written_constants(&node).iter().any(|name| class_body_reads.contains(name)) {
                 continue;
@@ -229,7 +247,8 @@ fn runtime_mailer_setting(target: &str) -> bool {
 }
 
 /// Whether a ledger target is a boot-configured statement: a [`crate::gems::BOOT_CONFIGURED`]
-/// gem's `Mod.configure` block, or `ActiveRecord::Encryption.configure` / `.config.*`.
+/// gem's `Mod.configure` block, `ActiveRecord::Encryption.configure` / `.config.*`,
+/// or `ActiveSupport::Notifications.subscribe` / `.monotonic_subscribe`.
 fn boot_configured(target: &str) -> bool {
     let normalized = target.trim_start_matches("::");
     if normalized == "ActiveRecord::Encryption.configure"
@@ -238,6 +257,8 @@ fn boot_configured(target: &str) -> bool {
         || normalized.starts_with("config.active_record.encryption[")
         || normalized.starts_with("Rails.application.config.active_record.encryption.")
         || normalized.starts_with("Rails.application.config.active_record.encryption[")
+        || normalized == "ActiveSupport::Notifications.subscribe"
+        || normalized == "ActiveSupport::Notifications.monotonic_subscribe"
     {
         return true;
     }
@@ -245,6 +266,17 @@ fn boot_configured(target: &str) -> bool {
         let within = within.trim_start_matches("::");
         crate::gems::BOOT_CONFIGURED.iter().any(|(_, root)| within == format!("{root}.configure"))
     })
+}
+
+fn is_notifications_subscribe(node: &ruby_prism::Node<'_>) -> bool {
+    let Some(call) = node.as_call_node() else { return false };
+    let method = super::util::constant_id_str(&call.name());
+    if !matches!(method, "subscribe" | "monotonic_subscribe") {
+        return false;
+    }
+    call.receiver()
+        .and_then(|r| super::util::constant_path_of(&r))
+        .is_some_and(|p| p.join("::") == "ActiveSupport::Notifications")
 }
 
 /// The statements of `Mod.setup do |config| … end`, the ledger's to take, with `config` read as `Mod`, where the
@@ -357,7 +389,8 @@ fn rails_encryption_configure(
     let expr = read.ok()?;
     let mut touched_encryption = false;
     let rewritten = rewrite_ar_encryption_config_inner(&expr, &mut touched_encryption);
-    if !touched_encryption {
+    // Not unwrapped to the file's top level: a jump would leave no block, and a bare call there has no application self.
+    if !touched_encryption || leaves_or_needs_application_self(&rewritten, true) {
         return None;
     }
     let exprs = match *rewritten.node {
@@ -365,6 +398,24 @@ fn rails_encryption_configure(
         _ => vec![rewritten],
     };
     Some((starts, exprs))
+}
+
+fn leaves_or_needs_application_self(expr: &Expr, outside_blocks: bool) -> bool {
+    let here = match &*expr.node {
+        // Not `return` by the block or loop it sits in: it leaves the method, which the unwrapped file has none of.
+        ExprNode::Return { .. } => true,
+        ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Redo | ExprNode::Retry => outside_blocks,
+        ExprNode::Send { recv: None, method, .. } => !matches!(method.as_str(), "config" | "raise" | "require" | "lambda" | "proc"),
+        _ => false,
+    };
+    let outside_blocks = outside_blocks && !matches!(&*expr.node, ExprNode::Lambda { .. } | ExprNode::While { .. });
+    let mut found = here;
+    expr.node.for_each_child(&mut |c| {
+        if !found && leaves_or_needs_application_self(c, outside_blocks) {
+            found = true;
+        }
+    });
+    found
 }
 
 fn is_rails_application_expr(expr: &Expr) -> bool {

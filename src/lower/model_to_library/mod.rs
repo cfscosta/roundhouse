@@ -268,6 +268,7 @@ pub fn lower_models_with_registry_params_and_views(
         FinderInputs::Scalar, false, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent,
         &crate::lower::view_to_library::PartialStems::of(views),
         &Default::default(),
+        false,
     )
 }
 
@@ -467,6 +468,7 @@ pub(crate) fn lower_models_inner(
         finder_inputs, false, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent,
         &Default::default(),
         &Default::default(),
+        false,
     )
 }
 
@@ -484,6 +486,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     runtime_relation: RuntimeRelation,
     partial_stems: &crate::lower::view_to_library::PartialStems,
     keeps_defaults: &HashSet<ClassId>,
+    has_many_relation: bool,
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
     // Every target's lowering holds a NOT NULL integer that `presence:`
     // checks unset until assigned, as Rails reads it nil until then.
@@ -707,13 +710,80 @@ pub(crate) fn lower_models_inner_with_ruby_values(
             // callers chain on the result as they chain on a scope's,
             // and the fold would answer an Array.
             let key = (model.name.clone(), method.name.clone());
-            let unfold = method.receiver == crate::dialect::MethodReceiver::Class
-                && (unfolded.contains(&key) || relation_returns.contains_key(&key));
+            // On CRuby (`has_many_relation`), direct `has_many` readers (and
+            // their `alias` copies) return an owner-bound `ActiveRecord::Relation`:
+            // - Unscoped direct `has_many` keeps its folded SQL (so bound
+            //   queries and `FROM <table>` expectations stay intact), then
+            //   wraps its returned rows in `ActiveRecord::Relation._association_proxy`
+            //   so iteration/size/empty? reuse the loaded rows while dynamic
+            //   chaining (`where`, `find_by`, scopes, `build`, `<<`) works as
+            //   in Rails.
+            // - Scoped direct `has_many` stays unfolded so the scope's live
+            //   `Relation` clauses survive further chaining, and still attaches
+            //   the owner proxy metadata.
+            let has_many_proxy = if has_many_relation
+                && method.receiver == crate::dialect::MethodReceiver::Instance
+                && method.name_span.is_synthetic()
+            {
+                let alias_orig = model_aliases(model, schema, &|n| {
+                    model.associations().any(|a| a.name() == n)
+                })
+                .into_iter()
+                .find(|al| !al.redefined_later && al.new == method.name)
+                .and_then(|al| match al.source {
+                    Some(AliasSource::Synthesized { name, .. }) => Some(name),
+                    _ => None,
+                });
+                let lookup_name = alias_orig.as_ref().unwrap_or(&method.name);
+                model.associations().find_map(|a| {
+                    if let crate::dialect::Association::HasMany {
+                        name,
+                        target,
+                        foreign_key,
+                        as_interface,
+                        scope,
+                        through: None,
+                        ..
+                    } = a
+                        && name == lookup_name
+                    {
+                        let unscope_fk = crate::lower::default_scope::reader_replaces_scope(models, a);
+                        Some((
+                            name.clone(),
+                            target.clone(),
+                            foreign_key.clone(),
+                            a.owner_key(),
+                            as_interface.clone(),
+                            scope.is_some(),
+                            unscope_fk,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            let unfold = has_many_proxy.as_ref().is_some_and(|(_, _, _, _, _, has_scope, _)| *has_scope)
+                || (method.receiver == crate::dialect::MethodReceiver::Class
+                    && (unfolded.contains(&key) || relation_returns.contains_key(&key)));
             if !unfold {
                 crate::lower::arel::rewrite_arel_in_expr_with_ruby_values(
                     &mut method.body, schema, &classes, &[], ruby_read_values.then_some(&string_enums),
                     &relation_class_methods,
                     crate::lower::arel::SqliteVisitor { param_binds },
+                );
+            }
+            if let Some((assoc_name, target, foreign_key, owner_key, as_interface, _has_scope, unscope_fk)) = has_many_proxy {
+                wrap_has_many_returns(
+                    &mut method.body,
+                    &model.name,
+                    &assoc_name,
+                    &target,
+                    &foreign_key,
+                    &owner_key,
+                    as_interface.as_ref(),
+                    unscope_fk,
                 );
             }
             // After the Arel pass, which inlines a finder over `@<col>`
@@ -748,6 +818,103 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     // `article_row.ts`, etc.).
     out.extend(row_classes);
     (out, classes)
+}
+
+/// Wrap the returned values (both early `return`s and final tail expression) of
+/// a synthesized CRuby `has_many` reader in
+/// `ActiveRecord::Relation._association_proxy(...)` so the reader keeps its
+/// folded SQL while answering a preloaded, owner-bound `ActiveRecord::Relation`.
+#[allow(clippy::too_many_arguments)]
+fn wrap_has_many_returns(
+    body: &mut Expr,
+    owner: &ClassId,
+    assoc_name: &Symbol,
+    target: &ClassId,
+    foreign_key: &Symbol,
+    owner_key: &Symbol,
+    as_interface: Option<&Symbol>,
+    unscope_fk: bool,
+) {
+    let make_proxy = |rows: Expr| -> Expr {
+        let mut args = vec![
+            class_const(target),
+            lit_sym(foreign_key.clone()),
+            Expr::new(Span::synthetic(), ExprNode::Ivar { name: owner_key.clone() }),
+            Expr::new(Span::synthetic(), ExprNode::SelfRef),
+            lit_sym(assoc_name.clone()),
+            rows,
+        ];
+        if as_interface.is_some() || unscope_fk {
+            args.push(match as_interface {
+                Some(intf) => lit_sym(Symbol::from(format!("{intf}_type"))),
+                None => nil_lit(),
+            });
+            args.push(match as_interface {
+                Some(_) => lit_str(owner.0.as_str().to_string()),
+                None => nil_lit(),
+            });
+            if unscope_fk {
+                args.push(Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }));
+            }
+        }
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Const {
+                        path: vec![Symbol::from("ActiveRecord"), Symbol::from("Relation")],
+                    },
+                )),
+                method: Symbol::from("_association_proxy"),
+                args,
+                block: None,
+                parenthesized: true,
+            },
+        )
+    };
+
+    fn wrap_early_returns(expr: &mut Expr, wrap: &impl Fn(Expr) -> Expr) {
+        match &mut *expr.node {
+            ExprNode::Return { value } => {
+                let inner = std::mem::replace(value, nil_lit());
+                *value = wrap(inner);
+            }
+            ExprNode::If { then_branch, else_branch, .. } => {
+                wrap_early_returns(then_branch, wrap);
+                wrap_early_returns(else_branch, wrap);
+            }
+            ExprNode::Seq { exprs } => {
+                for e in exprs {
+                    wrap_early_returns(e, wrap);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match &mut *body.node {
+        ExprNode::Seq { exprs } if !exprs.is_empty() => {
+            let last_idx = exprs.len() - 1;
+            for e in &mut exprs[..last_idx] {
+                wrap_early_returns(e, &make_proxy);
+            }
+            let last = &mut exprs[last_idx];
+            if matches!(&*last.node, ExprNode::Return { .. }) {
+                wrap_early_returns(last, &make_proxy);
+            } else {
+                wrap_early_returns(last, &make_proxy);
+                let inner = std::mem::replace(last, nil_lit());
+                *last = make_proxy(inner);
+            }
+        }
+        ExprNode::Return { .. } => wrap_early_returns(body, &make_proxy),
+        _ => {
+            wrap_early_returns(body, &make_proxy);
+            let inner = std::mem::replace(body, nil_lit());
+            *body = make_proxy(inner);
+        }
+    }
 }
 
 /// Build a `ClassInfo` for a lowered LibraryClass — used to feed

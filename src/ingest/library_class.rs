@@ -4266,6 +4266,10 @@ fn walk_decl_body_hosted<'pr>(
     let mut module_function_named: Vec<String> = Vec::new();
     let mut direct_def_positions: Vec<usize> = Vec::new();
     let mut module_function_copies = Vec::new();
+    // Class-method copies of the instance defs, aliases and attribute accessors an `extend self` reaches.
+    let mut extend_self_copies: Vec<MethodDef> = Vec::new();
+    // Where in `out.methods` an instance method stands that `extend self` keeps in its class-method form alone.
+    let mut extend_self_promoted: Vec<usize> = Vec::new();
 
     let Some(b) = body else {
         return Ok(out);
@@ -4400,6 +4404,19 @@ fn walk_decl_body_hosted<'pr>(
     // A module mixed in before `X = … unless defined?(X)` may hold `X` already.
     let mut mixed_in = false;
     let const_locals = constant_body_locals(&statements);
+    // `extend self` closing the body (auto_html's `TagHelper`) reaches the defs above it: Ruby looks a singleton method up when it is called.
+    // Those defs keep their instance form (the module may be included as well) and gain a class-method copy; the defs
+    // below the line took the class-method form alone before this and still do.
+    let extend_self_ahead = statements.iter().any(|stmt| {
+        stmt.as_call_node().is_some_and(|call| {
+            call.receiver().is_none()
+                && constant_id_str(&call.name()) == "extend"
+                && call.arguments().is_some_and(|a| {
+                    let args: Vec<_> = a.arguments().iter().collect();
+                    args.len() == 1 && args[0].as_self_node().is_some()
+                })
+        })
+    });
     let mut local_history: Vec<Expr> = Vec::new();
     for statement in statements {
         // Not dropped with the body's other locals: a constant built from them (fugit's `NHOURS = sixties[0, 13]…`) replays their writes ahead of its value.
@@ -4667,8 +4684,13 @@ fn walk_decl_body_hosted<'pr>(
                     m.visibility = crate::dialect::MethodVisibility::Public;
                 }
             }
+            let promoted = extend_self_active && !mode.is_class_side() && m.receiver == MethodReceiver::Instance;
             if mode.is_class_side() || module_function_active || extend_self_active {
                 m.receiver = MethodReceiver::Class;
+            } else if extend_self_ahead && m.receiver == MethodReceiver::Instance {
+                // As below: a real `def` replaces the copy of an `attr_*` half of the name.
+                extend_self_copies.retain(|copy| copy.name != m.name || copy.kind == crate::dialect::AccessorKind::Method);
+                extend_self_copies.push(class_side_copy(&m));
             }
             // A real `def` replaces a synthesized attr_* half of the
             // same name (Ruby last-definition-wins for
@@ -4679,7 +4701,7 @@ fn walk_decl_body_hosted<'pr>(
             if let Some(idx) = out
                 .methods
                 .iter()
-                .position(|e| e.name == m.name && e.receiver == m.receiver)
+                .rposition(|e| e.name == m.name && e.receiver == m.receiver)
             {
                 let existing = &out.methods[idx];
                 let existing_is_attr_half = existing.signature.is_none()
@@ -4708,15 +4730,24 @@ fn walk_decl_body_hosted<'pr>(
                     };
                 if existing_is_attr_half {
                     out.methods[idx] = m;
+                    if promoted {
+                        extend_self_promoted.push(idx);
+                    }
                     if !direct_def_positions.iter().any(|p| *p == idx) {
                         direct_def_positions.push(idx);
                     }
                 } else {
                     // Duplicate real `def` — keep both.
+                    if promoted {
+                        extend_self_promoted.push(out.methods.len());
+                    }
                     direct_def_positions.push(out.methods.len());
                     out.methods.push(m);
                 }
             } else {
+                if promoted {
+                    extend_self_promoted.push(out.methods.len());
+                }
                 direct_def_positions.push(out.methods.len());
                 out.methods.push(m);
             }
@@ -4867,13 +4898,11 @@ fn walk_decl_body_hosted<'pr>(
                     out.methods.push(method);
                     continue;
                 }
-                // Under `extend self` a def above is kept in its class-method form alone (chunky_png's
-                // `alias from_hsb from_hsv` in `module Color; extend self`), which the alias copies. Not under
-                // `module_function`, whose includer keeps the private instance alias the class form would lose.
-                let promoted = receiver == MethodReceiver::Instance && extend_self_active;
-                if let Some(source) = out.methods.iter().rposition(|method| {
-                    method.name.as_str() == from && (method.receiver == receiver || (promoted && method.receiver == MethodReceiver::Class))
-                }) {
+                // A def below `extend self` is kept in its class-method form alone (chunky_png's
+                // `alias from_hsb from_hsv` in `module Color; extend self`), which the alias copies; a `def self.` of
+                // the name is another method, which Ruby's alias does not see. Not under `module_function`, whose
+                // includer keeps the private instance alias the class form would lose.
+                if let Some(source) = alias_source_named(&from, &out.methods, receiver, &extend_self_promoted) {
                     let mut copy = copy_aliased_method(&out.methods[source], to.as_str());
                     copy.name_span = Span {
                         file: super::sources::file_id(file),
@@ -4881,6 +4910,11 @@ fn walk_decl_body_hosted<'pr>(
                         end: alias.location().end_offset() as u32,
                     };
                     visibility.apply(&statement, &mut copy);
+                    if extend_self_promoted.contains(&source) {
+                        extend_self_promoted.push(out.methods.len());
+                    } else if extend_self_ahead && copy.receiver == MethodReceiver::Instance {
+                        queue_alias_class_copy(&mut out.methods, &copy, &extend_self_promoted, &mut extend_self_copies);
+                    }
                     out.methods.push(copy);
                     continue;
                 }
@@ -5320,14 +5354,7 @@ fn walk_decl_body_hosted<'pr>(
                                 };
                                 method.name_span = name_span;
                                 visibility.apply(&statement, &mut method);
-                                // Skip when a `def` of this name already
-                                // walked (unusual order); a later `def`
-                                // replaces via the push path above.
-                                if !out.methods.iter().any(|e| {
-                                    e.name == method.name && e.receiver == method.receiver
-                                }) {
-                                    out.methods.push(method);
-                                }
+                                place_accessor(&mut out.methods, method, extend_self_ahead, &extend_self_promoted, &mut extend_self_copies);
                             }
                             if want_writer {
                                 let mut method = if is_class_attr {
@@ -5337,11 +5364,7 @@ fn walk_decl_body_hosted<'pr>(
                                 };
                                 method.name_span = name_span;
                                 visibility.apply(&statement, &mut method);
-                                if !out.methods.iter().any(|e| {
-                                    e.name == method.name && e.receiver == method.receiver
-                                }) {
-                                    out.methods.push(method);
-                                }
+                                place_accessor(&mut out.methods, method, extend_self_ahead, &extend_self_promoted, &mut extend_self_copies);
                             }
                             // Rails' instance copies, which a module's includer or extender calls (Doorkeeper's
                             // `extend Registry` then `register`, which reads `flows`): the owner's value.
@@ -5370,10 +5393,10 @@ fn walk_decl_body_hosted<'pr>(
                     // not define (an inherited or gem method) is still
                     // captured below.
                     "alias_method"
-                        if alias_source(&call, &out.methods, mode.is_class_side()).is_some() =>
+                        if alias_source(&call, &out.methods, mode.is_class_side(), &extend_self_promoted).is_some() =>
                     {
                         let (to, source) =
-                            alias_source(&call, &out.methods, mode.is_class_side()).unwrap();
+                            alias_source(&call, &out.methods, mode.is_class_side(), &extend_self_promoted).unwrap();
                         let mut copy = copy_aliased_method(&out.methods[source], to.as_str());
                         copy.name_span = Span {
                             file: super::sources::file_id(file),
@@ -5381,6 +5404,11 @@ fn walk_decl_body_hosted<'pr>(
                             end: call.location().end_offset() as u32,
                         };
                         visibility.apply(&statement, &mut copy);
+                        if extend_self_promoted.contains(&source) {
+                            extend_self_promoted.push(out.methods.len());
+                        } else if extend_self_ahead && copy.receiver == MethodReceiver::Instance {
+                            queue_alias_class_copy(&mut out.methods, &copy, &extend_self_promoted, &mut extend_self_copies);
+                        }
                         out.methods.push(copy);
                     }
                     // `extend self` — the spelling campfire's
@@ -5551,6 +5579,14 @@ fn walk_decl_body_hosted<'pr>(
             Some(existing) if existing < at => out.methods[existing] = copy,
             Some(_) => {}
             None => out.methods.push(copy),
+        }
+    }
+    // A class-method def of the body's own wins over a copy. Every copy of a name is queued, in order, as a repeated
+    // instance `def` is: the last one is the one Ruby runs.
+    let own_class_side: Vec<_> = out.methods.iter().filter(|e| e.receiver == MethodReceiver::Class).map(|e| e.name.clone()).collect();
+    for copy in extend_self_copies {
+        if !own_class_side.contains(&copy.name) {
+            out.methods.push(copy);
         }
     }
 
@@ -6257,18 +6293,77 @@ pub(super) fn alias_keyword_name(node: &ruby_prism::Node<'_>) -> Option<String> 
         .map(|call| constant_id_str(&call.name()).to_string())
 }
 
+/// The new name an `alias_method` call gives, and where in `methods` the method it copies stands.
+/// `promoted` are the positions `extend self` keeps in class-method form alone: instance methods in Ruby, so an
+/// instance alias copies one.
 pub(super) fn alias_source(
     call: &ruby_prism::CallNode<'_>,
     methods: &[MethodDef],
     class_side: bool,
+    promoted: &[usize],
 ) -> Option<(String, usize)> {
     let args: Vec<String> =
         call.arguments()?.arguments().iter().filter_map(|a| symbol_value(&a)).collect();
     let [to, from] = args.as_slice() else { return None };
     let receiver = if class_side { MethodReceiver::Class } else { MethodReceiver::Instance };
-    let source =
-        methods.iter().rposition(|m| m.name.as_str() == from.as_str() && m.receiver == receiver)?;
+    let source = alias_source_named(from, methods, receiver, promoted)?;
     Some((to.clone(), source))
+}
+
+/// The last definition of `from` an alias on the `receiver` side copies (`alias_source`).
+fn alias_source_named(from: &str, methods: &[MethodDef], receiver: MethodReceiver, promoted: &[usize]) -> Option<usize> {
+    (0..methods.len()).rev().find(|at| {
+        methods[*at].name.as_str() == from && (methods[*at].receiver == receiver || promoted.contains(at))
+    })
+}
+
+fn queue_alias_class_copy(methods: &mut Vec<MethodDef>, copy: &MethodDef, extend_self_promoted: &[usize], extend_self_copies: &mut Vec<MethodDef>) {
+    admit_class_copy(methods, class_side_copy(copy), extend_self_promoted, extend_self_copies);
+}
+
+/// The class-side form `extend self` gives an instance method written after the line.
+fn admit_class_copy(methods: &mut Vec<MethodDef>, copy: MethodDef, extend_self_promoted: &[usize], extend_self_copies: &mut Vec<MethodDef>) {
+    // Not queued behind a def below `extend self` of the name, whose class form the final filter would keep as an explicit `def self.`; nor written over it, which a source-ordered `BEFORE = target` between the two still calls.
+    if extend_self_promoted.iter().any(|at| methods[*at].name == copy.name) {
+        methods.push(copy);
+    } else {
+        extend_self_copies.push(copy);
+    }
+}
+
+fn place_accessor(
+    methods: &mut Vec<MethodDef>,
+    method: MethodDef,
+    extend_self_ahead: bool,
+    extend_self_promoted: &[usize],
+    extend_self_copies: &mut Vec<MethodDef>,
+) {
+    let existing = methods.iter().rposition(|e| e.name == method.name && e.receiver == method.receiver);
+    let queue_copy = extend_self_ahead && method.receiver == MethodReceiver::Instance;
+    match existing {
+        None => {
+            if queue_copy {
+                extend_self_copies.retain(|copy| copy.name != method.name);
+                admit_class_copy(methods, class_side_copy(&method), extend_self_promoted, extend_self_copies);
+            }
+            methods.push(method);
+        }
+        // Not skipped after a real `def`: Ruby's `attr_reader` replaces it. Nor replaced in place: a source-ordered body can call the def between the two (`BEFORE = x`), and `module_function :name` already copied it, so both stay and the later one wins. An accessor half, or a def below `extend self` kept in its class-method form alone, keeps the earlier walk.
+        Some(idx) if methods[idx].kind == crate::dialect::AccessorKind::Method && !extend_self_promoted.contains(&idx) => {
+            if queue_copy {
+                admit_class_copy(methods, class_side_copy(&method), extend_self_promoted, extend_self_copies);
+            }
+            methods.push(method);
+        }
+        Some(_) => {}
+    }
+}
+
+/// The class-method form `extend self` gives an instance method, beside the instance form.
+fn class_side_copy(method: &MethodDef) -> MethodDef {
+    let mut copy = method.clone();
+    copy.receiver = MethodReceiver::Class;
+    copy
 }
 
 /// The method an `alias` or `alias_method` copies: `source` under
@@ -6758,7 +6853,21 @@ pub(super) fn ingest_library_method(
     owner: &ClassId,
     file: &str,
 ) -> IngestResult<crate::dialect::MethodDef> {
-    ingest_library_method_with_keywords(def, owner, file, false)
+    ingest_library_method_inner(def, owner, file, false, false)
+}
+
+/// Ingest a test-class helper method: keeps keywords intact when an optional
+/// keyword before another keyword (or `**rest`) has a non-context-free default
+/// (e.g. `since: NOW - 10_800`) that call-site flattening cannot inline.
+pub(super) fn ingest_test_helper_method(
+    def: &ruby_prism::DefNode<'_>,
+    owner: &ClassId,
+    file: &str,
+) -> IngestResult<crate::dialect::MethodDef> {
+    let preserve_kw = def.parameters().is_some_and(|pn| {
+        !pn.keywords().is_empty() && pn.keyword_rest().is_some()
+    });
+    ingest_library_method_inner(def, owner, file, preserve_kw, true)
 }
 
 /// Ingest a library method, optionally retaining keyword parameters even where
@@ -6769,6 +6878,16 @@ pub(super) fn ingest_library_method_with_keywords(
     owner: &ClassId,
     file: &str,
     preserve_keywords: bool,
+) -> IngestResult<crate::dialect::MethodDef> {
+    ingest_library_method_inner(def, owner, file, preserve_keywords, false)
+}
+
+fn ingest_library_method_inner(
+    def: &ruby_prism::DefNode<'_>,
+    owner: &ClassId,
+    file: &str,
+    preserve_keywords: bool,
+    keep_non_literal_kw_defaults: bool,
 ) -> IngestResult<crate::dialect::MethodDef> {
     use crate::dialect::{MethodDef, MethodReceiver};
 
@@ -6861,6 +6980,33 @@ pub(super) fn ingest_library_method_with_keywords(
         // both flattenings are MARKED below: `lower::kwrest_forward`
         // repairs the call, and the marks are the only record that
         // these slots were not positional in the source.
+        fn is_context_free_default(node: &ruby_prism::Node<'_>) -> bool {
+            if node.as_nil_node().is_some()
+                || node.as_true_node().is_some()
+                || node.as_false_node().is_some()
+                || node.as_integer_node().is_some()
+                || node.as_float_node().is_some()
+                || node.as_string_node().is_some()
+                || node.as_symbol_node().is_some()
+                || node.as_constant_read_node().is_some()
+                || node.as_constant_path_node().is_some()
+            {
+                return true;
+            }
+            if let Some(arr) = node.as_array_node() {
+                return arr.elements().iter().all(|e| is_context_free_default(&e));
+            }
+            if let Some(h) = node.as_hash_node() {
+                return h.elements().iter().all(|e| {
+                    e.as_assoc_node().is_some_and(|a| {
+                        is_context_free_default(&a.key()) && is_context_free_default(&a.value())
+                    })
+                });
+            }
+            false
+        }
+        let kw_count = pn.keywords().len();
+        let has_kwrest = pn.keyword_rest().is_some();
         let keeps_keywords = preserve_keywords || params.iter().any(|p| p.rest)
             // Nameless `**` must keep the adjacent keyword group too:
             // a flattened optional would otherwise bind its default
@@ -6879,7 +7025,16 @@ pub(super) fn ingest_library_method_with_keywords(
                 let name = okp.name();
                 std::str::from_utf8(name.as_slice())
                     .is_ok_and(|s| crate::ruby_core::is_keyword(s.trim_end_matches(':')))
-            });
+            })
+            // In test helpers, an optional keyword before another keyword (or
+            // `**rest`) whose default is not context-free (e.g. `since: NOW - 3.hours`)
+            // cannot be inlined at call sites that skip it (`helper_kwargs::respell`),
+            // so keep keyword form rather than flattening to positional slots.
+            || (keep_non_literal_kw_defaults
+                && pn.keywords().iter().enumerate().any(|(idx, kw)| {
+                    let Some(okp) = kw.as_optional_keyword_parameter_node() else { return false };
+                    (idx + 1 < kw_count || has_kwrest) && !is_context_free_default(&okp.value())
+                }));
         for kw in pn.keywords().iter() {
             if let Some(rkp) = kw.as_required_keyword_parameter_node() {
                 if let Ok(s) = std::str::from_utf8(rkp.name().as_slice()) {

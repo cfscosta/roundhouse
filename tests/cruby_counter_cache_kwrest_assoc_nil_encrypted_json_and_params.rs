@@ -40,6 +40,7 @@ Rails.application.config.active_record.encryption.key_derivation_salt = "abcdef0
   create_table "secrets", force: :cascade do |t|
     t.string "name", null: false
     t.text "config"
+    t.text "det_config"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
   end
@@ -112,6 +113,8 @@ end
             r#"class Secret < ApplicationRecord
   serialize :config, coder: JSON
   encrypts :config
+  serialize :det_config, coder: JSON
+  encrypts :det_config, deterministic: true
 end
 "#,
         )
@@ -186,6 +189,9 @@ class CardsControllerTest < ActionDispatch::IntegrationTest
     reloaded.config["token"] = "rotated"
     reloaded.save!
     assert_equal "rotated", Secret.find(secret.id).config["token"]
+
+    det = Secret.create!(name: "det", det_config: "abc")
+    assert_equal [det.id], Secret.where(det_config: "abc").pluck(:id)
   end
 
   test "test helper with default keywords and **overrides preserves keyword dispatch" do
