@@ -30,8 +30,12 @@ fn wildcards_data_const_set_hash_routes_and_concern_macros_run_on_ruby() {
       get "memory#{suffix}", to: "tag_memory_pages##{action}", as: name
     end
   end
+  { foo: %i[show foo_page] }.each do |path, (action, name)|
+    get path, to: "tag_memory_pages##{action}", as: name
+  end
   get "timed" => "timed#show"
   get "download" => "downloads#show"
+  get "custom_download" => "custom_downloads#show"
 "##,
         )
         .write(
@@ -53,12 +57,24 @@ end
   TaggedCard = Data.define(:id, :tags) do
     const_set(:COLUMNS, %w[cards.id cards.tags].freeze)
 
+    def self.seed
+      7
+    end
+
+    const_set(:SEEDED, seed)
+    const_set(:GROUPED, (1; 2))
+    const_set(:CONFIG, ZConfig.new)
+
     def tag_count
       tags.length
     end
   end
 end
 "##,
+        )
+        .write(
+            "app/models/z_config.rb",
+            "class ZConfig\n  def label\n    \"zcfg\"\n  end\nend\n",
         )
         .write(
             "app/controllers/concerns/measures_timing.rb",
@@ -93,8 +109,8 @@ end
   RATE_LIMITED = -> { render plain: "slow down", status: :too_many_requests }
 
   class_methods do
-    def limit_binary_downloads(name)
-      rate_limit to: 2, within: 1.minute, with: RATE_LIMITED, name: "#{name}_ip"
+    def limit_binary_downloads(name, with: RATE_LIMITED)
+      rate_limit to: 2, within: 1.minute, with: with, name: "#{name}_ip"
     end
   end
 end
@@ -129,10 +145,17 @@ end
             "app/controllers/downloads_controller.rb",
             "class DownloadsController < ApplicationController\n  include BinaryDownload\n  limit_binary_downloads \"sap\"\n  def show\n    render plain: \"bin\"\n  end\nend\n",
         )
+        .write(
+            "app/controllers/custom_downloads_controller.rb",
+            "class CustomDownloadsController < ApplicationController\n  include BinaryDownload\n  RATE_LIMITED = -> { render plain: \"custom limit\", status: :too_many_requests }\n  limit_binary_downloads \"custom\", with: RATE_LIMITED\n  def show\n    render plain: \"custom-bin\"\n  end\nend\n",
+        )
         .run_ruby(
             r##"
 raise "EdgeMap=#{EdgeMap.sources([[[[0, :a], 9], 1], [[[0, :b], 8], 2]]).inspect}" unless EdgeMap.sources([[[[0, :a], 9], 1], [[[0, :b], 8], 2]]) == [[:a, 1], [:b, 2]]
 raise "COLUMNS=#{CardIndex::TaggedCard::COLUMNS.inspect}" unless CardIndex::TaggedCard::COLUMNS == ["cards.id", "cards.tags"]
+raise "SEEDED=#{CardIndex::TaggedCard::SEEDED.inspect}" unless CardIndex::TaggedCard::SEEDED == 7
+raise "GROUPED=#{CardIndex::TaggedCard::GROUPED.inspect}" unless CardIndex::TaggedCard::GROUPED == 2
+raise "CONFIG=#{CardIndex::TaggedCard::CONFIG.label.inspect}" unless CardIndex::TaggedCard::CONFIG.label == "zcfg"
 raise "tag_count=#{CardIndex::TaggedCard.new(id: 1, tags: ["a", "b"]).tag_count}" unless CardIndex::TaggedCard.new(id: 1, tags: ["a", "b"]).tag_count == 2
 
 req = ->(path) {
@@ -153,6 +176,9 @@ raise "r3=#{r3}" unless r3.start_with?("Status: 200") && r3.include?("tag-show:r
 r4 = req.call("/tags/ruby/memory/search")
 raise "r4=#{r4}" unless r4.start_with?("Status: 200") && r4.include?("tag-search:ruby")
 
+r_foo = req.call("/foo")
+raise "r_foo=#{r_foo}" unless r_foo.start_with?("Status: 200") && r_foo.include?("tag-show:")
+
 r5 = req.call("/timed")
 raise "r5=#{r5}" unless r5.start_with?("Status: 200") && r5.include?("X-Measured: 1") && !r5.include?("X-Bytes")
 
@@ -163,6 +189,13 @@ raise "d1=#{d1}" unless d1.start_with?("Status: 200") && d1.include?("bin")
 raise "d2=#{d2}" unless d2.start_with?("Status: 200") && d2.include?("bin")
 raise "d3=#{d3}" unless d3.start_with?("Status: 429") && d3.include?("slow down")
 
+cd1 = req.call("/custom_download")
+cd2 = req.call("/custom_download")
+cd3 = req.call("/custom_download")
+raise "cd1=#{cd1}" unless cd1.start_with?("Status: 200") && cd1.include?("custom-bin")
+raise "cd2=#{cd2}" unless cd2.start_with?("Status: 200") && cd2.include?("custom-bin")
+raise "cd3=#{cd3}" unless cd3.start_with?("Status: 429") && cd3.include?("custom limit")
+
 puts "all ingest checks passed"
 "##,
         );
@@ -172,19 +205,93 @@ puts "all ingest checks passed"
 
 #[test]
 fn repeated_underscore_still_refused_when_read_in_block_body() {
+    for source in [
+        "class Reader\n  def self.run(pairs)\n    pairs.map { |((_, way), _), rank| _ }\n  end\nend\n",
+        "class Reader\n  def self.run(pairs)\n    pairs.map { |((_, way), _), rank| _ += 1 }\n  end\nend\n",
+        "class Reader\n  def self.run(pairs)\n    pairs.map { |((_, way), _), rank| defined?(_.upcase) }\n  end\nend\n",
+        "class Reader\n  def self.run(((_, way), _), cb = -> { _ })\n    cb.call\n  end\nend\n",
+    ] {
+        let tree: HashMap<PathBuf, Vec<u8>> = [
+            ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+            ("app/models/reader.rb", source),
+            ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+            ("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 2026_01_01_000000) do\nend\n"),
+        ]
+        .iter()
+        .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+        .collect();
+        let err = ingest_app_from_tree(tree).unwrap_err();
+        assert!(
+            err.to_string().contains("nested multi-write that writes one variable twice out of source order"),
+            "{source}\n{err}"
+        );
+    }
+}
+
+#[test]
+fn scope_format_false_masks_inherited_format_and_keeps_suffix_disabled() {
     let tree: HashMap<PathBuf, Vec<u8>> = [
         ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
+        ("app/controllers/widgets_controller.rb", "class WidgetsController < ApplicationController\n  def show; end\nend\n"),
         ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
-        ("app/models/reader.rb", "class Reader\n  def self.run(pairs)\n    pairs.map { |((_, way), _), rank| _ }\n  end\nend\n"),
-        ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        (
+            "config/routes.rb",
+            r#"Rails.application.routes.draw do
+  scope format: "json" do
+    get "/outer", to: "widgets#show"
+    scope format: false do
+      get "/inner_plain", to: "widgets#show"
+    end
+    scope format: false, defaults: { format: "xml" } do
+      get "/inner_xml", to: "widgets#show"
+    end
+  end
+  scope format: false, constraints: { format: /json/ } do
+    get "/inner_constrained", to: "widgets#show"
+  end
+end
+"#,
+        ),
         ("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 2026_01_01_000000) do\nend\n"),
     ]
     .iter()
     .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
     .collect();
-    let err = ingest_app_from_tree(tree).unwrap_err();
+    let app = ingest_app_from_tree(tree).expect("ingest routes");
+    let flat = roundhouse::lower::routes::flatten_routes(&app);
+    let find = |p: &str| flat.iter().find(|r| r.path == p).unwrap_or_else(|| panic!("missing {p}: {flat:?}"));
+    assert_eq!(find("/outer").format.as_ref().map(|s| s.as_str()), Some("json"));
+    assert_eq!(find("/inner_plain").format, None);
+    assert_eq!(find("/inner_xml").format.as_ref().map(|s| s.as_str()), Some("xml"));
+    let constrained = find("/inner_constrained");
     assert!(
-        err.to_string().contains("nested multi-write that writes one variable twice out of source order"),
-        "{err}"
+        constrained.seg_patterns.iter().any(|(k, v)| k == "format" && v == roundhouse::lower::segment_pattern::NEVER),
+        "expected NEVER format pattern, got: {:?}",
+        constrained.seg_patterns
     );
+}
+
+#[test]
+fn mutable_local_hash_receiver_is_refused() {
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+        (
+            "config/routes.rb",
+            r#"Rails.application.routes.draw do
+  mappings = { "first" => %i[show first], "second" => %i[show second] }
+  mappings.each do |path, (action, name)|
+    mappings["second"] = %i[index second]
+    get path, to: "widgets##{action}", as: name
+  end
+end
+"#,
+        ),
+        ("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 2026_01_01_000000) do\nend\n"),
+    ]
+    .iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    assert!(ingest_app_from_tree(tree).is_err());
 }

@@ -223,16 +223,87 @@ fn expr_reads_var(expr: &Expr, target: &str) -> bool {
         if *found {
             return;
         }
-        if let ExprNode::Var { name, .. } = &*e.node
-            && name.as_str() == target
-        {
-            *found = true;
-            return;
+        match &*e.node {
+            ExprNode::Var { name, .. } if name.as_str() == target => {
+                *found = true;
+                return;
+            }
+            ExprNode::OpAssign { target: crate::expr::LValue::Var { name, .. }, .. }
+                if name.as_str() == target =>
+            {
+                *found = true;
+                return;
+            }
+            ExprNode::Defined { operand } => {
+                walk(operand, target, found);
+                return;
+            }
+            _ => {}
         }
         e.node.for_each_child(&mut |c| walk(c, target, found));
     }
     walk(expr, target, &mut found);
     found
+}
+
+fn params_defaults_read_var(pn: &ruby_prism::ParametersNode<'_>, target: &str) -> bool {
+    struct Reader<'a> {
+        target: &'a str,
+        found: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Reader<'_> {
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            if constant_id_str(&node.name()) == self.target {
+                self.found = true;
+            }
+        }
+        fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
+            if constant_id_str(&node.name()) == self.target {
+                self.found = true;
+            }
+            ruby_prism::visit_local_variable_operator_write_node(self, node);
+        }
+        fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            if constant_id_str(&node.name()) == self.target {
+                self.found = true;
+            }
+            ruby_prism::visit_local_variable_or_write_node(self, node);
+        }
+        fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            if constant_id_str(&node.name()) == self.target {
+                self.found = true;
+            }
+            ruby_prism::visit_local_variable_and_write_node(self, node);
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if node.receiver().is_none()
+                && node.arguments().is_none()
+                && node.block().is_none()
+                && constant_id_str(&node.name()) == self.target
+            {
+                self.found = true;
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    let mut reader = Reader { target, found: false };
+    for opt in pn.optionals().iter() {
+        if let Some(opt) = opt.as_optional_parameter_node() {
+            ruby_prism::Visit::visit(&mut reader, &opt.value());
+            if reader.found {
+                return true;
+            }
+        }
+    }
+    for kw in pn.keywords().iter() {
+        if let Some(kw) = kw.as_optional_keyword_parameter_node() {
+            ruby_prism::Visit::visit(&mut reader, &kw.value());
+            if reader.found {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn reject_reordered_slots<'pr>(
@@ -518,8 +589,10 @@ fn fresh_reserved_local(loc: &ruby_prism::Location<'_>, stem: &str) -> Symbol {
 /// flags: a nested group coerces and does not produce the expression
 /// value; a top-level rest does the opposite.
 enum RestDesugar {
-    /// `a, *b = rhs`. The sequence's value is that RHS.
+    /// `a, *b = rhs` (array literal or no post-rest). The sequence's value is that RHS.
     TopLevel,
+    /// `a, *b, c = rhs` (non-array-literal RHS). Coerce via `Array.try_convert` and answer the original RHS.
+    TopLevelCoerced,
     /// `(a, *b)` as one target. Coerce the element; the caller owns
     /// the expression value.
     Nested,
@@ -545,8 +618,8 @@ fn desugar_rest_targets<'pr>(
     file: &str,
     mode: RestDesugar,
 ) -> IngestResult<Vec<Expr>> {
-    let coerce = matches!(mode, RestDesugar::Nested);
-    let yield_rhs = matches!(mode, RestDesugar::TopLevel);
+    let coerce = matches!(mode, RestDesugar::Nested | RestDesugar::TopLevelCoerced);
+    let yield_rhs = matches!(mode, RestDesugar::TopLevel | RestDesugar::TopLevelCoerced);
     if !rights.is_empty()
         && lefts.iter().chain(rest.iter()).chain(rights.iter()).any(|node| post_rest_target_reorders_lhs(node))
     {
@@ -760,16 +833,14 @@ fn ingest_multi_write(
         }
         return Ok(ExprNode::MultiAssign { targets, value });
     };
-    if !mw.rights().is_empty() && mw.value().as_array_node().is_none() {
-        // The desugar indexes the RHS directly. Ruby instead calls
-        // to_ary (or wraps a scalar); collection dispatch alone does not
-        // prove those coercion semantics. Only literal arrays are verified
-        // at the top level. A nested group coerces its own element.
-        return Err(IngestError::Unsupported {
-            file: file.into(),
-            message: "post-rest multi-write requires an array literal RHS; to_ary coercion is not modeled".into(),
-        });
-    }
+    let mode = if !mw.rights().is_empty() && mw.value().as_array_node().is_none() {
+        // Post-rest destructuring on a non-array-literal RHS (`a, *, last = expr`):
+        // Ruby calls `to_ary` (via `Array.try_convert`) or wraps a scalar before
+        // indexing head and tail, while still answering the original RHS.
+        RestDesugar::TopLevelCoerced
+    } else {
+        RestDesugar::TopLevel
+    };
     // `a, *rest = expr` — trailing splat. The Seq ends in the temp read
     // so the whole expression's value is the RHS array — matching Ruby,
     // where `(a, *b = arr)` evaluates to `arr`.
@@ -781,9 +852,26 @@ fn ingest_multi_write(
         span,
         &mw.location(),
         file,
-        RestDesugar::TopLevel,
+        mode,
     )?;
     Ok(ExprNode::Seq { exprs })
+}
+
+thread_local! {
+    /// Whether a leading bare-return guard (`return if COND; rest...`) in a
+    /// `StatementsNode` may be rewritten to `if COND then nil else rest end`.
+    /// Only valid in tail position of a method/script body (where skipping the
+    /// rest of the statement list returns `nil` from the enclosing method).
+    /// Nested non-tail blocks (e.g. an `if`/`else` followed by more statements,
+    /// loops, or blocks) must preserve the `return` node.
+    static ALLOW_LEADING_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn ingest_expr_tail(node: &Node<'_>, file: &str, allow: bool) -> IngestResult<Expr> {
+    let prev = ALLOW_LEADING_GUARD.with(|c| c.replace(allow));
+    let result = ingest_expr(node, file);
+    ALLOW_LEADING_GUARD.with(|c| c.set(prev));
+    result
 }
 
 /// The statements `nodes` of one statement list, ingested in order.
@@ -798,17 +886,19 @@ fn ingest_statement_list(
     block_start: usize,
     block_bytes: &[u8],
     reads_bindings: bool,
+    tail: bool,
 ) -> IngestResult<Vec<Expr>> {
     let mut exprs: Vec<Expr> = Vec::with_capacity(nodes.len());
     let mut prev_end: Option<usize> = None;
-    for child in nodes {
+    let last_idx = nodes.len().saturating_sub(1);
+    for (idx, child) in nodes.iter().enumerate() {
         let child_start = child.location().start_offset();
         if reads_bindings {
             if let Some(binding) = super::type_ascription::leading_self_binding(file, child_start) {
                 exprs.push(binding);
             }
         }
-        let mut expr = ingest_expr(child, file)?;
+        let mut expr = ingest_expr_tail(child, file, tail && idx == last_idx)?;
         if let Some(pe) = prev_end {
             let from = pe - block_start;
             let to = child_start - block_start;
@@ -1135,34 +1225,46 @@ fn ingest_written_value(
 /// Call sites that claim a default or other recovered value use this so
 /// a survey recovery cannot be mistaken for a successful parse.
 pub(super) fn ingest_expr_strict(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
-    if !takes_trailing_ascription(node) {
-        return ingest_expr_node(node, file);
-    }
-    // `x || y #: T`: both `y` and the OrNode share the same end offset.
-    // Only the outermost eligible expression may consume the comment.
-    let end = node.location().end_offset();
-    let outermost = super::type_ascription::push_trailing_ascription_claim(end);
-    // Drop-guard: ingest paths can panic (`expect` in constant_id_str);
-    // a skipped pop would leave a stale end on the thread-local stack
-    // and silently drop later trailing `#:` ascriptions at that offset.
-    struct PopClaim;
-    impl Drop for PopClaim {
-        fn drop(&mut self) {
-            super::type_ascription::pop_trailing_ascription_claim();
+    // Reset to `false` by default so every non-tail sub-expression (blocks,
+    // loops, call args, assignments, etc.) preserves bare `return if` guards;
+    // only tail-propagating control-flow arms restore `tail` for their branches.
+    // Performed in this small wrapper rather than inside `ingest_expr_node` to
+    // avoid inflating the recursive stack frame in debug builds.
+    let tail = ALLOW_LEADING_GUARD.with(|c| c.replace(false));
+    let result = if !takes_trailing_ascription(node) {
+        ingest_expr_node(node, file, tail)
+    } else {
+        // `x || y #: T`: both `y` and the OrNode share the same end offset.
+        // Only the outermost eligible expression may consume the comment.
+        let end = node.location().end_offset();
+        let outermost = super::type_ascription::push_trailing_ascription_claim(end);
+        // Drop-guard: ingest paths can panic (`expect` in constant_id_str);
+        // a skipped pop would leave a stale end on the thread-local stack
+        // and silently drop later trailing `#:` ascriptions at that offset.
+        struct PopClaim;
+        impl Drop for PopClaim {
+            fn drop(&mut self) {
+                super::type_ascription::pop_trailing_ascription_claim();
+            }
         }
-    }
-    let expr = {
-        let _pop = PopClaim;
-        ingest_expr_node(node, file)
-    }?;
-    if !outermost {
-        return Ok(expr);
-    }
-    Ok(super::type_ascription::ascribe_trailing(
-        expr,
-        super::type_ascription::trailing_ascription(file, end),
-        &node.location(),
-    ))
+        let expr = {
+            let _pop = PopClaim;
+            ingest_expr_node(node, file, tail)
+        };
+        expr.map(|expr| {
+            if !outermost {
+                expr
+            } else {
+                super::type_ascription::ascribe_trailing(
+                    expr,
+                    super::type_ascription::trailing_ascription(file, end),
+                    &node.location(),
+                )
+            }
+        })
+    };
+    ALLOW_LEADING_GUARD.with(|c| c.set(tail));
+    result
 }
 
 /// A string literal naming this source file's own location (`__FILE__`,
@@ -1173,7 +1275,8 @@ fn source_file_path_lit(span: Span, path: String) -> Expr {
     lit
 }
 
-fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
+fn ingest_expr_node(node: &Node<'_>, file: &str, tail: bool) -> IngestResult<Expr> {
+
     // Byte offsets into the text registered for `file` (the exact text
     // prism is parsing). FileId(0) when the entry point didn't
     // register — spans then render message-only downstream.
@@ -1845,14 +1948,14 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             // Triggered by the `return if Article.count > 0`
             // idiom in `db/seeds.rb` (Rails convention for
             // idempotent seed scripts).
-            if body_nodes.len() >= 2 {
+            if tail && body_nodes.len() >= 2 {
                 if let Some(guard_cond_node) = detect_leading_guard(&body_nodes[0]) {
                     let binding = reads_bindings
                         .then(|| super::type_ascription::leading_self_binding(file, body_nodes[0].location().start_offset()))
                         .flatten();
                     let cond = ingest_expr(&guard_cond_node, file)?;
                     let rest_nodes = &body_nodes[1..];
-                    let rest_exprs = ingest_statement_list(rest_nodes, file, block_start, block_bytes, reads_bindings)?;
+                    let rest_exprs = ingest_statement_list(rest_nodes, file, block_start, block_bytes, reads_bindings, tail)?;
                     let else_branch = if rest_exprs.len() == 1 {
                         rest_exprs.into_iter().next().unwrap()
                     } else {
@@ -1877,7 +1980,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                 }
             }
 
-            let exprs = ingest_statement_list(&body_nodes, file, block_start, block_bytes, reads_bindings)?;
+            let exprs = ingest_statement_list(&body_nodes, file, block_start, block_bytes, reads_bindings, tail)?;
             if exprs.len() == 1 {
                 return Ok(exprs.into_iter().next().unwrap());
             }
@@ -1906,14 +2009,14 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             let if_node = n.as_if_node().unwrap();
             let cond = ingest_expr(&if_node.predicate(), file)?;
             let then_branch = match if_node.statements() {
-                Some(s) => ingest_expr(&s.as_node(), file)?,
+                Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                 None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
             };
             let else_branch = match if_node.subsequent() {
                 Some(sub) => {
                     if let Some(else_node) = sub.as_else_node() {
                         match else_node.statements() {
-                            Some(s) => ingest_expr(&s.as_node(), file)?,
+                            Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                             None => Expr::new(
                                 Span::synthetic(),
                                 ExprNode::Seq { exprs: vec![] },
@@ -1921,7 +2024,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                         }
                     } else {
                         // elsif — recurse as nested if.
-                        ingest_expr(&sub, file)?
+                        ingest_expr_tail(&sub, file, tail)?
                     }
                 }
                 None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
@@ -2463,12 +2566,12 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             // In Prism, `unless`'s `statements()` is the "when false" body
             // and `consequent()` (if present) is the `else` body.
             let when_false = match u.statements() {
-                Some(s) => ingest_expr(&s.as_node(), file)?,
+                Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                 None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
             };
             let when_true = match u.else_clause() {
                 Some(else_node) => match else_node.statements() {
-                    Some(s) => ingest_expr(&s.as_node(), file)?,
+                    Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                     None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
                 },
                 None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
@@ -2510,22 +2613,33 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             ExprNode::Return { value }
         }
         n if n.as_forwarding_super_node().is_some() => {
-            // `super` without parens forwards the current method's args.
-            ExprNode::Super { args: None }
+            // `super` without parens forwards the current method's args,
+            // optionally passing an explicit block (`super { ... }`).
+            let fs = n.as_forwarding_super_node().unwrap();
+            let block = match fs.block() {
+                Some(b) => ingest_call_block(&b.as_node(), file, "super")?,
+                None => None,
+            };
+            ExprNode::Super { args: None, block }
         }
         n if n.as_super_node().is_some() => {
-            // `super(args)` / `super()` — args = Some(vec).
+            // `super(args)` / `super()` / `super(*args, &block)` — args = Some(vec).
             let s = n.as_super_node().unwrap();
             let args = match s.arguments() {
                 Some(a) => ingest_forwardable_arguments(&a, file)?,
                 None => vec![],
             };
-            ExprNode::Super { args: Some(args) }
+            let block = match s.block() {
+                Some(b) => ingest_call_block(&b, file, "super")?,
+                None => None,
+            };
+            ExprNode::Super { args: Some(args), block }
         }
         n if n.as_begin_node().is_some() => {
             let b = n.as_begin_node().unwrap();
+            let body_tail = tail && b.else_clause().is_none();
             let body = match b.statements() {
-                Some(s) => ingest_expr(&s.as_node(), file)?,
+                Some(s) => ingest_expr_tail(&s.as_node(), file, body_tail)?,
                 None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
             };
             let mut rescues: Vec<crate::expr::RescueClause> = Vec::new();
@@ -2545,7 +2659,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                             .map(|lvt| Symbol::from(constant_id_str(&lvt.name())))
                     });
                     let rc_body = match current_rc.statements() {
-                        Some(s) => ingest_expr(&s.as_node(), file)?,
+                        Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                         None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
                     };
                     rescues.push(crate::expr::RescueClause {
@@ -2561,7 +2675,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             }
             let else_branch = match b.else_clause() {
                 Some(e) => match e.statements() {
-                    Some(s) => Some(Box::new(ingest_expr(&s.as_node(), file)?)),
+                    Some(s) => Some(Box::new(ingest_expr_tail(&s.as_node(), file, tail)?)),
                     None => None,
                 },
                 None => None,
@@ -3033,7 +3147,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                 // to the equivalent `if / elsif / else` chain instead.
                 // Every target already emits `If`, so this costs no
                 // emitter work.
-                None => return ingest_condition_ladder(&case, span, file),
+                None => return ingest_condition_ladder(&case, span, file, tail),
             };
             let mut arms: Vec<Arm> = Vec::new();
             for cond in case.conditions().iter() {
@@ -3042,7 +3156,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                     message: format!("unsupported case condition (expected when): {cond:?}"),
                 })?;
                 let body = match when.statements() {
-                    Some(s) => ingest_expr(&s.as_node(), file)?,
+                    Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                     None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
                 };
                 let patterns = when.conditions();
@@ -3064,7 +3178,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             }
             if let Some(else_clause) = case.else_clause() {
                 let body = match else_clause.statements() {
-                    Some(s) => ingest_expr(&s.as_node(), file)?,
+                    Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                     None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
                 };
                 arms.push(Arm { pattern: Pattern::Wildcard, guard: None, body });
@@ -3096,7 +3210,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                     message: format!("unsupported case/in condition (expected in): {cond:?}"),
                 })?;
                 let body = match in_node.statements() {
-                    Some(s) => ingest_expr(&s.as_node(), file)?,
+                    Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                     None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
                 };
                 let (pattern, guard) = ingest_pattern_with_guard(&in_node.pattern(), file)?;
@@ -3104,7 +3218,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             }
             let else_body = match case.else_clause() {
                 Some(else_clause) => Some(match else_clause.statements() {
-                    Some(s) => ingest_expr(&s.as_node(), file)?,
+                    Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                     None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
                 }),
                 None => None,
@@ -4008,7 +4122,7 @@ fn ingest_call_block(
                 {
                     if let Some(blk) = call.block() {
                         if let Some(b) = blk.as_block_node() {
-                            let mut lambda = ingest_block_node_as_lambda(&b, file, false)?;
+                            let mut lambda = ingest_block_node_as_lambda(&b, file, true)?;
                             if constant_id_str(&call.name()) == "lambda" {
                                 lambda.set_hint(Some(crate::expr::IrHint::StrictLambdaBlock));
                             }
@@ -4080,8 +4194,13 @@ fn ingest_call_block(
             message: "scoped find-or-create cannot be lowered safely: block locals and optional, post, keyword, block or anonymous-rest parameters are not represented in initialization-block IR".into(),
         });
     }
-    // `define_method(name) { |*args, &block| … }`: the block becomes a method's own block parameter, which a `def` carries.
-    let keeps_block = matches!(enclosing_method, "define_method" | "define_singleton_method");
+    // `define_method(name) { |*args, &block| … }` and `lambda`/`proc` literals
+    // keep their named `&block` parameter so block forwarding works identically
+    // to stabby `->(name, &block) { … }`.
+    let keeps_block = matches!(
+        enclosing_method,
+        "define_method" | "define_singleton_method" | "lambda" | "proc"
+    );
     Ok(Some(ingest_block_node_as_lambda(&b, file, keeps_block)?))
 }
 
@@ -4556,7 +4675,7 @@ fn destructure_block_params(params_node: Option<Node<'_>>, body: Expr, file: &st
     else {
         return Ok(body);
     };
-    let ignore_underscore = !expr_reads_var(&body, "_");
+    let ignore_underscore = !expr_reads_var(&body, "_") && !params_defaults_read_var(&pn, "_");
     let mut prelude: Vec<Expr> = Vec::new();
     for req in pn.requireds().iter() {
         let Some(mt) = req.as_multi_target_node() else { continue };
@@ -4719,7 +4838,7 @@ pub(super) fn destructure_method_params(
     body: Expr,
     file: &str,
 ) -> IngestResult<Expr> {
-    let ignore_underscore = !expr_reads_var(&body, "_");
+    let ignore_underscore = !expr_reads_var(&body, "_") && !params_defaults_read_var(&pn, "_");
     let mut prelude: Vec<Expr> = Vec::new();
     for req in pn.requireds().iter().chain(pn.posts().iter()) {
         let Some(mt) = req.as_multi_target_node() else { continue };
@@ -5051,11 +5170,12 @@ fn ingest_condition_ladder(
     case: &ruby_prism::CaseNode<'_>,
     span: Span,
     file: &str,
+    tail: bool,
 ) -> IngestResult<Expr> {
     // Innermost fallback: the `else` body, or `nil` — a scrutinee-less
     // `case` with no matching `when` and no `else` evaluates to nil.
     let mut chain = match case.else_clause().and_then(|e| e.statements()) {
-        Some(s) => ingest_expr(&s.as_node(), file)?,
+        Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
         None => nil_expr(),
     };
     let clauses: Vec<_> = case.conditions().iter().collect();
@@ -5065,7 +5185,7 @@ fn ingest_condition_ladder(
             message: format!("unsupported case condition (expected when): {clause:?}"),
         })?;
         let body = match when.statements() {
-            Some(s) => ingest_expr(&s.as_node(), file)?,
+            Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
             None => nil_expr(),
         };
         let mut test: Option<Expr> = None;
@@ -5165,9 +5285,55 @@ fn ingest_hash_literal(
     Ok(chain)
 }
 
+/// Whether a `**expr` splat operand can syntactically evaluate to `nil`.
+///
+/// In Ruby 3+, `**nil` inside a Hash literal or keyword call is a no-op
+/// (`{}`), e.g. `create!(a: 1, **({ details: d } if d))`. The local
+/// desugar rewrites `**expr` into `.merge(expr)` (or `expr.merge(...)`
+/// when leading), which raises `TypeError` / `NoMethodError` on `nil`.
+/// Guarding syntactically nullable operands with `|| {}` preserves Ruby
+/// semantics without altering pure variable/ivar/constant reads that
+/// `lower::kwsplat` and `lower::tag_builder` match directly.
+fn maybe_nil_splat(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Lit { value: Literal::Nil } => true,
+        ExprNode::If { then_branch, else_branch, .. } => {
+            maybe_nil_splat(then_branch) || maybe_nil_splat(else_branch)
+        }
+        ExprNode::Case { arms, .. } => {
+            arms.iter().any(|arm| maybe_nil_splat(&arm.body))
+                || !arms.iter().any(|arm| matches!(arm.pattern, crate::expr::Pattern::Wildcard))
+        }
+        ExprNode::CaseMatch { arms, else_body, .. } => {
+            arms.iter().any(|arm| maybe_nil_splat(&arm.body))
+                || else_body.as_ref().is_some_and(maybe_nil_splat)
+        }
+        ExprNode::BoolOp { op: BoolOpKind::And, .. } => true,
+        ExprNode::BoolOp { op: BoolOpKind::Or, right, .. } => maybe_nil_splat(right),
+        ExprNode::Seq { exprs } => exprs.last().is_none_or(maybe_nil_splat),
+        _ => false,
+    }
+}
+
+fn nil_safe_splat(value: Expr, span: Span) -> Expr {
+    if !maybe_nil_splat(&value) {
+        return value;
+    }
+    Expr::new(
+        span,
+        ExprNode::BoolOp {
+            op: BoolOpKind::Or,
+            surface: BoolOpSurface::Symbol,
+            left: value,
+            right: Expr::new(span, ExprNode::Hash { entries: Vec::new(), kwargs: false }),
+        },
+    )
+}
+
 /// Append one `**value` link to a merge chain, first folding in any
 /// literal pairs that preceded it.
 fn merge_into(chain: Option<Expr>, pending: Vec<(Expr, Expr)>, span: Span, value: Expr) -> Expr {
+    let value = nil_safe_splat(value, span);
     let base = match (chain, pending.is_empty()) {
         // Leading `**value` with nothing before it: the value *is* the
         // base. `{ **h }` copies in Ruby where this aliases; the copy

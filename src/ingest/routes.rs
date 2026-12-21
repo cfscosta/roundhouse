@@ -636,6 +636,7 @@ fn note_required_format(
 fn note_scope_format(value: &ruby_prism::Node<'_>, file: &str, defaults: &mut IndexMap<Symbol, (String, Span)>) -> bool {
     if value.as_false_node().is_some() {
         let span = super::util::node_span(value, file);
+        defaults.insert(Symbol::from(crate::lower::routes::SCOPE_FORMAT_KEY), (crate::dialect::FORMAT_NONE.to_string(), span));
         defaults.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), (crate::dialect::FORMAT_NONE.to_string(), span));
         return true;
     }
@@ -1453,7 +1454,20 @@ fn ingest_route_stmts<'pr>(
             continue;
         }
 
-        if call.receiver().is_some_and(|recv| recv.as_local_variable_read_node().is_some()) {
+        if let Some(local) = call.receiver().and_then(|recv| recv.as_local_variable_read_node()) {
+            // Not forgotten like a list: a forgotten String reads as an absent option (`controller: p` defaulted), and
+            // `p.replace("new")` may change the one a later `path: p` reads, an alias of it too.
+            if matches!(eval::get(constant_id_str(&local.name()).as_ref()), Some(eval::RVal::Str(_))) {
+                let err = IngestError::Unsupported {
+                    file: file.into(),
+                    message: format!(
+                        "a call on the String `{}` the routes read may change it in place; the walker reads it as bound",
+                        constant_id_str(&local.name())
+                    ),
+                };
+                // Not recorded and skipped: the statements after it in the loop would read the String as bound.
+                return Err(err);
+            }
             eval::forget_lists();
         }
         if call.receiver().is_some_and(|recv| cx.strict || recv.as_self_node().is_none()) {
@@ -2555,22 +2569,57 @@ fn literal_hash_each_entries(
     } else {
         return None;
     };
-    let eval::RVal::Hash(pairs) = eval::value(&call.receiver()?)? else {
+    // Require an inline literal Hash receiver so mutable local Hashes (`mappings.each { ... }`)
+    // are never iterated from a stale snapshot.
+    let recv = call.receiver()?;
+    if recv.as_hash_node().is_none() {
+        return None;
+    }
+    let eval::RVal::Hash(pairs) = eval::value(&recv)? else {
         return None;
     };
     if pairs.is_empty() {
         return None;
     }
+    // Single-value loops whose body is a plain route call are handled (or explicitly kept as located gaps)
+    // by `literal_hash_each_calls`; this path handles tuple value destructuring (`|k, (a, b)|`) and
+    // scope/namespace or nested literal-Hash loop bodies.
+    if matches!(val_binding, HashValBinding::Single(_)) {
+        let body = block.body()?;
+        let stmts = flatten_statements(body);
+        if stmts.is_empty()
+            || !stmts.iter().all(|stmt| {
+                stmt.as_call_node().is_some_and(|inner| {
+                    (inner.receiver().is_none()
+                        && inner.block().is_some()
+                        && matches!(constant_id_str(&inner.name()), "scope" | "namespace"))
+                        || literal_hash_each_entries(&inner).is_some()
+                })
+            })
+        {
+            return None;
+        }
+    }
     let mut seen_keys = Vec::with_capacity(pairs.len());
     for (k, v) in &pairs {
+        if !matches!(k, eval::HashKey::Str(_) | eval::HashKey::Sym(_)) {
+            return None;
+        }
         if seen_keys.contains(k) || matches!(v, eval::RVal::Unknown) {
             return None;
         }
-        if let HashValBinding::Tuple(names) = &val_binding {
-            match v {
-                eval::RVal::List(elems) if elems.len() == names.len() => {}
-                _ => return None,
+        match &val_binding {
+            HashValBinding::Single(_) => {
+                if !matches!(v, eval::RVal::Str(_) | eval::RVal::Sym(_)) {
+                    return None;
+                }
             }
+            HashValBinding::Tuple(names) => match v {
+                eval::RVal::List(elems)
+                    if elems.len() == names.len()
+                        && elems.iter().all(|e| matches!(e, eval::RVal::Str(_) | eval::RVal::Sym(_))) => {}
+                _ => return None,
+            },
         }
         seen_keys.push(k.clone());
     }
@@ -3522,8 +3571,15 @@ fn ingest_scope_route(
     }
     // After every option, not where it is written: Rails' `constraints: { format: }` replaces the requirement a
     // `format: "json"` beside it forces, in either order, and leaves that default format in place.
+    // A scope's explicit `format: false` still disables the `(.:format)` suffix independently of `constraints: { format: }`.
     if let Some(src) = constrained_format {
-        defaults.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), (src.clone(), Span::synthetic()));
+        if defaults
+            .get(&Symbol::from(crate::dialect::FORMAT_REQUIREMENT))
+            .map(|(v, _)| v.as_str())
+            != Some(crate::dialect::FORMAT_NONE)
+        {
+            defaults.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), (src.clone(), Span::synthetic()));
+        }
         defaults.insert(Symbol::from(crate::lower::routes::SCOPE_FORMAT_CONSTRAINT_KEY), (src, Span::synthetic()));
     }
     let entries = cx.push_scope_constraints(false, (!mask_all).then_some(frame), || match controller {
@@ -3940,8 +3996,7 @@ mod eval {
             return Some(RVal::Str(String::from_utf8_lossy(s.unescaped()).into_owned()));
         }
         if let Some(s) = node.as_symbol_node() {
-            let loc = s.content_loc();
-            return Some(RVal::Sym(String::from_utf8_lossy(loc.as_slice()).into_owned()));
+            return Some(RVal::Sym(String::from_utf8_lossy(s.unescaped()).into_owned()));
         }
         if node.as_nil_node().is_some() {
             return Some(RVal::Nil);
@@ -4426,19 +4481,13 @@ fn ingest_explicit_route(
                 file: file.into(),
                 message: format!("{} route path is not a literal string", format!("{method:?}").to_lowercase()),
             });
-        } else if arg.as_symbol_node().is_some() && path.is_none() && to.is_none() {
-            // Positional SYMBOL arg — the same shortcut in the other
-            // spelling: `member do get :doff end` is identical to
-            // `get "doff"` in Rails, and lobsters' hats routes use it
-            // exclusively (`get :doff`, `post :doff_by_user`,
-            // `post :update_in_place`, `post :update_by_recreating`).
-            // Accepting only the String form silently dropped those four
-            // routes and their helpers. Guarded on `to.is_none()` so a
-            // symbol appearing after a target can't be mistaken for one.
-            if let Some(s) = symbol_value(&arg) {
-                path = Some(s);
-                action_symbol = true;
-            }
+        } else if let Some(s) = rsymbol(&arg).filter(|_| path.is_none() && to.is_none()) {
+            // Positional SYMBOL arg (literal `:doff` or a Symbol bound by a route loop) —
+            // the same shortcut in the other spelling: `member do get :doff end` is identical
+            // to `get "doff"` in Rails, and lobsters' hats routes use it exclusively.
+            // Guarded on `to.is_none()` so a symbol appearing after a target can't be mistaken for one.
+            path = Some(s);
+            action_symbol = true;
         } else if let Some(kh) = arg.as_keyword_hash_node() {
             // Two shapes share KeywordHashNode here:
             //   1. Modern kwargs hash: `get "/p", to: "c#a", as: :n` —
@@ -5018,7 +5067,7 @@ fn ingest_resources_route(
                 // answers them with the human HTML flow.
                 "controller" => controller = rname(&value),
                 "to" => {
-                    let target = string_value(&value).and_then(|to| to.split_once('#').map(|(c, a)| (c.to_string(), a.to_string())));
+                    let target = rstring(&value).and_then(|to| to.split_once('#').map(|(c, a)| (c.to_string(), a.to_string())));
                     let Some((to_controller, action)) = target else {
                         return Err(IngestError::Unsupported {
                             file: file.into(),
@@ -5038,13 +5087,13 @@ fn ingest_resources_route(
                 // path binds `:task_id` and the controller reads
                 // `params[:task_id]`. Dropped, the path bound `:id`
                 // and the lowered action read nil (#84).
-                "param" => param = symbol_or_string_value(&value).map(|s| Symbol::from(s.as_str())),
+                "param" => param = rname(&value).map(|s| Symbol::from(s.as_str())),
                 // `path: "components"` renames the URL SEGMENT and nothing
                 // else (`/components`, still `parts_path` and
                 // `PartsController`). Rails strips the slashes, so
                 // `path: "/components"` is the same segment.
                 "path" => {
-                    let Some(raw) = symbol_or_string_value(&value) else {
+                    let Some(raw) = rname(&value) else {
                         return Err(IngestError::Unsupported {
                             file: file.into(),
                             message: format!(
