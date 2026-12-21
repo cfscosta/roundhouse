@@ -168,11 +168,14 @@ fn collect_untyped(e: &Expr, path: &str, out: &mut Vec<String>) {
         ExprNode::Return { value } => {
             collect_untyped(value, &format!("{path}/return.value"), out)
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, block } => {
             if let Some(args) = args {
                 for (i, a) in args.iter().enumerate() {
                     collect_untyped(a, &format!("{path}/super.arg[{i}]"), out);
                 }
+            }
+            if let Some(b) = block {
+                collect_untyped(b, &format!("{path}/super.block"), out);
             }
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
@@ -816,7 +819,12 @@ fn untyped_subexpressions_baseline() {
     // MEASURED 1662 on `ActiveRecord::Result.inserting` (1657): the inlined `insert_all` hands each given row, an
     // attribute Hash of mixed values, to its block and keeps the Hash the block answers (+5, in
     // active_record/connection.rb).
-    const CEILING: usize = 1662;
+    // MEASURED 1667 on `from` taking a relation and the subquery's name (1662): `from!` tests its unseeded `source`
+    // for a Relation and reads its SQL and the name, and `Relation#from` and `Base.from` hand the name on (+5, in
+    // active_record/relation.rb and connection.rb); the RBS types them for the RBS-paired gate.
+    // MEASURED 1671 on `select` and `group` asking that source for its own columns (1667): each writes the unseeded
+    // Symbol behind the table's name or behind none (+4, in active_record/relation.rb).
+    const CEILING: usize = 1671;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
