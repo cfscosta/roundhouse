@@ -16,6 +16,7 @@
 //!   Class w/ own  left as-is when the app class defines the
 //!   definition    predicate itself; grounded via `empty?` when it
 //!                 defines that (`ActiveRecord::Relation` included)
+//!   A record      blank? → `r.nil?` on the Ruby family
 //!   other Class / blank? → `false` (a non-nil value with no `empty?`
 //!   Int/Float/    is never blank — matches AS, where `0` and
 //!   Sym/Time      `Time.now` are present)
@@ -209,6 +210,9 @@ pub(crate) fn ground_jbuilder_values(body: &mut Expr, defs: &AppDefinitions) -> 
 pub(crate) struct AppDefinitions {
     own_predicate: HashSet<String>,
     own_empty: HashSet<String>,
+    /// The models, on the Ruby family: there a value typed as a record is
+    /// asked whether it is nil, where the others declare it as one.
+    records: HashSet<ClassId>,
     /// `(Model, column)` pairs held nilable at `@<col>_raw` for a presence
     /// check (`validations::hold_unset_presence_columns`), whose public getter
     /// returns a non-nil fallback (`0`). `blank?` / `present?` / `presence`
@@ -216,10 +220,6 @@ pub(crate) struct AppDefinitions {
     /// against the non-nil `Int`/`Float` getter type.
     held_unset: HashSet<(ClassId, Symbol)>,
     runtime_strings: bool,
-    /// Whether a parameter can hold nil whatever type its callers gave it:
-    /// one a target declares as a record cannot, and Rust has no `is_none`
-    /// to ask it with.
-    ruby_family: bool,
 }
 
 impl AppDefinitions {
@@ -250,7 +250,8 @@ impl AppDefinitions {
                 }
             }
         }
-        Self { own_predicate, own_empty, held_unset: HashSet::default(), runtime_strings: true, ruby_family }
+        let records = classes.iter().filter(|(_, info)| ruby_family && info.active_record_model).map(|(id, _)| id.clone()).collect();
+        Self { own_predicate, own_empty, records, held_unset: HashSet::default(), runtime_strings: true }
     }
 
     pub(crate) fn collect(app: &App, runtime_strings: bool) -> Self {
@@ -282,7 +283,8 @@ impl AppDefinitions {
             super::validations::held_unset_columns(&app.models, &app.schema)
                 .into_iter()
                 .collect();
-        Self { own_predicate, own_empty, held_unset, runtime_strings, ruby_family: runtime_strings }
+        let records = app.models.iter().filter(|_| runtime_strings).map(|m| m.name.clone()).collect();
+        Self { own_predicate, own_empty, records, held_unset, runtime_strings }
     }
 }
 
@@ -613,16 +615,21 @@ fn try_rewrite(
             (Grounding::Container { nilable: false, whitespace }, true) => {
                 Grounding::Container { nilable: true, whitespace }
             }
-            // The same join, folded to "never blank": one caller hands in a
-            // record, another what the analyzer could not type, so nil may
-            // come in as well.
-            (Grounding::NeverBlank { nilable: false }, true) if defs.ruby_family => {
-                Grounding::NeverBlank { nilable: true }
-            }
             (Grounding::AlwaysNil, true) => Grounding::Runtime,
             (g, _) => g,
         };
-        (pred, grounding, r.ty.clone(), is_effect_free_reader(r))
+        // A record is asked, where the answer was folded to a constant. Its
+        // type is no proof: `relation.find { … }` is typed as `find(id)`,
+        // which raises where the block's answers nil, and of a parameter's
+        // callers one hands in a record and another what has no type.
+        let read = is_effect_free_reader(r);
+        let grounding = match (grounding, r.ty.as_ref()) {
+            (Grounding::NeverBlank { nilable: false }, Some(Ty::Class { id, .. })) if read && defs.records.contains(id) => {
+                Grounding::NeverBlank { nilable: true }
+            }
+            (g, _) => g,
+        };
+        (pred, grounding, r.ty.clone(), read)
     };
     // An ASSIGNMENT receiver — lobsters' login does
     // `if (rd = session[:redirect_to]).present?` — is not re-evaluable,

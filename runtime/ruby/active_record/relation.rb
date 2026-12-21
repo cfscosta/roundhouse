@@ -3799,7 +3799,8 @@ module ActiveRecord
     # the suffix could not match. An unscoped relation's message is
     # exactly Rails'.
     #
-    # With a block it is Enumerable's `find`, over the loaded records.
+    # With a block it is Enumerable's `find`, over the loaded records; a
+    # fallback given beside it is not called.
     def find(id = nil)
       return loaded_records.detect { |x| yield x } if block_given?
       return friendly_find(id) if @friendly

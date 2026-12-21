@@ -1,8 +1,9 @@
 //! `relation.find { … }` is Enumerable's and answers nil when no record
-//! matches, unlike `find(id)`. Typed as the latter, `long_one.present?`
-//! was folded to true. And a parameter that one typed caller fills with
-//! nil, or with a record, is not that for the callers the analyzer cannot
-//! type: its `present?` was folded to false, or to true, for all of them.
+//! matches, unlike `find(id)`. It is typed as the latter, and
+//! `long_one.present?` was folded to true. And a parameter that one typed
+//! caller fills with nil, or with a record, is not that for the callers the
+//! analyzer cannot type: its `present?` was folded to false, or to true,
+//! for all of them. A null object, whose `nil?` says true, is present.
 //! The script runs unchanged in the generated blog on Rails 8.1
 //! (`bin/rails runner`).
 
@@ -32,6 +33,15 @@ const GREETER: &str = r##"class Greeter
   def about(article) = article.present? ? "about #{article.title}" : "about nothing"
   def about_first = about(Article.order(:id).first!)
   def about_any(article) = about(article)
+
+  def known?(reader) = reader.present?
+  def guest_known? = known?(Guest.new)
+end
+
+class Nobody
+  def nil? = true
+end
+class Guest < Nobody
 end
 "##;
 
@@ -46,6 +56,7 @@ greeter = Greeter.new
 raise "no name" unless greeter.to_anyone == "hello, whoever you are" && greeter.to(nil) == greeter.to_anyone
 raise "a name" unless greeter.to("Ann") == "hello, Ann"
 raise "a record" unless greeter.about_first == "about First" && greeter.about_any(second) == "about Second"
+raise "a null object" unless greeter.guest_known?
 raise "no record" unless greeter.about_any(nil) == "about nothing"
 puts "found in a block"
 "##;
