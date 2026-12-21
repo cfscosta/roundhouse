@@ -2677,6 +2677,12 @@ pub struct TestModule {
     /// the app ingest leaves it out with a warning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unharnessed: Option<ClassId>,
+    /// Top-level `load` statements (including `load ... unless defined?(Const)`)
+    /// at file scope outside the test class body — e.g. script tests that load a
+    /// standalone Ruby script before declaring the test class. Replayed at file
+    /// scope on CRuby before the test class body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_level_loads: Vec<Expr>,
 }
 
 impl TestModule {
