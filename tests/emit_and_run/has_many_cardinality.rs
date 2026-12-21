@@ -242,6 +242,14 @@ def queries
   [answer, log]
 end
 
+# Objects one call allocates, past the first calls' own.
+def objects
+  10.times { yield }
+  before = GC.stat(:total_allocated_objects)
+  100.times { yield }
+  (GC.stat(:total_allocated_objects) - before) / 100.0
+end
+
 def expect(label, got, want)
   raise "#{label}: #{got.inspect}, Rails #{want.inspect}" unless got == want
 end
@@ -278,10 +286,8 @@ got, log = queries { [Probe.size_of(loaded), Probe.empty_of(loaded), Probe.any_o
 expect("preloaded answers", got, [3, false, true])
 expect("preloaded queries", log, [])
 # ...and with no relation built for them: the target answers.
-before = GC.stat(:total_allocated_objects)
-10.times { Probe.size_of(loaded); Probe.empty_of(loaded); Probe.any_of(loaded) }
-built = (GC.stat(:total_allocated_objects) - before) / 30.0
-raise "a loaded target's size builds #{built} objects per call" if built > 5
+built = objects { Probe.size_of(loaded) } - objects { loaded.posts.size }
+raise "a loaded target's size builds #{built} objects more than its reader" if built > 2
 
 # A query as the owner runs once; an object that is no model answers from its own Array.
 got, log = queries { Probe.first_size }
@@ -336,10 +342,8 @@ got, log = queries { [Probe.shelf_size(loaded_held), Probe.shelf_empty(loaded_he
 expect("loaded and held answers", got, [2, false])
 expect("loaded and held queries", log, [])
 loaded_shelf = Probe.preloaded_shelf(shelf.id)
-before = GC.stat(:total_allocated_objects)
-10.times { Probe.shelf_size(loaded_shelf) }
-built = (GC.stat(:total_allocated_objects) - before) / 10.0
-raise "a loaded target holding nothing builds #{built} objects per size" if built > 5
+built = objects { Probe.shelf_size(loaded_shelf) } - objects { loaded_shelf.books.size }
+raise "a loaded target holding nothing builds #{built} objects more than its reader" if built > 2
 
 # A new owner given its collection by the writer: its target answers, with no query.
 Pen.create!(color: "orphan")
@@ -417,7 +421,9 @@ raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
 #[test]
 fn a_subclass_s_own_reader_is_the_one_counted() {
     own_reader("  def posts\n    super.reject { |post| post.title == \"draft\" }\n  end\n");
-    own_reader("  define_method(:posts) { super().reject { |post| post.title == \"draft\" } }\n");
+    for call in ["define_method(:posts)", "define_method(\"posts\")", "self.define_method(:posts)"] {
+        own_reader(&format!("  {call} {{ super().reject {{ |post| post.title == \"draft\" }} }}\n"));
+    }
 }
 
 #[test]
@@ -436,6 +442,64 @@ fn an_owner_that_may_be_no_model_keeps_its_own_array() {
 got = [Probe.either(true), Probe.either(false)]
 want = [[3, false, true], [2, false, true]]
 raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
+"##,
+        )
+        .assert_passes();
+}
+
+/// A parameter no type says is a model may hold a record of another one, whose key would count another author's posts,
+/// or an object that is none: each answers from its own reader.
+#[test]
+fn an_owner_known_by_its_name_alone_is_asked_its_class() {
+    probed("  # No call in the app says what `author` is.\n  def self.named(author)\n    [author.posts.size, author.posts.empty?, author.posts.any?]\n  end\n\n  def self.named_by_a_call(page)\n    page.author.posts.size\n  end\n")
+        .run_ruby(
+            r##"a = Author.create!(name: "a")
+3.times { |i| Post.create!(title: "p#{i}", author_id: a.id) }
+board = Board.create!(name: "b")
+Post.create!(title: "pinned", board_id: board.id)
+raise "the two keys must be the same" unless a.id == board.id
+got = [Author.find(a.id), Board.find(board.id), Basket.new].map { |owner| Probe.named(owner) }
+want = [[3, false, true], [1, false, true], [2, false, true]]
+raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
+Page = Struct.new(:owner, :reads) do
+  def author
+    self.reads += 1
+    owner
+  end
+end
+[[Author.find(a.id), 3], [Board.find(board.id), 1]].each do |owner, size|
+  page = Page.new(owner, 0)
+  got = [Probe.named_by_a_call(page), page.reads]
+  raise "#{owner.class}: #{got.inspect}, Rails #{[size, 1].inspect}" unless got == [size, 1]
+end
+"##,
+        )
+        .assert_passes();
+}
+
+/// In an app with no scope and no association chain, only the three calls bring the relation pass in, and they are all it
+/// rewrites: not an ivar another method bound to the collection, not a concern several models share.
+#[test]
+fn an_app_that_only_counts_gets_the_count_alone() {
+    emit_and_run::empty_app()
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
+        .write("app/models/concerns/countable.rb", "module Countable\n  extend ActiveSupport::Concern\n\n  def beside\n    [self.posts.size, self.posts.first(2).length]\n  end\nend\n")
+        .write("app/models/author.rb", "class Author < ApplicationRecord\n  include Countable\n  has_many :posts\n\n  def post_count\n    self.posts.size\n  end\nend\n")
+        .write("app/models/board.rb", "class Board < ApplicationRecord\n  include Countable\n  has_many :posts\nend\n")
+        .write("app/models/post.rb", "class Post < ApplicationRecord\n  belongs_to :author, optional: true\n  belongs_to :board, optional: true\nend\n")
+        .write("app/models/page.rb", "class Page\n  def initialize(author)\n    @posts = author.posts\n  end\n\n  def two\n    @posts.first(2).length\n  end\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"authors\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"boards\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"posts\", force: :cascade do |t|\n    t.string \"title\"\n    t.integer \"author_id\"\n    t.integer \"board_id\"\n  end\nend\n")
+        .run_ruby(
+            r##"a = Author.create!(name: "a")
+5.times { |i| Post.create!(title: "p#{i}", author_id: a.id) }
+a = Author.find(a.id)
+size = nil
+log = Db.capture_sql { size = a.post_count }
+raise "the count reads the rows: #{log.inspect}" unless log.length == 1 && log[0].include?("COUNT(")
+got = [size, a.beside, Page.new(a).two]
+raise "#{got.inspect}, Rails [5, [5, 2], 2]" unless got == [5, [5, 2], 2]
+copied = %w[author board].select { |model| File.read("app/models/#{model}.rb").include?("def beside") }
+raise "the concern's method is copied, whole, into #{copied.inspect}" unless copied.empty?
 "##,
         )
         .assert_passes();

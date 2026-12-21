@@ -10577,9 +10577,13 @@ fn redefined_reader_names(items: &[ModelBodyItem], out: &mut BTreeSet<Symbol>) {
     }
 }
 
-/// [`redefined_reader_names`] for one class-body call.
+/// [`redefined_reader_names`] for one class-body call, on the class itself: written bare or on `self`, its names as
+/// Symbols or Strings.
 pub(crate) fn redefined_by_call(call: &Expr, out: &mut BTreeSet<Symbol>) {
-    let ExprNode::Send { recv: None, method, args, .. } = &*call.node else { return };
+    let ExprNode::Send { recv, method, args, .. } = &*call.node else { return };
+    if recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
+        return;
+    }
     if matches!(
         method.as_str(),
         "alias_method" | "define_method" | "attr_reader" | "attr_accessor"
@@ -10588,9 +10592,11 @@ pub(crate) fn redefined_by_call(call: &Expr, out: &mut BTreeSet<Symbol>) {
         // redefine their first argument; `attr_*` every one.
         let take = if method.as_str().starts_with("attr_") { args.len() } else { 1 };
         for arg in args.iter().take(take) {
-            if let ExprNode::Lit { value: crate::expr::Literal::Sym { value } } = &*arg.node {
-                out.insert(value.clone());
-            }
+            match &*arg.node {
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => out.insert(value.clone()),
+                ExprNode::Lit { value: crate::expr::Literal::Str { value } } => out.insert(Symbol::from(value.as_str())),
+                _ => false,
+            };
         }
     }
 }

@@ -1875,15 +1875,6 @@ impl AssocRegistry {
             _ => AssocBuildTarget::Declined,
         }
     }
-    /// May a value of this type be an object that is no model: a class the registry has no table for, alone or as an
-    /// arm of a union?
-    fn may_be_no_model(&self, ty: &crate::ty::Ty) -> bool {
-        match ty {
-            crate::ty::Ty::Class { id, .. } => !self.is_model(id),
-            crate::ty::Ty::Union { variants } => variants.iter().any(|arm| self.may_be_no_model(arm)),
-            _ => false,
-        }
-    }
     /// Record in `has_many_reader_counts` the has_many readers the app writes itself, in a model, a subclass or a
     /// module either includes or prepends, under every model a record that answers with one may be read as. Written as
     /// a `def`, or by a class-body call (`define_method(:posts) { … }`).
@@ -6305,7 +6296,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             args.is_empty() && block.is_none() && matches!(method.as_str(), "size" | "empty?" | "any?");
                         let cardinality_owner = owner_model.as_ref().is_some_and(|m| {
                             !ctx.assocs.has_many_reader_counts.contains(&(m.clone(), aname.clone()))
-                        }) && !ir.ty.as_ref().is_some_and(|ty| ctx.assocs.may_be_no_model(ty));
+                        }) && !matches!(ir.ty.as_ref(), Some(crate::ty::Ty::Class { id, .. }) if !ctx.assocs.is_model(id));
                         let is_term = is_relation_terminal(method.as_str(), &args, block.as_ref())
                             && (!asks_cardinality || cardinality_owner);
                         // A registered class method takes the same
@@ -6369,6 +6360,15 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                     assign.ty = ir.ty.clone();
                                     (assign, bound)
                                 };
+                                // An owner no type says is a model is taken for one by its name alone (`author`), and may be
+                                // any object with such a reader: a `Board`, whose key would count another author's posts. It
+                                // is asked first, and answers from its own reader when it is not that model.
+                                let named = owner_model.as_ref().filter(|_| {
+                                    !matches!(&*ir.node, ExprNode::SelfRef) && ctx.assocs.owner_models(ir, aname).is_none()
+                                });
+                                let is_named =
+                                    named.map(|m| put(span, Some(first.clone()), Symbol::from("is_a?"), vec![const_expr(span, m)], None, true));
+                                let first = if is_named.is_some() { rest.clone() } else { first };
                                 let read = |m: String| put(span, Some(rest.clone()), Symbol::from(m), vec![], None, false);
                                 let read_first = |m: String| put(span, Some(first.clone()), Symbol::from(m), vec![], None, false);
                                 let either = |op, left, right| {
@@ -6388,8 +6388,13 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 } else {
                                     put(span, Some(seed), method, vec![], None, false)
                                 };
-                                *expr = syn(span, ExprNode::If { cond: in_hand, then_branch: from_hand, else_branch: asked });
-                                expr.ty = ty;
+                                *expr = syn(span, ExprNode::If { cond: in_hand, then_branch: from_hand.clone(), else_branch: asked });
+                                expr.ty = ty.clone();
+                                if let Some(is_named) = is_named {
+                                    let answer = expr.clone();
+                                    *expr = syn(span, ExprNode::If { cond: is_named, then_branch: answer, else_branch: from_hand });
+                                    expr.ty = ty;
+                                }
                                 return None;
                             }
                             // A collection terminal on a model that holds

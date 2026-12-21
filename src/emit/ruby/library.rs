@@ -2319,10 +2319,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // whose app declares no scope; campfire declares several, which is
     // why it never showed there).
     let mut wants_assoc_lookup = false;
+    let mut wants_cardinality = false;
     crate::lower::for_each_hook_body_ref(app, &mut |body| {
+        wants_cardinality = wants_cardinality || crate::lower::scope_chain::mentions_assoc_cardinality(body, &assocs);
         wants_assoc_lookup = wants_assoc_lookup
             || crate::lower::scope_chain::mentions_assoc_lookup(body, &assocs)
-            || crate::lower::scope_chain::mentions_assoc_cardinality(body, &assocs)
             || crate::lower::scope_chain::mentions_assoc_constructor(body, &assocs)
             || crate::lower::scope_chain::mentions_assoc_alias(body, &assocs);
     });
@@ -2335,7 +2336,10 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             _ => false,
         })
     });
-    if !crate::lower::scope_chain::any_scopes(&scopes)
+    // An app that asks this pass for nothing but a has_many's `size`, `empty?` and `any?` gets those three rewritten
+    // in its methods, and none of what the pass does to a body whole: no relation seeded from an ivar another method
+    // bound, no copy of a shared concern's methods.
+    let cardinality_alone = !crate::lower::scope_chain::any_scopes(&scopes)
         && assoc_class_methods.is_empty()
         && !wants_assoc_lookup
         // An app with no scopes at all can still declare an association
@@ -2344,8 +2348,8 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         && !wants_model_chain
         && !has_uniqueness_conditions
         && query_arguments.is_empty()
-        && app.relation_params.chained.is_empty()
-    {
+        && app.relation_params.chained.is_empty();
+    if cardinality_alone && !wants_cardinality {
         return;
     }
     drop(_span);
@@ -2435,7 +2439,9 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                     .flatten()
                     .filter(|owner| model_named.contains_key(owner))
             });
-        if let Some(model) = model_named.get(&lc.name).copied() {
+        if let Some(model) = model_named.get(&lc.name).copied()
+            && !cardinality_alone
+        {
             crate::lower::model_to_library::push_scope_methods(
                 &mut lc.methods,
                 model,
@@ -2572,7 +2578,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         // one that answers the same in the model (`load_time_stable`).
         let mut includer_copies: Vec<MethodDef> = Vec::new();
         let mut carried_conditionals: Vec<crate::dialect::ConditionalDefinitions> = Vec::new();
-        if is_model {
+        if is_model && !cardinality_alone {
             let chain = app
                 .models
                 .iter()
@@ -2789,7 +2795,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             if m.name.as_str().starts_with("__scope_") {
                 continue;
             }
-            let ivar_seeds = crate::lower::scope_chain::ivar_seeds_for(&m.body, &ivar_bindings);
+            let ivar_seeds = if cardinality_alone {
+                Vec::new()
+            } else {
+                crate::lower::scope_chain::ivar_seeds_for(&m.body, &ivar_bindings)
+            };
             let class_self = (m.receiver == MethodReceiver::Class)
                 .then(|| if is_model { Some(lc.name.clone()) } else { concern_owner.clone() })
                 .flatten();
@@ -2800,22 +2810,23 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 .then(|| if is_model { Some(lc.name.clone()) } else { concern_owner.clone() })
                 .flatten();
             let mentions = |e: &Expr| {
-                crate::lower::scope_chain::mentions_scope(e, &names)
-                    || crate::lower::scope_chain::mentions_model_chain_start(e, &models)
-                    || crate::lower::scope_chain::mentions_assoc_constructor(e, &assocs)
-                    || crate::lower::scope_chain::mentions_assoc_lookup(e, &assocs)
-                    || crate::lower::scope_chain::mentions_assoc_alias(e, &assocs)
-                    || crate::lower::scope_chain::mentions_assoc_extension(e, &assocs)
-                    || crate::lower::scope_chain::mentions_model_insert_all(e, &models)
-                    || crate::lower::scope_chain::mentions_relation_argument(e, &app.relation_params)
-                    || crate::lower::scope_chain::mentions_assoc_class_method(
-                        e,
-                        &assocs,
-                        &names,
-                        &assoc_class_methods,
-                    )
-                    || (class_self.is_some()
-                        && crate::lower::scope_chain::mentions_bare_chain_start(e))
+                !cardinality_alone
+                    && (crate::lower::scope_chain::mentions_scope(e, &names)
+                        || crate::lower::scope_chain::mentions_model_chain_start(e, &models)
+                        || crate::lower::scope_chain::mentions_assoc_constructor(e, &assocs)
+                        || crate::lower::scope_chain::mentions_assoc_lookup(e, &assocs)
+                        || crate::lower::scope_chain::mentions_assoc_alias(e, &assocs)
+                        || crate::lower::scope_chain::mentions_assoc_extension(e, &assocs)
+                        || crate::lower::scope_chain::mentions_model_insert_all(e, &models)
+                        || crate::lower::scope_chain::mentions_relation_argument(e, &app.relation_params)
+                        || crate::lower::scope_chain::mentions_assoc_class_method(
+                            e,
+                            &assocs,
+                            &names,
+                            &assoc_class_methods,
+                        )
+                        || (class_self.is_some()
+                            && crate::lower::scope_chain::mentions_bare_chain_start(e)))
             };
             if !ivar_seeds.is_empty() {
                 crate::lower::scope_chain::rewrite_call_site_seeded(
