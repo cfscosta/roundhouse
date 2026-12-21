@@ -890,6 +890,8 @@ mod stdlib_email_regexp;
 mod constant_arithmetic_bounds;
 #[path = "emit_and_run/validates_symbol_or_conditions.rs"]
 mod validates_symbol_or_conditions;
+#[path = "emit_and_run/private_helper_escape.rs"]
+mod private_helper_escape;
 #[path = "emit_and_run/stdlib_uri_make_regexp.rs"]
 mod stdlib_uri_make_regexp;
 #[path = "emit_and_run/kernel_uri.rs"]
