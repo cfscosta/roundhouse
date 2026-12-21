@@ -447,6 +447,12 @@ module ActiveRecord
       self[key]
     end
 
+    # Rails' `ActiveRecord::AttributeMethods#values_at(*methods)`: returns an
+    # Array of values read via each attribute/method name in order.
+    def values_at(*methods)
+      methods.flatten.map { |method| public_send(method) }
+    end
+
     # Rails' `ActiveRecord::Transactions#transaction` instance delegate
     # (`board.transaction { ... }` -> `Board.transaction { ... }`).
     def transaction(isolation: nil, requires_new: nil, joinable: true, &block)
@@ -951,7 +957,8 @@ if defined?(Rails::AppPath)
 end
 
 # CRuby query-cache helpers on `ActiveRecord::Base.connection`, delegating to
-# the per-request query cache in `Db` / `ActiveRecord::Base.uncached`.
+# the per-request query cache in `Db` / `ActiveRecord::Base.uncached`, plus
+# `select_one`.
 module ActiveRecord
   class Connection
     def clear_query_cache
@@ -965,6 +972,12 @@ module ActiveRecord
     def uncached(&block)
       return nil unless block_given?
       ActiveRecord::Base.uncached(&block)
+    end
+
+    # Rails' `ActiveRecord::ConnectionAdapters::DatabaseStatements#select_one`:
+    # returns the first row as a column-name Hash, or `nil` when no row matches.
+    def select_one(sql, _name = nil)
+      select_all(sql).to_a.first
     end
   end
 end
