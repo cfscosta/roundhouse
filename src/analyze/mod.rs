@@ -8482,7 +8482,7 @@ impl Analyzer {
             }
             ExprNode::Raise { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out),
             ExprNode::Return { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out),
-            ExprNode::Super { args } => {
+            ExprNode::Super { args, .. } => {
                 if let Some(args) = args {
                     for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, caller, out); }
                 }
