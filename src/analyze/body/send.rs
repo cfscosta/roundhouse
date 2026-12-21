@@ -784,6 +784,50 @@ impl<'a> BodyTyper<'a> {
                 }
             }
         }
+        // `form.fields_for :detail do |detail|`: Rails builds the nested builder, of the parent's class, for the record a
+        // nested-attributes association answers (each record of a collection), or for the object given after the name.
+        if method.as_str() == "fields_for"
+            && let Some(Ty::Class { id, args: model_args }) = recv_ty.map(super::narrowing::remove_nil).as_ref()
+            && let [model] = model_args.as_slice()
+            && let Some(name) = params.first()
+            && let Some(ExprNode::Lit { value: crate::expr::Literal::Sym { value: assoc } }) = args.first().map(|a| &*a.node)
+        {
+            let given = args.get(1).filter(|a| !matches!(&*a.node, ExprNode::Hash { .. }));
+            let record = match given {
+                Some(object) => object.ty.clone(),
+                None => Some(self.dispatch_on(Some(model), assoc, None, &[], true)),
+            };
+            // Rails' `nested_attributes_association?`: only then is a collection's builder each record's; otherwise the
+            // builder is the collection's own.
+            let writer = Symbol::from(format!("{}_attributes=", assoc.as_str()));
+            let nested = matches!(model, Ty::Class { id, .. } if {
+                let mut seen = crate::det::HashSet::default();
+                let mut queue = vec![id.clone()];
+                let mut found = false;
+                while let Some(cid) = queue.pop() {
+                    if !seen.insert(cid.clone()) { continue; }
+                    let Some(info) = self.classes().get(&cid) else { continue };
+                    if info.source_instance_methods.contains(&writer) || info.instance_methods.contains_key(&writer) {
+                        found = true;
+                        break;
+                    }
+                    queue.extend(info.parent.iter().cloned());
+                    queue.extend(info.includes.iter().cloned());
+                }
+                found
+            });
+            // Without nested attributes and no object given, Rails' nested builder holds nil.
+            let record = if nested || given.is_some() { record } else { None };
+            let child = record.map(|t| match super::narrowing::remove_nil(&t) {
+                Ty::Relation { of } if nested => Ty::Class { id: of.clone(), args: vec![].into() },
+                Ty::Array { elem } if nested => (*elem).clone(),
+                other => other,
+            });
+            if let Some(child @ Ty::Class { .. }) = child {
+                new_ctx.local_bindings.insert(name.clone(), Ty::Class { id: id.clone(), args: vec![child].into() });
+                return new_ctx;
+            }
+        }
         // `each_with_object(memo) { |elem, memo| … }` yields the seed object itself beside each element.
         if !class_object_receiver
             && matches!(method.as_str(), "each_with_object" | "with_object")
@@ -1510,6 +1554,7 @@ impl<'a> BodyTyper<'a> {
         if args.iter().any(|a| matches!(&*a.node, ExprNode::KeywordSplat { .. })) {
             return;
         }
+        let arg_count = args.len();
         let Some(last) = args.last_mut() else { return };
         let ExprNode::Hash { kwargs, .. } = &mut *last.node else { return };
         if !*kwargs {
@@ -1552,12 +1597,24 @@ impl<'a> BodyTyper<'a> {
         let Some(Ty::Fn(fn_ty)) = sig else { return };
         let FnTy { params, .. } = *fn_ty;
         let Some(last_param) = params.last() else { return };
+        // Only rewrite trailing kwargs `f(a, k: v)` into a positional Hash
+        // `f(a, { k: v })` when the callee has no keyword params and the
+        // trailing Hash actually lands on that last Hash parameter (not on an
+        // earlier optional parameter, e.g. `def f(a, b = nil, opts = {})`
+        // called as `f(x, b: 1)`).
+        let has_keyword_params = params
+            .iter()
+            .any(|p| matches!(p.kind, ParamKind::Keyword { .. } | ParamKind::KeywordRest));
         let last_kind_positional = matches!(
             last_param.kind,
             ParamKind::Required | ParamKind::Optional
         );
         let last_ty_is_hash = matches!(*last_param.ty, Ty::Hash { .. });
-        if last_kind_positional && last_ty_is_hash {
+        let lands_on_last = arg_count == params.len()
+            && params[..params.len() - 1]
+                .iter()
+                .all(|p| matches!(p.kind, ParamKind::Required | ParamKind::Optional));
+        if !has_keyword_params && last_kind_positional && last_ty_is_hash && lands_on_last {
             *kwargs = false;
         }
     }
@@ -4951,7 +5008,7 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         return ty;
     }
     match method.as_str() {
-        "bytesize" => Ty::Int,
+        "bytesize" | "sum" => Ty::Int,
         "chomp" | "chop" | "reverse" | "to_s"
         | "capitalize" | "swapcase" | "squeeze" | "dup" | "clone"
         | "tr" | "tr_s" | "delete" | "gsub" | "sub" | "lstrip" | "rstrip"
@@ -5061,7 +5118,8 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         "pluralize" | "singularize" | "camelize" | "camelcase"
         | "underscore" | "dasherize" | "titleize" | "titlecase"
         | "humanize" | "demodulize" | "deconstantize" | "classify"
-        | "foreign_key" | "parameterize" | "truncate" | "truncate_words" | "truncate_bytes"
+        | "foreign_key" | "upcase_first" | "downcase_first"
+        | "parameterize" | "truncate" | "truncate_words" | "truncate_bytes"
         | "squish" | "remove" | "indent" | "strip_heredoc"
         | "html_safe" | "to_query" | "to_param" => Ty::Str,
         "constantize" | "safe_constantize" => unknown(),

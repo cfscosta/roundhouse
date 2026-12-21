@@ -2940,7 +2940,7 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
             if !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
                 ensure_cache_guard(lc, &name);
             }
-            memoize_reader(lc, &name);
+            memoize_reader(lc, &name, true);
             invalidate_on_fk_write(lc, &name, &fk);
             if let Some(type_col) = &type_col {
                 invalidate_on_fk_write(lc, &name, type_col);
@@ -2948,6 +2948,23 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
             invalidate_on_assoc_write(lc, &name, &fk);
             if type_col.is_some() {
                 reset_on_reload(lc, &name);
+            }
+        }
+        // Also memoize direct `has_one` readers on persisted records (unsaved
+        // records already return `nil` before the query via `unsaved_owner_guard`).
+        // The `has_one` writer, `build_`/`create_`/`create_!`, `reload_<name>`,
+        // and `_adapter_reload` already update or clear `@<name>_loaded`.
+        let has_one_names: Vec<Symbol> = model
+            .associations()
+            .filter_map(|a| match a {
+                Association::HasOne { name, through: None, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        for name in has_one_names {
+            if !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
+                ensure_cache_guard(lc, &name);
+                memoize_reader(lc, &name, false);
             }
         }
     }
@@ -3006,7 +3023,7 @@ fn ensure_cache_guard(lc: &mut LibraryClass, name: &Symbol) {
 /// keeps this robust: the reader's second half differs per association
 /// (a `Db.prepare` for most, a preloaded read for others) and this pass
 /// does not need to know which.
-fn memoize_reader(lc: &mut LibraryClass, name: &Symbol) {
+fn memoize_reader(lc: &mut LibraryClass, name: &Symbol, cache_nil: bool) {
     let cache = Symbol::from(format!("{}_cache", name.as_str()));
     let loaded = Symbol::from(format!("{}_loaded", name.as_str()));
     let Some(m) = lc
@@ -3017,10 +3034,13 @@ fn memoize_reader(lc: &mut LibraryClass, name: &Symbol) {
         return;
     };
     let ExprNode::Seq { exprs } = &mut *m.body.node else { return };
-    // Exactly the synthesized shape: the loaded-guard, then one
-    // expression that produces the record. Anything else is a
-    // hand-written reader and is left alone.
-    if exprs.len() != 2 {
+    // Synthesized shape: the loaded-guard, optional unsaved-owner early-return
+    // guard (for `has_one`), then the query statements (either a single
+    // Relation expression or an Arel-lowered multi-statement `Db.prepare` /
+    // `begin ... ensure ... end` / `results.first`). Bail out if any statement
+    // after the prefix guards contains a `return` (which would indicate a
+    // hand-written reader or non-standard early exit).
+    if exprs.len() < 2 {
         return;
     }
     let guard_matches = matches!(&*exprs[0].node,
@@ -3028,18 +3048,53 @@ fn memoize_reader(lc: &mut LibraryClass, name: &Symbol) {
     if !guard_matches {
         return;
     }
-    let span = exprs[1].span;
-    let query = exprs[1].clone();
+    let prefix_len = if exprs.len() >= 3
+        && matches!(
+            &*exprs[1].node,
+            ExprNode::If { then_branch, .. } if matches!(&*then_branch.node, ExprNode::Return { .. })
+        ) {
+        2
+    } else {
+        1
+    };
+    fn contains_return(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Return { .. });
+        if !found {
+            e.node.for_each_child(&mut |c| {
+                if !found && contains_return(c) {
+                    found = true;
+                }
+            });
+        }
+        found
+    }
+    if exprs[prefix_len..].iter().any(contains_return) {
+        return;
+    }
+    let Some(query) = exprs.pop() else { return };
+    let span = query.span;
     let syn = |n| Expr::new(span, n);
-    *exprs = vec![
-        exprs[0].clone(),
-        syn(ExprNode::Assign { target: LValue::Ivar { name: cache.clone() }, value: query }),
-        syn(ExprNode::Assign {
-            target: LValue::Ivar { name: loaded },
-            value: syn(ExprNode::Lit { value: Literal::Bool { value: true } }),
-        }),
-        syn(ExprNode::Ivar { name: cache }),
-    ];
+    exprs.push(syn(ExprNode::Assign { target: LValue::Ivar { name: cache.clone() }, value: query }));
+    let mark_loaded = syn(ExprNode::Assign {
+        target: LValue::Ivar { name: loaded },
+        value: syn(ExprNode::Lit { value: Literal::Bool { value: true } }),
+    });
+    if cache_nil {
+        exprs.push(mark_loaded);
+    } else {
+        exprs.push(syn(ExprNode::If {
+            cond: syn(ExprNode::Send {
+                recv: Some(syn(ExprNode::Ivar { name: cache.clone() })),
+                method: Symbol::from("nil?"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            }),
+            then_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+            else_branch: mark_loaded,
+        }));
+    }
+    exprs.push(syn(ExprNode::Ivar { name: cache }));
 }
 
 /// `def <name>=(value)` gains `@<name>_loaded = false` as its first
@@ -6003,6 +6058,22 @@ enum HelperReturn {
 }
 
 /// A framework element for the stricter evidence: not `options_for_select`, which hands a String argument back as given.
+/// A String method on a String variable, or on such a call (`name.upcase.strip`), that a SafeBuffer would answer plain.
+/// Not every other method: ActiveSupport keeps a SafeBuffer safe through the rest (`[]`, `slice`, `prepend`, `+`, …),
+/// so only its `UNSAFE_STRING_METHODS` and `gsub` / `sub` count.
+fn plain_string_chain(e: &Expr) -> bool {
+    let ExprNode::Send { recv: Some(r), method, block: None, .. } = &*e.node else { return false };
+    matches!(e.ty, Some(crate::ty::Ty::Str))
+        && matches!(r.ty, Some(crate::ty::Ty::Str))
+        && matches!(
+            method.as_str(),
+            "capitalize" | "chomp" | "chop" | "delete" | "delete_prefix" | "delete_suffix" | "downcase" | "lstrip" | "next"
+                | "reverse" | "rstrip" | "scrub" | "squeeze" | "strip" | "succ" | "swapcase" | "tr" | "tr_s"
+                | "unicode_normalize" | "upcase" | "gsub" | "sub"
+        )
+        && (matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) || plain_string_chain(r))
+}
+
 fn is_strict_view_element(method: &str) -> bool {
     method != "options_for_select" && is_view_helper_element(method)
 }
@@ -6176,6 +6247,9 @@ fn plain_text_helpers(
             let is_plain = |e: &Expr| match &*e.node {
                 ExprNode::Lit { value: Literal::Str { .. } | Literal::Int { .. } | Literal::Float { .. } } => true,
                 ExprNode::StringInterp { .. } => true,
+                // A String method on a String variable (`name.upcase`): a SafeBuffer's answers it with a plain String too.
+                // Not the ones a SafeBuffer keeps safe through (`+`, `concat`, `<<`), nor `to_s` / `html_safe`.
+                ExprNode::Send { recv: Some(_), block: None, .. } => plain_string_chain(e),
                 ExprNode::Send { recv: None, method, .. } => methods.iter().any(|(md, other)| md == module && other.name == *method)
                     && read.get(&(module.clone(), method.as_str().to_string())) == Some(&HelperReturn::Plain),
                 _ => false,
@@ -6247,6 +6321,18 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
     // Not every app helper: one whose every return is plain text is a String Rails escapes.
     if !index.values().any(|cid| cid.0.as_str() == joined) {
         return false;
+    }
+    // Not looked up as `send` / `public_send` (an unknown name counts as safe), unless the module defines that method itself.
+    let own = |name: &Symbol| HELPER_METHODS.with(|h| h.borrow().get(&joined).is_some_and(|ms| ms.contains(name.as_str())));
+    let (mut method, mut args): (Symbol, &[Expr]) = (method.clone(), args.as_slice());
+    while matches!(method.as_str(), "send" | "__send__" | "public_send") && !own(&method) {
+        let Some((first, rest)) = args.split_first() else { break };
+        method = match &*first.node {
+            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.clone(),
+            ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Symbol::from(value.as_str()),
+            _ => return false,
+        };
+        args = rest;
     }
     match PLAIN_HELPERS.with(|p| p.borrow().get(&(joined.clone(), method.as_str().to_string())).cloned()) {
         None => true,
@@ -6388,8 +6474,8 @@ fn ground_helper_super(body: &mut Expr, name: &Symbol, params: &[crate::dialect:
     fn walk(e: &mut Expr, name: &Symbol, params: &[crate::dialect::Param], simple: bool) {
         e.node.for_each_child_mut(&mut |c| walk(c, name, params, simple));
         let args = match &*e.node {
-            ExprNode::Super { args: Some(args) } => args.clone(),
-            ExprNode::Super { args: None } if simple => params
+            ExprNode::Super { args: Some(args), .. } => args.clone(),
+            ExprNode::Super { args: None, .. } if simple => params
                 .iter()
                 .map(|p| Expr::new(e.span, ExprNode::Var { id: crate::ident::VarId(0), name: p.name.clone() }))
                 .collect(),
@@ -7013,12 +7099,12 @@ fn rewrite_helper_calls(
         }
         // Rails' `distance_of_time_in_words` takes seconds as readily as
         // Times — the authentication generator's reset mailer passes
-        // `(0, @user.password_reset_token_expires_in)`. The runtime keeps
-        // the two apart (one parameter type each; a Time-or-Integer slot
-        // is poly on spinel), so a call whose first time is an Integer
-        // goes to the seconds entry when the second is an Integer too or
-        // has no type here (a mailer view's `user` parameter reaches emit
-        // untyped). A Time in that second slot does not slip through:
+        // `(0, @user.password_reset_token_expires_in)`. The runtime's Time
+        // entry takes either, in a slot that is poly on spinel; its seconds
+        // entry takes Integers alone. So a call whose first time is an
+        // Integer goes to the seconds entry when the second is an Integer
+        // too or has no type here (a mailer view's `user` parameter reaches
+        // emit untyped). A Time in that second slot does not slip through:
         // spinel refuses `Time - Integer` there, and CRuby raises on it.
         let is_int = |e: &Expr| matches!(e.ty, Some(crate::ty::Ty::Int));
         let int_or_open = |e: &Expr| {
@@ -13529,7 +13615,8 @@ fn partition_deferred_constants(lc: &LibraryClass) -> (Vec<usize>, Vec<usize>, b
 /// level, `X` as `::X`. See `emit_library_class_decl_inner`.
 fn read_constants_from_top_level(expr: &mut Expr) {
     if let ExprNode::Const { path } = &mut *expr.node {
-        if path.first().is_some_and(|segment| !segment.as_str().is_empty()) {
+        // `apply_constant_rooting` marks the first segment itself (`::Note`): such a path is read from there already.
+        if path.first().is_some_and(|segment| !segment.as_str().is_empty() && !segment.as_str().starts_with("::")) {
             path.insert(0, Symbol::from(""));
         }
     }
@@ -15149,7 +15236,7 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
         // Not `initialize` alone: `update(attrs)` reads the same Symbol keys (Devise's `update_with_password(params)`).
         // Only the generated `update`: one the model writes takes its arguments as it reads them.
-        for init in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance && (m.name.as_str() == "initialize" || (m.name.as_str() == "update" && m.name_span.is_synthetic()))) {
+        for init in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance && (m.name.as_str() == "initialize" || (matches!(m.name.as_str(), "update" | "update!") && m.name_span.is_synthetic()))) {
         if init.params.first().is_none_or(|p| p.name.as_str() != "attrs") {
             continue;
         }
@@ -15808,7 +15895,10 @@ enum PreloadKind {
     /// owner's key is read from the column (`r[:<fk>]`), not from its
     /// reader, as Rails' `Preloader` reads `_read_attribute(foreign_key)`
     /// past a method the model defines under the column's name.
-    BelongsTo { fk: String, target: String, table: String, key_list: &'static str },
+    /// `default_scoped`: the target has a `default_scope`, so its rows load
+    /// through the Relation that applies it and a hidden one reads as nil,
+    /// as the lazy reader and Rails' preloader answer.
+    BelongsTo { fk: String, target: String, table: String, key_list: &'static str, default_scoped: bool },
     /// (fk column on the target, target class, `direct_select`: the
     /// target's table and key helper when the batch can write its SELECT)
     HasMany { fk: String, owner_key: String, target: String, direct: Option<String> },
@@ -15856,8 +15946,8 @@ enum PreloadKind {
     PlainText { attr: String, owner: String },
 }
 
-/// Would `assoc`'s raw-SQL batch (belongs_to, `through:`) load rows of a
-/// model whose `default_scope` the runtime Relation applies
+/// Would `assoc`'s joined `through:` batch load rows of a model whose
+/// `default_scope` the runtime Relation applies
 /// (`lower::default_scope`): its target, or its `through:` model?
 fn touches_default_scoped(model: &crate::dialect::Model, assoc: &crate::dialect::Association, app: &App) -> bool {
     use crate::dialect::Association;
@@ -15865,19 +15955,15 @@ fn touches_default_scoped(model: &crate::dialect::Model, assoc: &crate::dialect:
         app.models.iter().any(|m| &m.name == id && crate::lower::default_scope::default_scope(m).is_some())
     };
     let (target, through) = match assoc {
-        Association::BelongsTo { target, .. } => (target, None),
         Association::HasMany { target, through, .. } | Association::HasOne { target, through, .. } => {
             (target, through.as_ref())
         }
         _ => return false,
     };
-    // A direct has_many / has_one batch writes its own SELECT only when
-    // `Relation.new(<target>)` would add no condition, and loads through
-    // that Relation, which applies the scope itself, when a default scope
-    // applies (`batch_load`).
-    let Some(thr) = through else {
-        return matches!(assoc, Association::BelongsTo { .. }) && scoped(target);
-    };
+    // A direct batch loads through `Relation.new(<target>)`, which applies
+    // the scope itself, when a default scope applies: `batch_load` for
+    // has_many / has_one, `default_scoped` for belongs_to.
+    let Some(thr) = through else { return false };
     scoped(target) || {
         model.associations().any(|a| {
             a.name() == thr
@@ -15896,12 +15982,6 @@ fn direct_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialect::As
     if crate::lower::assoc_primary_key::unsupported_reason(model, &app.models, assoc).is_some() {
         return None;
     }
-    // A belongs_to batch is raw SQL; one that loads a default-scoped
-    // model keeps its lazy reader, whose Relation applies the scope,
-    // rather than load the rows it hides.
-    if touches_default_scoped(model, assoc, app) {
-        return None;
-    }
     let model_exists = |id: &ClassId| app.models.iter().any(|m| &m.name == id);
     match assoc {
         // A scoped one keeps its lazy reader, which finds through the
@@ -15911,6 +15991,13 @@ fn direct_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialect::As
         // may be an app model all the same.
         Association::BelongsTo { target, foreign_key, scope: None, polymorphic: false, .. } => {
             let target_model = app.models.iter().find(|m| &m.name == target)?;
+            // The batch loads and seats by `id`. One that finds by another
+            // column (`primary_key: :code`, or a target whose own key is not
+            // `id`) keeps its lazy reader.
+            let key = crate::lower::scope_chain::association_primary_key(&app.models, target, assoc.declared_primary_key());
+            if key.as_str() != "id" {
+                return None;
+            }
             // A uuid / string key is a quoted literal in `IN (...)`;
             // the integer helper would `to_i` it to its leading
             // digits and find nothing (cf. #310 for `Relation#ids`).
@@ -15920,6 +16007,7 @@ fn direct_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialect::As
                 target: target.0.as_str().to_string(),
                 table: table_literal(app, target),
                 key_list: if string_key { "escape_string_list" } else { "escape_int_list" },
+                default_scoped: crate::lower::default_scope::default_scope(target_model).is_some(),
             })
         }
         // This loader only applies the foreign-key predicate. A scope
@@ -16302,7 +16390,15 @@ fn preload_methods_source(model: &crate::dialect::Model, app: &App) -> String {
             // preloader skips a loaded association); the batch loads the
             // rest and answers both for the next level, in one Array typed
             // from `by_id.values` (Spinel can't add a separately built one).
-            PreloadKind::BelongsTo { fk, target, table, key_list } => {
+            PreloadKind::BelongsTo { fk, target, table, key_list, default_scoped } => {
+                let load = if *default_scoped {
+                    // Not what a `scoping { … }` around it narrows to: Rails' preloader reads no current scope.
+                    format!("ActiveRecord::Relation.new({target}).drop_inherited_scope!.where({{id: ids}}).to_a")
+                } else {
+                    format!(
+                        "{target}._hydrate_all(\"SELECT \" + {target}._columns_sql + \" FROM {table} WHERE {table}.id IN (\" + Db.{key_list}(ids) + \")\")"
+                    )
+                };
                 let _ = write!(
                     src,
                     r#"
@@ -16317,7 +16413,7 @@ def self._preload_batch_{name}(records)
   ids.uniq!
   by_id = {{}}
   if ids.length > 0
-    {target}._hydrate_all("SELECT " + {target}._columns_sql + " FROM {table} WHERE {table}.id IN (" + Db.{key_list}(ids) + ")").each do |rec|
+    {load}.each do |rec|
       by_id[rec.id] = rec
     end
   end
@@ -16773,6 +16869,8 @@ end
             // The target's own table, bare: the batch's `table` is spelled
             // for the string literal its SELECT is written in
             // (`table_literal`), and this JOIN is written through `{:?}`.
+            // A default-scoped target's ON clause would need its scope.
+            PreloadKind::BelongsTo { default_scoped: true, .. } => continue,
             PreloadKind::BelongsTo { fk, target, .. } => {
                 let Some(t) = app.models.iter().find(|m| m.name.0.as_str() == target) else { continue };
                 (t.table.0.as_str().to_string(), format!("{{t}}.id = {own}.{fk}"))
@@ -16786,11 +16884,14 @@ end
         let aliased = format!("LEFT OUTER JOIN {table} {name} ON {}", on.replace("{t}", name));
         let plain = format!("LEFT OUTER JOIN {table} ON {}", on.replace("{t}", &table));
         let names = |q: &str| format!("conditions.include?(\"\\\"{q}\\\".\")");
+        let ref_marker = |q: &str| format!("conditions.include?(\"\\\"__ref_{q}\\\".\")");
         let _ = write!(
             joins,
-            "  when \"{name}\"\n    return nil if joined.include?(\"JOIN {table} \")\n    return {aliased:?} if {}\n    return {plain:?} if {}\n",
+            "  when \"{name}\"\n    return nil if joined.include?(\"JOIN {table} \") || joined.include?(\"JOIN \\\"{table}\\\" \")\n    return {aliased:?} if {}\n    return {plain:?} if {} || {} || {}\n",
             names(name),
-            names(&table)
+            names(&table),
+            ref_marker(name),
+            ref_marker(&table)
         );
     }
     if !joins.is_empty() {
@@ -17195,7 +17296,7 @@ fn load_time_stable(conditional: &crate::dialect::ConditionalDefinitions) -> boo
 /// Whether every `super` in `expr` passes its arguments (`super(x)`), not
 /// the current method's (`super`).
 fn supers_all_explicit(expr: &Expr) -> bool {
-    if matches!(&*expr.node, ExprNode::Super { args: None }) {
+    if matches!(&*expr.node, ExprNode::Super { args: None, .. }) {
         return false;
     }
     let mut all = true;
@@ -17205,7 +17306,7 @@ fn supers_all_explicit(expr: &Expr) -> bool {
 
 /// Each `super(args)` in `expr` becomes `private(args)` on self.
 fn replace_supers(expr: &mut Expr, private: &Symbol) {
-    if let ExprNode::Super { args: Some(args) } = &*expr.node {
+    if let ExprNode::Super { args: Some(args), .. } = &*expr.node {
         let args = args.clone();
         *expr.node = ExprNode::Send { recv: None, method: private.clone(), args, block: None, parenthesized: true };
     }
@@ -17237,8 +17338,8 @@ fn contains_yield_or_block(expr: &Expr) -> bool {
 /// when it calls none.
 fn super_given(expr: &Expr, given: usize) -> Option<usize> {
     let own = match &*expr.node {
-        ExprNode::Super { args: None } => Some(given),
-        ExprNode::Super { args: Some(args) } => Some(if args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
+        ExprNode::Super { args: None, .. } => Some(given),
+        ExprNode::Super { args: Some(args), .. } => Some(if args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
             0
         } else {
             args.iter().filter(|a| !matches!(&*a.node, ExprNode::Hash { .. } | ExprNode::KeywordSplat { .. })).count()

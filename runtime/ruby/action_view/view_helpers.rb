@@ -1914,6 +1914,51 @@ module ActionView
       end
     end
 
+    # Runtime-resolved `<input ... />` for `form.text_field :x, **opts` (and
+    # sibling single-field inputs whose options hash is computed at render time).
+    def self.form_input_tag(ty, name, id, value_attr, opts)
+      given = opts.to_h
+      if given.key?(:type) && attr_falsy?(given[:type])
+        given.delete(:type)
+      end
+      attrs = render_attrs(given)
+      # Not `nil?` on the Hash's value: the strict targets type it as a JSON value, and nil's `to_s` is empty anyway.
+      maxlength = given.key?(:maxlength) ? given[:maxlength].to_s : ""
+      if !given.key?(:size) && !maxlength.empty?
+        attrs = attrs + %( size="#{html_escape(maxlength)}")
+      end
+      attrs = attrs + %( type="#{html_escape(ty)}") unless given.key?(:type)
+      attrs = attrs + value_attr unless given.key?(:value)
+      attrs = attrs + %( name="#{html_escape(name)}") unless given.key?(:name) || name.empty?
+      attrs = attrs + %( id="#{html_escape(id)}") unless given.key?(:id) || id.empty?
+      "<input#{attrs} />"
+    end
+
+    # Runtime-resolved `<textarea ...>...</textarea>` for `form.text_area :x, **opts`.
+    def self.form_text_area_tag(name, id, escaped_body, opts)
+      given = opts.to_h
+      body = escaped_body
+      # Not `delete` as a branch's last statement: the strict targets read that as the branch's value, with no else.
+      if given.key?(:value)
+        value = given[:value].to_s
+        given.delete(:value)
+        body = html_escape(value)
+      end
+      if given.key?(:size)
+        size = given[:size].to_s
+        given.delete(:size)
+        if !size.empty?
+          parts = size.split("x")
+          given[:cols] = parts[0] unless given.key?(:cols)
+          given[:rows] = parts[1] if parts.length > 1 && !given.key?(:rows)
+        end
+      end
+      attrs = render_attrs(given)
+      attrs = attrs + %( name="#{html_escape(name)}") unless given.key?(:name) || name.empty?
+      attrs = attrs + %( id="#{html_escape(id)}") unless given.key?(:id) || id.empty?
+      "<textarea#{attrs}>\n#{body}</textarea>"
+    end
+
     # ` value="…"` for a `form.color_field` with no `value:` (Rails
     # 8.1.4's `ColorField#render`): the record's value through
     # `validate_color_string`, so nil, or a value with no color, is
@@ -1973,7 +2018,7 @@ module ActionView
     # given (-1 when not), as Rails' `default_datetime` fills what `default:` leaves out.
     # `hidden_attrs` is the html options' `disabled`, which Rails' hidden
     # date fields carry too.
-    def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs)
+    def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs, separator)
       s = value
       if s.length == 8 && s[2, 1] == ":"
         s = "2000-01-01 " + s
@@ -1995,7 +2040,7 @@ module ActionView
       out = out + %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
       out = out + %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
       out = out + time_select_options(name, id, 4, h, 24, attrs)
-      out = out + " : "
+      out = out + separator
       out = out + time_select_options(name, id, 5, m, 60, attrs)
       out
     end

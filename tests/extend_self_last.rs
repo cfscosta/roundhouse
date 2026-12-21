@@ -171,3 +171,183 @@ end
         .run_test("test/models/keeper_test.rb")
         .assert_passes();
 }
+
+/// An `attr_*` after a `def` of the same name replaces it, as Ruby's `attr_reader` does: on the module through
+/// `extend self` and on an includer alike.
+#[test]
+fn an_accessor_after_a_def_of_its_name_replaces_it() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/labeled.rb",
+            "module Labeled\n  def title\n    \"def\"\n  end\n  attr_reader :title\n\n  def tag=(value)\n    @tag = \"def\"\n  end\n  attr_writer :tag\n\n  def tag\n    @tag\n  end\n\n  extend self\nend\n",
+        )
+        .write("app/models/badge.rb", "class Badge\n  include Labeled\nend\n")
+        .write(
+            "test/models/labeled_test.rb",
+            r##"require "test_helper"
+
+class LabeledTest < ActiveSupport::TestCase
+  test "the accessor written after the def is the one that answers" do
+    assert_nil Labeled.title
+    assert_nil Badge.new.title
+    Labeled.tag = "set"
+    assert_equal "set", Labeled.tag
+    badge = Badge.new
+    badge.tag = "set"
+    assert_equal "set", badge.tag
+  end
+end
+"##,
+        )
+        .run_test("test/models/labeled_test.rb")
+        .assert_passes();
+}
+
+/// An alias below `extend self` replaces a def of its name that also stands below the line, on the module as on an
+/// includer: the def above the line that calls the name runs the alias.
+#[test]
+fn an_alias_below_the_line_replaces_a_def_below_it() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/picker.rb",
+            "module Picker\n  def result\n    target\n  end\n\n  def source\n    1\n  end\n\n  extend self\n\n  def target\n    2\n  end\n  alias target source\nend\n",
+        )
+        .write(
+            "test/models/picker_test.rb",
+            r##"require "test_helper"
+
+class PickerTest < ActiveSupport::TestCase
+  test "the alias written last answers" do
+    assert_equal 1, Picker.target
+    assert_equal 1, Picker.result
+  end
+end
+"##,
+        )
+        .run_test("test/models/picker_test.rb")
+        .assert_passes();
+}
+
+/// A repeated def stays as duplicate evidence, so the reader replaces the last one: the def after it, and an alias of
+/// it, answer that def's body, not a stale earlier one.
+#[test]
+fn an_accessor_between_repeated_defs_leaves_the_last_def_to_an_alias() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/counter.rb",
+            "module Counter\n  def x\n    1\n  end\n\n  def x\n    2\n  end\n  attr_reader :x\n\n  def x\n    3\n  end\n  alias y x\n\n  extend self\nend\n",
+        )
+        .write(
+            "test/models/counter_test.rb",
+            r##"require "test_helper"
+
+class CounterTest < ActiveSupport::TestCase
+  test "the alias copies the def written last" do
+    assert_equal 3, Counter.x
+    assert_equal 3, Counter.y
+  end
+end
+"##,
+        )
+        .run_test("test/models/counter_test.rb")
+        .assert_passes();
+}
+
+/// `module_function :value` copies the def to the module when it runs, so a reader written after it replaces only the
+/// instance method.
+#[test]
+fn a_reader_after_module_function_leaves_the_module_its_def() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/seven.rb",
+            "module Seven\n  def value\n    7\n  end\n  module_function :value\n  attr_reader :value\nend\n",
+        )
+        .write("app/models/holder.rb", "class Holder\n  include Seven\n\n  def initialize\n    @value = 8\n  end\nend\n")
+        .write(
+            "test/models/seven_test.rb",
+            r##"require "test_helper"
+
+class SevenTest < ActiveSupport::TestCase
+  test "the module keeps the def, the includer reads" do
+    assert_equal 7, Seven.value
+    assert_equal 8, Holder.new.value
+  end
+end
+"##,
+        )
+        .run_test("test/models/seven_test.rb")
+        .assert_passes();
+}
+
+/// A body that sets an ivar is emitted in source order, so a constant between a def and a reader of its name still
+/// calls the def: the reader is added after it rather than over it.
+#[test]
+fn a_constant_between_a_def_and_its_reader_calls_the_def() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/seeded.rb",
+            "module Seeded\n  @seed = 0\n\n  def x\n    7\n  end\n\n  extend self\n\n  BEFORE = x\n  attr_reader :x\nend\n",
+        )
+        .write(
+            "test/models/seeded_test.rb",
+            r##"require "test_helper"
+
+class SeededTest < ActiveSupport::TestCase
+  test "the constant saw the def, the module answers the reader" do
+    assert_equal 7, Seeded::BEFORE
+    assert_nil Seeded.x
+  end
+end
+"##,
+        )
+        .run_test("test/models/seeded_test.rb")
+        .assert_passes();
+}
+
+/// An alias below the line copies over a def below it only from where it stands: a constant between the two still
+/// calls the def.
+#[test]
+fn a_constant_between_a_promoted_def_and_its_alias_calls_the_def() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/aimer.rb",
+            "module Aimer\n  @seed = 0\n\n  def source\n    1\n  end\n\n  extend self\n\n  def target\n    2\n  end\n\n  BEFORE = target\n  alias target source\nend\n",
+        )
+        .write(
+            "test/models/aimer_test.rb",
+            r##"require "test_helper"
+
+class AimerTest < ActiveSupport::TestCase
+  test "the constant saw the def, the module answers the alias" do
+    assert_equal 2, Aimer::BEFORE
+    assert_equal 1, Aimer.target
+  end
+end
+"##,
+        )
+        .run_test("test/models/aimer_test.rb")
+        .assert_passes();
+}
+
+/// A reader written after a def below the line answers on the module as well.
+#[test]
+fn a_reader_after_a_promoted_def_answers_on_the_module() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/reread.rb",
+            "module Reread\n  @seed = 0\n\n  extend self\n\n  def x\n    2\n  end\n  attr_reader :x\nend\n",
+        )
+        .write(
+            "test/models/reread_test.rb",
+            r##"require "test_helper"
+
+class RereadTest < ActiveSupport::TestCase
+  test "the reader written last answers" do
+    assert_nil Reread.x
+  end
+end
+"##,
+        )
+        .run_test("test/models/reread_test.rb")
+        .assert_passes();
+}

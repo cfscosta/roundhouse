@@ -457,6 +457,7 @@ pub(super) fn push_schema_methods(
     runtime_relation: super::RuntimeRelation,
     source: crate::schema::generated::GeneratedExpressionDialect,
     keeps_defaults: bool,
+    cruby_unset_defaults: bool,
 ) {
     let owner = &model.name;
 
@@ -484,10 +485,24 @@ pub(super) fn push_schema_methods(
     // format intrinsic; hydration writes stored text via `<col>_raw=`
     // directly. Date seams are native-Ruby-only for now.
     // `normalizes` — the class method the column writers below call.
+    // JSON / serialized columns carry arbitrary Ruby values (Array/Hash/etc.)
+    // rather than plain Strings, so pass `Ty::Untyped` so `normalizes` does not
+    // cast them with `.to_s` before running the lambda.
     crate::lower::normalizes::push_normalize_methods(
         methods,
         model,
-        &table.columns.iter().map(|c| (c.name.clone(), super::ty_of_column_slot(c))).collect(),
+        &table
+            .columns
+            .iter()
+            .map(|c| {
+                let ty = if ColumnSlot::classify(c, model).is_json() {
+                    Ty::Untyped
+                } else {
+                    super::ty_of_column_slot(c)
+                };
+                (c.name.clone(), ty)
+            })
+            .collect(),
         runtime_relation == super::RuntimeRelation::Present,
         &|attr, value, stored| {
             let col = table.columns.iter().find(|c| &c.name == attr)?;
@@ -506,7 +521,7 @@ pub(super) fn push_schema_methods(
         // name renames this one to `_read_<col>_raw` in `push_user_methods`,
         // which is what `super` in that def calls. Skipping it here leaves
         // that call with no method.
-        methods.push(synth_attr_reader(owner, col, model));
+        methods.push(synth_attr_reader(owner, col, model, cruby_unset_defaults));
         if model.enums.contains_key(&col.name) {
             methods.push(synth_enum_storage_writer(owner, col));
         }
@@ -885,7 +900,7 @@ pub(super) fn push_schema_methods(
         let name = Symbol::from("name");
         let mut body = if runtime_relation == super::RuntimeRelation::Present {
             with_ty(
-                Expr::new(Span::synthetic(), ExprNode::Super { args: Some(vec![with_ty(var_ref(name.clone()), Ty::Str)]) }),
+                Expr::new(Span::synthetic(), ExprNode::Super { args: Some(vec![with_ty(var_ref(name.clone()), Ty::Str)]), block: None }),
                 Ty::Str,
             )
         } else {
@@ -1066,7 +1081,7 @@ pub(super) fn push_schema_methods(
     // lobsters emits.)
 
     // def initialize(attrs = {}); super(); per-column self.col = attrs[:col] [|| 0 for id]; end
-    methods.push(synth_initialize(owner, table, model, &inherited_belongs_to(model, models, table), through_joins, runtime_relation, skips_defaults));
+    methods.push(synth_initialize(owner, table, model, &inherited_belongs_to(model, models, table), through_joins, runtime_relation, skips_defaults, cruby_unset_defaults));
 
     // def id; @identifier; end / def id=(value); @identifier = value; end
     // — when the key column is not called `id` and the table has no
@@ -1091,6 +1106,9 @@ pub(super) fn push_schema_methods(
 
     // def attributes; { col: @col, ... } excluding id; end
     methods.push(synth_attributes(owner, table, model, runtime_relation));
+    if let Some(snap) = synth_attributes_snapshot(owner, table, model, runtime_relation) {
+        methods.push(snap);
+    }
     if let Some(settle) = synth_settle_held_columns(owner, table, model) {
         methods.push(settle);
     }
@@ -1103,7 +1121,7 @@ pub(super) fn push_schema_methods(
     }
 
     // def []=(name, value); case name; when :col then @col = value; ...; end; end
-    methods.push(synth_index_write(owner, table, model, runtime_relation));
+    methods.push(synth_index_write(owner, table, model, runtime_relation, cruby_unset_defaults));
     if runtime_relation == super::RuntimeRelation::Present {
         methods.push(synth_mass_attribute_writer(model, table));
     }
@@ -1130,7 +1148,7 @@ pub(super) fn push_schema_methods(
     // there (`rewrite_update_to_typed_variant`), and `update` stays
     // Rails-shaped for everyone else.
     for bang in [false, true] {
-        methods.push(synth_update_hash(owner, model, table, bang, runtime_relation));
+        methods.push(synth_update_hash(owner, model, table, bang, runtime_relation, cruby_unset_defaults));
     }
 
     // def fill_timestamps(creating); now = ActiveSupport.db_now; @updated_at = now; @created_at = now if creating; end
@@ -1822,7 +1840,7 @@ fn and_bool(left: Expr, right: Expr) -> Expr {
     )
 }
 
-fn synth_attr_reader(owner: &ClassId, col: &Column, model: &Model) -> MethodDef {
+fn synth_attr_reader(owner: &ClassId, col: &Column, model: &Model, cruby_unset_defaults: bool) -> MethodDef {
     // Temporal columns store ISO-8601 TEXT (`ty_of_column` → Str) but
     // read back as Date or Time. This shared lowering selects the
     // native seam; the target boundary rejects unsupported Date seams
@@ -1833,24 +1851,32 @@ fn synth_attr_reader(owner: &ClassId, col: &Column, model: &Model) -> MethodDef 
         // Temporal and JSON: the slot's read coercion, not the storage ivar.
         (body, ret_ty)
     } else if col.unset_until_assigned {
-        // Held nilable for its presence check, read as the column's own
-        // type: an unassigned value reads 0, where Rails reads nil.
-        let col_ty = super::ty_of_column(&col.col_type);
-        let zero = match col_ty {
-            Ty::Float => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Float { value: 0.0 } }),
-            _ => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 0 } }),
-        };
-        let slot = with_ty(Expr::new(Span::synthetic(), ExprNode::Ivar { name: col_storage_name(col) }), super::ty_of_column_slot(col));
-        (
-            with_ty(
-                Expr::new(
-                    Span::synthetic(),
-                    ExprNode::BoolOp { op: BoolOpKind::Or, surface: BoolOpSurface::default(), left: slot, right: with_ty(zero, col_ty.clone()) },
+        // Held nilable for its presence check. On CRuby, return the nilable
+        // storage ivar directly so `self.position ||= next_position` in
+        // `before_validation` callbacks sees `nil` (matching Rails). On strict
+        // targets / Spinel, an unassigned value reads `0` to match the
+        // non-nilable slot type.
+        let slot_ty = super::ty_of_column_slot(col);
+        let slot = with_ty(Expr::new(Span::synthetic(), ExprNode::Ivar { name: col_storage_name(col) }), slot_ty.clone());
+        if cruby_unset_defaults {
+            (slot, slot_ty)
+        } else {
+            let col_ty = super::ty_of_column(&col.col_type);
+            let zero = match col_ty {
+                Ty::Float => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Float { value: 0.0 } }),
+                _ => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 0 } }),
+            };
+            (
+                with_ty(
+                    Expr::new(
+                        Span::synthetic(),
+                        ExprNode::BoolOp { op: BoolOpKind::Or, surface: BoolOpSurface::default(), left: slot, right: with_ty(zero, col_ty.clone()) },
+                    ),
+                    col_ty.clone(),
                 ),
-                col_ty.clone(),
-            ),
-            col_ty,
-        )
+                col_ty,
+            )
+        }
     } else {
         // The slot type, not the bare column type: a nullable column
         // reads back nil until something sets it.
@@ -2158,8 +2184,9 @@ fn synth_attr_writer(owner: &ClassId, col: &Column, model: &Model, raw_inputs: b
     let rhs = if let Some(assigned) = json_assignment {
         crate::lower::normalizes::normalized_write(model, &col.name, assigned.clone())
             .unwrap_or(assigned)
-    } else if let Some(dumped) = slot.json_dump(value.clone()) {
-        dumped
+    } else if slot.is_json() {
+        let value = crate::lower::normalizes::normalized_write(model, &col.name, value.clone()).unwrap_or(value);
+        slot.json_dump(value.clone()).unwrap_or(value)
     } else {
         let normalized = crate::lower::normalizes::normalized_write(model, &col.name, value.clone());
         match normalized.as_ref().filter(|_| raw_inputs).and_then(|call| normalized_enum_store(model, col, call.clone())) {
@@ -3536,6 +3563,7 @@ fn synth_initialize(
     through_joins: &super::associations::ThroughJoins,
     runtime_relation: super::RuntimeRelation,
     skips_defaults: bool,
+    cruby_unset_defaults: bool,
 ) -> MethodDef {
     let attrs = Symbol::from("attrs");
 
@@ -3544,7 +3572,7 @@ fn synth_initialize(
     // Do not forward explicit attrs to a parent's possibly different enum mapping.
     stmts.push(Expr::new(
         Span::synthetic(),
-        ExprNode::Super { args: Some(Vec::new()) },
+        ExprNode::Super { args: Some(Vec::new()), block: None },
     ));
 
     // The defaults of the columns a hydration factory writes again
@@ -3645,7 +3673,20 @@ fn synth_initialize(
             },
         };
         let has_default = schema_default.is_some();
-        let nullable = matches!(super::ty_of_column_slot(col), Ty::Union { .. })
+        // On CRuby, a NOT NULL column with no declared DB/attribute/scope
+        // default starts as `nil` (just like Rails' `Model.new`), so
+        // `before_validation` callbacks using `self.col ||= ...` run
+        // instead of seeing a synthetic `0` or `""`.
+        let cruby_unset_no_default = cruby_unset_defaults
+            && schema_default.is_none()
+            && !col.primary_key
+            && !col.array_stored
+            && !column.is_json()
+            && !column.is_coded()
+            && !column.is_temporal()
+            && !column.is_encrypted()
+            && !model.enums.contains_key(&col.name);
+        let nullable = (matches!(super::ty_of_column_slot(col), Ty::Union { .. }) || cruby_unset_no_default)
             && (schema_default.is_none() || matches!(scoped, Some(crate::expr::Literal::Nil)));
         let default = schema_default.clone().unwrap_or_else(|| default_literal_for_ty(&col_ty));
         // Defaults are stored database values, not assignments through
@@ -3913,9 +3954,14 @@ fn synth_initialize(
                 // key nil until saved: a poly `attrs[:id]` left uncast
                 // widens the key's slot (see the pinned branch below).
                 if matches!(col_ty, Ty::Str) || col.nil_until_saved {
+                    let cast_ty = if cruby_unset_no_default {
+                        Ty::Union { variants: vec![super::ty_of_column_slot(col), Ty::Nil].into() }
+                    } else {
+                        super::ty_of_column_slot(col)
+                    };
                     Expr::new(
                         Span::synthetic(),
-                        ExprNode::Cast { value: lookup, target_ty: super::ty_of_column_slot(col) },
+                        ExprNode::Cast { value: lookup, target_ty: cast_ty },
                     )
                 } else {
                     lookup
@@ -4598,6 +4644,150 @@ fn synth_attributes(owner: &ClassId, table: &Table, model: &Model, runtime_relat
             mutates_self: false,
             block_param: None,
     }
+}
+
+/// On Ruby-family models with `encrypts`, override `_attributes_snapshot` so
+/// Dirty baseline capture during hydration rescues `ActiveRecord::Encryption::Errors::Base`
+/// and falls back to the stored ciphertext instead of crashing SQL loading before
+/// the caller ever reads the encrypted attribute.
+fn synth_attributes_snapshot(
+    owner: &ClassId,
+    table: &Table,
+    model: &Model,
+    runtime_relation: super::RuntimeRelation,
+) -> Option<MethodDef> {
+    if runtime_relation != super::RuntimeRelation::Present {
+        return None;
+    }
+    let encrypted = crate::lower::encrypts::encrypted_columns(model);
+    if encrypted.is_empty() {
+        return None;
+    }
+    let enc_error = Expr::new(
+        Span::synthetic(),
+        ExprNode::Const {
+            path: vec![
+                Symbol::from("ActiveRecord"),
+                Symbol::from("Encryption"),
+                Symbol::from("Errors"),
+                Symbol::from("Base"),
+            ],
+        },
+    );
+    let dup_if_array = |value: Expr| -> Expr {
+        // Match `ActiveRecord::Base#_attributes_snapshot`: dup every Array value
+        // (schema arrays, JSON/serialized columns, and attribute API values) so
+        // in-place array mutations still register as dirty changes.
+        let v_sym = Symbol::from("__rh_snap_v");
+        let v_read = Expr::new(
+            Span::synthetic(),
+            ExprNode::Var { id: crate::ident::VarId(0), name: v_sym.clone() },
+        );
+        let is_arr = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(v_read.clone()),
+                method: Symbol::from("is_a?"),
+                args: vec![Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Const { path: vec![Symbol::from("Array")] },
+                )],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let duped = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(v_read.clone()),
+                method: Symbol::from("dup"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Let {
+                id: crate::ident::VarId(0),
+                name: v_sym,
+                value,
+                body: Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If { cond: is_arr, then_branch: duped, else_branch: v_read },
+                ),
+            },
+        )
+    };
+    let entries: Vec<(Expr, Expr)> = table
+        .columns
+        .iter()
+        .map(|c| {
+            let col_ty = super::ty_of_column_slot(c);
+            let raw = col_ivar(c, col_ty.clone());
+            let mut value = enum_label_read(model, c).unwrap_or_else(|| {
+                let slot = ColumnSlot::classify(c, model);
+                slot.attributes_read().unwrap_or_else(|| raw.clone())
+            });
+            if encrypted.contains(&c.name) {
+                value = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::BeginRescue {
+                        body: value,
+                        rescues: vec![crate::expr::RescueClause {
+                            classes: vec![enc_error.clone()],
+                            binding: None,
+                            body: raw,
+                        }],
+                        else_branch: None,
+                        ensure: None,
+                        implicit: false,
+                    },
+                );
+            }
+            (super::lit_str(c.name.as_str().to_string()), dup_if_array(value))
+        })
+        .chain(
+            attribute_api_reads(model, table, runtime_relation, true)
+                .into_iter()
+                .map(|(k, v)| (k, dup_if_array(v))),
+        )
+        .collect();
+
+    let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) };
+    let hash = with_ty(
+        Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: false }),
+        hash_ty.clone(),
+    );
+    let body = if settled_columns(table, model).is_empty() {
+        hash
+    } else {
+        let settle = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: None, method: Symbol::from("_settle_held_columns"), args: Vec::new(), block: None, parenthesized: false },
+            ),
+            Ty::Nil,
+        );
+        with_ty(seq(vec![settle, hash]), hash_ty.clone())
+    };
+    Some(MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("_attributes_snapshot"),
+        receiver: MethodReceiver::Instance,
+        params: Vec::new(),
+        body,
+        signature: Some(fn_sig(vec![], hash_ty)),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    })
 }
 
 fn settled_columns(table: &Table, model: &Model) -> Vec<Expr> {
@@ -5700,7 +5890,7 @@ fn enum_int_call_as(model: &Model, col: &Column, text: Expr, nullable: bool) -> 
     ))
 }
 
-fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_relation: super::RuntimeRelation) -> MethodDef {
+fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_relation: super::RuntimeRelation, cruby_unset_defaults: bool) -> MethodDef {
     let name = Symbol::from("name");
     let value = Symbol::from("value");
 
@@ -5729,14 +5919,19 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
             .or_else(|| slot.json_dump(var_ref(value.clone())))
             .or_else(|| slot.encrypt_value(var_ref(value.clone())))
             .unwrap_or_else(|| {
-                    Expr::new(
-                        Span::synthetic(),
-                        ExprNode::Cast {
-                            value: var_ref(value.clone()),
-                            target_ty: col_ty,
-                        },
-                    )
-                });
+                let target_ty = if cruby_unset_defaults && !matches!(col_ty, Ty::Union { .. }) {
+                    Ty::Union { variants: vec![col_ty, Ty::Nil].into() }
+                } else {
+                    col_ty
+                };
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Cast {
+                        value: var_ref(value.clone()),
+                        target_ty,
+                    },
+                )
+            });
             // A temporal column is written through its raw setter, as the
             // attrs-hash `update` writes it, with the value normalized to
             // storage text. Assigning the ivar directly left the parse memo
@@ -6843,6 +7038,7 @@ fn synth_update_hash(
     table: &Table,
     bang: bool,
     runtime_relation: super::RuntimeRelation,
+    cruby_unset_defaults: bool,
 ) -> MethodDef {
     let attrs = Symbol::from("attrs");
 
@@ -6916,9 +7112,14 @@ fn synth_update_hash(
         .or_else(|| enum_writer_input(model, col, lookup(&col.name), runtime_relation))
         .or_else(|| column.is_json().then(|| lookup(&col.name)))
         .unwrap_or_else(|| {
+            let target_ty = if cruby_unset_defaults && !matches!(slot_ty, Ty::Union { .. }) {
+                Ty::Union { variants: vec![slot_ty.clone(), Ty::Nil].into() }
+            } else {
+                slot_ty.clone()
+            };
             Expr::new(
                 Span::synthetic(),
-                ExprNode::Cast { value: lookup(&col.name), target_ty: slot_ty.clone() },
+                ExprNode::Cast { value: lookup(&col.name), target_ty },
             )
         });
         let raw_assign = Expr::new(

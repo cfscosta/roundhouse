@@ -120,8 +120,9 @@ pub(super) fn try_recv_typed_method(
                     } else {
                         super::super::emit_send_recv(r)
                     };
+                    // `.clone()`: a block parameter of `iter()`/`iter_mut()` is a reference, which `as` cannot cast.
                     return Some(format!(
-                        "{recv_s}[({}) as usize]{}",
+                        "{recv_s}[({}).clone() as usize]{}",
                         emit_expr(&args[0]),
                         suffix
                     ));
