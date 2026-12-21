@@ -288,6 +288,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
                     conditional_definitions: Vec::new(),
                     unknown_calls: Vec::new(),
                     class_ivar_initializers: Vec::new(),
+                    unopened_name_segments: Default::default(),
                 }
             })
             .collect();
