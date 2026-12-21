@@ -6828,7 +6828,18 @@ pub(super) fn ingest_library_method(
     owner: &ClassId,
     file: &str,
 ) -> IngestResult<crate::dialect::MethodDef> {
-    ingest_library_method_with_keywords(def, owner, file, false)
+    ingest_library_method_inner(def, owner, file, false, false)
+}
+
+/// Ingest a test-class helper method: keeps keywords intact when an optional
+/// keyword before another keyword (or `**rest`) has a non-context-free default
+/// (e.g. `since: NOW - 10_800`) that call-site flattening cannot inline.
+pub(super) fn ingest_test_helper_method(
+    def: &ruby_prism::DefNode<'_>,
+    owner: &ClassId,
+    file: &str,
+) -> IngestResult<crate::dialect::MethodDef> {
+    ingest_library_method_inner(def, owner, file, false, true)
 }
 
 /// Ingest a library method, optionally retaining keyword parameters even where
@@ -6839,6 +6850,16 @@ pub(super) fn ingest_library_method_with_keywords(
     owner: &ClassId,
     file: &str,
     preserve_keywords: bool,
+) -> IngestResult<crate::dialect::MethodDef> {
+    ingest_library_method_inner(def, owner, file, preserve_keywords, false)
+}
+
+fn ingest_library_method_inner(
+    def: &ruby_prism::DefNode<'_>,
+    owner: &ClassId,
+    file: &str,
+    preserve_keywords: bool,
+    keep_non_literal_kw_defaults: bool,
 ) -> IngestResult<crate::dialect::MethodDef> {
     use crate::dialect::{MethodDef, MethodReceiver};
 
@@ -6931,6 +6952,33 @@ pub(super) fn ingest_library_method_with_keywords(
         // both flattenings are MARKED below: `lower::kwrest_forward`
         // repairs the call, and the marks are the only record that
         // these slots were not positional in the source.
+        fn is_context_free_default(node: &ruby_prism::Node<'_>) -> bool {
+            if node.as_nil_node().is_some()
+                || node.as_true_node().is_some()
+                || node.as_false_node().is_some()
+                || node.as_integer_node().is_some()
+                || node.as_float_node().is_some()
+                || node.as_string_node().is_some()
+                || node.as_symbol_node().is_some()
+                || node.as_constant_read_node().is_some()
+                || node.as_constant_path_node().is_some()
+            {
+                return true;
+            }
+            if let Some(arr) = node.as_array_node() {
+                return arr.elements().iter().all(|e| is_context_free_default(&e));
+            }
+            if let Some(h) = node.as_hash_node() {
+                return h.elements().iter().all(|e| {
+                    e.as_assoc_node().is_some_and(|a| {
+                        is_context_free_default(&a.key()) && is_context_free_default(&a.value())
+                    })
+                });
+            }
+            false
+        }
+        let kw_count = pn.keywords().len();
+        let has_kwrest = pn.keyword_rest().is_some();
         let keeps_keywords = preserve_keywords || params.iter().any(|p| p.rest)
             // Nameless `**` must keep the adjacent keyword group too:
             // a flattened optional would otherwise bind its default
@@ -6949,7 +6997,16 @@ pub(super) fn ingest_library_method_with_keywords(
                 let name = okp.name();
                 std::str::from_utf8(name.as_slice())
                     .is_ok_and(|s| crate::ruby_core::is_keyword(s.trim_end_matches(':')))
-            });
+            })
+            // In test helpers, an optional keyword before another keyword (or
+            // `**rest`) whose default is not context-free (e.g. `since: NOW - 3.hours`)
+            // cannot be inlined at call sites that skip it (`helper_kwargs::respell`),
+            // so keep keyword form rather than flattening to positional slots.
+            || (keep_non_literal_kw_defaults
+                && pn.keywords().iter().enumerate().any(|(idx, kw)| {
+                    let Some(okp) = kw.as_optional_keyword_parameter_node() else { return false };
+                    (idx + 1 < kw_count || has_kwrest) && !is_context_free_default(&okp.value())
+                }));
         for kw in pn.keywords().iter() {
             if let Some(rkp) = kw.as_required_keyword_parameter_node() {
                 if let Ok(s) = std::str::from_utf8(rkp.name().as_slice()) {

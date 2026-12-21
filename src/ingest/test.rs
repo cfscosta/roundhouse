@@ -17,7 +17,7 @@ use crate::{ClassId, Symbol};
 
 use super::expr::ingest_expr;
 use super::library_class::{
-    ingest_library_method, library_class_from_node, library_class_from_node_with_scope,
+    ingest_test_helper_method, library_class_from_node, library_class_from_node_with_scope,
 };
 use super::util::{
     class_name_path, constant_id_str, constant_path_of, flatten_statements, module_name_path,
@@ -1256,7 +1256,7 @@ fn class_body_statement(
     // can `self.<helper>(...)` it. Definitions of `def
     // setup` and `def test_*` already short-circuited above.
     if let Some(def) = stmt.as_def_node() {
-        let m = ingest_library_method(&def, name, file)?;
+        let m = ingest_test_helper_method(&def, name, file)?;
         acc.helpers.push(m);
         return Ok(true);
     }

@@ -66,7 +66,7 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
   def []: (String | Symbol) -> Roundhouse::ParamValue
   def to_h: () -> Hash[String, Roundhouse::ParamValue]
 "#);
-    for method in ["key?", "include?"] {
+    for method in ["key?", "has_key?", "include?"] {
         if spec.lookup_methods.contains(&Symbol::from(method)) {
             source.push_str(&format!(r#"
   def {method}(key)
