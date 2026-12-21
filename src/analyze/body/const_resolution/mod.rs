@@ -172,7 +172,7 @@ fn uri_rfc3986_parser() -> Ty {
 }
 
 /// Owners of value Consts that Ruby defines as modules, not classes.
-const CORE_VALUE_MODULES: &[&str] = &["URI", "Math", "Zlib", "RbConfig", "Nokogiri", "Loofah", "Rails::HTML::Sanitizer"];
+const CORE_VALUE_MODULES: &[&str] = &["URI", "Math", "Zlib", "RbConfig", "Nokogiri", "Loofah"];
 
 /// Ruby's top-level value Consts: `STDERR.puts "…"` (discourse's
 /// warnings) reads the process's own stream, which `$stderr` is only
@@ -197,6 +197,7 @@ const CORE_VALUE_CLASSES: &[(&str, &str)] = &[
     ("Socket", "IO"),
     ("Regexp", "Object"),
     ("Date", "Object"),
+    ("Rails::HTML::Sanitizer", "Object"),
 ];
 
 fn encoding_ty() -> Ty {

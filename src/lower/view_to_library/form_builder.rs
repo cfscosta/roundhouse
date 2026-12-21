@@ -57,6 +57,13 @@ pub(super) fn emit_form_builder_inline(
             | FormBuilderMethod::SearchField
             | FormBuilderMethod::TelephoneField
     );
+    let has_dynamic_opts = flatten
+        && args.len() >= 2
+        && args[1..].iter().any(|a| !matches!(&*a.node, ExprNode::Hash { .. }) && merged_opts(a).is_none());
+    if has_dynamic_opts {
+        let out = emit_dynamic_input_field(kind, args.first(), &args[1..], binding, ctx);
+        return wrap_field_errors(out, kind, args.first(), binding, ctx);
+    }
     let (positional, opts) = split_args(args, flatten);
     let opts: Vec<(Expr, Expr)> = opts.into_iter().map(|(k, v)| (k, ground_merged(v, ctx))).collect();
     let out = match kind {
@@ -191,6 +198,8 @@ pub(super) fn emit_form_builder_inline(
         FormBuilderMethod::DatetimeLocalField => {
             emit_datetime_local_field(positional.first().copied(), opts.as_slice(), binding, ctx)
         }
+        // Not `split_args`'s merge: the options and the html options are two Hashes, and only the second is markup.
+        FormBuilderMethod::TimeSelect => emit_time_select(args, binding, ctx),
     };
     // A collection select is a select to Rails' `field_error_proc` too.
     let wrap_kind = if kind == FormBuilderMethod::CollectionSelect { FormBuilderMethod::Select } else { kind };
@@ -448,7 +457,7 @@ fn wrap_field_errors(
     binding: &FormBuilderBinding,
     ctx: &ViewCtx,
 ) -> Vec<Expr> {
-    if !kind.wraps_field_errors() || !binding.metadata_class(ctx).is_some_and(|class| ctx.i18n.has_errors_for(class)) || ctx.i18n.field_error_proc().is_some() {
+    if !kind.wraps_field_errors() || binding.recordless || !binding.metadata_class(ctx).is_some_and(|class| ctx.i18n.has_errors_for(class)) || ctx.i18n.field_error_proc().is_some() {
         return out;
     }
     let Some(field_sym) = field_symbol(field) else { return out };
@@ -2473,6 +2482,22 @@ pub(super) fn emit_form_builder_block_inline(
             out.push(accumulator_append_call(lit_str("</button>".to_string()), ctx));
             Some(out)
         }
+        FormBuilderMethod::Label => {
+            let Some(field_sym) = field_symbol(positional.first().copied()) else {
+                return Some(vec![accumulator_append_call(lit_str(String::new()), ctx)]);
+            };
+            let mut parts = vec![InterpPart::Text { value: "<label".to_string() }];
+            append_attr_parts(&mut parts, opts.as_slice());
+            if !opts_have_key(opts.as_slice(), "for") {
+                parts.push(InterpPart::Text { value: label_for_attr(binding, field_sym.as_str()) });
+            }
+            parts.push(InterpPart::Text { value: ">".to_string() });
+            let mut out = vec![accumulator_append_call(string_interp(parts), ctx)];
+            let inner = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
+            out.extend(walk_body(body, &inner));
+            out.push(accumulator_append_call(lit_str("</label>".to_string()), ctx));
+            Some(out)
+        }
         FormBuilderMethod::FieldsFor => {
             emit_fields_for(binding, &positional, opts.as_slice(), params, body, ctx)
         }
@@ -2528,7 +2553,20 @@ fn emit_fields_for(
         .unwrap_or_else(|| Symbol::from(format!("{}_form", nested.as_str())));
     let nested_param_str = nested_param.as_str().to_string();
 
-    let record_expr = positional.get(1).map(|e| (*e).clone()).unwrap_or_else(|| {
+    let owner = binding.metadata_class(ctx);
+    let nested_kind = owner.and_then(|owner| ctx.nested_attributes.get(&(owner.to_owned(), nested.as_str().to_owned())).copied());
+    // Rails' `fields_for` reads the association only when the model accepts nested attributes for it; otherwise the
+    // nested builder's object is nil (`Tags::Base#retrieve_object` finds no `@comment[article]`).
+    // Only where no model of the app accepts nested attributes under this name: a parent class or a concern may.
+    // Under a builder that holds nil, Rails' `nested_attributes_association?` asks nil, and the nested builder holds nil too.
+    let unread = positional.get(1).is_none()
+        && (binding.recordless
+            || (owner.is_some()
+                && nested_kind.is_none()
+                && !ctx.nested_attributes.keys().any(|(_, name)| name == nested.as_str())));
+    let record_expr = if unread {
+        Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
+    } else { positional.get(1).map(|e| (*e).clone()).unwrap_or_else(|| {
         send(
             Some(Expr::new(
                 Span::synthetic(),
@@ -2539,7 +2577,7 @@ fn emit_fields_for(
             None,
             false,
         )
-    });
+    }) };
     let record_var = Symbol::from(format!("{nested_param_str}_record"));
     let mut out = vec![Expr::new(
         Span::synthetic(),
@@ -2551,9 +2589,6 @@ fn emit_fields_for(
 
     // Rails' `fields_for_with_nested_attributes` for a has_one/belongs_to the model accepts nested attributes for:
     // `parent[assoc_attributes]`, nothing for a nil association, and the record's hidden id when it is persisted.
-    let nested_kind = binding
-        .metadata_class(ctx)
-        .and_then(|owner| ctx.nested_attributes.get(&(owner.to_owned(), nested.as_str().to_owned())).copied());
     if nested_kind == Some(true) {
         return emit_nested_collection_fields(binding, nested, &nested_param, positional, opts, body, ctx);
     }
@@ -2565,7 +2600,12 @@ fn emit_fields_for(
     };
     // Rails' `fields_for` builds the parent's `builder:` again: an override runs on that object, as the form's do, and a
     // partial handed the nested builder gets it.
-    if let Some(assign) = nested_builder_object(binding, &nested_param, &model_name, &record_var, body) {
+    // The options' index once, before the builder takes it: an overriding builder's own `index` reads it, as the stock
+    // read below does.
+    let (index_bind, index_value) = super::form_with::bind_builder_index(&nested_param_str, body.span.start, opts, &["index", "child_index"]);
+    out.extend(index_bind.clone());
+    let handed = index_bind.is_some().then(|| index_value.clone());
+    if let Some(assign) = nested_builder_object(binding, &nested_param, &model_name, &record_var, body, handed) {
         out.push(assign);
     }
     let mut inner = ctx.with_locals([nested_param_str.clone()]);
@@ -2573,8 +2613,10 @@ fn emit_fields_for(
         overridden: if binding.builder.is_some() { binding.overridden.clone() } else { Default::default() },
         builder: binding.builder.clone(),
         form_param: nested_param_str.clone(),
-        model_name,
-        model_class: if positional.get(1).is_some() {
+        model_name: model_name.clone(),
+        model_class: if unread {
+            None
+        } else if positional.get(1).is_some() {
             super::form_with::form_model_class(&record_expr, "", ctx)
         } else {
             binding.metadata_class(ctx).and_then(|owner| ctx.nested_record_classes
@@ -2586,10 +2628,15 @@ fn emit_fields_for(
         // no form of its own.
         form_method_var: binding.form_method_var.clone(),
         id_prefix: binding.id_prefix.clone(),
-        recordless: binding.recordless && positional.get(1).is_none(),
+        recordless: (binding.recordless || unread) && positional.get(1).is_none(),
         child_counters: Default::default(),
     });
-    let body = super::form_with::rewrite_form_object_reads(body, &nested_param_str, &record_var);
+    let body = super::form_with::rewrite_form_object_reads(body, &nested_param_str, &record_var, &model_name);
+    let body = if binding.overridden.contains("index") {
+        body
+    } else {
+        super::form_with::rewrite_form_index_reads(&body, &nested_param_str, &index_value)
+    };
     let mut fields = super::walk_counting(&body, &inner);
     if !nested_attributes {
         out.extend(fields);
@@ -2659,23 +2706,19 @@ fn emit_nested_collection_fields(
     let counter = format!("rh_{}{depth}_{}_index", binding.form_param, nested.as_str());
     let child_index = format!("rh_{param}_child_index");
     let mut out = Vec::new();
-    let index_value = match opt("child_index") {
-        Some(explicit) => send(Some(explicit.clone()), "to_s", Vec::new(), None, false),
-        None => {
-            let mut counters = binding.child_counters.borrow_mut();
-            if !counters.contains(&counter) {
-                counters.push(counter.clone());
-            }
-            send(Some(var(&counter)), "to_s", Vec::new(), None, false)
+    {
+        let mut counters = binding.child_counters.borrow_mut();
+        if !counters.contains(&counter) {
+            counters.push(counter.clone());
         }
-    };
+    }
     let model_name = format!("{}[{}_attributes][{CHILD_INDEX_MARK}]", binding.model_name, nested.as_str());
     let mut inner = ctx.with_locals([param.to_string(), record_var.as_str().to_string()]);
     inner.form_records.push(FormBuilderBinding {
         overridden: if binding.builder.is_some() { binding.overridden.clone() } else { Default::default() },
         builder: binding.builder.clone(),
         form_param: param.to_string(),
-        model_name,
+        model_name: model_name.clone(),
         model_class: binding.metadata_class(ctx).and_then(|owner| ctx.nested_record_classes.get(&(owner.to_owned(), nested.as_str().to_owned())).cloned()),
         record_var: record_var.clone(),
         form_method_var: binding.form_method_var.clone(),
@@ -2683,20 +2726,59 @@ fn emit_nested_collection_fields(
         recordless: false,
         child_counters: Default::default(),
     });
-    let body = super::form_with::rewrite_form_object_reads(body, param, &record_var);
-    let mut loop_body = Vec::new();
-    if opt("child_index").is_none() {
-        loop_body.push(Expr::new(Span::synthetic(), ExprNode::Assign {
-            target: super::LValue::Var { id: VarId(0), name: Symbol::from(counter.as_str()) },
-            value: send(Some(var(&counter)), "+", vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 1 } })], None, false),
-        }));
+    let body = super::form_with::rewrite_form_object_reads(body, param, &record_var, &model_name);
+    let tag = body.span.start;
+    let assign = |name: &str, value: Expr| Expr::new(Span::synthetic(), ExprNode::Assign {
+        target: super::LValue::Var { id: VarId(0), name: Symbol::from(name) },
+        value,
+    });
+    let bump = || Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![
+        assign(&counter, send(Some(var(&counter)), "+", vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 1 } })], None, false)),
+        var(&counter),
+    ] });
+    // Not evaluated per child: Rails reads the options Hash once, and counts a child whose `child_index:` is falsy.
+    let raw = format!("rh_{param}_raw{tag}");
+    let (index_bind, index_given) = super::form_with::bind_builder_index(param, tag, opts, &["index"]);
+    let key_at = |key: &str| opts.iter().position(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key));
+    // Not `child_index:` first whatever was written: the two options run in the order the call gives them.
+    let index_first = matches!((key_at("index"), key_at("child_index")), (Some(i), Some(c)) if i < c);
+    if index_first {
+        out.extend(index_bind.clone());
     }
-    loop_body.push(Expr::new(Span::synthetic(), ExprNode::Assign {
-        target: super::LValue::Var { id: VarId(0), name: Symbol::from(child_index.as_str()) },
-        value: index_value,
-    }));
+    let raw_value = match opt("child_index") {
+        Some(explicit) => {
+            let given = format!("rh_{param}_given{tag}");
+            out.push(assign(&given, explicit.clone()));
+            Expr::new(Span::synthetic(), ExprNode::If { cond: var(&given), then_branch: var(&given), else_branch: bump() })
+        }
+        None => bump(),
+    };
+    if !index_first {
+        out.extend(index_bind.clone());
+    }
+    let child_index_var = format!("rh_{param}_child{tag}");
+    let body = if binding.overridden.contains("index") {
+        body
+    } else {
+        super::form_with::rewrite_form_index_reads(&body, param, &var(&child_index_var))
+    };
+    let mut loop_body = vec![
+        assign(&raw, raw_value),
+        assign(&child_index, send(Some(var(&raw)), "to_s", Vec::new(), None, false)),
+    ];
+    // Not the counter itself: the child's fields may draw another child of the same association, which counts on.
+    // A falsy `index:` falls through to the child index, as Rails' `options[:index] || options[:child_index]`.
+    let value = if index_bind.is_some() {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left: index_given, right: var(&raw) },
+        )
+    } else {
+        var(&raw)
+    };
+    loop_body.push(assign(&child_index_var, value));
     let model_name_for_object = format!("{}[{}_attributes][{CHILD_INDEX_MARK}]", binding.model_name, nested.as_str());
-    let builder_object = nested_builder_object(binding, nested_param, &model_name_for_object, &record_var, &body);
+    let builder_object = nested_builder_object(binding, nested_param, &model_name_for_object, &record_var, &body, Some(var(&child_index_var)));
     let mut fields = walk_body(&body, &inner);
     if include_id
         && !calls_hidden_id(&body, param)
@@ -2737,7 +2819,7 @@ fn emit_nested_collection_fields(
 
 /// `<param> = <builder>.new("<name>", <record>, ActionView::Base.new, { namespace: … })` for a `fields_for` whose
 /// builder must be an object: the form's overriding `builder:`, or Rails' own when the body hands it to a partial.
-fn nested_builder_object(binding: &FormBuilderBinding, param: &Symbol, model_name: &str, record_var: &Symbol, body: &Expr) -> Option<Expr> {
+fn nested_builder_object(binding: &FormBuilderBinding, param: &Symbol, model_name: &str, record_var: &Symbol, body: &Expr, index: Option<Expr>) -> Option<Expr> {
     let class = binding.builder.clone().or_else(|| {
         hands_to_render(body, param.as_str()).then(|| {
             Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("Helpers"), Symbol::from("FormBuilder")] })
@@ -2748,11 +2830,13 @@ fn nested_builder_object(binding: &FormBuilderBinding, param: &Symbol, model_nam
         lit_str(model_name.to_string()),
         Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: record_var.clone() }),
         template,
-        // Rails' `fields_for` hands the nested builder the form's `namespace:`.
+        // Rails' `fields_for` hands the nested builder the form's `namespace:`, and a has_many child its index as
+        // `child_index:` (not `index:`, which the builder adds to every field name), for a builder's own `index`.
         Expr::new(Span::synthetic(), ExprNode::Hash {
             entries: (!binding.id_prefix.is_empty())
                 .then(|| (lit_sym(Symbol::from("namespace")), lit_str(binding.id_prefix.clone())))
                 .into_iter()
+                .chain(index.map(|i| (lit_sym(Symbol::from("child_index")), i)))
                 .collect(),
             kwargs: false,
         }),
@@ -2990,6 +3074,73 @@ fn emit_datetime_local_field(
     }
     push_input_tail(&mut parts, "datetime-local", None, binding, field_str, opts);
     vec![accumulator_append_call(string_interp(parts), ctx)]
+}
+
+/// `form.time_select :starts_at, { default: { hour: 9 } }, { class: "x" }` as Rails' `Tags::TimeSelect` renders it:
+/// `ViewHelpers.time_select_html` writes the record's date as three hidden fields and its hour and minute as two
+/// selects, each carrying the html options; a nil value takes the request's time with the `default:` hour and minute.
+/// The forms it lowers are `time_select_refusal`'s.
+fn emit_time_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) -> Vec<Expr> {
+    let Some(field_sym) = field_symbol(args.first()) else {
+        return vec![accumulator_append_call(lit_str(String::new()), ctx)];
+    };
+    let field = field_sym.as_str().to_string();
+    let entries = |a: Option<&Expr>| match a.map(|a| &*a.node) {
+        Some(ExprNode::Hash { entries, .. }) => entries.clone(),
+        _ => Vec::new(),
+    };
+    let default_of = |key: &str| -> Expr {
+        let value = entries(args.get(1)).iter().find_map(|(k, v)| {
+            let ExprNode::Hash { entries, .. } = &*v.node else { return None };
+            (matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "default"))
+                .then(|| entries.iter().find_map(|(dk, dv)| {
+                    matches!(&*dk.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key)
+                        .then(|| crate::lower::view::time_select_default_value(dv))
+                        .flatten()
+                }))
+                .flatten()
+        });
+        match value {
+            Some(n) => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: n } }),
+            // Not nil: an `Integer?` parameter is an interface Go cannot convert, and -1 is no hour or minute.
+            None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: -1 } }),
+        }
+    };
+    let mut attrs = Vec::new();
+    append_attr_parts(&mut attrs, &entries(args.get(2)));
+    let attrs = if attrs.is_empty() { lit_str(String::new()) } else { string_interp(attrs) };
+    // Rails' `build_hidden` merges `@html_options.slice(:disabled)`: a disabled select's date is disabled too.
+    let disabled = entries(args.get(2)).iter().any(|(k, v)| {
+        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "disabled")
+            && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: true } })
+    });
+    let hidden_attrs = lit_str(if disabled { " disabled=\"disabled\"".to_string() } else { String::new() });
+    let name = format!("{}[{field}", binding.model_name);
+    let id = super::field_id(&binding.id_prefix, &binding.model_name, &field);
+    let now = send(
+        Some(send(Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Time")] })), "current", Vec::new(), None, false)),
+        "strftime",
+        vec![lit_str("%Y-%m-%d %H:%M:%S".to_string())],
+        None,
+        true,
+    );
+    // As its text: a nil reads "", which the helper takes as no value.
+    let value = send(Some(field_value_read(binding, field_sym.clone(), ctx)), "to_s", vec![], None, false);
+    // Rails joins the selects with it as written, unescaped; nil keeps the default.
+    let separator = entries(args.get(1))
+        .iter()
+        .find_map(|(k, v)| match (&*k.node, &*v.node) {
+            (ExprNode::Lit { value: Literal::Sym { value: key } }, ExprNode::Lit { value: Literal::Str { value } }) if key.as_str() == "time_separator" => {
+                Some(value.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| " : ".to_string());
+    let call = view_helpers_call(
+        "time_select_html",
+        vec![lit_str(name), lit_str(id), value, now, default_of("hour"), default_of("minute"), attrs, hidden_attrs, lit_str(separator)],
+    );
+    vec![accumulator_append_call(call, ctx)]
 }
 
 /// `<expr>.to_s` — the coercion the escape helpers expect.
@@ -3490,6 +3641,94 @@ fn emit_label(
     }
     parts.push(InterpPart::Text { value: "</label>".to_string() });
     vec![accumulator_append_call(string_interp(parts), ctx)]
+}
+
+/// Runtime-resolved input / textarea for `form.text_field :field, **helper(...)`
+/// (and sibling single-field inputs whose options include a splatted or computed Hash).
+fn emit_dynamic_input_field(
+    kind: FormBuilderMethod,
+    field: Option<&Expr>,
+    opt_args: &[Expr],
+    binding: &FormBuilderBinding,
+    ctx: &ViewCtx,
+) -> Vec<Expr> {
+    let Some(field_sym) = field_symbol(field) else {
+        return vec![accumulator_append_call(lit_str(String::new()), ctx)];
+    };
+    let field_name = field_sym.as_str();
+    let default_name = if binding.model_name.is_empty() {
+        field_name.to_string()
+    } else {
+        format!("{}[{field_name}]", binding.model_name)
+    };
+    let default_id = super::field_id(&binding.id_prefix, &binding.model_name, field_name);
+
+    let mut merged: Option<Expr> = None;
+    if matches!(kind, FormBuilderMethod::HiddenField) && ctx.hidden_autocomplete {
+        merged = Some(Expr::new(
+            Span::synthetic(),
+            ExprNode::Hash {
+                entries: vec![(lit_sym(Symbol::from("autocomplete")), lit_str("off".to_string()))],
+                kwargs: false,
+            },
+        ));
+    }
+    for arg in opt_args {
+        let mut expr = match &*arg.node {
+            ExprNode::KeywordSplat { value } => value.clone(),
+            _ => arg.clone(),
+        };
+        expr = super::walker::rewrite_helpers_in_expr(&expr, ctx);
+        if let ExprNode::Hash { entries, kwargs } = &mut *expr.node {
+            *kwargs = false;
+            for (_, v) in entries.iter_mut() {
+                *v = ground_merged(v.clone(), ctx);
+            }
+        }
+        merged = Some(match merged {
+            None => expr,
+            Some(prev) => Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(prev),
+                    method: Symbol::from("merge"),
+                    args: vec![expr],
+                    block: None,
+                    parenthesized: true,
+                },
+            ),
+        });
+    }
+    let opts_expr = merged.unwrap_or_else(|| {
+        Expr::new(Span::synthetic(), ExprNode::Hash { entries: vec![], kwargs: false })
+    });
+
+    if matches!(kind, FormBuilderMethod::TextArea) {
+        let body = view_helpers_call("escape_or_empty", vec![field_value_read(binding, field_sym, ctx)]);
+        let call = view_helpers_call(
+            "form_text_area_tag",
+            vec![lit_str(default_name), lit_str(default_id), body, opts_expr],
+        );
+        return vec![accumulator_append_call(call, ctx)];
+    }
+
+    let (ty, value_attr) = match kind {
+        FormBuilderMethod::TextField => ("text", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::HiddenField => ("hidden", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::PasswordField => ("password", lit_str(String::new())),
+        FormBuilderMethod::EmailField => ("email", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::UrlField => ("url", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::NumberField => ("number", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::RangeField => ("range", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::SearchField => ("search", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::TelephoneField => ("tel", record_value_attr(binding, &field_sym, ctx)),
+        _ => ("text", record_value_attr(binding, &field_sym, ctx)),
+    };
+    let call = view_helpers_call(
+        "form_input_tag",
+        vec![lit_str(ty.to_string()), lit_str(default_name), lit_str(default_id), value_attr, opts_expr],
+    );
+    vec![accumulator_append_call(call, ctx)]
 }
 
 /// `<input type="text" name="<model_name>[<field>]" id="<model_name>_<field>"<value_attr><opts>>`

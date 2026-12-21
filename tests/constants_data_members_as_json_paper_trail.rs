@@ -123,6 +123,14 @@ end
     entry.as_json
   end
 
+  def self.indexed_change_json(items)
+    items[0].as_json
+  end
+
+  def self.event_string_keys
+    Event.new(id: 1, kind: "open").to_h { |k, v| [k.to_s, v] }
+  end
+
   def self.grouped_sql
     pred = Article.arel_table[:title].matches("%ruby%").or(Article.arel_table[:title].matches("%rails%"))
     Arel::Nodes::Grouping.new(pred).to_s
@@ -142,9 +150,13 @@ raise "expected non-empty gem versions, got #{vers.inspect}" unless vers == [tru
 fields = StatsProbe.event_fields
 raise "expected [:id, :kind], got #{fields.inspect}" unless fields == [:id, :kind]
 
-# 3. Custom Data#as_json over untyped collection
+# 3. Custom Data#as_json over untyped collection and indexed access
 payload = StatsProbe.entry_payload
 raise "bad payload: #{payload.inspect}" unless payload == { id: 7, changes: [{ field: "name", before: "a", after: "b" }] }
+indexed = StatsProbe.indexed_change_json([StatsProbe::Change.new(field: "title", before: "x", after: "y")])
+raise "bad indexed json: #{indexed.inspect}" unless indexed == { field: "title", before: "x", after: "y" }
+str_h = StatsProbe.event_string_keys
+raise "bad Data#to_h block: #{str_h.inspect}" unless str_h == { "id" => 1, "kind" => "open" }
 
 # 4. Arel::Nodes::Grouping
 sql = StatsProbe.grouped_sql
@@ -171,6 +183,20 @@ v2 = ConfigVersion.order(:id).last
 raise "bad update event/object: #{v2.event.inspect} / #{v2.object.inspect}" unless v2.event == "update" && v2.object["title"] == "Alpha"
 raise "bad update changes: #{v2.object_changes.inspect}" unless v2.object_changes == { "title" => ["Alpha", "Beta"] }
 
+# PaperTrail.request(enabled: false) { ... } and block form
+ran_block = false
+PaperTrail.request(enabled: false) do
+  ran_block = true
+  rec.update!(title: "Silent")
+end
+raise "PaperTrail.request block did not run" unless ran_block
+raise "disabled request should not record version, got #{ConfigVersion.count}" unless ConfigVersion.count == 2
+raise "request should re-enable after block" unless PaperTrail.request.enabled?
+block_val = PaperTrail.request { :ok }
+raise "PaperTrail.request { :ok } returned #{block_val.inspect}" unless block_val == :ok
+# Restore title to Beta before destroy check below
+PaperTrail.request(enabled: false) { rec.update!(title: "Beta") }
+
 # Destroying SHOULD record a destroy version
 rec.destroy!
 raise "expected 3 versions after destroy, got #{ConfigVersion.count}" unless ConfigVersion.count == 3
@@ -186,5 +212,27 @@ puts "ALL_PR12_OK"
         "expected ALL_PR12_OK, got:\nstdout:\n{}\nstderr:\n{}",
         run.stdout,
         run.stderr
+    );
+}
+
+#[test]
+fn loofah_and_sanitizer_version_are_refused_on_spinel() {
+    let (_files, diags) = emit_and_run::empty_app()
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema.define do\nend\n")
+        .write(
+            "app/models/ver_probe.rb",
+            "module VerProbe\n  def self.both\n    [Loofah::VERSION, Rails::HTML::Sanitizer::VERSION]\n  end\nend\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(
+        diags.iter().any(|e| e.contains("Loofah::VERSION")),
+        "expected Loofah::VERSION refusal on Spinel, got: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|e| e.contains("Rails::HTML::Sanitizer::VERSION")),
+        "expected Rails::HTML::Sanitizer::VERSION refusal on Spinel, got: {diags:?}"
     );
 }

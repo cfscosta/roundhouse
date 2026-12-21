@@ -654,6 +654,60 @@ impl<'a> BodyTyper<'a> {
     }
 
     /// Build the Ctx used to analyze a block passed to `recv.method(...) { |p1, p2| ... }`.
+    /// True when `id` is an app `CurrentAttributes` class (without a custom
+    /// `def self.set`) and `args` matches the literal non-empty keyword hash
+    /// that `lower::current_set` lowers, with every named attribute backed by
+    /// a known writer on `id` or its mixins/ancestors.
+    pub(super) fn current_set_attrs_valid(&self, id: &ClassId, args: &[Expr]) -> bool {
+        let Some(cls) = self.classes().get(id) else {
+            return false;
+        };
+        if !cls.is_current_attributes || cls.source_class_methods.contains(&Symbol::from("set")) {
+            return false;
+        }
+        let [opts] = args else { return false };
+        let ExprNode::Hash { entries, .. } = &*opts.node else {
+            return false;
+        };
+        if entries.is_empty() {
+            return false;
+        }
+        let has_writer = |writer: &Symbol| -> bool {
+            let mut seen = crate::det::HashSet::default();
+            let mut queue = vec![id.clone()];
+            while let Some(cid) = queue.pop() {
+                if !seen.insert(cid.clone()) {
+                    continue;
+                }
+                let Some(info) = self.classes().get(&cid) else {
+                    continue;
+                };
+                if info.source_class_methods.contains(writer)
+                    || info.class_methods.contains_key(writer)
+                    || info.source_instance_methods.contains(writer)
+                    || info.instance_methods.contains_key(writer)
+                {
+                    return true;
+                }
+                if let Some(parent) = &info.parent {
+                    queue.push(parent.clone());
+                }
+                for inc in &info.includes {
+                    queue.push(inc.clone());
+                }
+            }
+            false
+        };
+        entries.iter().all(|(k, _)| {
+            let attr = match &*k.node {
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
+                ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
+                _ => None,
+            };
+            attr.is_some_and(|name| has_writer(&Symbol::from(format!("{name}="))))
+        })
+    }
+
     /// Seeds the block's local_bindings with parameter types derived from the receiver
     /// and method (e.g. `array.each { |x| }` binds `x` to the array's element type).
     pub(super) fn block_ctx_for(
@@ -680,10 +734,19 @@ impl<'a> BodyTyper<'a> {
         // Required parameters come first, so the extra ones (optional,
         // keyword, keyword rest) leave their positions alone; the Lambda
         // arm binds the extras themselves from their defaults.
-        let ExprNode::Lambda { params, .. } = &*block.node else {
+        let ExprNode::Lambda { params, rest_param, block_param, block_locals, .. } = &*block.node else {
             return new_ctx;
         };
-        for name in params { new_ctx.class_objects.remove(name); new_ctx.query_class_objects.remove(name); }
+        for name in params
+            .iter()
+            .chain(rest_param.iter())
+            .chain(block_param.iter())
+            .chain(block_locals.iter())
+        {
+            new_ctx.local_bindings.remove(name);
+            new_ctx.class_objects.remove(name);
+            new_ctx.query_class_objects.remove(name);
+        }
         super::forget_class_object_writes(block, &mut new_ctx);
         if class_object_receiver && matches!(method.as_str(), "tap" | "then" | "yield_self")
             && !self.owns_operator(recv_ty, method, true)
@@ -721,6 +784,50 @@ impl<'a> BodyTyper<'a> {
                 }
             }
         }
+        // `form.fields_for :detail do |detail|`: Rails builds the nested builder, of the parent's class, for the record a
+        // nested-attributes association answers (each record of a collection), or for the object given after the name.
+        if method.as_str() == "fields_for"
+            && let Some(Ty::Class { id, args: model_args }) = recv_ty.map(super::narrowing::remove_nil).as_ref()
+            && let [model] = model_args.as_slice()
+            && let Some(name) = params.first()
+            && let Some(ExprNode::Lit { value: crate::expr::Literal::Sym { value: assoc } }) = args.first().map(|a| &*a.node)
+        {
+            let given = args.get(1).filter(|a| !matches!(&*a.node, ExprNode::Hash { .. }));
+            let record = match given {
+                Some(object) => object.ty.clone(),
+                None => Some(self.dispatch_on(Some(model), assoc, None, &[], true)),
+            };
+            // Rails' `nested_attributes_association?`: only then is a collection's builder each record's; otherwise the
+            // builder is the collection's own.
+            let writer = Symbol::from(format!("{}_attributes=", assoc.as_str()));
+            let nested = matches!(model, Ty::Class { id, .. } if {
+                let mut seen = crate::det::HashSet::default();
+                let mut queue = vec![id.clone()];
+                let mut found = false;
+                while let Some(cid) = queue.pop() {
+                    if !seen.insert(cid.clone()) { continue; }
+                    let Some(info) = self.classes().get(&cid) else { continue };
+                    if info.source_instance_methods.contains(&writer) || info.instance_methods.contains_key(&writer) {
+                        found = true;
+                        break;
+                    }
+                    queue.extend(info.parent.iter().cloned());
+                    queue.extend(info.includes.iter().cloned());
+                }
+                found
+            });
+            // Without nested attributes and no object given, Rails' nested builder holds nil.
+            let record = if nested || given.is_some() { record } else { None };
+            let child = record.map(|t| match super::narrowing::remove_nil(&t) {
+                Ty::Relation { of } if nested => Ty::Class { id: of.clone(), args: vec![].into() },
+                Ty::Array { elem } if nested => (*elem).clone(),
+                other => other,
+            });
+            if let Some(child @ Ty::Class { .. }) = child {
+                new_ctx.local_bindings.insert(name.clone(), Ty::Class { id: id.clone(), args: vec![child].into() });
+                return new_ctx;
+            }
+        }
         // `each_with_object(memo) { |elem, memo| … }` yields the seed object itself beside each element.
         if !class_object_receiver
             && matches!(method.as_str(), "each_with_object" | "with_object")
@@ -749,6 +856,22 @@ impl<'a> BodyTyper<'a> {
                 if let Some(ty) = &arg.ty {
                     new_ctx.local_bindings.insert(name.clone(), ty.clone());
                 }
+            }
+            return new_ctx;
+        }
+        // `Current.set(attr: val) { |context| ... }` yields `Current.instance`,
+        // matching `lower::current_set` (which lowers parameterized blocks via
+        // `Current.instance.then`).
+        if class_object_receiver
+            && method.as_str() == "set"
+            && let Some(Ty::Class { id, .. }) = recv_ty
+            && self.current_set_attrs_valid(id, args)
+        {
+            if let Some(name) = params.first() {
+                new_ctx.local_bindings.insert(
+                    name.clone(),
+                    Ty::Class { id: id.clone(), args: vec![].into() },
+                );
             }
             return new_ctx;
         }
@@ -1431,6 +1554,7 @@ impl<'a> BodyTyper<'a> {
         if args.iter().any(|a| matches!(&*a.node, ExprNode::KeywordSplat { .. })) {
             return;
         }
+        let arg_count = args.len();
         let Some(last) = args.last_mut() else { return };
         let ExprNode::Hash { kwargs, .. } = &mut *last.node else { return };
         if !*kwargs {
@@ -1473,12 +1597,24 @@ impl<'a> BodyTyper<'a> {
         let Some(Ty::Fn(fn_ty)) = sig else { return };
         let FnTy { params, .. } = *fn_ty;
         let Some(last_param) = params.last() else { return };
+        // Only rewrite trailing kwargs `f(a, k: v)` into a positional Hash
+        // `f(a, { k: v })` when the callee has no keyword params and the
+        // trailing Hash actually lands on that last Hash parameter (not on an
+        // earlier optional parameter, e.g. `def f(a, b = nil, opts = {})`
+        // called as `f(x, b: 1)`).
+        let has_keyword_params = params
+            .iter()
+            .any(|p| matches!(p.kind, ParamKind::Keyword { .. } | ParamKind::KeywordRest));
         let last_kind_positional = matches!(
             last_param.kind,
             ParamKind::Required | ParamKind::Optional
         );
         let last_ty_is_hash = matches!(*last_param.ty, Ty::Hash { .. });
-        if last_kind_positional && last_ty_is_hash {
+        let lands_on_last = arg_count == params.len()
+            && params[..params.len() - 1]
+                .iter()
+                .all(|p| matches!(p.kind, ParamKind::Required | ParamKind::Optional));
+        if !has_keyword_params && last_kind_positional && last_ty_is_hash && lands_on_last {
             *kwargs = false;
         }
     }
@@ -1900,6 +2036,10 @@ impl<'a> BodyTyper<'a> {
             && !matches!(method.as_str(), "freeze" | "itself" | "tap" | "dup" | "clone")
             && let Some(core) = self.core_ancestor(id, method)
         {
+            // Not dispatched as a String: the subclass keeps its nominal type, which the rewrite to `Time.zone.parse` does not see.
+            if core == "String" && method.as_str() == "in_time_zone" {
+                return unknown();
+            }
             let as_core = match core {
                 "Hash" => Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) },
                 "Array" => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
@@ -1959,6 +2099,10 @@ impl<'a> BodyTyper<'a> {
                 return self.dispatch(Some(&of[0]), method, block_ret, args);
             }
             if id.0.as_str() == PARAM_VALUE {
+                // Not typed as a String's: a parameter read by `&.` reaches the emitter untyped, where the rewrite to `Time.zone.parse` cannot see it.
+                if method.as_str() == "in_time_zone" {
+                    return unknown();
+                }
                 return param_value_method(method, block_ret).unwrap_or_else(|| str_method(method));
             }
         }
@@ -2754,10 +2898,39 @@ impl<'a> BodyTyper<'a> {
                         if cid.0.as_str() == "Time" && cid != id && matches!(ty, Ty::Time) && time_subclass_constructor(method) {
                             return Ty::Class { id: id.clone(), args: args.clone() };
                         }
+                        // `Dir.mktmpdir { |dir| ... }` and `Dir.chdir(path) { ... }` return the
+                        // block's value rather than the blockless `String`/`Integer` seed.
+                        if block_ret.is_some()
+                            && cid.0.as_str() == "Dir"
+                            && matches!(method.as_str(), "mktmpdir" | "chdir")
+                        {
+                            return block_ret
+                                .filter(|t| !matches!(t, Ty::Var { .. }))
+                                .cloned()
+                                .unwrap_or(Ty::Untyped);
+                        }
                         return unwrap_fn_ret(&subst(ty));
                     }
                     if !kernel_class_side && !class_dynamic_finder && let Some(ty) = cls.instance_methods.get(method) {
                         if !controller_writer || instance_receiver {
+                            // `Data#to_h { |k, v| [k2, v2] }` returns a Hash keyed
+                            // by the block's pair, not the no-block Symbol-keyed Hash.
+                            if method.as_str() == "to_h"
+                                && let Some(ret) = block_ret
+                                && cls.parent.as_ref().is_some_and(|p| p.0.as_str() == "Data")
+                                && matches!(ty, Ty::Hash { key, .. } if **key == Ty::Sym)
+                            {
+                                return match to_h_pair_types(ret) {
+                                    Some((k, v)) => Ty::Hash {
+                                        key: std::sync::Arc::new(k),
+                                        value: std::sync::Arc::new(v),
+                                    },
+                                    None => Ty::Hash {
+                                        key: std::sync::Arc::new(Ty::Untyped),
+                                        value: std::sync::Arc::new(Ty::Untyped),
+                                    },
+                                };
+                            }
                             return unwrap_fn_ret(&subst(ty));
                         }
 
@@ -3458,6 +3631,16 @@ impl<'a> BodyTyper<'a> {
             // A method the app adds by reopening `String` (campfire's
             // `all_emoji?`) answers where the builtin table has nothing.
             Some(Ty::Str) if method.as_str() == "bytes" && block_ret.is_some() => Ty::Str,
+            // Not typed with a zone of its own or a block: only `Time.zone.parse(self)` lowers (invariant 6).
+            // Not on every String-like receiver: a subclass (`Rails.env`'s StringInquirer) keeps its nominal type, which the
+            // rewrite to `Time.zone.parse` does not see, so only a plain String's zone-less, blockless call is typed.
+            Some(Ty::Str) if method.as_str() == "in_time_zone" => {
+                if args.is_empty() && block_ret.is_none() {
+                    Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() }
+                } else {
+                    unknown()
+                }
+            }
             Some(Ty::Str) => match str_method(method) {
                 Ty::Var { .. } => self
                     .lookup_string_instance(method)
@@ -3507,6 +3690,14 @@ impl<'a> BodyTyper<'a> {
                 // Mirrors TypeScript's `any | T → any` semantics.
                 if variants.iter().any(|v| matches!(v, Ty::Untyped)) {
                     return Ty::Untyped;
+                }
+                // Not answered by its String arm alone: a parameter (`String | Array | Parameters | …`) read by `&.`
+                // reaches the emitter untyped, where `String#in_time_zone` cannot be spelled `Time.zone.parse`.
+                if method.as_str() == "in_time_zone"
+                    && variants.contains(&Ty::Str)
+                    && variants.iter().any(|v| !matches!(v, Ty::Str | Ty::Nil))
+                {
+                    return unknown();
                 }
                 let mut resolved: Vec<Ty> = Vec::new();
                 for v in variants {
@@ -4835,7 +5026,7 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         return ty;
     }
     match method.as_str() {
-        "bytesize" => Ty::Int,
+        "bytesize" | "sum" => Ty::Int,
         "chomp" | "chop" | "reverse" | "to_s"
         | "capitalize" | "swapcase" | "squeeze" | "dup" | "clone"
         | "tr" | "tr_s" | "delete" | "gsub" | "sub" | "lstrip" | "rstrip"

@@ -113,6 +113,14 @@ module PaperTrail
         Object.const_get(class_name.to_s)
       elsif defined?(::PaperTrail::Version)
         ::PaperTrail::Version
+      elsif defined?(::Version) && ::Version.is_a?(Class) && ::Version < ::ActiveRecord::Base
+        ::Version
+      elsif ::PaperTrail.registered_version_classes.length == 1
+        ::PaperTrail.registered_version_classes[0]
+      else
+        raise ::PaperTrail::Error,
+          "PaperTrail version class is not defined for #{@model_class.name} " \
+          "(configure versions: { class_name: ... } or define PaperTrail::Version)"
       end
     end
   end
@@ -272,6 +280,8 @@ module PaperTrail
       end
 
       version_klass.create!(attrs)
+    rescue ::PaperTrail::Error
+      raise
     rescue StandardError
       raise if PaperTrail.config.version_error_behavior == :exception
     end
@@ -280,7 +290,9 @@ module PaperTrail
   module VersionConcern
     def self.included(base)
       # Version models in Roundhouse apps inherit ApplicationRecord and declare
-      # their own table_name/columns; keep inclusion side-effect free.
+      # their own table_name/columns; register the class so bare `has_paper_trail`
+      # can resolve a unique app version model if no `::PaperTrail::Version` exists.
+      ::PaperTrail.register_version_class(base) if base.is_a?(Class)
     end
 
     def changeset
@@ -321,8 +333,23 @@ module PaperTrail
     config.enabled = !!value
   end
 
-  def self.request
-    Request
+  def self.registered_version_classes
+    @registered_version_classes ||= []
+  end
+
+  def self.register_version_class(klass)
+    classes = registered_version_classes
+    classes << klass unless classes.include?(klass)
+  end
+
+  def self.request(options = nil, &block)
+    if block_given?
+      Request.with(options || {}, &block)
+    elsif !options.nil?
+      raise ArgumentError, "PaperTrail.request with options requires a block"
+    else
+      Request
+    end
   end
 end
 
