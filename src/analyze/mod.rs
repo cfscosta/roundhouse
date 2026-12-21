@@ -4919,8 +4919,17 @@ impl Analyzer {
                 }
             }
 
+            let mut class_body_ivars: HashMap<Symbol, Ty> = HashMap::default();
+            for initializer in &lc.class_ivar_initializers {
+                extract_ivar_assignments_in(initializer, &mut class_body_ivars, &ivar_set::IvarNameEnv::NONE);
+            }
             let mut flow_ivars: HashMap<Symbol, Ty> = HashMap::default();
             extract_methods_ivar_assignments(&lc.methods, &lc.methods, &mut flow_ivars);
+            // Not started empty: a reader's index write (`stores[k] = v`) would type `@stores = Concurrent::Map.new` as a Hash.
+            // Only the class side reads it: an instance's ivar of the name is another variable.
+            let mut class_side_flow = class_body_ivars.clone();
+            extract_methods_ivar_assignments(&lc.methods, &lc.methods, &mut class_side_flow);
+            class_side_flow.retain(|name, _| class_body_ivars.contains_key(name));
             if mailer_names.contains(&lc_name) {
                 let mut pending: Vec<ClassId> = lc.includes.clone();
                 let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
@@ -5033,9 +5042,13 @@ impl Analyzer {
             }
 
             let initialized = ivars_initialized_by(lc.methods.iter());
-            if retype && !flow_ivars.is_empty() {
+            if retype && (!flow_ivars.is_empty() || !class_side_flow.is_empty()) {
+                let mut class_flow = flow_ivars.clone();
+                class_flow.extend(class_side_flow);
                 let mut reseeded: HashMap<Symbol, Ty> = HashMap::default();
-                for (name, ty) in flow_ivars {
+                let mut class_reseeded: HashMap<Symbol, Ty> = HashMap::default();
+                for (side_flow, out) in [(flow_ivars, &mut reseeded), (class_flow, &mut class_reseeded)] {
+                for (name, ty) in side_flow {
                     // Nil-widening is right for a class whose ivars are
                     // set by SOME path through its own methods; it is
                     // wrong for CurrentAttributes, where the writes are
@@ -5055,7 +5068,8 @@ impl Analyzer {
                     } else {
                         crate::analyze::body::union_of(ty, Ty::Nil)
                     };
-                    reseeded.insert(name, seeded);
+                    out.insert(name, seeded);
+                }
                 }
                 let reseeded_ctx = Ctx {
                     self_ty: class_ctx.self_ty.clone(),
@@ -5068,8 +5082,11 @@ impl Analyzer {
                     unseen_params: Default::default(),
                     constants: global_constants.clone(), annotate_self_dispatch: false, in_view: false, view_name: None, class_side: false, claimed_macro_template: false, instance_body: false, method_body: false, building_self: false, live_class_locals: Default::default(), has_many_locals: Default::default(), super_method: None, helper_body: class_ctx.helper_body,
                 };
+                let mut class_side_ctx = reseeded_ctx.clone();
+                class_side_ctx.ivar_bindings = class_reseeded;
                 for method in &mut lc.methods {
-                    let mctx = self.seed_method_params(&reseeded_ctx, &lc_name, method, true);
+                    let side = if method.receiver == crate::dialect::MethodReceiver::Class { &class_side_ctx } else { &reseeded_ctx };
+                    let mctx = self.seed_method_params(side, &lc_name, method, true);
                     self.body_typer().analyze_method_body(&mut method.body, &mctx);
                 }
             }
@@ -12431,6 +12448,20 @@ fn resolve_rbs_declared_ty(ty: &Ty, scope: &str, classes: &HashMap<ClassId, Clas
     }
 }
 
+/// The one of `targets` a constant receiver names: the class it was typed
+/// as, or its path as written, `::Current` the same as `Current`.
+fn named_target(recv: &crate::expr::Expr, targets: &crate::det::HashSet<&ClassId>) -> Option<ClassId> {
+    let ExprNode::Const { path } = &*recv.node else { return None };
+    if let Some(Ty::Class { id, .. }) = &recv.ty
+        && targets.contains(id)
+    {
+        return Some(id.clone());
+    }
+    let written = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+    let candidate = ClassId(Symbol::from(written.as_str()));
+    targets.contains(&candidate).then_some(candidate)
+}
+
 /// Each `<Const>.<name> = <value>` where `<Const>` is one of `targets`,
 /// in tree order: the class, the attribute and the value's type. A
 /// write whose value carries no shape is left out, so one untyped
@@ -12449,46 +12480,42 @@ fn collect_const_attr_writes(
     // so attributes assigned only through scoped `set` still seed their types,
     // skipping any class with a hand-written `def self.set`.
     if let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node {
-        if let ExprNode::Const { path } = &*recv.node {
-            let resolved_id = match &recv.ty {
-                Some(Ty::Class { id, .. }) if targets.contains(id) => Some(id.clone()),
-                _ => {
-                    let joined = path
-                        .iter()
-                        .map(|s| s.as_str())
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("::");
-                    let candidate = ClassId(Symbol::from(joined.as_str()));
-                    targets.contains(&candidate).then_some(candidate)
+        if let Some(target) = named_target(recv, targets) {
+            if block.is_none()
+                && let (Some(attr), [value]) = (method.as_str().strip_suffix('='), args.as_slice())
+            {
+                if let Some(ty) = value.ty.as_ref().filter(|t| !t.is_open()) {
+                    out.push((target, Symbol::from(attr), ty.clone()));
                 }
-            };
-            if let Some(target) = resolved_id {
-                if block.is_none()
-                    && let (Some(attr), [value]) = (method.as_str().strip_suffix('='), args.as_slice())
-                {
-                    if let Some(ty) = value.ty.as_ref().filter(|t| !t.is_open()) {
-                        out.push((target, Symbol::from(attr), ty.clone()));
-                    }
-                } else if method.as_str() == "set"
-                    && !custom_set.contains(&target)
-                    && block.as_ref().is_some_and(|b| matches!(&*b.node, ExprNode::Lambda { .. }))
-                    && let [opts] = args.as_slice()
-                    && let ExprNode::Hash { entries, .. } = &*opts.node
-                {
-                    for (k, v) in entries {
-                        let attr = match &*k.node {
-                            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
-                            ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
-                            _ => None,
-                        };
-                        if let (Some(attr), Some(ty)) = (attr, Analyzer::class_object_expr_ty(v).filter(|t| !t.is_open())) {
-                            out.push((target.clone(), Symbol::from(attr), ty));
-                        }
+            } else if method.as_str() == "set"
+                && !custom_set.contains(&target)
+                && block.as_ref().is_some_and(|b| matches!(&*b.node, ExprNode::Lambda { .. }))
+                && let [opts] = args.as_slice()
+                && let ExprNode::Hash { entries, .. } = &*opts.node
+            {
+                for (k, v) in entries {
+                    let attr = match &*k.node {
+                        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
+                        ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
+                        _ => None,
+                    };
+                    if let (Some(attr), Some(ty)) = (attr, Analyzer::class_object_expr_ty(v).filter(|t| !t.is_open())) {
+                        out.push((target.clone(), Symbol::from(attr), ty));
                     }
                 }
             }
         }
+    }
+    // `||=` and `&&=` write what is on their right, or leave the attribute as it was.
+    if let ExprNode::OpAssign {
+        target: LValue::Attr { recv, name },
+        op: crate::expr::OpAssignOp::OrOr | crate::expr::OpAssignOp::AndAnd,
+        value,
+    } = &*expr.node
+        && let Some(target) = named_target(recv, targets)
+        && let Some(ty) = value.ty.as_ref().filter(|t| !t.is_open())
+    {
+        out.push((target, name.clone(), ty.clone()));
     }
     expr.node.for_each_child(&mut |c| collect_const_attr_writes(c, targets, custom_set, out));
 }

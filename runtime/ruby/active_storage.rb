@@ -901,8 +901,14 @@ module ActiveStorage
       # The poster goes with its video — Rails' `has_one_attached
       # :preview_image` cascades the same way.
       preview_image.purge
-      Blob.service.delete(@key)
+      # Delete the DB row before the service bytes, matching Rails'
+      # `ActiveStorage::Blob#purge` (`destroy` then `delete`): a blob
+      # still referenced by another attachment raises InvalidForeignKey
+      # and is left intact.
       ActiveRecord.adapter.delete("active_storage_blobs", @id)
+      Blob.service.delete(@key)
+      nil
+    rescue ActiveRecord::InvalidForeignKey
       nil
     end
 
@@ -1391,6 +1397,7 @@ module ActiveStorage
       @attachment_id = 0
       @blob = nil
       @staged = nil
+      @replaced = false
     end
 
     def variations
@@ -1410,6 +1417,14 @@ module ActiveStorage
       staged = @staged
       @staged = nil
       staged
+    end
+
+    # Whether `attach_blob` wrote an attachment directly for a persisted
+    # record since the last check; cancels a pending `record.<attr> = nil`.
+    def take_replaced
+      replaced = @replaced
+      @replaced = false
+      replaced
     end
 
     # The attachment row and its blob, in one join. `attachment_id` 0
@@ -1631,6 +1646,7 @@ module ActiveStorage
       load_row
       current = @blob
       if !(current.nil?) && current.id == blob.id
+        @replaced = true
         return nil
       end
       purge
@@ -1642,6 +1658,7 @@ module ActiveStorage
         "created_at" => ActiveSupport.db_now,
       })
       @row_loaded = false
+      @replaced = true
       nil
     end
 
@@ -1846,6 +1863,55 @@ module ActiveStorage
       n = rows.length
       while i < n
         out.push(yield rows[i])
+        i += 1
+      end
+      out
+    end
+
+    # The block forms the registry answers for an attachments collection, on every target: only the ruby family's
+    # overlay includes Enumerable. Not a length read once: a block that clears the rows ends the walk, as `each` does.
+    def select
+      out = []
+      rows = attachments
+      i = 0
+      while i < rows.length
+        row = rows[i]
+        out.push(row) if yield row
+        i += 1
+      end
+      out
+    end
+
+    def reject
+      out = []
+      rows = attachments
+      i = 0
+      while i < rows.length
+        row = rows[i]
+        out.push(row) unless yield row
+        i += 1
+      end
+      out
+    end
+
+    def find
+      rows = attachments
+      i = 0
+      while i < rows.length
+        row = rows[i]
+        return row if yield row
+        i += 1
+      end
+      nil
+    end
+
+    def filter_map
+      out = []
+      rows = attachments
+      i = 0
+      while i < rows.length
+        value = yield rows[i]
+        out.push(value) if value
         i += 1
       end
       out

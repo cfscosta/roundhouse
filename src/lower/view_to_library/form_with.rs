@@ -476,7 +476,7 @@ fn emit_form_inline(
     let body = if keeps_index {
         body
     } else {
-        let (bind, index) = bind_builder_index(form_param_str, body.span.start, &comps.opts_entries, &["index"]);
+        let (bind, index) = bind_builder_index(form_param_str, body.span.start, &comps.opts_entries, &["index", "child_index"]);
         out.extend(bind);
         rewrite_form_index_reads(&body, form_param_str, &index)
     };
@@ -489,17 +489,19 @@ fn emit_form_inline(
         && !form_param_str.is_empty()
         && body_stmts.iter().any(|s| expr_references_form_param(s, form_param_str))
     {
-        let stock_builder = Expr::new(
-            Span::synthetic(),
-            ExprNode::Const {
-                path: vec![
-                    Symbol::from("ActionView"),
-                    Symbol::from("Helpers"),
-                    Symbol::from("FormBuilder"),
-                ],
-            },
-        );
-        out.push(build_builder_assign(stock_builder));
+        let fallback_builder = custom_builder(args).unwrap_or_else(|| {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Const {
+                    path: vec![
+                        Symbol::from("ActionView"),
+                        Symbol::from("Helpers"),
+                        Symbol::from("FormBuilder"),
+                    ],
+                },
+            )
+        });
+        out.push(build_builder_assign(fallback_builder));
     }
     out.extend(body_stmts);
 

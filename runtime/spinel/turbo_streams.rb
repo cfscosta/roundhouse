@@ -323,6 +323,16 @@ module Turbo
       Broadcasts.record(action: :refresh, stream: Turbo::Streams::StreamName.stream_name_from(parts), target: "", html: "")
     end
 
+    def self.broadcast_refresh_later_to(*streamables, **attributes)
+      if defined?(ActiveJob) && ActiveJob.enqueue_only
+        ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
+        ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> { broadcast_refresh_to(*streamables, **attributes) })
+        nil
+      else
+        broadcast_refresh_to(*streamables, **attributes)
+      end
+    end
+
     def self.broadcast_append_to(stream, target:, html:, attributes: "")
       Broadcasts.record(action: :append, stream: stream, target: target, html: html, attributes: attributes)
     end

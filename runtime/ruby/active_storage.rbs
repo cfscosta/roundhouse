@@ -262,10 +262,12 @@ module ActiveStorage
     @variations: Array[ActiveStorage::Variation]
     # The blob that `attach` keeps for a record that is not saved yet.
     @staged: ActiveStorage::Blob?
+    @replaced: bool
     def initialize: (String record_type, Integer? record_id, String name, Array[ActiveStorage::Variation] variations) -> void
     def variations: () -> Array[ActiveStorage::Variation]
     def record_id: () -> Integer?
     def take_staged: () -> ActiveStorage::Blob?
+    def take_replaced: () -> bool
     def load_row: () -> nil
     def _preload_row: (Integer attachment_id, ActiveStorage::Blob? blob) -> nil
     def attached?: () -> bool
@@ -337,6 +339,10 @@ module ActiveStorage
     def _preload_rows: (Array[ActiveStorage::ManyAttachment] rows) -> nil
     def each: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[ActiveStorage::ManyAttachment]
     def map: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[untyped]
+    def select: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[ActiveStorage::ManyAttachment]
+    def reject: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[ActiveStorage::ManyAttachment]
+    def find: () { (ActiveStorage::ManyAttachment) -> untyped } -> ActiveStorage::ManyAttachment?
+    def filter_map: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[untyped]
     def size: () -> Integer
     def length: () -> Integer
     def count: () -> Integer
