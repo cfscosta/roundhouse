@@ -737,6 +737,7 @@ impl Reader<'_> {
             includes: Vec::new(),
             prepends: Vec::new(),
             unharnessed: None,
+            top_level_loads: Vec::new(),
             file_requires: Vec::new(),
         };
         // `config.include` modules, then the helper files' own `def`s
