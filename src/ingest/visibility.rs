@@ -760,20 +760,16 @@ impl Visibility {
             matches!((self.alternatives.get(&a), self.alternatives.get(&b)), (Some((sa, ba)), Some((sb, bb))) if sa == sb && ba != bb)
         };
         if let Some(previous) = self.known.get(&key).filter(|previous| !previous.iter().all(|p| alternative(*p, offset))) {
-            // A repeated ordinary constructor has the same implicit
-            // visibility on every definition. Keep the pre-existing duplicate
-            // bodies so semantic consumers (e.g. Alba's evidence gate) can
-            // reject them; a visibility marker still makes them ambiguous.
-            let implicit = if !class_side && PRIVATE_HOOKS.contains(&name.as_str()) {
-                MethodVisibility::Private
-            } else {
-                MethodVisibility::Public
-            };
+            // A redefinition under the visibility every earlier definition
+            // has (two `def`s below one `private`) is the same method
+            // replaced: each `def` takes the visibility in effect where it
+            // is, so they agree. Keep the pre-existing duplicate bodies so
+            // semantic consumers (e.g. Alba's evidence gate) can reject them;
+            // a named marker or a different visibility is still ambiguous.
             if self.changed.contains(&key)
-                || visibility != implicit
                 || previous
                     .iter()
-                    .any(|p| self.values[&(*p, name.clone())] != implicit)
+                    .any(|p| self.values[&(*p, name.clone())] != visibility)
             {
                 return Err(Self::unsupported(
                     file,
