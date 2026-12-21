@@ -902,6 +902,8 @@ mod has_many_delete_all;
 mod has_many_build_through_local;
 #[path = "emit_and_run/has_many_create_unsaved_owner.rs"]
 mod has_many_create_unsaved_owner;
+#[path = "emit_and_run/form_object_name_targets.rs"]
+mod form_object_name_targets;
 #[path = "emit_and_run/stdlib_uri_make_regexp.rs"]
 mod stdlib_uri_make_regexp;
 #[path = "emit_and_run/kernel_uri.rs"]
