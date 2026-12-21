@@ -81,7 +81,7 @@ module SQLite3
     def step
       raise SQLite3::Exception, "cannot use a closed statement" if @closed
       return nil if @done
-      rc = SQL.sqlite3_step(@stmt)
+      rc = @db._rh_step(@stmt)
       if rc == SQL::DONE
         @done = true
         return nil
@@ -280,9 +280,12 @@ module SQLite3
     def close
       @lock.synchronize do
         return nil if @closed
-        clear_authorizer_locked
-        rc = SQL.sqlite3_close(@dbh)
-        raise_error(rc) if rc != SQL::OK
+        # Not sqlite3_close, which refuses while a statement is open: the gem closes with close_v2 and never raises.
+        SQL.sqlite3_close_v2(@dbh)
+        unless @auth_slot.nil?
+          Database._rh_unregister_authorizer(@auth_slot)
+          @auth_slot = nil
+        end
         @closed = true
       end
       nil
@@ -435,7 +438,6 @@ module SQLite3
         ensure
           wrapped.close
         end
-        nil
       else
         wrapped
       end
@@ -461,6 +463,15 @@ module SQLite3
 
     def _rh_row(stmt)
       row(stmt)
+    end
+
+    # An authorizer SQLite calls again while stepping (it changed after the prepare) raises here, as in step_once.
+    def _rh_step(stmt)
+      Database._rh_clear_authorizer_exception(@auth_slot) unless @auth_slot.nil?
+      rc = SQL.sqlite3_step(stmt)
+      err = @auth_slot.nil? ? nil : Database._rh_take_authorizer_exception(@auth_slot)
+      raise err unless err.nil?
+      rc
     end
 
     def _rh_raise_error(rc)
@@ -588,6 +599,9 @@ module SQLite3
           out.push(SQL.sqlite3_column_int64(stmt, i))
         elsif t == SQL::FLOAT_TYPE
           out.push(SQL.sqlite3_column_double(stmt, i))
+        elsif t == SQL::BLOB_TYPE
+          # Not column_text: it stops at the first NUL byte of a BLOB.
+          out.push(SQL.rh_sqlite3_column_blob(stmt, i))
         else
           out.push(SQL.sqlite3_column_text(stmt, i))
         end

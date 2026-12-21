@@ -233,6 +233,8 @@ module ActiveRecord
     def joins_specs!: (String method, Array[String | Symbol] specs) -> Relation
     def joins!: (String | Symbol spec) -> Relation
     def joins_with_kind!: (String kind, String | Symbol spec) -> Relation
+    def normalize_join_kind: (String frag) -> String
+    def join_already_present?: (String frag) -> bool
     def join_fragment: (String | Symbol spec) -> String
     def join_fragment_for: (String kind, String | Symbol spec) -> String
     def left_outer_joins: (*(String | Symbol) specs) -> Relation
@@ -293,6 +295,7 @@ module ActiveRecord
     def none: () -> Relation
     def none!: () -> Relation
     def reload: () -> Relation
+    def reset: () -> Relation
     def load: () -> Relation
     def load_async: () -> Relation
     # `records` is `untyped`, NOT `Array[untyped]`: the body only stores

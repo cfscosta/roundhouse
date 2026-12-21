@@ -182,6 +182,7 @@ module ActiveRecord
     def self.schema_attribute_api_names: () -> Array[Symbol]
     def _attribute_api_read: (Symbol name) -> untyped
     def self.schema_columns: () -> Array[Symbol]
+    def self._resolve_attribute_alias: (String name) -> String
     def self.schema_time_columns: () -> Array[Symbol]
     def self.schema_date_columns: () -> Array[Symbol]
     def self.schema_boolean_columns: () -> Array[Symbol]

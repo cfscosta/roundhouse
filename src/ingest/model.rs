@@ -954,10 +954,11 @@ pub(super) fn ingest_model_body_items(
             span,
         }]);
     }
-    // Only `serialize` and `scope` beside the `define_method`s: the other macros are read from the statement, not from a rewritten Expr.
+    // `serialize`, `scope`, and association macros (`belongs_to`, `has_one`, `has_many`) beside or instead of `define_method`s.
     enum Unrolled {
         Serialize(Expr),
         Scope(crate::dialect::Scope),
+        Association(crate::dialect::Association, Span),
     }
     let mut macros = Vec::new();
     if let Some(methods) = super::define_method_loop::unroll_with_macros(stmt, owner, file, &mut macros)
@@ -966,6 +967,11 @@ pub(super) fn ingest_model_body_items(
             .map(|expr| match &*expr.node {
                 ExprNode::Send { recv: None, method, .. } if method.as_str() == "serialize" => Some(Unrolled::Serialize(expr)),
                 ExprNode::Send { recv: None, method, .. } if method.as_str() == "scope" => unrolled_scope(&expr).map(Unrolled::Scope),
+                ExprNode::Send { recv: None, method, .. }
+                    if matches!(method.as_str(), "belongs_to" | "has_one" | "has_many") =>
+                {
+                    unrolled_association(&expr, owner).map(|assoc| Unrolled::Association(assoc, expr.span))
+                }
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
@@ -977,6 +983,9 @@ pub(super) fn ingest_model_body_items(
             items.push(match item {
                 Unrolled::Serialize(expr) => ModelBodyItem::Unknown { expr, leading_comments, leading_blank_line: false },
                 Unrolled::Scope(scope) => ModelBodyItem::Scope { scope, leading_comments, leading_blank_line: false },
+                Unrolled::Association(assoc, assoc_span) => {
+                    ModelBodyItem::Association { assoc, leading_comments, leading_blank_line: false, span: assoc_span }
+                }
             });
         }
         for method in methods {
@@ -1112,11 +1121,141 @@ pub(super) fn ingest_model_body_items(
                     None => {} // unsupported options — fall through Unknown
                 }
             }
+            if matches!(name.as_str(), "broadcasts_refreshes" | "broadcasts_refreshes_to")
+                && call.block().is_none()
+            {
+                if let Some(out) = expand_broadcasts_refreshes(
+                    &call,
+                    name.as_str(),
+                    owner,
+                    file,
+                    leading_comments.clone(),
+                    span,
+                )? {
+                    return Ok(out);
+                }
+            }
         }
     }
     let mut items = vec![ingest_model_body_item(stmt, owner, file, leading_comments, class_consts)?];
     crate::dialect::replace_validation_callbacks(&mut items);
     Ok(items)
+}
+
+/// Expand turbo-rails' `broadcasts_refreshes` / `broadcasts_refreshes_to`
+/// declarations into their equivalent `after_*_commit` callbacks calling
+/// `::Turbo::StreamsChannel.broadcast_refresh_later_to` / `broadcast_refresh_to`.
+fn expand_broadcasts_refreshes(
+    call: &ruby_prism::CallNode<'_>,
+    name: &str,
+    owner: &ClassId,
+    file: &str,
+    leading_comments: Vec<Comment>,
+    span: Span,
+) -> IngestResult<Option<Vec<ModelBodyItem>>> {
+    let args: Vec<Node<'_>> = call
+        .arguments()
+        .map(|a| a.arguments().iter().collect())
+        .unwrap_or_default();
+    let mk = |node: ExprNode| Expr::new(span, node);
+    let streams_channel = || {
+        mk(ExprNode::Const {
+            path: vec![Symbol::from("::Turbo"), Symbol::from("StreamsChannel")],
+        })
+    };
+    let make_commit = |hook: &str, method: &str, target_expr: Expr, comments: Vec<Comment>| {
+        let broadcast_call = mk(ExprNode::Send {
+            recv: Some(streams_channel()),
+            method: Symbol::from(method),
+            args: vec![target_expr],
+            block: None,
+            parenthesized: true,
+        });
+        let block = mk(ExprNode::Lambda {
+            params: Vec::new(),
+            rest_param: None,
+            extra_params: Vec::new(),
+            block_param: None,
+            block_locals: Vec::new(),
+            body: broadcast_call,
+            block_style: crate::expr::BlockStyle::Brace,
+        });
+        ModelBodyItem::Unknown {
+            expr: mk(ExprNode::Send {
+                recv: None,
+                method: Symbol::from(hook),
+                args: Vec::new(),
+                block: Some(block),
+                parenthesized: false,
+            }),
+            leading_comments: comments,
+            leading_blank_line: false,
+        }
+    };
+
+    if name == "broadcasts_refreshes" {
+        if args.len() > 1 {
+            return Ok(None);
+        }
+        let create_stream = if let Some(arg) = args.first() {
+            ingest_expr(arg, file)?
+        } else {
+            let plural_name = crate::naming::pluralize_snake(
+                &owner
+                    .0
+                    .as_str()
+                    .trim_start_matches("::")
+                    .replace("::", "_"),
+            );
+            mk(ExprNode::Lit {
+                value: Literal::Str { value: plural_name },
+            })
+        };
+        return Ok(Some(vec![
+            make_commit("after_create_commit", "broadcast_refresh_later_to", create_stream, leading_comments),
+            make_commit("after_update_commit", "broadcast_refresh_later_to", mk(ExprNode::SelfRef), Vec::new()),
+            make_commit("after_destroy_commit", "broadcast_refresh_to", mk(ExprNode::SelfRef), Vec::new()),
+        ]));
+    }
+
+    // `broadcasts_refreshes_to(stream)` — symbol association/method name,
+    // literal stream string, or 0/1-param lambda.
+    if args.len() != 1 {
+        return Ok(None);
+    }
+    let stream_arg = &args[0];
+    let target_expr = if let Some(sym) = symbol_value(stream_arg) {
+        mk(ExprNode::Send {
+            recv: Some(mk(ExprNode::SelfRef)),
+            method: Symbol::from(sym.as_str()),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        })
+    } else {
+        let ingested = ingest_expr(stream_arg, file)?;
+        match &*ingested.node {
+            ExprNode::Lambda { params, rest_param, extra_params, .. }
+                if rest_param.is_none() && extra_params.is_empty() && params.len() <= 1 =>
+            {
+                let call_args = if params.is_empty() { vec![] } else { vec![mk(ExprNode::SelfRef)] };
+                mk(ExprNode::Send {
+                    recv: Some(ingested),
+                    method: Symbol::from("call"),
+                    args: call_args,
+                    block: None,
+                    parenthesized: true,
+                })
+            }
+            _ => ingested,
+        }
+    };
+    Ok(Some(vec![make_commit(
+        "after_commit",
+        "broadcast_refresh_later_to",
+        target_expr,
+        leading_comments,
+    )]))
 }
 
 /// What a `cattr_*` / `mattr_*` declaration's default does to a class
@@ -3012,6 +3151,14 @@ pub(super) struct ClassConsts {
     /// folded or not — anything an unqualified constant path's first
     /// segment could resolve to before Ruby reaches the top level.
     defined_names: crate::det::HashSet<String>,
+    /// Constants written more than once, written conditionally, mutated, or
+    /// aliased into a mutable binding (`ConstTaint::scan`), so runtime lookup
+    /// at validation time would disagree with the value at class load time.
+    pub(super) tainted_names: crate::det::HashSet<String>,
+    /// Untainted single-assigned constants in this class whose RHS is an array
+    /// literal (optionally `.freeze`d) that could not be statically folded into
+    /// `lists` (for example `RESERVED = [*OTHER, "x"].freeze`).
+    pub(super) runtime_array_names: crate::det::HashSet<String>,
     /// The class sits directly at the top level (`class User`, not
     /// `module Admin; class User` nor `class Admin::User`), so its
     /// lexical scope is only its own body. Set by `ingest_model`;
@@ -3072,9 +3219,25 @@ impl ClassConsts {
         // `NAME << x` leaves no value it could trust. Refusing beats a
         // wrong one: the validation stays the reported gap.
         let tainted = ConstTaint::scan(stmts);
+        self.tainted_names.extend(tainted.iter().cloned());
         for stmt in stmts {
             self.collect_stmt(stmt, &tainted, file);
         }
+    }
+
+    fn is_array_literal_node(node: &Node<'_>) -> bool {
+        if let Some(arr) = node.as_array_node() {
+            return arr.elements().iter().any(|el| el.as_splat_node().is_some());
+        }
+        if let Some(call) = node.as_call_node()
+            && call.name().as_slice() == b"freeze"
+            && call.arguments().is_none()
+            && call.block().is_none()
+            && let Some(recv) = call.receiver()
+        {
+            return Self::is_array_literal_node(&recv);
+        }
+        false
     }
 
     pub(super) fn collect_stmt(
@@ -3134,6 +3297,8 @@ impl ClassConsts {
         }
         if let Some(list) = list {
             self.lists.insert(name.clone(), list);
+        } else if Self::is_array_literal_node(&value) {
+            self.runtime_array_names.insert(name.clone());
         }
         if let Some(range) = range {
             self.ranges.insert(name.clone(), range);
@@ -4538,17 +4703,31 @@ fn parse_callback(
                 match key.as_str() {
                     // Every lifecycle listed (rails-settings-cached's `on: %i[create update destroy]`) is no `on:`
                     // at all; a subset of them fires on each lifecycle it names.
-                    // Not a validation hook's: there `on:` is the validation context, which a plain `valid?` lacks.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some_and(|list| {
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some_and(|list| {
                         let mut named: Vec<String> = list.elements().iter().filter_map(|e| symbol_value(&e)).collect();
                         named.sort();
                         named.dedup();
-                        list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                        if matches!(hook, CallbackHook::AfterCommit) {
+                            list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                        } else {
+                            false
+                        }
                     }) => {
                         saw_on = true;
                     }
-                    // A subset of them fires on each lifecycle it names, as several single-`on:` callbacks would.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some() => {
+                    // A subset of lifecycles (`on: %i[create update]`) fires on each lifecycle it names,
+                    // as several single-`on:` callbacks would. Custom validation contexts stay declined.
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some() => {
                         saw_on = true;
                         let list = assoc.value().as_array_node()?;
                         // `on: []` never fires in Rails, and no `on` here reads as every lifecycle.
@@ -4976,6 +5155,165 @@ fn unrolled_scope(expr: &Expr) -> Option<crate::dialect::Scope> {
     Some(crate::dialect::Scope { name, params, body: body.clone() })
 }
 
+fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::Association> {
+    use crate::dialect::{Association, Dependent, Touch};
+    let ExprNode::Send { method, args, block: None, .. } = &*expr.node else { return None };
+    let name_str = match &*args.first()?.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().to_string(),
+        ExprNode::Lit { value: Literal::Str { value } } => value.clone(),
+        _ => return None,
+    };
+    let name = Symbol::from(name_str.as_str());
+    let mut class_name: Option<String> = None;
+    let mut foreign_key: Option<String> = None;
+    let mut foreign_key_explicit = false;
+    let mut optional: Option<bool> = None;
+    let mut polymorphic: Option<bool> = None;
+    let mut dependent: Option<Dependent> = None;
+    let mut through: Option<String> = None;
+    let mut source: Option<String> = None;
+    let mut source_type: Option<String> = None;
+    let mut as_interface: Option<String> = None;
+    let mut primary_key: Option<String> = None;
+    let mut inverse_of: Option<String> = None;
+    let mut autosave: Option<bool> = None;
+    let mut validate: Option<bool> = None;
+    let mut touch: Option<Touch> = None;
+    let lit_str_or_sym = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        _ => None,
+    };
+    let lit_bool = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Bool { value } } => Some(*value),
+        _ => None,
+    };
+    for arg in &args[1..] {
+        let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
+        for (k, v) in entries {
+            let key = lit_str_or_sym(k)?;
+            match key.as_str() {
+                "class_name" => class_name = Some(lit_str_or_sym(v)?),
+                "foreign_key" => {
+                    foreign_key = Some(lit_str_or_sym(v)?);
+                    foreign_key_explicit = true;
+                }
+                "optional" => optional = Some(lit_bool(v)?),
+                "required" => optional = Some(!lit_bool(v)?),
+                "polymorphic" => polymorphic = Some(lit_bool(v)?),
+                "dependent" => {
+                    dependent = match lit_str_or_sym(v)?.as_str() {
+                        "destroy" => Some(Dependent::Destroy),
+                        "destroy_async" => Some(Dependent::DestroyAsync),
+                        "delete" => Some(Dependent::Delete),
+                        "delete_all" => Some(Dependent::DeleteAll),
+                        "nullify" => Some(Dependent::Nullify),
+                        "restrict_with_exception" | "restrict_with_error" => Some(Dependent::Restrict),
+                        _ => return None,
+                    };
+                }
+                "through" => through = Some(lit_str_or_sym(v)?),
+                "source" => source = Some(lit_str_or_sym(v)?),
+                "source_type" => source_type = Some(lit_str_or_sym(v)?),
+                "as" => as_interface = Some(lit_str_or_sym(v)?),
+                "primary_key" => primary_key = Some(lit_str_or_sym(v)?),
+                "inverse_of" => {
+                    if lit_bool(v) == Some(false) {
+                        inverse_of = None;
+                    } else {
+                        inverse_of = Some(lit_str_or_sym(v)?);
+                    }
+                }
+                "autosave" => autosave = Some(lit_bool(v)?),
+                "validate" => validate = Some(lit_bool(v)?),
+                "touch" => {
+                    touch = if lit_bool(v) == Some(true) {
+                        Some(Touch::UpdatedAt)
+                    } else if lit_bool(v) == Some(false) {
+                        None
+                    } else {
+                        Some(Touch::Column(Symbol::from(lit_str_or_sym(v)?.as_str())))
+                    };
+                }
+                _ => return None,
+            }
+        }
+    }
+    let owner_snake = snake_case(owner.0.as_str().rsplit("::").next().unwrap_or(owner.0.as_str()));
+    let class_explicit = class_name.is_some() || source_type.is_some();
+    let source_name = source.as_deref().map(Symbol::from);
+    match method.as_str() {
+        "belongs_to" => Some(Association::BelongsTo {
+            name,
+            target: class_name
+                .map(|s| ClassId(Symbol::from(s.as_str())))
+                .unwrap_or_else(|| ClassId(Symbol::from(camelize(name_str.as_str())))),
+            foreign_key: foreign_key
+                .map(|s| Symbol::from(s.as_str()))
+                .unwrap_or_else(|| Symbol::from(format!("{name_str}_id"))),
+            foreign_key_explicit,
+            optional: optional.unwrap_or(false),
+            polymorphic: polymorphic.unwrap_or(false),
+            polymorphic_targets: Vec::new(),
+            default: None,
+            touch,
+            foreign_type: None,
+            primary_key: primary_key.as_deref().map(Symbol::from),
+            scope: None,
+        }),
+        "has_one" => Some(Association::HasOne {
+            name,
+            target: class_name
+                .map(|s| ClassId(Symbol::from(s.as_str())))
+                .or_else(|| source_type.map(|s| ClassId(Symbol::from(s.as_str()))))
+                .or_else(|| source.map(|s| ClassId(Symbol::from(camelize(s.as_str())))))
+                .unwrap_or_else(|| ClassId(Symbol::from(camelize(name_str.as_str())))),
+            foreign_key: foreign_key
+                .map(|s| Symbol::from(s.as_str()))
+                .unwrap_or_else(|| match &as_interface {
+                    Some(intf) => Symbol::from(format!("{intf}_id")),
+                    None => Symbol::from(format!("{owner_snake}_id")),
+                }),
+            foreign_key_explicit,
+            dependent: dependent.unwrap_or_default(),
+            through: through.map(|s| Symbol::from(s.as_str())),
+            source: source_name,
+            class_explicit,
+            as_interface: as_interface.as_deref().map(Symbol::from),
+            scope: None,
+            autosave: autosave.unwrap_or(false),
+            validate: validate.unwrap_or(false),
+            primary_key: primary_key.as_deref().map(Symbol::from),
+            inverse_of: inverse_of.as_deref().map(Symbol::from),
+        }),
+        "has_many" => Some(Association::HasMany {
+            name,
+            target: class_name
+                .map(|s| ClassId(Symbol::from(s.as_str())))
+                .or_else(|| source_type.map(|s| ClassId(Symbol::from(s.as_str()))))
+                .or_else(|| source.map(|s| ClassId(Symbol::from(singularize_camelize(s.as_str())))))
+                .unwrap_or_else(|| ClassId(Symbol::from(singularize_camelize(name_str.as_str())))),
+            foreign_key: foreign_key
+                .map(|s| Symbol::from(s.as_str()))
+                .unwrap_or_else(|| match &as_interface {
+                    Some(intf) => Symbol::from(format!("{intf}_id")),
+                    None => Symbol::from(format!("{owner_snake}_id")),
+                }),
+            foreign_key_explicit,
+            through: through.map(|s| Symbol::from(s.as_str())),
+            source: source_name,
+            class_explicit,
+            dependent: dependent.unwrap_or_default(),
+            as_interface: as_interface.as_deref().map(Symbol::from),
+            scope: None,
+            primary_key: primary_key.as_deref().map(Symbol::from),
+            inverse_of: inverse_of.as_deref().map(Symbol::from),
+            extension: Vec::new(),
+        }),
+        _ => None,
+    }
+}
+
 fn parse_scope(
     call: &ruby_prism::CallNode<'_>,
     file: &str,
@@ -5274,7 +5612,7 @@ fn parse_association(
             match key.as_str() {
                 // `"::Portal"` keeps its root until `resolve_namespaced_targets`, which looks nowhere else for it.
                 "class_name" => {
-                    class_name = string_value(&value);
+                    class_name = string_value(&value).or_else(|| symbol_value(&value));
                     // `class_name: Doorkeeper.config.access_token_class.to_s`: what the initializers leave it naming, once known.
                     if class_name.is_none()
                         && let Ok(expr) = ingest_expr(&value, file)

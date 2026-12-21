@@ -168,11 +168,14 @@ fn collect_untyped(e: &Expr, path: &str, out: &mut Vec<String>) {
         ExprNode::Return { value } => {
             collect_untyped(value, &format!("{path}/return.value"), out)
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, block } => {
             if let Some(args) = args {
                 for (i, a) in args.iter().enumerate() {
                     collect_untyped(a, &format!("{path}/super.arg[{i}]"), out);
                 }
+            }
+            if let Some(b) = block {
+                collect_untyped(b, &format!("{path}/super.block"), out);
             }
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
@@ -813,10 +816,14 @@ fn untyped_subexpressions_baseline() {
     // `values`, `texts` and `attr` as `enum_int` does (+9, in active_record/base.rb); base.rbs types them for the RBS-paired
     // gate.
     // MEASURED 1657 merging origin/main's sum_sql and sum_integer (+3) with the above.
-    // MEASURED 1659 on `joins_with_kind!` / `join_fragment_for` consulting `@model._join_tail(spec)` (1657):
-    // `joins_specs!` / `joins!` thread the unseeded `spec` through the kind-aware helper (+2, in
-    // active_record/relation.rb); relation.rbs and base.rbs type them for the RBS-paired gate.
-    const CEILING: usize = 1659;
+    // MEASURED 1662 on `ActiveRecord::Result.inserting` (1657): the inlined `insert_all` hands each given row, an
+    // attribute Hash of mixed values, to its block and keeps the Hash the block answers (+5, in
+    // active_record/connection.rb).
+    // MEASURED 1665 on `joins_with_kind!` / `join_fragment_for` / `join_already_present?` consulting
+    // `@model._join_tail(spec)` and deduplicating join kinds (1662): `joins_specs!` / `joins!` thread the
+    // unseeded `spec` through the kind-aware helper (+3, in active_record/relation.rb); relation.rbs and
+    // base.rbs type them for the RBS-paired gate.
+    const CEILING: usize = 1665;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

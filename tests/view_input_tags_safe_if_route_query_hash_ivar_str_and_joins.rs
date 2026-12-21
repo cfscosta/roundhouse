@@ -41,6 +41,15 @@ fn view_input_tags_safe_if_route_query_hash_ivar_str_and_joins() {
   create_table "tags", force: :cascade do |t|
     t.string "name"
   end
+  create_table "taggings", force: :cascade do |t|
+    t.integer "board_id"
+    t.integer "tag_id"
+  end
+  create_table "notes", force: :cascade do |t|
+    t.integer "notable_id"
+    t.string "notable_type"
+    t.string "body"
+  end
 end
 "#,
         )
@@ -53,6 +62,7 @@ end
       patch :properties
     end
   end
+  get "/top(/:length)", to: "demos#inputs", as: :top
   get "/demo_inputs", to: "demos#inputs"
 end
 "#,
@@ -61,6 +71,24 @@ end
             "app/models/board.rb",
             r#"class Board < ApplicationRecord
   has_many :cards
+  has_many :taggings
+  has_many :tags, through: :taggings
+  has_many :notes, as: :notable
+end
+"#,
+        )
+        .write(
+            "app/models/tagging.rb",
+            r#"class Tagging < ApplicationRecord
+  belongs_to :board
+  belongs_to :tag
+end
+"#,
+        )
+        .write(
+            "app/models/note.rb",
+            r#"class Note < ApplicationRecord
+  belongs_to :notable, polymorphic: true
 end
 "#,
         )
@@ -103,6 +131,7 @@ end
   def inputs
     @live = params[:live] == "1"
     @days = 7
+    @length = "7"
     @back = { q: "rust" }
     @entry_name = "roundhouse"
     render :inputs
@@ -114,6 +143,18 @@ end
 
   def self.boards_left_joined(rel)
     rel.left_joins(:cards).distinct.order(:id).to_a
+  end
+
+  def self.boards_joins_then_left_joins(rel)
+    rel.joins(:cards).left_joins(:cards).distinct.order(:id).to_a
+  end
+
+  def self.boards_left_joined_tags(rel)
+    rel.left_joins(:tags).distinct.order(:id).to_a
+  end
+
+  def self.boards_joined_notes(rel)
+    rel.joins(:notes).distinct.order(:id).to_a
   end
 
   private
@@ -134,6 +175,8 @@ end
   <div id="badge"><%= @live ? live_badge("Live") : state_badge("none", "Offline") %></div>
   <div id="opt-badge"><%= state_badge("ok", "Ready") if @live %></div>
   <%= link_to "Back", settings_tags_path(@back) %>
+  <span id="bare-path"><%= settings_tags_path(@back) %></span>
+  <span id="opt-seg"><%= top_path(@length) %></span>
   <%= form_with url: settings_tags_path(back_params), method: :get do %>
     <button type="submit">Go</button>
   <% end %>
@@ -186,6 +229,8 @@ raise "missing file input: #{body1}" unless body1.include?('<input type="file" n
 raise "escaped badge leak: #{body1}" if body1.include?("&lt;span")
 raise "missing offline badge: #{body1}" unless body1.include?('<div id="badge"><span class="badge is-none"><span class="dot"></span><span>Offline</span></span></div>')
 raise "missing back link query: #{body1}" unless body1.include?('href="/settings_tags?q=rust"')
+raise "missing bare path query: #{body1}" unless body1.include?('<span id="bare-path">/settings_tags?q=rust</span>')
+raise "missing optional seg path: #{body1}" unless body1.include?('<span id="opt-seg">/top/7</span>')
 raise "missing form back_params query: #{body1}" unless body1.include?('action="/settings_tags?q=ruby"')
 raise "missing properties form query: #{body1}" unless body1.include?('action="/settings_tags/roundhouse/properties?q=rust"')
 
@@ -217,6 +262,14 @@ joined = DemosController.boards_with_cards_for(Board.all)
 raise "joins(:cards) got #{joined.map(&:name).inspect}" unless joined.map(&:name) == ["With Card"]
 left = DemosController.boards_left_joined(Board.all)
 raise "left_joins(:cards) got #{left.map(&:name).inspect}" unless left.map(&:name) == ["With Card", "Empty"]
+dedup = DemosController.boards_joins_then_left_joins(Board.all)
+raise "joins+left_joins dedup got #{dedup.map(&:name).inspect}" unless dedup.map(&:name) == ["With Card"]
+left_through = DemosController.boards_left_joined_tags(Board.all)
+raise "left_joins(:tags) through dropped empty boards: #{left_through.map(&:name).inspect}" unless left_through.map(&:name) == ["With Card", "Empty"]
+Note.create!(notable_id: b2.id, notable_type: "Card", body: "wrong type")
+Note.create!(notable_id: b1.id, notable_type: "Board", body: "right type")
+poly = DemosController.boards_joined_notes(Board.all)
+raise "polymorphic joins(:notes) leaked wrong type: #{poly.map(&:name).inspect}" unless poly.map(&:name) == ["With Card"]
 begin
   Board.all.joins(:nonexistent)
   raise "unknown join did not raise"
