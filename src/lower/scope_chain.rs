@@ -8083,8 +8083,10 @@ mod tests {
         let owner = ClassId(Symbol::from("User"));
         rewrite_call_site(&mut expr, &regs(&scopes, &models, &assocs), None, Some(&owner));
 
-        // `Ban.create!(ip_address: ip, user_id: @id)`
-        let ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node else {
+        // `if new_record? then raise …; Ban.create!(ip_address: ip, user_id: @id)`
+        let ExprNode::Seq { exprs } = &*expr.node else { panic!("expected the unsaved-owner guard, got {:?}", expr.node) };
+        assert!(matches!(&*exprs[0].node, ExprNode::If { .. }), "guard {:?}", exprs[0].node);
+        let ExprNode::Send { recv: Some(r), method, args, .. } = &*exprs[1].node else {
             panic!("expected Send, got {:?}", expr.node);
         };
         assert_eq!(method.as_str(), "create!");
@@ -8133,7 +8135,8 @@ mod tests {
         let mut r = regs(&scopes, &models, &assocs);
         r.owner_objects = true;
         rewrite_call_site(&mut expr, &r, None, Some(&owner));
-        let ExprNode::Send { args, .. } = &*expr.node else { panic!("expected Send, got {:?}", expr.node) };
+        let created = match &*expr.node { ExprNode::Seq { exprs } => exprs.last().unwrap(), _ => &expr };
+        let ExprNode::Send { args, .. } = &*created.node else { panic!("expected Send, got {:?}", created.node) };
         let ExprNode::Hash { entries, .. } = &*args[0].node else { panic!("expected a hash, got {:?}", args[0].node) };
         let (k, v) = entries.last().expect("an appended entry");
         assert!(matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "user"), "key {:?}", k.node);
