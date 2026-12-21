@@ -175,7 +175,8 @@ puts "locate_signed passed"
 /// however long the list is, and what only may be a list is one as well,
 /// a list of lists too. A list whose own block attaches something keeps its
 /// record, and a blob attached already stays attached once: the index is
-/// the one of Rails' own migration.
+/// the one of Rails' own migration. Whether it is takes one query for a
+/// blob, which reads none of the others.
 #[test]
 fn a_list_held_in_a_value_attaches_each_element() {
     many_app()
@@ -251,6 +252,9 @@ raise "a copy of none" unless Doc.copy_of(Doc.create!(name: "bare")).copied == [
 
 doc.copy_all
 raise "copied twice #{Doc.find(doc.id).copied}" unless Doc.find(doc.id).copied == ["a.png", "b.png"]
+asked = []
+ActiveSupport::Notifications.subscribed(->(*event) { asked << event.last[:sql] }, "sql.active_record") { doc.put_all(blobs) }
+raise "asked #{asked}" unless asked.length == 2 && asked.none? { |sql| sql.include?("active_storage_blobs") }
 written = Doc.create!(name: "written")
 written.put_written_out(blobs)
 raise "written out #{Doc.find(written.id).copied}" unless Doc.find(written.id).copied == ["a.png", "b.png"]

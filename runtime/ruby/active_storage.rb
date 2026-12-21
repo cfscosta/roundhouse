@@ -1987,14 +1987,18 @@ module ActiveStorage
     # unique for a record, a name and a blob.
     def attach_blob(blob)
       @rows_loaded = false
-      rows = attachments
-      i = 0
-      while i < rows.length
-        held = rows[i].blob
-        return nil if !(held.nil?) && held.id == blob.id
-        i += 1
-      end
+      return nil if _attached_already?(blob)
       _insert_attachment(blob)
+    end
+
+    def _attached_already?(blob)
+      return false if @record_id.nil? || @record_id == 0
+      sql = "SELECT id FROM active_storage_attachments WHERE record_type = " +
+            ActiveRecord.adapter.escape_value(@record_type) +
+            " AND record_id = " + ActiveRecord::Relation.marked_literal(@record_id) +
+            " AND name = " + ActiveRecord.adapter.escape_value(@name) +
+            " AND blob_id = " + ActiveRecord.adapter.escape_value(blob.id) + " LIMIT 1"
+      ActiveRecord.adapter.select_rows(sql).length > 0
     end
 
     def _insert_attachment(blob)
