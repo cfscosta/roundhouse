@@ -167,6 +167,23 @@ module Suite
   end
 end
 "##;
+    let compound_test = r##"require "test_helper"
+
+module ActionText
+  class CompoundHelperTest < ActiveSupport::TestCase
+    def self.helper
+      "AT-OK"
+    end
+
+    VALUE = helper.freeze
+
+    test "runtime-namespaced compound test class keeps class helpers" do
+      assert_equal "AT-OK", VALUE
+      assert_equal "AT-OK", self.class.helper
+    end
+  end
+end
+"##;
     let overlay = || {
         emit_and_run::real_blog()
             .write("config/routes.rb", ROUTES)
@@ -175,7 +192,9 @@ end
             .write("app/controllers/echo_controller.rb", ECHO_CONTROLLER)
             .write("test/controllers/parity_batch_controller_test.rb", TEST_FILE)
             .write("test/models/suite/namespaced_helper_test.rb", namespaced_test)
+            .write("test/models/action_text/compound_helper_test.rb", compound_test)
     };
     overlay().run_test("test/controllers/parity_batch_controller_test.rb").assert_passes();
     overlay().run_test("test/models/suite_namespaced_helper_test.rb").assert_passes();
+    overlay().run_test("test/models/action_text_compound_helper_test.rb").assert_passes();
 }

@@ -230,6 +230,7 @@ pub mod column_ops;
 pub mod generated_write_guard;
 pub mod signed_id;
 pub(crate) mod secure_token;
+mod active_model_name;
 pub mod rich_text;
 pub mod known_super_forwarding;
 pub mod plain_text_attr;
@@ -418,6 +419,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // calls `where_range_split` later consumes. Empty runs_after of its
     // own — the dependent is the later pass.
     ("time_calendar", &[]),
+    // Reads a class's `include ActiveModel::Model`, which the
+    // `active_model_model` pass below drops.
+    ("active_model_name", &[]),
     ("route_param_recall", &[]),
     ("expect_string_key", &[]),
     ("blank", &[]),
@@ -680,8 +684,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // `include ActiveModel::Model` on a library class → a synthesized
     // `initialize(attributes = {})` / `valid?` / `persisted?`, and the
     // include dropped. Reads only the class's own writer surface and
-    // writes only new methods, so no ordering constraints.
-    ("active_model_model", &[]),
+    // writes only new methods; `active_model_name` must have read the
+    // include first.
+    ("active_model_model", &["active_model_name"]),
     ("update_kwargs", &["generated_write_guard"]),
     // `record.update!(creator: user)` -> `update!(creator_id: user.id)`.
     // AFTER `update_kwargs`, which INLINES the same shape into typed
@@ -928,7 +933,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     // Not fused: a local bound to `arel_table` is a whole-body fact, which a per-node rewrite cannot see
     arel_attribute::apply_arel_attribute_lowering(app);
     crate::timings::phase("post-analyze: fused send rewrites", || {
-        fused::apply_fused_independent_rewrites(app);
+        fused::apply_fused_independent_rewrites(app, target);
     });
     save_without_validation::apply_bare_model_saves(app);
     defined_ivar_read::apply_defined_ivar_read_lowering(app);
@@ -963,6 +968,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("errors_full_messages");
     ran!("each_with_index");
     ran!("time_calendar");
+    active_model_name::lower_active_model_name(app);
+    ran!("active_model_name");
     route_param_recall::apply_route_param_recall(app);
     ran!("route_param_recall");
     expect_string_key::apply_expect_string_keys(app);
@@ -1115,7 +1122,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("dead_default");
     diags.extend(errors_add::apply_errors_add_lowering(app));
     ran!("errors_add");
-    diags.extend(errors_index::apply_errors_index_lowering(app));
+    diags.extend(errors_index::apply_errors_index_lowering_for(app, target));
     ran!("errors_index");
     human_attribute_name::apply_human_attribute_name_lowering(app);
     ran!("human_attribute_name");
@@ -1332,6 +1339,11 @@ pub(crate) fn for_each_test_body(
             f(&mut t.body);
         }
         for h in &mut tm.helpers {
+            for p in &mut h.params {
+                if let Some(default) = &mut p.default {
+                    f(default);
+                }
+            }
             f(&mut h.body);
         }
     }

@@ -2519,6 +2519,14 @@ end
             });
         }
     }
+    if app.gem_lock.as_ref().and_then(|lock| lock.version_of("turbo-rails")).is_some_and(turbo_rails_broadcast_delta)
+        && let Ok(mut synth) = crate::runtime_src::parse_methods("def config_turbo_broadcast_delta\n  true\nend\n")
+    {
+        app.rails_application
+            .get_or_insert_with(crate::ingest::rails_application_class)
+            .methods
+            .append(&mut synth);
+    }
 
     // Top-level constants an initializer defines that are not mixins —
     // kept or dropped after every app file is read (see
@@ -4395,7 +4403,7 @@ pub(crate) const APP_REQUIRABLE_STDLIB: &[&str] = &[
     "digest/md5", "digest/sha1", "digest/sha2", "English", "erb", "etc", "fileutils", "find",
     "forwardable", "io/console", "io/nonblock", "io/wait", "ipaddr", "json", "logger",
     "monitor", "net/http", "observer", "open3", "openssl", "optparse", "ostruct", "pathname",
-    "pp", "pty", "securerandom", "set", "shellwords", "singleton", "socket", "stringio",
+    "pp", "prism", "pty", "securerandom", "set", "shellwords", "singleton", "socket", "stringio",
     "strscan", "tempfile", "time", "timeout", "tmpdir", "uri", "weakref", "yaml", "zlib",
 ];
 
@@ -18540,6 +18548,20 @@ pub(super) fn show_exceptions_method(source: &[u8], file: &str) -> Option<String
     ))
 }
 
+/// Whether a locked `turbo-rails` version is `>= 2.0.21`, where
+/// `capture_turbo_stream_broadcasts` with a block captures only the delta
+/// emitted during the block instead of the cumulative stream log.
+fn turbo_rails_broadcast_delta(version: &str) -> bool {
+    let mut parts = version.split('.').map(|part| {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().unwrap_or(0)
+    });
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    (major, minor, patch) >= (2, 0, 21)
+}
+
 pub(super) fn extract_config_time_zone(source: &[u8]) -> Option<String> {
     let source = String::from_utf8_lossy(source);
     for line in source.lines() {
@@ -18678,13 +18700,22 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
     };
     let mut reopened: Vec<LibraryClass> = Vec::new();
     let mut nested: Vec<(String, LibraryClass)> = Vec::new();
-    for lc in classes {
+    for mut lc in classes {
         let name = lc.name.0.as_str().trim_start_matches("::").to_string();
         if !lc.is_module
             && lc.parent.is_none()
             && RAILS_TEST_BASES.iter().any(|(base, _)| *base == name.as_str())
         {
             if lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance) || !lc.constants.is_empty() {
+                // `helper_kwargs` cannot flatten call sites of methods with `*rest`
+                // or `**kwrest` (`ready_loop(board: nil, **choices)`,
+                // `account_group(*agents, owner: ...)`), so those methods must keep
+                // their source Ruby keyword parameters rather than positional slots.
+                for m in &mut lc.methods {
+                    if m.params.iter().any(|p| p.from_kwrest || p.rest) {
+                        restore_source_keywords(&mut m.params);
+                    }
+                }
                 reopened.push(lc);
             }
             continue;
@@ -18997,8 +19028,13 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
         else {
             continue;
         };
-        for lc in classes {
+        for mut lc in classes {
             if wanted.iter().any(|w| w == &lc.name.0) {
+                for m in &mut lc.methods {
+                    if m.params.iter().any(|p| p.from_kwrest || p.rest) {
+                        restore_source_keywords(&mut m.params);
+                    }
+                }
                 out.push(lc);
             }
         }
@@ -19027,6 +19063,27 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
         .into_iter()
         .map(|f| (f, false))
         .collect();
+    // Direct non-test helper/stub files under `test/` (e.g. `test/vknowledge_stubs.rb`,
+    // `test/pool_image_stubs.rb`), excluding `test_helper.rb`, system test base,
+    // and `*_test.rb`.
+    let test_root = dir.join("test");
+    if vfs.is_dir(&test_root) {
+        let mut root_entries: Vec<PathBuf> = vfs
+            .read_dir(&test_root)?
+            .into_iter()
+            .filter(|entry| {
+                if vfs.is_dir(entry) || entry.extension().and_then(|e| e.to_str()) != Some("rb") {
+                    return false;
+                }
+                let Some(fname) = entry.file_name().and_then(|n| n.to_str()) else { return false };
+                fname != "test_helper.rb"
+                    && fname != "application_system_test_case.rb"
+                    && !fname.ends_with("_test.rb")
+            })
+            .collect();
+        root_entries.sort();
+        candidates.extend(root_entries.into_iter().map(|entry| (entry, false)));
+    }
     candidates.extend(test_files.iter().map(|f| (f.clone(), true)));
     let mut out = Vec::new();
     for (entry, in_test_folder) in candidates {
@@ -19048,9 +19105,13 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
         else {
             continue;
         };
-        let Some(top) = classes.iter().find(|c| {
-            !c.name.0.as_str().contains("::") && (c.is_module || !in_test_folder)
-        }) else {
+        let top_level = |c: &&LibraryClass| !c.name.0.as_str().contains("::");
+        // Not the first top-level declaration: classes come before modules, and a test includes the helper module by name.
+        let Some(top) = classes
+            .iter()
+            .find(|c| top_level(c) && c.is_module)
+            .or_else(|| classes.iter().find(|c| top_level(c) && !in_test_folder))
+        else {
             continue;
         };
         if shared.iter().any(|lc| lc.name == top.name) {
@@ -19429,6 +19490,9 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
                 }
             }
         }
+        for (_, value) in &mut tm.constants {
+            unqualify_helper_constants(value, &qualified);
+        }
     }
 
     // Every constant the class can be given, under its name in the class: a shared one by its module's own name.
@@ -19508,9 +19572,23 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
             placed.extend(chosen.iter().filter(|i| !placed.contains(i)).copied().collect::<Vec<_>>());
         }
     }
-    for i in placed {
-        tm.constants.push(offered[i].clone());
+    // Prepend spliced helper / reopened-base constants ahead of the test
+    // class's own constants so declarations like `ISSUER = V360_ISSUER`
+    // see the inherited constant already defined (and locally owned).
+    let mut spliced: Vec<(Symbol, crate::expr::Expr)> = placed.into_iter().map(|i| offered[i].clone()).collect();
+    spliced.append(&mut tm.constants);
+    // Not the new ones simply ahead: RSpec splices again, and a constant an earlier round placed may be what a new one reads.
+    let mut ordered: Vec<(Symbol, crate::expr::Expr)> = Vec::with_capacity(spliced.len());
+    while !spliced.is_empty() {
+        let names: Vec<Symbol> = spliced.iter().map(|(n, _)| n.clone()).collect();
+        let ready = spliced.iter().position(|(name, value)| {
+            let mut reads = crate::det::HashSet::default();
+            collect_referenced_names(value, &mut crate::det::HashSet::default(), &mut reads);
+            !names.iter().any(|other| other != name && reads.contains(other))
+        });
+        ordered.push(spliced.remove(ready.unwrap_or(0)));
     }
+    tm.constants = ordered;
 }
 
 /// Every method-ish and constant name an expression mentions.
