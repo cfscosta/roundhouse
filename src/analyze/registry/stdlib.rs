@@ -280,7 +280,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "Turbo::StreamsChannel", &[
         ("broadcast_append_to", Ty::Nil), ("broadcast_prepend_to", Ty::Nil),
         ("broadcast_replace_to", Ty::Nil), ("broadcast_update_to", Ty::Nil),
-        ("broadcast_remove_to", Ty::Nil),
+        ("broadcast_remove_to", Ty::Nil), ("broadcast_refresh_to", Ty::Nil),
+        ("broadcast_refresh_later_to", Ty::Nil),
     ], &[]);
     // turbo-rails' helper modules, which a component includes (maybe's ApplicationComponent); the runtime defines
     // them empty, as a template's `turbo_frame_tag` is lowered where it is written.
@@ -1306,6 +1307,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActionController::UnknownFormat", None),
         ("ActionController::BadRequest", None),
         ("ActionController::InvalidAuthenticityToken", None),
+        ("ActionController::InvalidCrossOriginRequest", None),
         ("ActionController::RoutingError", Some(("failures", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }))),
         ("AbstractController::ActionNotFound", None),
     ] {
@@ -1353,6 +1355,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("compress=", Ty::Bool),
         ("compression_threshold", Ty::Int),
         ("compression_threshold=", Ty::Int),
+        ("[]", Ty::Untyped),
+        ("[]=", Ty::Untyped),
     ]);
     register_stdlib_class(classes, "ActiveRecord::Encryption", &[
         ("config", ar_enc_config),
@@ -2120,6 +2124,15 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("capture3", Ty::Tuple { elems: vec![Ty::Str, Ty::Str, Ty::Untyped].into() }),
     ], &[]);
     register_stdlib_class(classes, "Find", &[("find", Ty::Untyped), ("prune", Ty::Bottom)], &[]);
+    register_stdlib_class(classes, "Prism", &[
+        ("parse", Ty::Untyped),
+        ("parse_file", Ty::Untyped),
+        ("lex", Ty::Untyped),
+        ("lex_file", Ty::Untyped),
+    ], &[]);
+    for name in ["Prism::ParseResult", "Prism::Node"] {
+        register_stdlib_class(classes, name, &[], &[]);
+    }
     for (class, method) in BUILTIN_BLOCK_VALUE_METHODS {
         classes
             .entry(ClassId(Symbol::from(*class)))

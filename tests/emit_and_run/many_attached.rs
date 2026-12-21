@@ -168,3 +168,63 @@ puts "locate_signed passed"
         )
         .assert_passes();
 }
+
+/// A list held in a value, or splatted, attaches each of its elements:
+/// `from_attachable` takes one attachable, so the first attached nothing
+/// and the second raised for any number but one. The proxy is read once,
+/// however long the list is, and what only may be a list is one as well.
+#[test]
+fn a_list_held_in_a_value_attaches_each_element() {
+    many_app()
+        .edit(
+            "app/models/doc.rb",
+            "  has_many_attached :uploads\n",
+            r#"  has_many_attached :uploads
+  has_many_attached :copies
+
+  def copy_all
+    copies.attach(uploads.map(&:blob))
+  end
+
+  def put_all(blobs)
+    copies.attach(*blobs)
+  end
+
+  def put(attachable)
+    copies.attach(attachable)
+  end
+
+  def copied = copies.map { |copy| copy.filename.to_s }
+
+  def self.copy_of(doc)
+    create!(name: "copy").copies.attach(doc.uploads.map(&:blob))
+    Doc.find(order(:id).last.id)
+  end
+"#,
+        )
+        .run_ruby(
+            r##"
+doc = Doc.attach_two
+doc.copy_all
+names = Doc.find(doc.id).copied
+raise "copied #{names.inspect}" unless names == ["a.png", "b.png"]
+
+blobs = doc.uploads.map(&:blob)
+got = { [blobs] => 2, [blobs.first] => 1, [nil] => 0, [[]] => 0 }.map do |given, count|
+  splat = Doc.create!(name: "splat")
+  splat.put_all(given.first)
+  value = Doc.create!(name: "value")
+  value.put(given.first)
+  [ Doc.find(splat.id).copied, Doc.find(value.id).copied ] == [ %w[a.png b.png].first(count) ] * 2
+end
+raise "splat, value: #{got.inspect}" unless got.all?
+
+before = Doc.count
+raise "one copy" unless Doc.copy_of(doc).copied == ["a.png", "b.png"] && Doc.count == before + 1
+raise "a copy of none" unless Doc.copy_of(Doc.create!(name: "bare")).copied == [] && Doc.count == before + 3
+
+puts "lists attached"
+"##,
+        )
+        .assert_passes();
+}

@@ -275,6 +275,17 @@ module ActiveRecord
     def values_at(*methods)
       methods.flatten.map { |method| public_send(method) }
     end
+
+    # Rails' `attribute_in_database`: parse temporal columns' stored timestamp
+    # strings into zoned `Time` objects, matching `#slice` and column readers.
+    def attribute_in_database(name)
+      val = attribute_was(name.to_s)
+      if val.is_a?(String) && self.class.schema_time_columns.include?(name.to_sym)
+        ActiveSupport.present_db(ActiveSupport.parse_db_time(val))
+      else
+        val
+      end
+    end
   end
 
   class Connection

@@ -444,7 +444,17 @@ module ActionView
     # `html_escape` passes `SafeString` (`raw(...)`) through unchanged on CRuby,
     # so always escape double quotes afterwards to prevent attribute breakout.
     def self.button_to_attr_escape(s)
-      html_escape(s).gsub("\"", "&quot;")
+      attr_escape(s)
+    end
+
+    # Rails' `tag_option`: the value is escaped, then a double quote is encoded as well, whether or not the value is
+    # html-safe. `html_escape` leaves a `raw(...)` value as it is, and written between double quotes a `"` in it
+    # would close the attribute and let the rest open another (`title: raw('" onmouseover=alert(1) x="')`).
+    def self.attr_escape(s)
+      escaped = html_escape(s)
+      # Most values hold no quote: they come back as `html_escape` returned them, with no second copy.
+      return escaped unless escaped.include?("\"")
+      escaped.gsub("\"", "&quot;")
     end
 
     def self.button_to_params_opt(opts)
@@ -1389,7 +1399,7 @@ module ActionView
 
     # The src as `render_attrs` writes it inside `image_tag`.
     def self.image_tag_around(head, source, tail)
-      "#{head}#{html_escape(attr_value_text("src", image_path(source)))}#{tail}"
+      "#{head}#{attr_escape(attr_value_text("src", image_path(source)))}#{tail}"
     end
 
     # `content_tag :span, text, title: "..."` → `<span title="...">text</span>`.
@@ -1931,6 +1941,77 @@ module ActionView
       end
     end
 
+    # Rails' `escape_javascript` (`JS_ESCAPE_MAP`): a backslash, `</`, a
+    # line break (`\r\n`, `\n`, `\r`), a quote, a backquote and `$` are
+    # escaped for a JavaScript string literal, U+2028 and U+2029 written
+    # as HTML entities. nil is "".
+    JS_ESCAPES = {
+      "\\" => "\\\\",
+      "</" => "<\\/",
+      "\r\n" => "\\n",
+      "\n" => "\\n",
+      "\r" => "\\n",
+      "\"" => "\\\"",
+      "'" => "\\'",
+      "`" => "\\`",
+      "$" => "\\$",
+    }.freeze
+
+    # Not in the pattern: emitters spell U+2028 in a regexp as escapes Go, Crystal and Python refuse, so the two are replaced as Strings.
+    JS_ESCAPE_PATTERN = /(\\|<\/|\r\n|[\n\r"']|[`]|[$])/.freeze
+
+    def self.escape_javascript(text)
+      return "" if text.nil?
+      text.gsub(JS_ESCAPE_PATTERN, JS_ESCAPES).gsub("\u2028", "&#x2028;").gsub("\u2029", "&#x2029;")
+    end
+
+    # Rails' `time_select` (`Tags::TimeSelect`, actionview 8.1): the date as
+    # three hidden fields, then the hour select, " : ", and the minute
+    # select, each select carrying `attrs`. `value` is the record's as text
+    # (a column's text or a Time's `to_s`); blank takes `now` (the request's
+    # time, `YYYY-MM-DD HH:MM:SS`) with the `default:` hour and minute
+    # given (-1 when not), as Rails' `default_datetime` fills what `default:` leaves out.
+    # `hidden_attrs` is the html options' `disabled`, which Rails' hidden
+    # date fields carry too.
+    def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs, separator)
+      s = value
+      if s.length == 8 && s[2, 1] == ":"
+        s = "2000-01-01 " + s
+      end
+      if s.length == 5 && s[2, 1] == ":"
+        s = "2000-01-01 " + s + ":00"
+      end
+      # Not assigned in each branch: Go scopes a variable to the branch that declares it.
+      given = s.length >= 16
+      src = given ? s : now
+      y = src[0, 4].to_i
+      mo = src[5, 2].to_i
+      d = src[8, 2].to_i
+      h = src[11, 2].to_i
+      m = src[14, 2].to_i
+      h = hour if !given && hour >= 0
+      m = minute if !given && minute >= 0
+      out = %(<input type="hidden" id="#{id}_1i" name="#{name}(1i)]" value="#{y}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + time_select_options(name, id, 4, h, 24, attrs)
+      out = out + separator
+      out = out + time_select_options(name, id, 5, m, 60, attrs)
+      out
+    end
+
+    # One of `time_select_html`'s selects: two-digit options 0...count, `selected` the one that matches.
+    def self.time_select_options(name, id, part, selected, count, attrs)
+      out = %(<select id="#{id}_#{part}i" name="#{name}(#{part}i)]"#{attrs}>\n)
+      i = 0
+      while i < count
+        text = i < 10 ? "0#{i}" : i.to_s
+        out = out + (i == selected ? %(<option value="#{text}" selected="selected">#{text}</option>\n) : %(<option value="#{text}">#{text}</option>\n))
+        i += 1
+      end
+      out + "</select>\n"
+    end
+
     # ` value="…"` for a `form.datetime_local_field` on a datetime or
     # date column (Rails 8.1.4's `DatetimeLocalField`, `%Y-%m-%dT%T`),
     # from the value's text: a stored timestamp, or a Time's `to_s`,
@@ -2177,7 +2258,7 @@ module ActionView
               out = out + " class=\""
               v.each do |class_k, class_v|
                 unless class_v.nil? || class_v.to_s == "false" || class_k.to_s == ""
-                  out = out + (out.end_with?(" class=\"") ? "" : " ") + html_escape(class_k.to_s)
+                  out = out + (out.end_with?(" class=\"") ? "" : " ") + attr_escape(class_k.to_s)
                 end
               end
               out = out + "\""
@@ -2192,7 +2273,7 @@ module ActionView
                   # `(String) -> String` and the untyped values flowing
                   # through Hash[String, untyped] need explicit
                   # stringification.
-                  out = out + " #{inner_name}=\"#{html_escape(inner_v.to_s)}\""
+                  out = out + " #{inner_name}=\"#{attr_escape(inner_v.to_s)}\""
                 end
               end
             end
@@ -2204,7 +2285,7 @@ module ActionView
             # including the String `"false"` — renders `name="name"`.
             out = out + " #{name}=\"#{name}\"" unless attr_falsy?(v)
           else
-            out = out + " #{name}=\"#{html_escape(attr_value_text(name, v))}\""
+            out = out + " #{name}=\"#{attr_escape(attr_value_text(name, v))}\""
           end
         end
       end
