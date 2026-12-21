@@ -196,12 +196,12 @@ fn a_list_in_a_value_attaches_each_of_its_elements() {
 end
 "#,
     );
-    for (name, list) in [("copy_all", "files.map"), ("put_all", "[*uploads].each"), ("put_any", "[upload].flatten.each")] {
+    for (name, list) in [("copy_all", "files.map"), ("put_all", "[*uploads].flatten.each"), ("put_any", "[upload].flatten.each")] {
         let body = method_body(&src, name);
-        let bound = body.find("_attach_recv =").expect("the proxy is bound");
+        let bound = body.find("_attach_recv_").expect("the proxy is bound");
         let each = body.find(list).unwrap_or_else(|| panic!("{name} goes over its list:\n{body}"));
         assert!(
-            bound < each && body.matches("_attach_recv =").count() == 1 && body.contains("from_attachable(_attachable)"),
+            bound < each && body.matches(" = self.").count() == 1 && body.contains("from_attachable(_attachable)"),
             "{name} binds the proxy once and attaches each:\n{body}"
         );
     }
