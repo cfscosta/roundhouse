@@ -60,6 +60,7 @@ module ActiveRecord
         bool none,
         bool opaque,
         String? from,
+        String? from_name,
         bool readonly,
         String lock_clause,
         bool friendly,
@@ -116,6 +117,7 @@ module ActiveRecord
     @includes: Array[Symbol | Hash[Symbol, Symbol | EagerFilter]]
 
     @from: String?
+    @from_name: String?
     @ctes: Array[String]
     @shared_wheres: bool
     @shared_joins: bool
@@ -139,8 +141,8 @@ module ActiveRecord
     def hash_has_empty_in?: (Hash[untyped, untyped]) -> bool
     def with_recursive: (Hash[Symbol, Array[Relation]] ctes) -> Relation
     def with_recursive!: (Hash[Symbol, Array[Relation]] ctes) -> Relation
-    def from: (String source) -> Relation
-    def from!: (String source) -> Relation
+    def from: (String | Relation source, ?(String | Symbol)? subquery_name) -> Relation
+    def from!: (String | Relation source, ?(String | Symbol)? subquery_name) -> Relation
     def cte_prefix: () -> String
     def from_source: () -> String
     def aggregate_column: (String column) -> String
