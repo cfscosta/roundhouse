@@ -3151,6 +3151,14 @@ pub(super) struct ClassConsts {
     /// folded or not — anything an unqualified constant path's first
     /// segment could resolve to before Ruby reaches the top level.
     defined_names: crate::det::HashSet<String>,
+    /// Constants written more than once, written conditionally, mutated, or
+    /// aliased into a mutable binding (`ConstTaint::scan`), so runtime lookup
+    /// at validation time would disagree with the value at class load time.
+    pub(super) tainted_names: crate::det::HashSet<String>,
+    /// Untainted single-assigned constants in this class whose RHS is an array
+    /// literal (optionally `.freeze`d) that could not be statically folded into
+    /// `lists` (for example `RESERVED = [*OTHER, "x"].freeze`).
+    pub(super) runtime_array_names: crate::det::HashSet<String>,
     /// The class sits directly at the top level (`class User`, not
     /// `module Admin; class User` nor `class Admin::User`), so its
     /// lexical scope is only its own body. Set by `ingest_model`;
@@ -3211,9 +3219,25 @@ impl ClassConsts {
         // `NAME << x` leaves no value it could trust. Refusing beats a
         // wrong one: the validation stays the reported gap.
         let tainted = ConstTaint::scan(stmts);
+        self.tainted_names.extend(tainted.iter().cloned());
         for stmt in stmts {
             self.collect_stmt(stmt, &tainted, file);
         }
+    }
+
+    fn is_array_literal_node(node: &Node<'_>) -> bool {
+        if let Some(arr) = node.as_array_node() {
+            return arr.elements().iter().any(|el| el.as_splat_node().is_some());
+        }
+        if let Some(call) = node.as_call_node()
+            && call.name().as_slice() == b"freeze"
+            && call.arguments().is_none()
+            && call.block().is_none()
+            && let Some(recv) = call.receiver()
+        {
+            return Self::is_array_literal_node(&recv);
+        }
+        false
     }
 
     pub(super) fn collect_stmt(
@@ -3273,6 +3297,8 @@ impl ClassConsts {
         }
         if let Some(list) = list {
             self.lists.insert(name.clone(), list);
+        } else if Self::is_array_literal_node(&value) {
+            self.runtime_array_names.insert(name.clone());
         }
         if let Some(range) = range {
             self.ranges.insert(name.clone(), range);
@@ -4677,17 +4703,31 @@ fn parse_callback(
                 match key.as_str() {
                     // Every lifecycle listed (rails-settings-cached's `on: %i[create update destroy]`) is no `on:`
                     // at all; a subset of them fires on each lifecycle it names.
-                    // Not a validation hook's: there `on:` is the validation context, which a plain `valid?` lacks.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some_and(|list| {
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some_and(|list| {
                         let mut named: Vec<String> = list.elements().iter().filter_map(|e| symbol_value(&e)).collect();
                         named.sort();
                         named.dedup();
-                        list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                        if matches!(hook, CallbackHook::AfterCommit) {
+                            list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                        } else {
+                            false
+                        }
                     }) => {
                         saw_on = true;
                     }
-                    // A subset of them fires on each lifecycle it names, as several single-`on:` callbacks would.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some() => {
+                    // A subset of lifecycles (`on: %i[create update]`) fires on each lifecycle it names,
+                    // as several single-`on:` callbacks would. Custom validation contexts stay declined.
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some() => {
                         saw_on = true;
                         let list = assoc.value().as_array_node()?;
                         // `on: []` never fires in Rails, and no `on` here reads as every lifecycle.
@@ -5572,7 +5612,7 @@ fn parse_association(
             match key.as_str() {
                 // `"::Portal"` keeps its root until `resolve_namespaced_targets`, which looks nowhere else for it.
                 "class_name" => {
-                    class_name = string_value(&value);
+                    class_name = string_value(&value).or_else(|| symbol_value(&value));
                     // `class_name: Doorkeeper.config.access_token_class.to_s`: what the initializers leave it naming, once known.
                     if class_name.is_none()
                         && let Ok(expr) = ingest_expr(&value, file)

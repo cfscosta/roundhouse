@@ -85,39 +85,39 @@ module Turbo
 end
 
 module ActionController
-  class Base
+  module TurboStreamRenderCruby
     RH_RENDER_NO_BODY = Object.new.freeze
 
     def turbo_stream
       Turbo::Streams::TagBuilder.new(self)
     end
 
-    alias_method :rh_base_render, :render
-
     def render(body = RH_RENDER_NO_BODY, status: :ok, content_type: nil, location: nil,
                turbo_stream: nil, partial: nil, locals: nil, inline: nil, plain: nil, html: nil, **extra)
       if !turbo_stream.nil?
         rendered = turbo_stream.is_a?(Array) ? turbo_stream.map(&:to_s).join("\n") : turbo_stream.to_s
-        return rh_base_render(rendered, status: status, content_type: content_type || "text/vnd.turbo-stream.html", location: location)
+        return super(rendered, status: status, content_type: content_type || "text/vnd.turbo-stream.html", location: location)
       end
       if body.equal?(RH_RENDER_NO_BODY)
         if !partial.nil?
           rendered = ActionView::ViewHelpers.render_view_dynamic(partial: partial, locals: locals || {}, controller: self, **extra).to_s
-          return rh_base_render(rendered, status: status, content_type: content_type, location: location)
+          return super(rendered, status: status, content_type: content_type, location: location)
         elsif !inline.nil?
           rendered = ActionView::ViewHelpers.render_view_dynamic(inline: inline, locals: locals || {}, controller: self).to_s
-          return rh_base_render(rendered, status: status, content_type: content_type, location: location)
+          return super(rendered, status: status, content_type: content_type, location: location)
         elsif !plain.nil?
-          return rh_base_render(plain.to_s, status: status, content_type: content_type || "text/plain", location: location)
+          return super(plain.to_s, status: status, content_type: content_type || "text/plain", location: location)
         elsif !html.nil?
-          return rh_base_render(html.to_s, status: status, content_type: content_type || "text/html", location: location)
+          return super(html.to_s, status: status, content_type: content_type || "text/html", location: location)
         else
-          # Preserve baseline ArgumentError when an unmodeled `render(...)` option
-          # (e.g. `render(layout: "other")`) reaches the runtime without a body.
-          return rh_base_render(status: status, content_type: content_type, location: location)
+          # Forward remaining kwargs (e.g. `body:` handled by `RenderBodyKwargCruby`,
+          # or unmodeled options like `layout: "other"` which raise `ArgumentError`).
+          return super(status: status, content_type: content_type, location: location, **extra)
         end
       end
-      rh_base_render(body, status: status, content_type: content_type, location: location)
+      super(body, status: status, content_type: content_type, location: location)
     end
   end
+
+  Base.prepend(TurboStreamRenderCruby) if defined?(Base)
 end
