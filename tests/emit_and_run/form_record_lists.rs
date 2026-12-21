@@ -169,3 +169,32 @@ fn lists_the_lowering_cannot_read_stay_reported() {
         assert!(errors.iter().any(|e| e.contains("form record list")), "{view}: {errors:#?}");
     }
 }
+
+/// A computed render name whose fixed prefix names another directory (`other/#{…}/list_form`) cannot render this
+/// partial, so it does not keep the partial from its copies.
+#[test]
+fn a_computed_name_under_another_directory_does_not_veto() {
+    let (_, errors) = app()
+        .write(
+            "app/views/articles/new.html.erb",
+            "<%= render partial: \"other/#{@article.title ? 'a' : 'b'}/list_form\", locals: { model: @article } %>\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(!errors.iter().any(|e| e.contains("form record list")), "{errors:#?}");
+}
+
+/// In a vetoed partial, a form inside a block that rebinds the local reads the block's value, not the list.
+#[test]
+fn a_vetoed_partial_does_not_report_a_form_on_a_rebound_local() {
+    let (_, errors) = app()
+        .write(
+            "app/views/articles/_list_form.html.erb",
+            "<% [@article].each do |model| %><%= form_with(model: model) do |f| %><%= f.text_field :title %><% end %><% end %><%= form_with(model: model) do |g| %><%= g.text_field :title %><% end %>\n",
+        )
+        .write("app/views/articles/new.html.erb", "<%= render partial: \"articles/list_form\", locals: { model: [@article] } %>\n")
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    // Only the outer form's position, whichever passes report it.
+    let mut at: Vec<&str> = errors.iter().filter(|e| e.contains("form record list")).filter_map(|e| e.split(": ").next()).collect();
+    at.dedup();
+    assert_eq!(at.len(), 1, "{errors:#?}");
+}

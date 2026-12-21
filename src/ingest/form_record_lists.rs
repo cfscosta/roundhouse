@@ -192,6 +192,9 @@ pub(super) fn specialize(app: &mut App) {
 }
 
 fn report_form_sites(e: &Expr, local: &Symbol) {
+    if lambda_binds(e, local) {
+        return;
+    }
     if let ExprNode::Send {
         recv: None,
         method,
@@ -314,6 +317,18 @@ fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
         .next()
         .unwrap_or("")
         .trim_start_matches('_');
+    // The partial as a render spells it (`articles/list_form`), for a computed name's fixed prefix to match.
+    let spelled = match partial.rsplit_once("/_") {
+        Some((d, b)) => format!("{d}/{b}"),
+        None => partial.to_string(),
+    };
+    let prefix = |target: &Expr| match &*target.node {
+        ExprNode::StringInterp { parts } => match parts.first() {
+            Some(crate::expr::InterpPart::Text { value }) => value.clone(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
     targets.iter().any(|target| {
         let mut found = Vec::new();
         pieces(target, &mut found);
@@ -325,7 +340,9 @@ fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
                 .unwrap_or((dir.to_string(), name.clone()));
             // A computed name that may spell it: any piece of it naming the partial's leaf.
             format!("{pdir}/_{base}") == partial
-                || (!literal && name.trim_matches('/').ends_with(leaf))
+                || (!literal
+                    && name.trim_matches('/').ends_with(leaf)
+                    && spelled.starts_with(prefix(target).trim_start_matches('/')))
         })
     })
 }
