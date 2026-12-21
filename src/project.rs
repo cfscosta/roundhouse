@@ -4197,6 +4197,9 @@ fn target_files_lent(
             crate::emit::ruby::expr::with_body_statements(|| target_files_inner(lent, fixture, target))
         });
     }
+    if target == BuildTarget::Spinel {
+        return crate::emit::ruby::expr::with_spinel_app_emit(true, || target_files_inner(lent, fixture, target));
+    }
     target_files_inner(lent, fixture, target)
 }
 
@@ -4723,7 +4726,7 @@ fn target_files_inner(
         && !matches!(target, BuildTarget::Blog | BuildTarget::Futamura | BuildTarget::Spinel | BuildTarget::Ruby | BuildTarget::Jruby)
         && (!app.i18n_table.is_empty() || !app.i18n_runtime_sites.is_empty())
     {
-        files.push(("config/i18n_translations".to_string(), i18n_table_text(app)));
+        files.push(("config/i18n_translations".to_string(), i18n_table_text(app, false)));
     }
 
     // Ruby-family trees ship the framework runtime as verbatim text, so
@@ -6133,6 +6136,14 @@ fn ruby_family_runtime_files(
                     .to_string()
             };
         }
+        // `OneLogin::RubySaml::*`: the `ruby-saml` gem on the ruby family,
+        // the pure-Ruby port over OpenSSL + Zlib on spinel.
+        if path == "runtime/ruby_saml.rb" {
+            *content = "# The ruby-saml gem's own OneLogin::RubySaml — see `project::ruby_runtime_files`.\n\
+                        # The pure-Ruby port at runtime/spinel/ruby_saml.rb is spinel's.\n\
+                        require \"onelogin/ruby-saml\"\n"
+                .to_string();
+        }
         // `Rack::Utils`: the rack gem the overlay's Puma already loads,
         // under the port's require path.
         if path == "runtime/rack_utils.rb" {
@@ -6510,6 +6521,13 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
+    // tests (`require Rails.root.join("db/migrate/...")`) can load and
+    // execute them against `ActiveRecord::Migration` at runtime.
+    let migrate_dir = fixture.join("db/migrate");
+    if migrate_dir.is_dir() {
+        walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
+    }
     // `CableSolid`: config/cable.yml's solid_cable, over the sqlite3 gem
     // the CRuby Db shim loads. JRuby has no sqlite3 gem, so its tree
     // keeps the façade and broadcasts stay in each process there.
@@ -6655,6 +6673,10 @@ fn ruby_family_runtime_files(
     apply_app_initializers(&mut files, app, RequireTarget::RubyFamily)?;
     // Last of the passes that write boot.rb, as `enable_yjit` is the last initializer of Rails' boot.
     apply_yjit(&mut files, app);
+    if flavor == RubyFlavor::CRuby {
+        carry_rails_root_joined_files(app, fixture, &mut files)?;
+        emit_script_app_shims(&mut files);
+    }
     Ok(files)
 }
 
@@ -7825,7 +7847,7 @@ fn apply_cable_connection(files: &mut [(String, String)], app: &App) {
 /// `app.i18n_table` as `I18n.load_translation_table` reads it: each
 /// distinct entry once (`E`), and per site, locale, environment and key
 /// the index of its entry (`T`), so no entry is spelled per locale.
-fn i18n_table_text(app: &App) -> String {
+fn i18n_table_text(app: &App, include_catalog: bool) -> String {
     let mut index: crate::det::HashMap<&Vec<String>, usize> = crate::det::HashMap::default();
     let mut entries = String::new();
     let mut lines = String::new();
@@ -7846,8 +7868,9 @@ fn i18n_table_text(app: &App) -> String {
     }
     let mut out = entries;
     out.push_str(&lines);
-    // The whole catalog and each locale's fallback chain, for `I18n.translate_runtime`: only when a call is left to it.
-    if !app.i18n_runtime_sites.is_empty() {
+    // The whole catalog and each locale's fallback chain, for `I18n.translate_runtime`: only when a call is left to it,
+    // or on the Ruby family when locale entries exist so runtime `I18n.t` / `I18n.l` / `I18n.exists?` work out of the box.
+    if include_catalog || !app.i18n_runtime_sites.is_empty() {
         let catalog = app.i18n.or_rails_default();
         let mut locales = catalog.locales();
         for other in &catalog.others {
@@ -9009,7 +9032,7 @@ fn apply_job_registry(files: &mut [(String, String)], app: &App) {
 fn apply_job_registry_locate(files: &mut [(String, String)], app: &App) {
     const HEAD: &str = "  # >>> generated: job-registry-locate\n";
     const TAIL: &str = "  # <<< generated: job-registry-locate\n";
-    if !calls_arguments_deserialize(app) {
+    if !calls_arguments_deserialize(app) && app.job_plans.is_empty() {
         return;
     }
     let mut generated = format!("{HEAD}  def self.locate(model_name, id)\n    case model_name\n");
@@ -9168,9 +9191,20 @@ fn apply_attachable_locate(files: &mut [(String, String)], app: &App) {
     const UNSIGNED_TAIL: &str = "    # <<< generated: attachable-unsigned\n";
 
     let models = crate::lower::attachable::attachable_models(app);
+    let has_blobs = app
+        .schema
+        .tables
+        .keys()
+        .any(|name| name.as_str() == "active_storage_blobs");
+    let has_any = !models.is_empty() || has_blobs;
     let mut generated = String::from(HEAD);
-    if !models.is_empty() {
+    if has_any {
         generated.push_str("    def self.locate(model_name, id)\n      case model_name\n");
+        if has_blobs && !models.iter().any(|m| m.0.as_str() == "ActiveStorage::Blob") {
+            generated.push_str(
+                "      when \"ActiveStorage::Blob\"\n        ActiveStorage::Blob.find(id)\n",
+            );
+        }
         for model in &models {
             let name = model.0.as_str();
             generated.push_str(&format!(
@@ -9199,7 +9233,7 @@ fn apply_attachable_locate(files: &mut [(String, String)], app: &App) {
         if !path.ends_with("global_id_locator.rb") {
             continue;
         }
-        if !models.is_empty() {
+        if has_any {
             if let Some(start) = content.find(HEAD) {
                 if let Some(rel_end) = content[start..].find(TAIL) {
                     let end = start + rel_end + TAIL.len();
@@ -9478,8 +9512,13 @@ fn apply_app_requires(files: &mut [(String, String)], app: &App, target: Require
     let provided_by_tree = |lib: &str| {
         let require_line = format!("require {lib:?}");
         bundled_libraries().filter(|(konst, feature)| *feature == lib && !crate::gems::preloaded_constant(konst)).any(|(konst, _)| {
+            // Not an app file's declaration: the app required the library, so its `module` reopens the bundled one.
             files.iter().any(|(p, c)| {
-                p.ends_with(".rb") && defines_constant(c, konst) && !requires_feature(c, &require_line)
+                p.ends_with(".rb")
+                    && !p.starts_with("app/")
+                    && !p.starts_with("lib/")
+                    && defines_constant(c, konst)
+                    && !requires_feature(c, &require_line)
             })
         })
     };
@@ -9886,6 +9925,67 @@ fn apply_route_helpers_demand(files: &mut Vec<(String, String)>) {
     ));
 }
 
+/// On CRuby, define `Current.set(attrs = nil, **kwargs, &block)` on each
+/// `ActiveSupport::CurrentAttributes` subclass that does not already define a
+/// custom `self.set`. App bodies lower literal `Current.set(k: v) { ... }`
+/// inline (`lower::current_set`), whereas migrations, scripts, and dynamic
+/// callers still invoke `Current.set(...)` at runtime.
+fn append_cruby_current_attributes_set(files: &mut Vec<(String, String)>, app: &App) {
+    for class_id in &app.current_attribute_classes {
+        let name = class_id.0.as_str();
+        let has_custom_set = app.library_classes.iter().any(|lc| {
+            lc.name == *class_id
+                && lc.methods.iter().any(|m| {
+                    m.receiver == crate::dialect::MethodReceiver::Class
+                        && m.name.as_str() == "set"
+                        && !m.name_span.is_synthetic()
+                })
+        });
+        if has_custom_set {
+            continue;
+        }
+        let owner = crate::emit::ruby::library_file_owner(name, app);
+        let rel = crate::emit::ruby::class_paths::class_rb(&owner)
+            .to_string_lossy()
+            .into_owned();
+        let Some((_, content)) = files.iter_mut().find(|(p, _)| *p == rel) else {
+            continue;
+        };
+        let parts: Vec<&str> = name.split("::").filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        // Reopen the fully-qualified class directly (`class ::A::B`) so
+        // enclosing namespaces that are classes (not modules) are never
+        // reopened as `module A`, which would raise `TypeError: A is not a module`.
+        let qualified = parts.join("::");
+        let snippet = format!(
+            "\nclass ::{qualified}\n\
+             \x20 def self.set(attrs = nil, **kwargs, &block)\n\
+             \x20   merged = {{}}\n\
+             \x20   merged.merge!(attrs) if attrs.is_a?(Hash)\n\
+             \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
+             \x20   unless block\n\
+             \x20     merged.each {{ |key, value| public_send(:\"#{{key}}=\", value) }}\n\
+             \x20     return nil\n\
+             \x20   end\n\
+             \x20   previous = {{}}\n\
+             \x20   begin\n\
+             \x20     merged.each do |key, value|\n\
+             \x20       previous[key] = public_send(key)\n\
+             \x20       public_send(:\"#{{key}}=\", value)\n\
+             \x20     end\n\
+             \x20     yield(instance)\n\
+             \x20   ensure\n\
+             \x20     previous.each {{ |key, value| public_send(:\"#{{key}}=\", value) }}\n\
+             \x20   end\n\
+             \x20 end\n\
+             end\n"
+        );
+        content.push_str(&snippet);
+    }
+}
+
 // Not left to the class files alone: a gem that builds a path to one of its files from `__FILE__` (aasm's
 // `require_persistence`) names its place under the mount, where the tree carries the gem's data too.
 fn apply_gem_file_stubs(files: &mut Vec<(String, String)>, app: &App) {
@@ -10187,6 +10287,17 @@ fn apply_controller_dispatch(files: &mut [(String, String)], app: &App, lazy_req
         app.controllers.iter().map(|c| c.name.0.as_str()).collect();
     for r in &flat {
         let class = r.controller.0.as_str();
+        if lazy_requires && class == "Rails::PwaController" && !defined.contains(class) {
+            let sym = crate::lower::routes_to_library::controller_symbol(class);
+            if seen.insert(sym.clone()) {
+                writeln!(
+                    arms,
+                    "    when :{sym} then @__ctl_{sym} ||= require_relative(\"runtime/rails_pwa_controller\") || true; Rails::PwaController.new"
+                )
+                .unwrap();
+            }
+            continue;
+        }
         if lazy_requires && !defined.contains(class) {
             continue;
         }
@@ -10241,6 +10352,7 @@ fn apply_controller_dispatch(files: &mut [(String, String)], app: &App, lazy_req
     // require path walked up one level (`test/` → tree root).
     let test_arms = arms
         .replace("app/controllers/", "../app/controllers/")
+        .replace("runtime/rails_pwa_controller", "../runtime/rails_pwa_controller")
         .replace("    when ", "                 when ");
     let generated_test_case = format!(
         "    controller = case matched.controller\n{test_arms}                 else ActiveStorage::Routes.instantiate_controller(matched.controller)\n                 end"
@@ -10503,6 +10615,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::UnknownFormat",
     "ActionController::BadRequest",
     "ActionController::InvalidAuthenticityToken",
+    "ActionController::InvalidCrossOriginRequest",
     "ActionController::RoutingError",
     "ActionDispatch::Http::Parameters::ParseError",
     "AbstractController::ActionNotFound",
@@ -10651,6 +10764,8 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "Thread::Queue" | "Thread::SizedQueue" | "Thread::Mutex"
         | "ThreadError" | "ClosedQueueError" | "RegexpError" | "Comparable" | "Enumerable"
         | "LoadError" | "Proc" | "Range" | "Method" | "Gem::Version"
+        | "Gem::Package" | "Gem::Package::TarWriter" | "Gem::Package::TarReader"
+        | "Gem::Package::TarReader::Entry"
         // Ruby's and spinel's (`lib/sp_exc.c`) own; no strict runtime raises or rescues them.
         | "ScriptError" | "SyntaxError" | "SystemExit" | "SignalException" | "Interrupt"
         | "NoMemoryError" | "SecurityError" | "SystemStackError"
@@ -10684,8 +10799,14 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // sqlite3_database.rb` over the FFI on spinel; `FileUtils` is a
         // default gem / `packages/fileutils`; the Rails classes come
         // with `runtime/spinel/active_record_db_config.rb`.
-        | "SQLite3::Database" | "SQLite3::Exception" | "SQLite3::CantOpenException"
+        | "SQLite3::Database" | "SQLite3::Statement" | "SQLite3::Exception" | "SQLite3::CantOpenException"
         | "SQLite3::BusyException" | "SQLite3::SQLException" | "SQLite3::AuthorizationException"
+        // `ruby-saml` — the gem on the ruby family, pure-Ruby port at
+        // `runtime/spinel/ruby_saml.rb` on spinel.
+        | "OneLogin" | "OneLogin::RubySaml" | "OneLogin::RubySaml::Settings"
+        | "OneLogin::RubySaml::Authrequest" | "OneLogin::RubySaml::Metadata"
+        | "OneLogin::RubySaml::Attributes" | "OneLogin::RubySaml::Response"
+        | "OneLogin::RubySaml::ValidationError"
         | "FileUtils" | "ActiveRecord::ConnectionAdapters::SQLite3Adapter"
         // runtime/spinel/active_support_cache.rb.
         | "ActiveSupport::Cache" | "ActiveSupport::Cache::MemoryStore"
@@ -11448,14 +11569,41 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("the SQLite locking relation is supplied by the Ruby-family runtime; the {target} runtime ships none"),
             );
         }
+        // `format.js` answers JavaScript, which Rails refuses to a GET no XMLHttpRequest asked for
+        // (`verify_same_origin_request`); only the Ruby family's runtime has the request to tell.
+        if !matches!(target, "ruby" | "jruby" | "spinel" | "futamura")
+            && let crate::expr::ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
+            // `format.any(:js)` / `format.all(:js)` register the same arm.
+            && (method.as_str() == "js"
+                || matches!(method.as_str(), "any" | "all")
+                    && args.iter().any(|a| matches!(&*a.node, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "js")))
+            && matches!(&r.ty, Some(crate::ty::Ty::Class { id, .. }) if id.0.as_str() == "ActionController::MimeResponds::Collector")
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "format.js",
+                format!("a `format.js` arm needs Rails' same-origin check of the request, which only the Ruby-family runtime makes; the {target} runtime ships none"),
+            );
+        }
+        // `String#in_time_zone` is the Ruby family's `ActiveSupport.zone_parse`; no strict runtime parses in the app's zone.
+        if crate::emit::ruby::zoneless_in_time_zone(expr).is_some()
+            && !matches!(target, "jruby" | "spinel" | "futamura")
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "String extension",
+                format!("`String#in_time_zone` parses in the app's zone through the Ruby-family runtime; the {target} runtime ships none"),
+            );
+        }
         // `runtime/ruby/active_record/connection.rb` carries `upsert_all` and the
         // `insert_all` forms the lowering does not inline; no strict runtime transpiles it.
         let answers_result = matches!(&expr.ty, Some(crate::ty::Ty::Class { id, .. }) if id.0.as_str() == "ActiveRecord::Result");
-        let answers_rows = matches!(&expr.ty, Some(crate::ty::Ty::Array { elem }) if **elem == crate::ty::Ty::Untyped);
         if !matches!(target, "jruby" | "spinel")
             && let crate::expr::ExprNode::Send { recv, method, args, block, .. } = &*expr.node
-            && ((matches!(method.as_str(), "upsert" | "upsert_all" | "insert" | "insert!" | "insert_all!") && answers_result)
-                || (method.as_str() == "insert_all" && answers_rows))
+            && matches!(method.as_str(), "upsert" | "upsert_all" | "insert" | "insert!" | "insert_all" | "insert_all!")
+            && answers_result
             // This walk runs before lowering: a call `scope_chain` inlines compiles
             // everywhere. A receiverless call in a model's class method is never inlined.
             && !recv.as_ref().is_some_and(|recv| {
@@ -13011,6 +13159,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
             files.push((path, content));
         }
     }
+    if cruby && !app.current_attribute_classes.is_empty() {
+        append_cruby_current_attributes_set(&mut files, app);
+    }
     // Vendored extras whose bodies drive surface no spinel package
     // carries (`facades::EXTRAS_FACADES`) get raising façades at the same
     // require path — spinel AOT prices every reachable body and the
@@ -13117,8 +13268,8 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_content_helper_attributes(&mut files, app);
     apply_content_helper_tags(&mut files, app);
     apply_i18n_locales(&mut files, app);
-    if !app.i18n_table.is_empty() || !app.i18n_runtime_sites.is_empty() {
-        files.push(("config/i18n_translations".to_string(), i18n_table_text(app)));
+    if !app.i18n_table.is_empty() || !app.i18n_runtime_sites.is_empty() || !app.i18n.is_empty() {
+        files.push(("config/i18n_translations".to_string(), i18n_table_text(app, true)));
     }
     // The `only:`-as-finder specializations, also in the shared base:
     // `runtime/global_id_locator.rb` is ONE file that both the spinel
@@ -13520,7 +13671,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 8] = [
+    const TEST_GEMS: [(Marker, &str, &str); 9] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -13543,6 +13694,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
         (Marker::Constant("JWT"), "jwt", "jwt"),
         (Marker::Constant("RestClient"), "rest-client", "rest-client"),
         (Marker::Constant("WebAuthn"), "webauthn", "webauthn"),
+        (Marker::Constant("OneLogin"), "ruby-saml", "onelogin/ruby-saml"),
         (Marker::Constant("Zip"), "rubyzip", "zip"),
     ];
 
@@ -15573,7 +15725,7 @@ fn drop_facades_the_program_defines(files: &mut [(String, String)]) {
 /// Constant → bundled library that provides it. One table, read by
 /// both the pass that writes the requires and the gate that checks a
 /// tree for missing ones — a second copy is how the rule drifts.
-const BUNDLED: [(&str, &str); 34] = [
+const BUNDLED: [(&str, &str); 38] = [
     // INERT in our trees, and deliberately: `runtime/spinel/base64.rb`
     // defines `Base64` without requiring the library, which the second
     // condition below reads as "the program defines it" and drops the
@@ -15669,10 +15821,15 @@ const BUNDLED: [(&str, &str); 34] = [
     ("Monitor", "monitor"),
     ("MonitorMixin", "monitor"),
     ("Socket", "socket"),
+    ("TCPServer", "socket"),
+    ("TCPSocket", "socket"),
     ("UNIXServer", "socket"),
     ("UNIXSocket", "socket"),
     ("Open3", "open3"),
     ("Find", "find"),
+    // `Gem::Package::TarWriter` / `Gem::Package::TarReader`: RubyGems' tar
+    // library, loaded via `require "rubygems/package"`.
+    ("Gem::Package", "rubygems/package"),
     // `REXML::Document.new(xml)` - a bundled gem an app requires by hand
     // (Rails does not load it); spinel takes `packages/rexml`. Without the
     // require the constant is not REXML's at all on spinel: another
@@ -15687,6 +15844,8 @@ const BUNDLED: [(&str, &str); 34] = [
     // `OpenStruct.new(hash)`: a bundled gem on CRuby 4.0; without the
     // require both CRuby and spinel raise NameError on the constant.
     ("OpenStruct", "ostruct"),
+    // `Prism.parse(source)` / `Prism::Node`: Ruby's default parser gem (3.3+).
+    ("Prism", "prism"),
 ];
 
 fn bundled_libraries() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -17191,6 +17350,383 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         }
     }
     Ok(())
+}
+
+/// Carry literal `Rails.root.join(...)` files referenced by the app or its tests
+/// (plus Rails 8 PWA templates when `Rails::PwaController` is routed) into a
+/// CRuby output tree without overwriting any file the compiler emitted.
+///
+/// Every candidate path is validated against traversal, secret names/extensions,
+/// literal YAML credentials, and symlink escapes outside `fixture`.
+fn carry_rails_root_joined_files(
+    app: &App,
+    fixture: &Path,
+    files: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    use crate::expr::{Expr, ExprNode, Literal};
+    use std::collections::BTreeSet;
+
+    fn is_rails_root(expr: &Expr) -> bool {
+        let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else {
+            return false;
+        };
+        if method.as_str() != "root" || !args.is_empty() {
+            return false;
+        }
+        matches!(
+            &*r.node,
+            ExprNode::Const { path }
+                if path.iter().filter(|s| !s.as_str().is_empty()).map(|s| s.as_str()).eq(["Rails"])
+        )
+    }
+
+    fn collect(expr: &Expr, out: &mut BTreeSet<String>) {
+        if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node
+            && method.as_str() == "join"
+            && !args.is_empty()
+            && is_rails_root(r)
+        {
+            let mut segs: Vec<&str> = Vec::with_capacity(args.len());
+            let mut all_lit = true;
+            for arg in args {
+                if let ExprNode::Lit { value: Literal::Str { value } } = &*arg.node
+                    && !value.is_empty()
+                {
+                    segs.push(value.as_str());
+                } else {
+                    all_lit = false;
+                    break;
+                }
+            }
+            if all_lit {
+                out.insert(segs.join("/"));
+            }
+        }
+        expr.node.for_each_child(&mut |c| collect(c, out));
+    }
+
+    fn normalize_safe_rel(raw: &str) -> Option<String> {
+        if raw.starts_with('/') || raw.starts_with('\\') || raw.contains('\0') {
+            return None;
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in raw.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => return None,
+                other => {
+                    if other.contains('\\') || other.contains(':') {
+                        return None;
+                    }
+                    parts.push(other);
+                }
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let top = parts[0];
+        if matches!(
+            top,
+            "storage" | "tmp" | "log" | "node_modules" | "vendor" | ".git" | "out" | "sorbet"
+        ) {
+            return None;
+        }
+        Some(parts.join("/"))
+    }
+
+    fn is_secret_rel(rel: &str) -> bool {
+        let secret_exts = [
+            ".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".ejson", ".enc", ".der", ".env",
+        ];
+        for seg in rel.split('/') {
+            let lower = seg.to_ascii_lowercase();
+            if lower == "master.key"
+                || lower.starts_with(".env")
+                || secret_exts.iter().any(|ext| lower.ends_with(ext))
+            {
+                return true;
+            }
+            if !lower.ends_with(".md")
+                && ["secret", "password", "credential", "token", "private_key"]
+                    .iter()
+                    .any(|w| lower.contains(w))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn yaml_contains_literal_credentials(content: &str) -> bool {
+        fn scrub_erb(input: &str) -> String {
+            let mut out = String::with_capacity(input.len());
+            let mut rest = input;
+            while let Some(start) = rest.find("<%") {
+                out.push_str(&rest[..start]);
+                let after = &rest[start + 2..];
+                if let Some(end) = after.find("%>") {
+                    out.push_str("\"__rh_erb__\"");
+                    rest = &after[end + 2..];
+                } else {
+                    out.push_str(rest);
+                    return out;
+                }
+            }
+            out.push_str(rest);
+            out
+        }
+
+        fn is_erb_sentinel(val: &serde_yaml_ng::Value) -> bool {
+            match val {
+                serde_yaml_ng::Value::Null => true,
+                serde_yaml_ng::Value::String(s) => s.trim().is_empty() || s.contains("__rh_erb__"),
+                _ => false,
+            }
+        }
+
+        fn inspect_value(val: &serde_yaml_ng::Value) -> bool {
+            match val {
+                serde_yaml_ng::Value::Mapping(map) => {
+                    for (k, v) in map {
+                        let key_str = match k {
+                            serde_yaml_ng::Value::String(s) => Some(s.trim().to_ascii_lowercase()),
+                            _ => None,
+                        };
+                        if let Some(key) = key_str {
+                            if matches!(
+                                key.as_str(),
+                                "password"
+                                    | "secret"
+                                    | "token"
+                                    | "api_key"
+                                    | "access_key"
+                                    | "secret_key_base"
+                                    | "private_key"
+                            ) && !is_erb_sentinel(v)
+                            {
+                                return true;
+                            }
+                            if key == "url"
+                                && let serde_yaml_ng::Value::String(s) = v
+                                && !s.contains("__rh_erb__")
+                                && s.contains("://")
+                                && s.contains('@')
+                            {
+                                return true;
+                            }
+                        }
+                        if inspect_value(v) {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                serde_yaml_ng::Value::Sequence(seq) => seq.iter().any(inspect_value),
+                _ => false,
+            }
+        }
+
+        let scrubbed = scrub_erb(content);
+        match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&scrubbed) {
+            Ok(doc) => inspect_value(&doc),
+            // Fail closed on unparseable YAML (e.g., complex ERB control flow)
+            // so we never accidentally leak credentials in an uninspected config.
+            Err(_) => true,
+        }
+    }
+
+    let canonical_fixture = match fs::canonicalize(fixture) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("canonicalize {}: {e}", fixture.display())),
+    };
+
+    let mut candidates = BTreeSet::new();
+    crate::lower::for_each_hook_body_ref(app, &mut |e| collect(e, &mut candidates));
+    for view in &app.views {
+        collect(&view.body, &mut candidates);
+    }
+    for lc in &app.library_classes {
+        for (_, val) in &lc.constants {
+            collect(val, &mut candidates);
+        }
+    }
+    for tm in &app.test_modules {
+        for load_expr in &tm.top_level_loads {
+            collect(load_expr, &mut candidates);
+        }
+        for (_, val) in &tm.constants {
+            collect(val, &mut candidates);
+        }
+        if let Some(setup) = &tm.setup {
+            collect(setup, &mut candidates);
+        }
+        for test in &tm.tests {
+            collect(&test.body, &mut candidates);
+        }
+        for helper in &tm.helpers {
+            collect(&helper.body, &mut candidates);
+        }
+        for inner in &tm.inner_classes {
+            for (_, val) in &inner.constants {
+                collect(val, &mut candidates);
+            }
+            for method in &inner.methods {
+                collect(&method.body, &mut candidates);
+            }
+        }
+    }
+    if crate::lower::routes::flatten_routes_reachable(app)
+        .iter()
+        .any(|r| r.controller.0.as_str() == "Rails::PwaController")
+    {
+        for pwa in [
+            "app/views/pwa/service-worker.js",
+            "app/views/pwa/service-worker.js.erb",
+            "app/views/pwa/service_worker.js",
+            "app/views/pwa/service_worker.js.erb",
+        ] {
+            candidates.insert(pwa.to_string());
+        }
+    }
+
+    let mut existing: crate::det::HashSet<String> =
+        files.iter().map(|(p, _)| p.clone()).collect();
+
+    for raw in candidates {
+        let Some(rel) = normalize_safe_rel(&raw) else {
+            continue;
+        };
+        if existing.contains(&rel) || is_secret_rel(&rel) {
+            continue;
+        }
+        // Verify no path component from `fixture` down to `rel` is a symlink.
+        let mut cursor = fixture.to_path_buf();
+        let mut safe_chain = true;
+        let mut exists = true;
+        for seg in rel.split('/') {
+            cursor.push(seg);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        safe_chain = false;
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    exists = false;
+                    break;
+                }
+                Err(e) => return Err(format!("stat {}: {e}", cursor.display())),
+            }
+        }
+        if !exists || !safe_chain {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&cursor)
+            .map_err(|e| format!("stat {}: {e}", cursor.display()))?;
+        if !meta.is_file() {
+            continue;
+        }
+        let real = fs::canonicalize(&cursor)
+            .map_err(|e| format!("canonicalize {}: {e}", cursor.display()))?;
+        if !real.starts_with(&canonical_fixture) {
+            continue;
+        }
+        let content = match fs::read_to_string(&cursor) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(e) => return Err(format!("read {}: {e}", cursor.display())),
+        };
+        if (rel.ends_with(".yml") || rel.ends_with(".yaml"))
+            && yaml_contains_literal_credentials(&content)
+        {
+            continue;
+        }
+        existing.insert(rel.clone());
+        files.push((rel, content));
+    }
+    Ok(())
+}
+
+/// Emit two-line `require_relative` shims for standalone scripts under `bin/` or
+/// `script/` (regardless of which pass carried them) that `require_relative` a
+/// path under `app/<dir>/<stem>` which Roundhouse compiled into `app/models/<stem>.rb`.
+fn emit_script_app_shims(files: &mut Vec<(String, String)>) {
+    let mut existing: crate::det::HashSet<String> =
+        files.iter().map(|(p, _)| p.clone()).collect();
+    let scripts: Vec<(String, String)> = files
+        .iter()
+        .filter(|(p, _)| p.starts_with("bin/") || p.starts_with("script/"))
+        .cloned()
+        .collect();
+    let mut shims: Vec<(String, String)> = Vec::new();
+    for (script_rel, content) in &scripts {
+        let script_dir = script_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        for line in content.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix("require_relative") else {
+                continue;
+            };
+            let rest = rest.trim();
+            let quoted = rest
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(rest)
+                .trim();
+            let Some(target) = quoted
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| quoted.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            else {
+                continue;
+            };
+            let mut parts: Vec<&str> = if script_dir.is_empty() {
+                Vec::new()
+            } else {
+                script_dir.split('/').collect()
+            };
+            let mut valid = true;
+            for seg in target.split('/') {
+                match seg {
+                    "" | "." => {}
+                    ".." => {
+                        if parts.pop().is_none() {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    other => parts.push(other),
+                }
+            }
+            if !valid || parts.len() < 3 || parts[0] != "app" || parts[1] == "models" {
+                continue;
+            }
+            let joined = parts.join("/");
+            let shim_rel = if joined.ends_with(".rb") {
+                joined
+            } else {
+                format!("{joined}.rb")
+            };
+            if existing.contains(&shim_rel) {
+                continue;
+            }
+            let sub_under_app = parts[2..].join("/");
+            let stem_rel = sub_under_app.strip_suffix(".rb").unwrap_or(&sub_under_app);
+            let model_rel = format!("app/models/{stem_rel}.rb");
+            if !existing.contains(&model_rel) {
+                continue;
+            }
+            let hops = "../".repeat(parts.len() - 2);
+            let shim = format!(
+                "# frozen_string_literal: true\nrequire_relative \"{hops}models/{stem_rel}\"\n"
+            );
+            existing.insert(shim_rel.clone());
+            shims.push((shim_rel, shim));
+        }
+    }
+    files.extend(shims);
 }
 
 /// Orchestrates the `--site` mode of the `roundhouse` binary: for
