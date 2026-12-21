@@ -864,8 +864,10 @@ fn emit_select_reading(
     // the hidden companion and the select.
     // Not only those two: binding them alone would run them ahead of the options written before them.
     let bindable = |k: &Expr, v: &Expr| {
-        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } })
-            && !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Hash { .. } | ExprNode::Array { .. })
+        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "include_blank")
+            && !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Var { .. })
+            || (matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } })
+                && !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::Hash { .. } | ExprNode::Array { .. }))
     };
     let needs_binds = opts.iter().any(|(k, v)| {
         bindable(k, v)
@@ -1309,12 +1311,14 @@ fn emit_select_options(
             }
             Some(scalar_select_loop(&container, selected.as_ref(), multiple, field_str, blank, ctx))
         }
-        // Any other container expr: flat scalar loop when proven scalar (or on
-        // strict targets); on Ruby-family, an untyped/pair container (e.g.
-        // `form.memory_options`, `Agent.kind_options`, `CONSTANT_PAIRS`) falls
-        // through to `select_options_for` so `[label, value]` pairs unpack.
+        // Any other container expr: flat scalar/pair loop when proven scalar or
+        // 2-element tuple (e.g. `Hash#to_a` like `Article::SOURCES.to_a`, which
+        // `scalar_select_loop` unpacks inline on every target including Spinel);
+        // on Ruby-family, an untyped/non-tuple container (e.g. `form.memory_options`,
+        // `Agent.kind_options`, `CONSTANT_PAIRS`) falls through to `select_options_for`
+        // so `[label, value]` pairs unpack at runtime.
         _ => {
-            let proven_scalar_array = matches!(
+            let proven_inline_array = matches!(
                 &container.ty,
                 Some(crate::ty::Ty::Array { elem })
                     if matches!(
@@ -1324,9 +1328,9 @@ fn emit_select_options(
                             | crate::ty::Ty::Float
                             | crate::ty::Ty::Sym
                             | crate::ty::Ty::Bool
-                    )
+                    ) || matches!(&**elem, crate::ty::Ty::Tuple { elems } if elems.len() == 2)
             );
-            if ctx.form_with_entry && !proven_scalar_array {
+            if ctx.form_with_entry && !proven_inline_array {
                 None
             } else {
                 Some(scalar_select_loop(&container, selected.as_ref(), multiple, field_str, blank, ctx))

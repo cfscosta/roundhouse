@@ -1108,7 +1108,10 @@ fn button_to_wrapper_parts(
 ) -> Option<(Vec<Expr>, Vec<InterpPart>, Vec<InterpPart>)> {
     let url_expr = match emit_url_arg(url, ctx, string_ok) {
         Some(u) => u,
-        None if string_ok && ctx.form_with_entry => {
+        None if string_ok
+            && ctx.form_with_entry
+            && opts.is_none_or(|o| matches!(&*o.node, ExprNode::Hash { .. })) =>
+        {
             view_helpers_call("url_for", vec![rewrite_helpers_in_expr(url, ctx)])
         }
         None => return None,
@@ -1452,7 +1455,7 @@ fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
             {
                 let helper = format!("{target}_path");
                 if ctx.route_helper_arity.is_empty()
-                    || ctx.route_helper_arity.get(helper.as_str()).copied() == Some(1)
+                    || ctx.route_helper_arity.get(helper.as_str()).copied().is_some_and(|a| a <= 1)
                 {
                     return Some(super::member_path_call(
                         ctx,
