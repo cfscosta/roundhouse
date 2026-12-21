@@ -2266,7 +2266,10 @@ impl<'a> BodyTyper<'a> {
         // runtime answers a Relation, and `lower::enumerable_ext` reads
         // the untyped half of `rel.presence || [x]` as its sign that
         // the value may be either.
-        if method.as_str() == "presence" {
+        //
+        // A class defining its own `presence` (a helper taking the value,
+        // `presence(str)`) is not ActiveSupport's: its declaration answers.
+        if method.as_str() == "presence" && !self.owns_operator(recv_ty, method, !instance_receiver) {
             if let Some(ty) = recv_ty.filter(|ty| {
                 !matches!(ty, Ty::Var { .. } | Ty::Array { .. } | Ty::Untyped)
             }) {
