@@ -6318,6 +6318,9 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 // owner reader (`current_shelf.books.build`)
                                 // must hold it (KNOWN GAP: that owner is read
                                 // twice).
+                                // Not saved through the owner's belongs_to on a new owner: Rails refuses `create` there
+                                // (`RecordNotSaved`) rather than saving the owner first. Only an owner that reads the same twice.
+                                let guard_unsaved = matches!(ctor_name, "create" | "create!") && owner_repeats_safely(ir);
                                 if held
                                     && (ctor_name == "new"
                                         || (matches!(ctor_name, "create" | "create!") && owner_repeats_safely(ir)))
@@ -6332,6 +6335,25 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                         None,
                                         true,
                                     );
+                                    expr.ty = ty;
+                                }
+                                if guard_unsaved {
+                                    let ty = expr.ty.clone();
+                                    let created = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
+                                    let owner_new = put(span, Some(ir.clone()), Symbol::from("new_record?"), vec![], None, false);
+                                    let refusal = put(
+                                        span,
+                                        None,
+                                        Symbol::from("raise"),
+                                        vec![
+                                            syn(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("RecordNotSaved")] }),
+                                            syn(span, ExprNode::Lit { value: Literal::Str { value: "You cannot call create unless the parent is saved".to_string() } }),
+                                        ],
+                                        None,
+                                        true,
+                                    );
+                                    let check = syn(span, ExprNode::If { cond: owner_new, then_branch: refusal, else_branch: syn(span, ExprNode::Lit { value: Literal::Nil }) });
+                                    *expr = syn(span, ExprNode::Seq { exprs: vec![check, created] });
                                     expr.ty = ty;
                                 }
                                 return None;
