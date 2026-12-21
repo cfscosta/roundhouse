@@ -16,8 +16,8 @@
 //!   Class w/ own  left as-is when the app class defines the
 //!   definition    predicate itself; grounded via `empty?` when it
 //!                 defines that (`ActiveRecord::Relation` included)
-//!   A record      blank? → `r.nil?` on the Ruby family, unless the
-//!                 model answers `nil?` itself (a null object)
+//!   A record      blank? → `r.nil?` on the Ruby family, unless the model
+//!                 or a module of the app answers `nil?` (a null object)
 //!   other Class / blank? → `false` (a non-nil value with no `empty?`
 //!   Int/Float/    is never blank — matches AS, where `0` and
 //!   Sym/Time      `Time.now` are present)
@@ -251,11 +251,18 @@ impl AppDefinitions {
                 }
             }
         }
-        let records = classes
-            .iter()
-            .filter(|(_, info)| ruby_family && info.active_record_model && !info.instance_methods.contains_key(&crate::ident::Symbol::from("nil?")))
-            .map(|(id, _)| id.clone())
-            .collect();
+        let nil_q = crate::ident::Symbol::from("nil?");
+        let a_module_answers_nil =
+            classes.values().any(|info| info.is_module && info.instance_methods.contains_key(&nil_q));
+        let records = if ruby_family && !a_module_answers_nil {
+            classes
+                .iter()
+                .filter(|(_, info)| info.active_record_model && !info.instance_methods.contains_key(&nil_q))
+                .map(|(id, _)| id.clone())
+                .collect()
+        } else {
+            HashSet::default()
+        };
         Self { own_predicate, own_empty, records, held_unset: HashSet::default(), runtime_strings: true }
     }
 
@@ -290,13 +297,23 @@ impl AppDefinitions {
                 .collect();
         // A model that answers `nil?` itself is a null object: Rails' own
         // `blank?` never asks it, so asking would make a record that is
-        // there blank.
-        let records = app
-            .models
+        // there blank. A module's `nil?` is the including model's too and
+        // sits in a library class of its own, which the model's methods do
+        // not name, so one anywhere in the app leaves every record to the
+        // fold rather than ground it against a null object's answer.
+        let a_module_answers_nil = app
+            .library_classes
             .iter()
-            .filter(|m| runtime_strings && !m.methods().any(|method| method.name.as_str() == "nil?"))
-            .map(|m| m.name.clone())
-            .collect();
+            .any(|lc| lc.is_module && lc.methods.iter().any(|method| method.name.as_str() == "nil?"));
+        let records = if runtime_strings && !a_module_answers_nil {
+            app.models
+                .iter()
+                .filter(|m| !m.methods().any(|method| method.name.as_str() == "nil?"))
+                .map(|m| m.name.clone())
+                .collect()
+        } else {
+            HashSet::default()
+        };
         Self { own_predicate, own_empty, records, held_unset, runtime_strings }
     }
 }

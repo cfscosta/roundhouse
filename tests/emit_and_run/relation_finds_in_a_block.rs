@@ -106,3 +106,30 @@ puts "a null record is present"
     run.assert_passes();
     assert!(run.stdout.contains("a null record is present"), "{}", run.stdout);
 }
+
+/// The `nil?` of a concern is the including model's too, and it sits in a
+/// class of its own: a record found in a block is still present.
+#[test]
+fn a_concerns_nil_leaves_a_record_present() {
+    const SCRIPT: &str = r##"Article.create!(title: "Missing", body: "A body long enough.")
+raise "a null record" unless Shelf.new.present_answer && !Shelf.new.blank_answer
+puts "a concern's null record is present"
+"##;
+    let run = emit_and_run::real_blog()
+        .write(
+            "app/models/concerns/nullable.rb",
+            "module Nullable\n  extend ActiveSupport::Concern\n\n  def nil? = title == \"Missing\"\nend\n",
+        )
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  include Nullable\n",
+        )
+        .write(
+            "app/models/shelf.rb",
+            "class Shelf\n  def missing = Article.all.find { |a| a.title == \"Missing\" }\n  def present_answer = missing.present?\n  def blank_answer = missing.blank?\nend\n",
+        )
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("a concern's null record is present"), "{}", run.stdout);
+}
