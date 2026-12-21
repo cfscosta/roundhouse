@@ -1408,7 +1408,25 @@ fn class_body_statement(
     // can `self.<helper>(...)` it. Definitions of `def
     // setup` and `def test_*` already short-circuited above.
     if let Some(def) = stmt.as_def_node() {
-        let m = ingest_test_helper_method(&def, name, file)?;
+        let mut m = ingest_test_helper_method(&def, name, file)?;
+        // `helper_kwargs` cannot flatten call sites of methods with `*rest` or
+        // `**kwrest` alongside other parameters (e.g. `def inbox_params(card = @card, **extra)`
+        // called as `inbox_params(to: @done.id)`), so keep their source Ruby keyword params.
+        // A bare consuming `def foo(**details)` with no other parameters still flattens as
+        // `kwsplat_lowering` expects.
+        if m.params.len() > 1 && m.params.iter().any(|p| p.from_kwrest || p.rest) {
+            for p in &mut m.params {
+                if p.from_keyword {
+                    p.from_keyword = false;
+                    p.keyword = true;
+                } else if p.from_kwrest {
+                    p.from_kwrest = false;
+                    p.keyword = true;
+                    p.rest = true;
+                    p.default = None;
+                }
+            }
+        }
         acc.helpers.push(m);
         return Ok(true);
     }
