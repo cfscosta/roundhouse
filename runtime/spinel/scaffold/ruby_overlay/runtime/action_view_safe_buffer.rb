@@ -67,6 +67,15 @@ module ActionView
       out.force_encoding(Encoding::UTF_8)
     end
 
+    # Rails' `ERB::Util.h` returns a SafeBuffer so appending `h(x)` to a
+    # `SafeString` buffer (`s = "".html_safe; s << h("<b>x</b>")`) escapes once,
+    # while `html_escape` keeps returning a plain String for static template
+    # concatenation.
+    def self.h(value)
+      out = html_escape(value)
+      out.is_a?(SafeString) ? out : SafeString.new(out)
+    end
+
     # `raw(x)` marks — it must return a SafeString (the shared default
     # returns a plain `to_s`) so the mark survives into helpers that
     # escape their text arguments.
@@ -74,12 +83,13 @@ module ActionView
       SafeString.new(value.to_s)
     end
 
-    # Rails' `safe_join(array, sep = $,)`: flatten nested arrays, HTML-escape
-    # every non-`html_safe?` item and separator via `html_escape` (which leaves
-    # `SafeString` values untouched), and return an `html_safe` `SafeString`.
+    # `safe_join` answers a SafeBuffer in Rails, so an `h(...)` of what it
+    # joined (a helper's, or a value handed on) leaves the markup alone.
+    # The parts are joined as the shared body joins them.
+    # Not each part escaped unless html_safe, as Rails does: an app helper's markup reaches here unmarked (the emit
+    # drops its `.html_safe`), and would be escaped.
     def self.safe_join(parts, separator = "")
-      sep = html_escape(separator)
-      SafeString.new(Array(parts).flatten.map { |item| html_escape(item) }.join(sep))
+      SafeString.new(parts.join(separator))
     end
 
     # Rails' `content_for?` is `present?`-based: a slot holding only
@@ -91,19 +101,6 @@ module ActionView
     # `empty?` form; blog never deposits whitespace-only slots.
     def self.content_for?(slot)
       !get_slot(slot).strip.empty?
-    end
-
-    # Rails' HTML tag/link/button helpers return `ActiveSupport::SafeBuffer`
-    # (`SafeString` on CRuby) so composing them with `safe_join` does not
-    # double-escape the generated tags.
-    %i[link_to link_to_raw button_to button_to_raw content_tag content_tag_html].each do |helper_name|
-      next unless singleton_class.method_defined?(helper_name)
-      raw_alias = :"__rh_raw_#{helper_name}"
-      singleton_class.alias_method(raw_alias, helper_name) unless singleton_class.method_defined?(raw_alias)
-      define_singleton_method(helper_name) do |*args, **kwargs, &block|
-        out = send(raw_alias, *args, **kwargs, &block)
-        out.is_a?(SafeString) ? out : SafeString.new(out.to_s)
-      end
     end
   end
 end

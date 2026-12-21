@@ -163,22 +163,66 @@ class SafeString < String
     super(*args, ActionView::ViewHelpers.html_escape(val))
   end
 
-  # Rails' SafeBuffer marks itself unsafe on in-place pattern replacements,
-  # matching squish! above so untrusted replacements cannot bypass escaping.
-  def sub!(*args, &block)
+  # Rails' SafeBuffer marks itself unsafe on in-place mutations (`UNSAFE_STRING_METHODS`
+  # and `bytesplice`) so untrusted replacements cannot bypass escaping.
+  UNSAFE_STRING_METHODS = %w[
+    capitalize chomp chop delete delete_prefix delete_suffix
+    downcase lstrip next reverse rstrip scrub squeeze strip
+    succ swapcase tr tr_s unicode_normalize upcase
+  ].freeze
+
+  UNSAFE_STRING_METHODS.each do |unsafe_method|
+    next unless String.method_defined?(:"#{unsafe_method}!")
+    define_method(:"#{unsafe_method}!") do |*args|
+      @html_safe = false
+      super(*args)
+    end
+  end
+
+  def bytesplice(*args)
     @html_safe = false
     super
   end
 
+  # Rails' SafeBuffer marks itself unsafe on in-place pattern replacements
+  # while forwarding `$~` to replacement blocks so `$1` and `Regexp.last_match`
+  # match inherited String#sub! / #gsub!.
+  def sub!(*args, &block)
+    @html_safe = false
+    if block
+      super(*args) do |*params|
+        set_block_back_references(block, $~)
+        block.call(*params)
+      end
+    else
+      super
+    end
+  end
+
   def gsub!(*args, &block)
     @html_safe = false
-    super
+    if block
+      super(*args) do |*params|
+        set_block_back_references(block, $~)
+        block.call(*params)
+      end
+    else
+      super
+    end
   end
 
   # Rails' `SafeBuffer#+`: still safe, the other side escaped unless it is safe too (a builder's `label + text_field`).
   def +(other)
     return String.new(self) + other.to_s unless html_safe?
     SafeString.new(String.new(self) + ActionView::ViewHelpers.html_escape(other))
+  end
+
+  private
+
+  def set_block_back_references(block, match_data)
+    block.binding.eval("proc { |m| $~ = m }").call(match_data)
+  rescue ArgumentError
+    # C-level Proc has no Ruby binding.
   end
 end
 

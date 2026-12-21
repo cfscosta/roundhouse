@@ -123,7 +123,13 @@ end
   end
 
   def icon_nav_badge(label, &icon)
-    safe_join([capture(&icon), link_to(label, "/articles"), " <plain>"])
+    safe_join([capture(&icon), link_to(label, "/articles")])
+  end
+
+  def escaped_h_append(text)
+    s = "".html_safe
+    s << h(text)
+    s
   end
 
   def mutated_capture_badge(extra, &icon)
@@ -148,6 +154,7 @@ end
             r#"<section class="rich"><%= Timing.span { rich_body(@article) } %></section>
 <section class="unsafe"><%= Timing.span { unsafe_body(@article) } %></section>
 <section class="mutated"><%= Timing.span { mutated_buffer_body(@article) } %></section>
+<section class="escaped-h"><%= escaped_h_append(@article.title) %></section>
 <section class="captured"><%= icon_nav_badge("Docs") do %><svg viewBox="0 0 24 24"></svg><% end %></section>
 <section class="mutated-capture"><%= mutated_capture_badge(@article.title) do %><i>ok</i><% end %></section>
 "#,
@@ -164,7 +171,8 @@ class ArticlesControllerTest < ActionDispatch::IntegrationTest
     assert_includes response.body, '<section class="rich"><div class="wrapped"><p>hello</p></div></section>'
     assert_includes response.body, '<section class="unsafe">&lt;b&gt;unsafe&lt;/b&gt;</section>'
     assert_includes response.body, '<section class="mutated">&lt;b&gt;unsafe&lt;/b&gt;</section>'
-    assert_includes response.body, '<section class="captured"><svg viewBox="0 0 24 24"></svg><a href="/articles">Docs</a> &lt;plain&gt;</section>'
+    assert_includes response.body, '<section class="escaped-h">&lt;b&gt;unsafe&lt;/b&gt;</section>'
+    assert_includes response.body, '<section class="captured"><svg viewBox="0 0 24 24"></svg><a href="/articles">Docs</a></section>'
     assert_includes response.body, '<section class="mutated-capture"><i>ok</i>&lt;b&gt;unsafe&lt;/b&gt;</section>'
 
     refute nil.html_safe?
@@ -184,6 +192,21 @@ class ArticlesControllerTest < ActionDispatch::IntegrationTest
     mutated_all = "<b>x</b>".html_safe
     mutated_all.gsub!("x", "<script>")
     refute mutated_all.html_safe?
+
+    captured_sub = "abc123def456".html_safe
+    captured_sub.sub!(/(\d+)/) { "[#{$1}|#{Regexp.last_match(1)}]" }
+    assert_equal "abc[123|123]def456", captured_sub
+    refute captured_sub.html_safe?
+
+    captured_gsub = "abc123def456".html_safe
+    captured_gsub.gsub!(/(\d+)/) { "[#{$1}|#{Regexp.last_match(1)}]" }
+    assert_equal "abc[123|123]def[456|456]", captured_gsub
+    refute captured_gsub.html_safe?
+
+    translated = "abc".html_safe
+    translated.tr!("a", "<")
+    assert_equal "<bc", translated
+    refute translated.html_safe?
   end
 
   test "ActiveModel::Attributes classes expose class and instance attribute_names" do
