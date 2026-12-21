@@ -9920,6 +9920,67 @@ fn apply_route_helpers_demand(files: &mut Vec<(String, String)>) {
     ));
 }
 
+/// On CRuby, define `Current.set(attrs = nil, **kwargs, &block)` on each
+/// `ActiveSupport::CurrentAttributes` subclass that does not already define a
+/// custom `self.set`. App bodies lower literal `Current.set(k: v) { ... }`
+/// inline (`lower::current_set`), whereas migrations, scripts, and dynamic
+/// callers still invoke `Current.set(...)` at runtime.
+fn append_cruby_current_attributes_set(files: &mut Vec<(String, String)>, app: &App) {
+    for class_id in &app.current_attribute_classes {
+        let name = class_id.0.as_str();
+        let has_custom_set = app.library_classes.iter().any(|lc| {
+            lc.name == *class_id
+                && lc.methods.iter().any(|m| {
+                    m.receiver == crate::dialect::MethodReceiver::Class
+                        && m.name.as_str() == "set"
+                        && !m.name_span.is_synthetic()
+                })
+        });
+        if has_custom_set {
+            continue;
+        }
+        let owner = crate::emit::ruby::library_file_owner(name, app);
+        let rel = crate::emit::ruby::class_paths::class_rb(&owner)
+            .to_string_lossy()
+            .into_owned();
+        let Some((_, content)) = files.iter_mut().find(|(p, _)| *p == rel) else {
+            continue;
+        };
+        let parts: Vec<&str> = name.split("::").filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        // Reopen the fully-qualified class directly (`class ::A::B`) so
+        // enclosing namespaces that are classes (not modules) are never
+        // reopened as `module A`, which would raise `TypeError: A is not a module`.
+        let qualified = parts.join("::");
+        let snippet = format!(
+            "\nclass ::{qualified}\n\
+             \x20 def self.set(attrs = nil, **kwargs, &block)\n\
+             \x20   merged = {{}}\n\
+             \x20   merged.merge!(attrs) if attrs.is_a?(Hash)\n\
+             \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
+             \x20   unless block\n\
+             \x20     merged.each {{ |key, value| public_send(:\"#{{key}}=\", value) }}\n\
+             \x20     return nil\n\
+             \x20   end\n\
+             \x20   previous = {{}}\n\
+             \x20   begin\n\
+             \x20     merged.each do |key, value|\n\
+             \x20       previous[key] = public_send(key)\n\
+             \x20       public_send(:\"#{{key}}=\", value)\n\
+             \x20     end\n\
+             \x20     yield(instance)\n\
+             \x20   ensure\n\
+             \x20     previous.each {{ |key, value| public_send(:\"#{{key}}=\", value) }}\n\
+             \x20   end\n\
+             \x20 end\n\
+             end\n"
+        );
+        content.push_str(&snippet);
+    }
+}
+
 // Not left to the class files alone: a gem that builds a path to one of its files from `__FILE__` (aasm's
 // `require_persistence`) names its place under the mount, where the tree carries the gem's data too.
 fn apply_gem_file_stubs(files: &mut Vec<(String, String)>, app: &App) {
@@ -13051,6 +13112,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // the strict whole-graph check, which is the point (spinel as
     // completeness oracle).
     files.extend(sort_files(emit::ruby::emit_library(app)));
+    if cruby && !app.current_attribute_classes.is_empty() {
+        append_cruby_current_attributes_set(&mut files, app);
+    }
     // Vendored extras whose bodies drive surface no spinel package
     // carries (`facades::EXTRAS_FACADES`) get raising façades at the same
     // require path — spinel AOT prices every reachable body and the
