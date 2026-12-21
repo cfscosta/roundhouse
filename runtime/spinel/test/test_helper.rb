@@ -1431,7 +1431,7 @@ class TestBase
   # Taking no block here dropped it unrun — a test whose body sat in the
   # block passed without executing a line of it.
   def travel(duration)
-    travel_to(Time.now + duration.to_i)
+    travel_to(ActiveSupport.now + duration.to_i)
     return unless block_given?
     begin
       yield
@@ -2831,6 +2831,12 @@ module RequestDispatch
 
   # Does the request declare a form-urlencoded body (with or without a
   # charset), under either spelling of the header?
+  # Overridden in test_support_cruby.rb to serialize `as: :json` Hash params
+  # into `request.body` / `RAW_POST_DATA` for controllers reading `raw_post`.
+  def encode_json_request_body(_body_params)
+    ""
+  end
+
   def form_body?(headers)
     type = +""
     headers.each { |k, v| type = v.to_s if env_key(k.to_s) == "CONTENT_TYPE" }
@@ -3153,6 +3159,14 @@ module RequestDispatch
         end
       end
       controller.request.request_parameters = body_params
+      if request_body.empty? && wire_method != "GET"
+        raw_json = encode_json_request_body(body_params)
+        unless raw_json.empty?
+          controller.request.body = raw_json
+          controller.request.env["RAW_POST_DATA"] = raw_json
+          controller.request.env["CONTENT_LENGTH"] = raw_json.bytesize.to_s
+        end
+      end
     end
     # A form-encoded String body is the body's params too, as the
     # production dispatcher records its parsed body (main.rb).
@@ -3266,12 +3280,14 @@ module RequestDispatch
       copied_headers[key] = controller.headers.val_at(hi) unless handled_error && key.to_s.downcase == "content-type"
       hi += 1
     end
+    response_cookies = ActionController::CookieJar.new(controller.cookies.pending)
+    controller.cookies.pending.each { |k, _v| response_cookies.delete(k) if controller.cookies.deleted?(k) }
     @__response = ActionResponse.new(
       status:   controller.status,
-      body:     controller.response_body,
+      body:     controller.__rh_response_body,
       location: controller.location,
       flash:    controller.flash,
-      cookies:  ActionController::CookieJar.new(controller.cookies.pending),
+      cookies:  response_cookies,
       content_type: controller.content_type,
       cache_control_max_age: controller.cache_control_max_age,
       cache_control_public: controller.cache_control_public,
