@@ -1,0 +1,136 @@
+//! What a page asks of Active Record again and again while it reads its rows costs no object it throws away.
+//! Campfire's room page shows 40 messages, and asked for each of these at least 40 times.
+//!
+//! Each test counts the objects of one such question, then holds the answers to what they were.
+
+use super::emit_and_run;
+
+const SCHEMA: &str = r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table "rooms", force: :cascade do |t|
+    t.string "name"
+    t.string "type"
+  end
+
+  create_table "messages", force: :cascade do |t|
+    t.integer "room_id"
+    t.string "title"
+    t.integer "points", default: 0
+    t.datetime "sent_at"
+  end
+
+  create_table "pins", force: :cascade do |t|
+    t.integer "room_id"
+    t.string "title"
+    t.boolean "hidden", default: false
+  end
+end
+"#;
+
+const ROOM: &str = r#"class Room < ApplicationRecord
+  has_many :messages
+  has_many :posts, class_name: "Message"
+  has_many :pins
+
+  def late = messages.where("points >= 0").order(:id)
+end
+"#;
+
+const OPEN: &str = r#"class Rooms::Open < Room
+  def [](name)
+    case name.to_s
+    when "asked" then name
+    else super
+    end
+  end
+end
+"#;
+
+/// Whatever it does not know its parent answers, and is asked by the name as it was given.
+const HALL: &str = r#"class Rooms::Hall < Rooms::Open
+  def [](name)
+    case name.to_s
+    when "door" then "shut"
+    else super
+    end
+  end
+end
+"#;
+
+const MESSAGE: &str = r#"class Message < ApplicationRecord
+  belongs_to :room
+  attribute :draft, :boolean, default: false
+  alias_attribute :headline, :title
+end
+"#;
+
+const PIN: &str = "class Pin < ApplicationRecord\n  belongs_to :room\n  default_scope { where(hidden: false) }\nend\n";
+
+/// The batch loaders are emitted for an app that has an `includes` in its own source.
+const CONTROLLER: &str = r#"class RoomsController < ApplicationController
+  def index
+    render json: Room.includes(:messages, :posts, :pins).map { |r| (r.messages + r.posts + r.pins).map(&:title) }
+  end
+end
+"#;
+
+/// `objects` is what one call of the block allocates, less the loop's own; `check` collects every wrong
+/// answer, so one run names them all.
+const SETUP: &str = r##"
+WRONG = []
+def check(what, got, want)
+  WRONG << "#{what}: #{got.inspect}, want #{want.inspect}" unless got == want
+end
+def error_of
+  yield
+  nil
+rescue StandardError => e
+  e.class
+end
+def objects(times = 200)
+  yield
+  GC.disable
+  empty = GC.stat(:total_allocated_objects)
+  times.times { nil }
+  empty = GC.stat(:total_allocated_objects) - empty
+  before = GC.stat(:total_allocated_objects)
+  times.times { yield }
+  ((GC.stat(:total_allocated_objects) - before - empty) / times.to_f).round(1)
+ensure
+  GC.enable
+end
+ROOM = Room.create!(name: "lobby")
+%w[one two three].each_with_index { |t, i| Message.create!(room_id: ROOM.id, title: t, points: i) }
+Pin.create!(room_id: ROOM.id, title: "seen")
+Pin.create!(room_id: ROOM.id, title: "unseen", hidden: true)
+"##;
+
+fn run(script: &str) {
+    emit_and_run::empty_app()
+        .write("db/schema.rb", SCHEMA)
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :rooms, only: %i[index]\nend\n")
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+        .write("app/models/room.rb", ROOM)
+        .write("app/models/rooms/open.rb", OPEN)
+        .write("app/models/rooms/hall.rb", HALL)
+        .write("app/models/message.rb", MESSAGE)
+        .write("app/models/pin.rb", PIN)
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::API\nend\n")
+        .write("app/controllers/rooms_controller.rb", CONTROLLER)
+        .run_ruby(&format!("{SETUP}\n{script}\nraise WRONG.join(\"\\n\") unless WRONG.empty?\n"))
+        .assert_passes();
+}
+
+/// Every has_many read asks its model for a default scope.
+#[test]
+fn a_model_with_no_default_scope_answers_one_empty_hash() {
+    run(r##"
+check("objects to ask Message for its default scope", objects { Message._default_scope_where }, 0.0)
+check("Message's default scope", Message._default_scope_where, {})
+check("writing in the empty scope", error_of { Message._default_scope_where[:title] = "x" }, FrozenError)
+check("Pin's default scope", Pin._default_scope_where, { hidden: false })
+check("rows", [Message.count, Pin.count, Pin.unscoped.count], [3, 1, 2])
+check("a record built through each", [Message.new.points, Pin.new.hidden], [0, false])
+check("a condition on a model with no scope", Message.where(title: "two").map(&:title), ["two"])
+check("and the model after it", Message.order(:id).map(&:title), %w[one two three])
+"##);
+}
