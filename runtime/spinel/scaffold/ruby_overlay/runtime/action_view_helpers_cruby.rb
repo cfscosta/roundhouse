@@ -131,6 +131,51 @@ module ActionView
       out
     end
 
+    def self.form_input_tag(ty, name, id, value_attr, opts)
+      out = {}
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          out[k.to_s] = v
+        end
+      end
+      if out.key?("type") && (out["type"].nil? || out["type"] == false)
+        out.delete("type")
+      end
+      maxlength = out["maxlength"]
+      size_attr = (!out.key?("size") && !maxlength.nil? && !maxlength.to_s.empty?) ? %( size="#{html_escape(maxlength.to_s)}") : ""
+      type_attr = out.key?("type") ? "" : %( type="#{html_escape(ty)}")
+      val_part = out.key?("value") ? "" : value_attr
+      name_attr = (out.key?("name") || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (out.key?("id") || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      "<input#{render_attrs(out)}#{size_attr}#{type_attr}#{val_part}#{name_attr}#{id_attr} />"
+    end
+
+    def self.form_text_area_tag(name, id, escaped_body, opts)
+      out = {}
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          out[k.to_s] = v
+        end
+      end
+      body = if out.key?("value")
+        raw_val = out.delete("value")
+        raw_val.nil? ? "" : html_escape(raw_val.to_s)
+      else
+        escaped_body
+      end
+      if out.key?("size")
+        size = out.delete("size")
+        unless size.nil?
+          parts = size.to_s.split("x", 2)
+          out["cols"] = parts[0] unless out.key?("cols")
+          out["rows"] = parts[1] if parts.length > 1 && !out.key?("rows")
+        end
+      end
+      name_attr = (out.key?("name") || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (out.key?("id") || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      "<textarea#{render_attrs(out)}#{name_attr}#{id_attr}>\n#{body}</textarea>"
+    end
+
     # Block-form `link_to(url, html_options = {}) { ... }` parity on CRuby:
     # when a block is passed, the first argument is the href and the second
     # is the html_options hash; the block's result becomes the link body.
@@ -167,6 +212,14 @@ module ActiveSupport
   end
 
   if const_defined?(:TimeZone)
+    module TimeZoneLocalNameTag
+      def local(*args)
+        out = super
+        out.instance_variable_set(:@__rh_time_zone_name, @name) if out.is_a?(Time) && !out.frozen? && @name
+        out
+      end
+    end
+
     class TimeZone
       # Rails' `ActiveSupport::TimeZone#local(year, month = 1, day = 1, hour = 0, min = 0, sec = 0, usec = 0)`:
       # resolves a civil wall-clock tuple in this zone and tags the resulting
@@ -179,8 +232,10 @@ module ActiveSupport
         end
         out.instance_variable_set(:@__rh_time_zone_name, @name) unless out.frozen?
         out
-      end
+      end unless method_defined?(:local)
     end
+
+    TimeZone.prepend(TimeZoneLocalNameTag)
   end
 
   if const_defined?(:Inflector) && Inflector.respond_to?(:transliterate)
