@@ -504,7 +504,10 @@ module ActiveModel
       end
     end unless respond_to?(:lookup)
   end
+end
 
+# Not inside ActiveModel, where `Relation` names nothing and the prepend never ran.
+module ActiveRecord
   # Tag `sql.active_record` notifications with `"<Model> Load"` while a
   # relation hydrates model rows, matching Rails' ActiveRecord::LogSubscriber.
   if const_defined?(:Relation)
