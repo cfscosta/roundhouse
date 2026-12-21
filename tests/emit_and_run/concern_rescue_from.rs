@@ -90,7 +90,7 @@ end
   private
 
   def stops = @stops ||= []
-  def not_tracked(error = nil) = render(plain: "not tracked: #{error&.message}", status: :not_found)
+  def not_tracked(error) = render(plain: "not tracked: #{error.message}", status: :not_found)
 end
 "#,
         )
@@ -222,7 +222,7 @@ class StampsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "delayed tracked", response.body
   end
 
-  test "a handler method whose parameter is optional is given the exception" do
+  test "a concern that includes others has a handler method of its own" do
     get "/parcel", params: { lost: "1" }
     assert_response :not_found
     assert_equal "not tracked: P-1", response.body

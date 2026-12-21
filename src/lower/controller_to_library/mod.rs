@@ -3626,11 +3626,8 @@ fn collect_rescue_handlers(
     chain.push(controller);
     // The method a `with:` names is called on this controller: its own, or
     // the nearest ancestor's, whichever class declares the handler.
-    // It takes the exception unless its arity is 0, as in Rails.
-    let takes_the_exception = |name: &Symbol| {
-        chain.iter().rev().find_map(|c| c.actions().find(|a| &a.name == name)).is_some_and(|a| {
-            !a.params.fields.is_empty() || !a.opt_params.is_empty() || a.rest_param.is_some()
-        })
+    let handler_arity = |name: &Symbol| -> Option<usize> {
+        chain.iter().rev().find_map(|c| c.actions().find(|a| &a.name == name)).map(|a| a.params.fields.len())
     };
     for &c in &chain {
         // A declaration under a class-body `if`/`unless Rails.env.<env>?` is registered or not as the class loads; the
@@ -3701,7 +3698,8 @@ fn collect_rescue_handlers(
             }
             let body = match (&with, block) {
                 (Some(name), _) => {
-                    let args = if takes_the_exception(name) {
+                    let takes_exception = handler_arity(name) == Some(1);
+                    let args = if takes_exception {
                         vec![Expr::new(
                             span,
                             ExprNode::Var { id: crate::ident::VarId(0), name: exc.clone() },
