@@ -986,10 +986,32 @@ fn ingest_library_classes_impl(
     }
     if file_level {
         let made_here: Vec<&str> = factories.iter().map(|c| c.name.0.as_str()).collect();
-        let openings = super::top_level_mixins::openings(&root, file, &made_here);
+        let mut openings = super::top_level_mixins::openings(&root, file, &made_here);
+        openings.retain_mut(|opening| !join_data_factory(opening, &mut out));
         out.extend(openings);
     }
     Ok(super::class_new_factory::order_with_file_classes(factories, out))
+}
+
+/// `Sel::LEVELS = %w[…].freeze` below the `Sel = Data.define(…) do … end`
+/// of the same file is the factory's own constant, not a second opening of
+/// it. Literals only: any other value may run code between the two writes,
+/// so it stays an opening, which `analyze::data` reports.
+fn join_data_factory(opening: &mut LibraryClass, classes: &mut [LibraryClass]) -> bool {
+    let Some(factory) = classes.iter_mut().find(|class| class.name == opening.name) else { return false };
+    let Some(crate::dialect::LibraryClassOrigin::DataFactory { declaration_span }) = factory.origin else { return false };
+    let joins = !opening.constants.is_empty()
+        && opening.includes.is_empty()
+        && opening.unknown_calls.is_empty()
+        && opening.constants.iter().all(|(name, value)| {
+            data_literal(value)
+                && value.span.start >= declaration_span.end
+                && !factory.constants.iter().any(|(written, _)| written == name)
+        });
+    if joins {
+        factory.constants.append(&mut opening.constants);
+    }
+    joins
 }
 
 /// The block of `NAME = Data.define(:a, :b) do def … end end`, when that
