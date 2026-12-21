@@ -102,6 +102,9 @@ pub struct ParamsSpec {
     /// Rails' `Parameters#as_json`: the permitted values, String-keyed
     /// (the class's `to_h`). Demand-gated like `wants_to_attrs`.
     pub wants_as_json: bool,
+    /// Some call site calls `<params>.merge(other)` — synthesize `merge`,
+    /// returning a String-keyed Hash combining `to_h` and `other.to_h`.
+    pub wants_merge: bool,
     /// Proven membership calls that require scalar presence and value lookup.
     pub lookup_methods: std::collections::BTreeSet<Symbol>,
     /// Writes and unsupported filters prevent use of the value map.
@@ -369,8 +372,15 @@ impl ParamsSpec {
             self.lookup_methods.contains(&Symbol::from(*method)))
     }
 
+    /// Non-destructive `merge(other_hash)` on the Ruby family uses the
+    /// value map so absent permitted scalars stay absent and carried
+    /// nested keys survive in the merged Hash.
+    fn merge_demand(&self) -> bool {
+        self.ruby_values && self.lookup_methods.contains(&Symbol::from("merge"))
+    }
+
     pub(crate) fn scalar_lookup(&self) -> bool {
-        (self.value_demand() || self.json_demand()) && self.lookup_allowed()
+        (self.value_demand() || self.json_demand() || self.merge_demand()) && self.lookup_allowed()
     }
 
     /// [`Self::scalar_lookup`] on value lookups alone, JSON demand aside.
@@ -943,6 +953,16 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node else {
                     return;
                 };
+                if method.as_str() == "indifferent_delete"
+                    && args.len() == 2
+                    && block.is_none()
+                    && matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params")
+                {
+                    if let Some(class) = sources.class(&args[0], specs) {
+                        calls.push((class, Symbol::from("delete")));
+                    }
+                    return;
+                }
                 if matches!(method.as_str(), "as_json" | "to_json") && args.is_empty() && block.is_none() {
                     if let Some(class) = json_receiver_class(recv, &json_sources, specs) {
                         calls.push((class, method.clone()));
@@ -963,6 +983,20 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 } else if (method.as_str() == "compact" && args.is_empty() && block.is_none())
                     || (method.as_str() == "except" && block.is_none())
                 {
+                    calls.push((class, method.clone()));
+                } else if method.as_str() == "merge"
+                    && args.len() == 1
+                    && block.is_none()
+                    && match_reverse_merge(expr).is_none()
+                    && !(match_permit_call(recv).is_some()
+                        && matches!(&*args[0].node, ExprNode::Hash { .. }))
+                    && !matches!(&*args[0].node, ExprNode::Hash { kwargs: true, .. })
+                {
+                    // Non-destructive `params.merge(other_hash)` returns a merged Hash via `to_h`
+                    // without mutating or writing record fields, so it stays compatible with `value_map`
+                    // and opts into it on the Ruby family to preserve provided/nested keys.
+                    // Setter-lowered permit-chain merges (`permit(...).merge({...})` and
+                    // `{...}.merge(permit(...))`) stay in record form so their generated setters exist.
                     calls.push((class, method.clone()));
                 } else if matches!(method.as_str(), "merge" | "merge!"
                     | "reverse_merge" | "reverse_merge!" | "delete" | "[]=")
@@ -1034,6 +1068,7 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     let mut to_attrs: Vec<ClassId> = Vec::new();
     let mut as_json: Vec<ClassId> = Vec::new();
     let mut except: Vec<ClassId> = Vec::new();
+    let mut merge: Vec<ClassId> = Vec::new();
     let mut assign: Vec<ClassId> = Vec::new();
     // Read-only for the whole walk; the demand lists are applied
     // after it, which is what keeps this a shared borrow.
@@ -1069,6 +1104,11 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 if method.as_str() == "except" {
                     if let Some(class) = sources.class(recv, specs_ro) {
                         except.push(class);
+                    }
+                }
+                if method.as_str() == "merge" && args.len() == 1 {
+                    if let Some(class) = sources.class(recv, specs_ro) {
+                        merge.push(class);
                     }
                 }
                 if let Some((_, value)) = attributes_assignment(e) {
@@ -1148,6 +1188,11 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
             spec.wants_except = true;
         }
     }
+    for class_id in merge {
+        if let Some(spec) = specs.specs.iter_mut().find(|s| s.class_id == class_id) {
+            spec.wants_merge = true;
+        }
+    }
     for class_id in assign {
         if let Some(spec) = specs.specs.iter_mut().find(|s| s.class_id == class_id) {
             spec.wants_assign = true;
@@ -1203,6 +1248,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
                 wants_create_bang: false,
                 wants_to_attrs: false,
                 wants_as_json: false,
+                wants_merge: false,
                 lookup_methods: Default::default(),
                 lookup_blocked: false,
                 ruby_values: false,
@@ -1265,6 +1311,7 @@ fn record(
                 wants_create_bang: false,
                 wants_to_attrs: false,
                 wants_as_json: false,
+                wants_merge: false,
                 lookup_methods: Default::default(),
                 lookup_blocked: false,
                 ruby_values: false,
@@ -2387,6 +2434,9 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         }
         if spec.wants_as_json {
             methods.push(synth_as_json(&spec.class_id));
+        }
+        if spec.wants_merge && !spec.fields.iter().any(|f| f.as_str() == "merge") {
+            methods.push(super::params_values::merge_method(spec));
         }
         if spec.wants_to_attrs {
             methods.push(synth_to_attrs(&spec.class_id, &spec.fields, &spec.nested_fields));

@@ -950,3 +950,22 @@ if defined?(ActiveSupport::Notifications)
     end
   end
 end
+
+module ActiveSupport
+  # Rails' `ActiveSupport::CurrentAttributes.reset_all`: reset every
+  # thread-local CurrentAttributes instance (stored by `ingest::current_attributes`
+  # under `:__current_attrs_*`) after each request and around each test.
+  def self.reset_current_attributes!
+    thread = Thread.current
+    thread.keys.each do |key|
+      next unless key.to_s.start_with?("__current_attrs_")
+      instance = thread[key]
+      if instance.respond_to?(:reset)
+        instance.reset
+      else
+        thread[key] = nil
+      end
+    end
+    nil
+  end
+end
