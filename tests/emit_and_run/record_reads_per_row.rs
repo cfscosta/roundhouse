@@ -228,3 +228,21 @@ check("a Symbol first, then written on", cache.expand_cache_key([:views]) << "!"
 check("the Symbol after it", :views.name, "views")
 "##);
 }
+
+/// A record's `has_many_attached` starts with a list of rows the batch loader replaces.
+#[test]
+fn a_new_attachments_proxy_builds_no_list() {
+    run(r##"
+many = ActiveStorage::AttachedMany
+type, name = "Message", "files"
+check("objects to make a proxy", objects { many.new(type, 1, name) }, 1.0)
+unsaved = many.new("Message", nil, "files")
+check("an unsaved record's", [unsaved.attachments, unsaved.attached?, unsaved.loaded?], [[], false, false])
+unsaved.attachments << :mine
+check("and after the app wrote in it", [unsaved.attachments, many.new("Message", nil, "files").attachments], [[], []])
+loaded = many.new("Message", 1, "files")
+rows = [:a, :b]
+loaded._preload_rows(rows)
+check("a preloaded proxy", [loaded.attachments.equal?(rows), loaded.loaded?, loaded.map(&:to_s), many.new("Message", nil, "files").to_a], [true, true, %w[a b], []])
+"##);
+}

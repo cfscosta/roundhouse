@@ -583,6 +583,19 @@ module ActiveStorage
     # Not the shared runtime's loops on CRuby: Enumerable's keep the blockless Enumerator and `find`'s fallback.
     remove_method :select, :reject, :find, :filter_map
 
+    NO_ROWS = [].freeze
+
+    # The rows a proxy starts with are never handed out: `attachments` answers `@rows` only once
+    # `_preload_rows` replaced them. So every proxy starts with the same empty Array, and a page
+    # that preloads the attachments of its rows makes none it throws away.
+    def initialize(record_type, record_id, name)
+      @record_type = record_type
+      @record_id = record_id
+      @name = name
+      @rows = NO_ROWS
+      @rows_loaded = false
+    end
+
     def each(&block)
       return attachments.each unless block_given?
       attachments.each(&block)
