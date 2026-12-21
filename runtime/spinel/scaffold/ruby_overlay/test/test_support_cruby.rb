@@ -464,13 +464,15 @@ end
 class TestBase
   # CRuby Nokogiri-backed `TurboStreamElement` so `capture_turbo_stream_broadcasts`
   # entries answer `at_css`, `css`, `text`, `inner_html`, `to_html`, and attribute
-  # reads on `<template>` payloads just like turbo-rails.
+  # reads on `<template>` payloads and extra `<turbo-stream>` attributes (such as
+  # `targets="..."` and `request-id="..."`) just like turbo-rails.
   class TurboStreamElement
-    def initialize(action, target, html = "", node = nil)
+    def initialize(action, target, html = "", node = nil, attributes: "")
       @action = action
       @target = target
       @html = html.to_s
       @node = node
+      @attributes = attributes.to_s
     end
 
     def self.scan(html, into)
@@ -520,15 +522,40 @@ class TestBase
     def dom_node
       @node ||= begin
         markup = if defined?(Broadcasts) && Broadcasts.respond_to?(:render_fragment)
-          Broadcasts.render_fragment(action: @action.to_s.to_sym, target: @target.to_s, html: @html)
+          Broadcasts.render_fragment(action: @action.to_s.to_sym, target: @target.to_s, html: @html, attributes: @attributes)
         else
           target_attr = @target.nil? || @target.to_s.empty? ? "" : %( target="#{CGI.escapeHTML(@target.to_s)}")
           body = @action.to_s == "refresh" || @action.to_s == "remove" ? "" : "<template>#{@html}</template>"
-          %(<turbo-stream action="#{CGI.escapeHTML(@action.to_s)}"#{target_attr}>#{body}</turbo-stream>)
+          %(<turbo-stream#{@attributes} action="#{CGI.escapeHTML(@action.to_s)}"#{target_attr}>#{body}</turbo-stream>)
         end
         Nokogiri::HTML::DocumentFragment.parse(markup).at_css("turbo-stream")
       end
     end
+  end
+
+  def capture_turbo_stream_broadcasts(streamables, &block)
+    from = block && Rails.application.config_turbo_broadcast_delta ? Broadcasts.log.length : 0
+    block.call if block
+    stream = turbo_stream_name(streamables)
+    elements = []
+    log = Broadcasts.log
+    from = 0 if from > log.length
+    i = from
+    while i < log.length
+      entry = log[i]
+      i += 1
+      next unless entry[:stream] == stream
+      if entry[:action] == :message
+        payload = entry[:payload].to_s
+        html = payload.start_with?("\"") ? JSON.parse(payload).to_s : payload
+        TurboStreamElement.scan(html, elements)
+      else
+        action = entry[:action].to_s
+        target = action == "refresh" || (entry[:target].to_s.empty? && entry[:attributes].to_s.include?("targets=")) ? nil : entry[:target].to_s
+        elements << TurboStreamElement.new(action, target, entry[:html].to_s, nil, attributes: entry[:attributes].to_s)
+      end
+    end
+    elements
   end
 
   remove_method :travel_to, :travel, :travel_back, :freeze_time
@@ -552,5 +579,16 @@ class TestBase
   def self.inherited(subclass)
     super
     subclass.prepend(RoundhouseAfterTeardown)
+  end
+end
+
+# Populate `request.raw_post` / `RAW_POST_DATA` / `CONTENT_LENGTH` for
+# integration test requests sent with `as: :json` and a Hash `params:`,
+# matching Rails' `ActionDispatch::Integration::RequestHelpers`.
+if defined?(RequestDispatch)
+  module RequestDispatch
+    def encode_json_request_body(body_params)
+      JSON.generate(body_params)
+    end
   end
 end
