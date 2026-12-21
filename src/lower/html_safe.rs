@@ -286,7 +286,7 @@ fn readers(app: &App) -> (OwnMethods<'_>, OwnMethods<'_>) {
         let into = if singleton { &mut class } else { &mut instance };
         // The sidecar keys a class's methods by name alone: an instance method trusts a declaration only if it was
         // declared as an instance method (`declares_view_context`), and a class-side one trusts none.
-        let declared = !singleton && declares_view_context(app, owner, &m.name);
+        let declared = !singleton && declares_view_context(app, owner, m);
         into.defs.entry(m.name.as_str()).or_default().push(Def { body: &m.body, bare: m.params.is_empty(), declared });
     }
     // `extend M` (on the class or on a subclass) answers a class-level `h` from `M`'s INSTANCE methods, ahead of an
@@ -371,16 +371,48 @@ fn is_view_context(e: &Expr, own: &OwnMethods, depth: usize) -> bool {
 /// A sidecar is the one place an
 /// author can say what a reader answers that its body cannot show, such as a memo (`@v ||= …`), which anything in the
 /// program may set. The app's own and a source gem's are merged into one table (`ingest::app::read_source_gem_sigs`),
-/// the app's winning. It is the author's claim, as an explicit `.html_safe` is.
-fn declares_view_context(app: &App, owner: &crate::ident::ClassId, name: &Symbol) -> bool {
+/// the app's winning. It is the author's claim, as an explicit `.html_safe` is, so a gem's is taken only for a
+/// definition its own files hold: not for an app's or another gem's, nor for the app's own `h` in a gem class it reopens.
+fn declares_view_context(app: &App, owner: &crate::ident::ClassId, method: &crate::dialect::MethodDef) -> bool {
     use crate::ty::Ty;
-    if !app.rbs_instance_methods.get(owner).is_some_and(|names| names.contains(name)) {
+    let name = &method.name;
+    let Some(declared_by) = app.rbs_instance_methods.get(owner).and_then(|names| names.get(name)) else {
         return false;
+    };
+    if let Some(gem) = declared_by {
+        let written_by = app.source_path(method.name_span.file).and_then(crate::ingest::absence_guards::source_gem_name);
+        if written_by.as_ref() != Some(gem) {
+            return false;
+        }
     }
     let Some(Ty::Fn(f)) = app.rbs_signatures.get(owner).and_then(|methods| methods.get(name)) else {
         return false;
     };
-    matches!(&*f.ret, Ty::Class { id, .. } if id.0.as_str() == "ActionView::Base")
+    matches!(&*f.ret, Ty::Class { id, .. } if id.0.as_str() == "ActionView::Base") && names_the_frameworks_view(app, owner, name)
+}
+
+/// Does the `ActionView::Base` in this method's declaration name the framework's? The signature holds the name as
+/// written, and inside `module Vendor` a relative one is `Vendor::ActionView::Base` where the program has a
+/// `Vendor::ActionView`. `::ActionView::Base` always is the framework's. Where the declaration's nesting isn't the
+/// owner's own path (`class Vendor::Presenter`, `class ::Presenter`), any nested `ActionView` might be the one meant.
+fn names_the_frameworks_view(app: &App, owner: &crate::ident::ClassId, name: &Symbol) -> bool {
+    let spelled = app.rbs_spellings.get(owner).and_then(|methods| methods.get(name)).and_then(|s| s.get("ActionView::Base"));
+    if spelled.is_some_and(|(written, _)| written == "::ActionView::Base") {
+        return true;
+    }
+    let nesting_known = spelled.is_some_and(|(_, nesting_matches)| *nesting_matches);
+    let shadows = |class: &crate::ident::ClassId| {
+        let class = class.0.as_str();
+        class.match_indices("::ActionView").any(|(at, found)| {
+            let (scope, rest) = (&class[..at], &class[at + found.len()..]);
+            let within = owner.0.as_str().strip_prefix(scope).is_some_and(|r| r.is_empty() || r.starts_with("::"));
+            (rest.is_empty() || rest.starts_with("::")) && (within || !nesting_known)
+        })
+    };
+    !(app.library_classes.iter().any(|c| shadows(&c.name))
+        || app.models.iter().any(|m| shadows(&m.name))
+        || app.controllers.iter().any(|c| shadows(&c.name))
+        || app.rbs_signatures.keys().any(shadows))
 }
 
 /// Is this a type the analyzer knows, and not the view context? A memo's body answers `untyped`, which is no word

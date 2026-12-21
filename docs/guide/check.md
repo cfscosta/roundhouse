@@ -155,8 +155,7 @@ same table:
   `sig/**/*.rbs` in its own install directory is a default, read after
   everything the app declares itself (its `sig/`, façade contracts and `sig`
   blocks), so the app's declaration of a method wins over the gem's. A gem's
-  file the reader
-  cannot parse (an overload, a type alias, an interface type) is skipped
+  file the reader cannot parse (an overload, a type alias, an interface type) is skipped
   whole, which leaves its methods undeclared and nothing else. A gem that is
   not compiled from source, or that could not be (an automatic candidate whose
   files do not resolve), is not read this way.
@@ -168,6 +167,10 @@ same table:
   itself by its body. A declaration doesn't outrank a body whose type is
   known and isn't the view context: a method that answers an app object stays
   escaped, as at dispatch, where a typable body wins over the sidecar.
+  A gem's declaration counts here only for a method the gem's own files
+  define, not for an app class it names or a method the app redefines. Write
+  `::ActionView::Base` where an enclosing module has an `ActionView` of its
+  own: the relative name is that one, and is not taken for the framework's.
 - **Sorbet `sig` blocks** — annotations an app on sorbet-runtime has
   already written, read in place from `app/` and `lib/`. A
   `sig { params(user: User).returns(T.nilable(String)) }` above a `def`

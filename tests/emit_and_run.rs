@@ -24210,6 +24210,24 @@ gem_reader!(a_gems_name_declared_on_both_sides_is_not_an_instance_declaration, m
 /// A gem's shipped sig is a default: an app's own Sorbet `sig` on a reader it redefines outranks it, as the app's
 /// `sig/` and a façade contract do.
 gem_reader!(an_app_sorbet_sig_outranks_a_gems_shipped_sig, memoized_reader::SHIPPED_SIG_APP_SORBET);
+/// The page alone doesn't show it, as a gem's sig never vouches for the app's own `h`: the type kept is the app's.
+#[test]
+fn an_app_sorbet_sig_keeps_its_type_over_a_gems_shipped_sig() {
+    use roundhouse::ident::{ClassId, Symbol};
+    let (_emitted, app, _errors) = memoized_reader::app(memoized_reader::SHIPPED_SIG_APP_SORBET).emit_with_app(roundhouse::project::BuildTarget::Ruby);
+    let h = &app.rbs_signatures[&ClassId(Symbol::from("LulalalaPresenter::Base"))][&Symbol::from("h")];
+    assert!(matches!(h, roundhouse::ty::Ty::Fn(f) if matches!(&*f.ret, roundhouse::ty::Ty::Class { id, .. } if id.0.as_str() == "Linker2")), "{h:?}");
+}
+/// A gem's sig speaks for the methods the gem's own files define: not for an app class it names, nor for the app's `h`
+/// in a gem class the app reopens.
+gem_reader!(a_gems_shipped_sig_does_not_vouch_for_an_app_method, memoized_reader::SHIPPED_SIG_OF_APP_METHOD);
+gem_reader!(a_gems_shipped_sig_does_not_vouch_for_an_app_reopening, memoized_reader::SHIPPED_SIG_REOPENED);
+/// `ActionView::Base` inside `module Vendor` is `Vendor::ActionView::Base` where there is one; `::ActionView::Base` is
+/// the framework's beside it.
+gem_reader!(a_relative_name_the_app_shadows_is_not_the_view_context, memoized_reader::RELATIVE_SHADOWED);
+gem_reader!(a_rooted_name_is_the_view_context_beside_a_shadow, memoized_reader::ROOTED_BESIDE_SHADOW);
+/// `class ::GemPresenter::Base` is that class, whatever module it is written in.
+gem_reader!(an_absolute_owner_is_declared_from_inside_another_module, memoized_reader::ABSOLUTE_OWNER);
 
 #[test]
 #[ignore = "requires the Spinel toolchain"]

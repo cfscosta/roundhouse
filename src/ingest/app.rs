@@ -3598,7 +3598,7 @@ end
                         let sides = app.rbs_instance_methods.entry(class_id.clone()).or_default();
                         for name in methods.keys() {
                             if instance.get(&class_id).is_some_and(|names| names.contains(name)) {
-                                sides.insert(name.clone());
+                                sides.insert(name.clone(), None);
                             } else {
                                 sides.remove(name);
                             }
@@ -4535,7 +4535,7 @@ fn read_source_gem_sigs<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
                         continue;
                     }
                     if instance.get(&class_id).is_some_and(|names| names.contains(&method)) {
-                        app.rbs_instance_methods.entry(class_id.clone()).or_default().insert(method.clone());
+                        app.rbs_instance_methods.entry(class_id.clone()).or_default().insert(method.clone(), Some(name.clone()));
                     }
                     declared.insert(method, ty);
                 }
