@@ -1336,6 +1336,9 @@ impl Visibility {
                                 self.values
                                     .insert((position, copied.clone()), MethodVisibility::Public);
                             }
+                            // The copy is the definition so far: a later `def` replaces the instance method
+                            // alone, which one body for both sides cannot say.
+                            self.changed.insert((false, copied.clone()));
                         }
                     }
                 }

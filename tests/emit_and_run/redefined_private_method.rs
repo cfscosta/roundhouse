@@ -37,3 +37,12 @@ fn a_redefinition_under_another_visibility_is_reported() {
     let error = roundhouse::ingest::ingest_library_class(source.as_bytes(), "stamp.rb").unwrap_err();
     assert!(format!("{error:?}").contains("ambiguous visibility for redefined method `parse`"), "{error:?}");
 }
+
+/// `module_function :parse` copies the first body, and Ruby's `Stamp.parse`
+/// keeps it past a later `def`. Emitting both would replace the copy.
+#[test]
+fn a_redefinition_after_a_named_module_function_is_reported() {
+    let source = "module Stamp\n  private\n\n  def parse = \"first\"\n  module_function :parse\n\n  def parse = \"second\"\nend\n";
+    let error = roundhouse::ingest::ingest_library_classes(source.as_bytes(), "stamp.rb").unwrap_err();
+    assert!(format!("{error:?}").contains("ambiguous visibility for redefined method `parse`"), "{error:?}");
+}
