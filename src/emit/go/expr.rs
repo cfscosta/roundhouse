@@ -2094,6 +2094,16 @@ pub(super) fn emit_send(
             }
             let pattern = emit_expr(ctx, &args[0]);
             let replacement = emit_expr(ctx, &args[1]);
+            // A String pattern is a needle, not a regexp; a backslash in the replacement is a Ruby back-reference
+            // that `strings.ReplaceAll` would write literally.
+            let string_pattern = matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } })
+                || matches!(args[0].ty, Some(crate::ty::Ty::Str));
+            if string_pattern
+                && let ExprNode::Lit { value: Literal::Str { value: repl } } = &*args[1].node
+                && !repl.contains('\\')
+            {
+                return format!("strings.ReplaceAll({recv_s}, {pattern}, {replacement})");
+            }
             let is_string_repl = matches!(
                 &*args[1].node,
                 ExprNode::Lit { value: Literal::Str { .. } }
@@ -3796,6 +3806,8 @@ fn is_known_class_method(name: &str) -> bool {
         // `self_methods` set — without parens, `go vet` flags
         // `self.VerifyAuthenticityToken` as an unused method value.
         | "verify_authenticity_token"
+        // The after callback the same macro appends, inherited the same way.
+        | "verify_same_origin_request"
         // NOTE: do NOT force-parens `performed?` — Base emits it as the
         // `Performed` struct field (trivial ivar reader), so the call
         // site must stay a bare field read (`self.Performed`), not

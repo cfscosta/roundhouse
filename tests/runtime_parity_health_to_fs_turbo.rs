@@ -102,7 +102,9 @@ raise "NOTE=#{MetricLimit::NOTE.inspect}" unless MetricLimit::NOTE == "max 2.000
 raise "reloading?=#{MetricLimit.reloading?.inspect}" unless MetricLimit.reloading? == false
 raise "adapter=#{ActiveJob::Base.queue_adapter_name.inspect}" unless ActiveJob::Base.queue_adapter_name == "async"
 raise "gid_app=#{GlobalID.app.inspect}" if GlobalID.app.to_s.empty?
-raise "locator=#{CustomLocator.new.locate("gid://app/Article/1", {}).inspect}" unless CustomLocator.new.locate("gid://app/Article/1", {}).nil?
+a = Article.create!(title: "GID", body: "Long enough body text")
+located = GlobalID::Locator.locate("gid://#{GlobalID.app}/Article/#{a.id}")
+raise "located=#{located.inspect}" unless located && located.id == a.id
 
 out = StringIO.new
 Main.run({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/up", "HTTP_ACCEPT" => "text/html" }, StringIO.new(""), out)
