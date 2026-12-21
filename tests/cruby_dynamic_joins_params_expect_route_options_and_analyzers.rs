@@ -199,6 +199,8 @@ fn cruby_params_expect_scalar_array_and_dynamic_nested_shapes() {
             "config/routes.rb",
             r#"Rails.application.routes.draw do
   post "/payloads", to: "payloads#create"
+  post "/payloads/strict_bang", to: "payloads#strict_bang"
+  post "/payloads/permit_array", to: "payloads#permit_array"
 end
 "#,
         )
@@ -208,24 +210,36 @@ end
         )
         .write(
             "app/controllers/payloads_controller.rb",
-            r#"class PayloadsController < ApplicationController
+            r##"class PayloadsController < ApplicationController
   STEP_FIELDS = [ :label ].freeze
 
   def create
     board = params.expect(:board)
     ids = params.expect(ids: [])
     set = params.expect(set: [ :key, { steps: [ STEP_FIELDS ] } ])
-    render json: { board: board, ids: ids, key: set[:key], labels: set[:steps].map { |s| s[:label] } }
+    steps = set[:steps]
+    labels = steps.is_a?(Hash) ? steps.keys.map { |k| "#{k}:#{steps[k][:label]}" } : steps.map { |s| s[:label] }
+    render json: { board: board, ids: ids, key: set[:key], labels: labels }
+  end
+
+  def strict_bang
+    board = params.expect!(:board)
+    render json: { board: board }
+  end
+
+  def permit_array
+    filtered = params.permit(items: [ :name ])
+    render json: { items: filtered[:items] }
   end
 end
-"#,
+"##,
         )
         .write(
             "test/controllers/payloads_controller_test.rb",
             r#"require "test_helper"
 
 class PayloadsControllerTest < ActionDispatch::IntegrationTest
-  test "params.expect handles non-ID scalars, empty scalar arrays, and dynamic nested constant arrays" do
+  test "params.expect handles non-ID scalars, empty scalar arrays, numeric-key hashes, and dynamic nested constant arrays" do
     post "/payloads", params: {
       board: "ops",
       ids: [ "1", "2" ],
@@ -238,11 +252,36 @@ class PayloadsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "k1", payload["key"]
     assert_equal [ "One", "Two" ], payload["labels"]
 
+    post "/payloads", params: {
+      board: "ops",
+      ids: [ "1" ],
+      set: { key: "k2", steps: { "0" => { label: "Alpha", extra: "drop" } } }
+    }, as: :json
+    assert_response :success
+    payload = JSON.parse(response.body)
+    assert_equal [ "0:Alpha" ], payload["labels"]
+
     post "/payloads", params: { board: "" }, as: :json
     assert_response :bad_request
 
     post "/payloads", params: { board: "ops", ids: [] }, as: :json
     assert_response :bad_request
+  end
+
+  test "params.expect! raises ExpectedParameterMissing < ParameterMissing and bypasses default 400 mapping" do
+    assert ActionController::ExpectedParameterMissing < ActionController::ParameterMissing
+    assert_raises(ActionController::ExpectedParameterMissing) do
+      post "/payloads/strict_bang", params: {}, as: :json
+    end
+  end
+
+  test "params.permit retains filtered array of hashes while dropping unpermitted keys" do
+    post "/payloads/permit_array", params: {
+      items: [ { name: "One", extra: "drop" }, { name: "Two" } ]
+    }, as: :json
+    assert_response :success
+    payload = JSON.parse(response.body)
+    assert_equal [ { "name" => "One" }, { "name" => "Two" } ], payload["items"]
   end
 end
 "#,

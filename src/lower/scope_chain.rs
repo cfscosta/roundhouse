@@ -1434,6 +1434,10 @@ pub struct AssocRegistry {
     /// `is_unseedable(None, _)` asks. Built with `has_many_by_name`,
     /// once every declaration is final.
     unseedable_names: crate::det::HashSet<Symbol>,
+    /// Subset of `unseedable_names` whose scope also affects `build`/`create`
+    /// (`!scope_is_build_neutral`): ordering scopes (`-> { order(...) }`) are
+    /// excluded here so `<assoc>.create!` / `.build` still lower cleanly.
+    build_unseedable_names: crate::det::HashSet<Symbol>,
     /// model -> its REAL table name, straight off the ingested `Model`.
     ///
     /// Not `pluralize_snake(class_name)`, which is a second copy of a
@@ -1472,6 +1476,11 @@ pub struct AssocRegistry {
     /// Declining leaves the pre-existing NoMethodError-on-Array, which is
     /// loud and locatable. Wrong rows are neither.
     has_many_unseedable: crate::det::HashSet<(ClassId, Symbol)>,
+    /// `(model, has_many name)` pairs whose scope is not neutral for
+    /// `build`/`create`/`create!` (`!scope_is_build_neutral`). Ordering-only
+    /// scopes (`-> { order(number: :desc) }`) are unseedable for queries,
+    /// yet neutral for constructing new associated rows.
+    has_many_build_unseedable: crate::det::HashSet<(ClassId, Symbol)>,
     /// `(model, has_many name)` -> the OWNER column the foreign key
     /// matches, for every has_many declaring `primary_key:` (absent
     /// means `id`). The seed's `where(fk => owner.<key>)` and the
@@ -1712,6 +1721,12 @@ impl AssocRegistry {
             None => self.unseedable_names.contains(assoc),
         }
     }
+    fn is_build_unseedable(&self, owner: Option<&ClassId>, assoc: &Symbol) -> bool {
+        match owner {
+            Some(m) => self.has_many_build_unseedable.contains(&(m.clone(), assoc.clone())),
+            None => self.build_unseedable_names.contains(assoc),
+        }
+    }
     /// The owner column `model.<assoc>`'s foreign key matches
     /// (`primary_key:`), `id` when undeclared.
     fn has_many_owner_key(&self, model: Option<&ClassId>, assoc: &Symbol) -> Symbol {
@@ -1837,6 +1852,9 @@ impl AssocRegistry {
             }
             None => match self.declaring_class_by_name(owner, assoc) {
                 Some(class) => vec![read(class)],
+                None if matches!(self.has_many_by_name.get(assoc), Some(None)) => {
+                    return AssocBuildTarget::Declined;
+                }
                 None => self
                     .assoc_builds
                     .iter()
@@ -1876,6 +1894,8 @@ impl AssocRegistry {
             unseedable_names: _,
             tables: _,
             has_many_unseedable,
+            has_many_build_unseedable,
+            build_unseedable_names: _,
             has_many_owner_key,
             assoc_extension,
             has_many_inverse,
@@ -1896,6 +1916,7 @@ impl AssocRegistry {
         aliased_join_tails.remove(&key);
         has_many_fk.remove(&key);
         has_many_unseedable.remove(&key);
+        has_many_build_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
         has_many_held.remove(&key);
         through_built.remove(&key);
@@ -2074,6 +2095,32 @@ pub fn automatic_inverse(models: &[Model], owner: &Model, assoc: &Association) -
     }
 }
 
+/// Explicit `inverse_of: :name` on a `has_many` or `has_one` (including
+/// scoped associations and ones with an explicit `foreign_key:`): Rails
+/// seats the named `belongs_to` on `target` directly instead of running
+/// automatic-inverse inference.
+pub fn explicit_inverse(models: &[Model], owner: &Model, assoc: &Association) -> Option<Symbol> {
+    let (Association::HasMany { target, through: None, inverse_of: Some(inverse), .. }
+    | Association::HasOne { target, through: None, inverse_of: Some(inverse), .. }) = assoc
+    else {
+        return None;
+    };
+    let declared = models
+        .iter()
+        .find(|tm| &tm.name == target)?
+        .associations()
+        .filter(|ta| ta.name() == inverse)
+        .last()?;
+    match declared {
+        Association::BelongsTo { name: bt, target: bt_target, polymorphic: false, .. }
+            if bt_target == &owner.name =>
+        {
+            Some(bt.clone())
+        }
+        _ => None,
+    }
+}
+
 /// The `has_one` on the target that Rails finds as `owner`'s `belongs_to`
 /// automatic inverse: named after the declaring model (`Captain
 /// belongs_to :fleet` -> `Fleet has_one :captain`), on the same foreign
@@ -2154,7 +2201,104 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
             }
         }
     }
+    let helper_modules: crate::det::HashSet<&crate::ident::ClassId> =
+        app.helper_method_index.values().collect();
+    reg.mark_ambiguous_from_library_classes(&app.library_classes, Some(&helper_modules));
     reg
+}
+
+/// Extract member names from a `Data.define(:a, :b, ...)` or
+/// `Struct.new(:a, :b, ...)` factory call (with or without a block).
+fn factory_call_members(expr: &Expr) -> Vec<Symbol> {
+    let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node else {
+        return Vec::new();
+    };
+    let ExprNode::Const { path } = &*recv.node else {
+        return Vec::new();
+    };
+    let last = path.last().map(|s| s.as_str());
+    let is_factory = (last == Some("Data") && method.as_str() == "define")
+        || (last == Some("Struct") && method.as_str() == "new");
+    if !is_factory {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for arg in args {
+        match &*arg.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => out.push(value.clone()),
+            ExprNode::Lit { value: Literal::Str { value } }
+                if value.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase() || *b == b'_') =>
+            {
+                out.push(Symbol::from(value.as_str()));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+impl AssocRegistry {
+    /// Any non-helper `LibraryClass` (`Data.define`, `Struct`, PORO, concern)
+    /// that defines an instance method, struct/data member, or nested
+    /// `Data.define`/`Struct.new` constant with the same name as a `has_many`
+    /// association makes bare by-name lookup ambiguous on untyped receivers
+    /// (e.g. `TagCards::Stop#steps` vs `Team has_many :steps`).
+    pub(crate) fn mark_ambiguous_from_library_classes(
+        &mut self,
+        library_classes: &[crate::dialect::LibraryClass],
+        helper_modules: Option<&crate::det::HashSet<&crate::ident::ClassId>>,
+    ) {
+        let mut mark = |name: &Symbol| {
+            if self.has_many_by_name.contains_key(name) {
+                self.has_many_by_name.insert(name.clone(), None);
+            }
+        };
+        for lc in library_classes {
+            let is_helper = lc.is_module
+                && match helper_modules {
+                    Some(set) => set.contains(&lc.name),
+                    None => lc.name.0.as_str().ends_with("Helper"),
+                };
+            if is_helper
+                || lc.methods.iter().any(|m| m.name.as_str() == "ams_serializable_hash")
+                || matches!(
+                    lc.origin.as_ref(),
+                    Some(
+                        crate::dialect::LibraryClassOrigin::ActiveModelSerializer { .. }
+                            | crate::dialect::LibraryClassOrigin::RepresentableDecorator { .. }
+                            | crate::dialect::LibraryClassOrigin::ResourceParams { .. }
+                            | crate::dialect::LibraryClassOrigin::ResourceRow { .. }
+                    )
+                )
+            {
+                continue;
+            }
+            for m in &lc.methods {
+                if m.receiver == crate::dialect::MethodReceiver::Instance && !m.name_span.is_synthetic() {
+                    mark(&m.name);
+                }
+            }
+            if let Some((members, _)) = lc.data_define() {
+                for member in members {
+                    mark(member);
+                }
+            }
+            match lc.origin.as_ref() {
+                Some(crate::dialect::LibraryClassOrigin::StructConstant { members, .. })
+                | Some(crate::dialect::LibraryClassOrigin::StructSuperclass { members, .. }) => {
+                    for member in members {
+                        mark(member);
+                    }
+                }
+                _ => {}
+            }
+            for (_const_name, value) in &lc.constants {
+                for member in factory_call_members(value) {
+                    mark(&member);
+                }
+            }
+        }
+    }
 }
 
 pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
@@ -2243,6 +2387,12 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     }
                     if scope.as_ref().is_some_and(|s| !scope_is_row_preserving(s)) {
                         reg.has_many_unseedable.insert((m.name.clone(), name.clone()));
+                    }
+                    if scope
+                        .as_ref()
+                        .is_some_and(|s| !scope_is_build_neutral(s, &Symbol::from("create")))
+                    {
+                        reg.has_many_build_unseedable.insert((m.name.clone(), name.clone()));
                     }
                     if let Some(interface) = as_interface {
                         // Rails stores the base class: an STI subclass's rows name its table's root model
@@ -2385,6 +2535,31 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
             reg.has_many_by_name.insert(name, None);
         }
     }
+    // A model's own non-association instance method (e.g. `Loop#steps` beside
+    // `Team has_many :steps`) or nested `Data.define`/`Struct.new` constant
+    // also makes bare by-name lookup ambiguous.
+    for m in models {
+        for method in m.methods() {
+            if method.receiver == crate::dialect::MethodReceiver::Instance
+                && !method.name_span.is_synthetic()
+                && reg.has_many_by_name.contains_key(&method.name)
+                && !reg.has_many_fk.contains_key(&(m.name.clone(), method.name.clone()))
+            {
+                reg.has_many_by_name.insert(method.name.clone(), None);
+            }
+        }
+        for item in &m.body {
+            if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item
+                && let ExprNode::Assign { target: crate::expr::LValue::Const { .. }, value } = &*expr.node
+            {
+                for member in factory_call_members(value) {
+                    if reg.has_many_by_name.contains_key(&member) {
+                        reg.has_many_by_name.insert(member, None);
+                    }
+                }
+            }
+        }
+    }
     let unseedable_names: crate::det::HashSet<Symbol> = reg
         .has_many_unseedable
         .iter()
@@ -2393,6 +2568,14 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
         .map(|(_, name)| name.clone())
         .collect();
     reg.unseedable_names = unseedable_names;
+    let build_unseedable_names: crate::det::HashSet<Symbol> = reg
+        .has_many_build_unseedable
+        .iter()
+        .chain(reg.has_many_owner_key.keys())
+        .chain(reg.has_many_poly.keys())
+        .map(|(_, name)| name.clone())
+        .collect();
+    reg.build_unseedable_names = build_unseedable_names;
     reg
 }
 
@@ -2940,8 +3123,8 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                             // Array's `load` is private (Kernel#load), so
                             // `post.comments.load` is a NoMethodError on the
                             // reader's Array too.
-                            | "load" | "load_async" | "from" | "extract_associated"
-                    ) && (args.is_empty() || !matches!(method.as_str(), "load" | "load_async")))
+                            | "load" | "load_async" | "reset" | "from" | "extract_associated"
+                    ) && (args.is_empty() || !matches!(method.as_str(), "load" | "load_async" | "reset")))
                 // `owner.items.all`: Array answers no `all` either.
                 || (method.as_str() == "all" && args.is_empty() && block.is_none())
                 // Nor a scope a gem defines as the class loads (aasm's per-state scope).
@@ -2986,6 +3169,12 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                             | "find_or_initialize_by"
                             | "create_or_find_by"
                             | "create_or_find_by!"
+                            // Array answers none of these either: `review_destinations.exists?`
+                            // inside a callback with no other scope chain was left on the
+                            // reader's Array and raised NoMethodError.
+                            | "exists?"
+                            | "pluck"
+                            | "ids"
                     )
             {
                 if let ExprNode::Send { method: aname, args: aargs, block: None, .. } = &*r.node {
@@ -3983,6 +4172,16 @@ fn assoc_owner_seed(
     owner: &Expr,
     span: crate::span::Span,
 ) -> Option<(ClassId, Symbol, Expr)> {
+    assoc_owner_seed_for(ctx, aname, owner, span, false)
+}
+
+fn assoc_owner_seed_for(
+    ctx: &Ctx,
+    aname: &Symbol,
+    owner: &Expr,
+    span: crate::span::Span,
+    for_constructor: bool,
+) -> Option<(ClassId, Symbol, Expr)> {
     // Resolution is `assoc_read_target`'s three rungs — the owner's
     // stamped type (which disambiguates an assoc name declared on
     // several models, and alone decides for a model), then the owner's
@@ -3994,7 +4193,13 @@ fn assoc_owner_seed(
     // ask about that exact declaration; the by-NAME rung has no owner
     // and is checked against every declarer.
     assoc_read_target(owner, aname, ctx.assocs)
-        .filter(|(owner_model, _, _)| !ctx.assocs.is_unseedable(owner_model.as_ref(), aname))
+        .filter(|(owner_model, _, _)| {
+            if for_constructor {
+                !ctx.assocs.is_build_unseedable(owner_model.as_ref(), aname)
+            } else {
+                !ctx.assocs.is_unseedable(owner_model.as_ref(), aname)
+            }
+        })
         .map(|(owner_model, target, fk)| {
             let owner_id = syn(
                 span,
@@ -5186,8 +5391,48 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
             let ExprNode::If { mut cond, mut then_branch, mut else_branch } = node else { unreachable!() };
             rewrite(&mut cond, ctx, locals);
-            let t = rewrite(&mut then_branch, ctx, locals);
-            let e = rewrite(&mut else_branch, ctx, locals);
+            let mut t = rewrite(&mut then_branch, ctx, locals);
+            let mut e = rewrite(&mut else_branch, ctx, locals);
+            // When one branch already returns a Relation of `model` and the other
+            // is a seedable `has_many` read of the same `model` (e.g.
+            // `source = board ? board.cards : Card.accessible_to(email)`), seed
+            // the association branch to a Relation too so chained queries on the
+            // result do not land on an Array.
+            let seed_matching_branch = |branch: &mut Expr, expected: &ClassId, locals: &mut Locals| -> Option<ClassId> {
+                let candidate = self_qualified_assoc_read(branch.clone(), ctx);
+                if seedable_assoc_read(ctx, &candidate, candidate.span).as_ref() != Some(expected) {
+                    return None;
+                }
+                let span = branch.span;
+                let ty = branch.ty.clone();
+                let mut wrapped = syn(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(candidate),
+                        method: Symbol::from("all"),
+                        args: vec![],
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                wrapped.ty = ty;
+                let seeded = rewrite(&mut wrapped, ctx, locals);
+                if seeded.as_ref() == Some(expected) {
+                    *branch = wrapped;
+                    seeded
+                } else {
+                    None
+                }
+            };
+            match (&t, &e) {
+                (None, Some(model)) => {
+                    t = seed_matching_branch(&mut then_branch, model, locals);
+                }
+                (Some(model), None) => {
+                    e = seed_matching_branch(&mut else_branch, model, locals);
+                }
+                _ => {}
+            }
             *expr.node = ExprNode::If { cond, then_branch, else_branch };
             match (t, e) {
                 (Some(a), Some(b)) if a == b => Some(a),
@@ -5699,10 +5944,16 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     return None;
                 }
                 if aargs.is_empty() {
+                    let is_constructor = matches!(method.as_str(), "build" | "new" | "create" | "create!");
                     // (target, fk, owner-id expression)
                     let resolved: Option<(ClassId, Symbol, Expr)> = match &*ir.node {
                         ExprNode::SelfRef => ctx.instance_self.clone().and_then(|self_model| {
-                            if ctx.assocs.is_unseedable(Some(&self_model), aname) {
+                            let blocked = if is_constructor {
+                                ctx.assocs.is_build_unseedable(Some(&self_model), aname)
+                            } else {
+                                ctx.assocs.is_unseedable(Some(&self_model), aname)
+                            };
+                            if blocked {
                                 return None;
                             }
                             ctx.assocs.has_many_fk(&self_model, aname).cloned().map(
@@ -5719,10 +5970,10 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         // `Current.user.memberships` that every
                         // room-scoped controller opens with.
                         ExprNode::Ivar { .. } | ExprNode::Var { .. } => {
-                            assoc_owner_seed(ctx, aname, ir, span)
+                            assoc_owner_seed_for(ctx, aname, ir, span, is_constructor)
                         }
                         ExprNode::Send { .. } if owner_reads_once(ir) => {
-                            assoc_owner_seed(ctx, aname, ir, span)
+                            assoc_owner_seed_for(ctx, aname, ir, span, is_constructor)
                         }
                         // Any other owner EXPRESSION, for a constructor
                         // only: `Room.find(id).messages.create!(…)`.
@@ -5735,7 +5986,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         // instance of Array, found by once-campfire-rust's
                         // model scenario (scripts/campfire-db-differential).
                         _ if matches!(method.as_str(), "build" | "create" | "create!") => {
-                            assoc_owner_seed(ctx, aname, ir, span)
+                            assoc_owner_seed_for(ctx, aname, ir, span, true)
                         }
                         // The same for `<<` onto a has_many the owner holds,
                         // and for its `update(attrs)`: each keeps the owner as
@@ -6060,6 +6311,17 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 }
                                 return None;
                             }
+                        }
+                        if held && method.as_str() == "reset" && args.is_empty() && block.is_none() {
+                            *expr = put(
+                                span,
+                                Some(ir.clone()),
+                                Symbol::from(format!("__{aname}_reset")),
+                                vec![],
+                                None,
+                                false,
+                            );
+                            return None;
                         }
                         let is_scope = ctx.scope_of(&target, &method);
                         // `all` on the association is its relation, as
