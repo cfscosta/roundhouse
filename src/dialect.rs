@@ -778,9 +778,10 @@ pub enum ValidationRule {
         allow_nil: Option<bool>,
     },
     /// `uniqueness: true` / `{ scope:, case_sensitive:, allow_nil:,
-    /// allow_blank: }`. `scope` holds the names as written; an
+    /// allow_blank:, conditions: }`. `scope` holds the names as written; an
     /// association name resolves to its foreign key when the check is
     /// built. `case_sensitive: false` compares `LOWER(col) = LOWER(value)`.
+    /// `conditions:` runs against the uniqueness relation before `exists?`.
     Uniqueness {
         scope: Vec<Symbol>,
         case_sensitive: bool,
@@ -788,6 +789,8 @@ pub enum ValidationRule {
         allow_nil: bool,
         #[serde(default)]
         allow_blank: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conditions: Option<UniquenessConditions>,
     },
     Length {
         min: Option<u32>,
@@ -819,6 +822,9 @@ pub enum ValidationRule {
         /// so JSON written before this field existed still loads.
         #[serde(default)]
         flags: String,
+        /// `without:` — valid when the value does NOT match `pattern`.
+        #[serde(default)]
+        without: bool,
         /// `allow_nil:` / `allow_blank:`, from the validator's own hash
         /// or the call (the hash wins). `None` is unset: Rails then
         /// matches a nil or blank value's `to_s` like any other.
@@ -889,6 +895,16 @@ pub enum ValidationRule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unless_method: Option<Symbol>,
     },
+}
+
+/// The callable passed to `uniqueness: { conditions: -> { … } }` (or
+/// `->(record) { … }`). Evaluated on the uniqueness check's `Relation`
+/// (with `param`, when given, bound to the record being validated).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UniquenessConditions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<Symbol>,
+    pub body: Expr,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1425,6 +1441,9 @@ pub struct RepresentableField {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "template", rename_all = "snake_case")]
 pub enum LibraryClassOrigin {
+    /// The `has_one` builders of a model (ruby family), in the module the model includes first, as Rails'
+    /// GeneratedAssociationMethods: the model's own methods and its concerns override them and reach them by `super`.
+    GeneratedAssociationMethods,
     /// Methods lifted from a constant-assigned `Data.define` block. The call span
     /// links this class to its owner's constant so emission restores the block
     /// without changing its declaration order or lexical scope.
@@ -2658,6 +2677,18 @@ pub struct TestModule {
     /// the app ingest leaves it out with a warning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unharnessed: Option<ClassId>,
+    /// Top-level `load` statements (including `load ... unless defined?(Const)`)
+    /// at file scope outside the test class body — e.g. script tests that load a
+    /// standalone Ruby script before declaring the test class. Replayed at file
+    /// scope on CRuby before the test class body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_level_loads: Vec<Expr>,
+    /// Top-level `require Rails.root.join("db/migrate/...")` /
+    /// `require_relative ".../db/migrate/..."` targets (root-relative
+    /// paths without `.rb`) loaded by this test file. Emitted on CRuby
+    /// where raw `db/migrate/*.rb` files are carried beside the tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_requires: Vec<String>,
 }
 
 impl TestModule {

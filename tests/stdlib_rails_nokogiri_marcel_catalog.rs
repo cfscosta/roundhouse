@@ -220,6 +220,14 @@ class TempProbe
     Tempfile.new("x").binmode
   end
 
+  def from_open_yield
+    Tempfile.open("x") { |f| f.path }
+  end
+
+  def from_create_yield
+    Tempfile.create("x") { |f| f.path }
+  end
+
   def unlink_result
     Tempfile.new("x").unlink
   end
@@ -256,10 +264,10 @@ end
         id: roundhouse::ident::ClassId(roundhouse::ident::Symbol::from("File")),
         args: vec![].into(),
     };
-    for name in ["from_open", "from_create", "to_path_non_null", "instance_open_ignores_block", "read_all"] {
+    for name in ["from_open", "from_create", "from_create_yield", "to_path_non_null", "instance_open_ignores_block", "read_all"] {
         assert_eq!(ty_of(name), Some(roundhouse::ty::Ty::Str), "{name}: {:?}", ty_of(name));
     }
-    for name in ["without_block", "read_limited"] {
+    for name in ["without_block", "from_open_yield", "read_limited"] {
         assert_eq!(ty_of(name), Some(str_or_nil.clone()), "{name}: {:?}", ty_of(name));
     }
     for name in ["create_no_block", "flush_file", "binmode_file"] {
@@ -416,7 +424,7 @@ raise "with_colons expected ['alice', 'p:a:s:s'], got #{with_colons.inspect}" un
 
 # Turbo broadcast_refresh_to: **attributes, flattening/filtering, empty-stream guard, shared normalizer
 Broadcasts.reset_log!
-Turbo::StreamsChannel.broadcast_refresh_to("agents", method: :morph)
+Turbo::StreamsChannel.broadcast_refresh_to("agents", method: :morph, action: :remove, ACTION: :replace)
 Turbo::StreamsChannel.broadcast_refresh_to(nil, "agents")
 Turbo::StreamsChannel.broadcast_refresh_to(["agents", []])
 Turbo::StreamsChannel.broadcast_refresh_to(nil, "", "   ")
@@ -429,6 +437,8 @@ log = Broadcasts.log
 raise "expected 4 broadcasts (empty skipped), got #{log.length}" unless log.length == 4
 frag_morph = Broadcasts.render_fragment(action: log[0][:action], target: log[0][:target], html: log[0][:html], attributes: log[0][:attributes])
 raise "expected method=\"morph\" in #{frag_morph.inspect}" unless frag_morph.include?('method="morph"')
+raise "expected action=\"refresh\" in #{frag_morph.inspect}" unless frag_morph.include?('action="refresh"')
+raise "extra action attr must not leak into #{frag_morph.inspect}" if frag_morph.include?('action="remove"') || frag_morph.downcase.include?('action="replace"')
 raise "expected 'agents' for nil+agents, got #{log[1][:stream].inspect}" unless log[1][:stream] == "agents"
 raise "expected 'agents' for nested empty, got #{log[2][:stream].inspect}" unless log[2][:stream] == "agents"
 sub_stream = Turbo::Streams::StreamName.stream_name_from([custom, :messages])

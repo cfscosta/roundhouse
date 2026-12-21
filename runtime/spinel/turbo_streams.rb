@@ -182,7 +182,8 @@ end
 module ActionView
   module ViewHelpers
     def self.signed_stream_name(stream)
-      Turbo::Streams::StreamName.signed(stream)
+      name = stream.is_a?(String) ? stream : Turbo::Streams::StreamName.stream_name_from(stream)
+      Turbo::Streams::StreamName.signed(name)
     end
   end
 end
@@ -315,7 +316,9 @@ module Turbo
       return nil if parts.empty?
       attrs = ActionView::ViewHelpers.tag_attr("request-id", request_id)
       attributes.each do |key, value|
-        attrs = "#{attrs}#{ActionView::ViewHelpers.tag_attr(key.to_s.tr("_", "-"), value)}"
+        attr_name = key.to_s.tr("_", "-")
+        next if attr_name.downcase == "action"
+        attrs = "#{attrs}#{ActionView::ViewHelpers.tag_attr(attr_name, value)}"
       end
       Broadcasts.record(
         action: :refresh,
@@ -324,6 +327,16 @@ module Turbo
         html: "",
         attributes: attrs
       )
+    end
+
+    def self.broadcast_refresh_later_to(*streamables, **attributes)
+      if defined?(ActiveJob) && ActiveJob.enqueue_only
+        ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
+        ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> { broadcast_refresh_to(*streamables, **attributes) })
+        nil
+      else
+        broadcast_refresh_to(*streamables, **attributes)
+      end
     end
 
     def self.broadcast_append_to(stream, target:, html:, attributes: "")
