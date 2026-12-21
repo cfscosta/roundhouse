@@ -2252,8 +2252,8 @@ module ActiveRecord
       all.annotate(*comments)
     end
 
-    def self.from(source)
-      all.from(source)
+    def self.from(source, subquery_name = nil)
+      all.from(source, subquery_name)
     end
 
     def self.group(*parts)

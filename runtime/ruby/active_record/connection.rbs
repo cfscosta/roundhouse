@@ -245,7 +245,7 @@ module ActiveRecord
     def self.third_to_last!: () -> Base
     def self.reselect: (*(String | Symbol) specs) -> Relation
     def self.annotate: (*String comments) -> Relation
-    def self.from: (String source) -> Relation
+    def self.from: (String | Relation source, ?(String | Symbol)? subquery_name) -> Relation
     def self.group: (*(String | Symbol) parts) -> Relation
     def self.having: (String condition, *untyped args) -> Relation
     def self.ids: () -> Array[Integer]
