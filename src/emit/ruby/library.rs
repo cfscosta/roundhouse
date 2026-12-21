@@ -6075,10 +6075,10 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
     if !index.values().any(|cid| cid.0.as_str() == joined) {
         return false;
     }
-    // Not looked up as `send` (an unknown name counts as safe), unless the module defines its own `send`, which answers for itself.
-    let own_send = index.get(&Symbol::from("send")).is_some_and(|cid| cid.0.as_str() == joined);
+    // Not looked up as `send` / `public_send` (an unknown name counts as safe), unless the module defines that method itself.
+    let own = |name: &Symbol| index.get(name).is_some_and(|cid| cid.0.as_str() == joined);
     let (mut method, mut args): (Symbol, &[Expr]) = (method.clone(), args.as_slice());
-    while matches!(method.as_str(), "send" | "__send__") && !own_send {
+    while matches!(method.as_str(), "send" | "__send__" | "public_send") && !own(&method) {
         let Some((first, rest)) = args.split_first() else { break };
         method = match &*first.node {
             ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.clone(),
