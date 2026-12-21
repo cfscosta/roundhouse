@@ -1484,7 +1484,7 @@ pub struct AssocRegistry {
     /// `(model, has_many name)` whose `size`, `empty?` and `any?` only its reader answers, not the seed's foreign key.
     /// Either the reader replaces its target's default scope on that key, as Rails' association condition stands in for
     /// it (`default_scope::reader_replaces_scope`): the seed's `Relation.new` applies the scope and ANDs the key on top.
-    /// Or the app writes a reader of its own (`mark_own_readers`), which is the one Rails calls.
+    /// Or the app defines that reader once more (`mark_own_readers`), and that one may be the one Rails calls.
     has_many_reader_counts: crate::det::HashSet<(ClassId, Symbol)>,
     /// `(model, has_many name)` -> the OWNER column the foreign key
     /// matches, for every has_many declaring `primary_key:` (absent
@@ -1875,68 +1875,42 @@ impl AssocRegistry {
             _ => AssocBuildTarget::Declined,
         }
     }
-    /// Record in `has_many_reader_counts` the has_many readers the app writes itself, in a model, a subclass or a
-    /// module either includes or prepends, under every model a record that answers with one may be read as. Written as
-    /// a `def`, or by a class-body call (`define_method(:posts) { … }`).
+    /// Record in `has_many_reader_counts` every has_many whose name the app defines once more, in any class or module:
+    /// as a method (a `def`, an `alias`, a call that defines one), or as the same association in a model below one that
+    /// has it. The record may be that class's, or have that module mixed in from anywhere, and then that reader is the
+    /// one Rails calls.
     fn mark_own_readers(&mut self, app: &crate::App) {
-        use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, ModelBodyItem};
-        let readers = |methods: &mut dyn Iterator<Item = &MethodDef>, calls: &[&Expr]| -> Vec<Symbol> {
-            let mut names = std::collections::BTreeSet::new();
-            calls.iter().for_each(|call| crate::analyze::redefined_by_call(call, &mut names));
-            names.extend(methods.filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.clone()));
-            names.into_iter().filter(|name| self.is_has_many_name(name)).collect()
-        };
-        let mixed_in = |calls: &[&Expr]| -> Vec<ClassId> {
-            let mut modules = Vec::new();
-            for call in calls {
-                if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
-                    && matches!(method.as_str(), "include" | "prepend")
-                {
-                    modules.extend(args.iter().filter_map(|arg| match &*arg.node {
-                        ExprNode::Const { path } => Some(crate::analyze::mixin_path_id(path)),
-                        _ => None,
-                    }));
-                }
-            }
-            modules
-        };
-        let (modules, classes): (Vec<_>, Vec<_>) = app.library_classes.iter().partition(|c| c.is_module);
-        let of_class = |c: &LibraryClass| readers(&mut c.methods.iter(), &c.unknown_calls.iter().collect::<Vec<_>>());
-        let modules: Vec<(&ClassId, Vec<Symbol>)> =
-            modules.into_iter().map(|c| (&c.name, of_class(c))).filter(|(_, names)| !names.is_empty()).collect();
-        let parents: crate::det::HashMap<&ClassId, &ClassId> = (app.models.iter().map(|m| (&m.name, &m.parent)))
-            .chain(classes.iter().map(|c| (&c.name, &c.parent)))
-            .filter_map(|(class, parent)| Some((class, parent.as_ref()?)))
-            .collect();
-        let of_models = app.models.iter().map(|m| {
-            let calls: Vec<&Expr> = m
-                .body
-                .iter()
-                .filter_map(|item| match item {
-                    ModelBodyItem::Unknown { expr, .. } => Some(expr),
+        use crate::dialect::ModelBodyItem;
+        fn by_call(e: &Expr, names: &mut crate::det::HashSet<Symbol>) {
+            if let ExprNode::Send { method, args, .. } = &*e.node
+                && matches!(
+                    method.as_str(),
+                    "define_method" | "alias_method" | "attr" | "attr_reader" | "attr_accessor" | "delegate"
+                        | "has_one_attached" | "has_many_attached" | "has_rich_text"
+                )
+            {
+                names.extend(args.iter().filter_map(|arg| match &*arg.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                    ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
                     _ => None,
-                })
-                .collect();
-            (&m.name, readers(&mut m.methods(), &calls), vec![mixed_in(&calls)])
-        });
-        let defined = of_models.chain(classes.iter().map(|c| {
-            let calls: Vec<&Expr> = c.unknown_calls.iter().collect();
-            (&c.name, of_class(c), vec![c.includes.clone(), mixed_in(&calls)])
-        }));
-        let mut marked = Vec::new();
-        for (class, mut names, includes) in defined {
-            let read_as: Vec<&ClassId> = std::iter::successors(Some(class), |c| parents.get(*c).copied())
-                .take(parents.len() + 1)
-                .filter(|c| self.is_model(c))
-                .collect();
-            // Not for an app whose modules define none: the walk indexes every library class.
-            if !read_as.is_empty() && !modules.is_empty() {
-                let included = crate::app::include_ancestors(includes, &crate::det::HashSet::default(), &app.library_classes);
-                names.extend(modules.iter().filter(|(id, _)| included.contains(id)).flat_map(|(_, names)| names.clone()));
+                }));
             }
-            marked.extend(read_as.iter().flat_map(|model| names.iter().map(|name| ((*model).clone(), name.clone()))));
+            e.node.for_each_child(&mut |c| by_call(c, names));
         }
-        self.has_many_reader_counts.extend(marked);
+        let mut names = crate::det::HashSet::default();
+        crate::lower::for_each_hook_body_ref(app, &mut |body| by_call(body, &mut names));
+        names.extend(app.models.iter().flat_map(|m| &m.body).filter_map(|item| match item {
+            ModelBodyItem::Method { method, .. } => Some(method.name.clone()),
+            ModelBodyItem::Alias { new, .. } => Some(new.clone()),
+            _ => None,
+        }));
+        names.extend(app.library_classes.iter().flat_map(|c| &c.methods).map(|m| m.name.clone()));
+        let again = |(model, name): &&(ClassId, Symbol)| {
+            self.model_parents.get(model).is_some_and(|parent| self.declaring_class(parent, name).is_some())
+        };
+        names.extend(self.assoc_builds.keys().filter(again).map(|(_, name)| name.clone()));
+        let defined = self.assoc_builds.keys().filter(|(_, name)| names.contains(name)).cloned();
+        self.has_many_reader_counts.extend(defined);
     }
     /// Drop every fact recorded for `model.<name>`: a later declaration
     /// of the name replaces the earlier one whatever either's kind, and

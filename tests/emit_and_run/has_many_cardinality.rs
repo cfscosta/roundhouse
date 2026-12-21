@@ -429,12 +429,23 @@ raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
 #[test]
 fn a_subclass_s_own_reader_is_the_one_counted() {
     own_reader("  def posts\n    super.reject { |post| post.title == \"draft\" }\n  end\n");
+    own_reader("  if true\n    def posts\n      super.reject { |post| post.title == \"draft\" }\n    end\n  end\n");
 }
 
 #[test]
 fn a_reader_a_subclass_defines_by_a_call_is_the_one_counted() {
     for call in ["define_method(:posts)", "define_method(\"posts\")", "self.define_method(:posts)"] {
         own_reader(&format!("  {call} {{ super().reject {{ |post| post.title == \"draft\" }} }}\n"));
+    }
+    own_reader("  class_eval { define_method(:posts) { super().reject { |post| post.title == \"draft\" } } }\n");
+}
+
+#[test]
+fn a_reader_that_names_another_method_is_the_one_counted() {
+    for call in ["alias posts shown", "alias_method :posts, :shown", "delegate :posts, to: :curation"] {
+        own_reader(&format!(
+            "  def shown\n    Post.where(author_id: id).to_a.reject {{ |post| post.title == \"draft\" }}\n  end\n\n  def curation\n    Struct.new(:posts).new(shown)\n  end\n  {call}\n"
+        ));
     }
 }
 
@@ -443,6 +454,112 @@ fn a_module_s_reader_in_a_subclass_is_the_one_counted() {
     for mixin in ["include", "prepend"] {
         own_reader_in(with_editor(&format!("  {mixin} Curated\n")).write("app/models/concerns/curated.rb", CURATED));
     }
+}
+
+/// A concern's `included do` that defines the reader keeps it, whatever the emit makes of the block.
+#[test]
+fn a_reader_a_concern_s_hook_defines_is_the_one_asked() {
+    for statement in [
+        "define_method(:posts) { shown }",
+        "alias_method :posts, :shown",
+        "attr :posts",
+        "attr_reader :posts",
+        "attr_accessor :posts",
+        "class_eval { attr_reader :posts }",
+        "class_eval { attr_accessor :posts }",
+        "delegate :posts, to: :shown",
+    ] {
+        with_editor("  include Hooked\n")
+            .write("app/models/concerns/hooked.rb", &format!("module Hooked\n  extend ActiveSupport::Concern\n\n  included do\n    {statement}\n  end\n\n  def shown\n    []\n  end\nend\n"))
+            .run_ruby(
+                r##"asked = File.read("app/models/probe.rb")[/def self\.read_as_author.*?^  end/m]
+raise "the reader is passed over:\n#{asked}" unless asked.include?("author.posts.size") && !asked.include?("posts_loaded?")
+"##,
+            )
+            .assert_passes();
+    }
+}
+
+const WRITER: &str = "class Writer < ApplicationRecord\n  self.abstract_class = true\n  has_many :drafts, class_name: \"Post\", foreign_key: :author_id\n\n  def three\n    [drafts.size, drafts.empty?, drafts.any?]\n  end\nend\n";
+
+/// A method of an abstract model runs on records of the models under it, one of which has a reader of its own or declares
+/// the association again.
+#[test]
+fn a_reader_below_an_abstract_model_is_the_one_counted() {
+    for body in [
+        "  has_many :drafts, -> { where(title: \"draft\") }, class_name: \"Post\", foreign_key: :author_id\n",
+        "  def drafts\n    super.select { |post| post.title == \"draft\" }\n  end\n",
+        "  def shown\n    Post.where(author_id: id, title: \"draft\").to_a\n  end\n  alias drafts shown\n",
+    ] {
+        app()
+            .write("app/models/writer.rb", WRITER)
+            .write("app/models/novelist.rb", &format!("class Novelist < Writer\n  self.table_name = \"authors\"\n{body}end\n"))
+            .run_ruby(
+                r##"novelist = Novelist.create!(name: "n")
+Post.create!(title: "out", author_id: novelist.id)
+got = [Novelist.find(novelist.id).three]
+Post.create!(title: "draft", author_id: novelist.id)
+got << Novelist.find(novelist.id).three
+raise "#{got.inspect}, Rails [[0, true, false], [1, false, true]]" unless got == [[0, true, false], [1, false, true]]
+"##,
+            )
+            .assert_passes();
+    }
+}
+
+/// A macro of the model below gives it a reader too: the abstract model's method asks that one.
+#[test]
+fn a_reader_a_macro_gives_below_an_abstract_model_is_the_one_asked() {
+    for call in ["has_many_attached", "has_one_attached", "has_rich_text"] {
+        app()
+            .write("app/models/writer.rb", WRITER)
+            .write("app/models/novelist.rb", &format!("class Novelist < Writer\n  self.table_name = \"authors\"\n  {call} :drafts\nend\n"))
+            .edit("db/schema.rb", "ActiveRecord::Schema.define do\n", STORAGE)
+            .run_ruby(
+                r##"asked = File.read("app/models/writer.rb")[/def three.*?^  end/m]
+raise "the reader is passed over:\n#{asked}" unless asked.include?("drafts.size") && !asked.include?("drafts_loaded?")
+"##,
+            )
+            .assert_passes();
+    }
+}
+
+const STORAGE: &str = r##"ActiveRecord::Schema.define do
+  create_table "active_storage_blobs", force: :cascade do |t|
+    t.string "key"
+    t.string "filename"
+    t.string "content_type"
+    t.text "metadata"
+    t.string "service_name"
+    t.integer "byte_size"
+    t.string "checksum"
+    t.datetime "created_at"
+  end
+  create_table "active_storage_attachments", force: :cascade do |t|
+    t.string "name"
+    t.string "record_type"
+    t.integer "record_id"
+    t.integer "blob_id"
+    t.datetime "created_at"
+  end
+  create_table "action_text_rich_texts", force: :cascade do |t|
+    t.string "name"
+    t.text "body"
+    t.string "record_type"
+    t.integer "record_id"
+    t.datetime "created_at"
+    t.datetime "updated_at"
+  end
+"##;
+
+/// The module that defines the reader can be mixed in from outside the class.
+#[test]
+fn a_reader_an_initializer_prepends_is_the_one_counted() {
+    own_reader_in(
+        with_editor("")
+            .write("app/models/concerns/curated.rb", CURATED)
+            .write("config/initializers/curated.rb", "Rails.application.config.to_prepare do\n  Author.prepend(Curated)\nend\n"),
+    );
 }
 
 /// A local named after the model may hold an object that is none, or a record of a model with a `posts` of its own that
