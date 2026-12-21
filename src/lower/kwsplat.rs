@@ -517,10 +517,10 @@ fn restore_kwrest_on_typed_send(expr: &mut Expr, sigs: &Signatures) {
         // raises, which the working app cannot contain.
         //
         // That the receiver is of that class is a guess, though, so only
-        // where the source wrote `**` (`lower::forwarding` marks it on such
-        // a receiver): beside the app's `def drop(**how)`, `rows.drop(1)`
-        // is the Array's.
-        _ if written_as_splat(args) => unique_instance_params(method, sigs),
+        // where the source wrote `**` (`lower::forwarding` marks a call on
+        // such a receiver): beside the app's `def take(**coins)`,
+        // `people.take(1)` is the Array's.
+        _ if written_as_splat(expr, args) => unique_instance_params(method, sigs),
         _ => None,
     };
     let Some(params) = params else {
@@ -785,9 +785,12 @@ fn is_literal(expr: &Expr) -> bool {
     }
 }
 
-/// Whether the source wrote the last argument as `**value`.
-fn written_as_splat(args: &[Expr]) -> bool {
-    args.last().is_some_and(|a| a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0)
+/// Whether the source wrote the last of `call`'s arguments as `**value`:
+/// marked on the call, and on the argument, which stays marked where a
+/// pass writes the call anew.
+fn written_as_splat(call: &Expr, args: &[Expr]) -> bool {
+    crate::expr::ExprCold::of(&call.cold).keyword_splat
+        || args.last().is_some_and(|a| a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0)
 }
 
 /// The parameters of the only app class defining instance method

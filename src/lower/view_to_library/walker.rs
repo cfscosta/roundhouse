@@ -516,7 +516,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             // DISCARDS the returned markup. Route the append into a
             // throwaway accumulator so the call still happens but
             // nothing lands on the page.
-            let is_local = |n: &str| ctx.is_local(n);
+            let is_local = |n: &str| ctx.is_local(n) || ctx.assigned_locals.iter().any(|a| a == n);
             let is_options_ivar = |n: &str| ctx.is_options_ivar(n);
             if let Some(rp) = classify_render_partial(
                 None,
@@ -668,9 +668,12 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         // genuinely a statement (the prior TODO-append swallowed the
         // side effect and broke stack-walking templates).
         ExprNode::Send { recv: Some(_), block: None, .. } => vec![stmt.clone()],
-        // A call on a value with a block, for its effect (a component's slot: `<% card.with_header { "Title" } %>`,
-        // or `<% card.with_item do %> markup <% end %>`). Kept as written; a template body is captured into a string
-        // the block returns, as an output helper's is, not left as buffer writes the block does not own.
+        // A call on a value with a block, for its effect:
+        // - ViewComponent slot calls (`<% card.with_header { "Title" } %>`, `<% card.with_item do %> markup <% end %>`):
+        //   capture the template body into a fresh safe string that the block returns to the slot setter.
+        // - Wrapper calls (`<% RequestTiming.span(:x) do %> markup <% end %>`, `<% I18n.with_locale(:en) do %> ... <% end %>`,
+        //   `<% Time.use_zone(tz) do %> ... <% end %>`): walk the block body directly into the page buffer (`ctx.accumulator`)
+        //   so HTML rendered inside the block is not swallowed.
         ExprNode::Send { recv: Some(recv), method, args, block: Some(block), parenthesized } => {
             let ExprNode::Lambda { rest_param, extra_params, params, block_param, block_locals, body, block_style } = &*block.node else {
                 return vec![stmt.clone()];
@@ -678,21 +681,32 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             if !block_body_is_template(body) {
                 return vec![stmt.clone()];
             }
-            let cap = next_capture_name(&ctx.accumulator);
-            let cap_ctx = ViewCtx {
-                accumulator: cap.clone(),
-                in_kept_block: true,
-                ..ctx.with_locals(params.iter().chain(extra_params.iter().map(|p| &p.name)).map(|p| p.as_str().to_string()))
+            let is_slot_call = method.as_str().starts_with("with_")
+                && !matches!(&*recv.node, ExprNode::Const { .. });
+            let new_body = if is_slot_call {
+                let cap = next_capture_name(&ctx.accumulator);
+                let cap_ctx = ViewCtx {
+                    accumulator: cap.clone(),
+                    in_kept_block: true,
+                    ..ctx.with_locals(params.iter().chain(extra_params.iter().map(|p| &p.name)).map(|p| p.as_str().to_string()))
+                };
+                let mut cap_stmts = vec![assign_accumulator_string_new(&cap)];
+                cap_stmts.extend(walk_body(body, &cap_ctx));
+                // Not a plain String: Rails' `capture` answers the block's markup safe, and the slot escapes one that is not.
+                // `raw`, not `.html_safe`, which the emit unwraps where it reads the mark statically.
+                let helpers = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] });
+                cap_stmts.push(Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send { recv: Some(helpers), method: Symbol::from("raw"), args: vec![accumulator_result_ref(&cap)], block: None, parenthesized: true },
+                ));
+                seq(cap_stmts)
+            } else {
+                let inner_ctx = ViewCtx {
+                    in_kept_block: true,
+                    ..ctx.with_locals(params.iter().chain(extra_params.iter().map(|p| &p.name)).map(|p| p.as_str().to_string()))
+                };
+                seq(walk_body(body, &inner_ctx))
             };
-            let mut cap_stmts = vec![assign_accumulator_string_new(&cap)];
-            cap_stmts.extend(walk_body(body, &cap_ctx));
-            // Not a plain String: Rails' `capture` answers the block's markup safe, and the slot escapes one that is not.
-            // `raw`, not `.html_safe`, which the emit unwraps where it reads the mark statically.
-            let helpers = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] });
-            cap_stmts.push(Expr::new(
-                Span::synthetic(),
-                ExprNode::Send { recv: Some(helpers), method: Symbol::from("raw"), args: vec![accumulator_result_ref(&cap)], block: None, parenthesized: true },
-            ));
             let new_block = Expr::new(
                 block.span,
                 ExprNode::Lambda {
@@ -701,7 +715,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                     params: params.clone(),
                     block_param: block_param.clone(),
                     block_locals: block_locals.clone(),
-                    body: seq(cap_stmts),
+                    body: new_body,
                     block_style: *block_style,
                 },
             );
@@ -1161,7 +1175,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     if let ExprNode::BoolOp { op: BoolOpKind::Or, left, right, .. } = &*inner.node
         && let ExprNode::Send { recv, method, args: sa, block, .. } = &*left.node
     {
-        let is_local = |n: &str| ctx.is_local(n);
+        let is_local = |n: &str| ctx.is_local(n) || ctx.assigned_locals.iter().any(|a| a == n);
         let is_options_ivar = |n: &str| ctx.is_options_ivar(n);
         let flag = Symbol::from(format!("__rendered_{}", inner.span.start));
         if let Some(rp) = classify_render_partial(
@@ -1198,7 +1212,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // or named-partial dispatch. Wins over the helper classifier
     // because `render` is reserved.
     if let ExprNode::Send { recv, method, args: sa, block, .. } = &*inner.node {
-        let is_local = |n: &str| ctx.is_local(n);
+        let is_local = |n: &str| ctx.is_local(n) || ctx.assigned_locals.iter().any(|a| a == n);
         let is_options_ivar = |n: &str| ctx.is_options_ivar(n);
         if let Some(rp) = classify_render_partial(
             recv.as_ref(),
