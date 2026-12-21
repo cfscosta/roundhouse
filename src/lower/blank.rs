@@ -216,6 +216,10 @@ pub(crate) struct AppDefinitions {
     /// against the non-nil `Int`/`Float` getter type.
     held_unset: HashSet<(ClassId, Symbol)>,
     runtime_strings: bool,
+    /// Whether a parameter can hold nil whatever type its callers gave it:
+    /// one a target declares as a record cannot, and Rust has no `is_none`
+    /// to ask it with.
+    ruby_family: bool,
 }
 
 impl AppDefinitions {
@@ -228,6 +232,7 @@ impl AppDefinitions {
     /// moment a test body HAS types (see `ground_body`).
     pub(crate) fn from_class_registry(
         classes: &crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo>,
+        ruby_family: bool,
     ) -> Self {
         let mut own_predicate = HashSet::default();
         let mut own_empty = HashSet::default();
@@ -245,7 +250,7 @@ impl AppDefinitions {
                 }
             }
         }
-        Self { own_predicate, own_empty, held_unset: HashSet::default(), runtime_strings: true }
+        Self { own_predicate, own_empty, held_unset: HashSet::default(), runtime_strings: true, ruby_family }
     }
 
     pub(crate) fn collect(app: &App, runtime_strings: bool) -> Self {
@@ -277,7 +282,7 @@ impl AppDefinitions {
             super::validations::held_unset_columns(&app.models, &app.schema)
                 .into_iter()
                 .collect();
-        Self { own_predicate, own_empty, held_unset, runtime_strings }
+        Self { own_predicate, own_empty, held_unset, runtime_strings, ruby_family: runtime_strings }
     }
 }
 
@@ -610,9 +615,8 @@ fn try_rewrite(
             }
             // The same join, folded to "never blank": one caller hands in a
             // record, another what the analyzer could not type, so nil may
-            // come in as well. Not where the parameter is declared as the
-            // record, which has no nil to ask for.
-            (Grounding::NeverBlank { nilable: false }, true) if defs.runtime_strings => {
+            // come in as well.
+            (Grounding::NeverBlank { nilable: false }, true) if defs.ruby_family => {
                 Grounding::NeverBlank { nilable: true }
             }
             (Grounding::AlwaysNil, true) => Grounding::Runtime,

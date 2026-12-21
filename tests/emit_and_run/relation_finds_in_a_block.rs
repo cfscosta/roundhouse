@@ -58,3 +58,19 @@ fn a_find_with_a_block_answers_nil_when_nothing_matches() {
     run.assert_passes();
     assert!(run.stdout.contains("found in a block"), "{}", run.stdout);
 }
+
+/// In Rust a parameter is declared as the record, which has no `is_none`:
+/// there `present?` stays what the type says, in the app's tests too.
+#[test]
+fn a_typed_parameter_is_not_asked_for_nil_in_rust() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .edit(
+            "test/models/article_test.rb",
+            "class ArticleTest < ActiveSupport::TestCase\n",
+            "class ArticleTest < ActiveSupport::TestCase\n  test \"all there\" do\n    Article.all.each { |article| assert article.present? }\n  end\n\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:?}");
+    let test = std::fs::read_to_string(emitted.join("src/tests/article.rs")).unwrap();
+    assert!(test.contains("fn test_all_there") && !test.contains("article.is_none()"), "{test}");
+}
