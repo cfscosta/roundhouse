@@ -236,6 +236,14 @@ module ActionDispatch
     end
 
     def format
+      if @format.nil?
+        @format = ActionDispatch::MimeNegotiation.format_name(
+          @params["format"].to_s,
+          @env["HTTP_ACCEPT"].to_s,
+          @env["HTTP_X_REQUESTED_WITH"].to_s,
+          @env["CONTENT_TYPE"].to_s
+        )
+      end
       Mime::Type.lookup_by_extension(@format.to_s) || Mime::Type.new("text/html", :html)
     end
 
@@ -464,6 +472,16 @@ module ActionDispatch
       else
         io.to_s
       end
+    end
+
+    # Rails' `ActionDispatch::Request#content_length`: integer byte length from
+    # the `CONTENT_LENGTH` header when present, falling back to raw body bytes.
+    def content_length
+      val = @env["CONTENT_LENGTH"] || @env["HTTP_CONTENT_LENGTH"]
+      return val.to_i if val && !val.to_s.empty?
+      raw = @env["RAW_POST_DATA"]
+      return raw.bytesize if raw
+      @body && @body.respond_to?(:size) ? @body.size.to_i : 0
     end
 
     # Rails' `/XMLHttpRequest/i.match?`: anywhere in the header, any case.

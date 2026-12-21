@@ -17,7 +17,7 @@ use crate::{ClassId, Symbol};
 
 use super::expr::ingest_expr;
 use super::library_class::{
-    ingest_library_method, library_class_from_node, library_class_from_node_with_scope,
+    ingest_test_helper_method, library_class_from_node, library_class_from_node_with_scope,
 };
 use super::util::{
     class_name_path, constant_id_str, constant_path_of, flatten_statements, module_name_path,
@@ -77,11 +77,13 @@ fn ingest_test_classes(
     super::sources::register(file, &String::from_utf8_lossy(source));
     let result = super::prism::parse(source, file);
     let root = result.node();
+    let file_requires = collect_migration_requires(&root, file);
     let mut top_classes: Vec<ScopedClass<'_>> = Vec::new();
     collect_top_level_classes(&root, &[], &mut top_classes);
     if top_classes.is_empty() {
         return Ok(Vec::new());
     }
+    let top_level_loads = collect_top_level_loads(&root, file)?;
     let (mut test_nodes, helper_nodes): (Vec<_>, Vec<_>) =
         top_classes.into_iter().partition(|(_, c)| is_test_class_node(c));
     // No candidate matches: the historical single-class shape, where
@@ -97,7 +99,7 @@ fn ingest_test_classes(
             return Ok(Vec::new());
         };
         test_nodes.push(helper_nodes.remove(first));
-        return ingest_test_class(&test_nodes[0], &helper_nodes, file).map(|tm| vec![tm]);
+        return ingest_test_class(&test_nodes[0], &helper_nodes, &top_level_loads, &file_requires, file).map(|tm| vec![tm]);
     }
     // A later class in this file on one of these (or reopening it) sees
     // it left out or kept. Only for this file: the caller's lists are
@@ -106,7 +108,7 @@ fn ingest_test_classes(
     let modules: IngestResult<Vec<TestModule>> = test_nodes
         .iter()
         .map(|class| {
-            let tm = ingest_test_class(class, &helper_nodes, file)?;
+            let tm = ingest_test_class(class, &helper_nodes, &top_level_loads, &file_requires, file)?;
             let name = tm.name.0.as_str().to_string();
             TEST_CONCERNS.with(|c| {
                 let mut c = c.borrow_mut();
@@ -123,9 +125,106 @@ fn ingest_test_classes(
     modules
 }
 
+fn collect_migration_requires(root: &Node<'_>, file: &str) -> Vec<String> {
+    let Some(program) = root.as_program_node() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for stmt in program.statements().body().iter() {
+        let Some(call) = stmt.as_call_node() else { continue };
+        if call.receiver().is_some() {
+            continue;
+        }
+        let Some(args) = call.arguments() else { continue };
+        let arg_list: Vec<_> = args.arguments().iter().collect();
+        if arg_list.len() != 1 {
+            continue;
+        }
+        let candidate = match call.name().as_slice() {
+            b"require" => rails_root_join_path(&arg_list[0]),
+            b"require_relative" => arg_list[0]
+                .as_string_node()
+                .and_then(|s| {
+                    std::str::from_utf8(s.unescaped())
+                        .ok()
+                        .and_then(|rel| resolve_relative_migration_path(file, rel))
+                }),
+            _ => None,
+        };
+        if let Some(path) = candidate.and_then(normalize_migration_path)
+            && !out.contains(&path)
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn rails_root_join_path(node: &Node<'_>) -> Option<String> {
+    let call = node.as_call_node()?;
+    if call.name().as_slice() != b"join" {
+        return None;
+    }
+    let recv = call.receiver()?.as_call_node()?;
+    if recv.name().as_slice() != b"root" {
+        return None;
+    }
+    let rails = recv.receiver()?;
+    let path = constant_path_of(&rails)?;
+    if path.as_slice() != ["Rails"] {
+        return None;
+    }
+    let args = call.arguments()?;
+    let mut parts = Vec::new();
+    for arg in args.arguments().iter() {
+        let s = arg.as_string_node()?;
+        parts.push(std::str::from_utf8(s.unescaped()).ok()?.to_string());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn resolve_relative_migration_path(file: &str, rel: &str) -> Option<String> {
+    let base = std::path::Path::new(file).parent().unwrap_or_else(|| std::path::Path::new(""));
+    let joined = base.join(rel);
+    Some(joined.to_string_lossy().replace('\\', "/"))
+}
+
+fn normalize_migration_path(raw: String) -> Option<String> {
+    let absolute = raw.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            other => stack.push(other),
+        }
+    }
+    let joined = stack.join("/");
+    let trimmed = joined.strip_suffix(".rb").unwrap_or(&joined);
+    let candidate = if trimmed.starts_with("db/migrate/") {
+        trimmed
+    } else if absolute && let Some(at) = trimmed.rfind("/db/migrate/") {
+        &trimmed[at + 1..]
+    } else {
+        return None;
+    };
+    if candidate.len() > "db/migrate/".len() {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
 fn ingest_test_class(
     (scope, class): &ScopedClass<'_>,
     top_level_helper_nodes: &[ScopedClass<'_>],
+    top_level_loads: &[Expr],
+    file_requires: &[String],
     file: &str,
 ) -> IngestResult<TestModule> {
     let mut name_path = scope.clone();
@@ -338,6 +437,8 @@ fn ingest_test_class(
         includes,
         prepends,
         unharnessed: unharnessed_base.map(|b| ClassId(Symbol::from(b.as_str()))),
+        top_level_loads: top_level_loads.to_vec(),
+        file_requires: file_requires.to_vec(),
     })
 }
 
@@ -434,7 +535,7 @@ fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &Cl
         return Ok(None);
     }
     let syn = Span::synthetic();
-    let mut exprs = vec![Expr::new(syn, ExprNode::Super { args: Some(Vec::new()) })];
+    let mut exprs = vec![Expr::new(syn, ExprNode::Super { args: Some(Vec::new()), block: None })];
     // `after_create { |record| … }` is handed the record: here, self.
     if let Some(param) = params.first() {
         exprs.push(Expr::new(
@@ -866,7 +967,7 @@ pub(crate) fn wrap_teardown_blocks(helpers: &mut Vec<MethodDef>, class_name: &Cl
     let super_call = || {
         Expr::new(
             syn,
-            ExprNode::Super { args: Some(Vec::new()) },
+            ExprNode::Super { args: Some(Vec::new()), block: None },
         )
     };
     let own = helpers.iter().position(|m| m.name.as_str() == "teardown");
@@ -1106,6 +1207,57 @@ fn collect_top_level_classes<'pr>(
 
 type ScopedClass<'pr> = (Vec<String>, ruby_prism::ClassNode<'pr>);
 
+/// Collect top-level `load` statements (bare `load(...)` or `load(...) unless/if ...`)
+/// at file scope in a test file, e.g. `load Rails.root.join("script/tool").to_s unless defined?(Tool)`.
+fn collect_top_level_loads(root: &Node<'_>, file: &str) -> IngestResult<Vec<Expr>> {
+    fn is_load_call(node: &Node<'_>) -> bool {
+        let Some(call) = node.as_call_node() else {
+            return false;
+        };
+        if call.name().as_slice() != b"load" || call.arguments().is_none() {
+            return false;
+        }
+        match call.receiver() {
+            None => true,
+            Some(r) => constant_path_of(&r).is_some_and(|p| p == ["Kernel"]),
+        }
+    }
+    fn statements_are_load(node: &Node<'_>) -> bool {
+        if is_load_call(node) {
+            return true;
+        }
+        if let Some(s) = node.as_statements_node() {
+            let body: Vec<_> = s.body().iter().collect();
+            return body.len() == 1 && is_load_call(&body[0]);
+        }
+        false
+    }
+    fn is_top_level_load_stmt(stmt: &Node<'_>) -> bool {
+        if is_load_call(stmt) {
+            return true;
+        }
+        if let Some(u) = stmt.as_unless_node() {
+            return u.else_clause().is_none()
+                && u.statements().is_some_and(|s| statements_are_load(&s.as_node()));
+        }
+        if let Some(i) = stmt.as_if_node() {
+            return i.subsequent().is_none()
+                && i.statements().is_some_and(|s| statements_are_load(&s.as_node()));
+        }
+        false
+    }
+    let Some(program) = root.as_program_node() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for stmt in program.statements().body().iter() {
+        if is_top_level_load_stmt(&stmt) {
+            out.push(ingest_expr(&stmt, file)?);
+        }
+    }
+    Ok(out)
+}
+
 /// Heuristic: a class is "the test class" when its name ends with
 /// `Test` (e.g. `ViewHelpersTest`, `InflectorTest`) OR when its parent
 /// path's leaf segment is a known test base (`Test`, `TestCase`,
@@ -1256,7 +1408,25 @@ fn class_body_statement(
     // can `self.<helper>(...)` it. Definitions of `def
     // setup` and `def test_*` already short-circuited above.
     if let Some(def) = stmt.as_def_node() {
-        let m = ingest_library_method(&def, name, file)?;
+        let mut m = ingest_test_helper_method(&def, name, file)?;
+        // `helper_kwargs` cannot flatten call sites of methods with `*rest` or
+        // `**kwrest` alongside other parameters (e.g. `def inbox_params(card = @card, **extra)`
+        // called as `inbox_params(to: @done.id)`), so keep their source Ruby keyword params.
+        // A bare consuming `def foo(**details)` with no other parameters still flattens as
+        // `kwsplat_lowering` expects.
+        if m.params.len() > 1 && m.params.iter().any(|p| p.from_kwrest || p.rest) {
+            for p in &mut m.params {
+                if p.from_keyword {
+                    p.from_keyword = false;
+                    p.keyword = true;
+                } else if p.from_kwrest {
+                    p.from_kwrest = false;
+                    p.keyword = true;
+                    p.rest = true;
+                    p.default = None;
+                }
+            }
+        }
         acc.helpers.push(m);
         return Ok(true);
     }

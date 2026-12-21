@@ -99,7 +99,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             && let Some(Ty::Class { id, .. }) = &r.ty
             && id.0.as_str() != "ActionView::Helpers::FormBuilder"
             && descends_from_form_builder(app, id)
-            && method.as_str() != "object"
+            && !matches!(method.as_str(), "object" | "object_name")
             && (method.as_str() != "index" || overridden(id, "index"))
             && (crate::lower::classify_form_builder_method(method.as_str()).is_none() || overridden(id, method.as_str()))
         {
@@ -531,6 +531,53 @@ fn unmodeled_object_renders(app: &App) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     for view in &app.views {
         visit(app, &view.body, &mut out);
+    }
+    out
+}
+
+/// `form_with model: route` where `route` holds a list (`[:admin, @article]`): the form lowering reads the scope
+/// and the record from a literal list's elements, and would otherwise take the list itself for the record.
+fn unlowered_form_record_lists(app: &App) -> Vec<Diagnostic> {
+    fn is_list(ty: &Ty) -> bool {
+        match ty {
+            Ty::Array { .. } | Ty::Tuple { .. } => true,
+            Ty::Union { variants } => variants.iter().any(is_list),
+            _ => false,
+        }
+    }
+    fn visit(e: &Expr, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
+            && matches!(method.as_str(), "form_with" | "form_for")
+            && !e.span.is_synthetic()
+        {
+            let model = if method.as_str() == "form_with" {
+                args.iter().find_map(|a| match &*a.node {
+                    ExprNode::Hash { entries, .. } => entries.iter().find_map(|(k, v)| {
+                        matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "model")
+                            .then_some(v)
+                    }),
+                    _ => None,
+                })
+            } else {
+                args.first()
+            };
+            if let Some(model) = model
+                && !matches!(&*model.node, ExprNode::Array { .. })
+                && model.ty.as_ref().is_some_and(is_list)
+            {
+                out.push(Diagnostic::unsupported(
+                    model.span,
+                    None,
+                    "form record list",
+                    "a form whose record is a list held in a local or partial local (`[:admin, @article]`) cannot be lowered: the lowering reads the route scope and the record from a literal list's elements, and would take the list itself for the record",
+                ));
+            }
+        }
+        e.node.for_each_child(&mut |c| visit(c, out));
+    }
+    let mut out = Vec::new();
+    for view in &app.views {
+        visit(&view.body, &mut out);
     }
     out
 }
@@ -1100,7 +1147,7 @@ fn controller_shadowed_view_helpers(app: &App) -> Vec<Diagnostic> {
 
 /// Builder methods the view lowering serves outside
 /// `classify_form_builder_method`.
-const FORM_BUILDER_HANDLED_ELSEWHERE: &[&str] = &["object", "index"];
+const FORM_BUILDER_HANDLED_ELSEWHERE: &[&str] = &["object", "object_name", "index"];
 
 /// A `delegated_type` ingest did not expand (`ingest::delegated_type`
 /// fails closed on an option it does not model, or a `types:` list it
@@ -1353,6 +1400,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(super::alba::diagnose(app));
     out.extend(unmodeled_block_renders(app));
     out.extend(unmodeled_object_renders(app));
+    out.extend(unlowered_form_record_lists(app));
     out.extend(unmodeled_computed_partial_renders(app));
     out.extend(crate::gems::extension_gem_refusals(app, None));
     // graphql-ruby object types: their bodies, and each `null: false`
@@ -2474,11 +2522,14 @@ fn diagnose_expr_in(expr: &Expr, out: &mut Vec<Diagnostic>, value_used: bool) {
         }
         ExprNode::Raise { value } => diagnose_expr(value, out),
         ExprNode::Return { value } => diagnose_expr(value, out),
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, block } => {
             if let Some(args) = args {
                 for a in args {
                     diagnose_expr(a, out);
                 }
+            }
+            if let Some(b) = block {
+                diagnose_expr(b, out);
             }
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {

@@ -1431,7 +1431,7 @@ class TestBase
   # Taking no block here dropped it unrun — a test whose body sat in the
   # block passed without executing a line of it.
   def travel(duration)
-    travel_to(Time.now + duration.to_i)
+    travel_to(ActiveSupport.now + duration.to_i)
     return unless block_given?
     begin
       yield
@@ -1603,10 +1603,16 @@ class TestBase
   # which turbo-rails JSON-decodes and parses, answering every
   # `<turbo-stream>` element in it.
   def capture_turbo_stream_broadcasts(streamables, &block)
+    from = block && Rails.application.config_turbo_broadcast_delta ? Broadcasts.log.length : 0
     block.call if block
     stream = turbo_stream_name(streamables)
     elements = []
-    Broadcasts.log.each do |entry|
+    log = Broadcasts.log
+    from = 0 if from > log.length
+    i = from
+    while i < log.length
+      entry = log[i]
+      i += 1
       next unless entry[:stream] == stream
       if entry[:action] == :message
         payload = entry[:payload].to_s
@@ -1614,7 +1620,7 @@ class TestBase
         TurboStreamElement.scan(html, elements)
       else
         action = entry[:action].to_s
-        elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s)
+        elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s, entry[:html].to_s)
       end
     end
     elements
@@ -1637,9 +1643,10 @@ class TestBase
   # render_fragment` writes `action` always and `target` for every
   # action but `refresh`.
   class TurboStreamElement
-    def initialize(action, target)
+    def initialize(action, target, html = "")
       @action = action
       @target = target
+      @html = html
     end
 
     # Each `<turbo-stream …>` start tag in `html`, appended to `into`.
@@ -2824,6 +2831,12 @@ module RequestDispatch
 
   # Does the request declare a form-urlencoded body (with or without a
   # charset), under either spelling of the header?
+  # Overridden in test_support_cruby.rb to serialize `as: :json` Hash params
+  # into `request.body` / `RAW_POST_DATA` for controllers reading `raw_post`.
+  def encode_json_request_body(_body_params)
+    ""
+  end
+
   def form_body?(headers)
     type = +""
     headers.each { |k, v| type = v.to_s if env_key(k.to_s) == "CONTENT_TYPE" }
@@ -2986,12 +2999,30 @@ module RequestDispatch
       CgiIo.parse_form_into(request_body, from_caller) if form_body?(headers)
     else
       params.each do |k, v|
+        key = k.to_s
         if v.is_a?(Hash)
-          from_caller[k.to_s] = stringify_keys(v, stringify_scalars)
+          nested = stringify_keys(v, stringify_scalars)
+          if stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, nested)
+          else
+            from_caller[key] = nested
+          end
         elsif v.is_a?(Array)
-          from_caller[k.to_s] = stringify_list(v, stringify_scalars)
+          list = stringify_list(v, stringify_scalars)
+          if stringify_scalars && key.end_with?("[]")
+            list.each { |item| CgiIo.assign_form_pair(from_caller, key, item) }
+          elsif stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, list)
+          else
+            from_caller[key] = list
+          end
         else
-          from_caller[k.to_s] = stringify_scalars ? stringify_scalar(v) : v
+          scalar = stringify_scalars ? stringify_scalar(v) : v
+          if stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, scalar)
+          else
+            from_caller[key] = scalar
+          end
         end
       end
     end
@@ -3081,6 +3112,35 @@ module RequestDispatch
     env["PATH_INFO"]      = request_path
     env["QUERY_STRING"]   = request_query
     controller.request = ActionDispatch::Request.for(env, merged)
+    req_ext = if !path_format.empty?
+      path_format
+    elsif !req_format.nil?
+      req_format.to_s
+    elsif as == :json
+      "json"
+    elsif as == :turbo_stream
+      "turbo_stream"
+    else
+      ""
+    end
+    xhr = env.fetch("HTTP_X_REQUESTED_WITH", "").to_s
+    req_ct = env.fetch("CONTENT_TYPE", "").to_s
+    accept_hdr = env.fetch("HTTP_ACCEPT", "").to_s
+    negotiated_format = if req_ext.empty? && accept_hdr.empty? && xhr.empty? && req_ct.empty?
+      "html"
+    else
+      ActionDispatch::MimeNegotiation.format_name(req_ext, accept_hdr, xhr, req_ct)
+    end
+    controller.request.format = negotiated_format
+    if path_format.empty? && req_format.nil? && as.nil? && negotiated_format != "html" &&
+       controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
+       controller.request_format == :html
+      controller.request_format = :json if negotiated_format == "json"
+      controller.request_format = :turbo_stream if negotiated_format == "turbo_stream"
+      controller.request_format = :rss if negotiated_format == "rss"
+      controller.request_format = :xml if negotiated_format == "xml"
+      controller.request_format = :js if negotiated_format == "js"
+    end
     controller.request.session = controller.session
     # What the gem middleware set in the Rack env (`env["warden"]`), the controller's request env too.
     @__rack_env&.each { |k, v| controller.request.env[k] = v unless controller.request.env.key?(k) }
@@ -3099,6 +3159,14 @@ module RequestDispatch
         end
       end
       controller.request.request_parameters = body_params
+      if request_body.empty? && wire_method != "GET"
+        raw_json = encode_json_request_body(body_params)
+        unless raw_json.empty?
+          controller.request.body = raw_json
+          controller.request.env["RAW_POST_DATA"] = raw_json
+          controller.request.env["CONTENT_LENGTH"] = raw_json.bytesize.to_s
+        end
+      end
     end
     # A form-encoded String body is the body's params too, as the
     # production dispatcher records its parsed body (main.rb).
@@ -3212,12 +3280,14 @@ module RequestDispatch
       copied_headers[key] = controller.headers.val_at(hi) unless handled_error && key.to_s.downcase == "content-type"
       hi += 1
     end
+    response_cookies = ActionController::CookieJar.new(controller.cookies.pending)
+    controller.cookies.pending.each { |k, _v| response_cookies.delete(k) if controller.cookies.deleted?(k) }
     @__response = ActionResponse.new(
       status:   controller.status,
-      body:     controller.body,
+      body:     controller.__rh_response_body,
       location: controller.location,
       flash:    controller.flash,
-      cookies:  ActionController::CookieJar.new(controller.cookies.pending),
+      cookies:  response_cookies,
       content_type: controller.content_type,
       cache_control_max_age: controller.cache_control_max_age,
       cache_control_public: controller.cache_control_public,

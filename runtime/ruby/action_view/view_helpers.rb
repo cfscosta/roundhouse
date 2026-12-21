@@ -444,7 +444,17 @@ module ActionView
     # `html_escape` passes `SafeString` (`raw(...)`) through unchanged on CRuby,
     # so always escape double quotes afterwards to prevent attribute breakout.
     def self.button_to_attr_escape(s)
-      html_escape(s).gsub("\"", "&quot;")
+      attr_escape(s)
+    end
+
+    # Rails' `tag_option`: the value is escaped, then a double quote is encoded as well, whether or not the value is
+    # html-safe. `html_escape` leaves a `raw(...)` value as it is, and written between double quotes a `"` in it
+    # would close the attribute and let the rest open another (`title: raw('" onmouseover=alert(1) x="')`).
+    def self.attr_escape(s)
+      escaped = html_escape(s)
+      # Most values hold no quote: they come back as `html_escape` returned them, with no second copy.
+      return escaped unless escaped.include?("\"")
+      escaped.gsub("\"", "&quot;")
     end
 
     def self.button_to_params_opt(opts)
@@ -1389,7 +1399,7 @@ module ActionView
 
     # The src as `render_attrs` writes it inside `image_tag`.
     def self.image_tag_around(head, source, tail)
-      "#{head}#{html_escape(attr_value_text("src", image_path(source)))}#{tail}"
+      "#{head}#{attr_escape(attr_value_text("src", image_path(source)))}#{tail}"
     end
 
     # `content_tag :span, text, title: "..."` → `<span title="...">text</span>`.
@@ -1904,6 +1914,46 @@ module ActionView
       end
     end
 
+    # Runtime-resolved `<input ... />` for `form.text_field :x, **opts` (and
+    # sibling single-field inputs whose options hash is computed at render time).
+    def self.form_input_tag(ty, name, id, value_attr, opts)
+      given = opts.to_h
+      if given.key?(:type) && attr_falsy?(given[:type])
+        given.delete(:type)
+      end
+      attrs = render_attrs(given)
+      if !given.key?(:size) && given.key?(:maxlength) && !given[:maxlength].nil?
+        attrs = attrs + %( size="#{html_escape(given[:maxlength].to_s)}")
+      end
+      attrs = attrs + %( type="#{html_escape(ty)}") unless given.key?(:type)
+      attrs = attrs + value_attr unless given.key?(:value)
+      attrs = attrs + %( name="#{html_escape(name)}") unless given.key?(:name) || name.empty?
+      attrs = attrs + %( id="#{html_escape(id)}") unless given.key?(:id) || id.empty?
+      "<input#{attrs} />"
+    end
+
+    # Runtime-resolved `<textarea ...>...</textarea>` for `form.text_area :x, **opts`.
+    def self.form_text_area_tag(name, id, escaped_body, opts)
+      given = opts.to_h
+      body = escaped_body
+      if given.key?(:value)
+        body = given[:value].nil? ? "" : html_escape(given[:value].to_s)
+        given.delete(:value)
+      end
+      if given.key?(:size)
+        if !given[:size].nil?
+          parts = given[:size].to_s.split("x")
+          given[:cols] = parts[0] unless given.key?(:cols)
+          given[:rows] = parts[1] if parts.length > 1 && !given.key?(:rows)
+        end
+        given.delete(:size)
+      end
+      attrs = render_attrs(given)
+      attrs = attrs + %( name="#{html_escape(name)}") unless given.key?(:name) || name.empty?
+      attrs = attrs + %( id="#{html_escape(id)}") unless given.key?(:id) || id.empty?
+      "<textarea#{attrs}>\n#{body}</textarea>"
+    end
+
     # ` value="…"` for a `form.color_field` with no `value:` (Rails
     # 8.1.4's `ColorField#render`): the record's value through
     # `validate_color_string`, so nil, or a value with no color, is
@@ -1963,7 +2013,7 @@ module ActionView
     # given (-1 when not), as Rails' `default_datetime` fills what `default:` leaves out.
     # `hidden_attrs` is the html options' `disabled`, which Rails' hidden
     # date fields carry too.
-    def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs)
+    def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs, separator)
       s = value
       if s.length == 8 && s[2, 1] == ":"
         s = "2000-01-01 " + s
@@ -1985,7 +2035,7 @@ module ActionView
       out = out + %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
       out = out + %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
       out = out + time_select_options(name, id, 4, h, 24, attrs)
-      out = out + " : "
+      out = out + separator
       out = out + time_select_options(name, id, 5, m, 60, attrs)
       out
     end
@@ -2248,7 +2298,7 @@ module ActionView
               out = out + " class=\""
               v.each do |class_k, class_v|
                 unless class_v.nil? || class_v.to_s == "false" || class_k.to_s == ""
-                  out = out + (out.end_with?(" class=\"") ? "" : " ") + html_escape(class_k.to_s)
+                  out = out + (out.end_with?(" class=\"") ? "" : " ") + attr_escape(class_k.to_s)
                 end
               end
               out = out + "\""
@@ -2263,7 +2313,7 @@ module ActionView
                   # `(String) -> String` and the untyped values flowing
                   # through Hash[String, untyped] need explicit
                   # stringification.
-                  out = out + " #{inner_name}=\"#{html_escape(inner_v.to_s)}\""
+                  out = out + " #{inner_name}=\"#{attr_escape(inner_v.to_s)}\""
                 end
               end
             end
@@ -2275,7 +2325,7 @@ module ActionView
             # including the String `"false"` — renders `name="name"`.
             out = out + " #{name}=\"#{name}\"" unless attr_falsy?(v)
           else
-            out = out + " #{name}=\"#{html_escape(attr_value_text(name, v))}\""
+            out = out + " #{name}=\"#{attr_escape(attr_value_text(name, v))}\""
           end
         end
       end
