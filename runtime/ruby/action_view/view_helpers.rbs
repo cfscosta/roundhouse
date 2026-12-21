@@ -289,7 +289,7 @@ module ActionView
     def self.color_field_value_attr: (String | Integer | Float | bool | nil option, String | Integer | Float | bool | nil value) -> String
     def self.validated_color: (String s) -> String
     def self.escape_javascript: (String? text) -> String
-    def self.time_select_html: (String name, String id, String value, String now, Integer hour, Integer minute, String attrs, String hidden_attrs) -> String
+    def self.time_select_html: (String name, String id, String value, String now, Integer hour, Integer minute, String attrs, String hidden_attrs, String separator) -> String
     def self.time_select_options: (String name, String id, Integer part, Integer selected, Integer count, String attrs) -> String
     def self.datetime_local_value_attr: (String | Integer | Float | bool | nil value) -> String
     def self.hex_digits?: (String s) -> bool
@@ -325,6 +325,8 @@ module ActionView
     # (rust2 `HashMap<String, Value>`, TS `Record<string, …>`), and
     # Crystal's already-Symbol-keyed callers finally match the param.
     def self.render_attrs: (Hash[Symbol, untyped] attrs) -> String
+    def self.form_input_tag: (String ty, String name, String id, String value_attr, Hash[Symbol, untyped] opts) -> String
+    def self.form_text_area_tag: (String name, String id, String escaped_body, Hash[Symbol, untyped] opts) -> String
     def self.attr_value_text: (String name, untyped v) -> String
     # Rails' ERB::Util.xml_name_escape on an attribute name (ASCII
     # rule exact; a non-ASCII character becomes "_").

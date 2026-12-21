@@ -239,7 +239,7 @@ fn materialize_models_with_param_binds(
     app: &App,
     materialization: crate::lower::model_to_library::Materialization<'_>,
     param_binds: bool,
-    has_many_relation: bool,
+    cruby: bool,
 ) -> (Vec<LibraryClass>, crate::lower::controller_to_library::params::ParamsSpecs) {
     // Collect controller `permit(...)` declarations so the model lowerer
     // can synthesize `from_params(p: <Resource>Params)` factories sized
@@ -288,7 +288,8 @@ fn materialize_models_with_param_binds(
         crate::lower::model_to_library::RuntimeRelation::Present,
         &crate::lower::view_to_library::PartialStems::of(&app.views),
         &crate::lower::model_to_library::hydration_keeps_defaults(app),
-        has_many_relation,
+        cruby,
+        cruby,
     ).0;
     (lcs, params_specs)
 }
@@ -666,8 +667,21 @@ pub(crate) fn lowered_controller_lcs_with_layout(app: &App) -> Vec<LibraryClass>
 fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bool) -> Vec<LibraryClass> {
     // FULL: the CRuby/JRuby trees ship the overlay (JsonRender) so the
     // widened respond_to arms all resolve; these files dedupe last-wins
-    // over the spinel-shape ones.
-    let mut lcs = lower_controllers_for_spinel(app, FormatBreadth::FULL, param_binds);
+    // over the spinel-shape ones. Controller-body `allow_browser` macros
+    // also lower here (where `request.user_agent` is always available).
+    let lowered_controllers = app.controllers.iter().any(|c| {
+        c.body.iter().any(|item| matches!(
+            item,
+            crate::dialect::ControllerBodyItem::Unknown { expr, .. }
+                if matches!(&*expr.node, crate::expr::ExprNode::Send { recv: None, method, .. } if method.as_str() == "allow_browser")
+        ))
+    }).then(|| {
+        let mut cloned = app.controllers.clone();
+        crate::ingest::allow_browser::lower_controller_allow_browser(&mut cloned);
+        cloned
+    });
+    let controllers_slice = lowered_controllers.as_deref().unwrap_or(&app.controllers);
+    let mut lcs = lower_controllers_for_spinel_slice(app, controllers_slice, FormatBreadth::FULL, param_binds);
     library::apply_scope_lowering(&mut lcs, app);
     library::apply_helper_lowering(&mut lcs, app);
     // A record handed to a path helper becomes its slug here, not
@@ -693,6 +707,15 @@ fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bo
 /// them to resolve `Article.includes(...).order(...)` chain
 /// receivers to a TableRef.
 fn lower_controllers_for_spinel(app: &App, format_breadth: FormatBreadth, param_binds: bool) -> Vec<LibraryClass> {
+    lower_controllers_for_spinel_slice(app, &app.controllers, format_breadth, param_binds)
+}
+
+fn lower_controllers_for_spinel_slice(
+    app: &App,
+    controllers: &[crate::dialect::Controller],
+    format_breadth: FormatBreadth,
+    param_binds: bool,
+) -> Vec<LibraryClass> {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let finder_classes = crate::analyze::source_finder_classes(app, &resolver);
     // Use lower_models_with_registry (not lower_models_to_library_classes
@@ -721,7 +744,7 @@ fn lower_controllers_for_spinel(app: &App, format_breadth: FormatBreadth, param_
     }
     let route_ids = crate::lower::routes::ruby_family_helper_id_segments(app);
     crate::lower::lower_controllers_with_arel_views_assocs_and_routes(
-        &app.controllers,
+        controllers,
         model_extras,
         crate::lower::controller_to_library::LowerControllerOptions {
             ruby_read_values: true,
@@ -1566,7 +1589,11 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // per named route. Generated from `app.routes`; supersedes the
     // hand-written `runtime/ruby/action_view/route_helpers.rb` (which
     // is being kept for backward compat until callers migrate).
-    let mut route_helper_funcs = crate::lower::lower_ruby_family_route_helpers(app);
+    let mut route_helper_funcs = if cruby {
+        crate::lower::lower_cruby_route_helpers(app)
+    } else {
+        crate::lower::lower_ruby_family_route_helpers(app)
+    };
     crate::lower::routes_to_library::guard_required_segments(&mut route_helper_funcs, app, cruby);
     // The segment interpolations stay bare. `to_param` used to be
     // applied here, to every segment of every helper — which reads as
@@ -1576,11 +1603,49 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // site, where the record still is one
     // (`library::apply_route_param_lowering`).
     if !route_helper_funcs.is_empty() {
-        files.extend(library::emit_module_file_pair(
+        let mut pair = library::emit_module_file_pair(
             &route_helper_funcs,
             app,
             PathBuf::from("app/route_helpers.rb"),
-        ));
+        );
+        if cruby {
+            if let Some(rb) = pair.iter_mut().find(|f| f.path == PathBuf::from("app/route_helpers.rb")) {
+                rb.content.push_str(
+                    "\nmodule RouteHelpers\n\
+                     \x20\x20def self._append_extra_query(path, extra, handle_anchor)\n\
+                     \x20\x20\x20\x20return path if extra.nil? || extra.empty?\n\
+                     \x20\x20\x20\x20anchor_val = nil\n\
+                     \x20\x20\x20\x20filtered = {}\n\
+                     \x20\x20\x20\x20extra.each do |k, v|\n\
+                     \x20\x20\x20\x20\x20\x20next if v.nil?\n\
+                     \x20\x20\x20\x20\x20\x20ks = k.to_s\n\
+                     \x20\x20\x20\x20\x20\x20if handle_anchor && ks == \"anchor\"\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20anchor_val = v\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20next\n\
+                     \x20\x20\x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20\x20\x20next if ks == \"only_path\" || ks == \"host\" || ks == \"protocol\" || ks == \"port\" || ks == \"subdomain\" || ks == \"domain\" || ks == \"trailing_slash\" || ks == \"script_name\"\n\
+                     \x20\x20\x20\x20\x20\x20next if (v.is_a?(Array) || v.is_a?(Hash)) && v.empty?\n\
+                     \x20\x20\x20\x20\x20\x20filtered[k] = v\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20out = path\n\
+                     \x20\x20\x20\x20unless filtered.empty?\n\
+                     \x20\x20\x20\x20\x20\x20q = ActionView::ViewHelpers.to_query(filtered)\n\
+                     \x20\x20\x20\x20\x20\x20out = out + (out.include?(\"?\") ? \"&\" : \"?\") + q unless q.empty?\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20out = \"#{out}##{ActionView::ViewHelpers.url_encode(anchor_val.to_s)}\" unless anchor_val.nil?\n\
+                     \x20\x20\x20\x20out\n\
+                     \x20\x20end\n\n\
+                     \x20\x20def self.included(base)\n\
+                     \x20\x20\x20\x20singleton_methods(false).each do |name|\n\
+                     \x20\x20\x20\x20\x20\x20next if name == :included || name == :_append_extra_query || base.method_defined?(name)\n\
+                     \x20\x20\x20\x20\x20\x20base.define_method(name) { |*args, **kwargs, &block| RouteHelpers.public_send(name, *args, **kwargs, &block) }\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20end\n\
+                     end\n"
+                );
+            }
+        }
+        files.extend(pair);
     }
 
     // Seeds — `db/seeds.rb` as a `Seeds.run` module method. Mirrors
@@ -1858,7 +1923,41 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             .iter()
             .filter_map(|l| l.test_class.parent.as_ref().map(|p| p.0.as_str()))
             .collect();
+        let controller_stems: crate::det::HashMap<&str, String> = app
+            .controllers
+            .iter()
+            .map(|c| (c.name.0.as_str(), crate::naming::underscore(c.name.0.as_str())))
+            .collect();
+        // Collect constant references per test file so CRuby test files can
+        // require lazily-loaded controllers (e.g. `Api::V1::BoardCommentsController::LIMIT`)
+        // and sibling test classes (e.g. `BoardCardTemplateTest::TEMPLATE`) split
+        // from the same source file.
+        let mut sibling_test_deps: Vec<Vec<String>> = Vec::with_capacity(test_lowered.len());
+        let mut controller_deps: Vec<Vec<String>> = Vec::with_capacity(test_lowered.len());
+        let mut test_required_by_sibling: crate::det::HashSet<String> = crate::det::HashSet::default();
         for lowered in &test_lowered {
+            let class_name = lowered.test_class.name.0.as_str();
+            let parent_name = lowered.test_class.parent.as_ref().map(|p| p.0.as_str());
+            let mut sibs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            let mut ctls: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            if cruby {
+                collect_test_extra_requires(
+                    lowered,
+                    class_name,
+                    parent_name,
+                    &test_paths,
+                    &controller_stems,
+                    &mut sibs,
+                    &mut ctls,
+                );
+            }
+            for s in &sibs {
+                test_required_by_sibling.insert(s.clone());
+            }
+            sibling_test_deps.push(sibs.into_iter().collect());
+            controller_deps.push(ctls.into_iter().collect());
+        }
+        for (idx, lowered) in test_lowered.iter().enumerate() {
             let lc = &lowered.test_class;
             let class_name = lc.name.0.as_str();
             let out_path = test_paths[class_name].clone();
@@ -2033,6 +2132,21 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 let rel = parent_path.strip_prefix("test").unwrap_or(parent_path).with_extension("");
                 writeln!(preamble, "require_relative \"../{}\"", rel.display()).unwrap();
             }
+            for sib_name in &sibling_test_deps[idx] {
+                if let Some(sib_path) = test_paths.get(sib_name.as_str()) {
+                    let rel = sib_path.strip_prefix("test").unwrap_or(sib_path).with_extension("");
+                    writeln!(preamble, "__rh_prev_sib = $__rh_loading_sibling_test").unwrap();
+                    writeln!(preamble, "$__rh_loading_sibling_test = true").unwrap();
+                    writeln!(preamble, "begin").unwrap();
+                    writeln!(preamble, "  require_relative \"../{}\"", rel.display()).unwrap();
+                    writeln!(preamble, "ensure").unwrap();
+                    writeln!(preamble, "  $__rh_loading_sibling_test = __rh_prev_sib").unwrap();
+                    writeln!(preamble, "end").unwrap();
+                }
+            }
+            for ctl_stem in &controller_deps[idx] {
+                writeln!(preamble, "require_relative \"../../app/controllers/{ctl_stem}\"").unwrap();
+            }
             for (_, anchor) in &fixture_siblings {
                 // Test files live at `test/{models,controllers}/…`,
                 // fixture anchors at `test/fixtures/<stem>`, so the
@@ -2067,12 +2181,27 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 }
             }
             emitted.content = format!("{preamble}{}", emitted.content);
+            if cruby
+                && let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name)
+                && !tm.top_level_loads.is_empty()
+            {
+                let mut loads_block = String::new();
+                for load_expr in &tm.top_level_loads {
+                    let line = expr::with_emitted_file(&test_rb_path, || {
+                        super::ruby::expr::emit_expr(load_expr)
+                    });
+                    writeln!(loads_block, "{line}").unwrap();
+                }
+                loads_block.push('\n');
+                emitted.content = splice_after_requires(&emitted.content, &loads_block);
+            }
             // A base with no tests of its own is loaded by its subclasses'
             // files; a driver there would report on it once per require.
             let is_bare_base = test_parents.contains(class_name)
                 && lowered.test_class.methods.iter().all(|m| !m.name.as_str().starts_with("test_"));
             if !is_bare_base {
-                emitted.content.push_str(&render_autorun_shim(&lc_for_emit, &reset_lines, cruby));
+                let guard_as_main = cruby && test_required_by_sibling.contains(class_name);
+                emitted.content.push_str(&render_autorun_shim(&lc_for_emit, &reset_lines, cruby, guard_as_main));
             }
             let rbs_path = emitted.path.clone();
             files.push(emitted);
@@ -2173,7 +2302,70 @@ fn rbs_only_from_funcs(
 /// against the test); `teardown` runs outside it so it fires whether
 /// or not the body raised, and a raise from teardown itself still
 /// aborts the file rather than being swallowed.
-fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -> String {
+fn collect_test_extra_requires(
+    lowered: &crate::lower::test_module_to_library::LoweredTestModule,
+    self_class: &str,
+    parent_class: Option<&str>,
+    test_paths: &crate::det::HashMap<&str, PathBuf>,
+    controller_stems: &crate::det::HashMap<&str, String>,
+    sibs: &mut std::collections::BTreeSet<String>,
+    ctls: &mut std::collections::BTreeSet<String>,
+) {
+    fn walk(
+        expr: &crate::expr::Expr,
+        self_class: &str,
+        parent_class: Option<&str>,
+        test_paths: &crate::det::HashMap<&str, PathBuf>,
+        controller_stems: &crate::det::HashMap<&str, String>,
+        include_siblings: bool,
+        sibs: &mut std::collections::BTreeSet<String>,
+        ctls: &mut std::collections::BTreeSet<String>,
+    ) {
+        if let crate::expr::ExprNode::Const { path } = &*expr.node {
+            let segs: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+            let mut prefix = String::new();
+            for (i, seg) in segs.iter().enumerate() {
+                if i > 0 {
+                    prefix.push_str("::");
+                }
+                prefix.push_str(seg);
+                if let Some(stem) = controller_stems.get(prefix.as_str()) {
+                    ctls.insert(stem.clone());
+                }
+                if include_siblings
+                    && prefix.as_str() != self_class
+                    && parent_class != Some(prefix.as_str())
+                    && test_paths.contains_key(prefix.as_str())
+                {
+                    sibs.insert(prefix.clone());
+                }
+            }
+        }
+        expr.node.for_each_child(&mut |c| {
+            walk(c, self_class, parent_class, test_paths, controller_stems, include_siblings, sibs, ctls)
+        });
+    }
+    // Load-time class constants may reference both controllers and sibling split
+    // test classes (`TEMPLATE = BaseTest::TEMPLATE`). Method bodies only add
+    // controller requires so a method-only cross-reference between two test
+    // classes never introduces a load-time require cycle.
+    for (_, value) in &lowered.constants {
+        walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
+    }
+    for m in &lowered.test_class.methods {
+        walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
+    }
+    for inner in &lowered.inner_classes {
+        for (_, value) in &inner.constants {
+            walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
+        }
+        for m in &inner.methods {
+            walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
+        }
+    }
+}
+
+fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, guard_as_main: bool) -> String {
     let class_name = lc.name.0.as_str();
     let test_methods: Vec<&str> = lc
         .methods
@@ -2243,6 +2435,9 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -
             writeln!(s, "  end").unwrap();
         }
         writeln!(s, "end").unwrap();
+    }
+    if guard_as_main {
+        writeln!(s, "unless $__rh_loading_sibling_test").unwrap();
     }
     writeln!(s, "__failed = 0").unwrap();
     writeln!(s, "__skipped = 0").unwrap();
@@ -2394,6 +2589,9 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -
         " tests passed"
     )
     .unwrap();
+    if guard_as_main {
+        writeln!(s, "end").unwrap();
+    }
     s
 }
 
