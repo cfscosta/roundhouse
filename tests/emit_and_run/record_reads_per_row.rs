@@ -155,3 +155,26 @@ check("writing in the lists", [error_of { Message.schema_columns << :mine }, err
 check("the owner each row holds", [ROOM.reload.messages.to_a, ROOM.late.to_a].map { |rows| rows.map { |m| m.room.equal?(ROOM) } }, [[true] * 3, [true] * 3])
 "##);
 }
+
+/// A `belongs_to` preload reads each row's key as `row[:room_id]`.
+#[test]
+fn reading_a_column_by_its_symbol_copies_no_name() {
+    run(r##"
+row = Message.order(:id).first
+check("objects to read a column by its Symbol", objects { row[:room_id] }, 0.0)
+row.update!(sent_at: Time.utc(2026, 1, 2, 3, 4, 5))
+check("by Symbol", [row[:id], row[:title], row[:points], row[:room_id]], [row.id, "one", 0, ROOM.id])
+check("by String", [row["id"], row["title"], row["points"], row["room_id"]], [row.id, "one", 0, ROOM.id])
+check("an attribute and an alias", [row[:draft], row["draft"], row[:headline], row["headline"]], [false, false, "one", "one"])
+check("a date and time", row[:sent_at].to_s[0, 10], "2026-01-02")
+check("the date and time by String", row["sent_at"], row[:sent_at])
+open = Rooms::Open.create!(name: "hall")
+check("a model with its own reader", [open[:name], open["name"], open[:asked], open["asked"]], ["hall", "hall", :asked, "asked"])
+hall = Rooms::Hall.create!(name: "north")
+check("and one below it", [hall[:name], hall[:door], hall["door"], hall[:asked], hall["asked"]], ["north", "shut", "shut", :asked, "asked"])
+check("the owner a preload finds", Message.includes(:room).order(:id).map { |m| m.room.name }, %w[lobby lobby lobby])
+some = Message.select(:id, :title).order(:id).first
+check("a column the select left out", [error_of { some[:points] }, error_of { some["points"] }],
+      [ActiveModel::MissingAttributeError, ActiveModel::MissingAttributeError])
+"##);
+}
