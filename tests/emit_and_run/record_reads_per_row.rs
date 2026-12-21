@@ -198,3 +198,17 @@ check("three associations", [room.messages, room.posts, room.pins].map { |rows| 
 check("the same object at the next read", [room.messages.equal?(room.messages), room.posts.equal?(room.posts), room.pins.equal?(room.pins)], [true, true, true])
 "##);
 }
+
+/// Rails answers one pool per database; Campfire asks for it once per message, through its fragment cache.
+#[test]
+fn the_connection_pool_is_one_object() {
+    run(r##"
+base = ActiveRecord::Base
+check("objects to ask for the pool", objects { base.connection_pool }, 0.0)
+check("the same pool, from a model too", [base, Room].map { |c| c.connection_pool.equal?(base.connection_pool) }, [true, true])
+check("its connection", base.connection_pool.with_connection { |c| c.select_value("SELECT COUNT(*) FROM messages").to_i }, 3)
+check("a transaction seen through it",
+      [base.connection_pool.with_connection(&:transaction_open?),
+       base.transaction { base.connection_pool.with_connection(&:transaction_open?) }], [false, true])
+"##);
+}
