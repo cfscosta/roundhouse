@@ -930,7 +930,7 @@ fn collect_expr_local_names(expr: &Expr, out: &mut crate::det::HashSet<Symbol>) 
 fn block_shadows_local_around_implicit_super(expr: &Expr, target: &Symbol) -> bool {
     fn walk(e: &Expr, target: &Symbol, shadowed: bool) -> bool {
         match &*e.node {
-            ExprNode::Super { args } if shadowed => match args {
+            ExprNode::Super { args, .. } if shadowed => match args {
                 None => return true,
                 Some(list)
                     if list.first().is_some_and(|a| matches!(&*a.node, ExprNode::ForwardArgs)) =>
@@ -1080,7 +1080,7 @@ fn rename_unshadowed_local(expr: &mut Expr, from: &Symbol, to: &Symbol) {
 /// dispatcher: Rails would run that public method, while the dispatcher's `case` falls through and the request
 /// answers with nothing.
 pub(super) fn report_unrouted_super_targets(expr: &Expr, arms: &crate::det::HashSet<Symbol>) {
-    if let ExprNode::Super { args: Some(list) } = &*expr.node
+    if let ExprNode::Super { args: Some(list), .. } = &*expr.node
         && let Some(first) = list.first()
         && let ExprNode::Lit { value: Literal::Sym { value } } = &*first.node
         && !arms.contains(value)
@@ -1100,7 +1100,7 @@ pub(super) fn report_unrouted_super_targets(expr: &Expr, arms: &crate::det::Hash
         });
     }
     // A String action never matches the dispatcher's Symbol arms, routed or not.
-    if let ExprNode::Super { args: Some(list) } = &*expr.node
+    if let ExprNode::Super { args: Some(list), .. } = &*expr.node
         && let Some(first) = list.first()
         && let ExprNode::Lit { value: Literal::Str { value } } = &*first.node
     {
@@ -1128,7 +1128,7 @@ pub(super) fn hook_may_redirect(body: &Expr, first: Option<&Symbol>, defaults: &
     }
     let reassigned = first.is_some_and(|p| expr_writes_local(body, p));
     fn walk(e: &Expr, first: Option<&Symbol>, reassigned: bool) -> bool {
-        if let ExprNode::Super { args } = &*e.node {
+        if let ExprNode::Super { args, .. } = &*e.node {
             let passes_through = match args {
                 None => !reassigned,
                 Some(list) => match list.first().map(|a| &*a.node) {
@@ -1159,7 +1159,7 @@ pub(super) fn expr_has_super(expr: &Expr) -> bool {
 }
 
 fn expr_has_bare_super(expr: &Expr) -> bool {
-    if matches!(&*expr.node, ExprNode::Super { args: None }) {
+    if matches!(&*expr.node, ExprNode::Super { args: None, .. }) {
         return true;
     }
     let mut found = false;
@@ -1323,7 +1323,7 @@ fn rewrite_process_action_super(
             }
             *args = rewritten;
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, .. } => {
             let call_first = |target: Expr| {
                 syn(ExprNode::Send {
                     recv: Some(target),
