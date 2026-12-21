@@ -369,7 +369,8 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     let params_lcs = self::params::synthesize_params_classes(&params_specs);
     // What `@parent.<assoc>.build` / `.find` expand to: the same
     // declarations the typed association seed reads.
-    let assoc_registry = crate::lower::scope_chain::build_assoc_registry(models);
+    let mut assoc_registry = crate::lower::scope_chain::build_assoc_registry(models);
+    assoc_registry.mark_ambiguous_from_library_classes(library_classes, None);
     let assoc_registry = if let Some(classes) = finder_classes {
         assoc_registry.with_finder_classes(classes)
     } else { assoc_registry };
@@ -384,7 +385,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     // Controller-side partial renders (`render partial: "commentbox",
     // locals: {…}`) bind against the partial's def-site parameter order.
     let partials: PartialMap =
-        crate::lower::view_to_library::partial_call_contracts(views, controllers, library_classes);
+        crate::lower::view_to_library::partial_call_contracts(views, controllers, library_classes, models);
 
     let mut all_methods: Vec<(Vec<MethodDef>, &Controller)> = Vec::new();
     crate::timings::phase("lower: controllers build", || {
@@ -1377,20 +1378,15 @@ fn build_methods(
     let inlining_ordered =
         own_filter_inlining_is_ordered(controller, &privs) && !has_descendants && !pa_hooked;
     let own_skipped = own_skipped_before_targets(controller);
-    let resolve_own = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| {
-        if let Some(a) = privs
-            .iter()
-            .chain(publics.iter())
-            .find(|a| &a.name == name)
-        {
-            visit(&a.body);
-        }
-    };
+    // `before_action :only_by_admins` that says no through
+    // ApplicationController's `turn_away` has to halt too.
+    let ancestors = ancestor_chain(controller, all_controllers);
+    let resolve = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| visit_method(controller, &ancestors, name, visit);
     let publics_inlined: Vec<Action> = publics
         .iter()
         .map(|a| {
             if inlining_ordered {
-                inline_before_filters(a, &before_filters, &privs, &own_skipped, &resolve_own)
+                inline_before_filters(a, &before_filters, &privs, &own_skipped, &resolve)
             } else {
                 a.clone()
             }
@@ -1525,7 +1521,7 @@ fn build_methods(
     // outside campfire's one bot controller — and an empty set leaves
     // both the bodies and the dispatcher byte-identical.
     let deferred_renders = actions_reached_by_super(controller, all_controllers);
-    let mut pending_dispatcher: Option<(Vec<PreambleStmt>, process_action::WrapFilters)> = None;
+    let mut pending_dispatcher: Option<Vec<PreambleStmt>> = None;
 
     if !publics_inlined.is_empty() || !inherited.is_empty() || !missing.is_empty() {
         // The before_action preamble: everything the body-inlining above
@@ -1535,23 +1531,22 @@ fn build_methods(
         // filters. Same-controller private-target filters stay inlined
         // (typing seeds the action bodies); a controller with none of the
         // former gets an empty preamble and a byte-identical dispatcher.
-        let preamble = build_filter_preamble(
+        let mut chain = build_filter_preamble(
             controller,
             all_controllers,
             &privs,
             /*own_privs_inlined=*/ inlining_ordered,
         );
-        let (mut stmts, wraps) = preamble;
         // ParamsWrapper runs before every callback in Rails (it wraps
         // `process_action` outside them), so it leads as `Lead` — not a
         // filter `Block` with empty guards.
         if let Some(spec) = wrapper {
-            stmts.insert(
+            chain.insert(
                 0,
                 PreambleStmt::Lead { body: self::params_wrapper::wrap_statement(spec) },
             );
         }
-        pending_dispatcher = Some((stmts, wraps));
+        pending_dispatcher = Some(chain);
     }
 
     // Actions BEFORE the dispatcher: a deferred action hands its
@@ -1582,9 +1577,9 @@ fn build_methods(
 
     let mut has_dispatcher = false;
     let mut dispatcher_reads_action_name = false;
-    if let Some((mut preamble, mut wraps)) = pending_dispatcher {
+    if let Some(mut chain) = pending_dispatcher {
         let mut rescues = collect_rescue_handlers(controller, all_controllers, format_breadth);
-        lower_dispatcher_bodies(&mut preamble, &mut wraps, &mut rescues, |body| {
+        lower_dispatcher_bodies(&mut chain, &mut rescues, |body| {
             lower_action_body(
                 body, controller, "process_action", &privs, &params_privs,
                 /*is_public=*/ false, params_specs, assocs, &[], view_ivars, partials,
@@ -1601,7 +1596,7 @@ fn build_methods(
         let reads = reads_action_name(
             controller,
             all_controllers,
-            &dispatcher_bodies(&preamble, &wraps, &rescues),
+            &dispatcher_bodies(&chain, &rescues),
             view_ivars,
             partials,
         ) || calls_default_render;
@@ -1613,20 +1608,15 @@ fn build_methods(
             PreambleStmt::Block { only, except, .. } => selective(only, except),
             PreambleStmt::Lead { .. } => false,
         };
-        let reads = reads
-            || (wrapped_pa
-                && (preamble.iter().any(stmt_selective)
-                    || wraps.after.iter().any(stmt_selective)
-                    || wraps.around.iter().any(|f| selective(&f.only, &f.except))));
+        let reads = reads || (wrapped_pa && chain.iter().any(stmt_selective));
         dispatcher_reads_action_name = reads;
         let mut dispatcher = synthesize_process_action(
-            &preamble,
+            &chain,
             &publics_inlined,
             &inherited,
             controller.name.0.clone(),
             &deferred_tails,
             &rescues,
-            &wraps,
             reads,
             &missing,
             controller.csp_header,
@@ -2327,6 +2317,9 @@ fn own_skipped_before_targets(controller: &Controller) -> crate::det::HashSet<Sy
 /// registered before it, which the preamble's hoist does and splicing
 /// in declaration order does not.
 ///
+/// Nor a filter whose method calls `super`: in the action it would be the
+/// action's own.
+///
 /// Nor a filter the controller's own `skip_before_action` names
 /// (`own_skipped_before_targets`): the preamble applies the skip's
 /// `only:`/`except:`/`if:` (`narrow`), and a splice would run the
@@ -2338,7 +2331,7 @@ fn filter_is_spliceable(f: &Filter, privs: &[Action], own_skipped: &crate::det::
         && !privs
             .iter()
             .find(|a| a.name == f.target)
-            .is_some_and(|a| crate::lower::model_to_library::contains_return(&a.body))
+            .is_some_and(|a| crate::lower::model_to_library::contains_return(&a.body) || calls_super(&a.body))
 }
 
 /// May this controller's own filters be inlined into its action bodies
@@ -2378,12 +2371,19 @@ fn own_filter_inlining_is_ordered(controller: &Controller, privs: &[Action]) -> 
     let own_priv = |target: &Symbol| privs.iter().any(|a| &a.name == target);
     let own_skipped = own_skipped_before_targets(controller);
     let mut seen_inlinable = false;
-    for f in controller.filters().filter(|f| matches!(f.kind, FilterKind::Before)) {
+    for f in controller.filters().filter(|f| matches!(f.kind, FilterKind::Before | FilterKind::Around)) {
+        // An around runs the action inside its block, and what is inlined
+        // in the action with it: a filter declared before the around would
+        // run inside it.
+        //
         // A guarded or early-returning own-private filter is never
         // inlined (see `filter_is_spliceable`): it stays in the
         // preamble exactly like an ancestor-target filter, so it doesn't
         // count as "inlinable" for this ordering check either.
-        if own_priv(&f.target) && filter_is_spliceable(f, privs, &own_skipped) {
+        if matches!(f.kind, FilterKind::Before)
+            && own_priv(&f.target)
+            && filter_is_spliceable(f, privs, &own_skipped)
+        {
             seen_inlinable = true;
         } else if seen_inlinable {
             return false;
@@ -2536,7 +2536,7 @@ fn build_filter_preamble(
     all_controllers: &[Controller],
     own_privs: &[Action],
     own_privs_inlined: bool,
-) -> (Vec<PreambleStmt>, process_action::WrapFilters) {
+) -> Vec<PreambleStmt> {
     let chain = ancestor_chain(controller, all_controllers);
 
     // Skips, kept whole rather than reduced to a set of names: a skip
@@ -2571,7 +2571,6 @@ fn build_filter_preamble(
     };
 
     let mut preamble: Vec<PreambleStmt> = Vec::new();
-    let mut wraps = process_action::WrapFilters::default();
     // Apply every skip naming this target. An unscoped skip removes the
     // filter; a scoped one narrows where it still runs, which the
     // dispatcher already enforces per action (`filter_cond` emits the
@@ -2675,19 +2674,11 @@ fn build_filter_preamble(
         };
         preamble.push(PreambleStmt::Call {
             filter: f.clone(),
-            // Follows receiverless calls into the same controller's own
-            // methods — `find_target` is the resolver the chain already
-            // uses, so a filter that delegates its redirect (campfire's
-            // `require_authentication`) still halts the chain.
-            halt_check: can_respond_within(
-                &target.body,
-                &|name, visit| {
-                    if let Some(a) = find_target(name) {
-                        visit(&a.body);
-                    }
-                },
-                &mut std::collections::BTreeSet::new(),
-            ),
+            // Follows receiverless calls into the controller's methods,
+            // so a filter that delegates its redirect (campfire's
+            // `require_authentication`) still halts the chain, and so
+            // does one whose `super` answers.
+            halt_check: method_can_respond(controller, &chain, &target.name),
         });
     };
 
@@ -2770,11 +2761,13 @@ fn build_filter_preamble(
                     }
                     push_call(filter, if filter.prepend { &mut prepends } else { &mut preamble });
                 }
-                // `around_action` / `after_action` — carried to the
-                // dispatcher, which wraps the case dispatch in the one
-                // and runs the other after it. They used to be dropped:
-                // lobsters' story page never loaded its read ribbon, and
-                // `clear_session_cookie` never ran on any page.
+                // `around_action` / `after_action` — at their place among
+                // the others, since that is what an around runs inside its
+                // block: a parent's `around_action :scoped` stands around
+                // the record its children's `before_action` looks up. They
+                // used to be dropped: lobsters' story page never loaded its
+                // read ribbon, and `clear_session_cookie` never ran on any
+                // page.
                 ControllerBodyItem::Filter { filter, .. }
                     if matches!(filter.kind, FilterKind::Around | FilterKind::After) =>
                 {
@@ -2786,21 +2779,19 @@ fn build_filter_preamble(
                     // `only: []` registration.
                     if matches!(filter.kind, FilterKind::Around) {
                         let target = &filter.target;
-                        wraps.around.retain(|a| &a.target != target);
-                        prepends.retain(|p| !matches!(p, PreambleStmt::Call { filter, .. }
-                            if matches!(filter.kind, FilterKind::Around) && &filter.target == target));
+                        let is_same = |p: &PreambleStmt| {
+                            matches!(p, PreambleStmt::Call { filter, .. }
+                                if matches!(filter.kind, FilterKind::Around) && &filter.target == target)
+                        };
+                        preamble.retain(|p| !is_same(p));
+                        prepends.retain(|p| !is_same(p));
                     }
                     let Some(f) = narrow(filter) else { continue };
                     if find_target(&f.target).is_none() {
                         continue;
                     }
-                    if matches!(f.kind, FilterKind::Around) && f.prepend {
-                        prepends.push(PreambleStmt::Call { filter: f, halt_check: false });
-                    } else if matches!(f.kind, FilterKind::Around) {
-                        wraps.around.push(f);
-                    } else {
-                        wraps.after.push(PreambleStmt::Call { filter: f, halt_check: false });
-                    }
+                    let at = if f.prepend { &mut prepends } else { &mut preamble };
+                    at.push(PreambleStmt::Call { filter: f, halt_check: false });
                 }
                 // A lambda/proc/block-target `before_action` /
                 // `after_action` / `prepend_before_action` — no Symbol
@@ -2817,11 +2808,19 @@ fn build_filter_preamble(
                     if target.only_present && target.only.is_empty() {
                         continue;
                     }
-                    let is_after = target.is_after();
+                    let after = target.is_after();
                     let is_prepend = target.is_prepend();
-                    let halt_check = can_respond(&target.body);
+                    // A block that answers through the controller's own
+                    // method (`before_action { turn_away unless admin? }`)
+                    // halts the chain as a named filter does.
+                    let halt_check = can_respond_within(
+                        &target.body,
+                        &|name, visit| visit_method(controller, &chain, name, visit),
+                        &mut std::collections::BTreeSet::new(),
+                    );
                     let stmt = PreambleStmt::Block {
                         body: target.body,
+                        after,
                         only: target.only,
                         except: target.except,
                         if_cond: target.if_cond,
@@ -2830,9 +2829,7 @@ fn build_filter_preamble(
                         unless_cond_expr: target.unless_cond_expr,
                         halt_check,
                     };
-                    if is_after {
-                        wraps.after.push(stmt);
-                    } else if is_prepend {
+                    if is_prepend {
                         prepends.push(stmt);
                     } else {
                         preamble.push(stmt);
@@ -2841,14 +2838,6 @@ fn build_filter_preamble(
                 _ => {}
             }
         }
-    }
-    // Hoist every `prepend_before_action` and `prepend_around_action` to
-    // the head of the chain, in reverse declaration order — see the comment where `prepends` is
-    // declared above.
-    if !prepends.is_empty() {
-        prepends.reverse();
-        prepends.append(&mut preamble);
-        preamble = prepends;
     }
     // Rails' `protect_from_forgery` (ActionController::Base's own, under `default_protect_from_forgery`) appends
     // `verify_same_origin_request` too. Registered on Base before anything the app declares, it is the last after
@@ -2859,10 +2848,18 @@ fn build_filter_preamble(
         check.target = Symbol::from("verify_same_origin_request");
         // A `skip_after_action :verify_same_origin_request` the app writes narrows it as it does any after callback.
         if let Some(check) = narrow(&check) {
-            wraps.after.insert(0, PreambleStmt::Call { filter: check, halt_check: false });
+            preamble.insert(0, PreambleStmt::Call { filter: check, halt_check: false });
         }
     }
-    (preamble, wraps)
+    // Hoist every `prepend_before_action` and `prepend_around_action` to
+    // the head of the chain, in reverse declaration order — see the comment where `prepends` is
+    // declared above.
+    if !prepends.is_empty() {
+        prepends.reverse();
+        prepends.append(&mut preamble);
+        preamble = prepends;
+    }
+    preamble
 }
 
 /// The forgery check's handlers, one per `protect_from_forgery with:` strategy.
@@ -3354,14 +3351,6 @@ fn body_renders_partial(e: &Expr) -> bool {
     found
 }
 
-/// Does this filter body contain a respond-capable call (render /
-/// redirect_to / head / render_404)? Scopes the `return if performed?`
-/// halting check to filters that need it — pure-assignment filters
-/// (and every blog controller) add no dispatch noise.
-fn can_respond(body: &Expr) -> bool {
-    can_respond_within(body, &|_, _| {}, &mut std::collections::BTreeSet::new())
-}
-
 /// Whether this body can render/redirect/head — DIRECTLY, or through a
 /// method it calls that can.
 ///
@@ -3424,6 +3413,31 @@ fn can_respond_within(
     }
     let mut found = false;
     walk(body, &mut found, resolve, seen);
+    found
+}
+
+/// The body a receiverless call of `name` runs on this controller: its own
+/// method's, or its nearest ancestor's (`ancestors` is root first, as
+/// [`ancestor_chain`] gives them). One that calls `super` brings the next
+/// one with it.
+fn visit_method(controller: &Controller, ancestors: &[&Controller], name: &Symbol, visit: &mut dyn FnMut(&Expr)) {
+    for c in std::iter::once(controller).chain(ancestors.iter().rev().copied()) {
+        let Some(m) = c.actions().find(|m| &m.name == name) else { continue };
+        visit(&m.body);
+        if !calls_super(&m.body) {
+            break;
+        }
+    }
+}
+
+/// Whether a call of `name` on this controller can render/redirect/head,
+/// in its own body or in one its `super` reaches.
+fn method_can_respond(controller: &Controller, ancestors: &[&Controller], name: &Symbol) -> bool {
+    let mut seen = std::collections::BTreeSet::from([name.clone()]);
+    let mut found = false;
+    visit_method(controller, ancestors, name, &mut |body| {
+        found = found || can_respond_within(body, &|callee, visit| visit_method(controller, ancestors, callee, visit), &mut seen);
+    });
     found
 }
 
@@ -3912,15 +3926,7 @@ fn action_to_method(
     // definition that calls `super` brings the next one with it.
     let can_respond_via_helper = {
         let chain = ancestor_chain(controller, all_controllers_for_params);
-        let resolve = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| {
-            for c in std::iter::once(controller).chain(chain.iter().rev().copied()) {
-                let Some(m) = c.actions().find(|m| &m.name == name) else { continue };
-                visit(&m.body);
-                if !calls_super(&m.body) {
-                    break;
-                }
-            }
-        };
+        let resolve = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| visit_method(controller, &chain, name, visit);
         can_respond_within(&a.body, &resolve, &mut std::collections::BTreeSet::new())
     };
     let inheritor_modules = inheritor_view_modules(controller, all_controllers_for_params);

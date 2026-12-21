@@ -351,13 +351,17 @@ fn classify(ty: Option<&Ty>, defs: &AppDefinitions) -> Grounding {
         Ty::Class { id, .. } => {
             let raw = id.0.as_str();
             let last = raw.rsplit("::").next().unwrap_or(raw);
-            if defs.own_predicate.contains(last) || raw == "ActionText::Content" {
-                // `ActionText::Content#blank?` is a RUNTIME method that
-                // tracks plain text, not markup. The app's class
-                // registry often misses it when a single runtime file
-                // is the fixture under test (framework_tests_ruby), and
-                // folding to NeverBlank made `content.blank?` emit as
-                // `false` — wrong for an empty `<div></div>` body.
+            let trimmed = raw.trim_start_matches("::");
+            if defs.own_predicate.contains(last)
+                || matches!(trimmed, "ActionText::Content" | "ActionText::RichText" | "ActionText::EncryptedRichText")
+            {
+                // `ActionText::Content#blank?` and `ActionText::RichText#blank?`
+                // are RUNTIME methods that track plain text / attachments, not
+                // object non-nilness. The app's class registry often misses
+                // them when a single runtime file is the fixture under test
+                // (framework_tests_ruby), and folding to NeverBlank made
+                // `rich_text.blank?` / `content.blank?` emit as `false` — wrong
+                // for an empty body.
                 OwnDispatch
             } else if last == "Relation" || last == "Errors" || defs.own_empty.contains(last) {
                 // Registry classes the analyzer types but the app
@@ -594,12 +598,17 @@ fn try_rewrite(
         // sites, and an argument it could not type adds nothing to it: when
         // one caller passes `Array(x)` and another passes `body["errors"]`,
         // the parameter is `Array`, and `raw.present?` folded to
-        // `!raw.empty?` raises on the nil the second hands in.
+        // `!raw.empty?` raises on the nil the second hands in. Likewise,
+        // narrowing a call-site-inferred `User | Nil` in the `else` of
+        // `person.is_a?(User)` yields `AlwaysNil` even when a dynamic/test
+        // caller passes a `String`; keep runtime dispatch rather than
+        // folding `person.present?` to constant `false`.
         let received_var = matches!(&*r.node, ExprNode::Var { id, .. } if received.contains(id));
         let grounding = match (grounding, received_var) {
             (Grounding::Container { nilable: false, whitespace }, true) => {
                 Grounding::Container { nilable: true, whitespace }
             }
+            (Grounding::AlwaysNil, true) => Grounding::Runtime,
             (g, _) => g,
         };
         (pred, grounding, r.ty.clone(), is_effect_free_reader(r))
