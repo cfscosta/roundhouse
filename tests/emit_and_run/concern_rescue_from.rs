@@ -4,7 +4,7 @@
 //! exception if it takes one), and for an exception that the concern or
 //! the namespace around it defines. The last handler registered goes
 //! first: `include A, B` registers B's ahead of A's, in a concern as well,
-//! and a subclass that includes the concern once more registers nothing.
+//! and a subclass that includes the concern once more registers no handler.
 //! The tests pass unchanged in the generated blog on Rails 8.1
 //! (`bin/rails test`).
 
@@ -17,7 +17,7 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/stamp\", to: \"stamps#show\"\n  get \"/franked\", to: \"franked#show\"\n  get \"/ledger\", to: \"ledgers#show\"\n  get \"/parcel\", to: \"parcels#show\"\n  get \"/counter\", to: \"counters#show\"\n",
+            "  root \"articles#index\"\n  get \"/stamp\", to: \"stamps#show\"\n  get \"/franked\", to: \"franked#show\"\n  get \"/ledger\", to: \"ledgers#show\"\n  get \"/parcel\", to: \"parcels#show\"\n  get \"/counter\", to: \"counters#show\"\n  get \"/letter\", to: \"letters#show\"\n  get \"/postcard\", to: \"postcards#show\"\n  resource :seal, only: [ :show, :edit, :update ]\n",
         )
         .write(
             "app/controllers/concerns/stamped.rb",
@@ -146,6 +146,59 @@ end
 end
 "#,
         )
+        .write(
+            "app/controllers/letters_controller.rb",
+            r#"class LettersController < StampsController
+  private
+
+  def smeared = render(plain: "letter: smeared", status: :bad_request)
+  alias_method :unreadable, :smeared
+end
+"#,
+        )
+        .write(
+            "app/controllers/concerns/faded.rb",
+            "module Faded\n  extend ActiveSupport::Concern\n\n  private\n\n  def faded = render(plain: \"faded\", status: :gone)\nend\n",
+        )
+        .write(
+            "app/controllers/postcards_controller.rb",
+            r#"class PostcardsController < StampsController
+  rescue_from IndexError, with: :washed_out
+  rescue_from KeyError, with: :overdue
+  include Faded
+
+  private
+
+  def unreadable(error = nil)
+    render plain: "postcard: #{error&.message || "unread"}", status: :bad_request
+  end
+
+  def overdue(...) = super
+  alias_method :washed_out, :faded
+end
+"#,
+        )
+        .write(
+            "app/controllers/seals_controller.rb",
+            r#"class SealsController < ApplicationController
+  include Weighed
+  before_action :broken, only: :edit
+  before_action :molten, only: :update
+  rescue_from EncodingError, with: :broken
+  rescue_from IndexError, with: :too_warm
+
+  def show = raise(params[:warm] ? IndexError : EncodingError, "wax")
+  def edit = render(plain: "a whole seal")
+  def update = render(plain: "a new seal")
+
+  private
+
+  def broken = render(plain: "seal broken", status: :gone)
+  def molten = render(plain: "seal molten", status: :locked)
+  alias_method :too_warm, :molten
+end
+"#,
+        )
         .write("lib/counter_base.rb", "class CounterBase < StampsController\nend\n")
         .write(
             "app/controllers/counters_controller.rb",
@@ -167,6 +220,8 @@ end
     raise Smudged, "ink" if params[:ink]
     raise ArgumentError, "torn" if params[:torn]
     raise Errors::Folded, "twice" if params[:folded]
+    raise KeyError, "a postcard" if params[:late]
+    raise IndexError, "1912" if params[:old]
     render plain: "stamped"
   end
 end
@@ -228,7 +283,7 @@ class StampsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "not tracked: P-1", response.body
   end
 
-  test "a subclass that includes it again registers nothing anew" do
+  test "a subclass that includes it again registers no handler anew" do
     get "/franked", params: { far: "1" }
     assert_equal "out of range", response.body
   end
@@ -237,6 +292,42 @@ class StampsControllerTest < ActionDispatch::IntegrationTest
     get "/franked", params: { torn: "1" }
     assert_response :bad_request
     assert_equal "franked: unreadable", response.body
+  end
+
+  test "so does one it names by an alias" do
+    get "/letter", params: { torn: "1" }
+    assert_response :bad_request
+    assert_equal "letter: smeared", response.body
+  end
+
+  test "a method that is a filter as well is there for the handler" do
+    get "/seal/edit"
+    assert_equal "seal broken", response.body
+    get "/seal"
+    assert_response :gone
+    assert_equal "seal broken", response.body
+  end
+
+  test "and so where the handler names an alias of it" do
+    patch "/seal"
+    assert_equal "seal molten", response.body
+    get "/seal", params: { warm: "1" }
+    assert_response :locked
+    assert_equal "seal molten", response.body
+  end
+
+  test "a subclass's own method may leave the exception optional" do
+    get "/postcard", params: { torn: "1" }
+    assert_response :bad_request
+    assert_equal "postcard: torn", response.body
+    get "/postcard", params: { late: "1" }
+    assert_equal "overdue: a postcard", response.body
+  end
+
+  test "an alias may be of a concern's method" do
+    get "/postcard", params: { old: "1" }
+    assert_response :gone
+    assert_equal "faded", response.body
   end
 
   test "it is answered past a superclass that is no controller of app/" do

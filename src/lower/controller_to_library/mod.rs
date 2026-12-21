@@ -987,6 +987,16 @@ pub(crate) fn alias_methods(controller: &Controller) -> impl Iterator<Item = (Sy
     })
 }
 
+/// The method `name` is in the controller itself: an alias is followed to
+/// what `apply_alias_methods` copies for it.
+fn own_method<'a>(controller: &'a Controller, name: &Symbol) -> Option<&'a Action> {
+    let copied = alias_method_pairs(controller)
+        .into_iter()
+        .rev()
+        .fold(name.clone(), |name, (new_name, old_name)| if new_name == name { old_name } else { name });
+    [&copied, name].into_iter().find_map(|name| controller.actions().find(|a| &a.name == name))
+}
+
 fn apply_alias_methods(controller: &Controller, methods: &mut Vec<MethodDef>) {
     for (new_name, old_name) in alias_method_pairs(controller) {
         let Some(old) = methods.iter().find(|m| m.name == old_name).cloned() else {
@@ -1416,13 +1426,26 @@ fn build_methods(
     // Every own method counts, routed or not, and so do its parameter
     // defaults. A dynamic send whose name is not a literal
     // (`send(params[:step])`) may reach any of them, so it keeps every
-    // target.
+    // target. A `rescue_from`, here or above, calls the method it names and
+    // those its block does, and an alias needs the method it copies.
     let mut called_by_bodies: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     let mut sends_dynamically = false;
     for a in publics.iter().chain(helper_publics.iter()).chain(privs.iter()) {
         collect_self_send_names(&a.body, &mut called_by_bodies, &mut sends_dynamically);
         for default in a.formal_params().iter().filter_map(|p| p.default.as_ref()) {
             collect_self_send_names(default, &mut called_by_bodies, &mut sends_dynamically);
+        }
+    }
+    for c in ancestor_chain(controller, all_controllers).into_iter().chain([controller]) {
+        for item in &c.body {
+            if let ControllerBodyItem::Unknown { expr, .. } = item {
+                collect_rescue_from_names(expr, &mut called_by_bodies);
+            }
+        }
+    }
+    for (new_name, old_name) in alias_method_pairs(controller).into_iter().rev() {
+        if called_by_bodies.contains(&new_name) {
+            called_by_bodies.insert(old_name);
         }
     }
     let filter_target_names: crate::det::HashSet<&Symbol> = before_filters
@@ -2430,6 +2453,26 @@ fn collect_self_send_names(
         _ => {}
     }
     body.node.for_each_child(&mut |c| collect_self_send_names(c, out, dynamic));
+}
+
+/// The names a class-body `rescue_from` calls on the controller: the method
+/// `with:` gives it, and those its block does.
+fn collect_rescue_from_names(expr: &Expr, out: &mut crate::det::HashSet<Symbol>) {
+    let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
+        return expr.node.for_each_child(&mut |c| collect_rescue_from_names(c, out));
+    };
+    if method.as_str() != "rescue_from" {
+        return;
+    }
+    if let Some(ExprNode::Hash { entries, .. }) = args.last().map(|a| &*a.node) {
+        out.extend(entries.iter().filter_map(|(_, v)| match &*v.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+            _ => None,
+        }));
+    }
+    if let Some(block) = block {
+        collect_self_send_names(block, out, &mut false);
+    }
 }
 
 /// Return a copy of `action` with every applicable before_action
@@ -3625,9 +3668,20 @@ fn collect_rescue_handlers(
     let mut chain = ancestor_chain(controller, all_controllers);
     chain.push(controller);
     // The method a `with:` names is called on this controller: its own, or
-    // the nearest ancestor's, whichever class declares the handler.
-    let handler_arity = |name: &Symbol| -> Option<usize> {
-        chain.iter().rev().find_map(|c| c.actions().find(|a| &a.name == name)).map(|a| a.params.fields.len())
+    // the nearest ancestor's, whichever class declares the handler. One that
+    // leaves the exception optional is given it where it overrides one that
+    // requires it.
+    let takes_exception = |name: &Symbol| {
+        let mut methods = chain.iter().rev().filter_map(|c| own_method(c, name));
+        methods.next().is_some_and(|a| {
+            let optional = !a.opt_params.is_empty()
+                || a.rest_param.is_some()
+                || a.anonymous_formal == Some(crate::dialect::AnonymousFormal::Forwarding);
+            match a.params.fields.len() {
+                0 if optional => methods.any(|a| a.params.fields.len() == 1),
+                required => required == 1,
+            }
+        })
     };
     for &c in &chain {
         // A declaration under a class-body `if`/`unless Rails.env.<env>?` is registered or not as the class loads; the
@@ -3698,8 +3752,7 @@ fn collect_rescue_handlers(
             }
             let body = match (&with, block) {
                 (Some(name), _) => {
-                    let takes_exception = handler_arity(name) == Some(1);
-                    let args = if takes_exception {
+                    let args = if takes_exception(name) {
                         vec![Expr::new(
                             span,
                             ExprNode::Var { id: crate::ident::VarId(0), name: exc.clone() },
