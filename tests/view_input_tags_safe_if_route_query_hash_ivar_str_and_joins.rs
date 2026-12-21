@@ -57,6 +57,7 @@ end
             "config/routes.rb",
             r#"Rails.application.routes.draw do
   resources :workstreams, controller: :workstreams, param: :tag, only: %i[show]
+  resources :tags, only: %i[show]
   resources :settings_tags, only: %i[index] do
     member do
       patch :properties
@@ -73,6 +74,7 @@ end
   has_many :cards
   has_many :taggings
   has_many :tags, through: :taggings
+  has_many :active_tags, -> { where(name: "active") }, through: :taggings, source: :tag
   has_many :notes, as: :notable
 end
 "#,
@@ -119,6 +121,10 @@ end
 
   def live_badge(label)
     state_badge("online", label)
+  end
+
+  def echo(&block)
+    block.call
   end
 end
 "#,
@@ -174,6 +180,7 @@ end
   <%= file_field_tag :avatar, accept: "image/png" %>
   <div id="badge"><%= @live ? live_badge("Live") : state_badge("none", "Offline") %></div>
   <div id="opt-badge"><%= state_badge("ok", "Ready") if @live %></div>
+  <div id="echo-block"><%= echo { "<script>x</script>" } %></div>
   <%= link_to "Back", settings_tags_path(@back) %>
   <span id="bare-path"><%= settings_tags_path(@back) %></span>
   <span id="opt-seg"><%= top_path(@length) %></span>
@@ -198,6 +205,7 @@ end
 
   def load_show
     @tag = Tag.normalize(params[:tag])
+    @tags = Tag.order(:id).to_a
   end
 end
 "#,
@@ -207,6 +215,9 @@ end
             r#"<nav>
   <%= link_to "Cards", workstream_path(@tag) %>
   <%= link_to "Epics", workstream_path(@tag, aba: "epicos") %>
+  <% @tags.each do |tag| %>
+    <%= link_to tag.name, tag_path(tag) %>
+  <% end %>
 </nav>
 "#,
         )
@@ -228,6 +239,7 @@ raise "missing date input: #{body1}" unless body1.include?('<input type="date" n
 raise "missing file input: #{body1}" unless body1.include?('<input type="file" name="avatar" id="avatar" accept="image/png" />')
 raise "escaped badge leak: #{body1}" if body1.include?("&lt;span")
 raise "missing offline badge: #{body1}" unless body1.include?('<div id="badge"><span class="badge is-none"><span class="dot"></span><span>Offline</span></span></div>')
+raise "unproven app-helper block was not escaped: #{body1}" unless body1.include?('<div id="echo-block">&lt;script&gt;x&lt;/script&gt;</div>')
 raise "missing back link query: #{body1}" unless body1.include?('href="/settings_tags?q=rust"')
 raise "missing bare path query: #{body1}" unless body1.include?('<span id="bare-path">/settings_tags?q=rust</span>')
 raise "missing optional seg path: #{body1}" unless body1.include?('<span id="opt-seg">/top/7</span>')
@@ -243,7 +255,9 @@ res2[2].each { |c| body2 << c.to_s }
 raise "missing live badge: #{body2}" unless body2.include?('<div id="badge"><span class="badge is-online"><span class="dot"></span><span>Live</span></span></div>')
 raise "missing opt badge: #{body2}" unless body2.include?('<div id="opt-badge"><span class="badge is-ok"><span class="dot"></span><span>Ready</span></span></div>')
 
-# 4: @tag String ivar not projected to .id despite model Tag existing
+# 4: @tag String ivar not projected to .id despite model Tag existing,
+# while a block param `|tag|` shadowing `@tag` still projects its Tag record.
+t_row = Tag.create!(name: "active")
 res3 = Main.run_rack({
   "REQUEST_METHOD" => "GET", "PATH_INFO" => "/workstreams/RoundHouse", "QUERY_STRING" => "",
   "HTTP_HOST" => "127.0.0.1:3000", "rack.url_scheme" => "http", "rack.input" => StringIO.new("")
@@ -253,6 +267,7 @@ res3[2].each { |c| body3 << c.to_s }
 raise "workstream status=#{res3[0]} body=#{body3}" unless res3[0] == 200
 raise "missing workstream link: #{body3}" unless body3.include?('href="/workstreams/roundhouse"')
 raise "missing workstream epics link: #{body3}" unless body3.include?('href="/workstreams/roundhouse?aba=epicos"')
+raise "shadowed block param tag_path broken: #{body3}" unless body3.include?(%(href="/tags/#{t_row.id}"))
 
 # 5: dynamic rel.joins(:cards) / rel.left_joins(:cards)
 b1 = Board.create!(name: "With Card")
@@ -275,6 +290,12 @@ begin
   raise "unknown join did not raise"
 rescue RuntimeError => e
   raise "unexpected error: #{e.message}" unless e.message.include?("nonexistent")
+end
+begin
+  Board.all.joins(:active_tags)
+  raise "scoped through join did not raise"
+rescue RuntimeError => e
+  raise "unexpected scoped through error: #{e.message}" unless e.message.include?("active_tags")
 end
 
 puts "ALL OK"

@@ -1115,6 +1115,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         include_statements: Vec::new(),
         methods: vec![method],
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
@@ -7343,6 +7344,9 @@ impl ViewCtx {
             next.ivar_params.retain(|x| x != &n);
             next.held_ivars.retain(|held| held != &n);
             next.non_model_locals.retain(|x| x != &n);
+            if next.str_ivars.contains(&n) {
+                std::rc::Rc::make_mut(&mut next.str_ivars).remove(&n);
+            }
             if !next.locals.iter().any(|x| x == &n) {
                 next.locals.push(n);
             }

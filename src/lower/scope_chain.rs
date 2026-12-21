@@ -2251,29 +2251,69 @@ impl AssocRegistry {
     /// for dynamic `rel.joins(:assoc)` / `rel.left_joins(:assoc)` calls.
     pub(crate) fn export_join_tails(&self, models: &[Model]) -> HashMap<(ClassId, Symbol), String> {
         let mut has_one_poly: HashMap<(ClassId, Symbol), (String, String, String)> = HashMap::default();
+        let mut scoped_through: crate::det::HashSet<(ClassId, Symbol)> = crate::det::HashSet::default();
         for m in models {
             for a in m.associations() {
-                if let Association::HasOne { name, target, as_interface: Some(interface), .. } = a {
-                    let mut base = m;
-                    while let Some(parent) = base
-                        .parent
-                        .as_ref()
-                        .and_then(|p| models.iter().find(|x| &x.name == p))
-                        .filter(|p| p.table == base.table)
-                    {
-                        base = parent;
+                let key = (m.name.clone(), a.name().clone());
+                has_one_poly.remove(&key);
+                scoped_through.remove(&key);
+                match a {
+                    Association::HasOne { name, target, as_interface: Some(interface), .. } => {
+                        let mut base = m;
+                        while let Some(parent) = base
+                            .parent
+                            .as_ref()
+                            .and_then(|p| models.iter().find(|x| &x.name == p))
+                            .filter(|p| p.table == base.table)
+                        {
+                            base = parent;
+                        }
+                        let table = self.table_for(target);
+                        has_one_poly.insert(
+                            (m.name.clone(), name.clone()),
+                            (table, format!("{}_type", interface.as_str()), base.name.0.as_str().to_string()),
+                        );
                     }
-                    let table = self.table_for(target);
-                    has_one_poly.insert(
-                        (m.name.clone(), name.clone()),
-                        (table, format!("{}_type", interface.as_str()), base.name.0.as_str().to_string()),
-                    );
+                    Association::HasMany { through: Some(thr_name), scope, .. }
+                    | Association::HasOne { through: Some(thr_name), scope, .. } => {
+                        let thr_assoc = m.associations().filter(|t| t.name() == thr_name).last();
+                        let thr_has_scope = thr_assoc.is_some_and(|t| {
+                            matches!(
+                                t,
+                                Association::HasMany { scope: Some(_), .. }
+                                    | Association::HasOne { scope: Some(_), .. }
+                                    | Association::BelongsTo { scope: Some(_), .. }
+                            )
+                        });
+                        let src_has_scope = thr_assoc
+                            .and_then(|t| match t {
+                                Association::HasMany { target, .. }
+                                | Association::HasOne { target, .. }
+                                | Association::BelongsTo { target, .. } => {
+                                    models.iter().find(|tm| &tm.name == target)
+                                }
+                                _ => None,
+                            })
+                            .and_then(|tm| tm.through_source(a))
+                            .is_some_and(|src| {
+                                matches!(
+                                    src,
+                                    Association::BelongsTo { scope: Some(_), .. }
+                                        | Association::HasMany { scope: Some(_), .. }
+                                        | Association::HasOne { scope: Some(_), .. }
+                                )
+                            });
+                        if scope.is_some() || thr_has_scope || src_has_scope {
+                            scoped_through.insert(key);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         let mut out = HashMap::default();
         for (key, tail) in &self.join_tails {
-            if self.polymorphic_belongs_to.contains_key(key) {
+            if self.polymorphic_belongs_to.contains_key(key) || scoped_through.contains(key) {
                 continue;
             }
             let mut full = tail.clone();

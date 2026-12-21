@@ -1582,8 +1582,9 @@ fn every_runtime_method_body_concretely_typed() {
     // message to `super` as `InvalidAuthenticityToken`'s does (+1 in action_controller/parameter_missing.rb).
     // MEASURED 1251 with a multi-column `where` Hash kept as a predicate for each key, and another table's for each
     // of its columns (+5 in active_record/relation.rb: a mixed value, its key and column on their way into a Hash of
-    // their own).
-    // MEASURED 1252 on bare FormTagHelper `*_field_tag` helpers (+1 in action_view/view_helpers_ext.rb).
+    // their own). The ceiling is the measure.
+    // MEASURED 1252 with a mail's own view state (1251): `__processing` clears what a helper kept for the mail
+    // before it in `Thread.current`, whose slots have no type (+1 in action_mailer.rb).
     const CEILING: usize = 1252;
     assert!(
         total_gradual <= CEILING,
