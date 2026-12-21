@@ -5490,6 +5490,7 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
 
 fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
     let span = expr.span;
+    let reads_from = crate::lower::arel::from_source(expr).is_some();
     let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
     let ExprNode::Send { recv, mut method, mut args, mut block, parenthesized } = node else {
         unreachable!()
@@ -5551,8 +5552,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
         // takes the position takes the mark.
         let splat = a.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
         // `Comment.from(comments, :comments)` reads from the association's relation, not its loaded records.
-        let reads_from = i == 0 && method.as_str() == "from";
-        if reads_from || ctx.relation_params.is_some_and(|p| p.chains(&method, i)) {
+        if reads_from && i == 0 || ctx.relation_params.is_some_and(|p| p.chains(&method, i)) {
             relation_argument(a, ctx, locals);
         }
         rewrite(a, &arg_ctx, locals);

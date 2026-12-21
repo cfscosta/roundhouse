@@ -628,13 +628,13 @@ fn collect_relation_refined_names(
         .for_each_child(&mut |c| collect_relation_refined_names(c, scopes, out));
 }
 
-/// What `from` reads from: a relation, or an SQL String. An Integer is
-/// `Array#from`'s.
-fn from_source(expr: &Expr) -> Option<&Expr> {
+/// What a relation's `from` reads from: a relation, or an SQL String. A
+/// `from` of an Array or of a class of the app answers no relation.
+pub(crate) fn from_source(expr: &Expr) -> Option<&Expr> {
     match expr.node.as_ref() {
-        ExprNode::Send { method, args, block: None, .. } if method.as_str() == "from" => args
-            .first()
-            .filter(|a| a.ty != Some(Ty::Int) && !matches!(a.node.as_ref(), ExprNode::Lit { value: crate::expr::Literal::Int { .. } })),
+        ExprNode::Send { method, args, block: None, .. } if method.as_str() == "from" => {
+            args.first().filter(|_| expr.ty.as_ref().is_some_and(returns_relation))
+        }
         _ => None,
     }
 }

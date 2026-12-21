@@ -1,8 +1,8 @@
 //! Three relation calls: `order(:id)` beside a join names its own table
 //! (`id` is a column of both), `from` takes a relation and the name it
 //! goes by, which is what a column is written on (`recent` has no
-//! `comments.id`), and `owner.association.where.not(…)` stays a relation. The
-//! tests pass unchanged in the generated blog on Rails 8.1
+//! `comments.id`), and `owner.association.where.not(…)` stays a relation.
+//! The tests pass unchanged in the generated blog on Rails 8.1
 //! (`bin/rails test`).
 
 use super::emit_and_run;
@@ -52,7 +52,17 @@ end
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord\n",
-            "class Article < ApplicationRecord\n  def said_last = Comment.from(comments, :comments).order(id: :desc).pluck(:commenter)\n",
+            "class Article < ApplicationRecord\n  def said_last = Comment.from(comments, :comments).order(id: :desc).pluck(:commenter)\n  def digest = CommentDigest.from(comments).size\n",
+        )
+        .write(
+            "app/models/comment_digest.rb",
+            r##"class CommentDigest
+  attr_reader :size
+
+  def self.from(comments) = new(comments.size)
+  def initialize(size) = @size = size
+end
+"##,
         )
         .write(
             FILE,
@@ -91,6 +101,11 @@ class CommentListsTest < ActiveSupport::TestCase
 
   test "an association is read from as a relation" do
     assert_equal [ "bob", "ann" ], @one.said_last
+  end
+
+  test "a from of the app's own is handed the association itself" do
+    @one.comments.build(commenter: "cat", body: "A draft.")
+    assert_equal 3, @one.digest
   end
 
   test "a relation under another name has that name's columns alone" do
