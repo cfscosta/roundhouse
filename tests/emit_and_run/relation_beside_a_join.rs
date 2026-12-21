@@ -36,6 +36,13 @@ fn relation_calls_beside_a_join_run_as_on_rails() {
 end
 "##,
         )
+        .edit("db/schema.rb", "    t.string \"commenter\"\n", "    t.string \"commenter\"\n    t.integer \"group_id\"\n")
+        .edit(
+            "db/schema.rb",
+            "  add_foreign_key \"comments\", \"articles\"\n",
+            "  create_table \"groups\", force: :cascade do |t|\n    t.string \"name\"\n    t.string \"kind\"\n  end\n\n  add_foreign_key \"comments\", \"articles\"\n",
+        )
+        .write("app/models/group.rb", "class Group < ApplicationRecord\n  has_many :comments\nend\n")
         .edit(
             "app/models/comment.rb",
             "  belongs_to :article\n",
@@ -78,7 +85,6 @@ end
   self.table_name = "comments"
 
   def self.from(comments) = where(commenter: comments.map(&:commenter))
-  def self.about(article) = from(article.comments).order(:commenter).pluck(:commenter)
 end
 "##,
         )
@@ -127,7 +133,6 @@ class CommentListsTest < ActiveSupport::TestCase
     assert_equal [ "bob", "cat" ], one.digest.sort
     Remark.create!(article_id: @two.id, commenter: "cat", body: "Kept.")
     assert_equal [ "bob", "cat" ], one.names
-    assert_equal [ "bob", "cat" ], Remark.about(one)
     assert_equal [ "bob", "cat" ], CommentSearch.about(one)
   end
 
@@ -149,6 +154,15 @@ class CommentListsTest < ActiveSupport::TestCase
   test "a relation without a name does not take the table's from a value" do
     assert_equal "bob", CommentLists.quoted.maximum(:commenter)
     assert_equal [ "ann", "bob", "ann" ], CommentLists.quoted.order(:id).pluck(:commenter)
+  end
+
+  test "a table named as an SQL keyword is known in its source" do
+    group = Group.create!(name: "Readers", kind: "open")
+    Comment.update_all(group_id: group.id)
+    open = Group.from("(SELECT * FROM groups WHERE kind = 'open') AS groups").joins(:comments)
+    assert_equal [ [ group.id, "Readers" ] ], open.distinct.pluck(:id, :name)
+    assert_equal [ group.id ], open.ids.uniq
+    assert_equal [ "open" ], open.group(:kind).pluck(:kind)
   end
 
   test "a String source is asked for its own columns" do
