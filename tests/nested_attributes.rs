@@ -632,3 +632,22 @@ fn nested_attributes_over_sti_targets_on_spinel() {
     run.assert_passes();
     assert_eq!(run.stdout.trim(), include_str!("support/nested_attributes_sti/expected.txt").trim());
 }
+
+/// `class_name: :Comment` (a Symbol, which Rails' reflection reads with `to_s`) names the target as the String
+/// does; it used to be ignored, and the association named a `Remark` that does not exist.
+#[test]
+fn a_symbol_class_name_names_the_target() {
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "  has_many :comments, dependent: :destroy\n",
+            "  has_many :comments, dependent: :destroy\n  has_many :remarks, class_name: :Comment\n  accepts_nested_attributes_for :remarks\n",
+        )
+        .run_ruby(
+            r##"a = Article.create!(title: "t", body: "A body long enough to validate.", remarks_attributes: [{ commenter: "c", body: "x" }])
+p [Article.find(a.id).remarks.map(&:body), Comment.where(article_id: a.id).count]
+"##,
+        );
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), r#"[["x"], 1]"#);
+}
