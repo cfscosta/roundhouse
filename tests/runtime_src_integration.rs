@@ -324,10 +324,11 @@ fn count_gradual_recurse(e: &Expr, total: &mut usize) {
         N::Assign { value, .. } | N::OpAssign { value, .. } => count_gradual_recurse(value, total),
         N::Yield { args } => for a in args { count_gradual_recurse(a, total); },
         N::Raise { value } | N::Return { value } => count_gradual_recurse(value, total),
-        N::Super { args } => {
+        N::Super { args, block } => {
             if let Some(args) = args {
                 for a in args { count_gradual_recurse(a, total); }
             }
+            if let Some(b) = block { count_gradual_recurse(b, total); }
         }
         N::BeginRescue { body, rescues, else_branch, ensure, .. } => {
             count_gradual_recurse(body, total);
@@ -489,11 +490,14 @@ fn collect_untyped(e: &Expr, path: &str, out: &mut Vec<String>) {
         ExprNode::Return { value } => {
             collect_untyped(value, &format!("{path}/return.value"), out)
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, block } => {
             if let Some(args) = args {
                 for (i, a) in args.iter().enumerate() {
                     collect_untyped(a, &format!("{path}/super.arg[{i}]"), out);
                 }
+            }
+            if let Some(b) = block {
+                collect_untyped(b, &format!("{path}/super.block"), out);
             }
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
@@ -1566,7 +1570,17 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1231 on merging origin/main (71487ab0f).
     // MEASURED 1233 with ActionDispatch::Request#set_header ending in a value read (+2 in action_dispatch/request.rb: Seq + trailing untyped value).
     // MEASURED 1234 merging origin/main's sum_integer delegate (+1) with the above.
-    const CEILING: usize = 1234;
+    // MEASURED 1242 on merging origin/main (2a33b2c9a).
+    // MEASURED 1238 on `ActiveRecord::Result.inserting` (1234): the inlined `insert_all` hands each given row, an
+    // attribute Hash of mixed values, to its block and keeps what the block answers (+4 in active_record/connection.rb).
+    // The ceiling is the measure.
+    // MEASURED 1236 merging the two above.
+    // MEASURED 1245 after #2857: AttachedMany's select/reject/find/filter_map test or keep what their block answers,
+    // which Ruby reads by truthiness (+7 in active_storage.rb), and `stream_part_text` takes a stream part untyped
+    // because a strict target cannot stringify a part narrowed to String (+2 in action_view/view_helpers.rb).
+    // MEASURED 1246 with `ActionController::InvalidCrossOriginRequest` (1245): its `initialize(msg = …)` hands the
+    // message to `super` as `InvalidAuthenticityToken`'s does (+1 in action_controller/parameter_missing.rb).
+    const CEILING: usize = 1246;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

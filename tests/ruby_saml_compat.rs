@@ -133,6 +133,11 @@ end
 
 impl Drop for App {
     fn drop(&mut self) {
+        // ROUNDHOUSE_KEEP_EMITTED keeps the tree to debug a failing probe, as the emit_and_run harness does.
+        if std::env::var_os("ROUNDHOUSE_KEEP_EMITTED").is_some() {
+            eprintln!("kept {}", self.0.display());
+            return;
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -249,7 +254,8 @@ def sign_saml(
   transforms_xml: %Q(<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms>),
   digest_exclusive: true,
   extra_attrs_xml: "",
-  subject_confirmation_xml: nil
+  subject_confirmation_xml: nil,
+  authn_extra_attrs: ""
 )
   nb = (Time.now.utc - 60).strftime("%Y-%m-%dT%H:%M:%SZ")
   noa = not_on_or_after.utc.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -263,7 +269,7 @@ def sign_saml(
   else
     %Q(<saml:Conditions NotBefore="#{nb}" NotOnOrAfter="#{noa}"/>)
   end
-  authn_xml = include_authn_statement ? %Q(<saml:AuthnStatement AuthnInstant="#{nb}"/>) : ""
+  authn_xml = include_authn_statement ? %Q(<saml:AuthnStatement AuthnInstant="#{nb}"#{authn_extra_attrs}/>) : ""
   assertion_no_sig = %Q(<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="#{assertion_id}" IssueInstant="#{nb}" Version="2.0"#{assertion_extra_attrs}><saml:Issuer>https://idp.example.test</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">#{nameid}</saml:NameID>#{subject_confirmation_xml || %Q(<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData NotOnOrAfter="#{noa}" Recipient="https://sp.example.test/saml/acs"#{scd_irt_attr}/></saml:SubjectConfirmation>)}</saml:Subject>#{conditions_xml}#{authn_xml}<saml:AttributeStatement><saml:Attribute Name="first_name"><saml:AttributeValue>Alice</saml:AttributeValue></saml:Attribute>#{extra_attrs_xml}</saml:AttributeStatement></saml:Assertion>)
   envelope_no_sig = %Q(<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_1" Version="2.0" IssueInstant="#{nb}" Destination="https://sp.example.test/saml/acs"#{resp_irt_attr}#{response_extra_attrs}><saml:Issuer>https://idp.example.test</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>#{assertion_no_sig}</samlp:Response>)
   doc_for_digest = OneLogin::RubySaml::XmlParser.parse(envelope_no_sig)
@@ -453,6 +459,69 @@ big_xml = "<r>" + ("x" * (1_048_576 + 16)) + "</r>"
 r_big = OneLogin::RubySaml::Response.new(Base64.strict_encode64(big_xml), settings: SamlHelper.settings(cert_pem))
 raise "oversized XML accepted" if r_big.is_valid?
 raise "unexpected size error: #{r_big.errors}" unless r_big.errors.any? { |e| e.include?("maximum size") }
+
+# Only idp_cert_fingerprint set: the certificate the signature carries is trusted when its digest matches.
+cert_body = cert_pem.lines.reject { |l| l.start_with?("-----") }.join.delete("\n")
+keyed_xml = Base64.strict_decode64(good_b64).sub("</ds:SignatureValue>", "</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>#{cert_body}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>")
+fp_check = lambda do |fingerprint, algorithm = nil|
+  settings = SamlHelper.settings(nil)
+  settings.idp_cert_fingerprint = fingerprint
+  settings.idp_cert_fingerprint_algorithm = algorithm if algorithm
+  resp = OneLogin::RubySaml::Response.new(Base64.strict_encode64(keyed_xml), settings: settings, allowed_clock_drift: 30)
+  resp.is_valid? ? resp.nameid : "ERR:#{resp.errors.join(';')}"
+end
+sha1_fp = OpenSSL::Digest::SHA1.hexdigest(cert.to_der).upcase.scan(/../).join(":")
+raise "fingerprint-only rejected: #{fp_check.call(sha1_fp)}" unless fp_check.call(sha1_fp) == "alice@example.test"
+sha256_fp = OpenSSL::Digest::SHA256.hexdigest(cert.to_der)
+raise "sha256 fingerprint rejected" unless fp_check.call(sha256_fp, "http://www.w3.org/2001/04/xmlenc#sha256") == "alice@example.test"
+sha512_fp = OpenSSL::Digest::SHA512.hexdigest(cert.to_der)
+raise "sha512 fingerprint rejected" unless fp_check.call(sha512_fp, "http://www.w3.org/2001/04/xmlenc#sha512") == "alice@example.test"
+raise "wrong fingerprint accepted" unless fp_check.call("00" * 20).start_with?("ERR:")
+
+# An unmatched `&` scans at most an entity's length, and multibyte text keeps its byte offsets.
+raise "unescape zero-padded" unless OneLogin::RubySaml::XmlUtil.unescape("&#0000000000065;&#x000041;") == "AA"
+raise "unescape multibyte" unless OneLogin::RubySaml::XmlUtil.unescape("\u00e9&amp;\u00e9").b == "\u00e9&\u00e9".b
+# Exclusive C14N re-emits an inherited namespace per sibling; its output is bounded before the signature is checked.
+wide = %Q(<r xmlns:a="urn:x:#{"y" * 10_000}">) + "<a:x/>" * 1000 + "</r>"
+begin
+  OneLogin::RubySaml::C14n.canonicalize(OneLogin::RubySaml::XmlParser.parse(wide), exclusive: true)
+  raise "c14n output was not bounded"
+rescue OneLogin::RubySaml::ValidationError => e
+  raise "unexpected c14n error: #{e.message}" unless e.message.include?("Canonicalized XML exceeds maximum size")
+end
+
+# ruby-saml 1.18.1 parity (review threads left from #2797).
+u = OneLogin::RubySaml::XmlUtil
+raise "fraction dropped" unless u.parse_iso8601_utc("2026-02-28T12:00:00.500Z") - u.parse_iso8601_utc("2026-02-28T12:00:00Z") == 0.5
+raise "Feb 30 accepted" unless u.parse_iso8601_utc("2026-02-30T00:00:00Z").nil?
+["&#xzz;", "&#0;", "&#x110000;", "&#-1;", "&#x-41;"].each do |bad|
+  begin
+    u.unescape(bad)
+    raise "invalid reference #{bad} accepted"
+  rescue OneLogin::RubySaml::ValidationError
+  end
+end
+raise "attribute not normalized" unless OneLogin::RubySaml::XmlParser.parse(%Q(<r a="x\ty\r\nz&#xA;w"/>)).attr("a") == "x y z\nw"
+check = lambda do |b64, settings = SamlHelper.settings(cert_pem)|
+  resp = OneLogin::RubySaml::Response.new(b64, settings: settings, allowed_clock_drift: 30)
+  resp.is_valid? ? resp.nameid : "ERR:#{resp.errors.join(';')}"
+end
+noa_soon = sign_saml(key, cert_pem, nameid: "alice@example.test", not_on_or_after: Time.now + 300, audience: "https://sp.example.test/saml/metadata",
+                     authn_extra_attrs: %Q( SessionNotOnOrAfter="#{(Time.now.utc - 120).strftime("%Y-%m-%dT%H:%M:%SZ")}"))
+raise "past SessionNotOnOrAfter accepted" unless check.call(noa_soon).include?("SessionNotOnOrAfter")
+empty_dest = Base64.strict_encode64(Base64.strict_decode64(good_b64).sub(%Q(Destination="https://sp.example.test/saml/acs"), %Q(Destination="")))
+raise "empty Destination accepted" unless check.call(empty_dest).include?("empty Destination")
+hard = SamlHelper.settings(cert_pem)
+hard.soft = false
+begin
+  OneLogin::RubySaml::Response.new(empty_dest, settings: hard).is_valid?
+  raise "soft = false did not raise"
+rescue OneLogin::RubySaml::ValidationError => e
+  raise "unexpected soft = false error: #{e.message}" unless e.message.include?("empty Destination")
+end
+reused = OneLogin::RubySaml::Response.new(good_b64, settings: SamlHelper.settings(cert_pem), allowed_clock_drift: 30)
+raise "reused response invalid" unless reused.is_valid?
+raise "a second is_valid? lost the nameid" unless reused.is_valid? && reused.nameid == "alice@example.test"
 
 puts "RUBY_SAML_COMPAT_OK"
 "###;

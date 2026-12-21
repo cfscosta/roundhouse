@@ -63,16 +63,27 @@ module ActiveSupport
     # `travel_to` in a test moves what `70.days.ago` means. See the
     # TEST CLOCK block in active_support_time_parsing.rb.
     def ago(time = ActiveSupport.now)
-      (time || ActiveSupport.now) - @seconds
+      shift_time(time || ActiveSupport.now, -@seconds)
     end
     alias_method :until, :ago
     alias_method :before, :ago
 
     def from_now(time = ActiveSupport.now)
-      (time || ActiveSupport.now) + @seconds
+      shift_time(time || ActiveSupport.now, @seconds)
     end
     alias_method :since, :from_now
     alias_method :after, :from_now
+
+    def shift_time(ref, delta_seconds)
+      if defined?(DateTime) && ref.is_a?(DateTime)
+        ref + (delta_seconds.to_r / SECONDS_PER_DAY)
+      elsif defined?(Date) && ref.is_a?(Date)
+        ref.to_time + delta_seconds
+      else
+        ref + delta_seconds
+      end
+    end
+    private :shift_time
 
     def to_i = @seconds.to_i
     def to_f = @seconds.to_f

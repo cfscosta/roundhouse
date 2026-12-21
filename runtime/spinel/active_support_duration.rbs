@@ -28,8 +28,10 @@ module ActiveSupport
     def self.year: ((Integer | Float) n) -> Duration
     def ago: () -> Time
     def until: () -> Time
+    def before: () -> Time
     def from_now: () -> Time
     def since: () -> Time
+    def after: () -> Time
     def to_i: () -> Integer
     def to_f: () -> Float
     def zero?: () -> bool

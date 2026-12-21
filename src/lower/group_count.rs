@@ -61,6 +61,8 @@ pub fn grouped_count_parts(expr: &Expr) -> Option<GroupedCount<'_>> {
 /// Recognize a grouped column count (`rel.group(:col).count(:other_col)` or
 /// `rel.group(:col).distinct.count(:other_col)`). Separate from
 /// [`grouped_count_parts`] so Arel's zero-arg `group.count` fold stays untouched.
+/// Gated on a relation-shaped receiver so user-defined classes with
+/// `group(...).count(arg)` are left untouched.
 pub fn grouped_count_of_parts(expr: &Expr) -> Option<GroupedCount<'_>> {
     let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else {
         return None;
@@ -68,7 +70,22 @@ pub fn grouped_count_of_parts(expr: &Expr) -> Option<GroupedCount<'_>> {
     if !matches!(method.as_str(), "count" | "count_of" | "group_count_of") || args.len() != 1 {
         return None;
     }
+    if method.as_str() == "count" && !is_relation_receiver(recv) {
+        return None;
+    }
     group_in_relation_chain(recv)
+}
+
+fn is_relation_receiver(recv: &Expr) -> bool {
+    fn relation_shaped(ty: &Ty) -> bool {
+        match ty {
+            Ty::Relation { .. } => true,
+            Ty::Array { elem } => matches!(&**elem, Ty::Class { .. }),
+            Ty::Union { variants } => variants.iter().any(relation_shaped),
+            _ => false,
+        }
+    }
+    recv.ty.as_ref().is_some_and(relation_shaped)
 }
 
 /// Query methods that refine a grouped relation without changing that

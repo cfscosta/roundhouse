@@ -168,11 +168,14 @@ fn collect_untyped(e: &Expr, path: &str, out: &mut Vec<String>) {
         ExprNode::Return { value } => {
             collect_untyped(value, &format!("{path}/return.value"), out)
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, block } => {
             if let Some(args) = args {
                 for (i, a) in args.iter().enumerate() {
                     collect_untyped(a, &format!("{path}/super.arg[{i}]"), out);
                 }
+            }
+            if let Some(b) = block {
+                collect_untyped(b, &format!("{path}/super.block"), out);
             }
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
@@ -813,12 +816,15 @@ fn untyped_subexpressions_baseline() {
     // `values`, `texts` and `attr` as `enum_int` does (+9, in active_record/base.rb); base.rbs types them for the RBS-paired
     // gate.
     // MEASURED 1657 merging origin/main's sum_sql and sum_integer (+3) with the above.
-    // MEASURED 1666 on `group_count_of(column)` and appending `select(*specs)` (1657):
+    // MEASURED 1662 on `ActiveRecord::Result.inserting` (1657): the inlined `insert_all` hands each given row, an
+    // attribute Hash of mixed values, to its block and keeps the Hash the block answers (+5, in
+    // active_record/connection.rb).
+    // MEASURED 1671 on `group_count_of(column)` and appending `select(*specs)` (1662):
     // nothing in the spinel-blog fixture calls `group_count_of` (its unseeded `column`
     // parameter reads as untyped on this RBS-less probe) and switching internal projection
     // helpers to `reselect` leaves `select` / `append_select_specs!` unseeded (+9, all in
     // active_record/relation.rb); relation.rbs types them for the RBS-paired gate.
-    const CEILING: usize = 1666;
+    const CEILING: usize = 1671;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

@@ -539,7 +539,6 @@ fn emitted_ruby_insert_all_skips_expression_conflicts() {
 fn native_unlowered_insert_all_skips_expression_conflicts() {
     let call = "Member.insert_all([{age: 18, email: 'One@example.test'}, {age: 18, email: 'one@example.test'}])";
     expression_bulk_app(call).edit("app/models/member.rb", "  scope :adult, -> { where(age: 18) }\n", "")
-        .without_rbs("the catalog types insert_all as the Array its row-wise lowering answers, but this call is left to the runtime, which answers Rails' ActiveRecord::Result: the .rbs declares `run: () -> Array[untyped]`")
         .run_spinel_with_db("Member.import_members\nraise unless Member.count == 1").assert_passes();
 }
 

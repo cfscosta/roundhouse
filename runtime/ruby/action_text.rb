@@ -362,7 +362,26 @@ module ActionText
     end
 
     def content_type
-      self["content-type"]
+      v = self["content-type"]
+      return v unless v == ""
+      b = blob
+      b.nil? ? "" : b.content_type
+    end
+
+    def image?
+      content_type.start_with?("image/")
+    end
+
+    def audio?
+      content_type.start_with?("audio/")
+    end
+
+    def video?
+      content_type.start_with?("video/")
+    end
+
+    def text?
+      content_type.start_with?("text/")
     end
 
     # Rails: `node_attributes["caption"].presence` — nil when the node
@@ -474,6 +493,11 @@ module ActionText
       bind(owner, at, source_length, revision)
       @open_tag = open_tag
       @inner = inner
+      live_name = Content.tag_name_of(open_tag[1, open_tag.length - 2].to_s)
+      if !live_name.empty?
+        @name = live_name
+        @close_tag = "</" + live_name + ">" if @close_tag.length > 0
+      end
       @attributes = Content.parse_attributes(open_tag[1, open_tag.length - 2].to_s)
     end
 
@@ -485,6 +509,7 @@ module ActionText
     # attributes) and any matching close tag, writing through to an
     # owning fragment so sibling and descendant offsets stay aligned.
     def name=(new_name)
+      refresh_from_owner
       target = new_name.to_s
       old_close_length = @close_tag.length
       @name = target
@@ -745,7 +770,8 @@ module ActionText
       current_length = range[1]
       tag_finish = Fragment.tag_end(@html, current_at)
       open_length = tag_finish - current_at + 1
-      inner_length = current_length - open_length - close_length
+      live_close = Fragment.live_close_length(@html, current_at, current_length, open_length, close_length)
+      inner_length = current_length - open_length - live_close
       inner_at = current_at + open_length
       open_tag = @html[current_at, open_length].to_s
       delta = apply_edit(inner_at, inner_length, markup, false)
@@ -765,7 +791,8 @@ module ActionText
       current_length = range[1]
       tag_finish = Fragment.tag_end(@html, current_at)
       open_length = tag_finish - current_at + 1
-      inner = @html[current_at + open_length, current_length - open_length - close_length].to_s
+      live_close = Fragment.live_close_length(@html, current_at, current_length, open_length, close_length)
+      inner = @html[current_at + open_length, current_length - open_length - live_close].to_s
       open_tag = @html[current_at, open_length].to_s
       node.refresh(self, current_at, current_length, @changes.length, open_tag, inner)
       inner
@@ -784,10 +811,11 @@ module ActionText
       current_length = range[1]
       tag_finish = Fragment.tag_end(@html, current_at)
       old_open_length = tag_finish - current_at + 1
+      live_close = Fragment.live_close_length(@html, current_at, current_length, old_open_length, close_length)
       raw = @html[current_at + 1, old_open_length - 2].to_s
       open_tag = "<" + Fragment.set_attribute(raw, key, value) + ">"
       delta = apply_edit(current_at, old_open_length, open_tag, true)
-      inner_length = current_length - old_open_length - close_length
+      inner_length = current_length - old_open_length - live_close
       inner = @html[current_at + open_tag.length, inner_length].to_s
       node.refresh(self, current_at, current_length + delta, @changes.length, open_tag, inner)
     end
@@ -810,15 +838,34 @@ module ActionText
       open_delta = apply_edit(current_at, old_open_length, open_tag, true)
       current_length = current_length + open_delta
       close_tag = ""
-      if old_close_length > 0
-        close_at = current_at + current_length - old_close_length
+      live_close = Fragment.live_close_length(@html, current_at, current_length, open_tag.length, old_close_length)
+      if live_close > 0
+        close_at = current_at + current_length - live_close
         close_tag = "</" + new_name + ">"
-        close_delta = apply_edit(close_at, old_close_length, close_tag, true)
+        close_delta = apply_edit(close_at, live_close, close_tag, true)
         current_length = current_length + close_delta
       end
       inner_length = current_length - open_tag.length - close_tag.length
       inner = @html[current_at + open_tag.length, inner_length].to_s
       node.refresh(self, current_at, current_length, @changes.length, open_tag, inner)
+    end
+
+    def self.live_close_length(html, at, length, open_length, fallback_close_length)
+      return 0 if fallback_close_length <= 0
+      stop = at + length
+      min_start = at + open_length
+      if stop > min_start && html[stop - 1, 1] == ">"
+        pos = stop - 2
+        while pos >= min_start
+          ch = html[pos, 1].to_s
+          if ch == "<"
+            return stop - pos if html[pos, 2] == "</"
+            break
+          end
+          pos -= 1
+        end
+      end
+      fallback_close_length
     end
 
     # Keep source replacement and revision bookkeeping in one operation; all
@@ -2217,6 +2264,17 @@ module ActionText
     # safe-list sanitizer under Action Text's two allow-lists.
     def self.sanitize_action_text_content(html)
       sanitizer.sanitize(html, tags: allowed_tags, attributes: allowed_attributes)
+    end
+
+    # Rails' `ActionText::ContentHelper#sanitizer_allowed_tags` /
+    # `#sanitizer_allowed_attributes` instance methods (used when a class or
+    # scrubber does `Class.new { include ActionText::ContentHelper }.new`).
+    def sanitizer_allowed_tags
+      ActionText::ContentHelper.allowed_tags
+    end
+
+    def sanitizer_allowed_attributes
+      ActionText::ContentHelper.allowed_attributes
     end
   end
 
