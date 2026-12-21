@@ -17,7 +17,7 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/visit\", to: \"visits#show\"\n  get \"/stay\", to: \"stays#show\"\n  get \"/meal\", to: \"meals#show\"\n  get \"/nap\", to: \"naps#show\"\n  get \"/doze\", to: \"dozes#show\"\n  get \"/leaflet\", to: \"leaflets#show\"\n  get \"/poster\", to: \"posters#show\"\n  get \"/catalog\", to: \"catalogs#show\"\n  get \"/ticket\", to: \"tickets#show\"\n",
+            "  root \"articles#index\"\n  get \"/visit\", to: \"visits#show\"\n  get \"/stay\", to: \"stays#show\"\n  get \"/meal\", to: \"meals#show\"\n  get \"/nap\", to: \"naps#show\"\n  get \"/doze\", to: \"dozes#show\"\n  get \"/leaflet\", to: \"leaflets#show\"\n  get \"/poster\", to: \"posters#show\"\n  get \"/catalog\", to: \"catalogs#show\"\n  get \"/ticket\", to: \"tickets#show\"\n  get \"/sheet\", to: \"sheets#show\"\n",
         )
         .write(
             "app/controllers/guarded_controller.rb",
@@ -234,6 +234,11 @@ end
 end
 "#,
         )
+        .write(
+            "app/controllers/sheets_controller.rb",
+            "class SheetsController < ApplicationController\n  def show\n    fresh_when etag: \"v\", template: false\n    return\n  end\nend\n",
+        )
+        .write("app/views/sheets/show.html.erb", "<p id=\"sheet\">a sheet</p>\n")
         .write("app/views/catalogs/show.html.erb", "<p id=\"catalog\"><%= @line %></p>\n")
         .write(
             "app/controllers/tickets_controller.rb",
@@ -319,6 +324,15 @@ class VisitsControllerTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_select "p#poster", "asked"
     get "/poster", params: { short: "1" }, headers: { "If-None-Match" => response.headers["ETag"] }
+    assert_response :not_modified
+    assert_equal "", response.body
+  end
+
+  test "so does one that ends in a return" do
+    get "/sheet"
+    assert_response :success
+    assert_select "p#sheet", "a sheet"
+    get "/sheet", headers: { "If-None-Match" => response.headers["ETag"] }
     assert_response :not_modified
     assert_equal "", response.body
   end
