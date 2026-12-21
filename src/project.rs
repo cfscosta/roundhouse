@@ -17431,84 +17431,6 @@ fn carry_rails_root_joined_files(
         false
     }
 
-    fn yaml_contains_literal_credentials(content: &str) -> bool {
-        fn scrub_erb(input: &str) -> String {
-            let mut out = String::with_capacity(input.len());
-            let mut rest = input;
-            while let Some(start) = rest.find("<%") {
-                out.push_str(&rest[..start]);
-                let after = &rest[start + 2..];
-                if let Some(end) = after.find("%>") {
-                    out.push_str("\"__rh_erb__\"");
-                    rest = &after[end + 2..];
-                } else {
-                    out.push_str(rest);
-                    return out;
-                }
-            }
-            out.push_str(rest);
-            out
-        }
-
-        fn is_erb_sentinel(val: &serde_yaml_ng::Value) -> bool {
-            match val {
-                serde_yaml_ng::Value::Null => true,
-                serde_yaml_ng::Value::String(s) => s.trim().is_empty() || s.contains("__rh_erb__"),
-                _ => false,
-            }
-        }
-
-        fn inspect_value(val: &serde_yaml_ng::Value) -> bool {
-            match val {
-                serde_yaml_ng::Value::Mapping(map) => {
-                    for (k, v) in map {
-                        let key_str = match k {
-                            serde_yaml_ng::Value::String(s) => Some(s.trim().to_ascii_lowercase()),
-                            _ => None,
-                        };
-                        if let Some(key) = key_str {
-                            if matches!(
-                                key.as_str(),
-                                "password"
-                                    | "secret"
-                                    | "token"
-                                    | "api_key"
-                                    | "access_key"
-                                    | "secret_key_base"
-                                    | "private_key"
-                            ) && !is_erb_sentinel(v)
-                            {
-                                return true;
-                            }
-                            if key == "url"
-                                && let serde_yaml_ng::Value::String(s) = v
-                                && !s.contains("__rh_erb__")
-                                && s.contains("://")
-                                && s.contains('@')
-                            {
-                                return true;
-                            }
-                        }
-                        if inspect_value(v) {
-                            return true;
-                        }
-                    }
-                    false
-                }
-                serde_yaml_ng::Value::Sequence(seq) => seq.iter().any(inspect_value),
-                _ => false,
-            }
-        }
-
-        let scrubbed = scrub_erb(content);
-        match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&scrubbed) {
-            Ok(doc) => inspect_value(&doc),
-            // Fail closed on unparseable YAML (e.g., complex ERB control flow)
-            // so we never accidentally leak credentials in an uninspected config.
-            Err(_) => true,
-        }
-    }
-
     let canonical_fixture = match fs::canonicalize(fixture) {
         Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -17612,7 +17534,9 @@ fn carry_rails_root_joined_files(
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
             Err(e) => return Err(format!("read {}: {e}", cursor.display())),
         };
-        if (rel.ends_with(".yml") || rel.ends_with(".yaml"))
+        // Not by the extension's case: `config/database.YML` is the same file to Rails.
+        let lower_rel = rel.to_ascii_lowercase();
+        if (lower_rel.ends_with(".yml") || lower_rel.ends_with(".yaml"))
             && yaml_contains_literal_credentials(&content)
         {
             continue;
@@ -17621,6 +17545,125 @@ fn carry_rails_root_joined_files(
         files.push((rel, content));
     }
     Ok(())
+}
+
+/// Whether a YAML file holds a credential written out in it, so the carry pass leaves the file behind. An ERB tag stands
+/// in for a value only where it is the whole value: a literal password beside one (`url: postgres://u:pw@<%= host %>`)
+/// still counts. Fails closed on YAML it cannot parse.
+pub(crate) fn yaml_contains_literal_credentials(content: &str) -> bool {
+    const SENTINEL: &str = "__rh_erb__";
+    fn scrub_erb(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut rest = input;
+        while let Some(start) = rest.find("<%") {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            if let Some(end) = after.find("%>") {
+                out.push_str("\"__rh_erb__\"");
+                rest = &after[end + 2..];
+            } else {
+                out.push_str(rest);
+                return out;
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn is_erb_sentinel(val: &serde_yaml_ng::Value) -> bool {
+        match val {
+            serde_yaml_ng::Value::Null => true,
+            serde_yaml_ng::Value::String(s) => {
+                let t = s.trim().trim_matches('"');
+                t.is_empty() || t == SENTINEL
+            }
+            _ => false,
+        }
+    }
+
+    // The password in a URL's userinfo (`scheme://user:password@host`), unless an ERB tag is that whole password.
+    fn url_has_literal_password(s: &str) -> bool {
+        let Some((_, rest)) = s.split_once("://") else { return false };
+        let Some((userinfo, _)) = rest.split_once('@') else { return false };
+        let Some((_, password)) = userinfo.split_once(':') else { return false };
+        let password = password.trim().trim_matches('"');
+        !password.is_empty() && password != SENTINEL
+    }
+
+    fn inspect_value(val: &serde_yaml_ng::Value) -> bool {
+        match val {
+            serde_yaml_ng::Value::Mapping(map) => {
+                for (k, v) in map {
+                    let key_str = match k {
+                        serde_yaml_ng::Value::String(s) => Some(s.trim().to_ascii_lowercase()),
+                        _ => None,
+                    };
+                    if let Some(key) = key_str {
+                        if matches!(
+                            key.as_str(),
+                            "password" | "secret" | "token" | "api_key" | "access_key" | "secret_key_base" | "private_key"
+                        ) && !is_erb_sentinel(v)
+                        {
+                            return true;
+                        }
+                        if let serde_yaml_ng::Value::String(s) = v
+                            && url_has_literal_password(s)
+                        {
+                            return true;
+                        }
+                    }
+                    if inspect_value(v) {
+                        return true;
+                    }
+                }
+                false
+            }
+            serde_yaml_ng::Value::Sequence(seq) => seq.iter().any(inspect_value),
+            // A URL anywhere, not only under a String key: a sequence item or a value under a non-String key.
+            serde_yaml_ng::Value::String(s) => url_has_literal_password(s),
+            // Not passed over: a tag (`!config {password: ...}`) wraps the mapping it applies to.
+            serde_yaml_ng::Value::Tagged(tagged) => inspect_value(&tagged.value),
+            _ => false,
+        }
+    }
+
+    let scrubbed = scrub_erb(content);
+    match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&scrubbed) {
+        Ok(doc) => inspect_value(&doc),
+        Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod yaml_credential_tests {
+    use super::yaml_contains_literal_credentials as has;
+
+    #[test]
+    fn a_literal_password_is_a_credential() {
+        assert!(has("production:\n  password: hunter2\n"));
+        assert!(!has("production:\n  password: <%= ENV['DB_PASSWORD'] %>\n"));
+        assert!(!has("production:\n  password:\n"));
+    }
+
+    #[test]
+    fn a_literal_password_beside_an_erb_tag_still_counts() {
+        assert!(has("production:\n  url: postgres://user:hunter2@<%= ENV['HOST'] %>/app\n"));
+        assert!(has("production:\n  password: abc<%= 1 %>\n"));
+        assert!(!has("production:\n  url: postgres://user:<%= ENV['PW'] %>@localhost/app\n"));
+        assert!(!has("production:\n  url: <%= ENV['DATABASE_URL'] %>\n"));
+    }
+
+    #[test]
+    fn a_url_in_a_sequence_or_under_a_non_string_key_is_inspected() {
+        assert!(has("hosts:\n  - postgres://user:hunter2@db/app\n"));
+        assert!(has("1: postgres://user:hunter2@db/app\n"));
+        assert!(!has("hosts:\n  - postgres://db/app\n"));
+    }
+
+    #[test]
+    fn a_tagged_mapping_is_inspected() {
+        assert!(has("production: !config {password: hunter2}\n"));
+    }
 }
 
 /// Emit two-line `require_relative` shims for standalone scripts under `bin/` or

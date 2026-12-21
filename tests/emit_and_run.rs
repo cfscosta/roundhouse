@@ -900,6 +900,14 @@ mod constant_arithmetic_bounds;
 mod validates_symbol_or_conditions;
 #[path = "emit_and_run/private_helper_escape.rs"]
 mod private_helper_escape;
+#[path = "emit_and_run/has_many_delete_all.rs"]
+mod has_many_delete_all;
+#[path = "emit_and_run/has_many_build_through_local.rs"]
+mod has_many_build_through_local;
+#[path = "emit_and_run/has_many_create_unsaved_owner.rs"]
+mod has_many_create_unsaved_owner;
+#[path = "emit_and_run/form_object_name_targets.rs"]
+mod form_object_name_targets;
 #[path = "emit_and_run/stdlib_uri_make_regexp.rs"]
 mod stdlib_uri_make_regexp;
 #[path = "emit_and_run/kernel_uri.rs"]
@@ -23451,6 +23459,8 @@ mod pluck_enum_labels;
 mod pluck_sql_string;
 #[path = "emit_and_run/relation_rewhere.rs"]
 mod relation_rewhere;
+#[path = "emit_and_run/unscope_one_where_key.rs"]
+mod unscope_one_where_key;
 #[path = "emit_and_run/result_any_block.rs"]
 mod result_any_block;
 #[path = "emit_and_run/select_arel_attribute_array.rs"]

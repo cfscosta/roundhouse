@@ -824,11 +824,16 @@ fn untyped_subexpressions_baseline() {
     // active_record/relation.rb and connection.rb); the RBS types them for the RBS-paired gate.
     // MEASURED 1671 on `select` and `group` asking that source for its own columns (1667): each writes the unseeded
     // Symbol behind the table's name or behind none (+4, in active_record/relation.rb).
-    // MEASURED 1681 on what was sent, cast by the column it goes to (1671): the bulk writes' `_written_text_sql` reads its
+    // MEASURED 1681 on `merge!` carrying each condition's columns along (1671): it reads its unseeded `other` twice
+    // more, for its columns and whether they are all known, and the clause list and the columns through locals (+10,
+    // in active_record/relation.rb); relation.rbs types them for the RBS-paired gate.
+    // MEASURED 1687 on `merge!` asking whether a clause has any columns (1681): one without makes the relation one
+    // that `unscope(where:)` refuses (+6, there too).
+    // MEASURED 1697 on what was sent, cast by the column it goes to (1687): the bulk writes' `_written_text_sql` reads its
     // unseeded `column` and `text`, `where` asks `boolean_column?` with its unseeded `col`, and `column_predicate` hands
     // its value on to the model the condition is on (+10, in active_record/connection.rb and relation.rb);
     // connection.rbs and relation.rbs type them for the RBS-paired gate.
-    const CEILING: usize = 1681;
+    const CEILING: usize = 1697;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
