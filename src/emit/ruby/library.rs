@@ -5885,6 +5885,22 @@ enum HelperReturn {
 }
 
 /// A framework element for the stricter evidence: not `options_for_select`, which hands a String argument back as given.
+/// A String method on a String variable, or on such a call (`name.upcase.strip`), that a SafeBuffer would answer plain.
+/// Not every other method: ActiveSupport keeps a SafeBuffer safe through the rest (`[]`, `slice`, `prepend`, `+`, …),
+/// so only its `UNSAFE_STRING_METHODS` and `gsub` / `sub` count.
+fn plain_string_chain(e: &Expr) -> bool {
+    let ExprNode::Send { recv: Some(r), method, block: None, .. } = &*e.node else { return false };
+    matches!(e.ty, Some(crate::ty::Ty::Str))
+        && matches!(r.ty, Some(crate::ty::Ty::Str))
+        && matches!(
+            method.as_str(),
+            "capitalize" | "chomp" | "chop" | "delete" | "delete_prefix" | "delete_suffix" | "downcase" | "lstrip" | "next"
+                | "reverse" | "rstrip" | "scrub" | "squeeze" | "strip" | "succ" | "swapcase" | "tr" | "tr_s"
+                | "unicode_normalize" | "upcase" | "gsub" | "sub"
+        )
+        && (matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) || plain_string_chain(r))
+}
+
 fn is_strict_view_element(method: &str) -> bool {
     method != "options_for_select" && is_view_helper_element(method)
 }
@@ -6058,6 +6074,9 @@ fn plain_text_helpers(
             let is_plain = |e: &Expr| match &*e.node {
                 ExprNode::Lit { value: Literal::Str { .. } | Literal::Int { .. } | Literal::Float { .. } } => true,
                 ExprNode::StringInterp { .. } => true,
+                // A String method on a String variable (`name.upcase`): a SafeBuffer's answers it with a plain String too.
+                // Not the ones a SafeBuffer keeps safe through (`+`, `concat`, `<<`), nor `to_s` / `html_safe`.
+                ExprNode::Send { recv: Some(_), block: None, .. } => plain_string_chain(e),
                 ExprNode::Send { recv: None, method, .. } => methods.iter().any(|(md, other)| md == module && other.name == *method)
                     && read.get(&(module.clone(), method.as_str().to_string())) == Some(&HelperReturn::Plain),
                 _ => false,
@@ -6952,12 +6971,12 @@ fn rewrite_helper_calls(
         }
         // Rails' `distance_of_time_in_words` takes seconds as readily as
         // Times — the authentication generator's reset mailer passes
-        // `(0, @user.password_reset_token_expires_in)`. The runtime keeps
-        // the two apart (one parameter type each; a Time-or-Integer slot
-        // is poly on spinel), so a call whose first time is an Integer
-        // goes to the seconds entry when the second is an Integer too or
-        // has no type here (a mailer view's `user` parameter reaches emit
-        // untyped). A Time in that second slot does not slip through:
+        // `(0, @user.password_reset_token_expires_in)`. The runtime's Time
+        // entry takes either, in a slot that is poly on spinel; its seconds
+        // entry takes Integers alone. So a call whose first time is an
+        // Integer goes to the seconds entry when the second is an Integer
+        // too or has no type here (a mailer view's `user` parameter reaches
+        // emit untyped). A Time in that second slot does not slip through:
         // spinel refuses `Time - Integer` there, and CRuby raises on it.
         let is_int = |e: &Expr| matches!(e.ty, Some(crate::ty::Ty::Int));
         let int_or_open = |e: &Expr| {
