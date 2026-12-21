@@ -1072,6 +1072,7 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         include_statements: Vec::new(),
         methods,
         nullable_columns: nullable_column_names(table),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: {
             let mut constants = collect_model_constants(model);
