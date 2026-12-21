@@ -270,6 +270,33 @@ module ActiveRecord
       self[key]
     end
 
+    # Rails' `ActiveRecord::Transactions#transaction` instance delegate
+    # (`board.transaction { ... }` -> `Board.transaction { ... }`).
+    def transaction(isolation: nil, requires_new: nil, joinable: true, &block)
+      self.class.transaction(isolation: isolation, requires_new: requires_new, joinable: joinable, &block)
+    end
+
+    # Rails' `ActiveRecord::Inheritance::ClassMethods#polymorphic_name`: the
+    # base class name stored in polymorphic `*_type` columns.
+    def self.polymorphic_name
+      respond_to?(:base_class) ? base_class.name : name
+    end
+
+    # Rails / turbo-rails `Turbo::Broadcastable::ClassMethods#suppressing_turbo_broadcasts`:
+    # yields while suppressing model turbo broadcasts on the current thread.
+    def self.suppressing_turbo_broadcasts(&block)
+      return unless block_given?
+      prev = Thread.current[:__rh_suppressing_turbo_broadcasts]
+      Thread.current[:__rh_suppressing_turbo_broadcasts] = true
+      yield
+    ensure
+      Thread.current[:__rh_suppressing_turbo_broadcasts] = prev
+    end
+
+    def self.suppressing_turbo_broadcasts?
+      Thread.current[:__rh_suppressing_turbo_broadcasts] == true
+    end
+
     # Rails' `attribute_in_database`: parse temporal columns' stored timestamp
     # strings into zoned `Time` objects, matching `#slice` and column readers.
     def attribute_in_database(name)
@@ -280,11 +307,473 @@ module ActiveRecord
         val
       end
     end
+
+    # Rails' `ActiveModel::Naming#model_name`: instance delegator to the class's
+    # `model_name`, used by form helpers, polymorphic routes, and presenters.
+    def model_name
+      self.class.model_name
+    end
   end
 
-  # Distinguish post-COMMIT SQL notification failures from SQLite COMMIT
-  # failures: once COMMIT succeeds, run commit bookkeeping before raising any
-  # SQL subscriber exception.
+  # Support `update_columns` for columns added dynamically at runtime (e.g.
+  # via `connection.add_column` + `reset_column_information` in migration tests)
+  # that are not in the statically generated schema column list.
+  module UpdateColumnsDynamicFallback
+    def update_columns(attrs)
+      return super unless attrs.is_a?(Hash) && !attrs.empty?
+      static_cols = self.class.respond_to?(:schema_columns) ? self.class.schema_columns : nil
+      return super if static_cols.nil?
+
+      static_attrs = {}
+      dynamic_attrs = {}
+      live_cols = nil
+      attrs.each do |k, v|
+        sym = k.to_sym
+        if static_cols.include?(sym)
+          static_attrs[k] = v
+        elsif sym == :touch
+          live_cols ||= self.class.respond_to?(:column_names) ? self.class.column_names : []
+          if live_cols.include?("touch")
+            dynamic_attrs["touch"] = v
+          else
+            static_attrs[k] = v
+          end
+        else
+          dynamic_attrs[k.to_s] = v
+        end
+      end
+      return super if dynamic_attrs.empty?
+
+      raise ActiveRecord::ActiveRecordError, "cannot update a new record" if new_record?
+      _raise_readonly_record_error if respond_to?(:readonly?) && readonly?
+      live_cols ||= self.class.respond_to?(:column_names) ? self.class.column_names : []
+      dynamic_attrs.each_key do |col|
+        unless live_cols.include?(col)
+          raise ActiveRecord::StatementInvalid, "no such column: #{col}"
+        end
+      end
+
+      adapter = ActiveRecord.adapter
+      table_sql = self.class._table_sql
+      pk_col = adapter.quote_column_name(self.class.primary_key.to_s)
+      assignments = dynamic_attrs.map do |col, val|
+        qcol = adapter.quote_column_name(col)
+        qval = if val.nil?
+          "NULL"
+        elsif val == true
+          "1"
+        elsif val == false
+          "0"
+        elsif val.is_a?(Integer) || val.is_a?(Float)
+          val.to_s
+        elsif val.is_a?(Time)
+          Db.escape_string(ActiveSupport.format_db_time(val))
+        elsif defined?(Date) && val.is_a?(Date)
+          Db.escape_string(val.iso8601)
+        else
+          Db.escape_string(val.to_s)
+        end
+        "#{qcol} = #{qval}"
+      end
+      pk_val = id.is_a?(Integer) ? id.to_s : Db.escape_string(id.to_s)
+      sql = "UPDATE #{table_sql} SET #{assignments.join(", ")} WHERE #{pk_col} = #{pk_val}"
+      if static_attrs.empty?
+        Db.exec(sql)
+      else
+        self.class.transaction(requires_new: true) do
+          super(static_attrs)
+          Db.exec(sql)
+        end
+      end
+      true
+    end
+  end
+  Base.prepend(UpdateColumnsDynamicFallback)
+
+  # Rails' `ActiveRecord::ConnectionAdapters::DatabaseStatements#delete(sql)`:
+  # execute a DELETE statement and return the affected row count.
+  if const_defined?(:Connection)
+    class Connection
+      def delete(sql, _name = nil, _binds = [])
+        Db.exec(sql.to_s)
+        Db.changes
+      end unless method_defined?(:delete)
+    end
+  end
+end
+
+# Rails' `ActiveModel::Type` namespace (e.g. `ActiveModel::Type::Boolean.new.cast`),
+# mirroring `ActiveRecord::Type` on CRuby.
+module ActiveModel
+  module Type
+    class Value
+      def cast(value)
+        value
+      end
+    end unless const_defined?(:Value)
+
+    class Boolean < Value
+      FALSE_VALUES = [false, 0, "0", :"0", "f", :f, "F", :F, "false", :false, "FALSE", :FALSE, "off", :off, "OFF", :OFF].freeze
+
+      def cast(value)
+        return nil if value.nil? || value == ""
+        !FALSE_VALUES.include?(value)
+      end
+    end unless const_defined?(:Boolean)
+
+    class Integer < Value
+      def cast(value)
+        return nil if value.nil? || value == ""
+        value.to_i
+      end
+    end unless const_defined?(:Integer)
+
+    class Float < Value
+      def cast(value)
+        return nil if value.nil? || value == ""
+        value.to_f
+      end
+    end unless const_defined?(:Float)
+
+    class String < Value
+      def cast(value)
+        return nil if value.nil?
+        value.to_s
+      end
+    end unless const_defined?(:String)
+
+    def self.lookup(name, **_kwargs)
+      case name.to_sym
+      when :boolean then Boolean.new
+      when :integer then Integer.new
+      when :float then Float.new
+      when :string then String.new
+      else Value.new
+      end
+    end unless respond_to?(:lookup)
+  end
+
+  # Tag `sql.active_record` notifications with `"<Model> Load"` while a
+  # relation hydrates model rows, matching Rails' ActiveRecord::LogSubscriber.
+  if const_defined?(:Relation)
+    module RelationSqlLoadName
+      def load_records
+        prev = Thread.current[:__rh_sql_query_name]
+        Thread.current[:__rh_sql_query_name] = "#{@model.name} Load" if @model && @model.respond_to?(:name)
+        super
+      ensure
+        Thread.current[:__rh_sql_query_name] = prev
+      end
+    end
+    Relation.prepend(RelationSqlLoadName)
+  end
+end
+
+# Format `Time` binds in canonical UTC (`YYYY-MM-DD HH:MM:SS.ffffff`) and
+# `Date` binds as ISO-8601 when quoting SQL literals for SQLite/Arel, so
+# comparisons against stored UTC timestamp columns do not drift by local offset.
+if defined?(Arel::Nodes) && Arel::Nodes.respond_to?(:quote_scalar)
+  module ArelQuoteScalarTemporal
+    def quote_scalar(value)
+      if value.is_a?(Time)
+        return Db.escape_string(ActiveSupport.format_db_time(value))
+      elsif defined?(Date) && value.is_a?(Date)
+        return Db.escape_string(value.iso8601)
+      end
+      super
+    end
+  end
+  Arel::Nodes.singleton_class.prepend(ArelQuoteScalarTemporal)
+end
+
+# Honor `Thread.current[:__rh_sql_query_name]` in `sql.active_record` payloads
+# across every publish path (`Notifications.sql`, `sql_publish`, and request
+# timing hooks) without altering arity or duplicating timing logic.
+if defined?(ActiveSupport::Notifications)
+  module ActiveSupportNotificationsSqlName
+    def publish(name, started, finished, payload)
+      if name == "sql.active_record" && payload.is_a?(Hash) && (payload[:name].nil? || payload[:name] == "SQL")
+        query_name = Thread.current[:__rh_sql_query_name]
+        if query_name && query_name != "SQL"
+          payload = payload.merge(name: query_name)
+        end
+      end
+      super(name, started, finished, payload)
+    end
+  end
+  ActiveSupport::Notifications.singleton_class.prepend(ActiveSupportNotificationsSqlName)
+end
+
+# Preserve the receiver's explicit `TimeZone` (set by `in_time_zone` /
+# `TimeZone#local`) or fixed UTC offset across calendar arithmetic and
+# day/month/year boundary helpers, matching Rails' `TimeWithZone`. Loaded here
+# (after `active_support_ext.rb` and `active_support_calendar.rb`).
+if defined?(ActiveSupport)
+  module ActiveSupport
+    def self.local_time_in_zone(zone, y, mo, d, h, mi, s, nsec)
+      guess = Time.utc(y, mo, d, h, mi, s).to_i
+      epoch = guess - zone.offset_at(guess - zone.offset_at(guess))
+      if epoch + zone.offset_at(epoch) != guess
+        later = guess
+        tries = 0
+        while epoch + zone.offset_at(epoch) != later && tries < 24
+          later += 3600
+          epoch = later - zone.offset_at(later - zone.offset_at(later))
+          tries += 1
+        end
+      else
+        [3600, 1800].each do |step|
+          earlier = epoch - step
+          if earlier + zone.offset_at(earlier) == guess
+            epoch = earlier
+            break
+          end
+        end
+      end
+      present_in_zone(Time.at(epoch, nsec, :nsec), zone)
+    end
+
+    def self.present_in_zone(t, zone)
+      res = if ActiveSupport::JSON.utc_zone_name?(zone.name)
+        t.getutc
+      else
+        t.getlocal(zone.offset_at(t.to_i))
+      end
+      res.instance_variable_set(:@__rh_zone, zone) unless res.frozen?
+      res
+    end
+
+    def self.in_time_zone(t, zone)
+      resolved = if zone.nil?
+        current_zone
+      elsif zone.respond_to?(:offset_at)
+        zone
+      else
+        find_zone!(zone.respond_to?(:name) ? zone.name : zone.to_s)
+      end
+      if t.is_a?(Date) && !t.is_a?(Time)
+        return resolved ? local_time_in_zone(resolved, t.year, t.month, t.day, 0, 0, 0, 0) : Time.local(t.year, t.month, t.day, 0, 0, 0)
+      end
+      resolved.nil? ? t.getlocal : present_in_zone(t, resolved)
+    end
+
+    def self.time_in_zone_of(t, y, mo, d, h, mi, s, nsec)
+      zone = t.instance_variable_defined?(:@__rh_zone) ? t.instance_variable_get(:@__rh_zone) : nil
+      return local_time_in_zone(zone, y, mo, d, h, mi, s, nsec) unless zone.nil?
+      if t.utc?
+        return Time.at(Time.utc(y, mo, d, h, mi, s).to_i, nsec, :nsec).getutc
+      end
+      cz = current_zone
+      if !cz.nil? && cz.offset_at(t.to_i) == t.utc_offset
+        return local_time_in_zone(cz, y, mo, d, h, mi, s, nsec)
+      end
+      Time.at(Time.utc(y, mo, d, h, mi, s).to_i - t.utc_offset, nsec, :nsec).getlocal(t.utc_offset)
+    end
+
+    def self.days_since(t, n = 1)
+      d = Date.new(t.year, t.month, t.day) + n
+      time_in_zone_of(t, d.year, d.month, d.day, t.hour, t.min, t.sec, t.nsec)
+    end
+
+    def self.months_since(t, n = 1)
+      total = t.year * 12 + t.month - 1 + n
+      y = total / 12
+      m = total % 12 + 1
+      last = days_in_month(y, m)
+      time_in_zone_of(t, y, m, t.day > last ? last : t.day, t.hour, t.min, t.sec, t.nsec)
+    end
+
+    def self.beginning_of_minute(t)
+      time_in_zone_of(t, t.year, t.month, t.day, t.hour, t.min, 0, 0)
+    end
+
+    def self.end_of_minute(t)
+      time_in_zone_of(t, t.year, t.month, t.day, t.hour, t.min, 59, 999_999_999)
+    end
+
+    def self.beginning_of_hour(t)
+      time_in_zone_of(t, t.year, t.month, t.day, t.hour, 0, 0, 0)
+    end
+
+    def self.end_of_hour(t)
+      time_in_zone_of(t, t.year, t.month, t.day, t.hour, 59, 59, 999_999_999)
+    end
+
+    def self.beginning_of_day(t)
+      time_in_zone_of(t, t.year, t.month, t.day, 0, 0, 0, 0)
+    end
+
+    def self.end_of_day(t)
+      time_in_zone_of(t, t.year, t.month, t.day, 23, 59, 59, 999_999_999)
+    end
+
+    def self.noon(t)
+      time_in_zone_of(t, t.year, t.month, t.day, 12, 0, 0, 0)
+    end
+
+    def self.beginning_of_week(t, start = 1)
+      d = Date.new(t.year, t.month, t.day) - ((t.wday + 7 - start) % 7)
+      time_in_zone_of(t, d.year, d.month, d.day, 0, 0, 0, 0)
+    end
+
+    def self.end_of_week(t, start = 1)
+      end_of_day(days_since(beginning_of_week(t, start), 6))
+    end
+
+    def self.beginning_of_month(t)
+      time_in_zone_of(t, t.year, t.month, 1, 0, 0, 0, 0)
+    end
+
+    def self.end_of_month(t)
+      time_in_zone_of(t, t.year, t.month, days_in_month(t.year, t.month), 23, 59, 59, 999_999_999)
+    end
+
+    def self.beginning_of_year(t)
+      time_in_zone_of(t, t.year, 1, 1, 0, 0, 0, 0)
+    end
+
+    def self.end_of_year(t)
+      time_in_zone_of(t, t.year, 12, 31, 23, 59, 59, 999_999_999)
+    end
+
+    def self.change_time(time, year, month, day, hour, min, sec, usec, nsec)
+      new_year = year.nil? ? time.year : year
+      new_month = month.nil? ? time.month : month
+      new_day = day.nil? ? time.day : day
+      new_hour = hour.nil? ? time.hour : hour
+      new_min = min.nil? ? (hour.nil? ? time.min : 0) : min
+      new_sec = sec.nil? ? (hour.nil? && min.nil? ? time.sec : 0) : sec
+      raise ArgumentError, "Can't change both :nsec and :usec at the same time" unless nsec.nil? || usec.nil?
+      new_nsec = time.nsec
+      new_nsec = 0 unless hour.nil? && min.nil? && sec.nil?
+      new_nsec = usec * 1000 unless usec.nil?
+      new_nsec = nsec unless nsec.nil?
+      raise ArgumentError, "argument out of range" if new_nsec < 0 || new_nsec >= 1_000_000_000
+      time_in_zone_of(time, new_year, new_month, new_day, new_hour, new_min, new_sec, new_nsec)
+    end
+  end
+
+  if ActiveSupport.const_defined?(:TimeZone)
+    class ActiveSupport::TimeZone
+      def self.[](arg)
+        lookup(arg)
+      end unless respond_to?(:[])
+
+      def local(*args)
+        t = Time.utc(*args)
+        ActiveSupport.local_time_in_zone(@data, t.year, t.month, t.day, t.hour, t.min, t.sec, t.nsec)
+      end unless method_defined?(:local)
+
+      def at(*args)
+        ActiveSupport.present_in_zone(Time.at(*args), @data)
+      end unless method_defined?(:at)
+    end
+
+    module ActiveSupportTimeZoneLocalTag
+      def local(*args)
+        res = super
+        data = instance_variable_get(:@data)
+        res.instance_variable_set(:@__rh_zone, data) if res.is_a?(Time) && !res.frozen? && data
+        res
+      end
+    end
+    ActiveSupport::TimeZone.prepend(ActiveSupportTimeZoneLocalTag)
+  end
+end
+
+# Rails' `Date#in_time_zone(zone = Time.zone)`: midnight of this civil date
+# in the requested zone (or current zone when omitted; nil returns self).
+class Date
+  unless method_defined?(:in_time_zone)
+    def in_time_zone(zone = :__rh_current_zone)
+      return self if zone.nil?
+      zone_arg = zone == :__rh_current_zone ? nil : zone
+      ActiveSupport.in_time_zone(self, zone_arg)
+    end
+  end
+end
+
+# Pathname-compatible file/path helpers on `Rails::AppPath` (`Rails.root` /
+# `Rails.root.join(...)`) on CRuby.
+if defined?(Rails::AppPath)
+  require "pathname"
+  module Rails
+    class AppPath
+      def to_pathname
+        Pathname.new(@base)
+      end
+
+      def file?
+        File.file?(@base)
+      end
+
+      def directory?
+        File.directory?(@base)
+      end
+
+      def executable?
+        File.executable?(@base)
+      end
+
+      def readable?
+        File.readable?(@base)
+      end
+
+      def symlink?
+        File.symlink?(@base)
+      end
+
+      def size
+        File.size(@base)
+      end
+
+      def read(*args, **kwargs)
+        File.read(@base, *args, **kwargs)
+      end
+
+      def binread(*args)
+        File.binread(@base, *args)
+      end
+
+      def mtime
+        File.mtime(@base)
+      end
+
+      def extname
+        File.extname(@base)
+      end
+
+      def basename(*args)
+        Pathname.new(File.basename(@base, *args))
+      end
+
+      def dirname
+        AppPath.new(File.dirname(@base))
+      end
+
+      def cleanpath
+        AppPath.new(to_pathname.cleanpath.to_s)
+      end
+
+      def realpath
+        AppPath.new(File.realpath(@base))
+      end
+
+      def children(with_directory = true)
+        to_pathname.children(with_directory)
+      end
+
+      def relative_path_from(base_directory)
+        to_pathname.relative_path_from(Pathname.new(base_directory.to_s))
+      end
+    end
+  end
+end
+
+# Distinguish post-COMMIT SQL notification failures from SQLite COMMIT
+# failures: once COMMIT succeeds, run commit bookkeeping before raising any
+# SQL subscriber exception.
+module ActiveRecord
   module TransactionCommitNotification
     def transaction(*args, **kwargs, &block)
       already = Fiber[:rh_capture_commit_notify_error]
