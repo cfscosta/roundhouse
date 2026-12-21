@@ -71,6 +71,7 @@ end
     let board_rb = r#"class Board < ApplicationRecord
   belongs_to :parent_card, class_name: "Card", optional: true
   has_many :cards
+  has_many :kind_a_cards, -> { where(kind: "a") }, class_name: "Card"
   has_many :members, class_name: "BoardMember"
   has_one :loop
 
@@ -136,6 +137,30 @@ end
     Board.joins(:cards).where.associated(:cards).distinct.order(:id).map(&:name)
   end
 
+  def self.boards_joined_and_associated_cards_multiplicity
+    Board.joins(:cards).where.associated(:cards).order(:id).map(&:name)
+  end
+
+  def self.boards_left_joined_and_missing_cards
+    Board.left_joins(:cards).where.missing(:cards).order(:id).map(&:name)
+  end
+
+  def self.boards_joined_and_missing_cards
+    Board.joins(:cards).where.missing(:cards).order(:id).map(&:name)
+  end
+
+  def self.boards_joined_and_associated_kind_a_cards_multiplicity
+    Board.joins(:kind_a_cards).where.associated(:kind_a_cards).order(:id).map(&:name)
+  end
+
+  def self.boards_joined_cards_and_missing_kind_a_cards
+    Board.joins(:cards).where.missing(:kind_a_cards).order(:id).map(&:name)
+  end
+
+  def self.boards_joined_and_missing_kind_a_cards
+    Board.joins(:kind_a_cards).where.missing(:kind_a_cards).order(:id).map(&:name)
+  end
+
   def self.cards_with_computed_tag(rel)
     expr = "'computed'"
     rel.select("cards.*", "#{expr} AS computed_tag").order(:id).to_a
@@ -196,9 +221,21 @@ raise "associated loop: #{ProbeService.boards_with_loop.inspect}" unless ProbeSe
 leaf_cards = ProbeService.leaf_cards
 raise "missing subboard: #{leaf_cards.inspect}" unless leaf_cards == [c2.id, c3.id]
 
-# 2b. Existing join + where.associated on same association disambiguates table alias
+# 2b. Existing join + where.associated / where.missing reuses matching join without multiplying rows
 joined_assoc = ProbeService.boards_joined_and_associated_cards
 raise "joins + associated failed: #{joined_assoc.inspect}" unless joined_assoc == ["Alpha", "Beta"]
+joined_mult = ProbeService.boards_joined_and_associated_cards_multiplicity
+raise "joins + associated multiplied rows: #{joined_mult.inspect}" unless joined_mult == ["Alpha", "Alpha", "Beta"]
+left_missing = ProbeService.boards_left_joined_and_missing_cards
+raise "left_joins + missing failed: #{left_missing.inspect}" unless left_missing == ["Sub"]
+inner_missing = ProbeService.boards_joined_and_missing_cards
+raise "joins + missing failed: #{inner_missing.inspect}" unless inner_missing == []
+scoped_mult = ProbeService.boards_joined_and_associated_kind_a_cards_multiplicity
+raise "scoped joins + associated multiplied rows: #{scoped_mult.inspect}" unless scoped_mult == ["Alpha", "Alpha"]
+cross_scoped_missing = ProbeService.boards_joined_cards_and_missing_kind_a_cards
+raise "unscoped joins + scoped missing wrongly reused join: #{cross_scoped_missing.inspect}" unless cross_scoped_missing == ["Beta"]
+same_scoped_missing = ProbeService.boards_joined_and_missing_kind_a_cards
+raise "scoped joins + scoped missing failed: #{same_scoped_missing.inspect}" unless same_scoped_missing == []
 
 # 3. Chained model-returning method on ambiguous has_many :members
 found = ProbeService.find_member(sub, "alice@example.com")
