@@ -79,8 +79,11 @@ pub(crate) fn column_default(
     let column = table.columns.iter().find(|c| c.name == name)?;
     // A temporal column only where the caller formats the default (the model's own constructor,
     // `temporal_ok`): the STI subclass path stores it raw, where it would reach the column unformatted.
+    // JSON/JSONB columns store serialized text in the raw slot, so leave array/hash defaults unclaimed
+    // rather than writing unserialized Ruby collections directly.
     let temporal = matches!(column.col_type, crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time);
-    if (temporal && !temporal_ok) || enums.contains_key(&name) || ty.is_some_and(|ty| !markers::attribute_matches_column(ty.as_str(), column)) {
+    let json = matches!(column.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb);
+    if json || (temporal && !temporal_ok) || enums.contains_key(&name) || ty.is_some_and(|ty| !markers::attribute_matches_column(ty.as_str(), column)) {
         return None;
     }
     let default = column_default_option(options)??;
@@ -96,7 +99,97 @@ pub(crate) fn column_default(
     {
         return None;
     }
-    readable(&default, class_methods).then_some((name, default))
+    if !readable(&default, class_methods) {
+        return None;
+    }
+    let default = if literal_check.is_some() {
+        default
+    } else {
+        cast_nonliteral_default(default, column)
+    };
+    Some((name, default))
+}
+
+/// Cast a non-literal column default (constant or computed expression) to the
+/// column's runtime type so values like `DEFAULT_WIP = "12"` over an integer
+/// column arrive with the column's type rather than raw uncast values.
+fn cast_nonliteral_default(mut default: Expr, column: &crate::schema::Column) -> Expr {
+    use crate::expr::Literal;
+    use crate::schema::ColumnType;
+    use crate::ty::Ty;
+
+    let (base_ty, method): (Ty, Option<&str>) = match column.col_type {
+        ColumnType::Integer | ColumnType::BigInt => (Ty::Int, Some("to_i")),
+        ColumnType::Float => (Ty::Float, Some("to_f")),
+        ColumnType::String { .. } | ColumnType::Text | ColumnType::Uuid => (Ty::Str, Some("to_s")),
+        ColumnType::Boolean => (Ty::Bool, None),
+        _ => return default,
+    };
+    let target_ty = if column.nullable {
+        Ty::Union { variants: vec![base_ty.clone(), Ty::Nil].into() }
+    } else {
+        base_ty.clone()
+    };
+    let span = default.span;
+    let temp = Symbol::from(format!("__rh_attr_default_{}", column.name.as_str()));
+    default.ty = Some(Ty::Untyped);
+    let read = || Expr {
+        ty: Some(Ty::Untyped),
+        ..Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: temp.clone() })
+    };
+    let coerced = match method {
+        Some(m) => {
+            let cast_call = Expr {
+                ty: Some(base_ty),
+                ..Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(read()),
+                        method: Symbol::from(m),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                )
+            };
+            if column.nullable {
+                let is_nil = Expr {
+                    ty: Some(Ty::Bool),
+                    ..Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(read()),
+                            method: Symbol::from("nil?"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )
+                };
+                Expr {
+                    ty: Some(target_ty.clone()),
+                    ..Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond: is_nil,
+                            then_branch: Expr { ty: Some(Ty::Nil), ..Expr::new(span, ExprNode::Lit { value: Literal::Nil }) },
+                            else_branch: cast_call,
+                        },
+                    )
+                }
+            } else {
+                cast_call
+            }
+        }
+        None => Expr {
+            ty: Some(target_ty.clone()),
+            ..Expr::new(span, ExprNode::Cast { value: read(), target_ty: target_ty.clone() })
+        },
+    };
+    Expr {
+        ty: Some(target_ty),
+        ..Expr::new(span, ExprNode::Let { id: crate::ident::VarId(0), name: temp, value: default, body: coerced })
+    }
 }
 
 /// Extract the `default:` expression from an `attribute` options Hash for a

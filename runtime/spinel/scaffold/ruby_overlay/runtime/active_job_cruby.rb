@@ -213,9 +213,12 @@ module ActiveJob
       enqueued = Fiber[:rh_performing_enqueued_job]
       Fiber[:rh_performing_enqueued_job] = false
       retry_state = Fiber[:rh_job_retry_state]
-      if retry_state && @executions.nil?
-        @executions = retry_state[:executions]
-        @exception_executions = retry_state[:exception_executions]&.dup
+      if retry_state
+        Fiber[:rh_job_retry_state] = nil
+        if @executions.nil?
+          @executions = retry_state[:executions] unless retry_state[:executions].nil?
+          @exception_executions = retry_state[:exception_executions].dup if retry_state[:exception_executions].is_a?(Hash)
+        end
       end
       @arguments = kwargs.empty? ? args : (args + [kwargs])
       @executions = 1 if @executions.nil?
@@ -237,6 +240,26 @@ module ActiveJob
         Fiber[:rh_performing_enqueued_job] = enqueued
         @_rh_in_perform = false
       end
+    end
+  end
+
+  # Prepended onto `ActiveJob::Base.singleton_class` after `solid_queue_runner`
+  # loads so serialized retry counters (`executions`, `exception_executions`)
+  # flow from the claimed Solid Queue payload into the instantiated job.
+  module SolidQueueRetryState
+    def execute(job_data)
+      prev_retry = Fiber[:rh_job_retry_state]
+      if job_data.is_a?(Hash) && (job_data.key?("executions") || job_data.key?("exception_executions"))
+        execs = job_data["executions"]
+        exc_execs = job_data["exception_executions"]
+        Fiber[:rh_job_retry_state] = {
+          executions: execs.nil? ? nil : execs.to_i,
+          exception_executions: exc_execs.is_a?(Hash) ? exc_execs : nil
+        }
+      end
+      super
+    ensure
+      Fiber[:rh_job_retry_state] = prev_retry
     end
   end
 

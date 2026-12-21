@@ -224,6 +224,7 @@ module ActionView
     def self.path_to_javascript: (String source, ?skip_pipeline: bool) -> String
     def self.javascript_path: (String source, ?skip_pipeline: bool) -> String
 
+    def self.attr_escape: (String s) -> String
     def self.tag: (Symbol name, ?Hash[Symbol, untyped]? opts, ?bool open, ?bool escape) -> String
     def self.content_tag: (Symbol name, ?(String | Integer | nil) content, ?Hash[Symbol, untyped] opts) -> String
     def self.content_tag_html: (Symbol name, String html, ?Hash[Symbol, untyped] opts) -> String
@@ -290,7 +291,7 @@ module ActionView
     def self.color_field_value_attr: (String | Integer | Float | bool | nil option, String | Integer | Float | bool | nil value) -> String
     def self.validated_color: (String s) -> String
     def self.escape_javascript: (String? text) -> String
-    def self.time_select_html: (String name, String id, String value, String now, Integer hour, Integer minute, String attrs, String hidden_attrs) -> String
+    def self.time_select_html: (String name, String id, String value, String now, Integer hour, Integer minute, String attrs, String hidden_attrs, String separator) -> String
     def self.time_select_options: (String name, String id, Integer part, Integer selected, Integer count, String attrs) -> String
     def self.datetime_local_value_attr: (String | Integer | Float | bool | nil value) -> String
     def self.hex_digits?: (String s) -> bool
