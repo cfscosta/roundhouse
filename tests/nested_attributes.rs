@@ -708,3 +708,17 @@ fn nested_attributes_limit_on_spinel() {
     run.assert_passes();
     assert_eq!(run.stdout.trim(), include_str!("support/nested_attributes_limit/expected.txt").trim());
 }
+
+/// An instance variable in `limit:` is the class body's, which the generated instance method would read as the
+/// record's own (nil), so the declaration stays reported.
+#[test]
+fn a_limit_reading_an_instance_variable_stays_reported() {
+    let (_, errors) = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "  has_many :comments, dependent: :destroy\n",
+            "  @limits = [1, 2]\n  has_many :comments, dependent: :destroy\n  accepts_nested_attributes_for :comments, limit: @limits.size\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("accepts_nested_attributes_for")), "{errors:#?}");
+}
