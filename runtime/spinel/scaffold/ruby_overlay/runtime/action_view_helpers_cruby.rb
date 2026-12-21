@@ -130,6 +130,12 @@ module ActionView
       end
       out
     end
+
+    # Evaluate a lazy CRuby `render layout:` block (or pass a pre-rendered
+    # String / nil through) when a layout partial actually reaches `<%= yield %>`.
+    def self.render_yield(value)
+      value.is_a?(Proc) ? value.call.to_s : value.to_s
+    end
   end
 end
 
