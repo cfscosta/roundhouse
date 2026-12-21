@@ -242,9 +242,11 @@ module ActiveRecord
   # (`insert_all`, `upsert_all`) answers.
   class Result
     # `affected_rows` below zero: the rows' own count, as for a read.
-    def initialize(rows, affected_rows = -1)
+    # `columns`: what a statement named, which a result with no rows has too (`RETURNING id` answers `["id"]`).
+    def initialize(rows, affected_rows = -1, columns = nil)
       @rows = rows
       @affected_rows = affected_rows
+      @columns = columns
     end
 
     # Rails 8's count of the rows the statement wrote. A write that
@@ -254,8 +256,20 @@ module ActiveRecord
       @affected_rows < 0 ? @rows.length : @affected_rows
     end
 
+    # A bulk insert's answer, inlined: each given row's returned values (nil for a row it skipped), and `columns` named
+    # unless no row was given, as Rails answers `Result.empty` for an empty batch.
+    def self.inserting(given, columns)
+      returned = []
+      given.each do |attrs|
+        row = yield attrs
+        returned << row unless row.nil?
+      end
+      Result.new(returned, -1, given.empty? ? nil : columns)
+    end
+
     def columns
-      @rows.empty? ? [] : @rows[0].keys
+      return @rows[0].keys unless @rows.empty?
+      @columns.nil? ? [] : @columns
     end
 
     # Rails' shape: each row an Array of its values, in column order
@@ -723,9 +737,11 @@ module ActiveRecord
 
     def create_or_find_by(conditions, &block)
       created = build(conditions)
-      yield created if block_given?
       begin
-        model.transaction(requires_new: true) { created.save }
+        model.transaction(requires_new: true) do
+          yield created if block_given?
+          created.save
+        end
       rescue ActiveRecord::RecordNotUnique
         return find_by!(conditions)
       end
@@ -734,9 +750,11 @@ module ActiveRecord
 
     def create_or_find_by!(conditions, &block)
       created = build(conditions)
-      yield created if block_given?
       begin
-        model.transaction(requires_new: true) { created.save! }
+        model.transaction(requires_new: true) do
+          yield created if block_given?
+          created.save!
+        end
       rescue ActiveRecord::RecordNotUnique
         return find_by!(conditions)
       end
@@ -1772,7 +1790,8 @@ module ActiveRecord
       end
 
       sql = "INSERT INTO #{table_name} (#{(cols + stamps.map { |c| c.to_s }).join(", ")}) VALUES #{tuples.join(", ")}#{conflict}"
-      return Result.new(_returned_rows("#{sql} RETURNING #{returned}")) unless returned == ""
+      named = returning.is_a?(Array) ? returning.map { |c| c.to_s } : (returning.nil? ? [primary_key.to_s] : nil)
+      return Result.new(_returned_rows("#{sql} RETURNING #{returned}"), -1, named) unless returned == ""
       ActiveRecord.adapter.execute_ddl(sql)
       Result.new([], ActiveRecord.adapter.changes)
     end
@@ -1839,8 +1858,8 @@ module ActiveRecord
     def update_column(name, value)
       _raise_readonly_record_error if readonly?
       _enlist_direct_write
-      self[name] = value
       key = name.to_s
+      self[key.to_sym] = value
       @__write_only = [key]
       begin
         _adapter_update
@@ -1852,7 +1871,9 @@ module ActiveRecord
     end
 
     # `record.update_columns(a: 1, b: 2)` — several attributes at once,
-    # the same way: no validations, no callbacks, no timestamps.
+    # the same way: no validations, no callbacks, no timestamps unless
+    # Rails 8's `touch:` option is passed (`touch: true`, `touch: :col`,
+    # `touch: [:col, time: t]`, or `touch: { time: t }`).
     #
     # Only the named columns are written, and they stop being pending
     # changes, as in Rails; other unsaved changes stay pending.
@@ -1861,9 +1882,53 @@ module ActiveRecord
       _enlist_direct_write
       names = [""]
       names.pop
+      has_touch = false
+      touch_opt = nil
+      columns = self.class.schema_columns
       attributes.each do |name, value|
-        self[name] = value
-        names.push(name.to_s)
+        key = name.to_s
+        canonical = self.class._resolve_attribute_alias(key)
+        if key == "touch" && !columns.include?(canonical.to_sym)
+          has_touch = true
+          touch_opt = value
+          next
+        end
+        self[canonical.to_sym] = value
+        names.push(canonical)
+      end
+      if has_touch && touch_opt
+        touch_time = nil
+        extra_cols = [""]
+        extra_cols.pop
+        if touch_opt.is_a?(Hash)
+          touch_time = touch_opt.key?(:time) ? touch_opt[:time] : touch_opt["time"]
+        elsif touch_opt.is_a?(Array)
+          touch_opt.each do |item|
+            if item.is_a?(Hash)
+              touch_time = item.key?(:time) ? item[:time] : item["time"]
+            else
+              extra_cols.push(item.to_s)
+            end
+          end
+        elsif touch_opt != true
+          extra_cols.push(touch_opt.to_s)
+        end
+        now = touch_time.nil? ? ActiveSupport.db_now : touch_time
+        [:updated_at, :updated_on].each do |ts|
+          ts_name = ts.to_s
+          if columns.include?(ts) && !names.include?(ts_name)
+            self[ts] = now
+            names.push(ts_name)
+          end
+        end
+        extra_cols.each do |col|
+          canonical = self.class._resolve_attribute_alias(col)
+          col_sym = canonical.to_sym
+          if columns.include?(col_sym) && !names.include?(canonical)
+            self[col_sym] = now
+            names.push(canonical)
+          end
+        end
       end
       @__write_only = names
       begin

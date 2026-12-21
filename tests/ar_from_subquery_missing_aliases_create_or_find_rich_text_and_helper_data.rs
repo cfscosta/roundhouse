@@ -132,13 +132,31 @@ end
     Card.joins(:board).where.missing(:subboard).order(:id).map(&:id)
   end
 
+  def self.boards_joined_and_associated_cards
+    Board.joins(:cards).where.associated(:cards).distinct.order(:id).map(&:name)
+  end
+
   def self.cards_with_computed_tag(rel)
     expr = "'computed'"
     rel.select("cards.*", "#{expr} AS computed_tag").order(:id).to_a
   end
 
+  def self.cards_with_static_alias
+    Card.select("cards.*, 1 AS static_alias").order(:id).to_a
+  end
+
   def self.read_computed_tag(card)
     card.try(:computed_tag)
+  end
+
+  def self.read_static_alias(card)
+    card.try(:static_alias)
+  end
+
+  def self.try_missing_with_side_effect(card)
+    counter = 0
+    val = card.try(:no_such_alias, counter += 1)
+    [val, counter]
   end
 end
 "##;
@@ -178,19 +196,29 @@ raise "associated loop: #{ProbeService.boards_with_loop.inspect}" unless ProbeSe
 leaf_cards = ProbeService.leaf_cards
 raise "missing subboard: #{leaf_cards.inspect}" unless leaf_cards == [c2.id, c3.id]
 
+# 2b. Existing join + where.associated on same association disambiguates table alias
+joined_assoc = ProbeService.boards_joined_and_associated_cards
+raise "joins + associated failed: #{joined_assoc.inspect}" unless joined_assoc == ["Alpha", "Beta"]
+
 # 3. Chained model-returning method on ambiguous has_many :members
 found = ProbeService.find_member(sub, "alice@example.com")
 raise "expected BoardMember #{bm.id}, got #{found.inspect}" unless found && found.id == bm.id
 
-# 4. Dynamic selected aliases + try(:computed_tag)
+# 4. Dynamic & static selected aliases + try(:computed_tag / :static_alias) + reload invalidation + arg eval
 loaded = ProbeService.cards_with_computed_tag(Card.where(id: c1.id)).first
 raise "alias method: #{loaded.computed_tag.inspect}" unless loaded.computed_tag == "computed"
 raise "alias []: #{loaded[:computed_tag].inspect}" unless loaded[:computed_tag] == "computed"
 raise "has_attribute?" unless loaded.has_attribute?(:computed_tag)
 raise "try present: #{ProbeService.read_computed_tag(loaded).inspect}" unless ProbeService.read_computed_tag(loaded) == "computed"
+loaded.reload
+raise "reload must clear selected alias" if loaded.has_attribute?(:computed_tag) || loaded.respond_to?(:computed_tag)
 plain = Card.find(c1.id)
 raise "try absent: #{ProbeService.read_computed_tag(plain).inspect}" unless ProbeService.read_computed_tag(plain).nil?
 raise "respond_to? absent" if plain.respond_to?(:computed_tag)
+static_loaded = ProbeService.cards_with_static_alias.first
+raise "static alias present: #{ProbeService.read_static_alias(static_loaded).inspect}" unless ProbeService.read_static_alias(static_loaded) == 1
+raise "static alias absent on plain find: #{ProbeService.read_static_alias(plain).inspect}" unless ProbeService.read_static_alias(plain).nil?
+raise "try arg side effect: #{ProbeService.try_missing_with_side_effect(plain).inspect}" unless ProbeService.try_missing_with_side_effect(plain) == [nil, 1]
 
 # 5a. create_or_find_by! block
 v = BoardVisit.create_or_find_by!(board_id: b1.id, email: "alice@example.com") { |nv| nv.visited_at = "2026-12-19" }

@@ -49,6 +49,8 @@ pub struct ModelUniqueKeys {
     /// methods keep their own behavior instead of receiving this refusal.
     pub insert_all_refusal: Option<&'static str>,
     pub insert_all_bang_refusal: Option<&'static str>,
+    /// The primary key columns a bulk insert's `RETURNING` answers by default, when they are not `id` alone.
+    pub returning: Vec<String>,
 }
 
 /// A schema key's columns and normalized SQLite predicate. The existing
@@ -98,11 +100,17 @@ pub fn build_unique_keys(app: &crate::App) -> UniqueKeys {
         } else {
             table.primary_key_columns.clone()
         };
+        let primary_names: Vec<String> = primary.iter().map(|c| c.as_str().to_string()).collect();
         if !primary.is_empty() && !keys.iter().any(|k| k.columns == primary && k.predicate.is_none()) {
             keys.push(UniqueKey { columns: primary, predicate: None });
         }
-        if !keys.is_empty() || insert_all_refusal.is_some() || insert_all_bang_refusal.is_some() {
-            out.insert(m.name.clone(), ModelUniqueKeys { columns: keys, insert_all_refusal, insert_all_bang_refusal });
+        let returning: Vec<String> = match &m.primary_key {
+            Some(key) => vec![key.as_str().to_string()],
+            None => primary_names,
+        };
+        let returning = if returning.is_empty() || returning == ["id"] { Vec::new() } else { returning };
+        if !keys.is_empty() || insert_all_refusal.is_some() || insert_all_bang_refusal.is_some() || !returning.is_empty() {
+            out.insert(m.name.clone(), ModelUniqueKeys { columns: keys, insert_all_refusal, insert_all_bang_refusal, returning });
         }
     }
     out
@@ -1436,6 +1444,10 @@ pub struct AssocRegistry {
     /// `is_unseedable(None, _)` asks. Built with `has_many_by_name`,
     /// once every declaration is final.
     unseedable_names: crate::det::HashSet<Symbol>,
+    /// Subset of `unseedable_names` whose scope also affects `build`/`create`
+    /// (`!scope_is_build_neutral`): ordering scopes (`-> { order(...) }`) are
+    /// excluded here so `<assoc>.create!` / `.build` still lower cleanly.
+    build_unseedable_names: crate::det::HashSet<Symbol>,
     /// model -> its REAL table name, straight off the ingested `Model`.
     ///
     /// Not `pluralize_snake(class_name)`, which is a second copy of a
@@ -1474,6 +1486,11 @@ pub struct AssocRegistry {
     /// Declining leaves the pre-existing NoMethodError-on-Array, which is
     /// loud and locatable. Wrong rows are neither.
     has_many_unseedable: crate::det::HashSet<(ClassId, Symbol)>,
+    /// `(model, has_many name)` pairs whose scope is not neutral for
+    /// `build`/`create`/`create!` (`!scope_is_build_neutral`). Ordering-only
+    /// scopes (`-> { order(number: :desc) }`) are unseedable for queries,
+    /// yet neutral for constructing new associated rows.
+    has_many_build_unseedable: crate::det::HashSet<(ClassId, Symbol)>,
     /// `(model, has_many name)` -> the OWNER column the foreign key
     /// matches, for every has_many declaring `primary_key:` (absent
     /// means `id`). The seed's `where(fk => owner.<key>)` and the
@@ -1725,6 +1742,12 @@ impl AssocRegistry {
             None => self.unseedable_names.contains(assoc),
         }
     }
+    fn is_build_unseedable(&self, owner: Option<&ClassId>, assoc: &Symbol) -> bool {
+        match owner {
+            Some(m) => self.has_many_build_unseedable.contains(&(m.clone(), assoc.clone())),
+            None => self.build_unseedable_names.contains(assoc),
+        }
+    }
     /// The owner column `model.<assoc>`'s foreign key matches
     /// (`primary_key:`), `id` when undeclared.
     fn has_many_owner_key(&self, model: Option<&ClassId>, assoc: &Symbol) -> Symbol {
@@ -1850,6 +1873,9 @@ impl AssocRegistry {
             }
             None => match self.declaring_class_by_name(owner, assoc) {
                 Some(class) => vec![read(class)],
+                None if matches!(self.has_many_by_name.get(assoc), Some(None)) => {
+                    return AssocBuildTarget::Declined;
+                }
                 None => self
                     .assoc_builds
                     .iter()
@@ -1891,6 +1917,8 @@ impl AssocRegistry {
             unseedable_names: _,
             tables: _,
             has_many_unseedable,
+            has_many_build_unseedable,
+            build_unseedable_names: _,
             has_many_owner_key,
             assoc_extension,
             has_many_inverse,
@@ -1913,6 +1941,7 @@ impl AssocRegistry {
         method_return_models.remove(&key);
         has_many_fk.remove(&key);
         has_many_unseedable.remove(&key);
+        has_many_build_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
         has_many_held.remove(&key);
         through_built.remove(&key);
@@ -2091,6 +2120,32 @@ pub fn automatic_inverse(models: &[Model], owner: &Model, assoc: &Association) -
     }
 }
 
+/// Explicit `inverse_of: :name` on a `has_many` or `has_one` (including
+/// scoped associations and ones with an explicit `foreign_key:`): Rails
+/// seats the named `belongs_to` on `target` directly instead of running
+/// automatic-inverse inference.
+pub fn explicit_inverse(models: &[Model], owner: &Model, assoc: &Association) -> Option<Symbol> {
+    let (Association::HasMany { target, through: None, inverse_of: Some(inverse), .. }
+    | Association::HasOne { target, through: None, inverse_of: Some(inverse), .. }) = assoc
+    else {
+        return None;
+    };
+    let declared = models
+        .iter()
+        .find(|tm| &tm.name == target)?
+        .associations()
+        .filter(|ta| ta.name() == inverse)
+        .last()?;
+    match declared {
+        Association::BelongsTo { name: bt, target: bt_target, polymorphic: false, .. }
+            if bt_target == &owner.name =>
+        {
+            Some(bt.clone())
+        }
+        _ => None,
+    }
+}
+
 /// The `has_one` on the target that Rails finds as `owner`'s `belongs_to`
 /// automatic inverse: named after the declaring model (`Captain
 /// belongs_to :fleet` -> `Fleet has_one :captain`), on the same foreign
@@ -2171,7 +2226,104 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
             }
         }
     }
+    let helper_modules: crate::det::HashSet<&crate::ident::ClassId> =
+        app.helper_method_index.values().collect();
+    reg.mark_ambiguous_from_library_classes(&app.library_classes, Some(&helper_modules));
     reg
+}
+
+/// Extract member names from a `Data.define(:a, :b, ...)` or
+/// `Struct.new(:a, :b, ...)` factory call (with or without a block).
+fn factory_call_members(expr: &Expr) -> Vec<Symbol> {
+    let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node else {
+        return Vec::new();
+    };
+    let ExprNode::Const { path } = &*recv.node else {
+        return Vec::new();
+    };
+    let last = path.last().map(|s| s.as_str());
+    let is_factory = (last == Some("Data") && method.as_str() == "define")
+        || (last == Some("Struct") && method.as_str() == "new");
+    if !is_factory {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for arg in args {
+        match &*arg.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => out.push(value.clone()),
+            ExprNode::Lit { value: Literal::Str { value } }
+                if value.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase() || *b == b'_') =>
+            {
+                out.push(Symbol::from(value.as_str()));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+impl AssocRegistry {
+    /// Any non-helper `LibraryClass` (`Data.define`, `Struct`, PORO, concern)
+    /// that defines an instance method, struct/data member, or nested
+    /// `Data.define`/`Struct.new` constant with the same name as a `has_many`
+    /// association makes bare by-name lookup ambiguous on untyped receivers
+    /// (e.g. `TagCards::Stop#steps` vs `Team has_many :steps`).
+    pub(crate) fn mark_ambiguous_from_library_classes(
+        &mut self,
+        library_classes: &[crate::dialect::LibraryClass],
+        helper_modules: Option<&crate::det::HashSet<&crate::ident::ClassId>>,
+    ) {
+        let mut mark = |name: &Symbol| {
+            if self.has_many_by_name.contains_key(name) {
+                self.has_many_by_name.insert(name.clone(), None);
+            }
+        };
+        for lc in library_classes {
+            let is_helper = lc.is_module
+                && match helper_modules {
+                    Some(set) => set.contains(&lc.name),
+                    None => lc.name.0.as_str().ends_with("Helper"),
+                };
+            if is_helper
+                || lc.methods.iter().any(|m| m.name.as_str() == "ams_serializable_hash")
+                || matches!(
+                    lc.origin.as_ref(),
+                    Some(
+                        crate::dialect::LibraryClassOrigin::ActiveModelSerializer { .. }
+                            | crate::dialect::LibraryClassOrigin::RepresentableDecorator { .. }
+                            | crate::dialect::LibraryClassOrigin::ResourceParams { .. }
+                            | crate::dialect::LibraryClassOrigin::ResourceRow { .. }
+                    )
+                )
+            {
+                continue;
+            }
+            for m in &lc.methods {
+                if m.receiver == crate::dialect::MethodReceiver::Instance && !m.name_span.is_synthetic() {
+                    mark(&m.name);
+                }
+            }
+            if let Some((members, _)) = lc.data_define() {
+                for member in members {
+                    mark(member);
+                }
+            }
+            match lc.origin.as_ref() {
+                Some(crate::dialect::LibraryClassOrigin::StructConstant { members, .. })
+                | Some(crate::dialect::LibraryClassOrigin::StructSuperclass { members, .. }) => {
+                    for member in members {
+                        mark(member);
+                    }
+                }
+                _ => {}
+            }
+            for (_const_name, value) in &lc.constants {
+                for member in factory_call_members(value) {
+                    mark(&member);
+                }
+            }
+        }
+    }
 }
 
 pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
@@ -2274,6 +2426,12 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     if scope.as_ref().is_some_and(|s| !scope_is_row_preserving(s)) {
                         reg.has_many_unseedable.insert((m.name.clone(), name.clone()));
                     }
+                    if scope
+                        .as_ref()
+                        .is_some_and(|s| !scope_is_build_neutral(s, &Symbol::from("create")))
+                    {
+                        reg.has_many_build_unseedable.insert((m.name.clone(), name.clone()));
+                    }
                     if let Some(interface) = as_interface {
                         // Rails stores the base class: an STI subclass's rows name its table's root model
                         let mut base = m;
@@ -2324,7 +2482,7 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         ),
                     );
                 }
-                Association::HasOne { name, target, foreign_key, as_interface, .. } => {
+                Association::HasOne { name, target, foreign_key, as_interface, through: None, .. } => {
                     let owner_key = a.owner_key();
                     let t = reg.table_for(target);
                     reg.join_tails.insert(
@@ -2388,7 +2546,13 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     if super::assoc_primary_key::unsupported_reason(m, models, a).is_some() {
                         continue;
                     }
-                    let Some(Association::HasMany { target: thr_target, foreign_key: thr_fk, .. }) =
+                    let Some(Association::HasMany {
+                        target: thr_target,
+                        foreign_key: thr_fk,
+                        as_interface: thr_as_interface,
+                        scope: thr_scope,
+                        ..
+                    }) =
                         m.associations().find(|a| {
                             matches!(a, Association::HasMany { name, .. } if name == thr_name)
                         })
@@ -2418,17 +2582,62 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         .insert((m.name.clone(), name.clone()), Symbol::from(target_table.as_str()));
                     reg.assoc_target
                         .insert((m.name.clone(), name.clone()), target.clone());
+                    let thr_poly_sql = thr_as_interface
+                        .as_ref()
+                        .map(|interface| {
+                            let mut base = m;
+                            while let Some(parent) = base
+                                .parent
+                                .as_ref()
+                                .and_then(|p| models.iter().find(|x| &x.name == p))
+                                .filter(|p| p.table == base.table)
+                            {
+                                base = parent;
+                            }
+                            format!(" AND {thr_table}.{}_type = '{}'", interface.as_str(), base.name.0.as_str())
+                        })
+                        .unwrap_or_default();
                     let qa = format!("\"{}\"", name.as_str());
-                    reg.missing_joins.insert(
-                        (m.name.clone(), name.clone()),
-                        (
-                            format!(
-                                "LEFT OUTER JOIN {thr_table} ON {thr_table}.{thr_fk} = {own}.id \
-                                 LEFT OUTER JOIN {target_table} {qa} ON {qa}.{src_pk} = {thr_table}.{src_fk}"
+                    let thr_scope_sql = match thr_scope.as_ref() {
+                        None => Some(String::new()),
+                        Some(sc) => crate::lower::default_scope::join_scope_conditions(thr_model, Vec::new(), sc).and_then(|preds| {
+                            preds
+                                .iter()
+                                .map(|(col, lit)| {
+                                    crate::lower::default_scope::sql_predicate(&thr_table, col, lit)
+                                        .map(|p| format!(" AND {p}"))
+                                })
+                                .collect::<Option<String>>()
+                        }),
+                    };
+                    let own_scope_sql = match scope.as_ref() {
+                        None => Some(String::new()),
+                        Some(sc) => models
+                            .iter()
+                            .find(|tm| &tm.name == target)
+                            .and_then(|tm| crate::lower::default_scope::join_scope_conditions(tm, Vec::new(), sc))
+                            .and_then(|preds| {
+                                preds
+                                    .iter()
+                                    .map(|(col, lit)| {
+                                        crate::lower::default_scope::sql_predicate(&qa, col, lit)
+                                            .map(|p| format!(" AND {p}"))
+                                    })
+                                    .collect::<Option<String>>()
+                            }),
+                    };
+                    if let (Some(thr_sc), Some(own_sc)) = (thr_scope_sql, own_scope_sql) {
+                        reg.missing_joins.insert(
+                            (m.name.clone(), name.clone()),
+                            (
+                                format!(
+                                    "LEFT OUTER JOIN {thr_table} ON {thr_table}.{thr_fk} = {own}.id{thr_poly_sql}{thr_sc} \
+                                     LEFT OUTER JOIN {target_table} {qa} ON {qa}.{src_pk} = {thr_table}.{src_fk}{own_sc}"
+                                ),
+                                format!("{qa}.{src_pk}"),
                             ),
-                            format!("{qa}.{src_pk}"),
-                        ),
-                    );
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -2489,6 +2698,31 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
             reg.has_many_by_name.insert(name, None);
         }
     }
+    // A model's own non-association instance method (e.g. `Loop#steps` beside
+    // `Team has_many :steps`) or nested `Data.define`/`Struct.new` constant
+    // also makes bare by-name lookup ambiguous.
+    for m in models {
+        for method in m.methods() {
+            if method.receiver == crate::dialect::MethodReceiver::Instance
+                && !method.name_span.is_synthetic()
+                && reg.has_many_by_name.contains_key(&method.name)
+                && !reg.has_many_fk.contains_key(&(m.name.clone(), method.name.clone()))
+            {
+                reg.has_many_by_name.insert(method.name.clone(), None);
+            }
+        }
+        for item in &m.body {
+            if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item
+                && let ExprNode::Assign { target: crate::expr::LValue::Const { .. }, value } = &*expr.node
+            {
+                for member in factory_call_members(value) {
+                    if reg.has_many_by_name.contains_key(&member) {
+                        reg.has_many_by_name.insert(member, None);
+                    }
+                }
+            }
+        }
+    }
     let unseedable_names: crate::det::HashSet<Symbol> = reg
         .has_many_unseedable
         .iter()
@@ -2497,6 +2731,14 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
         .map(|(_, name)| name.clone())
         .collect();
     reg.unseedable_names = unseedable_names;
+    let build_unseedable_names: crate::det::HashSet<Symbol> = reg
+        .has_many_build_unseedable
+        .iter()
+        .chain(reg.has_many_owner_key.keys())
+        .chain(reg.has_many_poly.keys())
+        .map(|(_, name)| name.clone())
+        .collect();
+    reg.build_unseedable_names = build_unseedable_names;
     reg
 }
 
@@ -3051,8 +3293,8 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                             // Array's `load` is private (Kernel#load), so
                             // `post.comments.load` is a NoMethodError on the
                             // reader's Array too.
-                            | "load" | "load_async" | "from" | "extract_associated"
-                    ) && (args.is_empty() || !matches!(method.as_str(), "load" | "load_async")))
+                            | "load" | "load_async" | "reset" | "from" | "extract_associated"
+                    ) && (args.is_empty() || !matches!(method.as_str(), "load" | "load_async" | "reset")))
                 // `owner.items.all`: Array answers no `all` either.
                 || (method.as_str() == "all" && args.is_empty() && block.is_none())
                 // Nor a scope a gem defines as the class loads (aasm's per-state scope).
@@ -3097,6 +3339,12 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                             | "find_or_initialize_by"
                             | "create_or_find_by"
                             | "create_or_find_by!"
+                            // Array answers none of these either: `review_destinations.exists?`
+                            // inside a callback with no other scope chain was left on the
+                            // reader's Array and raised NoMethodError.
+                            | "exists?"
+                            | "pluck"
+                            | "ids"
                     )
             {
                 if let ExprNode::Send { method: aname, args: aargs, block: None, .. } = &*r.node {
@@ -4176,6 +4424,16 @@ fn assoc_owner_seed(
     owner: &Expr,
     span: crate::span::Span,
 ) -> Option<(ClassId, Symbol, Expr)> {
+    assoc_owner_seed_for(ctx, aname, owner, span, false)
+}
+
+fn assoc_owner_seed_for(
+    ctx: &Ctx,
+    aname: &Symbol,
+    owner: &Expr,
+    span: crate::span::Span,
+    for_constructor: bool,
+) -> Option<(ClassId, Symbol, Expr)> {
     // Resolution is `assoc_read_target`'s three rungs — the owner's
     // stamped type (which disambiguates an assoc name declared on
     // several models, and alone decides for a model), then the owner's
@@ -4187,7 +4445,13 @@ fn assoc_owner_seed(
     // ask about that exact declaration; the by-NAME rung has no owner
     // and is checked against every declarer.
     assoc_read_target(owner, aname, ctx.assocs)
-        .filter(|(owner_model, _, _)| !ctx.assocs.is_unseedable(owner_model.as_ref(), aname))
+        .filter(|(owner_model, _, _)| {
+            if for_constructor {
+                !ctx.assocs.is_build_unseedable(owner_model.as_ref(), aname)
+            } else {
+                !ctx.assocs.is_unseedable(owner_model.as_ref(), aname)
+            }
+        })
         .map(|(owner_model, target, fk)| {
             let owner_id = syn(
                 span,
@@ -4213,6 +4477,78 @@ fn var_expr(span: crate::span::Span, name: &Symbol) -> Expr {
 }
 
 /// `ActiveRecord::Relation.new(Model)`.
+/// `ActiveRecord::Result.new(rows.map { |__attrs| … }<.compact>)`: each row
+/// built and inserted through `_insert_row` (Rails' bulk insert runs
+/// neither validations nor callbacks, and timestamps fill as its
+/// `record_timestamps` default does), answering its `columns`. `skips`
+/// guards each row on the table's unique keys, a skipped row answering
+/// `nil` that `compact` drops, as `ON CONFLICT DO NOTHING` returns no row.
+thread_local! {
+    /// Set while a statement whose value nothing reads is rewritten: its `insert_all` stays the row loop.
+    static INSERT_ALL_DISCARDED: std::cell::Cell<Option<crate::span::Span>> = const { std::cell::Cell::new(None) };
+}
+
+/// `insert_all(rows)` as a statement whose value nothing reads, at the top of `e`.
+fn is_discarded_insert_all(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { method, args, block: None, .. } if method.as_str() == "insert_all" && args.len() == 1)
+}
+
+fn inserted_rows_result(span: crate::span::Span, m: &ClassId, rows: Expr, columns: &[String], skips: bool, discarded: bool, ctx: &Ctx<'_>) -> Expr {
+    let attrs = Symbol::from("__attrs");
+    let rec = Symbol::from("__rec");
+    let send = |recv: Expr, method: &str, args: Vec<Expr>, block: Option<Expr>, parenthesized: bool| {
+        syn(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block, parenthesized })
+    };
+    let build = send(const_expr(span, m), "new", vec![var_expr(span, &attrs)], None, true);
+    let bind = syn(
+        span,
+        ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: rec.clone() }, value: build },
+    );
+    let insert = send(var_expr(span, &rec), "_insert_row", vec![], None, true);
+    let row = syn(
+        span,
+        ExprNode::Hash {
+            entries: columns
+                .iter()
+                .map(|c| {
+                    (
+                        syn(span, ExprNode::Lit { value: Literal::Str { value: c.clone() } }),
+                        send(var_expr(span, &rec), c.as_str(), vec![], None, false),
+                    )
+                })
+                .collect(),
+            kwargs: false,
+        },
+    );
+    // Not the Result a discarded call would build: a statement's value is read by nothing, and the row loop needs no Result type on the strict targets.
+    let mut body = if discarded { syn(span, ExprNode::Seq { exprs: vec![bind, insert] }) } else { syn(span, ExprNode::Seq { exprs: vec![bind, insert, row] }) };
+    if skips {
+        body = guard_on_unique_keys(span, m, &attrs, body, ctx);
+    }
+    let block = syn(
+        span,
+        ExprNode::Lambda {
+            extra_params: Vec::new(),
+            rest_param: None,
+            params: vec![attrs],
+            block_param: None,
+            block_locals: vec![rec],
+            body,
+            block_style: BlockStyle::Brace,
+        },
+    );
+    if discarded {
+        return send(rows, "each", vec![], Some(block), false);
+    }
+    let result = syn(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("Result")] });
+    let named = syn(span, ExprNode::Array {
+        elements: columns.iter().map(|c| syn(span, ExprNode::Lit { value: Literal::Str { value: c.clone() } })).collect(),
+        style: Default::default(),
+    });
+    // Not `rows.map { … }.compact` handed to `Result.new`: the columns depend on whether any row was given, and `rows` is evaluated once.
+    send(result, "inserting", vec![rows, named], Some(block), true)
+}
+
 /// Wrap an inlined `insert_all` row-save in the conflict guard Rails'
 /// `ON CONFLICT DO NOTHING` stands for:
 ///
@@ -5220,8 +5556,15 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             let ExprNode::Seq { exprs } = node else { unreachable!() };
             let mut last = None;
             let mut out = Vec::with_capacity(exprs.len());
-            for mut e in exprs {
+            let count = exprs.len();
+            for (i, mut e) in exprs.into_iter().enumerate() {
+                // Not a flag any call may take: the statement's own span, so an `insert_all` nested in its arguments keeps its Result.
+                // Not cleared after: a block in an enclosing statement's arguments is a sequence too, and the enclosing mark must survive it.
+                let enclosing = INSERT_ALL_DISCARDED.with(|d| d.get());
+                let mark = (i + 1 < count && is_discarded_insert_all(&e)).then_some(e.span).or(enclosing);
+                INSERT_ALL_DISCARDED.with(|d| d.set(mark));
                 last = rewrite(&mut e, ctx, locals);
+                INSERT_ALL_DISCARDED.with(|d| d.set(enclosing));
                 out.push(e);
             }
             *expr.node = ExprNode::Seq { exprs: out };
@@ -5300,8 +5643,48 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
             let ExprNode::If { mut cond, mut then_branch, mut else_branch } = node else { unreachable!() };
             rewrite(&mut cond, ctx, locals);
-            let t = rewrite(&mut then_branch, ctx, locals);
-            let e = rewrite(&mut else_branch, ctx, locals);
+            let mut t = rewrite(&mut then_branch, ctx, locals);
+            let mut e = rewrite(&mut else_branch, ctx, locals);
+            // When one branch already returns a Relation of `model` and the other
+            // is a seedable `has_many` read of the same `model` (e.g.
+            // `source = board ? board.cards : Card.accessible_to(email)`), seed
+            // the association branch to a Relation too so chained queries on the
+            // result do not land on an Array.
+            let seed_matching_branch = |branch: &mut Expr, expected: &ClassId, locals: &mut Locals| -> Option<ClassId> {
+                let candidate = self_qualified_assoc_read(branch.clone(), ctx);
+                if seedable_assoc_read(ctx, &candidate, candidate.span).as_ref() != Some(expected) {
+                    return None;
+                }
+                let span = branch.span;
+                let ty = branch.ty.clone();
+                let mut wrapped = syn(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(candidate),
+                        method: Symbol::from("all"),
+                        args: vec![],
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                wrapped.ty = ty;
+                let seeded = rewrite(&mut wrapped, ctx, locals);
+                if seeded.as_ref() == Some(expected) {
+                    *branch = wrapped;
+                    seeded
+                } else {
+                    None
+                }
+            };
+            match (&t, &e) {
+                (None, Some(model)) => {
+                    t = seed_matching_branch(&mut then_branch, model, locals);
+                }
+                (Some(model), None) => {
+                    e = seed_matching_branch(&mut else_branch, model, locals);
+                }
+                _ => {}
+            }
             *expr.node = ExprNode::If { cond, then_branch, else_branch };
             match (t, e) {
                 (Some(a), Some(b)) if a == b => Some(a),
@@ -5608,161 +5991,34 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         return None;
                     }
                 }
-                if !source_bulk && method.as_str() == "insert_all" && args.len() == 1 && block.is_none() {
-                    let attrs = Symbol::from("__attrs");
-                    let build = syn(
-                        span,
-                        ExprNode::Send {
-                            recv: Some(const_expr(span, &m)),
-                            method: Symbol::from("new"),
-                            args: vec![var_expr(span, &attrs)],
-                            block: None,
-                            parenthesized: true,
-                        },
-                    );
-                    // `_insert_row`: Rails' bulk insert runs neither
-                    // validations nor callbacks (it is one INSERT), and
-                    // neither does this. Timestamps fill, as Rails'
-                    // `record_timestamps` default does.
-                    let save = syn(
-                        span,
-                        ExprNode::Send {
-                            recv: Some(build),
-                            method: Symbol::from("_insert_row"),
-                            args: vec![],
-                            block: None,
-                            parenthesized: true,
-                        },
-                    );
-                    let save = guard_on_unique_keys(span, &m, &attrs, save, ctx);
-                    let mut args = args;
-                    *expr = syn(
-                        span,
-                        ExprNode::Send {
-                            recv: Some(args.remove(0)),
-                            method: Symbol::from("each"),
-                            args: vec![],
-                            block: Some(syn(
-                                span,
-                                ExprNode::Lambda { extra_params: Vec::new(), rest_param: None,
-                                    params: vec![attrs],
-                                    block_param: None,
-                                    block_locals: Vec::new(),
-                                    body: save,
-                                    block_style: BlockStyle::Brace,
-                                },
-                            )),
-                            parenthesized: false,
-                        },
-                    );
-                    return None;
-                }
-                // `<Model>.insert_all!(rows, returning: %w[id])` — the
-                // raising twin: no conflict guard (a duplicate raises,
-                // as `insert_all!` does), and its value is Rails'
-                // `ActiveRecord::Result` of the RETURNING columns, one
-                // row per insert (the primary key when `returning:` is
-                // left out, SQLite's default). campfire's search test
-                // reads the new ids with `.rows.flatten`.
+                // `<Model>.insert_all(rows)` and its raising twin
+                // `insert_all!(rows, returning: %w[id])` answer Rails'
+                // `ActiveRecord::Result` of the RETURNING columns, one row
+                // per insert (the primary key when `returning:` is left
+                // out, SQLite's and PostgreSQL's default); a row
+                // `insert_all` skips on a conflict answers none.
                 //
                 //   ActiveRecord::Result.new(rows.map { |__attrs|
-                //     __rec = Message.new(__attrs)
-                //     __rec._insert_row
-                //     { "id" => __rec.id } })
+                //     (__rec = Message.new(__attrs)
+                //      __rec._insert_row
+                //      { "id" => __rec.id }) unless <conflict>
+                //   }.compact)
                 //
                 // Only a literal column list (Strings or Symbols) lowers;
                 // anything else declines.
-                if !source_bulk && method.as_str() == "insert_all!" && !args.is_empty() && args.len() <= 2 && block.is_none() {
-                    let returning = insert_all_bang_returning(args.get(1));
+                let bang = method.as_str() == "insert_all!";
+                let shaped = if bang { !args.is_empty() && args.len() <= 2 } else { method.as_str() == "insert_all" && args.len() == 1 };
+                if !source_bulk && shaped && block.is_none() {
+                    let primary = || ctx.unique_keys.get(&m).map(|k| k.returning.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| vec!["id".to_string()]);
+                    let returning = if bang {
+                        if args.len() == 1 { Some(primary()) } else { insert_all_bang_returning(args.get(1)) }
+                    } else {
+                        Some(primary())
+                    };
                     if let Some(columns) = returning {
-                        let attrs = Symbol::from("__attrs");
-                        let rec = Symbol::from("__rec");
-                        let build = syn(
-                            span,
-                            ExprNode::Send {
-                                recv: Some(const_expr(span, &m)),
-                                method: Symbol::from("new"),
-                                args: vec![var_expr(span, &attrs)],
-                                block: None,
-                                parenthesized: true,
-                            },
-                        );
-                        let bind = syn(
-                            span,
-                            ExprNode::Assign {
-                                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: rec.clone() },
-                                value: build,
-                            },
-                        );
-                        let insert = syn(
-                            span,
-                            ExprNode::Send {
-                                recv: Some(var_expr(span, &rec)),
-                                method: Symbol::from("_insert_row"),
-                                args: vec![],
-                                block: None,
-                                parenthesized: true,
-                            },
-                        );
-                        let row = syn(
-                            span,
-                            ExprNode::Hash {
-                                entries: columns
-                                    .iter()
-                                    .map(|c| {
-                                        (
-                                            syn(span, ExprNode::Lit { value: Literal::Str { value: c.clone() } }),
-                                            syn(
-                                                span,
-                                                ExprNode::Send {
-                                                    recv: Some(var_expr(span, &rec)),
-                                                    method: Symbol::from(c.as_str()),
-                                                    args: vec![],
-                                                    block: None,
-                                                    parenthesized: false,
-                                                },
-                                            ),
-                                        )
-                                    })
-                                    .collect(),
-                                kwargs: false,
-                            },
-                        );
                         let mut args = args;
-                        let rows = syn(
-                            span,
-                            ExprNode::Send {
-                                recv: Some(args.remove(0)),
-                                method: Symbol::from("map"),
-                                args: vec![],
-                                block: Some(syn(
-                                    span,
-                                    ExprNode::Lambda { extra_params: Vec::new(), rest_param: None,
-                                        params: vec![attrs],
-                                        block_param: None,
-                                        block_locals: Vec::new(),
-                                        body: syn(span, ExprNode::Seq { exprs: vec![bind, insert, row] }),
-                                        block_style: BlockStyle::Brace,
-                                    },
-                                )),
-                                parenthesized: false,
-                            },
-                        );
-                        *expr = syn(
-                            span,
-                            ExprNode::Send {
-                                recv: Some(syn(
-                                    span,
-                                    ExprNode::Const {
-                                        path: vec![Symbol::from("ActiveRecord"), Symbol::from("Result")],
-                                    },
-                                )),
-                                method: Symbol::from("new"),
-                                args: vec![rows],
-                                block: None,
-                                parenthesized: true,
-                            },
-                        );
+                        let discarded = !bang && INSERT_ALL_DISCARDED.with(|d| d.get()) == Some(span);
+                        *expr = inserted_rows_result(span, &m, args.remove(0), &columns, !bang, discarded, ctx);
                         return None;
                     }
                 }
@@ -5940,10 +6196,16 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     return None;
                 }
                 if aargs.is_empty() {
+                    let is_constructor = matches!(method.as_str(), "build" | "new" | "create" | "create!");
                     // (target, fk, owner-id expression)
                     let resolved: Option<(ClassId, Symbol, Expr)> = match &*ir.node {
                         ExprNode::SelfRef => ctx.instance_self.clone().and_then(|self_model| {
-                            if ctx.assocs.is_unseedable(Some(&self_model), aname) {
+                            let blocked = if is_constructor {
+                                ctx.assocs.is_build_unseedable(Some(&self_model), aname)
+                            } else {
+                                ctx.assocs.is_unseedable(Some(&self_model), aname)
+                            };
+                            if blocked {
                                 return None;
                             }
                             ctx.assocs.has_many_fk(&self_model, aname).cloned().map(
@@ -5960,10 +6222,10 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         // `Current.user.memberships` that every
                         // room-scoped controller opens with.
                         ExprNode::Ivar { .. } | ExprNode::Var { .. } => {
-                            assoc_owner_seed(ctx, aname, ir, span)
+                            assoc_owner_seed_for(ctx, aname, ir, span, is_constructor)
                         }
                         ExprNode::Send { .. } if owner_reads_once(ir) => {
-                            assoc_owner_seed(ctx, aname, ir, span)
+                            assoc_owner_seed_for(ctx, aname, ir, span, is_constructor)
                         }
                         // Any other owner EXPRESSION, for a constructor
                         // only: `Room.find(id).messages.create!(…)`.
@@ -5976,7 +6238,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         // instance of Array, found by once-campfire-rust's
                         // model scenario (scripts/campfire-db-differential).
                         _ if matches!(method.as_str(), "build" | "create" | "create!") => {
-                            assoc_owner_seed(ctx, aname, ir, span)
+                            assoc_owner_seed_for(ctx, aname, ir, span, true)
                         }
                         // The same for `<<` onto a has_many the owner holds,
                         // and for its `update(attrs)`: each keeps the owner as
@@ -6301,6 +6563,17 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 }
                                 return None;
                             }
+                        }
+                        if held && method.as_str() == "reset" && args.is_empty() && block.is_none() {
+                            *expr = put(
+                                span,
+                                Some(ir.clone()),
+                                Symbol::from(format!("__{aname}_reset")),
+                                vec![],
+                                None,
+                                false,
+                            );
+                            return None;
                         }
                         let is_scope = ctx.scope_of(&target, &method);
                         // `all` on the association is its relation, as
