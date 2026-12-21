@@ -4,10 +4,9 @@
 //! exception that the concern or the namespace around it defines. It was
 //! dropped, so the exception reached the client as a 500. The last handler
 //! registered goes first: `include A, B` registers B's ahead of A's, in a
-//! concern as well, and a
-//! subclass that includes the concern once more registers nothing. The
-//! tests pass unchanged in the generated blog on Rails 8.1
-//! (`bin/rails test`).
+//! concern as well, and a subclass that includes the concern once more
+//! registers nothing. The tests pass unchanged in the generated blog on
+//! Rails 8.1 (`bin/rails test`).
 
 use super::emit_and_run;
 
@@ -18,7 +17,7 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/stamp\", to: \"stamps#show\"\n  get \"/franked\", to: \"franked#show\"\n  get \"/ledger\", to: \"ledgers#show\"\n  get \"/parcel\", to: \"parcels#show\"\n",
+            "  root \"articles#index\"\n  get \"/stamp\", to: \"stamps#show\"\n  get \"/franked\", to: \"franked#show\"\n  get \"/ledger\", to: \"ledgers#show\"\n  get \"/parcel\", to: \"parcels#show\"\n  get \"/counter\", to: \"counters#show\"\n",
         )
         .write(
             "app/controllers/concerns/stamped.rb",
@@ -147,6 +146,16 @@ end
 end
 "#,
         )
+        .write("lib/counter_base.rb", "class CounterBase < StampsController\nend\n")
+        .write(
+            "app/controllers/counters_controller.rb",
+            r#"class CountersController < CounterBase
+  include Stamped
+
+  def show = raise(Stamped::Smudged, "a counter")
+end
+"#,
+        )
         .write(
             "app/controllers/stamps_controller.rb",
             r#"class StampsController < ApplicationController
@@ -228,6 +237,12 @@ class StampsControllerTest < ActionDispatch::IntegrationTest
     get "/franked", params: { torn: "1" }
     assert_response :bad_request
     assert_equal "franked: unreadable", response.body
+  end
+
+  test "it is answered past a superclass that is no controller of app/" do
+    get "/counter"
+    assert_response :conflict
+    assert_equal "smudged by a counter", response.body
   end
 end
 "#,

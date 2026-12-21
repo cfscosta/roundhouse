@@ -6964,6 +6964,22 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         (levels.into_iter().rev().flatten().collect::<Vec<_>>(), library)
     };
 
+    // The modules whose hooks the superclasses ran that a handler is looked
+    // for in: the controllers above, up to a class in lib/, which has none
+    // of its own here and hides the ones above it.
+    let hooked_above = |name: &crate::ident::ClassId| {
+        let mut seen: Vec<&crate::ident::ClassId> = Vec::new();
+        let mut found: crate::det::HashSet<crate::ident::ClassId> = crate::det::HashSet::default();
+        let mut parent = controller_parent.get(name);
+        while let Some((p, groups)) = parent.and_then(|p| Some((p, controller_groups.get(p)?))).filter(|(p, _)| !seen.contains(p)) {
+            seen.push(p);
+            let groups: Vec<_> = groups.iter().map(|(_, group)| group.clone()).collect();
+            found.extend(ancestry.of_statements(&groups, &crate::det::HashSet::default()));
+            parent = controller_parent.get(p);
+        }
+        found
+    };
+
     // controller -> (spliced method -> the module it came from). Built
     // alongside the splice and stored on the App: the copy is typed
     // against the includer's ivar environment, which is the wrong
@@ -7018,6 +7034,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         // what the superclass's chain has already.
         let (inherited_order, from_library) = inherited_of(&controller.name);
         let inherited: crate::det::HashSet<crate::ident::ClassId> = inherited_order.iter().cloned().collect();
+        let hooked_above = hooked_above(&controller.name);
         let (prepended, included): (Vec<_>, Vec<_>) = statements.iter().partition(|(at, _)| is_prepend(&controller.body[*at]));
         let groups = |of: Vec<&(usize, Vec<crate::ident::ClassId>)>| of.into_iter().map(|(_, group)| group.clone()).collect::<Vec<_>>();
         let (prepended, included) = (groups(prepended), groups(included));
@@ -7069,10 +7086,10 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     let crate::expr::ExprNode::Send { method, .. } = &*call.node else { continue };
                     let mut call = call.clone();
                     if method.as_str() == "rescue_from" {
-                        // A concern the superclass's chain has runs its
-                        // block there alone: registered here again, its
-                        // handler would go ahead of the superclass's own.
-                        if inherited.contains(module) && !from_library.contains(module) {
+                        // A concern a superclass has runs its block there
+                        // alone: registered here again, its handler would
+                        // go ahead of the superclass's own.
+                        if hooked_above.contains(module) {
                             continue;
                         }
                         spell_constants_in_full(&mut call, resolver);
