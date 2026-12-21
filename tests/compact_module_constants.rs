@@ -63,3 +63,23 @@ fn a_repeated_name_with_no_owning_scope_stays_rooted() {
     let out = emitted("module Y; end\nmodule Y::Y\n  def m\n    Y\n  end\nend\n");
     assert!(out.contains("::Y\n"), "{out}");
 }
+
+#[test]
+fn a_constant_another_opening_defines_keeps_its_binding() {
+    let out = emitted("module A\n  class B\n    B = 7\n  end\nend\nclass A::B\n  def value(x = B)\n    [x, B]\n  end\nend\n");
+    assert!(!out.contains("::B"), "{out}");
+}
+
+#[test]
+fn a_constant_of_the_singleton_class_does_not_keep_a_method_s_read() {
+    let out = emitted("module A::B\n  class << self\n    B = 7\n  end\n\n  def self.value(x = B)\n    [x, B]\n  end\nend\n");
+    assert_eq!(out.matches("::B").count(), 2, "{out}");
+}
+
+#[test]
+fn a_nested_path_to_a_value_constant_is_left_alone() {
+    let out = emitted(
+        "module A::B::C\n  NAMES = 1\nend\nclass A::B::D\n  def value\n    B::C::NAMES\n  end\nend\n",
+    );
+    assert!(!out.contains("::B::C::NAMES"), "{out}");
+}
