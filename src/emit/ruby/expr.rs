@@ -733,7 +733,9 @@ fn emit_node(n: &ExprNode) -> String {
             format!("(({}) => {})", emit_expr(value), emit_match_pattern(pattern))
         }
         ExprNode::Seq { exprs } => {
-            if let Some(coerced) = emit_coerced_rest_multi_write(exprs) {
+            if BODY_STATEMENTS.get()
+                && let Some(coerced) = emit_coerced_rest_multi_write(exprs)
+            {
                 return coerced;
             }
             let mut out = String::new();
