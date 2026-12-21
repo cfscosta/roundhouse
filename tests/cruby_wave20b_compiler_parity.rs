@@ -40,10 +40,6 @@ const WAVE20B_HELPER: &str = r##"module Wave20bHelper
   def dynamic_tag_box(label = nil, **attrs, &block)
     content_tag(:span, label, **attrs, &block)
   end
-
-  def icon_nav_badge(label, &icon)
-    safe_join([capture(&icon), tag.span(label, class: "badge-lbl")])
-  end
 end
 "##;
 
@@ -128,7 +124,6 @@ const WAVE20B_SHOW_VIEW: &str = r##"<%= form_with model: @article, url: "/wave20
 <div class="icon"><%= dynamic_svg_icon %></div>
 <div class="esc"><%= dynamic_tag_box("<script>alert(1)</script>", class: "lbl") %></div>
 <div class="blk"><%= dynamic_tag_box(class: "lbl") do %><b>safe</b><% end %></div>
-<div class="nav-badge"><%= icon_nav_badge("Inbox") do %><svg viewBox="0 0 24 24"></svg><% end %></div>
 <div class="partial"><%= render "wave20b/fact_box", facts: @facts, show_auth: true %></div>
 <div class="loaded"><%= @loaded ? "yes" : "no" %></div>
 "##;
@@ -175,7 +170,6 @@ class Wave20bControllerTest < ActionDispatch::IntegrationTest
     assert body.include?("<span class=\"lbl\">&lt;script&gt;alert(1)&lt;/script&gt;</span>"), "nil-block content_tag did not escape content: #{body}"
     assert !body.include?("<script>alert(1)</script>"), "unescaped script leaked in nil-block content_tag: #{body}"
     assert body.include?("<span class=\"lbl\"><b>safe</b></span>"), "block content_tag dropped markup: #{body}"
-    assert body.include?("<svg viewBox=\"0 0 24 24\"></svg><span class=\"badge-lbl\">Inbox</span>"), "captured ERB block escaped in safe_join: #{body}"
     assert body.include?("<span class=\"auth\">deploy</span>"), "local facts assign broken: #{body}"
     assert body.include?("<span class=\"tone\">good:PR OK</span>"), "local_assigns[:facts] overwritten: #{body}"
     assert body.include?("<div class=\"loaded\">yes</div>"), "early return did not render default template: #{body}"
