@@ -91,7 +91,7 @@ pub(crate) fn rewrite_arel_in_expr_with_ruby_values(
     // hand those refiners an Array — leave such statements on the
     // runtime Relation path.
     let mut refined = RefinedNames::default();
-    collect_relation_refined_names(expr, scopes, &mut refined);
+    collect_relation_refined_names(expr, registry, scopes, &mut refined);
     HOIST_TEMPORARIES.with(|c| c.set(0));
     let mut changed = rewrite_arel_inner(expr, schema, registry, assocs, &refined, ruby_read_values, scopes, visitor);
     // Both call sites hand us a METHOD BODY, and a body that is a
@@ -605,6 +605,7 @@ fn self_call_name(e: &Expr) -> Option<crate::ident::Symbol> {
 
 fn collect_relation_refined_names(
     expr: &Expr,
+    registry: &HashMap<ClassId, ClassInfo>,
     scopes: &crate::det::HashSet<crate::ident::Symbol>,
     out: &mut RefinedNames,
 ) {
@@ -621,22 +622,53 @@ fn collect_relation_refined_names(
         }
     }
     // `Song.from(inner, :shown)` writes `inner`'s SQL into its own.
-    if let Some(ExprNode::Ivar { name } | ExprNode::Var { name, .. }) = from_source(expr).map(|source| source.node.as_ref()) {
+    if let Some(ExprNode::Ivar { name } | ExprNode::Var { name, .. }) = typed_from_source(expr, registry).map(|source| source.node.as_ref()) {
         out.always.insert(name.clone());
     }
     expr.node
-        .for_each_child(&mut |c| collect_relation_refined_names(c, scopes, out));
+        .for_each_child(&mut |c| collect_relation_refined_names(c, registry, scopes, out));
 }
 
 /// What a relation's `from` reads from: a relation, or an SQL String. A
-/// `from` of an Array or of a class of the app answers no relation.
-pub(crate) fn from_source(expr: &Expr) -> Option<&Expr> {
-    match expr.node.as_ref() {
-        ExprNode::Send { method, args, block: None, .. } if method.as_str() == "from" => {
-            args.first().filter(|_| expr.ty.as_ref().is_some_and(returns_relation))
-        }
-        _ => None,
+/// `from` the app writes itself is no query, whatever it answers.
+/// `on_self` says so of one called on self.
+pub(crate) fn from_source<'a>(
+    expr: &'a Expr,
+    registry: &HashMap<ClassId, ClassInfo>,
+    on_self: impl FnOnce(&Symbol) -> bool,
+) -> Option<&'a Expr> {
+    let ExprNode::Send { recv, method, args, block: None, .. } = expr.node.as_ref() else { return None };
+    if method.as_str() != "from" || !expr.ty.as_ref().is_some_and(returns_relation) {
+        return None;
     }
+    let queries = match recv.as_ref().map(|r| (r.node.as_ref(), r.ty.as_ref().map(Ty::peel_nilable), r)) {
+        None | Some((ExprNode::SelfRef, ..)) => on_self(method),
+        Some((node, Some(Ty::Class { id, .. }), r)) => {
+            (matches!(node, ExprNode::Const { .. }) || r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0)
+                && queried_by(registry, id, method)
+        }
+        Some(_) => true,
+    };
+    args.first().filter(|_| queries)
+}
+
+/// Whether a class method of the name is the query of a model, not one the app writes.
+pub(crate) fn queried_by(registry: &HashMap<ClassId, ClassInfo>, id: &ClassId, method: &Symbol) -> bool {
+    ClassInfo::active_record_class(registry, id)
+        && !ClassInfo::source_class_method(registry, id, method)
+        && !registry.get(id).is_some_and(|c| c.source_class_methods.contains(method))
+}
+
+/// [`from_source`] where the class self stands for is not known: a query
+/// where no `from` of the app's own answers such a relation.
+fn typed_from_source<'a>(expr: &'a Expr, registry: &HashMap<ClassId, ClassInfo>) -> Option<&'a Expr> {
+    from_source(expr, registry, |method| {
+        let answers = |ty: &Ty| relation_ty(ty) == expr.ty.as_ref().and_then(relation_ty);
+        !registry.values().any(|c| {
+            c.source_class_methods.contains(method) && c.class_methods.get(method).is_some_and(answers)
+                || c.source_instance_methods.contains(method) && c.instance_methods.get(method).is_some_and(answers)
+        })
+    })
 }
 
 /// The ivars/locals a body later refines with a relation method, so
@@ -687,10 +719,14 @@ fn model_declares_scope(registry: &HashMap<ClassId, ClassInfo>, model: &ClassId,
 /// A relation-returning class method's type: a `Relation`, or a method
 /// answering one.
 pub(crate) fn returns_relation(ty: &Ty) -> bool {
+    relation_ty(ty).is_some()
+}
+
+fn relation_ty(ty: &Ty) -> Option<&Ty> {
     match ty {
-        Ty::Relation { .. } => true,
-        Ty::Fn(fn_ty) => returns_relation(&fn_ty.ret),
-        _ => false,
+        Ty::Relation { .. } => Some(ty),
+        Ty::Fn(fn_ty) => relation_ty(&fn_ty.ret),
+        _ => None,
     }
 }
 
@@ -758,7 +794,7 @@ fn rewrite_arel_inner(
                 || is_id_finder(method.as_str(), args)
                 || is_column_calculation(method.as_str(), args)
     );
-    if unlifted_relation_consumer || from_source(expr).is_some() {
+    if unlifted_relation_consumer || typed_from_source(expr, registry).is_some() {
         return normalized | rewrite_arel_spine_args(expr, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);
     }
     // Conditional expressions mixing a liftable query (`Card.all`) with an
@@ -928,7 +964,7 @@ fn rewrite_arel_spine_args(
     visitor: SqliteVisitor,
 ) -> bool {
     let mut changed = false;
-    let reads_from = from_source(expr).is_some();
+    let reads_from = typed_from_source(expr, registry).is_some();
     if let ExprNode::Send { recv, args, block, .. } = &mut *expr.node {
         if let Some(r) = recv {
             changed |= rewrite_arel_spine_args(r, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);

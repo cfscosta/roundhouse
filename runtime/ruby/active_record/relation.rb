@@ -1315,7 +1315,8 @@ module ActiveRecord
         # one the loaded rows carry: answer nil, so the query runs again.
         table = col[0, dot].to_s
         table = table[1, table.length - 2].to_s if table.length > 2 && table.start_with?("\"") && table.end_with?("\"")
-        return nil unless table == @table
+        # (its bare name: `@table` is quoted when that is a keyword)
+        return nil unless table == @model.table_name.to_s
         col = col[(dot + 1)..].to_s
       end
       col = col[1, col.length - 2].to_s if col.length > 2 && col.start_with?("\"") && col.end_with?("\"")
@@ -4363,7 +4364,7 @@ module ActiveRecord
     def from_names_table?
       return true if @from.nil?
       src = (@from_name || @from).to_s.downcase
-      table = @table.to_s.downcase
+      table = @model.table_name.to_s.downcase
       [table, "\"#{table}\""].each do |name|
         at = src.index(name)
         until at.nil?

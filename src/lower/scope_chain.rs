@@ -5490,7 +5490,12 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
 
 fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
     let span = expr.span;
-    let reads_from = crate::lower::arel::from_source(expr).is_some();
+    let classes = &ctx.assocs.finder_classes;
+    let reads_from = crate::lower::arel::from_source(expr, classes, |from| {
+        let model = ctx.scope_body.as_ref().map(|(model, _)| model).or(ctx.class_self.as_ref());
+        model.is_some_and(|model| crate::lower::arel::queried_by(classes, model, from))
+    })
+    .is_some();
     let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
     let ExprNode::Send { recv, mut method, mut args, mut block, parenthesized } = node else {
         unreachable!()

@@ -52,15 +52,33 @@ end
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord\n",
-            "class Article < ApplicationRecord\n  def said_last = Comment.from(comments, :comments).order(id: :desc).pluck(:commenter)\n  def digest = CommentDigest.from(comments).size\n",
+            "class Article < ApplicationRecord\n  def said_last = Comment.from(comments, :comments).order(id: :desc).pluck(:commenter)\n  def digest = CommentDigest.from(comments).names\n  def names = Remark.from(comments).order(:commenter).pluck(:commenter)\n",
         )
         .write(
             "app/models/comment_digest.rb",
             r##"class CommentDigest
-  attr_reader :size
+  attr_reader :names
 
-  def self.from(comments) = new(comments.size)
-  def initialize(size) = @size = size
+  def self.from(comments) = new(comments.map(&:commenter))
+  def initialize(names) = @names = names
+end
+"##,
+        )
+        .write(
+            "app/models/comment_search.rb",
+            r##"class CommentSearch
+  def self.from(comments) = Remark.where(commenter: comments.map(&:commenter))
+  def self.about(article) = from(article.comments).order(:commenter).pluck(:commenter)
+end
+"##,
+        )
+        .write(
+            "app/models/remark.rb",
+            r##"class Remark < ApplicationRecord
+  self.table_name = "comments"
+
+  def self.from(comments) = where(commenter: comments.map(&:commenter))
+  def self.about(article) = from(article.comments).order(:commenter).pluck(:commenter)
 end
 "##,
         )
@@ -103,9 +121,14 @@ class CommentListsTest < ActiveSupport::TestCase
     assert_equal [ "bob", "ann" ], @one.said_last
   end
 
-  test "a from of the app's own is handed the association itself" do
-    @one.comments.build(commenter: "cat", body: "A draft.")
-    assert_equal 3, @one.digest
+  test "a from of the app's own is handed the comments the article holds" do
+    one = Article.includes(:comments).where(id: @one.id).to_a.first
+    one.comments.each { |comment| comment.commenter = "cat" if comment.commenter == "ann" }
+    assert_equal [ "bob", "cat" ], one.digest.sort
+    Remark.create!(article_id: @two.id, commenter: "cat", body: "Kept.")
+    assert_equal [ "bob", "cat" ], one.names
+    assert_equal [ "bob", "cat" ], Remark.about(one)
+    assert_equal [ "bob", "cat" ], CommentSearch.about(one)
   end
 
   test "a relation under another name has that name's columns alone" do
