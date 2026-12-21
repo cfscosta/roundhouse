@@ -37,7 +37,8 @@ module ActiveRecord
     @rows: Array[Hash[String, untyped]]
     @affected_rows: Integer
 
-    def initialize: (Array[Hash[String, untyped]] rows, ?Integer affected_rows) -> void
+    def initialize: (Array[Hash[String, untyped]] rows, ?Integer affected_rows, ?Array[String]? columns) -> void
+    def self.inserting: (Array[Hash[Symbol | String, untyped]] given, Array[String] columns) { (Hash[Symbol | String, untyped]) -> Hash[String, untyped]? } -> ActiveRecord::Result
     def affected_rows: () -> Integer
     def columns: () -> Array[String]
     def rows: () -> Array[Array[untyped]]
@@ -358,7 +359,8 @@ module ActiveRecord
     def clear_attribute_change: (String name) -> nil
     def clear_attribute_changes: (Array[String | Symbol] names) -> nil
     def restore_attribute!: (String name) -> nil
-    def restore_attributes: (?Array[String | Symbol]? attributes) -> Array[String]
+    def restore_attributes: (?Array[String | Symbol]? attributes) -> Array[String | Symbol]
+    def _restore_attribute_and_unloaded: (String name) -> nil
   end
 end
 

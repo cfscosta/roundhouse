@@ -315,7 +315,16 @@ end
             r##"
 class Site < ApplicationRecord
   def token=(val)
-    self.title = nil if val.nil? && slug == "s-custom"
+    if val.nil?
+      self.title = nil if slug == "s-custom" || slug == "s-writer-nil"
+      clear_attribute_changes([:title]) if slug == "s-clear-other"
+      self.title = "side-effect" if slug == "s-dirty-other"
+    end
+    super
+  end
+
+  def title=(val)
+    raise ArgumentError, "title cannot be nil" if val.nil? && slug == "s-raise"
     super
   end
 
@@ -360,6 +369,20 @@ end
 "##,
         )
         .write(
+            "app/controllers/api/v2/sites_controller.rb",
+            r##"
+module Api
+  module V2
+    class SitesController < ApplicationController
+      def index
+        render plain: "api-v2-ping"
+      end
+    end
+  end
+end
+"##,
+        )
+        .write(
             "app/controllers/sites_controller.rb",
             r##"
 class SitesController < ApplicationController
@@ -374,6 +397,14 @@ class SitesController < ApplicationController
   def feed
     render plain: "feed"
   end
+
+  def sym_feed
+    render plain: "sym-feed"
+  end
+
+  def nil_feed
+    render plain: "nil-feed"
+  end
 end
 "##,
         )
@@ -385,18 +416,31 @@ Rails.application.routes.draw do
   namespace :api, format: false do
     root "sites#index"
     get "ping", to: "sites#index", constraints: { format: /json/ }
+    get "sym_ping", to: "sites#index", format: :json
+    get "rx_direct", to: "sites#index", format: /json/
+    get "nil_ping", to: "sites#index", format: nil
     scope format: "json" do
       get "json_ping", to: "sites#index"
     end
+    scope format: /json/ do
+      get "rx_scope_ping", to: "sites#index"
+    end
     namespace :v1, format: "json" do
+      get "ping", to: "sites#index"
+    end
+    namespace :v2, format: /json/ do
+      root "sites#index"
       get "ping", to: "sites#index"
     end
     scope constraints: { format: /json/ } do
       get "rx_ping", to: "sites#index"
     end
+    resources :widgets, only: [:index], controller: "sites", format: /json/
   end
   scope "/v2", format: false do
     root "sites#index"
+    get "sym_ping", to: "sites#index", format: :json
+    get "nil_ping", to: "sites#index", format: nil
   end
   constraints(->(_req) { true }) do
     scope "/guarded", format: false do
@@ -407,6 +451,8 @@ Rails.application.routes.draw do
     collection do
       get :ping, constraints: { format: /json/ }
       get :feed, format: "json"
+      get :sym_feed, format: :json
+      get :nil_feed, format: nil
     end
   end
 end
@@ -422,7 +468,9 @@ partial = Site.select(:id, :slug).find_by!(slug: "s1")
 partial.token = "draft"
 partial.title = "keep"
 restored = partial.restore_attributes([:token])
-raise "expected restored == ['token'], got #{restored.inspect}" unless restored == ["token"]
+raise "expected restored == [:token], got #{restored.inspect}" unless restored == [:token]
+unchanged_ret = partial.restore_attributes([:slug])
+raise "expected unchanged selector [:slug], got #{unchanged_ret.inspect}" unless unchanged_ret == [:slug]
 partial.token = nil
 partial.save!
 reloaded = Site.find_by!(slug: "s1")
@@ -438,6 +486,55 @@ partial_c.save!
 reloaded_c = Site.find_by!(slug: "s-custom")
 raise "expected custom writer's nil write to unloaded title to persist, got #{reloaded_c.title.inspect}" unless reloaded_c.title.nil?
 raise "expected restored token to remain unchanged in DB, got #{reloaded_c.token.inspect}" unless reloaded_c.token == "orig-tok"
+
+# 1c. Custom writer clearing an unselected unloaded-write marker is NOT undone
+Site.create!(slug: "s-clear-other", token: "orig-tok", title: "orig-title")
+partial_cl = Site.select(:id, :slug).find_by!(slug: "s-clear-other")
+partial_cl.title = nil
+partial_cl.token = "draft"
+partial_cl.restore_attributes([:token])
+partial_cl.save!
+reloaded_cl = Site.find_by!(slug: "s-clear-other")
+raise "expected cleared title marker NOT to overwrite DB with NULL, got #{reloaded_cl.title.inspect}" unless reloaded_cl.title == "orig-title"
+raise "expected restored token unchanged in DB, got #{reloaded_cl.token.inspect}" unless reloaded_cl.token == "orig-tok"
+
+# 1d. Custom writer assigning nil to an already-restored unloaded column stays readable and persists
+Site.create!(slug: "s-writer-nil", token: "orig-tok", title: "orig-title")
+partial_wn = Site.select(:id, :slug).find_by!(slug: "s-writer-nil")
+partial_wn.title = "draft-title"
+partial_wn.token = "draft-tok"
+partial_wn.restore_attributes([:title, :token])
+raise "expected title readable as nil after writer nil assign, got #{partial_wn.title.inspect}" unless partial_wn.title.nil?
+partial_wn.save!
+reloaded_wn = Site.find_by!(slug: "s-writer-nil")
+raise "expected writer-assigned nil title to persist, got #{reloaded_wn.title.inspect}" unless reloaded_wn.title.nil?
+raise "expected restored token unchanged in DB, got #{reloaded_wn.token.inspect}" unless reloaded_wn.token == "orig-tok"
+
+# 1e. Restoring an earlier attribute that dirties a later initially-clean requested attribute still restores the later one
+Site.create!(slug: "s-dirty-other", token: "orig-tok", title: "orig-title")
+full_d = Site.find_by!(slug: "s-dirty-other")
+full_d.token = "draft"
+full_d.restore_attributes([:token, :title])
+raise "expected side-effected title to also be restored, got #{full_d.title.inspect}" unless full_d.title == "orig-title"
+raise "expected title not changed after restore, got #{full_d.changes_to_save.inspect}" if full_d.attribute_changed?("title")
+
+# 1f. Later custom writer raising keeps earlier completed restoration re-unloaded and unfinished write pending
+Site.create!(slug: "s-raise", token: "orig-tok", title: "orig-title")
+partial_r = Site.select(:id, :slug).find_by!(slug: "s-raise")
+partial_r.token = "draft-tok"
+partial_r.title = "draft-title"
+raised = false
+begin
+  partial_r.restore_attributes([:token, :title])
+rescue ArgumentError
+  raised = true
+end
+raise "expected ArgumentError from custom title=" unless raised
+partial_r.token = nil
+partial_r.save!
+reloaded_r = Site.find_by!(slug: "s-raise")
+raise "expected token nil write after rescued raise to persist, got #{reloaded_r.token.inspect}" unless reloaded_r.token.nil?
+raise "expected unfinished title write to stay pending and persist, got #{reloaded_r.title.inspect}" unless reloaded_r.title == "draft-title"
 
 # 2. Partial record 0-arg restore_attributes re-unloads written columns too
 partial2 = Site.select(:id, :slug).find_by!(slug: "s1")
@@ -484,8 +581,8 @@ raise "expected 200 for /sites/feed.json with explicit format: 'json', got #{s_f
 s_feed_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/sites/feed.xml", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
 raise "expected 404 for /sites/feed.xml, got #{s_feed_rej}" unless s_feed_rej == 404
 
-# 6. Child string format: "json" on scope/namespace re-enables format inside format: false,
-#    while child regex scope constraint does not.
+# 6. Child string/symbol/regex format overrides re-enable format inside format: false,
+#    while child nil format and child regex scope constraint inherit format: false.
 s_js_ok, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api/json_ping.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
 raise "expected 200 for /api/json_ping.json, got #{s_js_ok}" unless s_js_ok == 200
 s_js_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api/json_ping.xml", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
@@ -494,6 +591,23 @@ s_ns_ok, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api/v1
 raise "expected 200 for /api/v1/ping.json, got #{s_ns_ok}" unless s_ns_ok == 200
 s_rx_rej, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/api/rx_ping.json", "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
 raise "expected 404 for /api/rx_ping.json under format: false, got #{s_rx_rej}" unless s_rx_rej == 404
+for path in [
+  "/api/sym_ping.json",
+  "/api/rx_direct.json",
+  "/api/rx_scope_ping.json",
+  "/api/v2.json",
+  "/api/v2/ping.json",
+  "/api/widgets.json",
+  "/v2/sym_ping.json",
+  "/sites/sym_feed.json",
+]
+  st, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+  raise "expected 200 for #{path} (explicit child format override), got #{st}" unless st == 200
+end
+for path in ["/api/nil_ping.json", "/v2/nil_ping.json", "/sites/nil_feed.json"]
+  st, _, _ = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => "", "rack.input" => StringIO.new(""))
+  raise "expected 404 for #{path} (nil format inherits parent format: false), got #{st}" unless st == 404
+end
 
 # 7. Frozen empty string returns unfrozen copy in upcase_first / downcase_first
 raise "Site.upcase_empty should not be frozen" if Site.upcase_empty.frozen?

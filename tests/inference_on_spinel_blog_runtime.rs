@@ -168,11 +168,14 @@ fn collect_untyped(e: &Expr, path: &str, out: &mut Vec<String>) {
         ExprNode::Return { value } => {
             collect_untyped(value, &format!("{path}/return.value"), out)
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, block } => {
             if let Some(args) = args {
                 for (i, a) in args.iter().enumerate() {
                     collect_untyped(a, &format!("{path}/super.arg[{i}]"), out);
                 }
+            }
+            if let Some(b) = block {
+                collect_untyped(b, &format!("{path}/super.block"), out);
             }
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
@@ -813,8 +816,12 @@ fn untyped_subexpressions_baseline() {
     // `values`, `texts` and `attr` as `enum_int` does (+9, in active_record/base.rb); base.rbs types them for the RBS-paired
     // gate.
     // MEASURED 1657 merging origin/main's sum_sql and sum_integer (+3) with the above.
-    // MEASURED 1664 with ActiveRecord dirty tracking (`attribute_was`, `*_was`, `*_in_database`) on origin/main (2a33b2c9a).
-    const CEILING: usize = 1664;
+    // MEASURED 1662 on `ActiveRecord::Result.inserting` (1657): the inlined `insert_all` hands each given row, an
+    // attribute Hash of mixed values, to its block and keeps the Hash the block answers (+5, in
+    // active_record/connection.rb).
+    // MEASURED 1665 with `restore_attributes` (`+3` on unseeded `attributes` in `active_record/base.rb` and
+    // `active_record/connection.rb`); both `base.rbs` and `connection.rbs` type it for the RBS-paired gate.
+    const CEILING: usize = 1665;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

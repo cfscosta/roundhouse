@@ -1434,7 +1434,20 @@ fn ingest_route_stmts<'pr>(
             continue;
         }
 
-        if call.receiver().is_some_and(|recv| recv.as_local_variable_read_node().is_some()) {
+        if let Some(local) = call.receiver().and_then(|recv| recv.as_local_variable_read_node()) {
+            // Not forgotten like a list: a forgotten String reads as an absent option (`controller: p` defaulted), and
+            // `p.replace("new")` may change the one a later `path: p` reads, an alias of it too.
+            if matches!(eval::get(constant_id_str(&local.name()).as_ref()), Some(eval::RVal::Str(_))) {
+                let err = IngestError::Unsupported {
+                    file: file.into(),
+                    message: format!(
+                        "a call on the String `{}` the routes read may change it in place; the walker reads it as bound",
+                        constant_id_str(&local.name())
+                    ),
+                };
+                // Not recorded and skipped: the statements after it in the loop would read the String as bound.
+                return Err(err);
+            }
             eval::forget_lists();
         }
         if call.receiver().is_some_and(|recv| cx.strict || recv.as_self_node().is_none()) {
@@ -3250,12 +3263,15 @@ fn ingest_namespace_route(
                 let Some(key) = symbol_value(&assoc.key()) else { continue };
                 let value = assoc.value();
                 note_required_format(call, file, cx, key.as_str(), &value, &mut defaults);
-                if key == "format" && value.as_false_node().is_some() {
-                    format_disabled = Some("true");
-                    continue;
-                }
-                if key == "format" && note_scope_format(&value, file, &mut defaults) {
-                    format_disabled = Some("false");
+                if key == "format" {
+                    if value.as_false_node().is_some() {
+                        format_disabled = Some("true");
+                    } else if note_scope_format(&value, file, &mut defaults)
+                        || value.as_true_node().is_some()
+                        || value.as_regular_expression_node().is_some()
+                    {
+                        format_disabled = Some("false");
+                    }
                     continue;
                 }
                 if key == "defaults" {
@@ -3374,7 +3390,11 @@ fn ingest_scope_route(
                     "format" if value.as_false_node().is_some() => {
                         format_disabled = Some("true");
                     }
-                    "format" if note_scope_format(&value, file, &mut defaults) => {
+                    "format"
+                        if note_scope_format(&value, file, &mut defaults)
+                            || value.as_true_node().is_some()
+                            || value.as_regular_expression_node().is_some() =>
+                    {
                         format_disabled = Some("false");
                     }
                     // `format:` stays on `note_required_format`; router/lowering internal keys and other scope options are not segment requirements.
@@ -3816,8 +3836,7 @@ mod eval {
             return Some(RVal::Str(String::from_utf8_lossy(s.unescaped()).into_owned()));
         }
         if let Some(s) = node.as_symbol_node() {
-            let loc = s.content_loc();
-            return Some(RVal::Sym(String::from_utf8_lossy(loc.as_slice()).into_owned()));
+            return Some(RVal::Sym(String::from_utf8_lossy(s.unescaped()).into_owned()));
         }
         if node.as_nil_node().is_some() {
             return Some(RVal::Nil);
@@ -4455,6 +4474,8 @@ fn ingest_explicit_route(
                             constraints.insert(Symbol::from(crate::lower::routes::FORMAT_OPTION_GIVEN), String::new());
                         } else if value.as_nil_node().is_none() {
                             // Not nil: Rails' `map_match` takes the scope's format for a nil one as for an absent one.
+                            // Any other supported explicit `format:` (e.g. `:json`, `/json/`) re-enables format over an enclosing `format: false`.
+                            constraints.insert(Symbol::from(crate::dialect::FORMAT_DISABLED), "false".to_string());
                             constraints.insert(Symbol::from(crate::lower::routes::FORMAT_OPTION_GIVEN), String::new());
                         }
                     }
@@ -4669,7 +4690,7 @@ fn ingest_root_route(
     let mut controller_kwarg: Option<String> = None;
     let mut as_name: Option<Symbol> = None;
     let mut constraints: IndexMap<Symbol, String> = IndexMap::new();
-    let mut format_false = false;
+    let mut format_disabled: Option<&str> = None;
     if let Some(args_node) = call.arguments() {
         for arg in args_node.arguments().iter() {
             if let Some(s) = rstring(&arg) {
@@ -4708,8 +4729,11 @@ fn ingest_root_route(
                             }
                         }
                         "format" => {
-                            if assoc.value().as_false_node().is_some() {
-                                format_false = true;
+                            let v = assoc.value();
+                            if v.as_false_node().is_some() {
+                                format_disabled = Some("true");
+                            } else if v.as_true_node().is_some() || v.as_regular_expression_node().is_some() {
+                                format_disabled = Some("false");
                             }
                         }
                         _ => {}
@@ -4718,10 +4742,10 @@ fn ingest_root_route(
             }
         }
     }
-    if format_false {
+    if let Some(disabled) = format_disabled {
         constraints.insert(
             Symbol::from(crate::dialect::FORMAT_DISABLED),
-            "true".to_string(),
+            disabled.to_string(),
         );
     }
     if let Some(redirect) = redirect_target {
@@ -4846,7 +4870,7 @@ fn ingest_resources_route(
     // and into this node's own `constraints` field below, once the
     // block body has been ingested.
     let mut constraints: IndexMap<Symbol, String> = IndexMap::new();
-    let mut format_false = false;
+    let mut format_disabled: Option<&str> = None;
     let mut path_names: IndexMap<Symbol, String> = IndexMap::new();
     for arg in iter {
         let Some(kh) = arg.as_keyword_hash_node() else { continue };
@@ -4909,7 +4933,7 @@ fn ingest_resources_route(
                 // answers them with the human HTML flow.
                 "controller" => controller = rname(&value),
                 "to" => {
-                    let target = string_value(&value).and_then(|to| to.split_once('#').map(|(c, a)| (c.to_string(), a.to_string())));
+                    let target = rstring(&value).and_then(|to| to.split_once('#').map(|(c, a)| (c.to_string(), a.to_string())));
                     let Some((to_controller, action)) = target else {
                         return Err(IngestError::Unsupported {
                             file: file.into(),
@@ -4929,13 +4953,13 @@ fn ingest_resources_route(
                 // path binds `:task_id` and the controller reads
                 // `params[:task_id]`. Dropped, the path bound `:id`
                 // and the lowered action read nil (#84).
-                "param" => param = symbol_or_string_value(&value).map(|s| Symbol::from(s.as_str())),
+                "param" => param = rname(&value).map(|s| Symbol::from(s.as_str())),
                 // `path: "components"` renames the URL SEGMENT and nothing
                 // else (`/components`, still `parts_path` and
                 // `PartsController`). Rails strips the slashes, so
                 // `path: "/components"` is the same segment.
                 "path" => {
-                    let Some(raw) = symbol_or_string_value(&value) else {
+                    let Some(raw) = rname(&value) else {
                         return Err(IngestError::Unsupported {
                             file: file.into(),
                             message: format!(
@@ -4984,7 +5008,9 @@ fn ingest_resources_route(
                 }
                 "format" => {
                     if value.as_false_node().is_some() {
-                        format_false = true;
+                        format_disabled = Some("true");
+                    } else if value.as_true_node().is_some() || value.as_regular_expression_node().is_some() {
+                        format_disabled = Some("false");
                     }
                 }
                 // `path_names: { new: "sign_up" }` renames the `new` and `edit` segments. Rails also names a block's own action by it (`get :cancel`), which is read only where the name is the action's own.
@@ -5010,10 +5036,10 @@ fn ingest_resources_route(
         }
     }
 
-    if format_false {
+    if let Some(disabled) = format_disabled {
         constraints.insert(
             Symbol::from(crate::dialect::FORMAT_DISABLED),
-            "true".to_string(),
+            disabled.to_string(),
         );
     }
 
