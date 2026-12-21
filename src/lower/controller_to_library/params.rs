@@ -2412,7 +2412,11 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
             }
             let flag = provided_field(field);
             methods.push(synth_attr_reader(&spec.class_id, &flag, Ty::Bool));
-            methods.push(synth_attr_writer(&spec.class_id, &flag, Ty::Bool));
+            if spec.preserve_nil_index {
+                methods.push(synth_provided_writer_syncing_permitted(&spec.class_id, field, field_ty(spec, field)));
+            } else {
+                methods.push(synth_attr_writer(&spec.class_id, &flag, Ty::Bool));
+            }
         }
         let fields_ty = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
         methods.push(synth_attr_reader(&spec.class_id, &multiparameter_fields_field(), fields_ty.clone()));
@@ -2929,6 +2933,85 @@ fn synth_field_writer_syncing_permitted(owner: &ClassId, field: &Symbol, ty: Ty)
         params: vec![Param::positional(value.clone())],
         body,
         signature: Some(fn_sig(vec![(value, field_ty.clone())], field_ty)),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    }
+}
+
+fn synth_provided_writer_syncing_permitted(owner: &ClassId, field: &Symbol, ty: Ty) -> MethodDef {
+    let flag = provided_field(field);
+    let value = Symbol::from("value");
+    let span = Span::synthetic();
+    let val_read = || Expr {
+        span,
+        node: Box::new(ExprNode::Var { id: VarId(0), name: value.clone() }),
+        ty: Some(Ty::Bool),
+        effects: EffectSet::default(),
+        leading_blank_line: false,
+        cold: None,
+        decisions: 0,
+    };
+    let assign_flag = expr(
+        ExprNode::Assign {
+            target: LValue::Ivar { name: flag.clone() },
+            value: val_read(),
+        },
+        Some(Ty::Bool),
+    );
+    let pv_read = || expr(
+        ExprNode::Ivar { name: Symbol::from("__rh_permitted_values") },
+        Some(params_hash_ty()),
+    );
+    let key_lit = || expr(
+        ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } },
+        Some(Ty::Str),
+    );
+    let sync_set = expr(
+        ExprNode::Send {
+            recv: Some(pv_read()),
+            method: Symbol::from("[]="),
+            args: vec![
+                key_lit(),
+                expr(ExprNode::Ivar { name: field.clone() }, Some(ty)),
+            ],
+            block: None,
+            parenthesized: false,
+        },
+        Some(Ty::Untyped),
+    );
+    let sync_del = expr(
+        ExprNode::Send {
+            recv: Some(pv_read()),
+            method: Symbol::from("delete"),
+            args: vec![key_lit()],
+            block: None,
+            parenthesized: true,
+        },
+        Some(Ty::Untyped),
+    );
+    let sync_if = expr(
+        ExprNode::If {
+            cond: val_read(),
+            then_branch: sync_set,
+            else_branch: sync_del,
+        },
+        Some(Ty::Untyped),
+    );
+    let body = expr(ExprNode::Seq { exprs: vec![assign_flag, sync_if, val_read()] }, Some(Ty::Bool));
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: span,
+        name: Symbol::from(format!("{}=", flag.as_str())),
+        receiver: MethodReceiver::Instance,
+        params: vec![Param::positional(value.clone())],
+        body,
+        signature: Some(fn_sig(vec![(value, Ty::Bool)], Ty::Bool)),
         effects: EffectSet::default(),
         enclosing_class: Some(owner.0.clone()),
         kind: AccessorKind::Method,
@@ -4255,7 +4338,7 @@ pub(crate) fn permitted_field_tys(
         crate::det::HashMap<String, Ty>,
     > = crate::det::HashMap::default();
     for spec in specs.iter() {
-        if spec.has_permitted_values() {
+        if spec.scalar_lookup() {
             continue;
         }
         let mut set = crate::det::HashMap::default();
@@ -4268,15 +4351,15 @@ pub(crate) fn permitted_field_tys(
 }
 
 /// The scalar fields of every params class that keeps its value map (a
-/// value lookup, `as_json` / `to_json`, or CRuby/JRuby `preserve_nil_index`),
-/// whose `[]` read answers the request's value as given, or nil when the
-/// request left it out. [`permitted_field_tys`] leaves these classes out,
-/// since a reader answers `""` for an absent key where Rails answers nil.
+/// value lookup, or `as_json` / `to_json`, on it), whose `[]` read
+/// answers the request's value as given, or nil when the request left
+/// it out. [`permitted_field_tys`] leaves these classes out, since a
+/// reader answers `""` for an absent key where Rails answers nil.
 pub(crate) fn value_map_scalar_fields(
     specs: &ParamsSpecs,
 ) -> crate::det::HashMap<ClassId, crate::det::HashSet<String>> {
     specs.iter()
-        .filter(|spec| spec.value_map() || spec.preserve_nil_index)
+        .filter(|spec| spec.value_map())
         .map(|spec| {
             let fields = spec.scalar_fields().into_iter()
                 .filter(|f| !spec.file_fields.contains(f))
