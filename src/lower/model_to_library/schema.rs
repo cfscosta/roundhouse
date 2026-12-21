@@ -70,11 +70,114 @@ fn push_schema_symbol_list(
 }
 
 /// `def self.decode_plucked(column, value)`: a plucked stored array
-/// column's JSON text, decoded as hydration decodes it; every other value
-/// as read. Only a model with a stored array column overrides `Base`'s
-/// identity, so only its tree names `ArrayColumn`.
-fn push_decode_plucked(methods: &mut Vec<MethodDef>, owner: &ClassId, table: &Table) {
-    push_array_column_switch(methods, owner, table, "decode_plucked", |col| array_load_method(col), |col| super::ty_of_column_stored(col));
+/// column's JSON text (or, when the runtime carries `RoundhouseJsonColumn`,
+/// a `t.json`/`t.jsonb` column's JSON text), decoded as hydration decodes
+/// it; every other value as read. Only a model with such a column overrides
+/// `Base`'s identity, so only its tree names `ArrayColumn` /
+/// `RoundhouseJsonColumn`.
+fn push_decode_plucked(
+    methods: &mut Vec<MethodDef>,
+    owner: &ClassId,
+    table: &Table,
+    runtime_relation: super::RuntimeRelation,
+) {
+    let array_cols: Vec<&Column> = table.columns.iter().filter(|c| c.array_stored).collect();
+    let json_cols: Vec<&Column> = if runtime_relation == super::RuntimeRelation::Present {
+        table
+            .columns
+            .iter()
+            .filter(|c| !c.array_stored && matches!(c.col_type, crate::schema::ColumnType::Json))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if array_cols.is_empty() && json_cols.is_empty() {
+        return;
+    }
+    let column = Symbol::from("column");
+    let value = Symbol::from("value");
+    let mut body = with_ty(var_ref(value.clone()), Ty::Untyped);
+    let col_eq = |col: &Column| {
+        let name = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(var_ref(column.clone())),
+                method: Symbol::from("to_s"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(with_ty(name, Ty::Str)),
+                    method: Symbol::from("=="),
+                    args: vec![lit_str(col.name.as_str().to_string())],
+                    block: None,
+                    parenthesized: false,
+                },
+            ),
+            Ty::Bool,
+        )
+    };
+    let str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+    for col in json_cols.into_iter().rev() {
+        let load = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(class_const(&ClassId(Symbol::from("RoundhouseJsonColumn")))),
+                method: Symbol::from("load"),
+                args: vec![with_ty(var_ref(value.clone()), str_or_nil.clone())],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        body = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::If { cond: col_eq(col), then_branch: load, else_branch: body }),
+            Ty::Untyped,
+        );
+    }
+    for col in array_cols.into_iter().rev() {
+        let load = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(class_const(&ClassId(Symbol::from("ArrayColumn")))),
+                method: Symbol::from(array_load_method(col)),
+                args: vec![with_ty(var_ref(value.clone()), super::ty_of_column_stored(col))],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        body = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::If { cond: col_eq(col), then_branch: load, else_branch: body }),
+            Ty::Untyped,
+        );
+    }
+    methods.push(MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: Span::synthetic(),
+        name: Symbol::from("decode_plucked"),
+        receiver: MethodReceiver::Class,
+        params: vec![Param::positional(column.clone()), Param::positional(value.clone())],
+        body,
+        signature: Some(fn_sig(
+            vec![
+                (column, Ty::Union { variants: vec![Ty::Str, Ty::Sym].into() }),
+                (value, Ty::Untyped),
+            ],
+            Ty::Untyped,
+        )),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    });
 }
 
 /// `def self.encode_written(column, value)`: an Array a bulk write
@@ -354,6 +457,7 @@ pub(super) fn push_schema_methods(
     runtime_relation: super::RuntimeRelation,
     source: crate::schema::generated::GeneratedExpressionDialect,
     keeps_defaults: bool,
+    cruby_unset_defaults: bool,
 ) {
     let owner = &model.name;
 
@@ -381,10 +485,24 @@ pub(super) fn push_schema_methods(
     // format intrinsic; hydration writes stored text via `<col>_raw=`
     // directly. Date seams are native-Ruby-only for now.
     // `normalizes` — the class method the column writers below call.
+    // JSON / serialized columns carry arbitrary Ruby values (Array/Hash/etc.)
+    // rather than plain Strings, so pass `Ty::Untyped` so `normalizes` does not
+    // cast them with `.to_s` before running the lambda.
     crate::lower::normalizes::push_normalize_methods(
         methods,
         model,
-        &table.columns.iter().map(|c| (c.name.clone(), super::ty_of_column_slot(c))).collect(),
+        &table
+            .columns
+            .iter()
+            .map(|c| {
+                let ty = if ColumnSlot::classify(c, model).is_json() {
+                    Ty::Untyped
+                } else {
+                    super::ty_of_column_slot(c)
+                };
+                (c.name.clone(), ty)
+            })
+            .collect(),
         runtime_relation == super::RuntimeRelation::Present,
         &|attr, value, stored| {
             let col = table.columns.iter().find(|c| &c.name == attr)?;
@@ -403,7 +521,7 @@ pub(super) fn push_schema_methods(
         // name renames this one to `_read_<col>_raw` in `push_user_methods`,
         // which is what `super` in that def calls. Skipping it here leaves
         // that call with no method.
-        methods.push(synth_attr_reader(owner, col, model));
+        methods.push(synth_attr_reader(owner, col, model, cruby_unset_defaults));
         if model.enums.contains_key(&col.name) {
             methods.push(synth_enum_storage_writer(owner, col));
         }
@@ -569,18 +687,7 @@ pub(super) fn push_schema_methods(
     if runtime_relation == super::RuntimeRelation::Present
         && !model.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name")
     {
-        let name = owner.0.as_str();
-        let underscored = crate::naming::snake_case(&name.replace("::", "/"));
-        let singular = underscored.replace('/', "_");
-        let element = crate::naming::snake_case(name.rsplit("::").next().unwrap_or(name));
-        let args = vec![
-            lit_str(name.to_string()),
-            lit_str(model.i18n.model_human_name()),
-            lit_str(element),
-            lit_str(singular.clone()),
-            lit_str(crate::naming::pluralize(&singular)),
-            Expr::new(crate::span::Span::synthetic(), ExprNode::Lit { value: Literal::Sym { value: Symbol::from(underscored.as_str()) } }),
-        ];
+        let args = crate::lower::active_model_name::runtime_name_args(owner.0.as_str(), model.i18n.model_human_name());
         let mut class = Expr::new(crate::span::Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveModel"), Symbol::from("Name")] });
         class.decisions |= crate::expr::GENERATED_CONST_REF;
         let name_ty = Ty::Class { id: ClassId(Symbol::from("ActiveModel::Name")), args: vec![].into() };
@@ -788,6 +895,61 @@ pub(super) fn push_schema_methods(
     // apply ISO8601-with-offset vs calendar-only without sniffing values.
     push_schema_symbol_list(methods, owner, "schema_columns", table, |_| true);
     push_schema_column_types(methods, owner, table, source);
+    let aliases = crate::ingest::alias_attribute::aliases_over(model, &table.columns);
+    if !aliases.is_empty() {
+        let name = Symbol::from("name");
+        let mut body = if runtime_relation == super::RuntimeRelation::Present {
+            with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Super { args: Some(vec![with_ty(var_ref(name.clone()), Ty::Str)]), block: None }),
+                Ty::Str,
+            )
+        } else {
+            with_ty(var_ref(name.clone()), Ty::Str)
+        };
+        for (alias, column) in aliases.into_iter().rev() {
+            let cond = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(with_ty(var_ref(name.clone()), Ty::Str)),
+                        method: Symbol::from("=="),
+                        args: vec![lit_str(alias.as_str().to_string())],
+                        block: None,
+                        parenthesized: false,
+                    },
+                ),
+                Ty::Bool,
+            );
+            body = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond,
+                        then_branch: lit_str(column.as_str().to_string()),
+                        else_branch: body,
+                    },
+                ),
+                Ty::Str,
+            );
+        }
+        methods.push(MethodDef {
+            unsupported_formals: None,
+            has_anonymous_block: false,
+            name_span: Span::synthetic(),
+            name: Symbol::from("_resolve_attribute_alias"),
+            receiver: MethodReceiver::Class,
+            visibility: crate::dialect::MethodVisibility::Public,
+            params: vec![Param::positional(name.clone())],
+            body,
+            signature: Some(fn_sig(vec![(name, Ty::Str)], Ty::Str)),
+            effects: EffectSet::default(),
+            enclosing_class: Some(owner.0.clone()),
+            kind: AccessorKind::Method,
+            is_async: false,
+            mutates_self: false,
+            block_param: None,
+        });
+    }
     if runtime_relation == super::RuntimeRelation::Present {
         let api = attribute_api_names(model, table);
         if !api.is_empty() {
@@ -851,7 +1013,7 @@ pub(super) fn push_schema_methods(
     if table.columns.iter().any(|c| json_coder.contains(&c.name)) {
         push_schema_symbol_list(methods, owner, "schema_json_coder_columns", table, |c| json_coder.contains(&c.name));
     }
-    push_decode_plucked(methods, owner, table);
+    push_decode_plucked(methods, owner, table, runtime_relation);
     push_encode_written(methods, owner, table);
     push_schema_symbol_list(methods, owner, "schema_time_columns", table, |c| {
         matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time)
@@ -919,7 +1081,7 @@ pub(super) fn push_schema_methods(
     // lobsters emits.)
 
     // def initialize(attrs = {}); super(); per-column self.col = attrs[:col] [|| 0 for id]; end
-    methods.push(synth_initialize(owner, table, model, &inherited_belongs_to(model, models, table), through_joins, runtime_relation, skips_defaults));
+    methods.push(synth_initialize(owner, table, model, &inherited_belongs_to(model, models, table), through_joins, runtime_relation, skips_defaults, cruby_unset_defaults));
 
     // def id; @identifier; end / def id=(value); @identifier = value; end
     // — when the key column is not called `id` and the table has no
@@ -944,6 +1106,9 @@ pub(super) fn push_schema_methods(
 
     // def attributes; { col: @col, ... } excluding id; end
     methods.push(synth_attributes(owner, table, model, runtime_relation));
+    if let Some(snap) = synth_attributes_snapshot(owner, table, model, runtime_relation) {
+        methods.push(snap);
+    }
     if let Some(settle) = synth_settle_held_columns(owner, table, model) {
         methods.push(settle);
     }
@@ -956,7 +1121,7 @@ pub(super) fn push_schema_methods(
     }
 
     // def []=(name, value); case name; when :col then @col = value; ...; end; end
-    methods.push(synth_index_write(owner, table, model, runtime_relation));
+    methods.push(synth_index_write(owner, table, model, runtime_relation, cruby_unset_defaults));
     if runtime_relation == super::RuntimeRelation::Present {
         methods.push(synth_mass_attribute_writer(model, table));
     }
@@ -983,7 +1148,7 @@ pub(super) fn push_schema_methods(
     // there (`rewrite_update_to_typed_variant`), and `update` stays
     // Rails-shaped for everyone else.
     for bang in [false, true] {
-        methods.push(synth_update_hash(owner, model, table, bang, runtime_relation));
+        methods.push(synth_update_hash(owner, model, table, bang, runtime_relation, cruby_unset_defaults));
     }
 
     // def fill_timestamps(creating); now = ActiveSupport.db_now; @updated_at = now; @created_at = now if creating; end
@@ -1477,10 +1642,74 @@ fn params_field_write(
     {
         return (Symbol::from(setter), value);
     }
+    let value = match table.and_then(|table| table.columns.iter().find(|c| c.name == *field)) {
+        Some(col) => multiparameter_temporal_value(col, field, value),
+        None => value,
+    };
     match table {
         Some(table) => (field_storage_setter(table, field), typed_param_value(model, table, field, value)),
         None => (Symbol::from(format!("{}=", field.as_str())), typed_store_param_value(model, field, value)),
     }
+}
+
+/// A date, time or datetime column's value when the request sent its multiparameter parts (`start_time(4i)`):
+/// `Params.multiparameter_temporal`'s wall-clock text, which the writer casts as a form String, as Rails builds the
+/// value from the parts in the app's zone. `value` is the params object's read (`p.<field>`).
+fn multiparameter_temporal_value(col: &crate::schema::Column, field: &Symbol, value: Expr) -> Expr {
+    use crate::schema::ColumnType;
+    let kind = match col.col_type {
+        ColumnType::Date => "date",
+        ColumnType::DateTime => "datetime",
+        ColumnType::Time => "time",
+        _ => return value,
+    };
+    let ExprNode::Send { recv: Some(p), .. } = &*value.node else { return value };
+    let strs = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+    let params = || Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Params")] });
+    let fields = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(p.clone()),
+                method: crate::lower::controller_to_library::params::multiparameter_fields_field(),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        ),
+        strs.clone(),
+    );
+    let named = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Array { elements: vec![with_ty(lit_str(field.as_str().to_string()), Ty::Str)], style: Default::default() },
+        ),
+        strs,
+    );
+    let given = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: Some(params()), method: Symbol::from("any_of"), args: vec![fields, named], block: None, parenthesized: true },
+        ),
+        Ty::Bool,
+    );
+    let built = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(params()),
+                method: Symbol::from("multiparameter_temporal"),
+                args: vec![with_ty(value.clone(), Ty::Str), with_ty(lit_str(kind.to_string()), Ty::Str)],
+                block: None,
+                parenthesized: true,
+            },
+        ),
+        Ty::Str,
+    );
+    let ty = value.ty.clone();
+    let mut out = Expr::new(Span::synthetic(), ExprNode::If { cond: given, then_branch: built, else_branch: value });
+    out.ty = ty;
+    out
 }
 
 /// A typed params DTO holds form Strings, while a schema writer takes
@@ -1611,7 +1840,7 @@ fn and_bool(left: Expr, right: Expr) -> Expr {
     )
 }
 
-fn synth_attr_reader(owner: &ClassId, col: &Column, model: &Model) -> MethodDef {
+fn synth_attr_reader(owner: &ClassId, col: &Column, model: &Model, cruby_unset_defaults: bool) -> MethodDef {
     // Temporal columns store ISO-8601 TEXT (`ty_of_column` → Str) but
     // read back as Date or Time. This shared lowering selects the
     // native seam; the target boundary rejects unsupported Date seams
@@ -1622,24 +1851,32 @@ fn synth_attr_reader(owner: &ClassId, col: &Column, model: &Model) -> MethodDef 
         // Temporal and JSON: the slot's read coercion, not the storage ivar.
         (body, ret_ty)
     } else if col.unset_until_assigned {
-        // Held nilable for its presence check, read as the column's own
-        // type: an unassigned value reads 0, where Rails reads nil.
-        let col_ty = super::ty_of_column(&col.col_type);
-        let zero = match col_ty {
-            Ty::Float => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Float { value: 0.0 } }),
-            _ => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 0 } }),
-        };
-        let slot = with_ty(Expr::new(Span::synthetic(), ExprNode::Ivar { name: col_storage_name(col) }), super::ty_of_column_slot(col));
-        (
-            with_ty(
-                Expr::new(
-                    Span::synthetic(),
-                    ExprNode::BoolOp { op: BoolOpKind::Or, surface: BoolOpSurface::default(), left: slot, right: with_ty(zero, col_ty.clone()) },
+        // Held nilable for its presence check. On CRuby, return the nilable
+        // storage ivar directly so `self.position ||= next_position` in
+        // `before_validation` callbacks sees `nil` (matching Rails). On strict
+        // targets / Spinel, an unassigned value reads `0` to match the
+        // non-nilable slot type.
+        let slot_ty = super::ty_of_column_slot(col);
+        let slot = with_ty(Expr::new(Span::synthetic(), ExprNode::Ivar { name: col_storage_name(col) }), slot_ty.clone());
+        if cruby_unset_defaults {
+            (slot, slot_ty)
+        } else {
+            let col_ty = super::ty_of_column(&col.col_type);
+            let zero = match col_ty {
+                Ty::Float => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Float { value: 0.0 } }),
+                _ => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 0 } }),
+            };
+            (
+                with_ty(
+                    Expr::new(
+                        Span::synthetic(),
+                        ExprNode::BoolOp { op: BoolOpKind::Or, surface: BoolOpSurface::default(), left: slot, right: with_ty(zero, col_ty.clone()) },
+                    ),
+                    col_ty.clone(),
                 ),
-                col_ty.clone(),
-            ),
-            col_ty,
-        )
+                col_ty,
+            )
+        }
     } else {
         // The slot type, not the bare column type: a nullable column
         // reads back nil until something sets it.
@@ -1947,8 +2184,9 @@ fn synth_attr_writer(owner: &ClassId, col: &Column, model: &Model, raw_inputs: b
     let rhs = if let Some(assigned) = json_assignment {
         crate::lower::normalizes::normalized_write(model, &col.name, assigned.clone())
             .unwrap_or(assigned)
-    } else if let Some(dumped) = slot.json_dump(value.clone()) {
-        dumped
+    } else if slot.is_json() {
+        let value = crate::lower::normalizes::normalized_write(model, &col.name, value.clone()).unwrap_or(value);
+        slot.json_dump(value.clone()).unwrap_or(value)
     } else {
         let normalized = crate::lower::normalizes::normalized_write(model, &col.name, value.clone());
         match normalized.as_ref().filter(|_| raw_inputs).and_then(|call| normalized_enum_store(model, col, call.clone())) {
@@ -3325,6 +3563,7 @@ fn synth_initialize(
     through_joins: &super::associations::ThroughJoins,
     runtime_relation: super::RuntimeRelation,
     skips_defaults: bool,
+    cruby_unset_defaults: bool,
 ) -> MethodDef {
     let attrs = Symbol::from("attrs");
 
@@ -3333,7 +3572,7 @@ fn synth_initialize(
     // Do not forward explicit attrs to a parent's possibly different enum mapping.
     stmts.push(Expr::new(
         Span::synthetic(),
-        ExprNode::Super { args: Some(Vec::new()) },
+        ExprNode::Super { args: Some(Vec::new()), block: None },
     ));
 
     // The defaults of the columns a hydration factory writes again
@@ -3434,7 +3673,20 @@ fn synth_initialize(
             },
         };
         let has_default = schema_default.is_some();
-        let nullable = matches!(super::ty_of_column_slot(col), Ty::Union { .. })
+        // On CRuby, a NOT NULL column with no declared DB/attribute/scope
+        // default starts as `nil` (just like Rails' `Model.new`), so
+        // `before_validation` callbacks using `self.col ||= ...` run
+        // instead of seeing a synthetic `0` or `""`.
+        let cruby_unset_no_default = cruby_unset_defaults
+            && schema_default.is_none()
+            && !col.primary_key
+            && !col.array_stored
+            && !column.is_json()
+            && !column.is_coded()
+            && !column.is_temporal()
+            && !column.is_encrypted()
+            && !model.enums.contains_key(&col.name);
+        let nullable = (matches!(super::ty_of_column_slot(col), Ty::Union { .. }) || cruby_unset_no_default)
             && (schema_default.is_none() || matches!(scoped, Some(crate::expr::Literal::Nil)));
         let default = schema_default.clone().unwrap_or_else(|| default_literal_for_ty(&col_ty));
         // Defaults are stored database values, not assignments through
@@ -3702,9 +3954,14 @@ fn synth_initialize(
                 // key nil until saved: a poly `attrs[:id]` left uncast
                 // widens the key's slot (see the pinned branch below).
                 if matches!(col_ty, Ty::Str) || col.nil_until_saved {
+                    let cast_ty = if cruby_unset_no_default {
+                        Ty::Union { variants: vec![super::ty_of_column_slot(col), Ty::Nil].into() }
+                    } else {
+                        super::ty_of_column_slot(col)
+                    };
                     Expr::new(
                         Span::synthetic(),
-                        ExprNode::Cast { value: lookup, target_ty: super::ty_of_column_slot(col) },
+                        ExprNode::Cast { value: lookup, target_ty: cast_ty },
                     )
                 } else {
                     lookup
@@ -4387,6 +4644,150 @@ fn synth_attributes(owner: &ClassId, table: &Table, model: &Model, runtime_relat
             mutates_self: false,
             block_param: None,
     }
+}
+
+/// On Ruby-family models with `encrypts`, override `_attributes_snapshot` so
+/// Dirty baseline capture during hydration rescues `ActiveRecord::Encryption::Errors::Base`
+/// and falls back to the stored ciphertext instead of crashing SQL loading before
+/// the caller ever reads the encrypted attribute.
+fn synth_attributes_snapshot(
+    owner: &ClassId,
+    table: &Table,
+    model: &Model,
+    runtime_relation: super::RuntimeRelation,
+) -> Option<MethodDef> {
+    if runtime_relation != super::RuntimeRelation::Present {
+        return None;
+    }
+    let encrypted = crate::lower::encrypts::encrypted_columns(model);
+    if encrypted.is_empty() {
+        return None;
+    }
+    let enc_error = Expr::new(
+        Span::synthetic(),
+        ExprNode::Const {
+            path: vec![
+                Symbol::from("ActiveRecord"),
+                Symbol::from("Encryption"),
+                Symbol::from("Errors"),
+                Symbol::from("Base"),
+            ],
+        },
+    );
+    let dup_if_array = |value: Expr| -> Expr {
+        // Match `ActiveRecord::Base#_attributes_snapshot`: dup every Array value
+        // (schema arrays, JSON/serialized columns, and attribute API values) so
+        // in-place array mutations still register as dirty changes.
+        let v_sym = Symbol::from("__rh_snap_v");
+        let v_read = Expr::new(
+            Span::synthetic(),
+            ExprNode::Var { id: crate::ident::VarId(0), name: v_sym.clone() },
+        );
+        let is_arr = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(v_read.clone()),
+                method: Symbol::from("is_a?"),
+                args: vec![Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Const { path: vec![Symbol::from("Array")] },
+                )],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let duped = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(v_read.clone()),
+                method: Symbol::from("dup"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Let {
+                id: crate::ident::VarId(0),
+                name: v_sym,
+                value,
+                body: Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If { cond: is_arr, then_branch: duped, else_branch: v_read },
+                ),
+            },
+        )
+    };
+    let entries: Vec<(Expr, Expr)> = table
+        .columns
+        .iter()
+        .map(|c| {
+            let col_ty = super::ty_of_column_slot(c);
+            let raw = col_ivar(c, col_ty.clone());
+            let mut value = enum_label_read(model, c).unwrap_or_else(|| {
+                let slot = ColumnSlot::classify(c, model);
+                slot.attributes_read().unwrap_or_else(|| raw.clone())
+            });
+            if encrypted.contains(&c.name) {
+                value = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::BeginRescue {
+                        body: value,
+                        rescues: vec![crate::expr::RescueClause {
+                            classes: vec![enc_error.clone()],
+                            binding: None,
+                            body: raw,
+                        }],
+                        else_branch: None,
+                        ensure: None,
+                        implicit: false,
+                    },
+                );
+            }
+            (super::lit_str(c.name.as_str().to_string()), dup_if_array(value))
+        })
+        .chain(
+            attribute_api_reads(model, table, runtime_relation, true)
+                .into_iter()
+                .map(|(k, v)| (k, dup_if_array(v))),
+        )
+        .collect();
+
+    let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) };
+    let hash = with_ty(
+        Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: false }),
+        hash_ty.clone(),
+    );
+    let body = if settled_columns(table, model).is_empty() {
+        hash
+    } else {
+        let settle = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: None, method: Symbol::from("_settle_held_columns"), args: Vec::new(), block: None, parenthesized: false },
+            ),
+            Ty::Nil,
+        );
+        with_ty(seq(vec![settle, hash]), hash_ty.clone())
+    };
+    Some(MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("_attributes_snapshot"),
+        receiver: MethodReceiver::Instance,
+        params: Vec::new(),
+        body,
+        signature: Some(fn_sig(vec![], hash_ty)),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    })
 }
 
 fn settled_columns(table: &Table, model: &Model) -> Vec<Expr> {
@@ -5425,9 +5826,10 @@ fn enum_int_call_as(model: &Model, col: &Column, text: Expr, nullable: bool) -> 
     let (_, values, value_ty) = enum_arrays(model, col)?;
     let text_for_nil = text.clone();
     // `validate: true`: an unknown value is kept for the enum's inclusion
-    // validation to reject (ingest refuses it on an Integer mapping).
+    // validation to reject: the String itself, or nil on an Integer mapping.
     let kept = model.enum_validated.contains(&col.name);
     let method = match (&value_ty, nullable) {
+        (Ty::Int, _) if kept => "enum_int_kept",
         (Ty::Int, false) => "enum_int",
         (Ty::Int, true) => "enum_int_or_nil",
         (_, false) if kept => "enum_str_kept",
@@ -5449,7 +5851,7 @@ fn enum_int_call_as(model: &Model, col: &Column, text: Expr, nullable: bool) -> 
         args.push(texts);
     }
     args.push(attr);
-    let ret = if nullable { Ty::Union { variants: vec![value_ty, Ty::Nil].into() } } else { value_ty };
+    let ret = if nullable || (kept && value_ty == Ty::Int) { Ty::Union { variants: vec![value_ty, Ty::Nil].into() } } else { value_ty };
     let call = with_ty(
         Expr::new(
             Span::synthetic(),
@@ -5488,7 +5890,7 @@ fn enum_int_call_as(model: &Model, col: &Column, text: Expr, nullable: bool) -> 
     ))
 }
 
-fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_relation: super::RuntimeRelation) -> MethodDef {
+fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_relation: super::RuntimeRelation, cruby_unset_defaults: bool) -> MethodDef {
     let name = Symbol::from("name");
     let value = Symbol::from("value");
 
@@ -5517,14 +5919,19 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
             .or_else(|| slot.json_dump(var_ref(value.clone())))
             .or_else(|| slot.encrypt_value(var_ref(value.clone())))
             .unwrap_or_else(|| {
-                    Expr::new(
-                        Span::synthetic(),
-                        ExprNode::Cast {
-                            value: var_ref(value.clone()),
-                            target_ty: col_ty,
-                        },
-                    )
-                });
+                let target_ty = if cruby_unset_defaults && !matches!(col_ty, Ty::Union { .. }) {
+                    Ty::Union { variants: vec![col_ty, Ty::Nil].into() }
+                } else {
+                    col_ty
+                };
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Cast {
+                        value: var_ref(value.clone()),
+                        target_ty,
+                    },
+                )
+            });
             // A temporal column is written through its raw setter, as the
             // attrs-hash `update` writes it, with the value normalized to
             // storage text. Assigning the ivar directly left the parse memo
@@ -6003,7 +6410,14 @@ fn multiparameter_guard(
         }
         table.columns.iter().any(|c| {
             c.name == *field
-                && matches!(c.col_type, crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text)
+                && matches!(
+                    c.col_type,
+                    crate::schema::ColumnType::String { .. }
+                        | crate::schema::ColumnType::Text
+                        | crate::schema::ColumnType::Date
+                        | crate::schema::ColumnType::DateTime
+                        | crate::schema::ColumnType::Time
+                )
         })
     };
     let read = |field: Symbol, ty: Ty| {
@@ -6056,6 +6470,68 @@ fn multiparameter_guard(
             Ty::Bool,
         );
     }
+    // A date, time or datetime field's parts are checked before anything is assigned, as the String fields' are.
+    for field in fields {
+        let Some(col) = table.and_then(|t| t.columns.iter().find(|c| c.name == *field)) else { continue };
+        let kind = match col.col_type {
+            crate::schema::ColumnType::Date => "date",
+            crate::schema::ColumnType::DateTime => "datetime",
+            crate::schema::ColumnType::Time => "time",
+            _ => continue,
+        };
+        let params = || Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Params")] });
+        let strs = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+        let given = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(params()),
+                    method: Symbol::from("any_of"),
+                    args: vec![
+                        read(multiparameter_fields_field(), strs.clone()),
+                        with_ty(
+                            Expr::new(
+                                Span::synthetic(),
+                                ExprNode::Array { elements: vec![with_ty(lit_str(field.as_str().to_string()), Ty::Str)], style: Default::default() },
+                            ),
+                            strs,
+                        ),
+                    ],
+                    block: None,
+                    parenthesized: true,
+                },
+            ),
+            Ty::Bool,
+        );
+        let refusal = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(params()),
+                    method: Symbol::from("multiparameter_temporal_refusal"),
+                    args: vec![read(field.clone(), Ty::Str), with_ty(lit_str(kind.to_string()), Ty::Str)],
+                    block: None,
+                    parenthesized: true,
+                },
+            ),
+            Ty::Str,
+        );
+        let refused = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(refusal), method: Symbol::from("!="), args: vec![with_ty(lit_str(String::new()), Ty::Str)], block: None, parenthesized: false },
+            ),
+            Ty::Bool,
+        );
+        let this = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: Default::default(), left: given, right: refused }),
+            Ty::Bool,
+        );
+        cond = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left: cond, right: this }),
+            Ty::Bool,
+        );
+    }
     Expr::new(
         Span::synthetic(),
         ExprNode::If { cond, then_branch: multiparameter_refusal(&model.name, doing), else_branch: nil_lit() },
@@ -6067,7 +6543,7 @@ fn multiparameter_guard(
 /// one form every target's emitter renders.
 fn multiparameter_refusal(owner: &ClassId, doing: &str) -> Expr {
     let text = format!(
-        "{} {doing} from a multiparameter key (`attr(N)`) is not modeled for this attribute or value: roundhouse reproduces Rails' value only for a String or Text attribute whose parts are plain text or integers",
+        "{} {doing} from a multiparameter key (`attr(N)`) is not modeled for this attribute or value: roundhouse reproduces Rails' value only for a String, Text, date, time or datetime attribute whose parts are plain text or integers",
         owner.0.as_str()
     );
     Expr::new(
@@ -6562,6 +7038,7 @@ fn synth_update_hash(
     table: &Table,
     bang: bool,
     runtime_relation: super::RuntimeRelation,
+    cruby_unset_defaults: bool,
 ) -> MethodDef {
     let attrs = Symbol::from("attrs");
 
@@ -6635,9 +7112,14 @@ fn synth_update_hash(
         .or_else(|| enum_writer_input(model, col, lookup(&col.name), runtime_relation))
         .or_else(|| column.is_json().then(|| lookup(&col.name)))
         .unwrap_or_else(|| {
+            let target_ty = if cruby_unset_defaults && !matches!(slot_ty, Ty::Union { .. }) {
+                Ty::Union { variants: vec![slot_ty.clone(), Ty::Nil].into() }
+            } else {
+                slot_ty.clone()
+            };
             Expr::new(
                 Span::synthetic(),
-                ExprNode::Cast { value: lookup(&col.name), target_ty: slot_ty.clone() },
+                ExprNode::Cast { value: lookup(&col.name), target_ty },
             )
         });
         let raw_assign = Expr::new(

@@ -755,3 +755,106 @@ puts "ALL_2645_PASS2_OK"
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn coderabbit_pass3_openings_and_params_regressions() {
+    let run = emit_and_run::empty_app()
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "app/services/pass3_splat_service.rb",
+            r#"class Pass3SplatService
+  #: (Roundhouse::ParamValue, Array[untyped]) -> untyped
+  def self.splat_read(item, keys)
+    item[*keys]
+  end
+
+  #: (Roundhouse::ParamValue, Array[untyped], untyped) -> untyped
+  def self.splat_write(item, keys, val)
+    item[*keys] = val
+    item[*keys]
+  end
+
+  #: (Roundhouse::ParamValue?, Array[untyped], untyped) -> untyped
+  def self.splat_or_assign(raw, keys, val)
+    raw[*keys] ||= val
+  end
+
+  def self.params_splat_roundtrip
+    p = ActionController::Parameters.new({ "id" => "ok", "slot" => nil })
+    k = [:id]
+    before_read = p[*k]
+    p[*k] = "updated"
+    after_write = p[*k]
+    slot_keys = [:slot]
+    or_val = p[*slot_keys] ||= "filled"
+    [before_read, after_write, or_val, p["slot"]]
+  end
+end
+"#,
+        )
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\nend\n",
+        )
+        // [3] Conditional definition predicate referencing constant from earlier opening
+        .write("app/services/a_cond_owner.rb", "class CondOwner\n  FEATURE = true\nend\n")
+        .write(
+            "app/services/cond_owner.rb",
+            "class CondOwner\n  if FEATURE\n    def self.mode = :on\n  end\nend\n",
+        )
+        // [4] Inherited const_defined?(:SEED) must not suppress lexical Owner::SEED read
+        .write("app/services/a_inh_owner.rb", "class InhOwner\n  SEED = :lexical\nend\n")
+        .write(
+            "app/services/inh_owner.rb",
+            "class InhOwner\n  class Base\n    SEED = :inherited\n  end\n  class Child < Base\n    VALUE = const_defined?(:SEED) ? SEED : nil\n  end\nend\n",
+        )
+        // [5] Unresolved self.merge({key: 1}) returning {} must not skip optional default
+        .write("app/services/a_merge_owner.rb", "class MergeOwner\n  SEED = 42\nend\n")
+        .write(
+            "app/services/merge_owner.rb",
+            "class MergeOwner\n  def self.merge(_)\n    {}\n  end\n  def self.build(x = SEED)\n    x\n  end\n  VALUE = build(**self.merge({ key: 1 }))\nend\n",
+        )
+        // [6] Cross-unit method call whose body reads constant defined in another unit
+        .write("app/services/a_xcall_owner.rb", "class XcallOwner\n  def self.ready = SEED\nend\n")
+        .write("app/services/b_xcall_owner.rb", "class XcallOwner\n  SEED = 3\nend\n")
+        .write("app/services/xcall_owner.rb", "class XcallOwner\n  VALUE = ready\nend\n")
+        // [7] Native class-variable @@seed initialized before reader opening
+        .write("app/services/a_cvar_owner.rb", "class CvarOwner\n  @@seed = nil\nend\n")
+        .write("app/services/cvar_owner.rb", "class CvarOwner\n  VALUE = @@seed\nend\n")
+        // [8] Proc array unpacking for empty array on === / call / [], plus Proc.new.yield
+        .write("app/services/a_unpack_owner.rb", "class UnpackOwner\n  SEED = 3\nend\n")
+        .write(
+            "app/services/unpack_owner.rb",
+            "class UnpackOwner\n  FROM_CASE = (proc { |x = SEED, y = 2| x }).===([])\n  FROM_YIELD = Proc.new { |x = SEED, y = 2| x }.yield([])\n  FROM_LAMBDA = (lambda { |x = 99, y = 2| x }).call([])\nend\n",
+        )
+        .run_ruby(
+            r#"
+# [1] & [2] Splat read, write, and compound assign on ParamValue / ParamValue? / Parameters
+bag = { "id" => "ok", "slot" => nil }
+raise "ParamValue splat_read hash broken" unless Pass3SplatService.splat_read(bag, [:id]) == "ok"
+raise "ParamValue splat_read string broken" unless Pass3SplatService.splat_read("abc", [0, 1]) == "a"
+raise "ParamValue splat_write hash broken" unless Pass3SplatService.splat_write(bag, [:id], "new") == "new" && bag["id"] == "new"
+str_buf = +"abc"
+raise "ParamValue splat_write string broken" unless Pass3SplatService.splat_write(str_buf, [0, 1], "Z") == "Z" && str_buf == "Zbc"
+raise "ParamValue? splat ||= string broken" unless Pass3SplatService.splat_or_assign(+"abc", [0, 1], "x") == "a"
+raise "ParamValue? splat ||= hash broken" unless Pass3SplatService.splat_or_assign(bag, [:slot], "filled") == "filled" && bag["slot"] == "filled"
+raise "Parameters splat roundtrip broken" unless Pass3SplatService.params_splat_roundtrip == ["ok", "updated", "filled", "filled"]
+
+raise "cond def broken: #{CondOwner.mode.inspect}" unless CondOwner.mode == :on
+raise "const_defined? inherited vs lexical broken: #{InhOwner::Child::VALUE.inspect}" unless InhOwner::Child::VALUE == :lexical
+raise "unresolved merge default broken: #{MergeOwner::VALUE.inspect}" unless MergeOwner::VALUE == 42
+raise "cross-unit method call broken: #{XcallOwner::VALUE.inspect}" unless XcallOwner::VALUE == 3
+raise "cvar initializer order broken: #{CvarOwner::VALUE.inspect}" unless CvarOwner::VALUE.nil?
+raise "proc unpack === broken: #{UnpackOwner::FROM_CASE.inspect}" unless UnpackOwner::FROM_CASE == 3
+raise "proc unpack yield broken: #{UnpackOwner::FROM_YIELD.inspect}" unless UnpackOwner::FROM_YIELD == 3
+raise "lambda strict array arg broken: #{UnpackOwner::FROM_LAMBDA.inspect}" unless UnpackOwner::FROM_LAMBDA == []
+
+puts "ALL_2645_PASS3_OK"
+"#,
+        );
+    run.assert_passes();
+    assert_eq!(run.stdout, "ALL_2645_PASS3_OK\n", "stderr:\n{}", run.stderr);
+}

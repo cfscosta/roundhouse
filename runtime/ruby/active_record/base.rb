@@ -95,6 +95,13 @@ module ActiveRecord
     text == "" ? nil : enum_str_kept(text, labels, values, attr)
   end
 
+  # The Integer mapping's form: no String fits the column's slot, so an
+  # unknown value, a blank one included, is nil, which the inclusion
+  # validation rejects.
+  def self.enum_int_kept(text, labels, values, texts, attr)
+    labels.include?(text) || texts.include?(text) ? enum_int(text, labels, values, texts, attr) : nil
+  end
+
   def self.enum_label_str(value, labels, values)
     found = -1
     i = 0
@@ -502,6 +509,12 @@ module ActiveRecord
 
     def self.schema_columns
       raise NotImplementedError, "#{name}.schema_columns must be overridden"
+    end
+
+    # Canonical column name for `name`, resolving `alias_attribute` declarations.
+    # Overridden by `lower::model_to_library::schema` on models that declare aliases.
+    def self._resolve_attribute_alias(name)
+      name
     end
 
     # The column this model treats as its identity. Unlike its
