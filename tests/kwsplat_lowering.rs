@@ -644,3 +644,65 @@ end
         "a consuming **rest still flattens:\n{src}"
     );
 }
+
+/// The app's one `def drop(**how)` says nothing about `rows.drop(1)`: on a
+/// receiver of unknown type only an argument the source wrote with `**` is
+/// written back as one.
+#[test]
+fn an_argument_never_splatted_stays_as_it_is_on_an_unknown_receiver() {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    let mut tree: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    tree.insert(
+        PathBuf::from("app/models/shed.rb"),
+        br#"class Shed
+  def drop(**how)
+    leave(**how)
+  end
+
+  def match?(**how)
+    leave(**how)
+  end
+
+  def leave(**how)
+    note(**how)
+  end
+
+  def note(**how)
+    how
+  end
+end
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        PathBuf::from("app/models/reader.rb"),
+        br#"class Reader
+  def rest(rows, at)
+    [rows.drop(1), rows.drop(at)]
+  end
+
+  def hit?(path, pattern)
+    path.match?(pattern)
+  end
+
+  def given(shed, how)
+    [shed.leave(**how), shed.leave(**how, by: 1)]
+  end
+end
+"#
+        .to_vec(),
+    );
+    tree.insert(PathBuf::from("config/routes.rb"), b"Rails.application.routes.draw do\nend\n".to_vec());
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+    roundhouse::session::analyze_and_lower(&mut app);
+    let src = emit_library(&app)
+        .into_iter()
+        .filter(|f| f.path.to_string_lossy().ends_with("models/reader.rb"))
+        .map(|f| f.content)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(src.contains("rows.drop(1), rows.drop(at)"), "the Array's own `drop`:\n{src}");
+    assert!(src.contains("path.match?(pattern)"), "the String's own `match?`:\n{src}");
+    assert!(src.contains("shed.leave(**how)") && src.contains("shed.leave(**how.merge("), "written with `**`:\n{src}");
+}

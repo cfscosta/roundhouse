@@ -762,10 +762,26 @@ module Db
         changed = conn.changes
       end
     ensure
-      record_query(sql, t0 ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 : 0.0)
-      if exec_conn
-        Fiber[:rh_exec_rowid] = [exec_conn, rowid]
-        Fiber[:rh_exec_changes] = [exec_conn, changed]
+      spent = t0 ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 : 0.0
+      begin
+        record_query(sql, spent)
+      rescue Exception => notify_err
+        if exec_conn && sql == "BEGIN"
+          begin
+            write("ROLLBACK") { |c, s| run_exec(c, s) }
+          rescue StandardError
+          end
+          raise notify_err
+        elsif exec_conn && sql == "COMMIT" && Fiber[:rh_capture_commit_notify_error]
+          Fiber[:rh_commit_notify_error] = notify_err
+        else
+          raise notify_err
+        end
+      ensure
+        if exec_conn
+          Fiber[:rh_exec_rowid] = [exec_conn, rowid]
+          Fiber[:rh_exec_changes] = [exec_conn, changed]
+        end
       end
     end
   end
@@ -802,10 +818,13 @@ module Db
         end
       end
     ensure
-      record_query(sql, t0 ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 : 0.0)
-      if exec_conn
-        Fiber[:rh_exec_rowid] = [exec_conn, rowid]
-        Fiber[:rh_exec_changes] = [exec_conn, changed]
+      begin
+        record_query(sql, t0 ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 : 0.0)
+      ensure
+        if exec_conn
+          Fiber[:rh_exec_rowid] = [exec_conn, rowid]
+          Fiber[:rh_exec_changes] = [exec_conn, changed]
+        end
       end
     end
     hit = { rows: rows, names: names, eof: true, sql: sql }
@@ -1705,10 +1724,24 @@ module Db
     cached = true
     if !stmt.nil? && open.key?(stmt)
       # A nested reader of this shape needs its own cursor and bindings.
-      stmt = conn.prepare(sql)
+      begin
+        stmt = conn.prepare(sql)
+      rescue StandardError
+        if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
+          ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+        end
+        raise
+      end
       cached = false
     elsif stmt.nil?
-      stmt = conn.prepare(sql)
+      begin
+        stmt = conn.prepare(sql)
+      rescue StandardError
+        if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
+          ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+        end
+        raise
+      end
       if cache.size >= STMT_CACHE_CAP
         # Evict least-recently-used (`recent` is insertion-ordered and
         # hits below re-insert there, so its earliest key is the LRU). Skip
@@ -1803,7 +1836,14 @@ module Db
     t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
     conn = current_dbh
     begin_snapshot(conn)
-    stmt = conn.prepare(sql)
+    begin
+      stmt = conn.prepare(sql)
+    rescue StandardError
+      if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
+        ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+      end
+      raise
+    end
     handle = statement_handle(open_statements(conn), stmt, sql, false, !qcache.nil? && !parameterized)
     handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if t0
     handle
@@ -1864,8 +1904,11 @@ module Db
     end
     if entry[:sql_spent]
       t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      row = entry[:stmt].step
-      entry[:sql_spent] += Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+      begin
+        row = entry[:stmt].step
+      ensure
+        entry[:sql_spent] += Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+      end
       flush_statement_timing(entry) if row.nil?
     else
       row = entry[:stmt].step
@@ -1890,13 +1933,16 @@ module Db
   end
 
   def self.statement_failed(entry, _operation, error)
-    flush_statement_timing(entry)
     entry[:closed] = true
     entry[:replay] = nil
     begin
-      release_statement(entry)
-    rescue StandardError
-      # Failed closes remain owned until lease cleanup quarantines them.
+      flush_statement_timing(entry)
+    ensure
+      begin
+        release_statement(entry)
+      rescue StandardError
+        # Failed closes remain owned until lease cleanup quarantines them.
+      end
     end
     Db.raise_statement_error(error.message, error.is_a?(SQLite3::BusyException)) if error.is_a?(SQLite3::Exception)
     raise error
@@ -1974,26 +2020,33 @@ module Db
   # only if it wants more.
   def self.finalize(entry)
     return if entry.nil?
-    flush_statement_timing(entry)
     if entry[:stmt].nil?
       # A replay handle: nothing left to complete, and only the stmt a
       # completion left open to close.
       entry[:done] = true
       live = entry[:live]
       entry[:live] = nil
-      release_statement(live) if !live.nil?
+      begin
+        flush_statement_timing(entry)
+      ensure
+        release_statement(live) if !live.nil?
+      end
       return
     end
-    if (c = entry[:capture])
-      qcache = own_qcache
-      # A capture a write crossed holds rows from both sides of it;
-      # Rails' cache never sees those (the write empties it after the
-      # read), so it is not published.
-      if !qcache.nil? && !qcache.key?(c[:sql]) && c[:gen] == qc_generation
-        qcache[c[:sql]] = c
+    begin
+      flush_statement_timing(entry)
+      if (c = entry[:capture])
+        qcache = own_qcache
+        # A capture a write crossed holds rows from both sides of it;
+        # Rails' cache never sees those (the write empties it after the
+        # read), so it is not published.
+        if !qcache.nil? && !qcache.key?(c[:sql]) && c[:gen] == qc_generation
+          qcache[c[:sql]] = c
+        end
       end
+    ensure
+      release_statement(entry)
     end
-    release_statement(entry)
   end
 
   def self.release_statement(entry, conn = nil)
@@ -2140,8 +2193,23 @@ module Db
     spent = entry[:sql_spent]
     return if spent.nil?
     entry[:sql_spent] = nil
-    if defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-      ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(entry[:sql], entry[:sql]), spent)
+    sql = entry[:sql]
+    if write_sql?(sql)
+      conn = current_dbh
+      rowid = conn.last_insert_row_id
+      changed = conn.changes
+    else
+      conn = nil
+    end
+    begin
+      if defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
+        ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), spent)
+      end
+    ensure
+      if conn
+        Fiber[:rh_exec_rowid] = [conn, rowid]
+        Fiber[:rh_exec_changes] = [conn, changed]
+      end
     end
   end
 

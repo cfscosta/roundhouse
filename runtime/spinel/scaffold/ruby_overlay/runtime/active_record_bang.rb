@@ -269,5 +269,40 @@ module ActiveRecord
       return instance_variable_get(ivar) if instance_variable_defined?(ivar)
       self[key]
     end
+
+    # Rails' `attribute_in_database`: parse temporal columns' stored timestamp
+    # strings into zoned `Time` objects, matching `#slice` and column readers.
+    def attribute_in_database(name)
+      val = attribute_was(name.to_s)
+      if val.is_a?(String) && self.class.schema_time_columns.include?(name.to_sym)
+        ActiveSupport.present_db(ActiveSupport.parse_db_time(val))
+      else
+        val
+      end
+    end
   end
+
+  # Distinguish post-COMMIT SQL notification failures from SQLite COMMIT
+  # failures: once COMMIT succeeds, run commit bookkeeping before raising any
+  # SQL subscriber exception.
+  module TransactionCommitNotification
+    def transaction(*args, **kwargs, &block)
+      already = Fiber[:rh_capture_commit_notify_error]
+      return super if already
+      Fiber[:rh_capture_commit_notify_error] = true
+      Fiber[:rh_commit_notify_error] = nil
+      begin
+        result = super
+        err = Fiber[:rh_commit_notify_error]
+        Fiber[:rh_commit_notify_error] = nil
+        raise err if err
+        result
+      ensure
+        Fiber[:rh_capture_commit_notify_error] = false
+        Fiber[:rh_commit_notify_error] = nil
+      end
+    end
+  end
+
+  Base.singleton_class.prepend(TransactionCommitNotification) unless Base.singleton_class.ancestors.include?(TransactionCommitNotification)
 end

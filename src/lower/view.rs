@@ -164,6 +164,9 @@ pub enum ViewHelperKind<'a> {
     Pluralize { count: &'a Expr, word: &'a Expr, plural: Option<&'a Expr> },
     /// `<%= truncate(text [, opts]) %>`.
     Truncate { text: &'a Expr, opts: Option<&'a Expr> },
+    /// `<%= escape_javascript(text) %>` / `j(text)` — Rails' `JS_ESCAPE_MAP`; the result is html-safe only when the
+    /// text was, so ordinary text is HTML-escaped after.
+    EscapeJavascript { text: &'a Expr },
     /// `<%= word_wrap(text [, opts]) %>` — returns ordinary text, so
     /// the lowering must escape the result before appending it.
     WordWrap { text: &'a Expr, opts: Option<&'a Expr> },
@@ -962,6 +965,7 @@ pub fn classify_view_helper<'a>(
                 plural: extract_pluralize_plural_arg(&args[2]),
             })
         }
+        ("escape_javascript" | "j", 1) => Some(ViewHelperKind::EscapeJavascript { text: &args[0] }),
         ("truncate", 1) => Some(ViewHelperKind::Truncate {
             text: &args[0],
             opts: None,
@@ -1320,6 +1324,61 @@ pub fn nested_attribute_associations(app: &crate::App) -> crate::det::HashMap<(S
             }
         }
     }
+    // A writer a plain module the model includes defines (ingest splices a concern's `included do`, not a module's
+    // methods): Rails' `nested_attributes_association?` answers by `respond_to?`, so the module's writer counts.
+    let modules: crate::det::HashMap<&str, &crate::dialect::LibraryClass> =
+        app.library_classes.iter().filter(|c| c.is_module).map(|c| (c.name.0.as_str(), c)).collect();
+    let models: crate::det::HashMap<&str, &crate::dialect::Model> = app.models.iter().map(|m| (m.name.0.as_str(), m)).collect();
+    let included = |model: &crate::dialect::Model| -> Vec<String> {
+        model.body.iter().filter_map(|item| match item {
+            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
+                crate::expr::ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "include" => Some(args.iter().filter_map(|a| match &*a.node {
+                    crate::expr::ExprNode::Const { path } => Some(path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::")),
+                    _ => None,
+                }).collect::<Vec<_>>()),
+                _ => None,
+            },
+            _ => None,
+        }).flatten().collect()
+    };
+    for model in &app.models {
+        // Ruby's lookup order: the model's later includes first, each followed by what it includes, then the parent
+        // model's. The first definition of a name decides it.
+        let mut order: Vec<String> = Vec::new();
+        let mut lineage = Some(model);
+        let mut seen_models = crate::det::HashSet::default();
+        while let Some(m) = lineage {
+            if !seen_models.insert(m.name.0.as_str()) { break; }
+            let mut stack: Vec<String> = included(m);
+            while let Some(name) = stack.pop() {
+                if order.contains(&name) { continue; }
+                order.push(name.clone());
+                if let Some(module) = modules.get(name.as_str()) {
+                    stack.extend(module.includes.iter().map(|i| i.0.as_str().to_string()));
+                }
+            }
+            lineage = m.parent.as_ref().and_then(|p| models.get(p.0.as_str()).copied());
+        }
+        let writes = |assoc: &str| -> bool {
+            let writer = format!("{assoc}_attributes=");
+            for name in &order {
+                let Some(module) = modules.get(name.as_str()) else { continue };
+                if let Some(m) = module.methods.iter().find(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == writer) {
+                    return m.visibility == crate::dialect::MethodVisibility::Public;
+                }
+            }
+            false
+        };
+        for association in model.associations() {
+            let (name, collection) = match association {
+                Association::HasMany { name, .. } | Association::HasAndBelongsToMany { name, .. } => (name, true),
+                Association::HasOne { name, .. } | Association::BelongsTo { name, .. } => (name, false),
+            };
+            if writes(name.as_str()) {
+                out.entry((model.name.0.as_str().to_string(), name.as_str().to_string())).or_insert(collection);
+            }
+        }
+    }
     out
 }
 
@@ -1526,8 +1585,14 @@ pub fn time_select_refusal(args: &[Expr]) -> Option<&'static str> {
         let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
             return Some("an option keyed by anything but a Symbol literal is not modeled");
         };
+        if key.as_str() == "time_separator" {
+            if !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Nil }) {
+                return Some("a `time_separator:` that is not a String literal or nil is not modeled");
+            }
+            continue;
+        }
         if key.as_str() != "default" {
-            return Some("only `default:` is modeled among time_select's options (no `minute_step:`, `ignore_date:`, `prompt:` …)");
+            return Some("only `default:` and `time_separator:` are modeled among time_select's options (no `minute_step:`, `ignore_date:`, `prompt:` …)");
         }
         let ExprNode::Hash { entries, .. } = &*v.node else { return Some("a `default:` that is not a Hash literal is not modeled") };
         for (dk, dv) in entries {

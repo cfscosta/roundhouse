@@ -1954,6 +1954,12 @@ module ActiveRecord
       self
     end
 
+    # Rails' `reset` — drop the loaded records without re-querying immediately.
+    def reset
+      unload_records
+      self
+    end
+
     # Rails' `load` — force the query now and memoize the records.
     def load
       to_a
@@ -4845,28 +4851,27 @@ module ActiveRecord
     # unbound and read as NULL: every lookup missed and every Ping
     # created a new direct room.
     def substitute_named_binds(sql, binds)
-      out = ""
-      i = 0
-      n = sql.length
-      while i < n
-        ch = sql[i, 1].to_s
-        prev = i > 0 ? sql[i - 1, 1].to_s : ""
-        nxt = sql[i + 1, 1].to_s
-        if ch == ":" && prev != ":" && nxt != ":" && named_bind_start?(nxt)
-          j = i + 1
-          j += 1 while j < n && named_bind_char?(sql[j, 1].to_s)
-          name = sql[i + 1, j - i - 1].to_s
-          key = name.to_sym
-          if binds.key?(key)
-            value = binds[key]
-            # An empty list is NULL, as Rails' `quote_bound_value` writes it (and the positional `bound_list`).
-            out = out + (value.is_a?(Array) ? (value.empty? ? "NULL" : escape_list(value)) : bound_text(value))
-            i = j
-            next
-          end
+      parts = sql.split(":", -1)
+      out = parts[0].to_s
+      index = 1
+      while index < parts.length
+        part = parts[index].to_s
+        stop = 0
+        # The second colon of a `::` has nothing between it and the first.
+        if (index == 1 || !parts[index - 1].to_s.empty?) && named_bind_start?(part[0, 1].to_s)
+          stop = 1
+          stop += 1 while stop < part.length && named_bind_char?(part[stop, 1].to_s)
         end
-        out = out + ch
-        i += 1
+        key = part[0, stop].to_s.to_sym
+        if stop > 0 && binds.key?(key)
+          value = binds[key]
+          # An empty list is NULL, as Rails' `quote_bound_value` writes it (and the positional `bound_list`).
+          out = out + (value.is_a?(Array) ? (value.empty? ? "NULL" : escape_list(value)) : bound_text(value))
+          out = out + part[stop, part.length - stop].to_s
+        else
+          out = out + ":" + part
+        end
+        index += 1
       end
       out
     end
