@@ -153,6 +153,13 @@ fn lists_the_lowering_cannot_read_stay_reported() {
             "<%= render \"list_form\", model: [:admin, @article] %>\n",
             Some("<% m = model %><% m.shift %><%= form_with(model: model) do |f| %><%= f.text_field :title %><% end %>\n"),
         ),
+        // A view list changed in place before the form.
+        ("<% route = [:admin, @article] %><% route.shift %><%= form_with(model: route) do |f| %><%= f.text_field :title %><% end %>\n", None),
+        // A computed render name that may spell the partial keeps it as it was.
+        (
+            "<%= render \"list_form\", model: [:admin, @article] %><%= render partial: \"articles/#{@article.title ? 'list_form' : 'form'}\", locals: { model: @article } %>\n",
+            Some("<%= form_with(model: model) do |f| %><%= f.text_field :title %><% end %>\n"),
+        ),
     ] {
         let mut overlay = app().write("app/views/articles/edit.html.erb", view);
         if let Some(p) = partial {

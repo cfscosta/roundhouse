@@ -106,11 +106,18 @@ pub(super) fn specialize(app: &mut App) {
                 },
             );
         }
-        if !ok
-            || shapes
-                .iter()
-                .all(|shape| matches!(shape.as_slice(), [Slot::Bare(_)]))
-        {
+        let lists_passed = shapes
+            .iter()
+            .any(|shape| !matches!(shape.as_slice(), [Slot::Bare(_)]));
+        if !lists_passed {
+            continue;
+        }
+        if !ok {
+            // A partial some render hands a literal list but that cannot be copied: its form would take the list for
+            // the record, where the local's merged type need not read as a list to the diagnostics.
+            for &i in partials.get(&partial).into_iter().flatten() {
+                report_form_sites(&app.views[i].body, &local);
+            }
             continue;
         }
         let Some(variants) = partials.get(&partial) else {
@@ -184,6 +191,27 @@ pub(super) fn specialize(app: &mut App) {
     app.views.retain(|v| !replaced.contains(v.name.as_str()));
 }
 
+fn report_form_sites(e: &Expr, local: &Symbol) {
+    if let ExprNode::Send {
+        recv: None,
+        method,
+        args,
+        ..
+    } = &*e.node
+        && matches!(method.as_str(), "form_with" | "form_for")
+        && let Some(model) = form_model(args, method.as_str() == "form_with")
+        && local_read(model).as_ref() == Some(local)
+    {
+        super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+            model.span,
+            None,
+            "form record list",
+            "a form whose record is a list a render hands a partial, where some render of that partial passes it in a way the partial cannot be copied for (a computed name, `partial:`/`collection:`, a mutated or aliased list), cannot be lowered: the lowering reads the route scope and the record from a literal list's elements, and would take the list itself for the record",
+        ));
+    }
+    e.node.for_each_child(&mut |c| report_form_sites(c, local));
+}
+
 /// The locals a `form_with model: x` / `form_for x` reads its record from.
 fn form_list_locals(e: &Expr, out: &mut Vec<Symbol>) {
     if let ExprNode::Send {
@@ -250,30 +278,55 @@ fn render_target<'a>(args: &'a [Expr], dir: &str) -> Option<(String, &'a [(Expr,
 
 /// Whether a `render` names `partial` as its first argument or as `partial:`/`layout:`.
 fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
-    let str_lit = |e: &Expr| match &*e.node {
-        ExprNode::Lit {
-            value: Literal::Str { value },
-        } => Some(value.clone()),
-        _ => None,
-    };
-    let mut names: Vec<String> = Vec::new();
-    if let Some(first) = args.first() {
-        names.extend(str_lit(first));
-        if let ExprNode::Hash { entries, .. } = &*first.node {
-            for (k, v) in entries {
-                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "partial" | "layout"))
-                {
-                    names.extend(str_lit(v));
+    // The String pieces a target is built from: a literal, or the text and literals of a computed name.
+    fn pieces(e: &Expr, out: &mut Vec<String>) {
+        match &*e.node {
+            ExprNode::Lit {
+                value: Literal::Str { value },
+            } => out.push(value.clone()),
+            ExprNode::StringInterp { parts } => {
+                for part in parts {
+                    if let crate::expr::InterpPart::Text { value } = part {
+                        out.push(value.clone());
+                    }
                 }
             }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| pieces(c, out));
+    }
+    let mut targets: Vec<&Expr> = Vec::new();
+    if let Some(first) = args.first() {
+        match &*first.node {
+            ExprNode::Hash { entries, .. } => {
+                for (k, v) in entries {
+                    if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "partial" | "layout"))
+                    {
+                        targets.push(v);
+                    }
+                }
+            }
+            _ => targets.push(first),
         }
     }
-    names.iter().any(|name| {
-        let (pdir, base) = name
-            .rsplit_once('/')
-            .map(|(d, b)| (d.to_string(), b.to_string()))
-            .unwrap_or((dir.to_string(), name.clone()));
-        format!("{pdir}/_{base}") == partial
+    let leaf = partial
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('_');
+    targets.iter().any(|target| {
+        let mut found = Vec::new();
+        pieces(target, &mut found);
+        let literal = matches!(&*target.node, ExprNode::Lit { .. });
+        found.iter().any(|name| {
+            let (pdir, base) = name
+                .rsplit_once('/')
+                .map(|(d, b)| (d.to_string(), b.to_string()))
+                .unwrap_or((dir.to_string(), name.clone()));
+            // A computed name that may spell it: any piece of it naming the partial's leaf.
+            format!("{pdir}/_{base}") == partial
+                || (!literal && name.trim_matches('/').ends_with(leaf))
+        })
     })
 }
 
@@ -645,6 +698,10 @@ pub(super) fn specialize_view_locals(app: &mut App) {
             let Some(Some(variants)) = lists.get(&local) else {
                 continue;
             };
+            // Not a list the view changes in place (`route << x`, or through an alias): the form reads the live list.
+            if mutates(&view.body, &local) {
+                continue;
+            }
             // Not when a value a list reads (`article`, `@article`) may be written again: the form reads it where it
             // runs, not where the list was made.
             let mut reads = Vec::new();
