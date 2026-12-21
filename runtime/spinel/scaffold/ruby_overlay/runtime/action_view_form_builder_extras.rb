@@ -61,30 +61,92 @@ module ActionView
     # derived `id` as a literal, so `hidden_field_tag "user_ids[]", v,
     # id: nil` could not suppress it the way Rails does.
 
-    # `<form action="URL" accept-charset="UTF-8" method="post"<opts>>` +
-    # block content + `</form>` — the bare form_tag. Option names go
-    # through `xml_name_escape`, as Rails' `tag_option` does, and one that
-    # escapes to "" is dropped (see `render_attrs`). The walker
-    # lowers the block to a capture that returns its accumulated string.
+    # `<form<opts> action="URL" accept-charset="UTF-8" method="post">` +
+    # block content + `</form>` — the bare form_tag, in Rails'
+    # html_options_for_form order: the caller's options as given, with
+    # `multipart` turned into a trailing `enctype`, then `action` and
+    # `accept-charset` (each written in place when the caller named it,
+    # as assigning an existing Hash key keeps its slot), and `method`
+    # last. A GET form carries no token; any other method rides `_method`
+    # ahead of it. Option names go through `xml_name_escape`, as Rails'
+    # `tag_option` does, and one that escapes to "" is dropped (see
+    # `render_attrs`). The walker lowers the block to a capture that
+    # returns its accumulated string.
     def self.form_tag(url, options = {})
+      # Not the String url_for hands back: Rails fixes the action before the block runs, and the token reads that copy.
+      action = url_for(url).to_s.dup
+      method = (options[:method] || options["method"] || "post").to_s.downcase
+      method = "post" if method.empty?
+      multipart = options[:multipart] || options["multipart"]
       attrs = +""
+      placed = {}
       options.each do |k, v|
-        name = xml_name_escape(k.to_s)
-        attrs << " #{name}=\"#{html_escape(v.to_s)}\"" unless v.nil? || name.empty?
+        key = k.to_s
+        next if key == "method" || key == "multipart" || key == "authenticity_token"
+        value = key == "action" ? action : key == "accept-charset" ? "UTF-8" : key == "enctype" && multipart ? "multipart/form-data" : v
+        placed[key] = true
+        name = xml_name_escape(key)
+        attrs << " #{name}=\"#{html_escape(value.to_s)}\"" unless value.nil? || name.empty?
       end
+      attrs << " enctype=\"multipart/form-data\"" if multipart && !placed["enctype"]
+      attrs << " action=\"#{html_escape(action)}\"" unless placed["action"]
+      attrs << " accept-charset=\"UTF-8\"" unless placed["accept-charset"]
       body = block_given? ? yield.to_s : ""
-      # Rails' form_tag embeds the CSRF hidden input for non-GET forms
-      # (this helper always emits method="post"); without it the
-      # logout/expire-cache forms diverge from the Rails render and
-      # their POSTs would fail verification.
-      "<form action=\"#{html_escape(url_for(url))}\" accept-charset=\"UTF-8\" method=\"post\"#{attrs}>" \
-        "#{csrf_token_hidden_input_for(url_for(url).to_s, "post")}#{body}</form>"
+      # Rails' form_tag embeds the CSRF hidden input for non-GET forms;
+      # without it the logout/expire-cache forms diverge from the Rails
+      # render and their POSTs would fail verification.
+      extra = method == "get" ? "" : method_override_input(method) + csrf_token_hidden_input_for(action, method)
+      "<form#{attrs} method=\"#{method == "get" ? "get" : "post"}\">#{extra}#{body}</form>"
+    end
+
+    # Rails' `options_from_collection_for_select(collection, value_method,
+    # text_method, selected = nil)`: extracts `[text, value]` pairs from each
+    # element (accepting method names or callables) and delegates to
+    # `options_for_select`, preserving `selected:`/`disabled:` hashes and
+    # Proc matchers.
+    def self.options_from_collection_for_select(collection, value_method, text_method, selected = nil)
+      return mark_option_tags("") if collection.nil?
+
+      options = collection.map do |element|
+        text = text_method.respond_to?(:call) ? text_method.call(element) : element.public_send(text_method)
+        value = value_method.respond_to?(:call) ? value_method.call(element) : element.public_send(value_method)
+        [text, value]
+      end
+      if selected.is_a?(Hash)
+        sel = selected.key?(:selected) ? selected[:selected] : selected["selected"]
+        dis = selected.key?(:disabled) ? selected[:disabled] : selected["disabled"]
+        extract = lambda do |matcher|
+          if matcher.respond_to?(:call)
+            collection.filter_map do |element|
+              next unless matcher.call(element)
+              value_method.respond_to?(:call) ? value_method.call(element) : element.public_send(value_method)
+            end
+          else
+            matcher
+          end
+        end
+        options_for_select(options, { selected: extract.call(sel), disabled: extract.call(dis) })
+      elsif selected.respond_to?(:call)
+        matched = collection.filter_map do |element|
+          next unless selected.call(element)
+          value_method.respond_to?(:call) ? value_method.call(element) : element.public_send(value_method)
+        end
+        options_for_select(options, matched)
+      else
+        options_for_select(options, selected)
+      end
     end
 
     # `<option value="0">No e-mails</option>…` from `[[label, value],
     # …]` (or a flat list of strings), selecting the entry whose value
-    # stringifies equal to the record's current value.
+    # stringifies equal to the record's current value. Pre-rendered option
+    # markup from `options_for_select` / `options_from_collection_for_select`
+    # passes through directly; plain Strings are HTML-escaped.
     def self.select_options_for(choices, current)
+      return choices.to_s if choices.is_a?(SafeOptionTags)
+      return html_escape(choices) if choices.is_a?(String)
+      return "" if choices.nil?
+
       out = +""
       choices.each do |choice|
         label, value = choice.is_a?(Array) ? [choice[0], choice[1]] : [choice, choice]

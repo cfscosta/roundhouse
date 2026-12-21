@@ -44,12 +44,14 @@ use super::ingest_expr;
 enum Key {
     Sym(String),
     Str(String),
+    /// An element of an Integer Range, and its decimal text.
+    Int(i64, String),
 }
 
 impl Key {
     fn text(&self) -> &str {
         match self {
-            Key::Sym(s) | Key::Str(s) => s,
+            Key::Sym(s) | Key::Str(s) | Key::Int(_, s) => s,
         }
     }
 
@@ -57,6 +59,7 @@ impl Key {
         let value = match self {
             Key::Sym(s) => Literal::Sym { value: Symbol::from(s.as_str()) },
             Key::Str(s) => Literal::Str { value: s.clone() },
+            Key::Int(i, _) => Literal::Int { value: *i },
         };
         Expr::new(span, ExprNode::Lit { value })
     }
@@ -88,7 +91,9 @@ impl ConstTable {
             let Some(write) = stmt.as_constant_write_node() else { continue };
             let name = constant_id_str(&write.name()).to_string();
             *written.entry(name.clone()).or_default() += 1;
-            if let Some(entries) = literal_entries(&write.value()) {
+            if let Some(entries) = literal_entries(&write.value())
+                .or_else(|| written_path(&write.value()).and_then(|p| qualified_lookup(&p.join("::"))))
+            {
                 map.insert(name, entries);
             }
         }
@@ -170,7 +175,12 @@ pub(super) fn prepare<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dirs: &[std::path::P
     let has = |text: &[u8], needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
     // Only paths a loop reads: the rest of the tree is not parsed twice.
     let mut wanted: HashSet<String> = HashSet::default();
-    for (_, text) in files.iter().filter(|(_, t)| has(t, b"define_method") && has(t, b"::")) {
+    for (_, text) in files.iter().filter(|(_, t)| {
+        has(t, b"::")
+            && (has(t, b"define_method")
+                || (has(t, b".each")
+                    && (has(t, b"belongs_to") || has(t, b"has_many") || has(t, b"has_one") || has(t, b"scope"))))
+    }) {
         let parsed = super::prism::parse_silent(text);
         let mut loops = QualifiedLoops(&mut wanted);
         ruby_prism::Visit::visit(&mut loops, &parsed.node());
@@ -267,6 +277,13 @@ impl<'pr> ruby_prism::Visit<'pr> for QualifiedLoops<'_> {
         }
         ruby_prism::visit_call_node(self, node);
     }
+
+    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+        if let Some(path) = written_path(&node.value()) {
+            self.0.insert(path.join("::"));
+        }
+        ruby_prism::visit_constant_write_node(self, node);
+    }
 }
 
 /// `A::B::C` as written, every segment a constant: not `self.class::C`, whose owner only the run time knows.
@@ -338,10 +355,10 @@ fn literal_entries(value: &Node<'_>) -> Option<Entries> {
                 .and_then(|e| e.as_symbol_node())
                 .map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())?;
             let Entries::Array(keys) = literal_entries(&call.receiver()?)? else { return None };
-            let text = |k: &Key| match k {
-                Key::Sym(t) | Key::Str(t) => t.clone(),
-            };
+            let text = |k: &Key| k.text().to_string();
             return match to.as_str() {
+                // Not an Integer's: it has no `to_sym`, and the loop raises NoMethodError.
+                "to_sym" if keys.iter().any(|k| matches!(k, Key::Int(..))) => None,
                 "to_sym" => Some(Entries::Array(keys.iter().map(|k| Key::Sym(text(k))).collect())),
                 "to_s" => Some(Entries::Array(keys.iter().map(|k| Key::Str(text(k))).collect())),
                 _ => None,
@@ -355,12 +372,33 @@ fn literal_entries(value: &Node<'_>) -> Option<Entries> {
     if let Some(array) = value.as_array_node() {
         return array.elements().iter().map(|e| literal_key(&e)).collect::<Option<Vec<_>>>().map(Entries::Array);
     }
+    if let Some(range) = integer_range(value) {
+        return Some(Entries::Array(range.map(|i| Key::Int(i, i.to_string())).collect()));
+    }
     let hash = value.as_hash_node()?;
     hash.elements()
         .iter()
         .map(|e| literal_key(&e.as_assoc_node()?.key()))
         .collect::<Option<Vec<_>>>()
         .map(Entries::Hash)
+}
+
+/// `(1..5)` / `(1...6)`: an Integer Range written with literal ends. Not a
+/// longer one: each element is a method of its own.
+fn integer_range(value: &Node<'_>) -> Option<std::ops::RangeInclusive<i64>> {
+    const MAX_ELEMENTS: i64 = 64;
+    let inner = match value.as_parentheses_node() {
+        Some(parens) => {
+            let body: Vec<Node<'_>> = flatten_statements(parens.body()?);
+            let [only] = body.as_slice() else { return None };
+            only.as_range_node()?
+        }
+        None => value.as_range_node()?,
+    };
+    let end_of = |n: Option<Node<'_>>| super::util::integer_value(&n?);
+    let (first, last) = (end_of(inner.left())?, end_of(inner.right())?);
+    let last = if inner.is_exclude_end() { last.checked_sub(1)? } else { last };
+    (last.checked_sub(first)? >= 0 && last - first < MAX_ELEMENTS).then_some(first..=last)
 }
 
 /// A recognized loop: what it iterates and the `define_method`s it runs.
@@ -457,7 +495,7 @@ fn plan<'pr>(stmt: &Node<'pr>, file: &str, named: &HashSet<String>, allow_macros
             return None;
         }
     }
-    if defines.is_empty() && !macros.iter().any(is_scope) {
+    if defines.is_empty() && !macros.iter().any(|m| is_scope(m) || is_assoc_macro(m)) {
         return None;
     }
     let plan = Plan { constant, entries, key_param, value_param, defines, macros };
@@ -465,6 +503,9 @@ fn plan<'pr>(stmt: &Node<'pr>, file: &str, named: &HashSet<String>, allow_macros
     let macros_ok = plan.macros.iter().all(|m| {
         if is_scope(m) {
             return scope_ok(m, &plan, &loop_params);
+        }
+        if is_assoc_macro(m) {
+            return assoc_macro_ok(m, &plan, &loop_params);
         }
         let mut check = MacroCheck { loop_params: &loop_params, ok: true };
         ruby_prism::Visit::visit(&mut check, &m.as_node());
@@ -475,6 +516,32 @@ fn plan<'pr>(stmt: &Node<'pr>, file: &str, named: &HashSet<String>, allow_macros
 
 fn is_scope(call: &CallNode<'_>) -> bool {
     constant_id_str(&call.name()) == "scope"
+}
+
+fn is_assoc_macro(call: &CallNode<'_>) -> bool {
+    matches!(constant_id_str(&call.name()), "belongs_to" | "has_one" | "has_many")
+}
+
+/// `belongs_to :"#{kind}_connector", class_name: "Connector", optional: true`
+/// (and `has_one` / `has_many`): the association name is decided distinctly per
+/// element and all arguments pass `MacroCheck`.
+fn assoc_macro_ok(call: &CallNode<'_>, plan: &Plan<'_>, loop_params: &[&str]) -> bool {
+    let Some(args) = call.arguments() else { return false };
+    let args: Vec<Node<'_>> = args.arguments().iter().collect();
+    let Some(name) = args.first() else { return false };
+    let keys = match &plan.entries {
+        Entries::Array(k) | Entries::Hash(k) => k,
+    };
+    let mut names: Vec<String> = Vec::new();
+    for key in keys {
+        match name_for(name, &plan.key_param, key.text()) {
+            Some(n) if !names.contains(&n) => names.push(n),
+            _ => return false,
+        }
+    }
+    let mut check = MacroCheck { loop_params, ok: true };
+    ruby_prism::Visit::visit(&mut check, &call.as_node());
+    check.ok
 }
 
 /// `scope kind, -> { where(kind: kind) }` (or `"#{kind}_ones"`): a name
@@ -901,6 +968,7 @@ fn literal_interpolation(expr: &Expr) -> Option<String> {
             crate::expr::InterpPart::Expr { expr } => match &*expr.node {
                 ExprNode::Lit { value: Literal::Str { value } } => text.push_str(value),
                 ExprNode::Lit { value: Literal::Sym { value } } => text.push_str(value.as_str()),
+                ExprNode::Lit { value: Literal::Int { value } } => text.push_str(&value.to_string()),
                 _ => return None,
             },
         }
@@ -973,4 +1041,37 @@ pub(super) fn name_spans(stmt: &Node<'_>, file: &str) -> Vec<Span> {
             (constant_id_str(&c.name()) == "define_method").then(|| c.arguments()?.arguments().iter().next().map(|a| node_span(&a, file)))?
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries_of(src: &str) -> Option<Vec<String>> {
+        let parsed = ruby_prism::parse(src.as_bytes());
+        let program = parsed.node();
+        let stmt = program.as_program_node()?.statements().body().iter().next()?;
+        match literal_entries(&stmt)? {
+            Entries::Array(keys) => Some(keys.iter().map(|k| k.text().to_string()).collect()),
+            Entries::Hash(_) => None,
+        }
+    }
+
+    #[test]
+    fn an_integer_range_iterates_its_elements_up_to_the_cap() {
+        assert_eq!(entries_of("(1..3)").unwrap(), ["1", "2", "3"]);
+        assert_eq!(entries_of("(1...3)").unwrap(), ["1", "2"]);
+        assert_eq!(entries_of("(1..64)").map(|k| k.len()), Some(64));
+        assert!(entries_of("(1..65)").is_none());
+        assert!(entries_of("(3..1)").is_none());
+        // Not a wrapped difference: the full i64 span is refused, not read as one element.
+        assert!(entries_of("(-9223372036854775808..9223372036854775807)").is_none());
+    }
+
+    #[test]
+    fn an_integer_range_has_no_to_sym_but_has_to_s() {
+        assert!(entries_of("(1..3).map(&:to_sym)").is_none());
+        assert_eq!(entries_of("(1..2).map(&:to_s)").unwrap(), ["1", "2"]);
+        assert_eq!(entries_of("%w[a b].map(&:to_sym)").unwrap(), ["a", "b"]);
+    }
 }

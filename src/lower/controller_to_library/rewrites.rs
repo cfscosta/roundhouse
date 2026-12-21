@@ -533,14 +533,21 @@ pub(super) fn rewrite_render_to_views(
                 Local(usize),
             }
             let mut source_items: Vec<RenderSourceItem> = Vec::new();
-            let mut template_locals: Vec<(Symbol, Expr)> = Vec::new();
+            // (outer_locals_group, key, value_expr) — outer `locals:` is last-wins,
+            // so earlier groups still evaluate their non-literal expressions in
+            // source order while only the final group's entries bind template locals.
+            let mut template_locals: Vec<(usize, Symbol, Expr)> = Vec::new();
+            let mut locals_group: usize = 0;
             let mut dynamic_locals_span: Option<Span> = None;
             fn extract_template_locals_value(
                 v: &Expr,
-                out: &mut Vec<(Symbol, Expr)>,
+                locals_group: &mut usize,
+                out: &mut Vec<(usize, Symbol, Expr)>,
                 items: &mut Vec<RenderSourceItem>,
                 dynamic_span: &mut Option<Span>,
             ) {
+                *locals_group += 1;
+                let group = *locals_group;
                 match &*v.node {
                     ExprNode::Lit { value: Literal::Nil } => {}
                     ExprNode::Hash { entries: le, .. } => {
@@ -548,12 +555,12 @@ pub(super) fn rewrite_render_to_views(
                             match &*lk.node {
                                 ExprNode::Lit { value: Literal::Sym { value } } => {
                                     let idx = out.len();
-                                    out.push((value.clone(), lv.clone()));
+                                    out.push((group, value.clone(), lv.clone()));
                                     items.push(RenderSourceItem::Local(idx));
                                 }
                                 ExprNode::Lit { value: Literal::Str { value } } => {
                                     let idx = out.len();
-                                    out.push((Symbol::from(value.as_str()), lv.clone()));
+                                    out.push((group, Symbol::from(value.as_str()), lv.clone()));
                                     items.push(RenderSourceItem::Local(idx));
                                 }
                                 _ => {
@@ -572,7 +579,8 @@ pub(super) fn rewrite_render_to_views(
                 arg_idx: usize,
                 strip_target: bool,
                 found_target: &mut Option<Symbol>,
-                template_locals: &mut Vec<(Symbol, Expr)>,
+                locals_group: &mut usize,
+                template_locals: &mut Vec<(usize, Symbol, Expr)>,
                 source_items: &mut Vec<RenderSourceItem>,
                 dynamic_locals_span: &mut Option<Span>,
             ) {
@@ -591,6 +599,7 @@ pub(super) fn rewrite_render_to_views(
                         "locals" => {
                             extract_template_locals_value(
                                 v,
+                                locals_group,
                                 template_locals,
                                 source_items,
                                 dynamic_locals_span,
@@ -610,7 +619,8 @@ pub(super) fn rewrite_render_to_views(
                 is_erased: bool,
                 strip_target: bool,
                 found_target: &mut Option<Symbol>,
-                template_locals: &mut Vec<(Symbol, Expr)>,
+                locals_group: &mut usize,
+                template_locals: &mut Vec<(usize, Symbol, Expr)>,
                 source_items: &mut Vec<RenderSourceItem>,
                 dynamic_locals_span: &mut Option<Span>,
             ) {
@@ -624,6 +634,7 @@ pub(super) fn rewrite_render_to_views(
                             is_erased,
                             strip_target,
                             found_target,
+                            locals_group,
                             template_locals,
                             source_items,
                             dynamic_locals_span,
@@ -634,6 +645,7 @@ pub(super) fn rewrite_render_to_views(
                             is_erased,
                             strip_target,
                             found_target,
+                            locals_group,
                             template_locals,
                             source_items,
                             dynamic_locals_span,
@@ -645,6 +657,7 @@ pub(super) fn rewrite_render_to_views(
                             arg_idx,
                             strip_target,
                             found_target,
+                            locals_group,
                             template_locals,
                             source_items,
                             dynamic_locals_span,
@@ -670,7 +683,8 @@ pub(super) fn rewrite_render_to_views(
                 arg_idx: usize,
                 strip_target: bool,
                 found_target: &mut Option<Symbol>,
-                template_locals: &mut Vec<(Symbol, Expr)>,
+                locals_group: &mut usize,
+                template_locals: &mut Vec<(usize, Symbol, Expr)>,
                 source_items: &mut Vec<RenderSourceItem>,
                 dynamic_locals_span: &mut Option<Span>,
             ) {
@@ -682,6 +696,7 @@ pub(super) fn rewrite_render_to_views(
                             arg_idx,
                             strip_target,
                             found_target,
+                            locals_group,
                             template_locals,
                             source_items,
                             dynamic_locals_span,
@@ -693,6 +708,7 @@ pub(super) fn rewrite_render_to_views(
                             arg_idx,
                             strip_target,
                             found_target,
+                            locals_group,
                             template_locals,
                             source_items,
                             dynamic_locals_span,
@@ -708,6 +724,7 @@ pub(super) fn rewrite_render_to_views(
                             false,
                             strip_target,
                             found_target,
+                            locals_group,
                             template_locals,
                             source_items,
                             dynamic_locals_span,
@@ -720,6 +737,7 @@ pub(super) fn rewrite_render_to_views(
                             true,
                             strip_target,
                             found_target,
+                            locals_group,
                             template_locals,
                             source_items,
                             dynamic_locals_span,
@@ -782,6 +800,8 @@ pub(super) fn rewrite_render_to_views(
                     // (expr, content_type-to-tag) — html carries None
                     // (text/html is the runtime default).
                     let mut body: Option<(Expr, Option<&str>)> = None;
+                    let mut body_from_html = false;
+                    let mut body_option: Option<Expr> = None;
                     let mut rest: Vec<(Expr, Expr)> = Vec::new();
                     for (k, v) in entries {
                         let key = match &*k.node {
@@ -820,11 +840,45 @@ pub(super) fn rewrite_render_to_views(
                             // (every /u visit) and, had it not raised, a
                             // body escaped that Rails leaves alone.
                             "html" => {
+                                body_from_html = true;
                                 let safe = unwrap_html_safe(v);
                                 let expr = safe.unwrap_or_else(|| html_escape_call(v));
                                 body = Some((expr, None))
                             }
-                            "plain" => body = Some((v.clone(), Some("text/plain"))),
+                            "plain" => {
+                                body_from_html = false;
+                                body = Some((v.clone(), Some("text/plain")))
+                            }
+                            "xml" => {
+                                let is_str = matches!(v.ty.as_ref(), Some(Ty::Str))
+                                    || matches!(
+                                        &*v.node,
+                                        ExprNode::Lit { value: Literal::Str { .. } }
+                                            | ExprNode::StringInterp { .. }
+                                    );
+                                if is_str {
+                                    body_from_html = false;
+                                    body = Some((v.clone(), Some("application/xml")));
+                                } else {
+                                    let mut d = crate::lower::residue_diagnostic(
+                                        "controller_render",
+                                        "render_xml_non_string",
+                                        k.span,
+                                        "xml_serializer_not_modelled",
+                                        "`render xml:` with a non-String value is not lowered: XML serialization (`#to_xml`) is not modelled yet".into(),
+                                    );
+                                    d.severity = crate::diagnostic::Severity::Error;
+                                    crate::emit::diagnostics::push(d);
+                                    return None;
+                                }
+                            }
+                            // `render body:` sends its value as it is: no
+                            // escape and no layout, as `plain:`, under the
+                            // response's default type unless the call names
+                            // one (an explicit `content_type:` wins below).
+                            // Taken after the loop: Rails picks it before
+                            // `plain:`, `html:` and a template, in any order.
+                            "body" => body_option = Some(v.clone()),
                             // Inline `render json: <expr>` — the body is
                             // the JSON encoding of the value. Encoding
                             // happens at runtime (JSON.generate for typed
@@ -854,6 +908,7 @@ pub(super) fn rewrite_render_to_views(
                             "locals" => {
                                 extract_template_locals_value(
                                     v,
+                                    &mut locals_group,
                                     &mut template_locals,
                                     &mut source_items,
                                     &mut dynamic_locals_span,
@@ -868,6 +923,63 @@ pub(super) fn rewrite_render_to_views(
                                 });
                             }
                         }
+                    }
+                    // A renderer (`json:`) runs before Rails reads `body:`,
+                    // so beside one the body is not sent. The value is
+                    // still evaluated, so one that is not a plain read
+                    // keeps the call as written.
+                    let json_given = entries.iter().any(|(key, _)| matches!(&*key.node,
+                        ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "json"));
+                    if json_given && body_option.as_ref().is_some_and(|v| !plain_render_value(v)) {
+                        return None;
+                    }
+                    // Beside `json:` and another mode the winner turns on
+                    // how `json:` and that mode are ordered (#2660), which
+                    // this does not model: the call stays as written.
+                    if json_given
+                        && body_option.is_some()
+                        && entries.iter().any(|(key, _)| matches!(&*key.node,
+                            ExprNode::Lit { value: Literal::Sym { value } }
+                                if matches!(value.as_str(), "plain" | "html" | "template" | "action")))
+                    {
+                        return None;
+                    }
+                    let body_option = body_option.filter(|_| !json_given);
+                    let body_wins = body_option.is_some();
+                    // Not answered as a string: Rails hands back an html-safe buffer, and no runtime marker carries
+                    // that past a local, so a later `render html:` would escape it again. A winning `body:` is sent instead.
+                    if to_string && body_from_html && !body_wins {
+                        let mut d = crate::lower::residue_diagnostic(
+                            "controller_render",
+                            "render_to_string_html",
+                            e.span,
+                            "html_safe_string_not_modelled",
+                            "`render_to_string html:` is not lowered: its html-safe result has no runtime marker to carry".into(),
+                        );
+                        d.severity = crate::diagnostic::Severity::Error;
+                        crate::emit::diagnostics::push(d);
+                        return None;
+                    }
+                    if let Some(v) = body_option {
+                        // The modes it wins over are not sent either, but
+                        // their values are evaluated: one that is not a
+                        // plain read keeps the call as written.
+                        if entries.iter().any(|(key, value)| matches!(&*key.node,
+                            ExprNode::Lit { value: Literal::Sym { value: k } }
+                                if matches!(k.as_str(), "plain" | "html" | "template" | "action"))
+                            && !plain_render_value(value))
+                        {
+                            return None;
+                        }
+                        // Rails sends the body as a String (`nil` is "",
+                        // 123 is "123"); only a String is sent as it is,
+                        // anything else keeps the call as written.
+                        if !string_render_body(&v) {
+                            return None;
+                        }
+                        body = Some((v, Some("text/plain")));
+                        name = None;
+                        dynamic_template = None;
                     }
                     if entries.iter().any(|(key, _)| matches!(&*key.node,
                         ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "json"))
@@ -945,6 +1057,31 @@ pub(super) fn rewrite_render_to_views(
                             ));
                         }
                         let Some((body_expr, tagged_content_type)) = body else { return None };
+                        // `render_to_string(body: x)` is `x`: Rails sends
+                        // a body as it is and leaves the response alone.
+                        // Not only `body:`: `plain:` and a String `xml:` answer their string the same way, where
+                        // `render(…)` would set the response and hand back nil.
+                        if to_string {
+                            // Rails applies `status:` and the other options
+                            // to the response even here, which the bare
+                            // body does not say: only a body with no other
+                            // option than `layout:` is answered here.
+                            if rest.iter().any(|(key, _)| !matches!(&*key.node,
+                                ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "layout"))
+                            {
+                                return None;
+                            }
+                            // Rails evaluates `layout:` and selects any
+                            // layout it names (`true` raises without one),
+                            // which the bare body drops: only `false` and
+                            // `nil` are dropped.
+                            if rest.iter().any(|(_, value)| !matches!(&*value.node,
+                                ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil }))
+                            {
+                                return None;
+                            }
+                            return Some(body_expr);
+                        }
                         rest.retain(|(k, v)| {
                             let is_layout_false = matches!(
                                 &*k.node,
@@ -997,6 +1134,7 @@ pub(super) fn rewrite_render_to_views(
                         0,
                         true,
                         &mut name,
+                        &mut locals_group,
                         &mut template_locals,
                         &mut source_items,
                         &mut dynamic_locals_span,
@@ -1017,6 +1155,7 @@ pub(super) fn rewrite_render_to_views(
                         0,
                         true,
                         &mut name,
+                        &mut locals_group,
                         &mut template_locals,
                         &mut source_items,
                         &mut dynamic_locals_span,
@@ -1179,6 +1318,23 @@ pub(super) fn rewrite_render_to_views(
             // resolves nowhere.
             let mut subclass_hook: Option<Symbol> = None;
             if contract.is_none() {
+                let explicit_fmt: Option<String> = if let (Some(f), true) = (feed_fmt, feed_qualified) {
+                    Some(f.to_string())
+                } else if is_turbo_stream {
+                    Some("turbo_stream".to_string())
+                } else if is_svg {
+                    Some("svg".to_string())
+                } else if css_qualified {
+                    Some("css".to_string())
+                } else if is_js {
+                    Some("js".to_string())
+                } else if is_md {
+                    Some("md".to_string())
+                } else if is_json {
+                    Some("json".to_string())
+                } else {
+                    None
+                };
                 let mut stems: Vec<(String, bool)> = vec![(contract_stem.clone(), false)];
                 if !is_json && !is_turbo_stream && !is_svg && !is_css && !is_md {
                     stems.push((format!("{}_json", view_method.as_str()), true));
@@ -1188,6 +1344,12 @@ pub(super) fn rewrite_render_to_views(
                         if let Some(c) = view_ivars.get(&(m.clone(), stem.clone())) {
                             contract = Some(c);
                             json_only = via_json_only;
+                            let resolved_fmt = if via_json_only {
+                                Some("json".to_string())
+                            } else {
+                                explicit_fmt.clone()
+                            };
+                            record_subclass_hook_target(&stem, view_method.as_str(), resolved_fmt);
                             subclass_hook = Some(subclass_template_hook_name(&stem));
                             break 'stems;
                         }
@@ -1323,6 +1485,7 @@ pub(super) fn rewrite_render_to_views(
                     arg_idx,
                     false,
                     &mut ignored_target,
+                    &mut locals_group,
                     &mut template_locals,
                     &mut source_items,
                     &mut dynamic_locals_span,
@@ -1344,7 +1507,7 @@ pub(super) fn rewrite_render_to_views(
             let mut bound_refs: Vec<Option<Expr>> = vec![None; template_locals.len()];
             let mut hook_winners: Vec<(Symbol, usize)> = Vec::new();
             let mut direct_winners: Vec<Option<usize>> = Vec::new();
-            if !is_jbuilder {
+            if subclass_hook.is_none() && !is_jbuilder {
                 view_args.push(flash_lookup(e.span, "notice"));
                 view_args.push(flash_lookup(e.span, "alert"));
                 if pass_action_name {
@@ -1376,22 +1539,32 @@ pub(super) fn rewrite_render_to_views(
                 if pass_path_parameters {
                     view_args.push(view_path_parameters(overlaid, e.span));
                 }
+            }
+            // For a virtual subclass hook, build and pass the locals hash
+            // independently of the first matching descendant's `is_jbuilder`
+            // flag so mixed jbuilder + ERB descendants each bind what they need.
+            if subclass_hook.is_some() || !is_jbuilder {
                 let non_lit_source: Vec<usize> = template_locals
                     .iter()
                     .enumerate()
-                    .filter(|(_, (_, v))| !matches!(&*v.node, ExprNode::Lit { .. }))
+                    .filter(|(_, (_, _, v))| !matches!(&*v.node, ExprNode::Lit { .. }))
                     .map(|(idx, _)| idx)
                     .collect();
                 let local_order_changed = if subclass_hook.is_some() {
-                    for (idx, (k, _)) in template_locals.iter().enumerate() {
-                        if template_locals.iter().rposition(|(ok, _)| ok == k) == Some(idx) {
+                    for (idx, (grp, k, _)) in template_locals.iter().enumerate() {
+                        if *grp == locals_group
+                            && template_locals
+                                .iter()
+                                .rposition(|(og, ok, _)| *og == locals_group && ok == k)
+                                == Some(idx)
+                        {
                             hook_winners.push((k.clone(), idx));
                         }
                     }
                     let hook_non_lit: Vec<usize> = hook_winners
                         .iter()
                         .map(|(_, idx)| *idx)
-                        .filter(|idx| !matches!(&*template_locals[*idx].1.node, ExprNode::Lit { .. }))
+                        .filter(|idx| !matches!(&*template_locals[*idx].2.node, ExprNode::Lit { .. }))
                         .collect();
                     hook_non_lit != non_lit_source
                 } else if let Some(c) = contract {
@@ -1399,14 +1572,16 @@ pub(super) fn rewrite_render_to_views(
                         .locals
                         .iter()
                         .map(|(local_name, _)| {
-                            template_locals.iter().rposition(|(k, _)| k == local_name)
+                            template_locals
+                                .iter()
+                                .rposition(|(grp, k, _)| *grp == locals_group && k == local_name)
                         })
                         .collect();
                     let non_lit_emitted: Vec<usize> = direct_winners
                         .iter()
                         .flatten()
                         .copied()
-                        .filter(|idx| !matches!(&*template_locals[*idx].1.node, ExprNode::Lit { .. }))
+                        .filter(|idx| !matches!(&*template_locals[*idx].2.node, ExprNode::Lit { .. }))
                         .collect();
                     non_lit_emitted != non_lit_source
                 } else {
@@ -1432,7 +1607,7 @@ pub(super) fn rewrite_render_to_views(
                         },
                         RenderSourceItem::Local(_) => false,
                     });
-                let has_computed_local = template_locals.iter().any(|(_, v)| {
+                let has_computed_local = template_locals.iter().any(|(_, _, v)| {
                     !matches!(
                         &*v.node,
                         ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. }
@@ -1445,7 +1620,7 @@ pub(super) fn rewrite_render_to_views(
                     for item in &mut source_items {
                         match item {
                             RenderSourceItem::Local(idx) => {
-                                let v = &template_locals[*idx].1;
+                                let v = &template_locals[*idx].2;
                                 if !matches!(&*v.node, ExprNode::Lit { .. }) {
                                     let var_name = alloc_temp("_rh_local");
                                     local_eval_binds.push(Expr::new(
@@ -1500,6 +1675,10 @@ pub(super) fn rewrite_render_to_views(
                                         if !matches!(&*value.node, ExprNode::Lit { .. }) {
                                             let var_name = alloc_temp("_rh_opt");
                                             let span = value.span;
+                                            // Materialize a fresh keyword Hash copy at the splat's
+                                            // original position so later local expressions mutating
+                                            // the source Hash cannot alter this splat's entries.
+                                            let snapshot = materialize_kwarg_splat(value.clone(), span);
                                             local_eval_binds.push(Expr::new(
                                                 span,
                                                 ExprNode::Assign {
@@ -1507,7 +1686,7 @@ pub(super) fn rewrite_render_to_views(
                                                         id: VarId(0),
                                                         name: var_name.clone(),
                                                     },
-                                                    value: value.clone(),
+                                                    value: snapshot,
                                                 },
                                             ));
                                             *value = Expr::new(
@@ -1555,6 +1734,7 @@ pub(super) fn rewrite_render_to_views(
                                     let span = expr.span;
                                     let mut rhs = expr.clone();
                                     rhs.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+                                    let snapshot = materialize_kwarg_splat(rhs, span);
                                     local_eval_binds.push(Expr::new(
                                         span,
                                         ExprNode::Assign {
@@ -1562,7 +1742,7 @@ pub(super) fn rewrite_render_to_views(
                                                 id: VarId(0),
                                                 name: var_name.clone(),
                                             },
-                                            value: rhs,
+                                            value: snapshot,
                                         },
                                     ));
                                     let mut replacement = Expr::new(
@@ -1581,6 +1761,7 @@ pub(super) fn rewrite_render_to_views(
                     }
                 }
                 if subclass_hook.is_none()
+                    && !is_jbuilder
                     && let Some(c) = contract
                 {
                     for ((_, needs_presence), winner) in c.locals.iter().zip(direct_winners.iter())
@@ -1588,7 +1769,7 @@ pub(super) fn rewrite_render_to_views(
                         let arg = match winner {
                             Some(idx) => bound_refs[*idx]
                                 .clone()
-                                .unwrap_or_else(|| template_locals[*idx].1.clone()),
+                                .unwrap_or_else(|| template_locals[*idx].2.clone()),
                             None => Expr::new(e.span, ExprNode::Lit { value: Literal::Nil }),
                         };
                         view_args.push(arg);
@@ -1608,13 +1789,13 @@ pub(super) fn rewrite_render_to_views(
             let view_method = crate::lower::view::view_method_name(view_method.as_str());
             let view_call = match subclass_hook {
                 Some(hook) => {
-                    let hook_args = if !is_jbuilder && !hook_winners.is_empty() {
+                    let hook_args = if !hook_winners.is_empty() {
                         let entries: Vec<(Expr, Expr)> = hook_winners
                             .iter()
                             .map(|(k, idx)| {
                                 let val = bound_refs[*idx]
                                     .clone()
-                                    .unwrap_or_else(|| template_locals[*idx].1.clone());
+                                    .unwrap_or_else(|| template_locals[*idx].2.clone());
                                 (str_lit(e.span, k.as_str()), val)
                             })
                             .collect();
@@ -1718,6 +1899,43 @@ pub(super) fn rewrite_render_to_views(
     })
 }
 
+std::thread_local! {
+    static SUBCLASS_HOOK_TARGETS: std::cell::RefCell<crate::det::HashMap<String, (String, Option<String>)>> =
+        std::cell::RefCell::new(crate::det::HashMap::default());
+}
+
+pub(super) fn clear_subclass_hook_targets() {
+    SUBCLASS_HOOK_TARGETS.with(|m| m.borrow_mut().clear());
+}
+
+pub(super) fn take_subclass_hook_targets() -> crate::det::HashMap<String, (String, Option<String>)> {
+    SUBCLASS_HOOK_TARGETS.with(|m| std::mem::take(&mut *m.borrow_mut()))
+}
+
+fn record_subclass_hook_target(stem: &str, template: &str, format: Option<String>) {
+    SUBCLASS_HOOK_TARGETS.with(|m| {
+        m.borrow_mut()
+            .entry(stem.to_string())
+            .or_insert_with(|| (template.to_string(), format));
+    });
+}
+
+fn materialize_kwarg_splat(inner: Expr, span: Span) -> Expr {
+    Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                span,
+                ExprNode::Hash { entries: Vec::new(), kwargs: false },
+            )),
+            method: Symbol::from("merge"),
+            args: vec![Expr::new(span, ExprNode::KeywordSplat { value: inner })],
+            block: None,
+            parenthesized: true,
+        },
+    )
+}
+
 /// The virtual template hook for a format-qualified view stem:
 /// `show_json` → `__template_show_json`. Named by the STEM, not the
 /// module, so an inheritor's override and the defining controller's
@@ -1728,6 +1946,29 @@ pub(super) fn subclass_template_hook_name(stem: &str) -> Symbol {
 
 /// A String-literal expression (for the action_name/controller_name
 /// view args passed from the controller).
+/// A render option's value whose evaluation can be skipped: a literal, a
+/// variable, constant or `self` read, or a String, Array or Hash built
+/// from those. Anything else may do something when Ruby evaluates it.
+/// A `body:` value that is a String as written: typed `String`, a String
+/// literal, or an interpolation.
+fn string_render_body(e: &Expr) -> bool {
+    matches!(e.ty.as_ref(), Some(Ty::Str))
+        || matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. })
+}
+
+fn plain_render_value(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } | ExprNode::SelfRef => true,
+        ExprNode::StringInterp { parts } => parts.iter().all(|part| match part {
+            crate::expr::InterpPart::Expr { expr } => plain_render_value(expr),
+            _ => true,
+        }),
+        ExprNode::Array { elements, .. } => elements.iter().all(plain_render_value),
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| plain_render_value(k) && plain_render_value(v)),
+        _ => false,
+    }
+}
+
 fn str_lit(span: Span, s: &str) -> Expr {
     Expr::new(span, ExprNode::Lit { value: Literal::Str { value: s.to_string() } })
 }
@@ -2166,6 +2407,59 @@ fn merge_or_append_kwarg(args: &mut Vec<Expr>, key: &str, value: &str, span: Spa
     if already_set {
         return;
     }
+    // If an opaque keyword splat (`**opts`, `**`) appears among the trailing
+    // arguments, place the default BEFORE the first opaque splat so a
+    // forwarded `content_type:` override inside `opts` wins (Ruby kwargs are
+    // last-wins), while calls without one still receive the default.
+    let first_opaque_splat = args.iter().enumerate().skip(1).find_map(|(idx, arg)| {
+        let is_erased = arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0;
+        let opaque = match &*arg.node {
+            ExprNode::KeywordSplat { .. }
+            | ExprNode::ForwardKeywords
+            | ExprNode::ForwardKeywordsWithPairs { .. } => true,
+            _ if is_erased => true,
+            _ => false,
+        };
+        opaque.then_some(idx)
+    });
+    if let Some(splat_idx) = first_opaque_splat {
+        match &*args[splat_idx].node {
+            ExprNode::ForwardKeywords => {
+                args[splat_idx] = Expr::new(
+                    args[splat_idx].span,
+                    ExprNode::ForwardKeywordsWithPairs {
+                        entries: vec![(key_node, val_node)],
+                    },
+                );
+                return;
+            }
+            ExprNode::ForwardKeywordsWithPairs { entries } => {
+                let mut new_entries = Vec::with_capacity(entries.len() + 1);
+                new_entries.push((key_node, val_node));
+                new_entries.extend(entries.iter().cloned());
+                args[splat_idx] = Expr::new(
+                    args[splat_idx].span,
+                    ExprNode::ForwardKeywordsWithPairs {
+                        entries: new_entries,
+                    },
+                );
+                return;
+            }
+            _ => {
+                args.insert(
+                    splat_idx,
+                    Expr::new(
+                        span,
+                        ExprNode::Hash {
+                            entries: vec![(key_node, val_node)],
+                            kwargs: true,
+                        },
+                    ),
+                );
+                return;
+            }
+        }
+    }
     if let Some(last) = args.last_mut() {
         match &*last.node {
             ExprNode::Hash { entries, kwargs: true } => {
@@ -2332,8 +2626,15 @@ pub(super) fn rewrite_assoc_through_parent_typed(
         if !inner_args.is_empty() {
             return None;
         }
-        let ExprNode::Ivar { name: parent_name } = &*inner_recv.node else {
-            return None;
+        // The owner is an ivar (`@article.comments`) or, for `build`, a
+        // helper the action calls bare (`current_user.auctions.build`):
+        // the expansion captures the owner once, before the attributes,
+        // so the call runs once as Rails' does. Create/Find/FindBy name
+        // the owner again in their expansion, so they keep to ivars.
+        let parent_name = match &*inner_recv.node {
+            ExprNode::Ivar { name } => name,
+            ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() && matches!(kind, AssocKind::Build) => method,
+            _ => return None,
         };
         // The class and foreign key come from the declaration
         // (`class_name:`, `foreign_key:`) the parent's analyzed class
@@ -3265,6 +3566,24 @@ pub(super) fn rewrite_request_format(expr: &Expr) -> Expr {
                 },
             ))
         }
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "format="
+                && args.len() == 1
+                && matches!(&*recv.node, ExprNode::Send { recv: None, method, args, block: None, .. }
+                    if method.as_str() == "request" && args.is_empty())
+                && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { .. } }) =>
+        {
+            Some(Expr::new(
+                e.span,
+                ExprNode::Assign {
+                    target: LValue::Attr {
+                        recv: Expr::new(e.span, ExprNode::SelfRef),
+                        name: Symbol::from("request_format"),
+                    },
+                    value: args[0].clone(),
+                },
+            ))
+        }
         _ => None,
     })
 }
@@ -3555,7 +3874,9 @@ pub(super) fn rewrite_redirect_to(
                     )
                 }
                 ExprNode::Send { recv: None, method: m, args: m_args, block: m_block, parenthesized }
-                    if m.as_str().ends_with("_path") && !shadowed.contains(m) =>
+                    if m.as_str().ends_with("_path")
+                        && !shadowed.contains(m)
+                        && route_helper_query_splat_index(m.as_str(), m_args, route_helpers).is_none() =>
                 {
                     Expr::new(
                         first.span,
@@ -3652,13 +3973,10 @@ pub(super) fn rewrite_response_location_kwarg(expr: &Expr, route_helpers: &crate
     })
 }
 
-/// If `arg` is a kwarg-Hash with a `location:` entry whose value is
-/// a polymorphic record ref (Ivar), rewrite that entry's value to a
-/// path-helper call. Other shapes pass through untouched.
-fn rewrite_location_in_kwargs(arg: &Expr, route_helpers: &crate::det::HashMap<String, Vec<bool>>) -> Expr {
-    let ExprNode::Hash { entries, kwargs: true } = &*arg.node else {
-        return arg.clone();
-    };
+fn rewrite_location_entries(
+    entries: &[(Expr, Expr)],
+    route_helpers: &crate::det::HashMap<String, Vec<bool>>,
+) -> Option<Vec<(Expr, Expr)>> {
     let mut changed = false;
     let new_entries: Vec<(Expr, Expr)> = entries
         .iter()
@@ -3680,16 +3998,82 @@ fn rewrite_location_in_kwargs(arg: &Expr, route_helpers: &crate::det::HashMap<St
             }
         })
         .collect();
-    if !changed {
-        return arg.clone();
+    changed.then_some(new_entries)
+}
+
+fn rewrite_location_in_splat(
+    expr: &Expr,
+    route_helpers: &crate::det::HashMap<String, Vec<bool>>,
+) -> Option<Expr> {
+    match &*expr.node {
+        ExprNode::Hash { entries, kwargs } => {
+            let new_entries = rewrite_location_entries(entries, route_helpers)?;
+            let mut out = Expr::new(
+                expr.span,
+                ExprNode::Hash { entries: new_entries, kwargs: *kwargs },
+            );
+            out.decisions = expr.decisions;
+            Some(out)
+        }
+        ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized }
+            if method.as_str() == "merge" && args.len() == 1 =>
+        {
+            let new_recv = rewrite_location_in_splat(recv, route_helpers);
+            let new_arg = rewrite_location_in_splat(&args[0], route_helpers);
+            if new_recv.is_none() && new_arg.is_none() {
+                return None;
+            }
+            let mut out = Expr::new(
+                expr.span,
+                ExprNode::Send {
+                    recv: Some(new_recv.unwrap_or_else(|| recv.clone())),
+                    method: method.clone(),
+                    args: vec![new_arg.unwrap_or_else(|| args[0].clone())],
+                    block: None,
+                    parenthesized: *parenthesized,
+                },
+            );
+            out.decisions = expr.decisions;
+            Some(out)
+        }
+        _ => None,
     }
-    Expr::new(
-        arg.span,
-        ExprNode::Hash {
-            entries: new_entries,
-            kwargs: true,
-        },
-    )
+}
+
+/// If `arg` is a kwarg-Hash (or keyword splat / forwarded kwargs) with a
+/// `location:` entry whose value is a polymorphic record ref (Ivar), rewrite
+/// that entry's value to a path-helper call. Other shapes pass through untouched.
+fn rewrite_location_in_kwargs(arg: &Expr, route_helpers: &crate::det::HashMap<String, Vec<bool>>) -> Expr {
+    match &*arg.node {
+        ExprNode::Hash { entries, kwargs: true } => {
+            let Some(new_entries) = rewrite_location_entries(entries, route_helpers) else {
+                return arg.clone();
+            };
+            Expr::new(
+                arg.span,
+                ExprNode::Hash { entries: new_entries, kwargs: true },
+            )
+        }
+        ExprNode::ForwardKeywordsWithPairs { entries } => {
+            let Some(new_entries) = rewrite_location_entries(entries, route_helpers) else {
+                return arg.clone();
+            };
+            Expr::new(
+                arg.span,
+                ExprNode::ForwardKeywordsWithPairs { entries: new_entries },
+            )
+        }
+        ExprNode::KeywordSplat { value } => {
+            let Some(new_val) = rewrite_location_in_splat(value, route_helpers) else {
+                return arg.clone();
+            };
+            Expr::new(arg.span, ExprNode::KeywordSplat { value: new_val })
+        }
+        _ if arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => {
+            rewrite_location_in_splat(arg, route_helpers).unwrap_or_else(|| arg.clone())
+        }
+        _ => arg.clone(),
+    }
 }
 
 /// `RouteHelpers.<ivar_name>_path(@<ivar_name>.id)` — the explicit form

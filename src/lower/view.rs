@@ -31,22 +31,90 @@ use crate::ident::Symbol;
 /// to the String entry point before expression types are available.
 /// Rails' nil/false fallback remains outside this numeric/String seam;
 /// do not synthesize Ruby `||` into targets with different truthiness.
-pub(crate) fn pluralize_helper_call(count: Expr, word: Expr) -> Expr {
+/// Extract the explicit plural expression from the 3rd argument of
+/// `pluralize(count, singular, plural)` or `pluralize(count, singular, plural: expr)`.
+/// Rejects other keyword options (e.g. `locale:`), splats, and forwarding forms.
+pub(crate) fn extract_pluralize_plural_arg(arg: &Expr) -> Option<&Expr> {
+    match &*arg.node {
+        ExprNode::Hash { entries, kwargs: true } => match entries.as_slice() {
+            [(k, v)]
+                if matches!(
+                    &*k.node,
+                    ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "plural"
+                ) =>
+            {
+                Some(v)
+            }
+            _ => None,
+        },
+        ExprNode::Hash { .. }
+        | ExprNode::KeywordSplat { .. }
+        | ExprNode::ForwardKeywords
+        | ExprNode::ForwardKeywordsWithPairs { .. }
+        | ExprNode::Splat { .. } => None,
+        _ => Some(arg),
+    }
+}
+
+pub(crate) fn pluralize_call_args_valid(args: &[Expr]) -> bool {
+    matches!(args.len(), 2 | 3)
+        && !matches!(&*args[0].node, ExprNode::Splat { .. })
+        && !matches!(&*args[1].node, ExprNode::Splat { .. })
+        && (args.len() == 2 || extract_pluralize_plural_arg(&args[2]).is_some())
+}
+
+pub(crate) fn pluralize_helper_call(count: Expr, word: Expr, plural: Option<Expr>) -> Expr {
     let span = count.span;
-    let mut label = Expr::new(span, ExprNode::Send {
-        recv: Some(count),
-        method: crate::ident::Symbol::from("to_s"),
-        args: vec![],
-        block: None,
-        parenthesized: false,
-    });
+    let mut label = if plural.is_some() {
+        match &*count.node {
+            ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } } => {
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: "0".to_string() } })
+            }
+            ExprNode::Lit { value: Literal::Bool { value: true } } => {
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: "true".to_string() } })
+            }
+            ExprNode::Lit {
+                value: Literal::Int { .. }
+                    | Literal::Float { .. }
+                    | Literal::Str { .. }
+                    | Literal::Sym { .. },
+            } => Expr::new(span, ExprNode::Send {
+                recv: Some(count),
+                method: crate::ident::Symbol::from("to_s"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            }),
+            _ => Expr::new(span, ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Const {
+                    path: vec![crate::ident::Symbol::from("Inflector")],
+                })),
+                method: crate::ident::Symbol::from("pluralize_count_label"),
+                args: vec![count],
+                block: None,
+                parenthesized: true,
+            }),
+        }
+    } else {
+        Expr::new(span, ExprNode::Send {
+            recv: Some(count),
+            method: crate::ident::Symbol::from("to_s"),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        })
+    };
     label.ty = Some(crate::ty::Ty::Str);
+    let (method, args) = match plural {
+        Some(p) => ("pluralize_formatted_with", vec![label, word, p]),
+        None => ("pluralize_formatted", vec![label, word]),
+    };
     let mut call = Expr::new(span, ExprNode::Send {
         recv: Some(Expr::new(span, ExprNode::Const {
             path: vec![crate::ident::Symbol::from("Inflector")],
         })),
-        method: crate::ident::Symbol::from("pluralize_formatted"),
-        args: vec![label, word],
+        method: crate::ident::Symbol::from(method),
+        args,
         block: None,
         parenthesized: true,
     });
@@ -92,10 +160,13 @@ pub enum ViewHelperKind<'a> {
     /// `static_classes` is the folded `.class` shortcuts, `value` the
     /// hash `class:`'s own (scalar) value.
     HamlClass { static_classes: &'a Expr, value: &'a Expr },
-    /// `<%= pluralize(count, "word") %>`.
-    Pluralize { count: &'a Expr, word: &'a Expr },
+    /// `<%= pluralize(count, "word" [, "words"]) %>`.
+    Pluralize { count: &'a Expr, word: &'a Expr, plural: Option<&'a Expr> },
     /// `<%= truncate(text [, opts]) %>`.
     Truncate { text: &'a Expr, opts: Option<&'a Expr> },
+    /// `<%= escape_javascript(text) %>` / `j(text)` — Rails' `JS_ESCAPE_MAP`; the result is html-safe only when the
+    /// text was, so ordinary text is HTML-escaped after.
+    EscapeJavascript { text: &'a Expr },
     /// `<%= word_wrap(text [, opts]) %>` — returns ordinary text, so
     /// the lowering must escape the result before appending it.
     WordWrap { text: &'a Expr, opts: Option<&'a Expr> },
@@ -181,6 +252,12 @@ pub enum RenderPartial<'a> {
         /// An explicit `object:`, which Rails binds under the partial's
         /// `as:` name whatever `locals:` holds.
         object: Option<&'a Expr>,
+    },
+    /// `render "lists/more", **more` (or `render "lists/more", a: 1, **more`) —
+    /// a named partial whose locals arrive as a runtime Hash / keyword splat.
+    NamedSplat {
+        partial: &'a str,
+        hash: &'a Expr,
     },
     /// `render partial: "stories/listdetail", collection: stories, as:
     /// :story` — the explicit-kwarg collection form: iterate `collection`,
@@ -382,27 +459,46 @@ pub fn classify_render_partial<'a>(
             _ => None,
         },
         [a, b] => {
+            if let ExprNode::Lit { value: Literal::Str { value: partial } } = &*a.node {
+                match &*b.node {
+                    ExprNode::Hash { entries, .. } => {
+                        // Shorthand locals (`render "comments/comment", :comment =>
+                        // c, :show_story => true`): Rails treats the whole hash as
+                        // locals, so it rides in `locals` for by-name binding —
+                        // record via the singular-of-dir convention, the rest at
+                        // their trailing extra-param positions. Dropping the
+                        // non-first entries lost /comments' show_story and /s's
+                        // show_tree_lines. `arg` stays for emitters that only
+                        // consume the first-entry convention.
+                        let arg = entries.first().map(|(_k, v)| v);
+                        return Some(RenderPartial::Named {
+                            partial: partial.as_str(),
+                            arg,
+                            locals: Some(entries),
+                            object: None,
+                        });
+                    }
+                    ExprNode::KeywordSplat { value } => {
+                        return Some(RenderPartial::NamedSplat {
+                            partial: partial.as_str(),
+                            hash: value,
+                        });
+                    }
+                    _ if (b.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0)
+                        || matches!(&*b.node, ExprNode::Send { method, .. } if method.as_str() == "merge") =>
+                    {
+                        return Some(RenderPartial::NamedSplat {
+                            partial: partial.as_str(),
+                            hash: b,
+                        });
+                    }
+                    _ => return None,
+                }
+            }
             let ExprNode::Hash { entries, .. } = &*b.node else {
                 return None;
             };
-            let ExprNode::Lit { value: Literal::Str { value: partial } } = &*a.node else {
-                return classify_object_render_locals(a, entries, is_local, is_options_ivar);
-            };
-            // Shorthand locals (`render "comments/comment", :comment =>
-            // c, :show_story => true`): Rails treats the whole hash as
-            // locals, so it rides in `locals` for by-name binding —
-            // record via the singular-of-dir convention, the rest at
-            // their trailing extra-param positions. Dropping the
-            // non-first entries lost /comments' show_story and /s's
-            // show_tree_lines. `arg` stays for emitters that only
-            // consume the first-entry convention.
-            let arg = entries.first().map(|(_k, v)| v);
-            Some(RenderPartial::Named {
-                partial: partial.as_str(),
-                arg,
-                locals: Some(entries),
-                object: None,
-            })
+            classify_object_render_locals(a, entries, is_local, is_options_ivar)
         }
         _ => None,
     }
@@ -857,10 +953,19 @@ pub fn classify_view_helper<'a>(
             record: &args[0],
             prefix: Some(&args[1]),
         }),
-        ("pluralize", 2) => Some(ViewHelperKind::Pluralize {
+        ("pluralize", 2) if pluralize_call_args_valid(args) => Some(ViewHelperKind::Pluralize {
             count: &args[0],
             word: &args[1],
+            plural: None,
         }),
+        ("pluralize", 3) if pluralize_call_args_valid(args) => {
+            Some(ViewHelperKind::Pluralize {
+                count: &args[0],
+                word: &args[1],
+                plural: extract_pluralize_plural_arg(&args[2]),
+            })
+        }
+        ("escape_javascript" | "j", 1) => Some(ViewHelperKind::EscapeJavascript { text: &args[0] }),
         ("truncate", 1) => Some(ViewHelperKind::Truncate {
             text: &args[0],
             opts: None,
@@ -985,6 +1090,15 @@ pub enum FormBuilderMethod {
     CheckBox,
     RadioButton,
     Select,
+    /// `collection_select(field, collection, value_method, text_method,
+    /// options, html_options)`: `Tags::CollectionSelect`, a `select`
+    /// whose options are `options_from_collection_for_select` over the
+    /// collection, selected by the record's value (or `selected:`).
+    CollectionSelect,
+    /// `collection_check_boxes(field, collection, value_method,
+    /// text_method)`, with or without a block: `Tags::CollectionCheckBoxes`.
+    /// The forms it lowers are `collection_check_boxes_refusal`'s.
+    CollectionCheckBoxes,
     Button,
     UrlField,
     EmailField,
@@ -1007,6 +1121,9 @@ pub enum FormBuilderMethod {
     /// is formatted; the calls whose value the lowering can't format are
     /// refused at analyze (`unlowered_form_builder_calls`).
     DatetimeLocalField,
+    /// `time_select`: `Tags::TimeSelect`, the date as three hidden fields, then the hour and minute selects
+    /// (`ViewHelpers.time_select_html`). The forms it lowers are `time_select_refusal`'s.
+    TimeSelect,
     FileField,
     RichTextArea,
     /// `form.fields_for :settings, obj do |nested| … end` — Rails'
@@ -1160,7 +1277,8 @@ pub fn form_builder_overrides_in(classes: &[crate::dialect::LibraryClass]) -> cr
                     continue;
                 }
                 for m in owner.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
-                    if classify_form_builder_method(m.name.as_str()).is_some() {
+                    // `index` too, which no FormBuilderMethod names: a builder's own `index` takes `form.index` from the stock read.
+                    if classify_form_builder_method(m.name.as_str()).is_some() || m.name.as_str() == "index" {
                         overrides.insert(m.name.as_str().to_string());
                     }
                 }
@@ -1206,6 +1324,61 @@ pub fn nested_attribute_associations(app: &crate::App) -> crate::det::HashMap<(S
             }
         }
     }
+    // A writer a plain module the model includes defines (ingest splices a concern's `included do`, not a module's
+    // methods): Rails' `nested_attributes_association?` answers by `respond_to?`, so the module's writer counts.
+    let modules: crate::det::HashMap<&str, &crate::dialect::LibraryClass> =
+        app.library_classes.iter().filter(|c| c.is_module).map(|c| (c.name.0.as_str(), c)).collect();
+    let models: crate::det::HashMap<&str, &crate::dialect::Model> = app.models.iter().map(|m| (m.name.0.as_str(), m)).collect();
+    let included = |model: &crate::dialect::Model| -> Vec<String> {
+        model.body.iter().filter_map(|item| match item {
+            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
+                crate::expr::ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "include" => Some(args.iter().filter_map(|a| match &*a.node {
+                    crate::expr::ExprNode::Const { path } => Some(path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::")),
+                    _ => None,
+                }).collect::<Vec<_>>()),
+                _ => None,
+            },
+            _ => None,
+        }).flatten().collect()
+    };
+    for model in &app.models {
+        // Ruby's lookup order: the model's later includes first, each followed by what it includes, then the parent
+        // model's. The first definition of a name decides it.
+        let mut order: Vec<String> = Vec::new();
+        let mut lineage = Some(model);
+        let mut seen_models = crate::det::HashSet::default();
+        while let Some(m) = lineage {
+            if !seen_models.insert(m.name.0.as_str()) { break; }
+            let mut stack: Vec<String> = included(m);
+            while let Some(name) = stack.pop() {
+                if order.contains(&name) { continue; }
+                order.push(name.clone());
+                if let Some(module) = modules.get(name.as_str()) {
+                    stack.extend(module.includes.iter().map(|i| i.0.as_str().to_string()));
+                }
+            }
+            lineage = m.parent.as_ref().and_then(|p| models.get(p.0.as_str()).copied());
+        }
+        let writes = |assoc: &str| -> bool {
+            let writer = format!("{assoc}_attributes=");
+            for name in &order {
+                let Some(module) = modules.get(name.as_str()) else { continue };
+                if let Some(m) = module.methods.iter().find(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == writer) {
+                    return m.visibility == crate::dialect::MethodVisibility::Public;
+                }
+            }
+            false
+        };
+        for association in model.associations() {
+            let (name, collection) = match association {
+                Association::HasMany { name, .. } | Association::HasAndBelongsToMany { name, .. } => (name, true),
+                Association::HasOne { name, .. } | Association::BelongsTo { name, .. } => (name, false),
+            };
+            if writes(name.as_str()) {
+                out.entry((model.name.0.as_str().to_string(), name.as_str().to_string())).or_insert(collection);
+            }
+        }
+    }
     out
 }
 
@@ -1221,6 +1394,8 @@ pub fn classify_form_builder_method(method: &str) -> Option<FormBuilderMethod> {
         "fields_for" => Some(FormBuilderMethod::FieldsFor),
         "radio_button" => Some(FormBuilderMethod::RadioButton),
         "select" => Some(FormBuilderMethod::Select),
+        "collection_select" => Some(FormBuilderMethod::CollectionSelect),
+        "collection_check_boxes" | "collection_checkboxes" => Some(FormBuilderMethod::CollectionCheckBoxes),
         "button" => Some(FormBuilderMethod::Button),
         "url_field" => Some(FormBuilderMethod::UrlField),
         "email_field" => Some(FormBuilderMethod::EmailField),
@@ -1229,7 +1404,8 @@ pub fn classify_form_builder_method(method: &str) -> Option<FormBuilderMethod> {
         "search_field" => Some(FormBuilderMethod::SearchField),
         "telephone_field" | "phone_field" => Some(FormBuilderMethod::TelephoneField),
         "color_field" => Some(FormBuilderMethod::ColorField),
-        "datetime_local_field" => Some(FormBuilderMethod::DatetimeLocalField),
+        "datetime_local_field" | "datetime_field" => Some(FormBuilderMethod::DatetimeLocalField),
+        "time_select" => Some(FormBuilderMethod::TimeSelect),
         // The INPUT TAG only. Receiving the upload is Active Storage,
         // which is deferred by design — but rendering `<input
         // type="file">` needs none of it, and without this the call
@@ -1242,6 +1418,212 @@ pub fn classify_form_builder_method(method: &str) -> Option<FormBuilderMethod> {
         // the emit as a literal `form.rich_text_area(…)` with `form`
         // unbound, which is a NameError on every render of the page.
         "rich_text_area" | "rich_textarea" => Some(FormBuilderMethod::RichTextArea),
+        _ => None,
+    }
+}
+
+/// Why a `form.collection_check_boxes` call has no lowering, or `None`
+/// for the forms it has (`form_builder::emit_collection_check_boxes`),
+/// so the analysis refuses exactly what the lowering declines.
+///
+/// Lowered: the field, collection, and value and text methods named by
+/// literals, the value method `:id` (a primary key's `to_s` is already
+/// the sanitized suffix Rails' `sanitize_attribute_name` gives the box's
+/// id); no options but a literal `include_hidden:`; and a block, if any,
+/// that uses its builder only as `check_box`/`checkbox`, `label`, `text`,
+/// `value` or `object`, each without arguments.
+pub fn collection_check_boxes_refusal(args: &[Expr], block: Option<&Expr>) -> Option<&'static str> {
+    let literal = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+        _ => None,
+    };
+    let [field, _collection, value_method, text_method, rest @ ..] = args else {
+        return Some("it needs the field, the collection, and the value and text methods");
+    };
+    if literal(field).is_none() || literal(text_method).is_none() {
+        return Some("the field and the text method must be literal Symbols or Strings");
+    }
+    if literal(value_method).as_deref() != Some("id") {
+        return Some("only an `:id` value method is lowered: another value's box id is sanitized at render (`sanitize_attribute_name`), which has no lowering");
+    }
+    for option in rest {
+        let ExprNode::Hash { entries, .. } = &*option.node else {
+            return Some("its options must be literal Hashes");
+        };
+        for (k, v) in entries {
+            let allowed = literal(k).as_deref() == Some("include_hidden")
+                && matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { .. } });
+            if !allowed {
+                return Some("an option other than a literal `include_hidden:` (`checked:`, html attributes, …) is not modeled");
+            }
+        }
+    }
+    let Some(block) = block else { return None };
+    let ExprNode::Lambda { params, extra_params, rest_param: None, body, .. } = &*block.node else {
+        return Some("its block must take the builder as its one parameter");
+    };
+    let [builder] = params.as_slice() else {
+        return Some("its block must take the builder as its one parameter");
+    };
+    if !extra_params.is_empty() {
+        return Some("its block must take the builder as its one parameter");
+    }
+    fn uses_only_known(e: &Expr, builder: &crate::ident::Symbol) -> bool {
+        // An inner block naming its own parameter like the builder would
+        // shadow it: its calls are on another object.
+        if let ExprNode::Lambda { params, extra_params, rest_param, block_param, block_locals, .. } = &*e.node
+            && (params.contains(builder)
+                || extra_params.iter().any(|p| &p.name == builder)
+                || rest_param.as_ref() == Some(builder)
+                || block_param.as_ref() == Some(builder)
+                || block_locals.contains(builder))
+        {
+            return false;
+        }
+        if let ExprNode::Send { recv: Some(r), method, args, block, .. } = &*e.node
+            && matches!(&*r.node, ExprNode::Var { name, .. } if name == builder)
+        {
+            return args.is_empty()
+                && block.is_none()
+                && matches!(method.as_str(), "check_box" | "checkbox" | "label" | "text" | "value" | "object");
+        }
+        if matches!(&*e.node, ExprNode::Var { name, .. } if name == builder) {
+            return false;
+        }
+        let mut ok = true;
+        e.node.for_each_child(&mut |c| ok &= uses_only_known(c, builder));
+        ok
+    }
+    if !uses_only_known(body, builder) {
+        return Some("its block uses the builder other than as `check_box`, `label`, `text`, `value` or `object` without arguments, or rebinds its name");
+    }
+    None
+}
+
+/// Why a `form.collection_select` call has no lowering, or `None` for the
+/// forms `form_builder::emit_collection_select` writes as Rails does.
+///
+/// Lowered: the field, value and text methods named by literals; options,
+/// if any, a literal Hash of `include_blank:`, `prompt:` and `selected:`
+/// (Rails' collection options), then a literal Hash of HTML attributes.
+/// Refused: `disabled:` among the options (it disables options, which the
+/// lowering does not model), a `multiple:` select (its selection compares
+/// as a collection), and options passed in a variable (the split between
+/// the two hashes is positional).
+pub fn collection_select_refusal(args: &[Expr]) -> Option<&'static str> {
+    let literal = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } });
+    let [field, _collection, value_method, text_method, rest @ ..] = args else {
+        return Some("it needs the field, the collection, and the value and text methods");
+    };
+    if !literal(field) || !literal(value_method) || !literal(text_method) {
+        return Some("needs its collection, then its value and text methods as literal Symbols or Strings: each option reads them by name, and a method named at render has no lowering");
+    }
+    // Symbol keys only: the lowering reads options and attributes by Symbol
+    // and would drop a String-keyed one (`"class" => "pick"`) unwritten.
+    let keys = |e: &Expr| -> Option<Vec<String>> {
+        let ExprNode::Hash { entries, .. } = &*e.node else { return None };
+        entries
+            .iter()
+            .map(|(k, _)| match &*k.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    let (options, html) = (rest.first(), rest.get(1));
+    if rest.len() > 2 {
+        return Some("takes at most its options and its HTML attributes");
+    }
+    if let Some(options) = options {
+        let Some(keys) = keys(options) else {
+            return Some("its options must be a literal Hash with Symbol keys: which keys are options and which HTML attributes is decided by position");
+        };
+        if keys.iter().any(|k| !matches!(k.as_str(), "include_blank" | "prompt" | "selected")) {
+            return Some("an option other than `include_blank:`, `prompt:` or `selected:` (`disabled:` disables options) is not modeled");
+        }
+        // The lowering writes the blank option for a literal; one decided
+        // at render it would leave out.
+        if let ExprNode::Hash { entries, .. } = &*options.node
+            && entries.iter().any(|(k, v)| {
+                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "include_blank")
+                    && !matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { .. } | Literal::Str { .. } | Literal::Nil })
+            })
+        {
+            return Some("an `include_blank:` that is not a literal true, false or String is decided at render, which the lowering does not model");
+        }
+    }
+    if let Some(html) = html {
+        let Some(keys) = keys(html) else {
+            return Some("its HTML attributes must be a literal Hash with Symbol keys");
+        };
+        if keys.iter().any(|k| matches!(k.as_str(), "multiple" | "include_blank" | "prompt" | "selected" | "include_hidden")) {
+            return Some("a `multiple:` select (its selection compares as a collection) is not modeled");
+        }
+    }
+    None
+}
+
+/// Why a `form.time_select` call has no lowering, or `None` for the forms it has
+/// (`form_builder::emit_time_select`): a literal field, an options Hash whose only key is `default:` with literal
+/// `hour:`/`minute:` integers, and an html options Hash keyed by Symbol literals.
+pub fn time_select_refusal(args: &[Expr]) -> Option<&'static str> {
+    let field = args.first().map(|a| &*a.node);
+    if !matches!(field, Some(ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })) {
+        return Some("a field name that is not a Symbol or String literal names no attribute the lowering can render");
+    }
+    if args.len() > 3 {
+        return Some("arguments past the options and html options are not modeled");
+    }
+    let hash = |a: Option<&Expr>| match a.map(|a| &*a.node) {
+        None => Some(Vec::new()),
+        Some(ExprNode::Hash { entries, .. }) => Some(entries.clone()),
+        Some(_) => None,
+    };
+    let Some(options) = hash(args.get(1)) else { return Some("options that are not a Hash literal are read by Rails at render") };
+    for (k, v) in &options {
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
+            return Some("an option keyed by anything but a Symbol literal is not modeled");
+        };
+        if key.as_str() == "time_separator" {
+            if !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Nil }) {
+                return Some("a `time_separator:` that is not a String literal or nil is not modeled");
+            }
+            continue;
+        }
+        if key.as_str() != "default" {
+            return Some("only `default:` and `time_separator:` are modeled among time_select's options (no `minute_step:`, `ignore_date:`, `prompt:` …)");
+        }
+        let ExprNode::Hash { entries, .. } = &*v.node else { return Some("a `default:` that is not a Hash literal is not modeled") };
+        for (dk, dv) in entries {
+            let named = matches!(&*dk.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "hour" | "minute"));
+            let limit = if matches!(&*dk.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "hour") { 23 } else { 59 };
+            if !named || !time_select_default_value(dv).is_some_and(|v| (0..=limit).contains(&v)) {
+                return Some("a `default:` other than literal `hour:` (0..23) and `minute:` (0..59) integers is not modeled");
+            }
+        }
+    }
+    let Some(html) = hash(args.get(2)) else { return Some("html options that are not a Hash literal are read by Rails at render") };
+    if html.iter().any(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } })) {
+        return Some("an html option keyed by anything but a Symbol literal is not modeled");
+    }
+    for (k, v) in &html {
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { continue };
+        if matches!(key.as_str(), "id" | "name") {
+            return Some("an html `id:` or `name:` is not modeled: Rails builds each select's own from the field");
+        }
+        if key.as_str() == "disabled" && !matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { .. } | Literal::Nil }) {
+            return Some("a `disabled:` that is not a literal true, false or nil is not modeled");
+        }
+    }
+    None
+}
+
+/// A `default:` hour or minute as Rails reads it (`Time.utc(…, "09", …)`): an Integer literal, or a String of digits.
+pub fn time_select_default_value(e: &Expr) -> Option<i64> {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Int { value } } => Some(*value),
+        ExprNode::Lit { value: Literal::Str { value } } if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => value.parse().ok(),
         _ => None,
     }
 }
@@ -1265,6 +1647,7 @@ impl FormBuilderMethod {
                 | FormBuilderMethod::CheckBox
                 | FormBuilderMethod::RadioButton
                 | FormBuilderMethod::Select
+                | FormBuilderMethod::CollectionSelect
                 | FormBuilderMethod::UrlField
                 | FormBuilderMethod::EmailField
                 | FormBuilderMethod::NumberField
@@ -1273,6 +1656,7 @@ impl FormBuilderMethod {
                 | FormBuilderMethod::TelephoneField
                 | FormBuilderMethod::ColorField
                 | FormBuilderMethod::DatetimeLocalField
+                | FormBuilderMethod::TimeSelect
                 | FormBuilderMethod::FileField
         )
     }

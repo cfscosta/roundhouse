@@ -985,3 +985,299 @@ puts "PASS2_EDGE_CASES_OK"
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("PASS2_EDGE_CASES_OK"));
 }
+
+#[test]
+fn pass3_coderabbit_fixes_end_to_end() {
+    let files: HashMap<PathBuf, Vec<u8>> = [
+        (
+            PathBuf::from("db/schema.rb"),
+            br#"ActiveRecord::Schema[8.0].define(version: 1) do
+  create_table "posts" do |t|
+    t.string "title", null: false
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/models/post.rb"),
+            b"class Post < ActiveRecord::Base\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/models/opts_carrier.rb"),
+            b"class OptsCarrier\n  def to_hash\n    { status: :created, layout: \"other\" }\n  end\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("config/routes.rb"),
+            br#"Rails.application.routes.draw do
+  resources :posts, only: [:show]
+  get "/outer_locals_wins", to: "pass3#outer_locals_wins"
+  get "/splat_mutation", to: "pass3#splat_mutation"
+  get "/to_hash_layout", to: "pass3#to_hash_layout"
+  get "/poly_location", to: "pass3#poly_location"
+  get "/content_type_splat", to: "pass3#content_type_splat"
+  get "/content_type_default", to: "pass3#content_type_default"
+  get "/format_each_local", to: "pass3#format_each_local"
+  get "/html_safe_spinel", to: "pass3#html_safe_spinel"
+  get "/jb_card", to: "mixed_jb#card"
+  get "/erb_card", to: "mixed_erb#card"
+  get "/stem_action", to: "stem_sub#card_turbo_stream"
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/layouts/application.html.erb"),
+            b"LAYOUT[<%= yield %>]\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/pass3/two_locals.html.erb"),
+            b"a=<%= local_assigns[:a].inspect %>,b=<%= b.inspect %>,trace=<%= @trace %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/pass3/show.html.erb"),
+            b"slug=<%= slug.inspect %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/pass3/show.json.erb"),
+            b"{\"ok\":true}\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/mixed_jb/card.json.jbuilder"),
+            b"json.kind \"jbuilder\"\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/mixed_erb/card.json.erb"),
+            b"{\"kind\":\"erb\",\"slug\":\"<%= slug %>\"}\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/views/stem_sub/card_turbo_stream.html.erb"),
+            b"action=<%= action_name %>\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/mixed_base_controller.rb"),
+            br#"class MixedBaseController < ActionController::Base
+  def card
+    render :card, format: :json, locals: { slug: "from-base" }
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/mixed_jb_controller.rb"),
+            b"class MixedJbController < MixedBaseController\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/mixed_erb_controller.rb"),
+            b"class MixedErbController < MixedBaseController\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/stem_base_controller.rb"),
+            br#"class StemBaseController < ActionController::Base
+  def card_turbo_stream
+    render :card_turbo_stream, layout: false
+  end
+end
+"#
+            .to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/stem_sub_controller.rb"),
+            b"class StemSubController < StemBaseController\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/controllers/pass3_controller.rb"),
+            br##"# frozen_string_literal: true
+class Pass3Controller < ActionController::Base
+  def outer_locals_wins
+    @trace = ""
+    render :two_locals, layout: false, **{ locals: { a: record("first") } }.merge(locals: { b: record("second") })
+  end
+
+  def splat_mutation
+    opts = { status: :created }
+    render :show, **opts, locals: { slug: mutate_opts(opts) }, layout: false
+  end
+
+  def to_hash_layout
+    opts = OptsCarrier.new
+    render :show, **opts, layout: false
+  end
+
+  def poly_location
+    @post = Post.new(id: 42, title: "hi")
+    render :show, location: @post, locals: { slug: compute_slug }, layout: false
+  end
+
+  def content_type_splat
+    opts = { content_type: "application/vnd.example+json", status: :created }
+    render template: "pass3/show", format: :json, layout: false, **opts
+  end
+
+  def content_type_default
+    opts = { status: :accepted }
+    render template: "pass3/show", format: :json, layout: false, **opts
+  end
+
+  def format_each_local
+    format = [1]
+    format.each do |_n|
+      render :show, layout: false, locals: { slug: "plain-each" }
+    end
+  end
+
+  def html_safe_spinel
+    render_opts(html: "<b>ok</b>".html_safe)
+  end
+
+  private
+
+  def render_opts(**options)
+    render(**options)
+  end
+
+  def record(tag)
+    @trace = "#{@trace}#{tag};"
+    tag
+  end
+
+  def mutate_opts(h)
+    h[:status] = :accepted
+    "mutated"
+  end
+
+  def compute_slug
+    "computed"
+  end
+end
+"##
+            .to_vec(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let src_dir = scratch::dir("rh_render_pass3_src");
+    let out_dir = scratch::dir("rh_render_pass3_out");
+    for (rel, bytes) in &files {
+        let full = src_dir.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, bytes).unwrap();
+    }
+
+    let mut app = ingest_app_from_tree(files).expect("ingest");
+    roundhouse::session::analyze_and_lower(&mut app);
+
+    // Verify component-free Spinel build retains SafeString runtime for `render(**options)` + `html_safe`.
+    let spinel_files =
+        roundhouse::project::target_files(&app, &src_dir, roundhouse::project::BuildTarget::Spinel)
+            .expect("spinel target_files");
+    let spinel_boot = spinel_files
+        .iter()
+        .find(|(p, _)| p == "boot.rb")
+        .map(|(_, c)| c.as_str())
+        .unwrap_or("");
+    assert!(
+        spinel_boot.contains("require_relative \"runtime/safe_string_spinel\""),
+        "component-free Spinel app using render(**options) + html_safe must load safe_string_spinel:\n{spinel_boot}"
+    );
+    let spinel_ctrl = spinel_files
+        .iter()
+        .find(|(p, _)| p == "app/controllers/pass3_controller.rb")
+        .map(|(_, c)| c.as_str())
+        .unwrap_or("");
+    assert!(
+        spinel_ctrl.contains(".html_safe"),
+        "Spinel build must preserve .html_safe mark for forwarded html: renders:\n{spinel_ctrl}"
+    );
+
+    let emitted =
+        roundhouse::project::target_files(&app, &src_dir, roundhouse::project::BuildTarget::Ruby)
+            .expect("target_files");
+    roundhouse::project::write_to_dir(&emitted, &out_dir).expect("write_to_dir");
+
+    let script = r##"
+require_relative "boot"
+require_relative "app/models/post"
+require_relative "app/views/layouts/application"
+require_relative "app/views/pass3/two_locals"
+require_relative "app/views/pass3/show"
+require_relative "app/views/pass3/show_json"
+require_relative "app/views/mixed_jb/card_json"
+require_relative "app/views/mixed_erb/card_json"
+require_relative "app/views/stem_sub/card_turbo_stream"
+require_relative "app/controllers/mixed_base_controller"
+require_relative "app/controllers/mixed_jb_controller"
+require_relative "app/controllers/mixed_erb_controller"
+require_relative "app/controllers/stem_base_controller"
+require_relative "app/controllers/stem_sub_controller"
+require_relative "app/controllers/pass3_controller"
+
+def run_c(klass, action, path = "/#{action}")
+  c = klass.new
+  c.request = ActionDispatch::Request.new({ "REQUEST_METHOD" => "GET", "PATH_INFO" => path }, {})
+  c.params = {}
+  c.process_action(action)
+  c.response
+end
+
+# 1. Outer locals: last-wins (a is NOT bound, b IS bound, both expressions evaluated in order)
+r = run_c(Pass3Controller, :outer_locals_wins)
+raise "outer_locals_wins: #{r.body.inspect}" unless r.body.to_s.strip == 'a=nil,b=&quot;second&quot;,trace=first;second;'
+
+# 2. Splatted kwargs captured by value before later local mutates opts
+r = run_c(Pass3Controller, :splat_mutation)
+raise "splat_mutation: status=#{r.status} body=#{r.body.inspect}" unless r.status == 201 && r.body.to_s.strip == 'slug=&quot;mutated&quot;'
+
+# 3. to_hash-only object works with **opts, layout: false
+r = run_c(Pass3Controller, :to_hash_layout)
+raise "to_hash_layout: status=#{r.status} body=#{r.body.inspect}" unless r.status == 201 && r.body.to_s.strip == "slug=nil"
+
+# 4. Polymorphic location: @post lowers before hoisting with computed locals
+r = run_c(Pass3Controller, :poly_location)
+raise "poly_location: loc=#{r.location.inspect} body=#{r.body.inspect}" unless r.location == "/posts/42" && r.body.to_s.strip == 'slug=&quot;computed&quot;'
+
+# 5. Forwarded content_type: inside **opts overrides format: :json default; missing uses JSON default
+r = run_c(Pass3Controller, :content_type_splat)
+raise "content_type_splat: status=#{r.status} ct=#{r.content_type.inspect}" unless r.status == 201 && r.content_type.to_s.start_with?("application/vnd.example+json")
+r = run_c(Pass3Controller, :content_type_default)
+raise "content_type_default: status=#{r.status} ct=#{r.content_type.inspect}" unless r.status == 202 && r.content_type.to_s.start_with?("application/json")
+
+# 6. Non-respond_to format.each { render :show, locals: ... } binds locals on HTML show template
+r = run_c(Pass3Controller, :format_each_local)
+raise "format_each_local: body=#{r.body.inspect}" unless r.body.to_s.strip == 'slug=&quot;plain-each&quot;'
+
+# 7. Mixed jbuilder + ERB descendants via inherited hook both work and ERB receives locals
+r_jb = run_c(MixedJbController, :card)
+raise "mixed_jb: body=#{r_jb.body.inspect}" unless r_jb.body.to_s.strip == '{"kind":"jbuilder"}'
+r_erb = run_c(MixedErbController, :card)
+raise "mixed_erb: body=#{r_erb.body.inspect}" unless r_erb.body.to_s.strip == '{"kind":"erb","slug":"from-base"}'
+
+# 8. Inherited HTML template literally named card_turbo_stream preserves action_name == "card_turbo_stream"
+r_stem = run_c(StemSubController, :card_turbo_stream)
+raise "stem_action: body=#{r_stem.body.inspect}" unless r_stem.body.to_s.strip == "action=card_turbo_stream"
+
+# 9. Forwarded html: with html_safe passes through unescaped
+r_safe = run_c(Pass3Controller, :html_safe_spinel)
+raise "html_safe_spinel: body=#{r_safe.body.inspect}" unless r_safe.body == "<b>ok</b>"
+
+puts "PASS3_CODERABBIT_OK"
+"##;
+
+    let Some(out) = prerequisite::output_of(
+        std::process::Command::new("ruby")
+            .arg("-e")
+            .arg(script)
+            .current_dir(&out_dir),
+    ) else {
+        return;
+    };
+    assert!(
+        out.status.success(),
+        "pass3 ruby script failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("PASS3_CODERABBIT_OK"));
+}
