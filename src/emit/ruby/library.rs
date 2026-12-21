@@ -6003,6 +6003,14 @@ fn plain_text_helpers(
             let is_plain = |e: &Expr| match &*e.node {
                 ExprNode::Lit { value: Literal::Str { .. } | Literal::Int { .. } | Literal::Float { .. } } => true,
                 ExprNode::StringInterp { .. } => true,
+                // A String method on a String variable (`name.upcase`): a SafeBuffer's answers it with a plain String too.
+                // Not the ones a SafeBuffer keeps safe through (`+`, `concat`, `<<`), nor `to_s` / `html_safe`.
+                ExprNode::Send { recv: Some(r), method, block: None, .. } => {
+                    matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. })
+                        && matches!(r.ty, Some(crate::ty::Ty::Str))
+                        && matches!(e.ty, Some(crate::ty::Ty::Str))
+                        && !matches!(method.as_str(), "+" | "concat" | "<<" | "safe_concat" | "to_s" | "to_str" | "html_safe" | "dup" | "itself")
+                }
                 ExprNode::Send { recv: None, method, .. } => methods.iter().any(|(md, other)| md == module && other.name == *method)
                     && read.get(&(module.clone(), method.as_str().to_string())) == Some(&HelperReturn::Plain),
                 _ => false,
