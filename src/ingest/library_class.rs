@@ -840,6 +840,11 @@ fn ingest_library_classes_impl(
                     let Some(name) = path.pop() else { continue };
                     if path.join("::") != class.name.0.as_str()
                         || stmt.location().start_offset() < statement.location().end_offset() { continue; }
+                    // `Loaf::Oven = Data.define(…)` beside `Loaf = Data.define(…)` is a class of its own, made by its own turn here.
+                    if file_data_class(&stmt, file)?.is_some() {
+                        own_constants.insert(stmt.location().start_offset());
+                        continue;
+                    }
                     let mut value = ingest_expr(&write.value(), file)?;
                     file_values.insert(value.span.start);
                     // The RHS is evaluated at file scope, not in the reopened class.
@@ -1087,6 +1092,8 @@ fn data_literal(value: &Expr) -> bool {
         ExprNode::Lit { value } => !matches!(value, Literal::Regex { .. }),
         ExprNode::Array { elements, .. } => elements.iter().all(data_literal),
         ExprNode::Hash { entries, .. } => entries.iter().all(|(key, value)| data_literal(key) && data_literal(value)),
+        // `"this side up".freeze`: a literal's own `freeze` answers the literal.
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if method.as_str() == "freeze" && args.is_empty() => data_literal(recv),
         _ => false,
     }
 }
@@ -2147,12 +2154,12 @@ fn route_super_to_synthesized(
     methods: &mut [MethodDef],
 ) -> Result<(), String> {
     fn contains_super(expr: &Expr, bare_only: bool) -> bool {
-        let mut found = matches!(&*expr.node, ExprNode::Super { args } if !bare_only || args.is_none());
+        let mut found = matches!(&*expr.node, ExprNode::Super { args, .. } if !bare_only || args.is_none());
         expr.node.for_each_child(&mut |child| found |= contains_super(child, bare_only));
         found
     }
     fn rewrite(expr: &mut Expr, target: &Symbol, params: &[Param]) {
-        if let ExprNode::Super { args } = &mut *expr.node {
+        if let ExprNode::Super { args, .. } = &mut *expr.node {
             // Bare `super` passes the method's own arguments on.
             let args = args.take().unwrap_or_else(|| params.iter().map(|p| local(p.name.as_str())).collect());
             *expr.node = ExprNode::Send {
@@ -4417,6 +4424,7 @@ fn walk_decl_body_hosted<'pr>(
                 })
         })
     });
+    let class_side = super::multi_constants::ClassSide::of(owner, &statements);
     let mut local_history: Vec<Expr> = Vec::new();
     for statement in statements {
         // Not dropped with the body's other locals: a constant built from them (fugit's `NHOURS = sixties[0, 13]…`) replays their writes ahead of its value.
@@ -4585,7 +4593,7 @@ fn walk_decl_body_hosted<'pr>(
         }
         // `APPROVED, DECLINED = 1, "declined"`: one constant per target, in
         // order, as the single writes above.
-        if let Some(writes) = constant_multi_write(&stmt) {
+        if let Some(writes) = class_side.constant_multi_write(&stmt) {
             for (name, value) in writes {
                 out.constants.push((name, ingest_expr(&value, file)?));
             }
@@ -4701,7 +4709,7 @@ fn walk_decl_body_hosted<'pr>(
             if let Some(idx) = out
                 .methods
                 .iter()
-                .position(|e| e.name == m.name && e.receiver == m.receiver)
+                .rposition(|e| e.name == m.name && e.receiver == m.receiver)
             {
                 let existing = &out.methods[idx];
                 let existing_is_attr_half = existing.signature.is_none()
@@ -4913,7 +4921,7 @@ fn walk_decl_body_hosted<'pr>(
                     if extend_self_promoted.contains(&source) {
                         extend_self_promoted.push(out.methods.len());
                     } else if extend_self_ahead && copy.receiver == MethodReceiver::Instance {
-                        extend_self_copies.push(class_side_copy(&copy));
+                        queue_alias_class_copy(&mut out.methods, &copy, &extend_self_promoted, &mut extend_self_copies);
                     }
                     out.methods.push(copy);
                     continue;
@@ -5263,17 +5271,20 @@ fn walk_decl_body_hosted<'pr>(
                     }
                     "attr_reader" | "attr_writer" | "attr_accessor"
                     | "cattr_reader" | "cattr_writer" | "cattr_accessor"
-                    | "mattr_reader" | "mattr_writer" | "mattr_accessor" => {
+                    | "mattr_reader" | "mattr_writer" | "mattr_accessor"
+                    | "identified_by" => {
                         // Lower to method definitions at ingest time
                         // (per the YAGNI-on-round-trip decision):
                         //   attr_reader :foo  → def foo; @foo; end
                         //   attr_writer :foo  → def foo=(v); @foo = v; end
                         //   attr_accessor :foo → both
+                        //   identified_by :foo (ActionCable::Connection) → attr_accessor :foo
                         // The `cattr_*` / `mattr_*` (ActiveSupport class- and
                         // module-level attribute accessors) use @@ storage
                         // shared across the class hierarchy. We model the
                         // class form (Rails also makes instance-level
                         // copies; models synthesize those separately).
+                        let is_identified_by = kw == "identified_by";
                         let is_class_attr =
                             kw.starts_with("cattr_") || kw.starts_with("mattr_");
                         let mut names: Vec<Symbol> = Vec::new();
@@ -5282,6 +5293,8 @@ fn walk_decl_body_hosted<'pr>(
                             for arg in args.arguments().iter() {
                                 if let Some(s) = symbol_value(&arg) {
                                     names.push(Symbol::from(s));
+                                } else if is_identified_by {
+                                    unread_splat = true;
                                 } else if let Some(splat) = arg.as_splat_node() {
                                     // `attr_reader *PROPERTIES` (mission_control's JobsRelation): the names a constant of the
                                     // body above holds as a literal list. Not dropped where it holds no such list.
@@ -5303,7 +5316,7 @@ fn walk_decl_body_hosted<'pr>(
                                 }
                             }
                         }
-                        if unread_splat {
+                        if unread_splat || (is_identified_by && names.is_empty()) {
                             if let Ok(e) = ingest_expr(&stmt, file) {
                                 out.unknown_calls.push(e);
                             }
@@ -5344,8 +5357,8 @@ fn walk_decl_body_hosted<'pr>(
                             end: call.location().end_offset() as u32,
                         };
                         for name in &names {
-                            let want_reader = kw.ends_with("_reader") || kw.ends_with("_accessor");
-                            let want_writer = kw.ends_with("_writer") || kw.ends_with("_accessor");
+                            let want_reader = is_identified_by || kw.ends_with("_reader") || kw.ends_with("_accessor");
+                            let want_writer = is_identified_by || kw.ends_with("_writer") || kw.ends_with("_accessor");
                             if want_reader {
                                 let mut method = if is_class_attr {
                                     synth_mattr_reader(owner, name, recv)
@@ -5354,17 +5367,7 @@ fn walk_decl_body_hosted<'pr>(
                                 };
                                 method.name_span = name_span;
                                 visibility.apply(&statement, &mut method);
-                                // Skip when a `def` of this name already
-                                // walked (unusual order); a later `def`
-                                // replaces via the push path above.
-                                if !out.methods.iter().any(|e| {
-                                    e.name == method.name && e.receiver == method.receiver
-                                }) {
-                                    if extend_self_ahead && method.receiver == MethodReceiver::Instance {
-                                        extend_self_copies.push(class_side_copy(&method));
-                                    }
-                                    out.methods.push(method);
-                                }
+                                place_accessor(&mut out.methods, method, extend_self_ahead, &extend_self_promoted, &mut extend_self_copies);
                             }
                             if want_writer {
                                 let mut method = if is_class_attr {
@@ -5374,14 +5377,7 @@ fn walk_decl_body_hosted<'pr>(
                                 };
                                 method.name_span = name_span;
                                 visibility.apply(&statement, &mut method);
-                                if !out.methods.iter().any(|e| {
-                                    e.name == method.name && e.receiver == method.receiver
-                                }) {
-                                    if extend_self_ahead && method.receiver == MethodReceiver::Instance {
-                                        extend_self_copies.push(class_side_copy(&method));
-                                    }
-                                    out.methods.push(method);
-                                }
+                                place_accessor(&mut out.methods, method, extend_self_ahead, &extend_self_promoted, &mut extend_self_copies);
                             }
                             // Rails' instance copies, which a module's includer or extender calls (Doorkeeper's
                             // `extend Registry` then `register`, which reads `flows`): the owner's value.
@@ -5424,7 +5420,7 @@ fn walk_decl_body_hosted<'pr>(
                         if extend_self_promoted.contains(&source) {
                             extend_self_promoted.push(out.methods.len());
                         } else if extend_self_ahead && copy.receiver == MethodReceiver::Instance {
-                            extend_self_copies.push(class_side_copy(&copy));
+                            queue_alias_class_copy(&mut out.methods, &copy, &extend_self_promoted, &mut extend_self_copies);
                         }
                         out.methods.push(copy);
                     }
@@ -6332,6 +6328,48 @@ fn alias_source_named(from: &str, methods: &[MethodDef], receiver: MethodReceive
     (0..methods.len()).rev().find(|at| {
         methods[*at].name.as_str() == from && (methods[*at].receiver == receiver || promoted.contains(at))
     })
+}
+
+fn queue_alias_class_copy(methods: &mut Vec<MethodDef>, copy: &MethodDef, extend_self_promoted: &[usize], extend_self_copies: &mut Vec<MethodDef>) {
+    admit_class_copy(methods, class_side_copy(copy), extend_self_promoted, extend_self_copies);
+}
+
+/// The class-side form `extend self` gives an instance method written after the line.
+fn admit_class_copy(methods: &mut Vec<MethodDef>, copy: MethodDef, extend_self_promoted: &[usize], extend_self_copies: &mut Vec<MethodDef>) {
+    // Not queued behind a def below `extend self` of the name, whose class form the final filter would keep as an explicit `def self.`; nor written over it, which a source-ordered `BEFORE = target` between the two still calls.
+    if extend_self_promoted.iter().any(|at| methods[*at].name == copy.name) {
+        methods.push(copy);
+    } else {
+        extend_self_copies.push(copy);
+    }
+}
+
+fn place_accessor(
+    methods: &mut Vec<MethodDef>,
+    method: MethodDef,
+    extend_self_ahead: bool,
+    extend_self_promoted: &[usize],
+    extend_self_copies: &mut Vec<MethodDef>,
+) {
+    let existing = methods.iter().rposition(|e| e.name == method.name && e.receiver == method.receiver);
+    let queue_copy = extend_self_ahead && method.receiver == MethodReceiver::Instance;
+    match existing {
+        None => {
+            if queue_copy {
+                extend_self_copies.retain(|copy| copy.name != method.name);
+                admit_class_copy(methods, class_side_copy(&method), extend_self_promoted, extend_self_copies);
+            }
+            methods.push(method);
+        }
+        // Not skipped after a real `def`: Ruby's `attr_reader` replaces it. Nor replaced in place: a source-ordered body can call the def between the two (`BEFORE = x`), and `module_function :name` already copied it, so both stay and the later one wins. An accessor half, or a def below `extend self` kept in its class-method form alone, keeps the earlier walk.
+        Some(idx) if methods[idx].kind == crate::dialect::AccessorKind::Method && !extend_self_promoted.contains(&idx) => {
+            if queue_copy {
+                admit_class_copy(methods, class_side_copy(&method), extend_self_promoted, extend_self_copies);
+            }
+            methods.push(method);
+        }
+        Some(_) => {}
+    }
 }
 
 /// The class-method form `extend self` gives an instance method, beside the instance form.
@@ -8266,6 +8304,8 @@ fn ingest_included_filter_statement(
                 filters.push(f);
             } else if let Some(f) = block_form_concern_filter(inner, file) {
                 filters.push(f);
+            } else if let Some(f) = rescue_from_concern_filter(inner, file) {
+                filters.push(f);
             } else if let Some(name) = callback_macro_name(inner) {
                 // A callback macro `parse_filter_call` does not model
                 // (`append_before_action`, `self.before_action`, a forgery
@@ -8799,6 +8839,40 @@ fn block_form_concern_filter(stmt: &ruby_prism::Node<'_>, file: &str) -> Option<
     Some(Filter {
         target_span: crate::span::Span::synthetic(),
         kind,
+        target: Symbol::from("__block__"),
+        from_concern: None,
+        only: Vec::new(),
+        except: Vec::new(),
+        only_style: crate::expr::ArrayStyle::default(),
+        except_style: crate::expr::ArrayStyle::default(),
+        if_cond: None,
+        unless_cond: None,
+        if_cond_expr: None,
+        unless_cond_expr: None,
+        unread_guard: false,
+        unread_options: false,
+        only_present: false,
+        block: Some(expr),
+        prepend: false,
+        forgery_strategy: None,
+    })
+}
+
+/// A `rescue_from ExceptionClass, with: :handler` (or block-form `rescue_from`)
+/// inside a concern's `included do … end` block. Spliced into every including
+/// controller as a `ControllerBodyItem::Unknown` at the `include` site (just
+/// like `block_form_concern_filter`), where `collect_rescue_handlers` lowers
+/// it identically to a controller-body `rescue_from`.
+fn rescue_from_concern_filter(stmt: &ruby_prism::Node<'_>, file: &str) -> Option<crate::dialect::Filter> {
+    use crate::dialect::{Filter, FilterKind};
+    let call = stmt.as_call_node()?;
+    if call.receiver().is_some() || constant_id_str(&call.name()) != "rescue_from" {
+        return None;
+    }
+    let expr = ingest_expr(stmt, file).ok()?;
+    Some(Filter {
+        target_span: crate::span::Span::synthetic(),
+        kind: FilterKind::Before,
         target: Symbol::from("__block__"),
         from_concern: None,
         only: Vec::new(),
@@ -10093,77 +10167,6 @@ fn computed_constant_multi_write(stmt: &ruby_prism::Node<'_>, file: &str) -> Ing
         out.push((Symbol::from(name.as_str()), Expr::new(span, ExprNode::Seq { exprs })));
     }
     Ok(Some(out))
-}
-
-/// `A, B = x, y` in a class or module body: each target a bare constant,
-/// the value a list of as many elements, each one that runs no code
-/// ([`inert_value`]) and reads no target. Ruby evaluates every element
-/// before it assigns any target; with nothing in the elements able to
-/// observe a target, the pairs written one by one, in order, are the
-/// same writes. Anything else (a splat, a nested target, a value array
-/// computed as a whole, an element that calls a method) is not this shape.
-///
-/// Ported from Shopify/roundhouse-1, by Tobi Lütke.
-fn constant_multi_write<'a>(stmt: &ruby_prism::Node<'a>) -> Option<Vec<(Symbol, ruby_prism::Node<'a>)>> {
-    let write = stmt.as_multi_write_node()?;
-    if write.rest().is_some() || !write.rights().is_empty() {
-        return None;
-    }
-    let names: Vec<String> = write
-        .lefts()
-        .iter()
-        .map(|left| left.as_constant_target_node().map(|target| constant_id_str(&target.name()).to_string()))
-        .collect::<Option<_>>()?;
-    let array = write.value().as_array_node()?;
-    let elements: Vec<ruby_prism::Node<'a>> = array.elements().iter().collect();
-    if elements.len() != names.len() || elements.iter().any(|element| element.as_splat_node().is_some()) {
-        return None;
-    }
-    if !elements.iter().all(|element| inert_value(element, &names)) {
-        return None;
-    }
-    Some(names.into_iter().map(Symbol::from).zip(elements).collect())
-}
-
-/// A value whose evaluation runs no method of the app's: a literal, an
-/// array or hash of them, `.freeze` of one, or a constant read naming
-/// none of `targets`. A method call could look at a target
-/// (`const_defined?(:A)`) before Ruby has assigned any.
-fn inert_value(node: &ruby_prism::Node<'_>, targets: &[String]) -> bool {
-    let names_target = |name: &ruby_prism::ConstantId<'_>| targets.iter().any(|t| t == constant_id_str(name));
-    if node.as_integer_node().is_some()
-        || node.as_float_node().is_some()
-        || node.as_rational_node().is_some()
-        || node.as_imaginary_node().is_some()
-        || node.as_string_node().is_some()
-        || node.as_symbol_node().is_some()
-        || node.as_nil_node().is_some()
-        || node.as_true_node().is_some()
-        || node.as_false_node().is_some()
-    {
-        return true;
-    }
-    if let Some(read) = node.as_constant_read_node() {
-        return !names_target(&read.name());
-    }
-    if let Some(path) = node.as_constant_path_node() {
-        return path.name().is_some_and(|name| !names_target(&name))
-            && path.parent().is_none_or(|parent| inert_value(&parent, targets));
-    }
-    if let Some(array) = node.as_array_node() {
-        return array.elements().iter().all(|e| inert_value(&e, targets));
-    }
-    if let Some(hash) = node.as_hash_node() {
-        return hash.elements().iter().all(|e| {
-            e.as_assoc_node().is_some_and(|pair| inert_value(&pair.key(), targets) && inert_value(&pair.value(), targets))
-        });
-    }
-    node.as_call_node().is_some_and(|call| {
-        constant_id_str(&call.name()) == "freeze"
-            && call.arguments().is_none()
-            && call.block().is_none()
-            && call.receiver().is_some_and(|r| inert_value(&r, targets))
-    })
 }
 
 /// The `LibraryClassOrigin::FileConstants` holder of `file`, named for

@@ -252,8 +252,8 @@ fn portable(e: &Expr, bound: &[Symbol]) -> bool {
 /// ANDing both: `b.projects` under `default_scope { where(account_id:
 /// Current.account.id) }` reads b's projects, where
 /// `Project.where(account_id: b.id)` reads none (Rails 8.1.4). A scope
-/// over more columns keeps the AND, which answers fewer rows, never
-/// more: `unscope(where:)` cannot split the scope's one condition.
+/// over more columns is not replaced here: it keeps the AND, which
+/// answers fewer rows, never more.
 ///
 /// Rails' preloader does NOT replace it: `includes(:projects)` ANDs the
 /// scope with the owners' keys. So a model with such a reader always
