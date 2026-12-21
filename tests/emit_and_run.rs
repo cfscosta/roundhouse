@@ -405,6 +405,8 @@ mod array_excluding_runs;
 mod integer_query_find_by;
 #[path = "emit_and_run/interpolated_constantize.rs"]
 mod interpolated_constantize;
+#[path = "emit_and_run/multi_constant_calls.rs"]
+mod multi_constant_calls;
 #[path = "support/interpolated_constantize_app.rs"]
 mod interpolated_constantize_app;
 #[path = "support/built_predicate_send_app.rs"]
@@ -896,6 +898,14 @@ mod constant_arithmetic_bounds;
 mod validates_symbol_or_conditions;
 #[path = "emit_and_run/private_helper_escape.rs"]
 mod private_helper_escape;
+#[path = "emit_and_run/has_many_delete_all.rs"]
+mod has_many_delete_all;
+#[path = "emit_and_run/has_many_build_through_local.rs"]
+mod has_many_build_through_local;
+#[path = "emit_and_run/has_many_create_unsaved_owner.rs"]
+mod has_many_create_unsaved_owner;
+#[path = "emit_and_run/form_object_name_targets.rs"]
+mod form_object_name_targets;
 #[path = "emit_and_run/stdlib_uri_make_regexp.rs"]
 mod stdlib_uri_make_regexp;
 #[path = "emit_and_run/kernel_uri.rs"]
@@ -10701,7 +10711,7 @@ raise "tail in relation order: #{titles.inspect}" unless titles == ["tail-d", "t
 raise "last_n poisoned the chain: #{rel.to_sql}" unless rel.to_sql == prior
 sql = seen.find { |s| s.include?(%(FROM "articles")) && s.include?("LIMIT") }
 raise "last_n did not LIMIT in SQL: #{seen.inspect}" if sql.nil?
-raise "reversed order missing: #{sql}" unless sql.upcase.include?("TITLE DESC")
+raise "reversed order missing: #{sql}" unless sql.include?(%("articles"."title" DESC))
 raise "LIMIT 2 missing: #{sql}" unless sql.include?("LIMIT 2")
 raise "count poisoned" unless rel.count == 5
 
@@ -14065,6 +14075,15 @@ end
     [path.camelize, path.classify, path.dasherize, name.deconstantize, name.foreign_key].join("|")
   end
 
+  def self.first_letters
+    word = "gEAR box"
+    [word.upcase_first, word.capitalize, "GEAR".downcase_first, "".upcase_first, "élan".upcase_first, nullable_path(true).upcase_first].join("|")
+  end
+
+  def self.nil_upcase_first
+    nullable_path(false).upcase_first
+  end
+
   def self.nil_camelize
     nullable_path(false).camelize
   end
@@ -14099,6 +14118,8 @@ end
 const ISSUE_INFLECTIONS: &str = "GearBox GearBoxes gear_box Gear boxes gear-boxes";
 const NAMESPACED_INFLECTIONS: &str =
     "Admin::GearBoxes|Admin::GearBox|GearBox|Gear Boxes|admin/gear-boxes|Admin|gear_box_id|api_key_id";
+/// `upcase_first` leaves the rest of the word alone, where `capitalize` lowers it.
+const FIRST_LETTERS: &str = "GEAR box|Gear box|gEAR||Élan|Admin/gear_boxes";
 /// A `String | nil` receiver: the String arm answers, nil raises as in Rails.
 const NULLABLE_INFLECTIONS: &str = "Admin::GearBoxes|Admin::GearBox|admin/gear-boxes|Admin|gear_box_id";
 
@@ -14117,6 +14138,8 @@ class WidgetsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "{ISSUE_INFLECTIONS}", Article.issue_inflections
     assert_equal "{NAMESPACED_INFLECTIONS}", Article.namespaced_inflections
     assert_equal "{NULLABLE_INFLECTIONS}", Article.nullable_inflections
+    assert_equal "{FIRST_LETTERS}", Article.first_letters
+    assert_equal "undefined method 'upcase_first' for nil", assert_raises(NoMethodError) {{ Article.nil_upcase_first }}.message
     assert_equal "undefined method 'camelize' for nil", assert_raises(NoMethodError) {{ Article.nil_camelize }}.message
     assert_equal "undefined method 'classify' for nil", assert_raises(NoMethodError) {{ Article.nil_classify }}.message
     assert_equal "undefined method 'dasherize' for nil", assert_raises(NoMethodError) {{ Article.nil_dasherize }}.message
@@ -14139,6 +14162,7 @@ fn string_inflections_with_an_inflector_body_run_on_spinel() {
     let run = string_inflections_app().run_spinel(&format!(
         r#"raise "issue: " + Article.issue_inflections unless Article.issue_inflections == "{ISSUE_INFLECTIONS}"
 raise "namespaced: " + Article.namespaced_inflections unless Article.namespaced_inflections == "{NAMESPACED_INFLECTIONS}"
+raise "first letters: " + Article.first_letters unless Article.first_letters == "{FIRST_LETTERS}"
 raise "nullable: " + Article.nullable_inflections unless Article.nullable_inflections == "{NULLABLE_INFLECTIONS}"
 def nil_message
   yield
@@ -23360,6 +23384,8 @@ mod through_preload_readonly;
 mod held_has_many_default_scope_key;
 #[path = "emit_and_run/emitted_model_methods.rs"]
 mod emitted_model_methods;
+#[path = "emit_and_run/small_support_gaps.rs"]
+mod small_support_gaps;
 
 #[path = "emit_and_run/association_load_seats_inverse.rs"]
 mod association_load_seats_inverse;
@@ -23431,6 +23457,8 @@ mod pluck_enum_labels;
 mod pluck_sql_string;
 #[path = "emit_and_run/relation_rewhere.rs"]
 mod relation_rewhere;
+#[path = "emit_and_run/unscope_one_where_key.rs"]
+mod unscope_one_where_key;
 #[path = "emit_and_run/result_any_block.rs"]
 mod result_any_block;
 #[path = "emit_and_run/select_arel_attribute_array.rs"]
@@ -23687,6 +23715,8 @@ mod record_as_json_in_literal;
 mod empty_base_list_override;
 #[path = "emit_and_run/relation_argument.rs"]
 mod relation_argument;
+#[path = "emit_and_run/relation_beside_a_join.rs"]
+mod relation_beside_a_join;
 #[path = "support/relation_block_select.rs"]
 mod relation_block_select_contract;
 #[path = "emit_and_run/relation_block_select.rs"]

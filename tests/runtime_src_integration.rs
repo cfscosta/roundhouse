@@ -1580,9 +1580,12 @@ fn every_runtime_method_body_concretely_typed() {
     // because a strict target cannot stringify a part narrowed to String (+2 in action_view/view_helpers.rb).
     // MEASURED 1246 with `ActionController::InvalidCrossOriginRequest` (1245): its `initialize(msg = …)` hands the
     // message to `super` as `InvalidAuthenticityToken`'s does (+1 in action_controller/parameter_missing.rb).
-    // MEASURED 1247 with `Relation#find` given a block (+1 in active_record/relation.rb: the block's answer is read
+    // MEASURED 1251 with a multi-column `where` Hash kept as a predicate for each key, and another table's for each
+    // of its columns (+5 in active_record/relation.rb: a mixed value, its key and column on their way into a Hash of
+    // their own). The ceiling is the measure.
+    // MEASURED 1252 with `Relation#find` given a block (+1 in active_record/relation.rb: the block's answer is read
     // by truthiness, as `detect`'s is). The ceiling is the measure.
-    const CEILING: usize = 1247;
+    const CEILING: usize = 1252;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
