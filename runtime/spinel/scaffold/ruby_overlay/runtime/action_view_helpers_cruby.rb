@@ -136,6 +136,51 @@ module ActionView
     def self.render_yield(value)
       value.is_a?(Proc) ? value.call.to_s : value.to_s
     end
+
+    def self.form_input_tag(ty, name, id, value_attr, opts)
+      out = {}
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          out[k.to_s] = v
+        end
+      end
+      if out.key?("type") && (out["type"].nil? || out["type"] == false)
+        out.delete("type")
+      end
+      maxlength = out["maxlength"]
+      size_attr = (!out.key?("size") && !maxlength.nil? && !maxlength.to_s.empty?) ? %( size="#{html_escape(maxlength.to_s)}") : ""
+      type_attr = out.key?("type") ? "" : %( type="#{html_escape(ty)}")
+      val_part = out.key?("value") ? "" : value_attr
+      name_attr = (out.key?("name") || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (out.key?("id") || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      "<input#{render_attrs(out)}#{size_attr}#{type_attr}#{val_part}#{name_attr}#{id_attr} />"
+    end
+
+    def self.form_text_area_tag(name, id, escaped_body, opts)
+      out = {}
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          out[k.to_s] = v
+        end
+      end
+      body = if out.key?("value")
+        raw_val = out.delete("value")
+        raw_val.nil? ? "" : html_escape(raw_val.to_s)
+      else
+        escaped_body
+      end
+      if out.key?("size")
+        size = out.delete("size")
+        unless size.nil?
+          parts = size.to_s.split("x", 2)
+          out["cols"] = parts[0] unless out.key?("cols")
+          out["rows"] = parts[1] if parts.length > 1 && !out.key?("rows")
+        end
+      end
+      name_attr = (out.key?("name") || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (out.key?("id") || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      "<textarea#{render_attrs(out)}#{name_attr}#{id_attr}>\n#{body}</textarea>"
+    end
   end
 end
 
