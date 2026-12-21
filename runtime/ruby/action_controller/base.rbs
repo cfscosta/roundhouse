@@ -150,6 +150,8 @@ module ActionController
     def explicit_format_registered: () -> bool
     def explicit_format_registered=: (bool) -> bool
     def negotiate_format: (Array[String] order) -> String
+    def negotiate_registered: (Array[Integer] sites, Array[String] formats) -> Integer
+    def registered_site: (Array[Integer] sites, Array[String] formats, String format) -> Integer
     def negotiate_template_format: (Array[String] order) -> String
     def negotiate_in: (Array[String] order, bool template) -> String
     def accepted_format_names: () -> Array[String]
@@ -184,6 +186,7 @@ module ActionController
     # `@status =`, `@body =`, `@location =` from render/redirect_to/head).
     def status: () -> Integer
     def body: () -> String
+    def __rh_response_body: () -> String
     def response_body: () -> String
     def response_body=: (String? value) -> String
     def stream: () -> Array[String]

@@ -86,6 +86,17 @@ pub fn apply_current_set_lowering(app: &mut App) -> Vec<Diagnostic> {
     }
     let mut diags = Vec::new();
     let mut sites = 0;
+    // The class's own methods write `set(a: 1) { … }` bare: on the
+    // instance it is the same `with`.
+    for lc in app.library_classes.iter_mut().filter(|lc| classes.contains(lc.name.0.as_str())) {
+        let name = lc.name.0.as_str().to_string();
+        if lc.methods.iter().any(|m| m.name.as_str() == "set") {
+            continue;
+        }
+        for method in &mut lc.methods {
+            name_own_set(&mut method.body, &name);
+        }
+    }
     super::for_each_hook_body(app, &mut |e| rewrite(e, &classes, &mut sites, &mut diags));
     for view in &mut app.views {
         rewrite(&mut view.body, &classes, &mut sites, &mut diags);
@@ -142,6 +153,18 @@ fn rewrite(e: &mut Expr, classes: &BTreeSet<String>, sites: &mut usize, diags: &
     let class_ref = if rooted { format!("::{class}") } else { class };
     *e = expand(span, &class_ref, &pairs, body, *sites);
     *sites += 1;
+}
+
+/// `set(…) { … }` with no receiver, as `Current.set(…) { … }`.
+fn name_own_set(e: &mut Expr, class: &str) {
+    e.node.for_each_child_mut(&mut |c| name_own_set(c, class));
+    let span = e.span;
+    if let ExprNode::Send { recv, method, block: Some(_), .. } = &mut *e.node
+        && method.as_str() == "set"
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    {
+        *recv = Some(const_path(span, class));
+    }
 }
 
 /// `[(attribute, value)]` from the single trailing keyword hash.

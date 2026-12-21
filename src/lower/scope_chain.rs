@@ -1422,6 +1422,9 @@ pub struct AssocRegistry {
     /// has_many only — a `:through` receiver would need the join seed,
     /// left untouched until an app exercises it.
     has_many_fk: HashMap<(ClassId, Symbol), (ClassId, Symbol)>,
+    /// The has_many associations whose `delete_all` deletes the rows: `dependent: :destroy` or `:delete_all`. Rails
+    /// nullifies the foreign key of every other one's rows (`delete_or_nullify_all_records`).
+    has_many_deleting: HashSet<(ClassId, Symbol)>,
     /// has_many name -> (target model, foreign-key column) when the name
     /// is UNIQUE across all models (`merged_stories` → Story), `None`
     /// when ambiguous (`comments` lives on both Story and User). Lets
@@ -1890,6 +1893,7 @@ impl AssocRegistry {
             assoc_table,
             aliased_join_tails,
             has_many_fk,
+            has_many_deleting,
             has_many_by_name: _,
             unseedable_names: _,
             tables: _,
@@ -1915,6 +1919,7 @@ impl AssocRegistry {
         assoc_table.remove(&key);
         aliased_join_tails.remove(&key);
         has_many_fk.remove(&key);
+        has_many_deleting.remove(&key);
         has_many_unseedable.remove(&key);
         has_many_build_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
@@ -2366,6 +2371,7 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     as_interface,
                     scope,
                     extension,
+                    dependent,
                     ..
                 } => {
                     if !extension.is_empty() {
@@ -2419,6 +2425,9 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         (m.name.clone(), name.clone()),
                         (target.clone(), foreign_key.clone()),
                     );
+                    if matches!(dependent, crate::dialect::Dependent::Destroy | crate::dialect::Dependent::DeleteAll) {
+                        reg.has_many_deleting.insert((m.name.clone(), name.clone()));
+                    }
                     reg.assoc_table
                         .insert((m.name.clone(), name.clone()), Symbol::from(t.as_str()));
                     reg.assoc_target
@@ -3104,8 +3113,8 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
             // is a NoMethodError today and a query after. It is the one
             // member of the family that is a CHAIN method rather than a
             // terminal, so it is admitted beside the terminal check
-            // instead of through it — with an argument and no block,
-            // which is the only spelling that reaches a relation.
+            // instead of through it — with no block. Bare, it opens
+            // `owner.items.where.not(…)`.
             // …and every other chain method an Array does not answer.
             // Current lobsters pages its inbox with
             // `@user.notifications.offset(n).limit(25).order(…)`; with
@@ -3113,7 +3122,7 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
             // left on the has_many reader's Array and died on `offset`.
             // `select` stays out: Array answers it (with a block), so
             // the site could mean either.
-            let is_where = (method.as_str() == "where" && !args.is_empty() && block.is_none())
+            let is_where = (method.as_str() == "where" && block.is_none())
                 || (block.is_none()
                     && matches!(
                         method.as_str(),
@@ -5490,6 +5499,12 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
 
 fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
     let span = expr.span;
+    let classes = &ctx.assocs.finder_classes;
+    let reads_from = crate::lower::arel::from_source(expr, classes, |from| {
+        let model = ctx.scope_body.as_ref().map(|(model, _)| model).or(ctx.class_self.as_ref());
+        model.is_some_and(|model| crate::lower::arel::queried_by(classes, model, from))
+    })
+    .is_some();
     let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
     let ExprNode::Send { recv, mut method, mut args, mut block, parenthesized } = node else {
         unreachable!()
@@ -5550,7 +5565,8 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
         // (`k: v, **opts` is the send `{ k: v }.merge(opts)`), so whatever
         // takes the position takes the mark.
         let splat = a.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
-        if ctx.relation_params.is_some_and(|p| p.chains(&method, i)) {
+        // `Comment.from(comments, :comments)` reads from the association's relation, not its loaded records.
+        if reads_from && i == 0 || ctx.relation_params.is_some_and(|p| p.chains(&method, i)) {
             relation_argument(a, ctx, locals);
         }
         rewrite(a, &arg_ctx, locals);
@@ -6041,6 +6057,22 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             ExprNode::SelfRef => ctx.instance_self.clone(),
                             _ => assoc_read_target(ir, aname, ctx.assocs).and_then(|(owner, _, _)| owner),
                         };
+                        // Not the rows deleted for every has_many: Rails' `collection.delete_all` nullifies the foreign key unless the
+                        // association is `dependent: :destroy` or `:delete_all`.
+                        if method.as_str() == "delete_all"
+                            && args.is_empty()
+                            && block.is_none()
+                            && owner_model.as_ref().is_some_and(|m| !ctx.assocs.has_many_deleting.contains(&(m.clone(), aname.clone())))
+                        {
+                            method = Symbol::from("update_all");
+                            args = vec![syn(span, ExprNode::Hash {
+                                entries: vec![(
+                                    syn(span, ExprNode::Lit { value: Literal::Sym { value: fk.clone() } }),
+                                    syn(span, ExprNode::Lit { value: Literal::Nil }),
+                                )],
+                                kwargs: false,
+                            })];
+                        }
                         let type_entry = ctx.assocs.has_many_poly(owner_model.as_ref(), aname).map(|(col, owner_class)| {
                             (
                                 syn(span, ExprNode::Lit { value: Literal::Sym { value: col.clone() } }),
@@ -6293,6 +6325,9 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 // owner reader (`current_shelf.books.build`)
                                 // must hold it (KNOWN GAP: that owner is read
                                 // twice).
+                                // Not saved through the owner's belongs_to on a new owner: Rails refuses `create` there
+                                // (`RecordNotSaved`) rather than saving the owner first. Only an owner that reads the same twice.
+                                let guard_unsaved = matches!(ctor_name, "create" | "create!") && owner_repeats_safely(ir);
                                 if held
                                     && (ctor_name == "new"
                                         || (matches!(ctor_name, "create" | "create!") && owner_repeats_safely(ir)))
@@ -6307,6 +6342,25 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                         None,
                                         true,
                                     );
+                                    expr.ty = ty;
+                                }
+                                if guard_unsaved {
+                                    let ty = expr.ty.clone();
+                                    let created = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
+                                    let owner_new = put(span, Some(ir.clone()), Symbol::from("new_record?"), vec![], None, false);
+                                    let refusal = put(
+                                        span,
+                                        None,
+                                        Symbol::from("raise"),
+                                        vec![
+                                            syn(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("RecordNotSaved")] }),
+                                            syn(span, ExprNode::Lit { value: Literal::Str { value: "You cannot call create unless the parent is saved".to_string() } }),
+                                        ],
+                                        None,
+                                        true,
+                                    );
+                                    let check = syn(span, ExprNode::If { cond: owner_new, then_branch: refusal, else_branch: syn(span, ExprNode::Lit { value: Literal::Nil }) });
+                                    *expr = syn(span, ExprNode::Seq { exprs: vec![check, created] });
                                     expr.ty = ty;
                                 }
                                 return None;
@@ -8036,8 +8090,10 @@ mod tests {
         let owner = ClassId(Symbol::from("User"));
         rewrite_call_site(&mut expr, &regs(&scopes, &models, &assocs), None, Some(&owner));
 
-        // `Ban.create!(ip_address: ip, user_id: @id)`
-        let ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node else {
+        // `if new_record? then raise …; Ban.create!(ip_address: ip, user_id: @id)`
+        let ExprNode::Seq { exprs } = &*expr.node else { panic!("expected the unsaved-owner guard, got {:?}", expr.node) };
+        assert!(matches!(&*exprs[0].node, ExprNode::If { .. }), "guard {:?}", exprs[0].node);
+        let ExprNode::Send { recv: Some(r), method, args, .. } = &*exprs[1].node else {
             panic!("expected Send, got {:?}", expr.node);
         };
         assert_eq!(method.as_str(), "create!");
@@ -8086,7 +8142,8 @@ mod tests {
         let mut r = regs(&scopes, &models, &assocs);
         r.owner_objects = true;
         rewrite_call_site(&mut expr, &r, None, Some(&owner));
-        let ExprNode::Send { args, .. } = &*expr.node else { panic!("expected Send, got {:?}", expr.node) };
+        let created = match &*expr.node { ExprNode::Seq { exprs } => exprs.last().unwrap(), _ => &expr };
+        let ExprNode::Send { args, .. } = &*created.node else { panic!("expected Send, got {:?}", created.node) };
         let ExprNode::Hash { entries, .. } = &*args[0].node else { panic!("expected a hash, got {:?}", args[0].node) };
         let (k, v) = entries.last().expect("an appended entry");
         assert!(matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "user"), "key {:?}", k.node);

@@ -255,6 +255,7 @@ pub(super) fn ingest_model_with_enum_constants(
         }
         // The body's own statements, which a `Struct.new(*KEYS)` among them reads.
         let enclosing = class.body().map(flatten_statements).unwrap_or_default();
+        let multi_constants = super::multi_constants::ClassSide::of(&owner, &enclosing);
         let mut walk: Vec<WalkStmt<'_>> = Vec::with_capacity(stmts.len());
         for (at, statement) in stmts.into_iter().enumerate() {
             // A settled load-only conditional: the include its branch is, or nothing.
@@ -610,7 +611,19 @@ pub(super) fn ingest_model_with_enum_constants(
             let classified = {
                 let was = CLASSIFYING_MODEL_BODY.with(|c| c.replace(true));
                 let consts = if spliced { &hook_consts } else { &class_consts };
-                let items = ingest_model_body_items(&stmt, &owner, file, leading, Some(&mut class_attr_defaults), consts);
+                // `LEAD_IN, OLD_AFTER = 4 * 30, 2.weeks`: one constant write per target.
+                let writes = if spliced { Ok(None) } else { multi_constants.constant_writes(stmt, file) };
+                let items = match writes {
+                    Ok(Some(writes)) => {
+                        let mut leading = leading;
+                        Ok(writes
+                            .into_iter()
+                            .map(|expr| ModelBodyItem::Unknown { expr, leading_comments: std::mem::take(&mut leading), leading_blank_line: false })
+                            .collect())
+                    }
+                    Ok(None) => ingest_model_body_items(&stmt, &owner, file, leading, Some(&mut class_attr_defaults), consts),
+                    Err(err) => Err(err),
+                };
                 CLASSIFYING_MODEL_BODY.with(|c| c.set(was));
                 items
             };
@@ -2746,7 +2759,7 @@ impl ConstTaint {
             proven_reads,
             top_level: stmts
                 .iter()
-                .filter(|s| s.as_constant_write_node().is_some())
+                .filter(|s| s.as_constant_write_node().is_some() || super::multi_constants::pairs_to_fold(s).is_some())
                 .map(|s| s.location().start_offset())
                 .collect(),
             top_writes: Default::default(),
@@ -2914,6 +2927,39 @@ impl ConstTaint {
         }
     }
 
+    /// `NAME = written` at the top of the body.
+    fn top_write(&mut self, name: String, written: &Node<'_>) {
+        // `NAME = Ractor.make_shareable(value)` is `value`, frozen: it aliases what `value` reads, not `Ractor`.
+        let value = make_shareable_value(written);
+        let value = value.as_ref().unwrap_or(written);
+        let (aliased, derived) = constant_reads_classified(value);
+        for read in &aliased {
+            self.aliases.push((name.clone(), read.clone()));
+        }
+        for read in &derived {
+            self.derived.push((read.clone(), name.clone()));
+        }
+        // The keys array does not alias the enum's namespace, so namespace
+        // mutation must not taint a snapshot through that alias.
+        fn fresh_keys(node: &Node<'_>) -> bool {
+            if let Some(inner) = single_parenthesized(node) { return fresh_keys(&inner); }
+            let Some(call) = node.as_call_node() else { return false };
+            if call.arguments().is_some() || call.block().is_some() { return false; }
+            match constant_id_str(&call.name()).as_ref() {
+                "keys" => true,
+                "freeze" | "dup" => call.receiver().is_some_and(|receiver| fresh_keys(&receiver)),
+                _ => false,
+            }
+        }
+        if !fresh_keys(value) {
+            self.snapshot_aliases
+                .extend(aliased.into_iter().map(|read| (name.clone(), read)));
+            self.snapshot_derived
+                .extend(derived.into_iter().map(|read| (read, name.clone())));
+        }
+        *self.top_writes.entry(name).or_default() += 1;
+    }
+
     fn taint(&mut self, name: Option<ruby_prism::ConstantId<'_>>) {
         if let Some(name) = name {
             self.tainted.insert(constant_id_str(&name).to_string());
@@ -2925,34 +2971,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
         let name = constant_id_str(&node.name()).to_string();
         if self.top_level.contains(&node.location().start_offset()) {
-            // `NAME = Ractor.make_shareable(value)` is `value`, frozen: it aliases what `value` reads, not `Ractor`.
-            let value = make_shareable_value(&node.value()).unwrap_or_else(|| node.value());
-            let (aliased, derived) = constant_reads_classified(&value);
-            for read in &aliased {
-                self.aliases.push((name.clone(), read.clone()));
-            }
-            for read in &derived {
-                self.derived.push((read.clone(), name.clone()));
-            }
-            // The keys array does not alias the enum's namespace, so namespace
-            // mutation must not taint a snapshot through that alias.
-            fn fresh_keys(node: &Node<'_>) -> bool {
-                if let Some(inner) = single_parenthesized(node) { return fresh_keys(&inner); }
-                let Some(call) = node.as_call_node() else { return false };
-                if call.arguments().is_some() || call.block().is_some() { return false; }
-                match constant_id_str(&call.name()).as_ref() {
-                    "keys" => true,
-                    "freeze" | "dup" => call.receiver().is_some_and(|receiver| fresh_keys(&receiver)),
-                    _ => false,
-                }
-            }
-            if !fresh_keys(&value) {
-                self.snapshot_aliases
-                    .extend(aliased.into_iter().map(|read| (name.clone(), read)));
-                self.snapshot_derived
-                    .extend(derived.into_iter().map(|read| (read, name.clone())));
-            }
-            *self.top_writes.entry(name).or_default() += 1;
+            self.top_write(name, &node.value());
         } else {
             self.tainted.insert(name);
         }
@@ -3062,9 +3081,19 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
         self.escape(&node.value());
         ruby_prism::visit_global_variable_write_node(self, node);
     }
-    // `a, b = MODES, OTHER`: each right-hand element escapes.
+    // `a, b = MODES, OTHER`: each right-hand element escapes, but for
+    // `MIN, STATES = 2, MODES` at the top of the body, a write of each.
     fn visit_multi_write_node(&mut self, node: &ruby_prism::MultiWriteNode<'pr>) {
         let value = node.value();
+        if self.top_level.contains(&node.location().start_offset())
+            && let Some(pairs) = super::multi_constants::pairs_to_fold(&node.as_node())
+        {
+            for (name, written) in pairs {
+                self.top_write(name, &written);
+            }
+            ruby_prism::Visit::visit(self, &value);
+            return;
+        }
         match value.as_array_node() {
             Some(array) => array.elements().iter().for_each(|el| self.escape(&el)),
             None => self.escape(&value),
@@ -3076,7 +3105,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
 /// The one expression inside `( … )`: `inclusion: (Kinds::ALL)` reads
 /// what `inclusion: Kinds::ALL` does. `None` for anything else, including
 /// `(a; b)`.
-pub(super) fn single_parenthesized<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
+pub(crate) fn single_parenthesized<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
     let body = node.as_parentheses_node()?.body()?;
     let mut stmts = flatten_statements(body);
     (stmts.len() == 1).then(|| stmts.pop().unwrap())
@@ -3151,6 +3180,14 @@ pub(super) struct ClassConsts {
     /// folded or not — anything an unqualified constant path's first
     /// segment could resolve to before Ruby reaches the top level.
     defined_names: crate::det::HashSet<String>,
+    /// Constants written more than once, written conditionally, mutated, or
+    /// aliased into a mutable binding (`ConstTaint::scan`), so runtime lookup
+    /// at validation time would disagree with the value at class load time.
+    pub(super) tainted_names: crate::det::HashSet<String>,
+    /// Untainted single-assigned constants in this class whose RHS is an array
+    /// literal (optionally `.freeze`d) that could not be statically folded into
+    /// `lists` (for example `RESERVED = [*OTHER, "x"].freeze`).
+    pub(super) runtime_array_names: crate::det::HashSet<String>,
     /// The class sits directly at the top level (`class User`, not
     /// `module Admin; class User` nor `class Admin::User`), so its
     /// lexical scope is only its own body. Set by `ingest_model`;
@@ -3211,9 +3248,28 @@ impl ClassConsts {
         // `NAME << x` leaves no value it could trust. Refusing beats a
         // wrong one: the validation stays the reported gap.
         let tainted = ConstTaint::scan(stmts);
+        self.tainted_names.extend(tainted.iter().cloned());
         for stmt in stmts {
             self.collect_stmt(stmt, &tainted, file);
+            for (name, value) in super::multi_constants::pairs_to_fold(stmt).unwrap_or_default() {
+                self.collect_write(name, value, &tainted, file);
+            }
         }
+    }
+
+    fn is_array_literal_node(node: &Node<'_>) -> bool {
+        if let Some(arr) = node.as_array_node() {
+            return arr.elements().iter().any(|el| el.as_splat_node().is_some());
+        }
+        if let Some(call) = node.as_call_node()
+            && call.name().as_slice() == b"freeze"
+            && call.arguments().is_none()
+            && call.block().is_none()
+            && let Some(recv) = call.receiver()
+        {
+            return Self::is_array_literal_node(&recv);
+        }
+        false
     }
 
     pub(super) fn collect_stmt(
@@ -3233,13 +3289,16 @@ impl ClassConsts {
             self.defined_names.insert(first);
         }
         let Some(cw) = stmt.as_constant_write_node() else { return };
-        self.defined_names.insert(constant_id_str(&cw.name()).to_string());
-        let name = constant_id_str(&cw.name()).to_string();
+        self.collect_write(constant_id_str(&cw.name()).to_string(), cw.value(), tainted, file);
+    }
+
+    fn collect_write(&mut self, name: String, written: Node<'_>, tainted: &crate::det::HashSet<String>, file: &str) {
+        self.defined_names.insert(name.clone());
         if tainted.contains(&name) {
             return;
         }
         // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
-        let value = make_shareable_value(&cw.value()).unwrap_or_else(|| cw.value());
+        let value = make_shareable_value(&written).unwrap_or(written);
         if let Some(truth) = self.truthiness(&value) {
             self.truth_values.insert(name.clone(), truth);
         }
@@ -3273,6 +3332,8 @@ impl ClassConsts {
         }
         if let Some(list) = list {
             self.lists.insert(name.clone(), list);
+        } else if Self::is_array_literal_node(&value) {
+            self.runtime_array_names.insert(name.clone());
         }
         if let Some(range) = range {
             self.ranges.insert(name.clone(), range);
@@ -4677,17 +4738,31 @@ fn parse_callback(
                 match key.as_str() {
                     // Every lifecycle listed (rails-settings-cached's `on: %i[create update destroy]`) is no `on:`
                     // at all; a subset of them fires on each lifecycle it names.
-                    // Not a validation hook's: there `on:` is the validation context, which a plain `valid?` lacks.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some_and(|list| {
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some_and(|list| {
                         let mut named: Vec<String> = list.elements().iter().filter_map(|e| symbol_value(&e)).collect();
                         named.sort();
                         named.dedup();
-                        list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                        if matches!(hook, CallbackHook::AfterCommit) {
+                            list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                        } else {
+                            false
+                        }
                     }) => {
                         saw_on = true;
                     }
-                    // A subset of them fires on each lifecycle it names, as several single-`on:` callbacks would.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some() => {
+                    // A subset of lifecycles (`on: %i[create update]`) fires on each lifecycle it names,
+                    // as several single-`on:` callbacks would. Custom validation contexts stay declined.
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some() => {
                         saw_on = true;
                         let list = assoc.value().as_array_node()?;
                         // `on: []` never fires in Rails, and no `on` here reads as every lifecycle.
@@ -5572,7 +5647,7 @@ fn parse_association(
             match key.as_str() {
                 // `"::Portal"` keeps its root until `resolve_namespaced_targets`, which looks nowhere else for it.
                 "class_name" => {
-                    class_name = string_value(&value);
+                    class_name = string_value(&value).or_else(|| symbol_value(&value));
                     // `class_name: Doorkeeper.config.access_token_class.to_s`: what the initializers leave it naming, once known.
                     if class_name.is_none()
                         && let Ok(expr) = ingest_expr(&value, file)
