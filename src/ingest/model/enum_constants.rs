@@ -89,6 +89,34 @@ struct ResolvedAncestry {
     unknown: crate::det::HashSet<String>,
 }
 
+pub(super) struct PendingOwnerConst {
+    pub(super) owner: String,
+    pub(super) member: String,
+    pub(super) owners: Vec<String>,
+    pub(super) recipe: OwnerConstRecipe,
+}
+
+pub(super) enum OwnerConstRecipe {
+    Alias(String),
+    List(Vec<ListRecipePart>),
+    InterpRegex {
+        parts: Vec<RegexRecipePart>,
+        flags: String,
+    },
+}
+
+pub(super) enum ListRecipePart {
+    Literals(Vec<Literal>),
+    ListPath(String),
+    HashKeysPath(String),
+    AtomPath(String),
+}
+
+pub(super) enum RegexRecipePart {
+    Literal(String),
+    Const(String),
+}
+
 #[derive(Default)]
 pub(in crate::ingest) struct EnumConstants {
     values: crate::det::HashMap<String, EnumConstant>,
@@ -116,6 +144,10 @@ pub(in crate::ingest) struct EnumConstants {
     /// body's top level, or a compact `class A::B` inside another
     /// namespace, whose owner is not certain.
     owner_consts: crate::det::HashMap<String, Option<super::ClassConsts>>,
+    /// Unresolved constant recipes in certain bodies whose right-hand side
+    /// references another owner's constant (or a later-resolved chained alias).
+    /// Resolved to a fixed point in `finish`.
+    pending_owner_consts: Vec<PendingOwnerConst>,
     /// `NAME = …` writes per qualified name, at any depth and in every
     /// body: a name written twice (a reopened owner writing it again)
     /// has the value of whichever file loads last.
@@ -129,12 +161,14 @@ pub(in crate::ingest) struct EnumConstants {
     foreign_key_taint: crate::det::HashSet<String>,
     snapshot_taint: crate::det::HashSet<String>,
     snapshot_aliases: Vec<(String, String)>,
+    snapshot_derived: Vec<(String, String)>,
     snapshot_reflected: crate::det::HashSet<String>,
-    /// `ALIAS = KINDS` edges across inputs and boot sources: closed over
-    /// `foreign_taint` and `foreign_key_taint` once all sources are recorded,
-    /// in `finish`, so an alias one file writes and another mutates through
-    /// taints the original.
+    /// `ALIAS = KINDS` and derived edges across inputs, boot, and mutation
+    /// sources: closed over `foreign_taint` and `foreign_key_taint` once all
+    /// sources are recorded, in `finish`, so an alias one file writes and
+    /// another mutates through taints the original.
     taint_aliases: Vec<(String, String)>,
+    taint_derived: Vec<(String, String)>,
     /// Owner names a reflective call reaches (`Rule.const_set`,
     /// `Rule.send(:remove_const, …)`, `Kinds.const_get(:ALL) << x`,
     /// `"Kinds".constantize`, a receiverless `const_set` in the owner's
@@ -485,7 +519,7 @@ impl EnumConstants {
         let Some(name) = self.resolve_name(key, owners) else { return false };
         let Some((owner, member)) = name.rsplit_once("::") else { return false };
         let mut tainted = self.snapshot_taint.clone();
-        super::ConstTaint::close_aliases(&mut tainted, &self.snapshot_aliases);
+        super::ConstTaint::close_aliases(&mut tainted, &self.snapshot_aliases, &self.snapshot_derived);
         self.namespace_chain_valid(&name)
             && self.write_counts.get(&name) == Some(&1)
             && self.owner_consts.get(owner).is_some_and(Option::is_some)
