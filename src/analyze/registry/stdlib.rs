@@ -328,6 +328,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     ], &[]);
     register_stdlib_class(classes, "ActiveSupport::Digest", &[
         ("hexdigest", Ty::Str),
+        ("hexdigest_from_digest", Ty::Str),
         ("hash_digest_class", Ty::Untyped),
         ("hash_digest_class=", Ty::Untyped),
     ], &[]);
