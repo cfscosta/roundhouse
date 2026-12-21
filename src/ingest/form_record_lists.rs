@@ -89,25 +89,49 @@ pub(super) fn specialize(app: &mut App) {
                 .rsplit_once('/')
                 .map(|(d, _)| d.to_string())
                 .unwrap_or_default();
-            renders(&view.body, &dir, &partial, &local, &mut |list| match list {
-                Some(shape) => {
-                    if !shapes.contains(&shape) {
-                        shapes.push(shape);
+            // A partial that renders itself would keep the original's path in its copies.
+            let own = view.name.as_str() == partial;
+            renders(
+                &view.body,
+                &dir,
+                &partial,
+                &local,
+                &mut |list| match list.filter(|_| !own) {
+                    Some(shape) => {
+                        if !shapes.contains(&shape) {
+                            shapes.push(shape);
+                        }
                     }
-                }
-                None => ok = false,
-            });
+                    None => ok = false,
+                },
+            );
         }
-        if !ok || shapes.iter().all(|shape| matches!(shape.as_slice(), [Slot::Bare(_)])) {
+        if !ok
+            || shapes
+                .iter()
+                .all(|shape| matches!(shape.as_slice(), [Slot::Bare(_)]))
+        {
             continue;
         }
         let Some(variants) = partials.get(&partial) else {
             continue;
         };
-        // Not a partial that assigns the local itself, or declares a local an element would be named.
-        let assigns = variants
+        // Not a partial that assigns the local itself, mutates the list, reads it through `local_assigns`, or binds a
+        // name an element would be read by (`article = …`, `|article|`).
+        let names: Vec<Symbol> = shapes
             .iter()
-            .any(|&i| assigns_local(&app.views[i].body, &local));
+            .flatten()
+            .filter_map(|s| s.name().cloned())
+            .collect();
+        let assigns = variants.iter().any(|&i| {
+            let body = &app.views[i].body;
+            assigns_local(body, &local)
+                || mutates(body, &local)
+                || reads_local_assigns(body)
+                || names
+                    .iter()
+                    .any(|n| assigns_local(body, n) || binds(body, n))
+        });
         let declared = variants.iter().any(|&i| {
             app.views[i]
                 .strict_locals
@@ -224,6 +248,30 @@ fn render_target<'a>(args: &'a [Expr], dir: &str) -> Option<(String, &'a [(Expr,
     Some((format!("{pdir}/_{base}"), entries))
 }
 
+/// Whether a `render` names `partial` by a String literal anywhere among its arguments (`partial: "x"` too).
+fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
+    fn strings(e: &Expr, out: &mut Vec<String>) {
+        if let ExprNode::Lit {
+            value: Literal::Str { value },
+        } = &*e.node
+        {
+            out.push(value.clone());
+        }
+        e.node.for_each_child(&mut |c| strings(c, out));
+    }
+    let mut found = Vec::new();
+    for a in args {
+        strings(a, &mut found);
+    }
+    found.iter().any(|name| {
+        let (pdir, base) = name
+            .rsplit_once('/')
+            .map(|(d, b)| (d.to_string(), b.to_string()))
+            .unwrap_or((dir.to_string(), name.clone()));
+        format!("{pdir}/_{base}") == partial
+    })
+}
+
 fn local_entry<'a>(entries: &'a [(Expr, Expr)], local: &Symbol) -> Option<&'a Expr> {
     entries.iter().find_map(|(k, v)| {
         matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value == local)
@@ -278,6 +326,19 @@ fn renders(
     local: &Symbol,
     seen: &mut dyn FnMut(Option<Shape>),
 ) {
+    // A render naming the partial another way (`partial:`, `collection:`) is one the redirect cannot rewrite.
+    if let ExprNode::Send {
+        recv: None,
+        method,
+        args,
+        ..
+    } = &*e.node
+        && method.as_str() == "render"
+        && render_target(args, dir).is_none()
+        && names_partial(args, dir, partial)
+    {
+        seen(None);
+    }
     if let ExprNode::Send {
         recv: None,
         method,
@@ -364,6 +425,76 @@ fn redirect(e: &mut Expr, dir: &str, partial: &str, local: &Symbol, shapes: &[Sh
             entries.push((key, element));
         }
     }
+}
+
+/// A call that changes a list in place on `local` (`model.shift`, `model << x`).
+fn mutates(e: &Expr, local: &Symbol) -> bool {
+    if let ExprNode::Send {
+        recv: Some(r),
+        method,
+        ..
+    } = &*e.node
+        && local_read(r).as_ref() == Some(local)
+        && (method.as_str().ends_with('!')
+            || matches!(
+                method.as_str(),
+                "shift"
+                    | "unshift"
+                    | "push"
+                    | "pop"
+                    | "<<"
+                    | "concat"
+                    | "insert"
+                    | "delete"
+                    | "delete_at"
+                    | "delete_if"
+                    | "clear"
+                    | "replace"
+                    | "fill"
+                    | "keep_if"
+                    | "prepend"
+                    | "append"
+                    | "[]="
+                    | "slice!"
+                    | "rotate!"
+            ))
+    {
+        return true;
+    }
+    let mut found = false;
+    e.node
+        .for_each_child(&mut |c| found = found || mutates(c, local));
+    found
+}
+
+fn reads_local_assigns(e: &Expr) -> bool {
+    if local_read(e).is_some_and(|n| n.as_str() == "local_assigns") {
+        return true;
+    }
+    let mut found = false;
+    e.node
+        .for_each_child(&mut |c| found = found || reads_local_assigns(c));
+    found
+}
+
+/// A block anywhere in `e` that binds `name` (a parameter of any kind, or a block local).
+fn binds(e: &Expr, name: &Symbol) -> bool {
+    if lambda_binds(e, name) {
+        return true;
+    }
+    let mut found = false;
+    e.node
+        .for_each_child(&mut |c| found = found || binds(c, name));
+    found
+}
+
+fn lambda_binds(e: &Expr, name: &Symbol) -> bool {
+    matches!(&*e.node, ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. }
+        if params.contains(name)
+            || rest_param.as_ref() == Some(name)
+            || block_param.as_ref() == Some(name)
+            || block_locals.contains(name)
+            || extra_params.iter().any(|p| &p.name == name))
 }
 
 fn assigns_local(e: &Expr, local: &Symbol) -> bool {
@@ -488,10 +619,24 @@ pub(super) fn specialize_view_locals(app: &mut App) {
         list_assignments(&view.body, false, &mut lists);
         let mut used = Vec::new();
         form_list_locals(&view.body, &mut used);
+        let mut writes: crate::det::HashMap<String, usize> = crate::det::HashMap::default();
+        count_writes(&view.body, &mut writes);
         for local in used {
             let Some(Some(variants)) = lists.get(&local) else {
                 continue;
             };
+            // Not when a value a list reads (`article`, `@article`) may be written again: the form reads it where it
+            // runs, not where the list was made.
+            let mut reads = Vec::new();
+            for list in variants {
+                value_reads(list, &mut reads);
+            }
+            if reads
+                .iter()
+                .any(|r| writes.get(r).copied().unwrap_or(0) > usize::from(!r.starts_with('@')))
+            {
+                continue;
+            }
             let variants = variants.clone();
             let flag = Symbol::from(format!("__{}_v", local.as_str()));
             let mut k = 0usize;
@@ -501,6 +646,48 @@ pub(super) fn specialize_view_locals(app: &mut App) {
             split_forms(&mut view.body, &local, &flag, &variants);
         }
     }
+}
+
+/// How often each local (`name`) and instance variable (`@name`) is written.
+fn count_writes(e: &Expr, out: &mut crate::det::HashMap<String, usize>) {
+    match &*e.node {
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => match target {
+            crate::expr::LValue::Var { name, .. } => {
+                *out.entry(name.as_str().to_string()).or_default() += 1
+            }
+            crate::expr::LValue::Ivar { name } => {
+                *out.entry(format!("@{}", name.as_str().trim_start_matches('@')))
+                    .or_default() += 1
+            }
+            _ => {}
+        },
+        ExprNode::MultiAssign { targets, .. } => {
+            for t in targets {
+                match t {
+                    crate::expr::LValue::Var { name, .. } => {
+                        *out.entry(name.as_str().to_string()).or_default() += 2
+                    }
+                    crate::expr::LValue::Ivar { name } => {
+                        *out.entry(format!("@{}", name.as_str().trim_start_matches('@')))
+                            .or_default() += 1
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    e.node.for_each_child(&mut |c| count_writes(c, out));
+}
+
+/// The locals and instance variables an expression reads.
+fn value_reads(e: &Expr, out: &mut Vec<String>) {
+    match &*e.node {
+        ExprNode::Var { name, .. } => out.push(name.as_str().to_string()),
+        ExprNode::Ivar { name } => out.push(format!("@{}", name.as_str().trim_start_matches('@'))),
+        _ => {}
+    }
+    e.node.for_each_child(&mut |c| value_reads(c, out));
 }
 
 /// Every assignment of a local: its literal lists, or None once one is anything else or sits inside a block.
@@ -565,11 +752,12 @@ fn mark_assignments(e: &mut Expr, local: &Symbol, flag: &Symbol, k: &mut usize) 
             },
         );
         *k += 1;
+        // Ahead of the assignment, which stays the statement's value.
         let assign = std::mem::replace(e, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
         *e = Expr::new(
             span,
             ExprNode::Seq {
-                exprs: vec![assign, marker],
+                exprs: vec![marker, assign],
             },
         );
         return;
@@ -583,7 +771,9 @@ fn mark_assignments(e: &mut Expr, local: &Symbol, flag: &Symbol, k: &mut usize) 
 fn split_forms(e: &mut Expr, local: &Symbol, flag: &Symbol, variants: &[Expr]) {
     if let ExprNode::Seq { exprs } = &mut *e.node {
         for stmt in exprs.iter_mut() {
-            if !reads_form_list(stmt, local) {
+            // A statement that also assigns the local (an `if` reassigning it, a locale's `case`) is split inside,
+            // after its assignment, not around it.
+            if !reads_form_list(stmt, local) || assigns_local(stmt, local) {
                 split_forms(stmt, local, flag, variants);
                 continue;
             }
@@ -640,6 +830,9 @@ fn is_form_on(e: &Expr, local: &Symbol) -> bool {
 }
 
 fn reads_form_list(e: &Expr, local: &Symbol) -> bool {
+    if lambda_binds(e, local) {
+        return false;
+    }
     if is_form_on(e, local) {
         return true;
     }
@@ -650,6 +843,9 @@ fn reads_form_list(e: &Expr, local: &Symbol) -> bool {
 }
 
 fn write_form_list(e: &mut Expr, local: &Symbol, list: &Expr) {
+    if lambda_binds(e, local) {
+        return;
+    }
     if is_form_on(e, local)
         && let ExprNode::Send { method, args, .. } = &mut *e.node
     {

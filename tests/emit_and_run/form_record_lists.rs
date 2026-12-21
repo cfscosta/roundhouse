@@ -108,3 +108,37 @@ puts "bare passed"
     run.assert_passes();
     assert!(run.stdout.contains("bare passed"), "{}", run.stdout);
 }
+
+/// A render naming the partial through `partial:`/`locals:` is one the copies cannot take: the partial is left as it
+/// was, reported, rather than its original removed under that render.
+#[test]
+fn a_keyword_form_render_leaves_the_partial_reported() {
+    let (_, errors) = app()
+        .write(
+            "app/views/articles/new.html.erb",
+            "<%= render partial: \"articles/list_form\", locals: { model: [@article] } %>\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("form record list")), "{errors:#?}");
+}
+
+/// A list reassigned inside the statement that holds the form: the form takes the list the local holds where it
+/// runs, after that reassignment.
+#[test]
+fn a_reassignment_inside_the_forms_statement_is_the_one_it_reads() {
+    let run = app()
+        .write(
+            "app/views/articles/edit.html.erb",
+            "<% route = [:admin, @article] %><% if @article.title == \"P\" %><% route = [@article] %><%= form_with(model: route) do |f| %><%= f.text_field :title %><% end %><% end %>\n",
+        )
+        .run_ruby(
+            r##"a = Article.create!(title: "P", body: "A body long enough to validate.")
+io = +""
+Views::Articles.edit_into(io, Article.find(a.id), nil, nil)
+raise "form: #{io}" unless io.include?(%(action="/articles/#{a.id}"))
+puts "inner passed"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("inner passed"), "{}", run.stdout);
+}
