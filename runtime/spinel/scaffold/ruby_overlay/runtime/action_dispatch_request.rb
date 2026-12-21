@@ -236,6 +236,14 @@ module ActionDispatch
     end
 
     def format
+      if @format.nil?
+        @format = ActionDispatch::MimeNegotiation.format_name(
+          @params["format"].to_s,
+          @env["HTTP_ACCEPT"].to_s,
+          @env["HTTP_X_REQUESTED_WITH"].to_s,
+          @env["CONTENT_TYPE"].to_s
+        )
+      end
       Mime::Type.lookup_by_extension(@format.to_s) || Mime::Type.new("text/html", :html)
     end
 
@@ -773,7 +781,54 @@ module ActionDispatch
     end
 
     def body
-      @body ||= StringIO.new(@env["RAW_POST_DATA"].to_s)
+      @body ||= begin
+        if @env.key?("RAW_POST_DATA")
+          StringIO.new(@env["RAW_POST_DATA"].to_s)
+        elsif (rack_in = @env["rack.input"]).respond_to?(:read)
+          rack_in
+        else
+          StringIO.new("")
+        end
+      end
+    end
+
+    # Rails' `request.raw_post`: the raw request body as a String, without
+    # disturbing the read cursor of `request.body`.
+    def raw_post
+      io = @body
+      if io.nil?
+        return @env["RAW_POST_DATA"].to_s if @env.key?("RAW_POST_DATA")
+        io = @env["rack.input"]
+        return "" if io.nil?
+      end
+      if io.is_a?(StringIO)
+        io.string.dup
+      elsif io.respond_to?(:read)
+        seekable = false
+        pos = nil
+        if io.respond_to?(:pos) && io.respond_to?(:pos=) && io.respond_to?(:rewind)
+          begin
+            pos = io.pos
+            io.rewind
+            seekable = true
+          rescue Errno::ESPIPE, IOError
+            seekable = false
+          end
+        end
+        if seekable
+          begin
+            io.read.to_s
+          ensure
+            io.pos = pos
+          end
+        else
+          data = io.read.to_s
+          @body = StringIO.new(data)
+          data.dup
+        end
+      else
+        io.to_s
+      end
     end
 
     # Rails' `/XMLHttpRequest/i.match?`: anywhere in the header, any case.

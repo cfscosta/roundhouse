@@ -1583,7 +1583,7 @@ fn report_tzinfo_reads(app: &App, target: BuildTarget) {
             span,
             Some(crate::ident::Symbol::from(target.as_str())),
             "tzinfo",
-            "`ActiveSupport::TimeZone` and its `tzinfo` are ruby-family runtime classes; this target's runtime has no time-zone class",
+            "`ActiveSupport::TimeZone` (a zone looked up by name) and its `tzinfo` are ruby-family runtime classes; this target's runtime has no time-zone class",
         ));
     }
 }
@@ -4197,6 +4197,9 @@ fn target_files_lent(
             crate::emit::ruby::expr::with_body_statements(|| target_files_inner(lent, fixture, target))
         });
     }
+    if target == BuildTarget::Spinel {
+        return crate::emit::ruby::expr::with_spinel_app_emit(true, || target_files_inner(lent, fixture, target));
+    }
     target_files_inner(lent, fixture, target)
 }
 
@@ -6133,6 +6136,14 @@ fn ruby_family_runtime_files(
                     .to_string()
             };
         }
+        // `OneLogin::RubySaml::*`: the `ruby-saml` gem on the ruby family,
+        // the pure-Ruby port over OpenSSL + Zlib on spinel.
+        if path == "runtime/ruby_saml.rb" {
+            *content = "# The ruby-saml gem's own OneLogin::RubySaml — see `project::ruby_runtime_files`.\n\
+                        # The pure-Ruby port at runtime/spinel/ruby_saml.rb is spinel's.\n\
+                        require \"onelogin/ruby-saml\"\n"
+                .to_string();
+        }
         // `Rack::Utils`: the rack gem the overlay's Puma already loads,
         // under the port's require path.
         if path == "runtime/rack_utils.rb" {
@@ -6510,6 +6521,13 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
+    // tests (`require Rails.root.join("db/migrate/...")`) can load and
+    // execute them against `ActiveRecord::Migration` at runtime.
+    let migrate_dir = fixture.join("db/migrate");
+    if migrate_dir.is_dir() {
+        walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
+    }
     // `CableSolid`: config/cable.yml's solid_cable, over the sqlite3 gem
     // the CRuby Db shim loads. JRuby has no sqlite3 gem, so its tree
     // keeps the façade and broadcasts stay in each process there.
@@ -9168,9 +9186,20 @@ fn apply_attachable_locate(files: &mut [(String, String)], app: &App) {
     const UNSIGNED_TAIL: &str = "    # <<< generated: attachable-unsigned\n";
 
     let models = crate::lower::attachable::attachable_models(app);
+    let has_blobs = app
+        .schema
+        .tables
+        .keys()
+        .any(|name| name.as_str() == "active_storage_blobs");
+    let has_any = !models.is_empty() || has_blobs;
     let mut generated = String::from(HEAD);
-    if !models.is_empty() {
+    if has_any {
         generated.push_str("    def self.locate(model_name, id)\n      case model_name\n");
+        if has_blobs && !models.iter().any(|m| m.0.as_str() == "ActiveStorage::Blob") {
+            generated.push_str(
+                "      when \"ActiveStorage::Blob\"\n        ActiveStorage::Blob.find(id)\n",
+            );
+        }
         for model in &models {
             let name = model.0.as_str();
             generated.push_str(&format!(
@@ -9199,7 +9228,7 @@ fn apply_attachable_locate(files: &mut [(String, String)], app: &App) {
         if !path.ends_with("global_id_locator.rb") {
             continue;
         }
-        if !models.is_empty() {
+        if has_any {
             if let Some(start) = content.find(HEAD) {
                 if let Some(rel_end) = content[start..].find(TAIL) {
                     let end = start + rel_end + TAIL.len();
@@ -9478,8 +9507,13 @@ fn apply_app_requires(files: &mut [(String, String)], app: &App, target: Require
     let provided_by_tree = |lib: &str| {
         let require_line = format!("require {lib:?}");
         bundled_libraries().filter(|(konst, feature)| *feature == lib && !crate::gems::preloaded_constant(konst)).any(|(konst, _)| {
+            // Not an app file's declaration: the app required the library, so its `module` reopens the bundled one.
             files.iter().any(|(p, c)| {
-                p.ends_with(".rb") && defines_constant(c, konst) && !requires_feature(c, &require_line)
+                p.ends_with(".rb")
+                    && !p.starts_with("app/")
+                    && !p.starts_with("lib/")
+                    && defines_constant(c, konst)
+                    && !requires_feature(c, &require_line)
             })
         })
     };
@@ -10503,6 +10537,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::UnknownFormat",
     "ActionController::BadRequest",
     "ActionController::InvalidAuthenticityToken",
+    "ActionController::InvalidCrossOriginRequest",
     "ActionController::RoutingError",
     "ActionDispatch::Http::Parameters::ParseError",
     "AbstractController::ActionNotFound",
@@ -10684,8 +10719,14 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // sqlite3_database.rb` over the FFI on spinel; `FileUtils` is a
         // default gem / `packages/fileutils`; the Rails classes come
         // with `runtime/spinel/active_record_db_config.rb`.
-        | "SQLite3::Database" | "SQLite3::Exception" | "SQLite3::CantOpenException"
+        | "SQLite3::Database" | "SQLite3::Statement" | "SQLite3::Exception" | "SQLite3::CantOpenException"
         | "SQLite3::BusyException" | "SQLite3::SQLException" | "SQLite3::AuthorizationException"
+        // `ruby-saml` — the gem on the ruby family, pure-Ruby port at
+        // `runtime/spinel/ruby_saml.rb` on spinel.
+        | "OneLogin" | "OneLogin::RubySaml" | "OneLogin::RubySaml::Settings"
+        | "OneLogin::RubySaml::Authrequest" | "OneLogin::RubySaml::Metadata"
+        | "OneLogin::RubySaml::Attributes" | "OneLogin::RubySaml::Response"
+        | "OneLogin::RubySaml::ValidationError"
         | "FileUtils" | "ActiveRecord::ConnectionAdapters::SQLite3Adapter"
         // runtime/spinel/active_support_cache.rb.
         | "ActiveSupport::Cache" | "ActiveSupport::Cache::MemoryStore"
@@ -11448,14 +11489,41 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("the SQLite locking relation is supplied by the Ruby-family runtime; the {target} runtime ships none"),
             );
         }
+        // `format.js` answers JavaScript, which Rails refuses to a GET no XMLHttpRequest asked for
+        // (`verify_same_origin_request`); only the Ruby family's runtime has the request to tell.
+        if !matches!(target, "ruby" | "jruby" | "spinel" | "futamura")
+            && let crate::expr::ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
+            // `format.any(:js)` / `format.all(:js)` register the same arm.
+            && (method.as_str() == "js"
+                || matches!(method.as_str(), "any" | "all")
+                    && args.iter().any(|a| matches!(&*a.node, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "js")))
+            && matches!(&r.ty, Some(crate::ty::Ty::Class { id, .. }) if id.0.as_str() == "ActionController::MimeResponds::Collector")
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "format.js",
+                format!("a `format.js` arm needs Rails' same-origin check of the request, which only the Ruby-family runtime makes; the {target} runtime ships none"),
+            );
+        }
+        // `String#in_time_zone` is the Ruby family's `ActiveSupport.zone_parse`; no strict runtime parses in the app's zone.
+        if crate::emit::ruby::zoneless_in_time_zone(expr).is_some()
+            && !matches!(target, "jruby" | "spinel" | "futamura")
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "String extension",
+                format!("`String#in_time_zone` parses in the app's zone through the Ruby-family runtime; the {target} runtime ships none"),
+            );
+        }
         // `runtime/ruby/active_record/connection.rb` carries `upsert_all` and the
         // `insert_all` forms the lowering does not inline; no strict runtime transpiles it.
         let answers_result = matches!(&expr.ty, Some(crate::ty::Ty::Class { id, .. }) if id.0.as_str() == "ActiveRecord::Result");
-        let answers_rows = matches!(&expr.ty, Some(crate::ty::Ty::Array { elem }) if **elem == crate::ty::Ty::Untyped);
         if !matches!(target, "jruby" | "spinel")
             && let crate::expr::ExprNode::Send { recv, method, args, block, .. } = &*expr.node
-            && ((matches!(method.as_str(), "upsert" | "upsert_all" | "insert" | "insert!" | "insert_all!") && answers_result)
-                || (method.as_str() == "insert_all" && answers_rows))
+            && matches!(method.as_str(), "upsert" | "upsert_all" | "insert" | "insert!" | "insert_all" | "insert_all!")
+            && answers_result
             // This walk runs before lowering: a call `scope_chain` inlines compiles
             // everywhere. A receiverless call in a model's class method is never inlined.
             && !recv.as_ref().is_some_and(|recv| {
@@ -13492,7 +13560,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 8] = [
+    const TEST_GEMS: [(Marker, &str, &str); 9] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -13515,6 +13583,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
         (Marker::Constant("JWT"), "jwt", "jwt"),
         (Marker::Constant("RestClient"), "rest-client", "rest-client"),
         (Marker::Constant("WebAuthn"), "webauthn", "webauthn"),
+        (Marker::Constant("OneLogin"), "ruby-saml", "onelogin/ruby-saml"),
         (Marker::Constant("Zip"), "rubyzip", "zip"),
     ];
 
@@ -15545,7 +15614,7 @@ fn drop_facades_the_program_defines(files: &mut [(String, String)]) {
 /// Constant → bundled library that provides it. One table, read by
 /// both the pass that writes the requires and the gate that checks a
 /// tree for missing ones — a second copy is how the rule drifts.
-const BUNDLED: [(&str, &str); 34] = [
+const BUNDLED: [(&str, &str); 35] = [
     // INERT in our trees, and deliberately: `runtime/spinel/base64.rb`
     // defines `Base64` without requiring the library, which the second
     // condition below reads as "the program defines it" and drops the
@@ -15659,6 +15728,8 @@ const BUNDLED: [(&str, &str); 34] = [
     // `OpenStruct.new(hash)`: a bundled gem on CRuby 4.0; without the
     // require both CRuby and spinel raise NameError on the constant.
     ("OpenStruct", "ostruct"),
+    // `Prism.parse(source)` / `Prism::Node`: Ruby's default parser gem (3.3+).
+    ("Prism", "prism"),
 ];
 
 fn bundled_libraries() -> impl Iterator<Item = (&'static str, &'static str)> {

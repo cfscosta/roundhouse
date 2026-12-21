@@ -29,6 +29,7 @@ mod library;
 mod par_render;
 pub(crate) use library::install_lookup_indexes;
 pub(crate) use library::app_presents_time_zoned;
+pub(crate) use library::zoneless_in_time_zone;
 pub(crate) use library::{models_class_body_call, replayed_class_body_calls};
 mod rbs;
 /// Host-only, like the `project` tree passes that run it and whose RBS
@@ -230,6 +231,7 @@ pub(crate) fn materialize_models(
         app,
         materialization,
         crate::build_target::BuildTarget::Ruby.param_binds_enabled(None),
+        false,
     )
 }
 
@@ -237,6 +239,7 @@ fn materialize_models_with_param_binds(
     app: &App,
     materialization: crate::lower::model_to_library::Materialization<'_>,
     param_binds: bool,
+    has_many_relation: bool,
 ) -> (Vec<LibraryClass>, crate::lower::controller_to_library::params::ParamsSpecs) {
     // Collect controller `permit(...)` declarations so the model lowerer
     // can synthesize `from_params(p: <Resource>Params)` factories sized
@@ -285,6 +288,7 @@ fn materialize_models_with_param_binds(
         crate::lower::model_to_library::RuntimeRelation::Present,
         &crate::lower::view_to_library::PartialStems::of(&app.views),
         &crate::lower::model_to_library::hydration_keeps_defaults(app),
+        has_many_relation,
     ).0;
     (lcs, params_specs)
 }
@@ -294,8 +298,8 @@ pub fn emit_lowered_models(app: &App) -> Vec<EmittedFile> {
     emit_model_classes(&lcs, app, &params_specs)
 }
 
-fn emit_lowered_models_with_param_binds(app: &App, param_binds: bool) -> Vec<EmittedFile> {
-    let (lcs, params_specs) = lowered_model_lcs_with_param_binds(app, param_binds);
+fn emit_lowered_models_with_param_binds(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
+    let (lcs, params_specs) = lowered_model_lcs_with_param_binds(app, param_binds, cruby);
     emit_model_classes(&lcs, app, &params_specs)
 }
 
@@ -307,17 +311,20 @@ pub(crate) fn lowered_model_lcs(
     lowered_model_lcs_with_param_binds(
         app,
         crate::build_target::BuildTarget::Ruby.param_binds_enabled(None),
+        false,
     )
 }
 
 fn lowered_model_lcs_with_param_binds(
     app: &App,
     param_binds: bool,
+    cruby: bool,
 ) -> (Vec<LibraryClass>, crate::lower::controller_to_library::params::ParamsSpecs) {
     let (mut lcs, params_specs) = materialize_models_with_param_binds(
         app,
         crate::lower::model_to_library::Materialization::Emit,
         param_binds,
+        cruby,
     );
     library::preserve_record_receiver_returns(&mut lcs, app);
     // The sqlite statement handle `Db.prepare` returns is a per-target
@@ -340,7 +347,7 @@ fn lowered_model_lcs_with_param_binds(
 /// The existing ordered Ruby IR producers, shared with accessor admission.
 /// Keep their implementations in place: sharing does not require moving
 /// unrelated controller, view and library transformations.
-pub(crate) fn apply_model_lowering(mut lcs: &mut [LibraryClass], app: &App) {
+pub(crate) fn apply_model_lowering(mut lcs: &mut Vec<LibraryClass>, app: &App) {
     // Ruby-family scope lowering: synthesize model scope methods +
     // normalize scope chains before rendering (no-op for scope-free apps).
     library::apply_scope_lowering(&mut lcs, app);
@@ -352,6 +359,9 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut [LibraryClass], app: &App) {
     // writer is saved before validation and its id taken (no-op for
     // models with no belongs_to). Ruby-family only — see the pass.
     library::apply_belongs_to_autosave(&mut lcs, app);
+    // CRuby has_one builders (`build_<x>`, `create_<x>`, `create_<x>!`,
+    // `reload_<x>`), gated on `app.native_library_keywords`.
+    library::apply_has_one_builders(lcs, app);
     // An STI row hydrates as its subclass (no-op for apps with no STI).
     library::apply_sti_hydration(&mut lcs, app);
     // belongs_to writers are synthesized by the shared model lowering
@@ -994,6 +1004,7 @@ fn is_safe_view_helper_method(method: &str) -> bool {
             | "image_tag"
             | "stylesheet_link_tag"
             | "javascript_include_tag"
+            | "javascript_tag"
             | "asset_path"
             | "asset_url"
             | "stylesheet_href"
@@ -1016,6 +1027,7 @@ fn is_options_hash_view_helper(method: &str) -> bool {
             | "image_tag"
             | "stylesheet_link_tag"
             | "javascript_include_tag"
+            | "javascript_tag"
             | "simple_format"
             | "truncate"
     )
@@ -1468,12 +1480,16 @@ pub fn emit_spinel(app: &App) -> Vec<EmittedFile> {
 /// Ruby-family emit with the build target's resolved bind policy.
 ///
 /// `cruby` says the tree runs on a real Ruby VM (the ruby and jruby
-/// trees) rather than being compiled by spinel AOT. It reaches exactly
-/// one place — the per-test driver's `FAIL` report, which names the
-/// exception class and raise site only where `Exception#backtrace`
-/// exists (`render_autorun_shim`). The rest of the tree is the same
-/// text for both, which is why this is a flag and not a second emit.
+/// trees) rather than being compiled by spinel AOT. It reaches the
+/// per-test driver's `FAIL` report (`render_autorun_shim`) and gates
+/// Spinel-only lowering such as `OpenSSL::PKey::RSA.new` PEM rewriting.
 pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
+    expr::with_spinel_app_emit(!cruby && !expr::carries_body_statements(), || {
+        emit_spinel_with_param_binds_inner(app, param_binds, cruby)
+    })
+}
+
+fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
     let _indexes = library::install_lookup_indexes(app);
     let mut files = Vec::new();
     files.extend(emit_lowered_schema_pair(app));
@@ -1534,7 +1550,7 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                 .to_string(),
         }),
     }
-    files.extend(emit_lowered_models_with_param_binds(app, param_binds));
+    files.extend(emit_lowered_models_with_param_binds(app, param_binds, cruby));
     if let Some(f) = library::emit_relation_scope_delegates(app) {
         files.push(f);
     }
@@ -1551,7 +1567,7 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
     // hand-written `runtime/ruby/action_view/route_helpers.rb` (which
     // is being kept for backward compat until callers migrate).
     let mut route_helper_funcs = crate::lower::lower_ruby_family_route_helpers(app);
-    crate::lower::routes_to_library::guard_required_segments(&mut route_helper_funcs, app);
+    crate::lower::routes_to_library::guard_required_segments(&mut route_helper_funcs, app, cruby);
     // The segment interpolations stay bare. `to_param` used to be
     // applied here, to every segment of every helper — which reads as
     // Rails-faithful but isn't, because our segments are declared
@@ -1644,7 +1660,7 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
     // even when no test files are produced yet.
     files.push(EmittedFile {
         path: PathBuf::from("test/test_helper.rb"),
-        content: render_test_helper(&fixture_lcs, &truncate_lines),
+        content: render_test_helper(&fixture_lcs, &truncate_lines, cruby),
     });
 
     // Test fixtures — one `<Plural>Fixtures` LibraryClass per YAML file
@@ -1972,6 +1988,16 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                     .strip_prefix("test/fixtures/")
                     .unwrap_or(anchor.as_str());
                 writeln!(preamble, "require_relative \"../fixtures/{stem}\"").unwrap();
+            }
+            if cruby
+                && let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name)
+                && !tm.file_requires.is_empty()
+            {
+                let depth = emitted.path.parent().map(|p| p.components().count()).unwrap_or(0);
+                let prefix = "../".repeat(depth);
+                for req in &tm.file_requires {
+                    writeln!(preamble, "require_relative \"{prefix}{req}\"").unwrap();
+                }
             }
             emitted.content = format!("{preamble}{}", emitted.content);
             // A base with no tests of its own is loaded by its subclasses'
@@ -2416,7 +2442,11 @@ fn fixture_file_stem(class_name: &str) -> String {
 ///   1. the runtime require chain → `require_relative "../main"`
 ///   2. `SchemaSetup.reset!`'s truncate list → the app's own models
 ///   3. `FixtureLoader.load_all!`'s constant scan → explicit calls
-fn render_test_helper(fixture_lcs: &[LibraryClass], truncate_lines: &[String]) -> String {
+fn render_test_helper(
+    fixture_lcs: &[LibraryClass],
+    truncate_lines: &[String],
+    cruby: bool,
+) -> String {
     // (1) The require chain. The source list is a hand-maintained
     // SUBSET that stopped tracking the runtime as it grew: by
     // 2026-08-16 `boot.rb` required 23 files this did not, so a
@@ -2529,7 +2559,64 @@ fn render_test_helper(fixture_lcs: &[LibraryClass], truncate_lines: &[String]) -
             .collect::<Vec<_>>()
             .join("\n")
     };
-    out.replace(SCAN_BLOCK, &explicit)
+    let mut out = out.replace(SCAN_BLOCK, &explicit);
+    if cruby {
+        out.push_str(
+            r#"
+# Minitest::Mock's `Object#stub` for CRuby test suites (`require "minitest/mock"`).
+# Defined test-only on the CRuby harness (never in production `boot.rb` or Spinel AOT).
+unless Object.method_defined?(:stub)
+  class Object
+    def stub(name, val_or_callable, *block_args, **block_kwargs, &block)
+      $__minitest_stub_seq = ($__minitest_stub_seq || 0) + 1
+      new_name = :"__minitest_stub__#{name}_#{$__minitest_stub_seq}"
+      metaclass = singleton_class
+      was_private = metaclass.private_method_defined?(name, false)
+      was_protected = metaclass.protected_method_defined?(name, false)
+      owns_method = metaclass.method_defined?(name, false) || was_private
+      aliased = false
+      defined = false
+      if owns_method
+        metaclass.send(:alias_method, new_name, name)
+        aliased = true
+      end
+      metaclass.send(:define_method, name) do |*args, **kwargs, &blk|
+        if val_or_callable.respond_to?(:call)
+          if kwargs.empty?
+            val_or_callable.call(*args, &blk)
+          else
+            val_or_callable.call(*args, **kwargs, &blk)
+          end
+        else
+          if blk
+            if block_kwargs.empty?
+              blk.call(*block_args)
+            else
+              blk.call(*block_args, **block_kwargs)
+            end
+          end
+          val_or_callable
+        end
+      end
+      defined = true
+      yield self
+    ensure
+      if defined && metaclass && (metaclass.method_defined?(name, false) || metaclass.private_method_defined?(name, false))
+        metaclass.send(:remove_method, name)
+      end
+      if aliased
+        metaclass.send(:alias_method, name, new_name)
+        metaclass.send(:private, name) if was_private
+        metaclass.send(:protected, name) if was_protected
+        metaclass.send(:remove_method, new_name)
+      end
+    end
+  end
+end
+"#,
+        );
+    }
+    out
 }
 
 /// `ArticleTest` → `article`, `ArticlesControllerTest` →
