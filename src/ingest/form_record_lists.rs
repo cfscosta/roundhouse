@@ -25,6 +25,17 @@ use crate::ident::Symbol;
 enum Slot {
     Sym(Symbol),
     Named(Symbol),
+    /// The render passed the record itself, not a list (`model: @leave_type`): the copy reads it as it is.
+    Bare(Symbol),
+}
+
+impl Slot {
+    fn name(&self) -> Option<&Symbol> {
+        match self {
+            Slot::Named(n) | Slot::Bare(n) => Some(n),
+            Slot::Sym(_) => None,
+        }
+    }
 }
 type Shape = Vec<Slot>;
 
@@ -87,7 +98,7 @@ pub(super) fn specialize(app: &mut App) {
                 None => ok = false,
             });
         }
-        if !ok || shapes.is_empty() {
+        if !ok || shapes.iter().all(|shape| matches!(shape.as_slice(), [Slot::Bare(_)])) {
             continue;
         }
         let Some(variants) = partials.get(&partial) else {
@@ -98,12 +109,11 @@ pub(super) fn specialize(app: &mut App) {
             .iter()
             .any(|&i| assigns_local(&app.views[i].body, &local));
         let declared = variants.iter().any(|&i| {
-            app.views[i].strict_locals.iter().flatten().any(|p| {
-                shapes
-                    .iter()
-                    .flatten()
-                    .any(|s| matches!(s, Slot::Named(n) if *n == p.name))
-            })
+            app.views[i]
+                .strict_locals
+                .iter()
+                .flatten()
+                .any(|p| shapes.iter().flatten().any(|s| s.name() == Some(&p.name)))
         });
         if assigns || declared {
             continue;
@@ -123,7 +133,7 @@ pub(super) fn specialize(app: &mut App) {
                 {
                     locals.remove(at);
                     for slot in shape.iter().rev() {
-                        if let Slot::Named(name) = slot
+                        if let Some(name) = slot.name()
                             && !locals.iter().any(|p| &p.name == name)
                         {
                             locals.insert(at, Param::keyword(name.clone(), None));
@@ -224,7 +234,11 @@ fn local_entry<'a>(entries: &'a [(Expr, Expr)], local: &Symbol) -> Option<&'a Ex
 /// A literal list's shape, when each element is a Symbol or a named read (`@company`, `company`, `current_company`).
 fn shape_of(list: &Expr) -> Option<Shape> {
     let ExprNode::Array { elements, .. } = &*list.node else {
-        return None;
+        let name = match &*list.node {
+            ExprNode::Ivar { name } => Symbol::from(name.as_str().trim_start_matches('@')),
+            _ => local_read(list)?,
+        };
+        return Some(vec![Slot::Bare(name)]);
     };
     elements
         .iter()
@@ -240,21 +254,20 @@ fn shape_of(list: &Expr) -> Option<Shape> {
         .collect::<Option<Shape>>()
         // Not one name for two elements: the copy would read the first for both.
         .filter(|shape| {
-            let names: Vec<&Symbol> = shape
-                .iter()
-                .filter_map(|s| {
-                    if let Slot::Named(n) = s {
-                        Some(n)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let names: Vec<&Symbol> = shape.iter().filter_map(Slot::name).collect();
             names
                 .iter()
                 .enumerate()
                 .all(|(i, n)| !names[..i].contains(n))
         })
+}
+
+/// A list's elements, or the record itself when the render passed it bare.
+fn list_elements(list: &Expr) -> Vec<Expr> {
+    match &*list.node {
+        ExprNode::Array { elements, .. } => elements.clone(),
+        _ => vec![list.clone()],
+    }
 }
 
 /// Each render of `partial` reports the shape of the list it passes `local`, or None for anything else.
@@ -278,18 +291,12 @@ fn renders(
         // Not when the render already passes a local of an element's name with another value.
         let list = local_entry(entries, local);
         let shape = list.and_then(shape_of).filter(|shape| {
-            let ExprNode::Array { elements, .. } = &*list.expect("a list").node else {
-                return false;
-            };
-            shape
-                .iter()
-                .zip(elements)
-                .all(|(slot, element)| match slot {
-                    Slot::Named(name) => {
-                        local_entry(entries, name).is_none_or(|v| v.node == element.node)
-                    }
-                    Slot::Sym(_) => true,
+            let elements = list_elements(list.expect("a list"));
+            shape.iter().zip(&elements).all(|(slot, element)| {
+                slot.name().is_none_or(|name| {
+                    local_entry(entries, name).is_none_or(|v| v.node == element.node)
                 })
+            })
         });
         seen(shape);
     }
@@ -322,13 +329,13 @@ fn redirect(e: &mut Expr, dir: &str, partial: &str, local: &Symbol, shapes: &[Sh
     let Some(list) = local_entry(entries, local).cloned() else {
         return;
     };
-    let (Some(shape), ExprNode::Array { elements, .. }) = (shape_of(&list), &*list.node) else {
+    let Some(shape) = shape_of(&list) else {
         return;
     };
     let Some(k) = shapes.iter().position(|s| *s == shape) else {
         return;
     };
-    let elements = elements.clone();
+    let elements = list_elements(&list);
     let [path, locals] = args.as_mut_slice() else {
         return;
     };
@@ -343,7 +350,7 @@ fn redirect(e: &mut Expr, dir: &str, partial: &str, local: &Symbol, shapes: &[Sh
     };
     entries.retain(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value == local));
     for (slot, element) in shape.iter().zip(elements) {
-        if let Slot::Named(name) = slot
+        if let Some(name) = slot.name()
             && local_entry(entries, name).is_none()
         {
             let key = Expr::new(
@@ -386,7 +393,7 @@ fn slot_read(span: crate::span::Span, slot: &Slot) -> Expr {
                 value: Literal::Sym { value: sym.clone() },
             },
         ),
-        Slot::Named(name) => Expr::new(
+        Slot::Named(name) | Slot::Bare(name) => Expr::new(
             span,
             ExprNode::Send {
                 recv: None,
@@ -442,7 +449,7 @@ fn substitute(e: &mut Expr, local: &Symbol, shape: &Shape) {
             };
             if let Some(model) = model
                 && local_read(model).as_ref() == Some(local)
-                && let [only @ Slot::Named(_)] = shape.as_slice()
+                && let [only @ (Slot::Named(_) | Slot::Bare(_))] = shape.as_slice()
             {
                 *model = slot_read(model.span, only);
             }
@@ -453,6 +460,10 @@ fn substitute(e: &mut Expr, local: &Symbol, shape: &Shape) {
     }
     if local_read(e).as_ref() == Some(local) {
         let span = e.span;
+        if let [bare @ Slot::Bare(_)] = shape.as_slice() {
+            *e = slot_read(span, bare);
+            return;
+        }
         *e = Expr::new(
             span,
             ExprNode::Array {
@@ -472,12 +483,15 @@ fn substitute(e: &mut Expr, local: &Symbol, shape: &Shape) {
 /// place, as Rails reads whichever list the local holds when the form runs.
 pub(super) fn specialize_view_locals(app: &mut App) {
     for view in &mut app.views {
-        let mut lists: crate::det::HashMap<Symbol, Option<Vec<Expr>>> = crate::det::HashMap::default();
+        let mut lists: crate::det::HashMap<Symbol, Option<Vec<Expr>>> =
+            crate::det::HashMap::default();
         list_assignments(&view.body, false, &mut lists);
         let mut used = Vec::new();
         form_list_locals(&view.body, &mut used);
         for local in used {
-            let Some(Some(variants)) = lists.get(&local) else { continue };
+            let Some(Some(variants)) = lists.get(&local) else {
+                continue;
+            };
             let variants = variants.clone();
             let flag = Symbol::from(format!("__{}_v", local.as_str()));
             let mut k = 0usize;
@@ -490,16 +504,26 @@ pub(super) fn specialize_view_locals(app: &mut App) {
 }
 
 /// Every assignment of a local: its literal lists, or None once one is anything else or sits inside a block.
-fn list_assignments(e: &Expr, in_block: bool, out: &mut crate::det::HashMap<Symbol, Option<Vec<Expr>>>) {
+fn list_assignments(
+    e: &Expr,
+    in_block: bool,
+    out: &mut crate::det::HashMap<Symbol, Option<Vec<Expr>>>,
+) {
     match &*e.node {
-        ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } => {
+        ExprNode::Assign {
+            target: crate::expr::LValue::Var { name, .. },
+            value,
+        } => {
             let entry = out.entry(name.clone()).or_insert_with(|| Some(Vec::new()));
             match (&*value.node, in_block, entry.as_mut()) {
-                (ExprNode::Array { .. }, false, Some(lists)) if shape_of(value).is_some() => lists.push(value.clone()),
+                (ExprNode::Array { .. }, false, Some(lists)) => lists.push(value.clone()),
                 _ => *entry = None,
             }
         }
-        ExprNode::OpAssign { target: crate::expr::LValue::Var { name, .. }, .. } => {
+        ExprNode::OpAssign {
+            target: crate::expr::LValue::Var { name, .. },
+            ..
+        } => {
             out.insert(name.clone(), None);
         }
         ExprNode::MultiAssign { targets, .. } => {
@@ -512,25 +536,46 @@ fn list_assignments(e: &Expr, in_block: bool, out: &mut crate::det::HashMap<Symb
         _ => {}
     }
     let inner = in_block || matches!(&*e.node, ExprNode::Lambda { .. });
-    e.node.for_each_child(&mut |c| list_assignments(c, inner, out));
+    e.node
+        .for_each_child(&mut |c| list_assignments(c, inner, out));
 }
 
 /// `route = [...]` becomes `route = [...]; __route_v = k`, k counting the assignments in source order.
 fn mark_assignments(e: &mut Expr, local: &Symbol, flag: &Symbol, k: &mut usize) {
-    if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, .. } = &*e.node
+    if let ExprNode::Assign {
+        target: crate::expr::LValue::Var { name, .. },
+        ..
+    } = &*e.node
         && name == local
     {
         let span = e.span;
-        let marker = Expr::new(span, ExprNode::Assign {
-            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: flag.clone() },
-            value: Expr::new(span, ExprNode::Lit { value: Literal::Int { value: *k as i64 } }),
-        });
+        let marker = Expr::new(
+            span,
+            ExprNode::Assign {
+                target: crate::expr::LValue::Var {
+                    id: crate::ident::VarId(0),
+                    name: flag.clone(),
+                },
+                value: Expr::new(
+                    span,
+                    ExprNode::Lit {
+                        value: Literal::Int { value: *k as i64 },
+                    },
+                ),
+            },
+        );
         *k += 1;
         let assign = std::mem::replace(e, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
-        *e = Expr::new(span, ExprNode::Seq { exprs: vec![assign, marker] });
+        *e = Expr::new(
+            span,
+            ExprNode::Seq {
+                exprs: vec![assign, marker],
+            },
+        );
         return;
     }
-    e.node.for_each_child_mut(&mut |c| mark_assignments(c, local, flag, k));
+    e.node
+        .for_each_child_mut(&mut |c| mark_assignments(c, local, flag, k));
 }
 
 /// Each statement holding a form that reads `local` as its model becomes one copy per list, the last as the
@@ -550,20 +595,42 @@ fn split_forms(e: &mut Expr, local: &Symbol, flag: &Symbol, variants: &[Expr]) {
             };
             let mut chain = with_list(variants.last().expect("a list"));
             for (k, list) in variants.iter().enumerate().rev().skip(1) {
-                let cond = Expr::new(span, ExprNode::Send {
-                    recv: Some(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: flag.clone() })),
-                    method: Symbol::from("=="),
-                    args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Int { value: k as i64 } })],
-                    block: None,
-                    parenthesized: false,
-                });
-                chain = Expr::new(span, ExprNode::If { cond, then_branch: with_list(list), else_branch: chain });
+                let cond = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(Expr::new(
+                            span,
+                            ExprNode::Var {
+                                id: crate::ident::VarId(0),
+                                name: flag.clone(),
+                            },
+                        )),
+                        method: Symbol::from("=="),
+                        args: vec![Expr::new(
+                            span,
+                            ExprNode::Lit {
+                                value: Literal::Int { value: k as i64 },
+                            },
+                        )],
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                chain = Expr::new(
+                    span,
+                    ExprNode::If {
+                        cond,
+                        then_branch: with_list(list),
+                        else_branch: chain,
+                    },
+                );
             }
             *stmt = chain;
         }
         return;
     }
-    e.node.for_each_child_mut(&mut |c| split_forms(c, local, flag, variants));
+    e.node
+        .for_each_child_mut(&mut |c| split_forms(c, local, flag, variants));
 }
 
 fn is_form_on(e: &Expr, local: &Symbol) -> bool {
@@ -577,7 +644,8 @@ fn reads_form_list(e: &Expr, local: &Symbol) -> bool {
         return true;
     }
     let mut found = false;
-    e.node.for_each_child(&mut |c| found = found || reads_form_list(c, local));
+    e.node
+        .for_each_child(&mut |c| found = found || reads_form_list(c, local));
     found
 }
 
@@ -589,12 +657,18 @@ fn write_form_list(e: &mut Expr, local: &Symbol, list: &Expr) {
         if let Some(model) = form_model_mut(args, form_with) {
             // Rails' `model: [x]` is `model: x`.
             *model = match &*list.node {
-                ExprNode::Array { elements, .. } if elements.len() == 1 && !matches!(&*elements[0].node, ExprNode::Lit { .. }) => elements[0].clone(),
+                ExprNode::Array { elements, .. }
+                    if elements.len() == 1
+                        && !matches!(&*elements[0].node, ExprNode::Lit { .. }) =>
+                {
+                    elements[0].clone()
+                }
                 _ => list.clone(),
             };
         }
     }
-    e.node.for_each_child_mut(&mut |c| write_form_list(c, local, list));
+    e.node
+        .for_each_child_mut(&mut |c| write_form_list(c, local, list));
 }
 
 fn form_model(args: &[Expr], form_with: bool) -> Option<&Expr> {

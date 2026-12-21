@@ -84,3 +84,27 @@ puts "local list passed"
     run.assert_passes();
     assert!(run.stdout.contains("local list passed"), "{}", run.stdout);
 }
+
+/// One render passes a list and another the record itself (`model: @article`): the second gets a copy that reads
+/// the record as it is, and both post where Rails' do.
+#[test]
+fn a_render_passing_the_record_itself_shares_the_specialization() {
+    let run = app()
+        .write("app/views/articles/edit.html.erb", "<%= render \"list_form\", model: [:admin, @article] %>\n")
+        .write("app/views/articles/new.html.erb", "<%= render \"list_form\", model: @article %>\n")
+        .run_ruby(&format!(
+            r##"EXPECTED = {EXPECTED:?}
+want = EXPECTED.lines.first(2).map {{ |l| l.split(": ", 2)[1].strip }}
+saved = Article.create!(title: "T", body: "A body long enough to validate.")
+got = [:edit_into, :_new_into].map do |m|
+  io = +""
+  Views::Articles.public_send(m, io, Article.find(saved.id), nil, nil)
+  io.gsub(/<input type="hidden" name="authenticity_token"[^>]*>/, "").strip
+end
+raise "forms:\\n#{{got.join("\\n")}}" unless got == want
+puts "bare passed"
+"##
+        ));
+    run.assert_passes();
+    assert!(run.stdout.contains("bare passed"), "{}", run.stdout);
+}
