@@ -99,8 +99,8 @@ pub fn parse_app_signatures(
 pub fn parse_instance_method_names(source: &str) -> Result<crate::det::HashMap<ClassId, crate::det::HashSet<Symbol>>, String> {
     fn walk(decl: &Node<'_>, parent: Option<&str>, out: &mut crate::det::HashMap<ClassId, crate::det::HashSet<Symbol>>) {
         let (name, members): (String, Vec<Node<'_>>) = match decl {
-            Node::Class(class) => (namespace_join(parent, &declared_name(&class.name())), class.members().iter().collect()),
-            Node::Module(module) => (namespace_join(parent, &declared_name(&module.name())), module.members().iter().collect()),
+            Node::Class(class) => (declared_path(parent, &class.name()), class.members().iter().collect()),
+            Node::Module(module) => (declared_path(parent, &module.name()), module.members().iter().collect()),
             _ => return,
         };
         for member in members {
@@ -129,8 +129,8 @@ pub fn parse_instance_method_names(source: &str) -> Result<crate::det::HashMap<C
 pub fn parse_unambiguous_instance_method_names(source: &str) -> Result<crate::det::HashMap<ClassId, crate::det::HashSet<Symbol>>, String> {
     fn walk(decl: &Node<'_>, parent: Option<&str>, singleton: &mut crate::det::HashMap<ClassId, crate::det::HashSet<Symbol>>) {
         let (name, members): (String, Vec<Node<'_>>) = match decl {
-            Node::Class(class) => (namespace_join(parent, &declared_name(&class.name())), class.members().iter().collect()),
-            Node::Module(module) => (namespace_join(parent, &declared_name(&module.name())), module.members().iter().collect()),
+            Node::Class(class) => (declared_path(parent, &class.name()), class.members().iter().collect()),
+            Node::Module(module) => (declared_path(parent, &module.name()), module.members().iter().collect()),
             _ => return,
         };
         for member in members {
@@ -205,15 +205,15 @@ fn walk_includes(
 ) -> Result<(), String> {
     match decl {
         Node::Class(class) => {
-            let name = namespace_join(parent, &declared_name(&class.name()));
+            let name = declared_path(parent, &class.name());
             collect_class_includes(class.members().iter(), &name, out)?;
         }
         Node::Module(module) => {
-            let name = namespace_join(parent, &declared_name(&module.name()));
+            let name = declared_path(parent, &module.name());
             collect_class_includes(module.members().iter(), &name, out)?;
         }
         Node::Interface(iface) => {
-            let name = namespace_join(parent, &declared_name(&iface.name()));
+            let name = declared_path(parent, &iface.name());
             collect_class_includes(iface.members().iter(), &name, out)?;
         }
         _ => {}
@@ -286,15 +286,15 @@ fn walk_decl(
     let (parent, nesting_matches) = parent.map_or((None, true), |(name, matches)| (Some(name), matches));
     match decl {
         Node::Class(class) => {
-            let name = namespace_join(parent, &declared_name(&class.name()));
+            let name = declared_path(parent, &class.name());
             collect_class_methods(class.members().iter(), &name, nesting_matches && !class.name().namespace().absolute() && !declared_name(&class.name()).contains("::"), aliases, out)?;
         }
         Node::Module(module) => {
-            let name = namespace_join(parent, &declared_name(&module.name()));
+            let name = declared_path(parent, &module.name());
             collect_class_methods(module.members().iter(), &name, nesting_matches && !module.name().namespace().absolute() && !declared_name(&module.name()).contains("::"), aliases, out)?;
         }
         Node::Interface(iface) => {
-            let name = namespace_join(parent, &declared_name(&iface.name()));
+            let name = declared_path(parent, &iface.name());
             collect_class_methods(iface.members().iter(), &name, nesting_matches && !iface.name().namespace().absolute() && !declared_name(&iface.name()).contains("::"), aliases, out)?;
         }
         _ => {}
@@ -310,15 +310,15 @@ fn walk_ivars(
 ) -> Result<(), String> {
     match decl {
         Node::Class(class) => {
-            let name = namespace_join(parent, &declared_name(&class.name()));
+            let name = declared_path(parent, &class.name());
             collect_class_ivars(class.members().iter(), &name, aliases, out)?;
         }
         Node::Module(module) => {
-            let name = namespace_join(parent, &declared_name(&module.name()));
+            let name = declared_path(parent, &module.name());
             collect_class_ivars(module.members().iter(), &name, aliases, out)?;
         }
         Node::Interface(iface) => {
-            let name = namespace_join(parent, &declared_name(&iface.name()));
+            let name = declared_path(parent, &iface.name());
             collect_class_ivars(iface.members().iter(), &name, aliases, out)?;
         }
         _ => {}
@@ -401,6 +401,13 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
     Ok(())
 }
 
+/// The full name a declaration header declares under `parent`: `class ::Presenter` is the top-level `Presenter`
+/// wherever it is written, and any other name is the enclosing namespace's.
+fn declared_path(parent: Option<&str>, type_name: &ruby_rbs::node::TypeNameNode<'_>) -> String {
+    let parent = parent.filter(|_| !type_name.namespace().absolute());
+    namespace_join(parent, &declared_name(type_name))
+}
+
 fn namespace_join(parent: Option<&str>, name: &str) -> String {
     match parent {
         Some(p) => format!("{p}::{name}"),
@@ -434,15 +441,15 @@ fn collect_members<'a, I: Iterator<Item = Node<'a>>>(
             // Scope deepens to include the enclosing path so bare
             // class refs inside qualify correctly.
             Node::Class(class) => {
-                let nested_scope = namespace_join(scope, &declared_name(&class.name()));
+                let nested_scope = declared_path(scope, &class.name());
                 collect_members(class.members().iter(), out, Some(&nested_scope), aliases)?;
             }
             Node::Module(module) => {
-                let nested_scope = namespace_join(scope, &declared_name(&module.name()));
+                let nested_scope = declared_path(scope, &module.name());
                 collect_members(module.members().iter(), out, Some(&nested_scope), aliases)?;
             }
             Node::Interface(iface) => {
-                let nested_scope = namespace_join(scope, &declared_name(&iface.name()));
+                let nested_scope = declared_path(scope, &iface.name());
                 collect_members(iface.members().iter(), out, Some(&nested_scope), aliases)?;
             }
             _ => {}
@@ -1489,6 +1496,23 @@ mod tests {
         let sigs = parse_app_signatures(src).expect("parses");
         let Ty::Fn(f) = &sigs[&ClassId(Symbol::new("Vendor::Facade"))][&Symbol::new("answer")] else { panic!() };
         assert!(matches!(&*f.ret, Ty::Class { id, .. } if id.0.as_str() == "Vendor::Settings"), "{:?}", f.ret);
+    }
+
+    #[test]
+    fn an_absolute_declaration_is_top_level_wherever_it_is_written() {
+        // `class ::Presenter` inside `module Outer` is `Presenter`, not `Outer::Presenter`: every table is keyed so.
+        let src = "module Outer\n  class ::Presenter\n    @memo: String\n    include Comparable\n    def h: () -> ::ActionView::Base\n    def self.build: () -> String\n  end\n  class Nested\n    def h: () -> String\n  end\nend\n";
+        let keys = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        let name = |id: &ClassId| id.0.as_str().to_string();
+        let both = ["Outer::Nested", "Presenter"];
+        assert_eq!(keys(parse_app_signatures(src).expect("parses").keys().map(name).collect()), both);
+        assert_eq!(keys(parse_instance_method_names(src).expect("parses").keys().map(name).collect()), both);
+        assert_eq!(keys(parse_unambiguous_instance_method_names(src).expect("parses").keys().map(name).collect()), both);
+        assert_eq!(keys(parse_app_ivars(src).expect("parses").keys().map(name).collect()), ["Presenter"]);
+        assert_eq!(keys(parse_app_includes(src).expect("parses").keys().map(name).collect()), ["Presenter"]);
     }
 
     #[test]
