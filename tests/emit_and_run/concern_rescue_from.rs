@@ -17,7 +17,7 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/stamp\", to: \"stamps#show\"\n  get \"/franked\", to: \"franked#show\"\n  get \"/ledger\", to: \"ledgers#show\"\n  get \"/parcel\", to: \"parcels#show\"\n  get \"/counter\", to: \"counters#show\"\n  get \"/letter\", to: \"letters#show\"\n  get \"/postcard\", to: \"postcards#show\"\n  resource :seal, only: [ :show, :edit, :update ]\n",
+            "  root \"articles#index\"\n  get \"/stamp\", to: \"stamps#show\"\n  get \"/franked\", to: \"franked#show\"\n  get \"/ledger\", to: \"ledgers#show\"\n  get \"/parcel\", to: \"parcels#show\"\n  get \"/counter\", to: \"counters#show\"\n  get \"/letter\", to: \"letters#show\"\n  get \"/postcard\", to: \"postcards#show\"\n  get \"/blot\", to: \"blots#show\"\n  resource :seal, only: [ :show, :edit, :update ]\n",
         )
         .write(
             "app/controllers/concerns/stamped.rb",
@@ -199,6 +199,19 @@ end
 end
 "#,
         )
+        .write(
+            "app/controllers/blots_controller.rb",
+            r#"class BlotsController < ApplicationController
+  rescue_from RangeError, with: :blotted
+
+  def show = raise(RangeError, "wet ink")
+
+  private
+
+  def blotted(error = nil) = render(plain: "blotted: #{error&.message || "dry"}", status: :conflict)
+end
+"#,
+        )
         .write("lib/counter_base.rb", "class CounterBase < StampsController\nend\n")
         .write(
             "app/controllers/counters_controller.rb",
@@ -324,6 +337,12 @@ class StampsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "overdue: a postcard", response.body
   end
 
+  test "a handler that takes the exception optionally is given it" do
+    get "/blot"
+    assert_response :conflict
+    assert_equal "blotted: wet ink", response.body
+  end
+
   test "an alias may be of a concern's method" do
     get "/postcard", params: { old: "1" }
     assert_response :gone
@@ -369,4 +388,28 @@ end
         .emit(roundhouse::project::BuildTarget::Ruby);
     let controller = std::fs::read_to_string(emitted.join("app/controllers/seals_controller.rb")).unwrap();
     assert!(controller.contains("The seal is broken") && !controller.contains("def broken"), "{controller}");
+}
+
+/// An `attr_reader` of the handler's name is a method of no parameters, which
+/// Rails calls bare: the exception does not go to a method above it.
+#[test]
+fn a_reader_of_the_handlers_name_is_called_bare() {
+    let (emitted, _) = emit_and_run::real_blog()
+        .write(
+            "app/controllers/concerns/scuffed.rb",
+            "module Scuffed\n  extend ActiveSupport::Concern\n\n  private\n\n  def scuffed(error) = render(plain: error.message)\nend\n",
+        )
+        .edit(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\n",
+            "class ApplicationController < ActionController::Base\n  include Scuffed\n",
+        )
+        .edit(
+            "app/controllers/articles_controller.rb",
+            "class ArticlesController < ApplicationController\n",
+            "class ArticlesController < ApplicationController\n  attr_reader :scuffed\n  rescue_from KeyError, with: :scuffed\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    let controller = std::fs::read_to_string(emitted.join("app/controllers/articles_controller.rb")).unwrap();
+    assert!(controller.contains("scuffed") && !controller.contains("scuffed(__rescued)"), "{controller}");
 }

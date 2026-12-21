@@ -1437,7 +1437,7 @@ fn build_methods(
         }
     }
     for handler in collect_rescue_handlers(controller, all_controllers, format_breadth) {
-        collect_self_send_names(&handler.body, &mut called_by_bodies, &mut false);
+        collect_self_send_names(&handler.body, &mut called_by_bodies, &mut sends_dynamically);
     }
     for (new_name, old_name) in alias_method_pairs(controller).into_iter().rev() {
         if called_by_bodies.contains(&new_name) {
@@ -3644,19 +3644,26 @@ fn collect_rescue_handlers(
     let mut chain = ancestor_chain(controller, all_controllers);
     chain.push(controller);
     // The method a `with:` names is called on this controller: its own, or
-    // the nearest ancestor's, whichever class declares the handler. One that
-    // leaves the exception optional is given it where it overrides one that
-    // requires it.
+    // the nearest ancestor's, whichever class declares the handler. Rails
+    // calls it bare where its arity is 0 and hands it the exception
+    // otherwise, so an optional parameter, a rest or `(...)` takes it.
     let takes_exception = |name: &Symbol| {
-        let mut methods = chain.iter().rev().filter_map(|c| own_method(c, name));
-        methods.next().is_some_and(|a| {
-            let optional = !a.opt_params.is_empty()
-                || a.rest_param.is_some()
-                || a.anonymous_formal == Some(crate::dialect::AnonymousFormal::Forwarding);
-            match a.params.fields.len() {
-                0 if optional => methods.any(|a| a.params.fields.len() == 1),
-                required => required == 1,
+        let arity = |c: &&Controller| -> Option<(usize, bool)> {
+            if let Some(a) = own_method(c, name) {
+                let optional = !a.opt_params.is_empty()
+                    || a.rest_param.is_some()
+                    || a.anonymous_formal == Some(crate::dialect::AnonymousFormal::Forwarding);
+                return Some((a.params.fields.len(), optional));
             }
+            // `attr_reader :handler` is a method of no parameters, and the
+            // nearest class's reader is what Rails calls.
+            collect_attr_accessor_methods(c).into_iter().find(|m| &m.name == name).map(|m| (m.params.len(), false))
+        };
+        chain.iter().rev().find_map(|c| arity(&c)).is_some_and(|(required, optional)| match required {
+            0 => optional,
+            // Two required parameters raise in Rails, which hands the handler
+            // one exception; here the call stays bare, as on main.
+            required => required == 1,
         })
     };
     for &c in &chain {
