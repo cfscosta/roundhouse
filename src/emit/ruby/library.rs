@@ -6075,6 +6075,18 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
     if !index.values().any(|cid| cid.0.as_str() == joined) {
         return false;
     }
+    // Not looked up as `send` / `public_send` (an unknown name counts as safe), unless the module defines that method itself.
+    let own = |name: &Symbol| HELPER_METHODS.with(|h| h.borrow().get(&joined).is_some_and(|ms| ms.contains(name.as_str())));
+    let (mut method, mut args): (Symbol, &[Expr]) = (method.clone(), args.as_slice());
+    while matches!(method.as_str(), "send" | "__send__" | "public_send") && !own(&method) {
+        let Some((first, rest)) = args.split_first() else { break };
+        method = match &*first.node {
+            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.clone(),
+            ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Symbol::from(value.as_str()),
+            _ => return false,
+        };
+        args = rest;
+    }
     match PLAIN_HELPERS.with(|p| p.borrow().get(&(joined.clone(), method.as_str().to_string())).cloned()) {
         None => true,
         Some(HelperReturn::Plain) => false,
