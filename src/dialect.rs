@@ -2694,6 +2694,12 @@ pub struct TestModule {
     /// where raw `db/migrate/*.rb` files are carried beside the tests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_requires: Vec<String>,
+    /// Top-level bare gem/library `require "..."` statements written in this
+    /// test file (e.g. `require "puma"`, `require "puma/server"`), excluding
+    /// test-harness and Rails framework entries. Re-emitted on CRuby when the
+    /// gem is available in the app's bundle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gem_requires: Vec<String>,
 }
 
 impl TestModule {
