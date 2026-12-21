@@ -152,8 +152,8 @@ relations = built { walk.(boards) }
 objects = (GC.stat(:total_allocated_objects) - before).fdiv(boards.size).round(1)
 GC.enable
 check("relations built by walking #{boards.size} preloaded has_many", relations, 0)
-# The proxy, its instance variables, what builds its Relation, the empty default scope and the cache variable's name.
-WRONG << "a preloaded has_many read allocates #{objects} objects, want at most 5.5" if objects > 5.5
+# The proxy, its instance variables and what builds its Relation.
+WRONG << "a preloaded has_many read allocates #{objects} objects, want at most 3.5" if objects > 3.5
 
 {
   "each" => ->(cards) { cards.each { |c| c } },

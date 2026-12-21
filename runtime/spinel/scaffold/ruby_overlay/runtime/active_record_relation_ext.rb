@@ -514,7 +514,9 @@ module ActiveRecord
     # (`where`, `find_by`, scopes, `select`, `build`, `<<`) works as in Rails.
     # Only that chaining uses the proxy's Relation, so a read keeps what builds
     # it (`_association_relation`): a page that walks preloaded rows builds none.
-    def self._association_proxy(model, fk_col, owner_id, owner, assoc_name, rows, type_col = nil, type_val = nil, unscope_fk = false)
+    # `cache_ivar` is where the owner keeps preloaded rows, `:@cards_cache` for `:cards`: the emitted
+    # reader names it, so that no read spells it out.
+    def self._association_proxy(model, fk_col, owner_id, owner, assoc_name, rows, cache_ivar, type_col = nil, type_val = nil, unscope_fk = false)
       if rows.is_a?(ActiveRecord::Associations::CollectionProxy) &&
           rows._assoc_owner.equal?(owner) && rows._assoc_name == assoc_name
         return rows
@@ -529,11 +531,8 @@ module ActiveRecord
       base = new(model) if model._read_through_relation?
       source = [model, base, fk_col, owner_id, type_col, type_val, unscope_fk, rows]
       proxy = ActiveRecord::Associations::CollectionProxy.new(rows || [], source, owner, assoc_name)
-      if !owner.nil? && !rows.nil? && !assoc_name.nil?
-        cache_ivar = :"@#{assoc_name}_cache"
-        if owner.instance_variable_defined?(cache_ivar) && owner.instance_variable_get(cache_ivar).equal?(rows)
-          owner.instance_variable_set(cache_ivar, proxy)
-        end
+      if !owner.nil? && !rows.nil? && owner.instance_variable_defined?(cache_ivar) && owner.instance_variable_get(cache_ivar).equal?(rows)
+        owner.instance_variable_set(cache_ivar, proxy)
       end
       proxy
     end

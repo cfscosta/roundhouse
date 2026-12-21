@@ -178,3 +178,23 @@ check("a column the select left out", [error_of { some[:points] }, error_of { so
       [ActiveModel::MissingAttributeError, ActiveModel::MissingAttributeError])
 "##);
 }
+
+/// A has_many reader stores its proxy in the owner's `@messages_cache`, a name it spelled out at every first read.
+#[test]
+fn reading_a_preloaded_has_many_spells_its_cache_once() {
+    run(r##"
+fresh = -> { Room.includes(:messages, :posts, :pins).to_a.first }
+fresh.call.then { |room| [room.messages, room.posts] }
+rooms = Array.new(200) { fresh.call }
+GC.disable
+before = GC.stat(:total_allocated_objects)
+rooms.each { |room| room.messages; room.posts }
+per = ((GC.stat(:total_allocated_objects) - before) / 400.0).round(1)
+GC.enable
+# The proxy, its instance variables and what builds its Relation.
+WRONG << "a preloaded has_many read allocates #{per} objects, want at most 3.5" if per > 3.5
+room = fresh.call
+check("three associations", [room.messages, room.posts, room.pins].map { |rows| rows.map(&:title) }, [%w[one two three], %w[one two three], ["seen"]])
+check("the same object at the next read", [room.messages.equal?(room.messages), room.posts.equal?(room.posts), room.pins.equal?(room.pins)], [true, true, true])
+"##);
+}
