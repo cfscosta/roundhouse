@@ -63,6 +63,26 @@ const PLAY: &str = r##"class Play < ApplicationRecord
 end
 "##;
 
+/// A table for the pair below (a model with a scope and an STI child of
+/// it), written over the line that opens `plays`, which it ends with.
+const PARTS: &str = r##"  create_table "parts", force: :cascade do |t|
+    t.string "name"
+    t.string "kind"
+    t.string "type"
+  end
+  create_table "plays""##;
+
+const PART: &str = r##"class Part < ApplicationRecord
+  default_scope { where(name: "visible").order(:id) }
+end
+"##;
+
+const PART_ROWS: &str = r##"Part.unscoped.create!(name: "visible", kind: "spare", type: "Spare")
+Part.unscoped.create!(name: "hidden", kind: "spare", type: "Spare")
+Part.unscoped.create!(name: "visible", kind: "other", type: "Spare")
+Part.unscoped.create!(name: "visible", kind: "spare", type: nil)
+"##;
+
 fn app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
@@ -429,6 +449,13 @@ fn a_model_the_scope_cannot_be_lowered_for_stays_an_error() {
         .write("app/models/play.rb", "class Play < ApplicationRecord\n  include Listened\nend\n")
         .run_ruby("puts 1\n");
     assert!(from_a_concern.errors.iter().any(|e| e.contains("default_scope")), "{:#?}", from_a_concern.errors);
+
+    let a_childs_own = app()
+        .edit("db/schema.rb", "  create_table \"plays\"", PARTS)
+        .write("app/models/part.rb", PART)
+        .write("app/models/spare.rb", "class Spare < Part\n  default_scope { where(kind: \"spare\") }\nend\n")
+        .run_ruby("puts 1\n");
+    assert!(a_childs_own.errors.iter().any(|e| e.contains("default_scope")), "{:#?}", a_childs_own.errors);
 }
 
 /// A `def self.unscoped` of the app's own names what its body answers, as
@@ -467,4 +494,28 @@ puts "a seeded time"
         .run_ruby(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("a seeded time"), "{}", run.stdout);
+}
+
+/// An STI child of a model whose `default_scope` builds a relation is
+/// narrowed by it, as Rails narrows it, and by its own type: the parent's
+/// hook is the child's too. (A child that declares one of its own is the
+/// error above, so the two can never both apply here.)
+#[test]
+fn an_sti_child_is_narrowed_by_its_parents_scope() {
+    const SCRIPT: &str = r##"got = []
+got << Spare.pluck(:name, :kind)
+got << Spare.count
+got << Part.pluck(:name, :kind)
+got << [Spare.new.name, Spare.new.kind]
+want = [[["visible", "spare"], ["visible", "other"]], 2, [["visible", "spare"], ["visible", "other"], ["visible", "spare"]], ["visible", nil]]
+raise "got: #{got.inspect}" unless got == want
+puts "an STI child keeps its parent's scope"
+"##;
+    let run = app()
+        .edit("db/schema.rb", "  create_table \"plays\"", PARTS)
+        .write("app/models/part.rb", PART)
+        .write("app/models/spare.rb", "class Spare < Part\nend\n")
+        .run_ruby(&format!("{PART_ROWS}{SCRIPT}"));
+    run.assert_passes();
+    assert!(run.stdout.contains("keeps its parent's scope"), "{}", run.stdout);
 }
