@@ -539,3 +539,14 @@ class TestBase
     subclass.prepend(RoundhouseAfterTeardown)
   end
 end
+
+# Populate `request.raw_post` / `RAW_POST_DATA` / `CONTENT_LENGTH` for
+# integration test requests sent with `as: :json` and a Hash `params:`,
+# matching Rails' `ActionDispatch::Integration::RequestHelpers`.
+if defined?(RequestDispatch)
+  module RequestDispatch
+    def encode_json_request_body(body_params)
+      JSON.generate(body_params)
+    end
+  end
+end
