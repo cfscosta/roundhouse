@@ -2357,6 +2357,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     let names = crate::lower::scope_chain::all_scope_names(&scopes);
     let user_returns = crate::lower::scope_chain::build_user_method_returns(&app.models);
     let unique_keys = crate::lower::scope_chain::build_unique_keys(app);
+    let own_readers = crate::lower::scope_chain::OwnReaders::new(app);
     let regs = crate::lower::scope_chain::Registries {
         scopes: &scopes,
         models: &models,
@@ -2368,6 +2369,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         owner_objects: true,
         controller_body: false,
         relation_params: Some(&app.relation_params),
+        own_readers: Some(&own_readers),
     };
     let controller_names: crate::det::HashSet<&crate::ident::ClassId> =
         app.controllers.iter().map(|c| &c.name).collect();
@@ -2482,6 +2484,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                         &models,
                         &assocs,
                         &unique_keys,
+                        None,
                     );
                 }
             }
@@ -2810,24 +2813,24 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 .then(|| if is_model { Some(lc.name.clone()) } else { concern_owner.clone() })
                 .flatten();
             let mentions = |e: &Expr| {
-                !cardinality_alone
-                    && (crate::lower::scope_chain::mentions_scope(e, &names)
-                        || crate::lower::scope_chain::mentions_model_chain_start(e, &models)
-                        || crate::lower::scope_chain::mentions_assoc_constructor(e, &assocs)
-                        || crate::lower::scope_chain::mentions_assoc_lookup(e, &assocs)
-                        || crate::lower::scope_chain::mentions_assoc_alias(e, &assocs)
-                        || crate::lower::scope_chain::mentions_assoc_extension(e, &assocs)
-                        || crate::lower::scope_chain::mentions_model_insert_all(e, &models)
-                        || crate::lower::scope_chain::mentions_relation_argument(e, &app.relation_params)
-                        || crate::lower::scope_chain::mentions_assoc_class_method(
-                            e,
-                            &assocs,
-                            &names,
-                            &assoc_class_methods,
-                        )
-                        || (class_self.is_some()
-                            && crate::lower::scope_chain::mentions_bare_chain_start(e)))
+                crate::lower::scope_chain::mentions_scope(e, &names)
+                    || crate::lower::scope_chain::mentions_model_chain_start(e, &models)
+                    || crate::lower::scope_chain::mentions_assoc_constructor(e, &assocs)
+                    || crate::lower::scope_chain::mentions_assoc_lookup(e, &assocs)
+                    || crate::lower::scope_chain::mentions_assoc_alias(e, &assocs)
+                    || crate::lower::scope_chain::mentions_assoc_extension(e, &assocs)
+                    || crate::lower::scope_chain::mentions_model_insert_all(e, &models)
+                    || crate::lower::scope_chain::mentions_relation_argument(e, &app.relation_params)
+                    || crate::lower::scope_chain::mentions_assoc_class_method(
+                        e,
+                        &assocs,
+                        &names,
+                        &assoc_class_methods,
+                    )
+                    || (class_self.is_some()
+                        && crate::lower::scope_chain::mentions_bare_chain_start(e))
             };
+            let mentions = |e: &Expr| !cardinality_alone && mentions(e);
             if !ivar_seeds.is_empty() {
                 crate::lower::scope_chain::rewrite_call_site_seeded(
                     &mut m.body,
@@ -4209,20 +4212,22 @@ pub(crate) fn apply_through_assoc_lowering(lcs: &mut [LibraryClass], app: &App) 
 /// Registries a through association's scope body is threaded through
 /// before it is evaluated on its own model's relation (see
 /// [`through_hop_scope`]).
-struct HopRegistries {
+struct HopRegistries<'a> {
     scopes: crate::lower::scope_chain::ScopeRegistry,
     models: crate::det::HashSet<ClassId>,
     assocs: crate::lower::scope_chain::AssocRegistry,
     unique_keys: crate::lower::scope_chain::UniqueKeys,
+    own_readers: crate::lower::scope_chain::OwnReaders<'a>,
 }
 
-impl HopRegistries {
-    fn build(app: &App) -> Self {
+impl<'a> HopRegistries<'a> {
+    fn build(app: &'a App) -> Self {
         HopRegistries {
             scopes: crate::lower::scope_chain::build_scope_registry(&app.models),
             models: crate::lower::scope_chain::model_set(&app.models),
             assocs: crate::lower::scope_chain::build_assoc_registry_for_app(app),
             unique_keys: crate::lower::scope_chain::build_unique_keys(app),
+            own_readers: crate::lower::scope_chain::OwnReaders::new(app),
         }
     }
 }
@@ -4288,6 +4293,7 @@ fn through_hop_scope(
         &regs.models,
         &regs.assocs,
         &regs.unique_keys,
+        Some(&regs.own_readers),
     );
     // A body that never reads its relation is not a relation chain, and
     // stays unapplied, unless it ends in a literal `nil` or `false`: that

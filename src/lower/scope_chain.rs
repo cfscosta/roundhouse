@@ -21,7 +21,7 @@ pub(crate) mod query_arguments;
 use crate::det::{HashMap, HashSet};
 
 use crate::dialect::{Association, Model, ModelBodyItem, Param};
-use crate::expr::{BlockStyle, Expr, ExprNode, Literal};
+use crate::expr::{BlockStyle, Expr, ExprNode, InterpPart, Literal};
 use crate::ident::{ClassId, Symbol, VarId};
 
 /// model class id -> (scope name -> the scope's user params, in order).
@@ -1482,9 +1482,9 @@ pub struct AssocRegistry {
     /// yet neutral for constructing new associated rows.
     has_many_build_unseedable: crate::det::HashSet<(ClassId, Symbol)>,
     /// `(model, has_many name)` whose `size`, `empty?` and `any?` only its reader answers, not the seed's foreign key.
-    /// Either the reader replaces its target's default scope on that key, as Rails' association condition stands in for
-    /// it (`default_scope::reader_replaces_scope`): the seed's `Relation.new` applies the scope and ANDs the key on top.
-    /// Or the app defines that reader once more (`mark_own_readers`), and that one may be the one Rails calls.
+    /// The reader replaces its target's default scope on that key, as Rails' association condition stands in for it
+    /// (`default_scope::reader_replaces_scope`): the seed's `Relation.new` applies the scope and ANDs the key on top.
+    /// [`OwnReaders`] has the others.
     has_many_reader_counts: crate::det::HashSet<(ClassId, Symbol)>,
     /// `(model, has_many name)` -> the OWNER column the foreign key
     /// matches, for every has_many declaring `primary_key:` (absent
@@ -1875,42 +1875,123 @@ impl AssocRegistry {
             _ => AssocBuildTarget::Declined,
         }
     }
-    /// Record in `has_many_reader_counts` every has_many whose name the app defines once more, in any class or module:
-    /// as a method (a `def`, an `alias`, a call that defines one), or as the same association in a model below one that
-    /// has it. The record may be that class's, or have that module mixed in from anywhere, and then that reader is the
-    /// one Rails calls.
-    fn mark_own_readers(&mut self, app: &crate::App) {
+    /// Every has_many whose name the app defines once more, in any class, module or test: as a method (a `def`, an
+    /// `alias`, a call that defines or stubs one, the text of an eval), or as the same association in a model below one
+    /// that has it. The record may be that class's, have that module mixed in from anywhere, or be given the method
+    /// alone, and then that reader is the one Rails calls. A method defined under a name the app computes may be any of
+    /// them that the name's texts allow, on a record of the class that defines it.
+    fn own_readers(&self, app: &crate::App) -> crate::det::HashSet<(ClassId, Symbol)> {
         use crate::dialect::ModelBodyItem;
-        fn by_call(e: &Expr, names: &mut crate::det::HashSet<Symbol>) {
-            if let ExprNode::Send { method, args, .. } = &*e.node
-                && matches!(
-                    method.as_str(),
-                    "define_method" | "alias_method" | "attr" | "attr_reader" | "attr_accessor" | "delegate"
-                        | "has_one_attached" | "has_many_attached" | "has_rich_text"
-                )
-            {
-                names.extend(args.iter().filter_map(|arg| match &*arg.node {
-                    ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
-                    ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
-                    _ => None,
-                }));
+        /// The calls whose block has the `self` around them. Any other may run its block on another object.
+        const LOOPS: &[&str] = &["each", "each_key", "each_pair", "each_value", "each_with_index", "map", "times"];
+        fn text(arg: &Expr) -> Option<&str> {
+            match &*arg.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+                _ => None,
             }
-            e.node.for_each_child(&mut |c| by_call(c, names));
         }
+        /// `names` gets the names a call spells. A name it computes puts in `computed` the texts it is made with, and the
+        /// class it is defined on: `class`, the one `self` is or is a record of, or `None` for one that may be any.
+        fn by_call(
+            e: &Expr,
+            class: Option<&ClassId>,
+            names: &mut crate::det::HashSet<Symbol>,
+            computed: &mut Vec<(Option<ClassId>, Vec<String>)>,
+        ) {
+            let mut same_self = false;
+            if let ExprNode::Send { recv, method, args, .. } = &*e.node {
+                same_self = LOOPS.contains(&method.as_str());
+                let on_self = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef));
+                let on = class.filter(|_| on_self).cloned();
+                let (method, args) = match (method.as_str(), args.split_first()) {
+                    ("send" | "__send__" | "public_send", Some((sent, rest))) => (text(sent).unwrap_or(""), rest),
+                    (method, _) => (method, &args[..]),
+                };
+                let eval = matches!(method, "class_eval" | "module_eval" | "instance_eval");
+                let stubs = matches!(method, "stubs" | "expects" | "stub") && recv.is_some();
+                let bridge = recv.as_ref().is_some_and(|r| {
+                    matches!(&*r.node, ExprNode::Const { path } if path.iter().map(Symbol::as_str).eq(["MochaBridge"]))
+                });
+                // The first argument is the name, or the text: `alias_method :new, :old` defines the first alone.
+                let first = &args[..args.len().min(1)];
+                let defined = match method {
+                    "attr" | "attr_reader" | "attr_accessor" | "delegate" | "has_one_attached" | "has_many_attached"
+                    | "has_rich_text" => args,
+                    "define_method" | "define_singleton_method" | "alias_method" => first,
+                    _ if eval || stubs => first,
+                    // A stub as `lower::mocha` leaves it: `MochaBridge.chain("Author", :any_instance_stubs, :posts, …)`.
+                    "chain" if bridge => args.get(2..3).unwrap_or_default(),
+                    _ => &[],
+                };
+                for arg in defined {
+                    match (&*arg.node, text(arg)) {
+                        // The text of an eval has the name among its words.
+                        (_, Some(text)) => {
+                            let words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+                            names.extend(words.map(Symbol::from));
+                        }
+                        // `stubs(posts: [])`.
+                        (ExprNode::Hash { entries, .. }, _) if stubs => {
+                            names.extend(entries.iter().filter_map(|(name, _)| text(name)).map(Symbol::from));
+                        }
+                        // The options: `to:`, `prefix:`.
+                        (ExprNode::Hash { .. }, _) => {}
+                        (ExprNode::StringInterp { parts }, _) if !eval => {
+                            let texts = parts.iter().filter_map(|part| match part {
+                                InterpPart::Text { value } => Some(value.clone()),
+                                InterpPart::Expr { .. } => None,
+                            });
+                            computed.push((on.clone(), texts.collect()));
+                        }
+                        _ => computed.push((on.clone(), Vec::new())),
+                    }
+                }
+            }
+            e.node.for_each_child(&mut |c| {
+                let class = class.filter(|_| same_self || !matches!(&*c.node, ExprNode::Lambda { .. }));
+                by_call(c, class, names, computed)
+            });
+        }
+        // A module's methods are of any class that mixes it in.
+        let classes: crate::det::HashSet<&ClassId> = app
+            .models
+            .iter()
+            .map(|m| &m.name)
+            .chain(app.controllers.iter().map(|c| &c.name))
+            .chain(app.library_classes.iter().filter(|c| !c.is_module).map(|c| &c.name))
+            .collect();
         let mut names = crate::det::HashSet::default();
-        crate::lower::for_each_hook_body_ref(app, &mut |body| by_call(body, &mut names));
+        let mut computed = Vec::new();
+        crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| {
+            by_call(body, owner.filter(|o| classes.contains(o)), &mut names, &mut computed)
+        });
+        // An app's tests replace readers too.
+        crate::lower::for_each_forwarding_root_ref(app, &mut |body| by_call(body, None, &mut names, &mut computed));
         names.extend(app.models.iter().flat_map(|m| &m.body).filter_map(|item| match item {
             ModelBodyItem::Method { method, .. } => Some(method.name.clone()),
             ModelBodyItem::Alias { new, .. } => Some(new.clone()),
             _ => None,
         }));
-        names.extend(app.library_classes.iter().flat_map(|c| &c.methods).map(|m| m.name.clone()));
+        let in_tests = app.test_modules.iter().flat_map(|t| &t.inner_classes);
+        names.extend(app.library_classes.iter().chain(in_tests).flat_map(|c| &c.methods).map(|m| m.name.clone()));
         let again = |(model, name): &&(ClassId, Symbol)| {
             self.model_parents.get(model).is_some_and(|parent| self.declaring_class(parent, name).is_some())
         };
         names.extend(self.assoc_builds.keys().filter(again).map(|(_, name)| name.clone()));
-        let defined = self.assoc_builds.keys().filter(|(_, name)| names.contains(name)).cloned();
-        self.has_many_reader_counts.extend(defined);
+        // An STI subclass of a model is a library class here.
+        let subclasses = app.library_classes.iter().filter_map(|c| Some((&c.name, c.parent.as_ref()?)));
+        let parents: HashMap<&ClassId, &ClassId> = self.model_parents.iter().chain(subclasses).collect();
+        let is_a = |model: &ClassId, class: &ClassId| {
+            std::iter::successors(Some(model), |m| parents.get(m).copied()).take(parents.len() + 1).any(|m| m == class)
+        };
+        let may_be = |(model, name): &(ClassId, Symbol)| {
+            computed.iter().any(|(on, texts)| {
+                on.as_ref().is_none_or(|class| is_a(model, class) || is_a(class, model))
+                    && texts.iter().all(|text| name.as_str().contains(text.as_str()))
+            })
+        };
+        self.assoc_builds.keys().filter(|key| names.contains(&key.1) || may_be(key)).cloned().collect()
     }
     /// Drop every fact recorded for `model.<name>`: a later declaration
     /// of the name replaces the earlier one whatever either's kind, and
@@ -1966,6 +2047,25 @@ impl AssocRegistry {
         has_many_inverse.remove(&key);
         assoc_builds.remove(&key);
         has_many_poly.remove(&key);
+    }
+}
+
+/// The has_manys whose reader the app defines once more ([`AssocRegistry::own_readers`]): that one may be the one Rails
+/// calls, so it answers `size`, `empty?` and `any?` itself. The whole app is read for them, once, when the first body
+/// asks: most bodies never do.
+pub struct OwnReaders<'a> {
+    app: &'a crate::App,
+    found: std::sync::OnceLock<crate::det::HashSet<(ClassId, Symbol)>>,
+}
+
+impl<'a> OwnReaders<'a> {
+    pub fn new(app: &'a crate::App) -> Self {
+        OwnReaders { app, found: std::sync::OnceLock::new() }
+    }
+
+    /// `assocs` is `app`'s registry, the same at every call.
+    fn has(&self, assocs: &AssocRegistry, reader: &(ClassId, Symbol)) -> bool {
+        self.found.get_or_init(|| assocs.own_readers(self.app)).contains(reader)
     }
 }
 
@@ -2178,7 +2278,6 @@ pub fn belongs_to_inverse(models: &[Model], owner: &Model, assoc: &Association) 
 pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let mut reg = build_assoc_registry(&app.models).with_finder_classes(&crate::analyze::source_finder_classes(app, &resolver));
-    reg.mark_own_readers(app);
     for model in &app.models {
         for name in crate::analyze::aasm_surface::scope_names(model, app) {
             reg.runtime_scopes.insert((model.name.clone(), name));
@@ -3441,6 +3540,8 @@ pub struct Ctx<'a> {
     pub controller_body: bool,
     /// [`Registries::relation_params`].
     pub relation_params: Option<&'a crate::analyze::relation_params::RelationParams>,
+    /// [`Registries::own_readers`].
+    pub own_readers: Option<&'a OwnReaders<'a>>,
 }
 
 impl Ctx<'_> {
@@ -3513,6 +3614,7 @@ impl Ctx<'_> {
             owner_objects: self.owner_objects,
             controller_body: self.controller_body,
             relation_params: self.relation_params,
+            own_readers: self.own_readers,
             user_returns: self.user_returns,
         }
     }
@@ -6264,12 +6366,15 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             || ctx.assocs.runtime_scopes.contains(&(target.clone(), method.clone()));
                         // `size`, `empty?` and `any?` are answered by an Array too, the same: only an owner with a
                         // model that declares the association, by its type or its name, takes the relation for them,
-                        // and not where the reader alone counts right (`has_many_reader_counts`). Any other keeps the
-                        // reader's Array.
+                        // and not where the reader alone counts right (`has_many_reader_counts`, `own_readers`). Any
+                        // other keeps the reader's Array.
                         let asks_cardinality =
                             args.is_empty() && block.is_none() && matches!(method.as_str(), "size" | "empty?" | "any?");
                         let counted_model = owner_model.as_ref().filter(|m| {
-                            asks_cardinality && !ctx.assocs.has_many_reader_counts.contains(&((*m).clone(), aname.clone()))
+                            let reader = ((*m).clone(), aname.clone());
+                            asks_cardinality
+                                && !ctx.assocs.has_many_reader_counts.contains(&reader)
+                                && ctx.own_readers.is_some_and(|own| !own.has(ctx.assocs, &reader))
                         });
                         let is_term = is_relation_terminal(method.as_str(), &args, block.as_ref())
                             && (!asks_cardinality || counted_model.is_some());
@@ -6735,7 +6840,9 @@ pub fn thread_rel_into_class_method_calls(
     walk(body, rel_param, per_model);
 }
 
-/// Rewrite a scope body: implicit-self query roots thread `rel_param`.
+/// Rewrite a scope body: implicit-self query roots thread `rel_param`. `own_readers` is for a body no other pass comes
+/// back to: in a method, the pass over every body rewrites `size`, `empty?` and `any?`, and asks their owner once.
+#[allow(clippy::too_many_arguments)]
 pub fn rewrite_scope_body(
     body: &mut Expr,
     self_model: &ClassId,
@@ -6744,8 +6851,9 @@ pub fn rewrite_scope_body(
     models: &HashSet<ClassId>,
     assocs: &AssocRegistry,
     unique_keys: &UniqueKeys,
+    own_readers: Option<&OwnReaders>,
 ) {
-    rewrite_relation_taking_body(body, self_model, rel_param, scopes, models, assocs, unique_keys, false);
+    rewrite_relation_taking_body(body, self_model, rel_param, scopes, models, assocs, unique_keys, false, own_readers);
 }
 
 /// The same rewrite for an ASSOCIATION-scoped class method's body, which
@@ -6761,7 +6869,7 @@ pub fn rewrite_assoc_scope_body(
     assocs: &AssocRegistry,
     unique_keys: &UniqueKeys,
 ) {
-    rewrite_relation_taking_body(body, self_model, rel_param, scopes, models, assocs, unique_keys, true);
+    rewrite_relation_taking_body(body, self_model, rel_param, scopes, models, assocs, unique_keys, true, None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6774,6 +6882,7 @@ fn rewrite_relation_taking_body(
     assocs: &AssocRegistry,
     unique_keys: &UniqueKeys,
     self_const_is_implicit: bool,
+    own_readers: Option<&OwnReaders>,
 ) {
     // Scope bodies don't consult user-method return types (none
     // exercised there yet), nor the association-scoped class methods
@@ -6795,6 +6904,7 @@ fn rewrite_relation_taking_body(
         owner_objects: false,
         controller_body: false,
         relation_params: None,
+        own_readers,
     };
     let mut locals = Locals::default();
     rewrite(body, &ctx, &mut locals);
@@ -6886,6 +6996,7 @@ pub fn rewrite_call_site_seeded(
         owner_objects: regs.owner_objects,
         controller_body: regs.controller_body,
         relation_params: regs.relation_params,
+        own_readers: regs.own_readers,
     };
     let mut locals = Locals::default();
     for (name, value) in seeds {
@@ -6920,6 +7031,7 @@ pub fn rewrite_call_site(
         owner_objects: regs.owner_objects,
         controller_body: regs.controller_body,
         relation_params: regs.relation_params,
+        own_readers: regs.own_readers,
     };
     let mut locals = Locals::default();
     rewrite(expr, &ctx, &mut locals);
@@ -6948,6 +7060,8 @@ pub struct Registries<'a> {
     pub controller_body: bool,
     /// Parameters an app method reads as a relation: a has_many read handed to one is its relation.
     pub relation_params: Option<&'a crate::analyze::relation_params::RelationParams>,
+    /// The readers `size`, `empty?` and `any?` stay with. With no app to look for them in, all of them do.
+    pub own_readers: Option<&'a OwnReaders<'a>>,
 }
 
 #[cfg(test)]
@@ -7180,6 +7294,7 @@ mod tests {
             owner_objects: false,
             controller_body: false,
             relation_params: None,
+            own_readers: None,
         }
     }
 
@@ -7202,6 +7317,7 @@ mod tests {
             owner_objects: false,
             controller_body: false,
             relation_params: None,
+            own_readers: None,
         }
     }
 
@@ -7554,6 +7670,7 @@ mod tests {
             owner_objects: false,
             controller_body: false,
             relation_params: None,
+            own_readers: None,
         }
     }
 

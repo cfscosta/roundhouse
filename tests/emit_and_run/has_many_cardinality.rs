@@ -456,6 +456,179 @@ fn a_module_s_reader_in_a_subclass_is_the_one_counted() {
     }
 }
 
+/// The text an eval is given can hold the reader, written whole or around an interpolation.
+#[test]
+fn a_reader_in_the_text_of_an_eval_is_the_one_counted() {
+    for eval in ["class_eval", "module_eval"] {
+        own_reader(&format!("  {eval} \"def posts = super.reject {{ |post| post.title == 'draft' }}\"\n"));
+    }
+    own_reader("  HIDDEN = \"draft\"\n  class_eval <<~RUBY\n    def posts\n      super.reject { |post| post.title == \"#{HIDDEN}\" }\n    end\n  RUBY\n");
+}
+
+/// One record can be given a reader of its own.
+#[test]
+fn a_reader_a_record_is_given_is_the_one_counted() {
+    for given in [
+        "author.define_singleton_method(:posts) { [] }",
+        "author.instance_eval \"def posts = []\"",
+        "author.singleton_class.send(:define_method, :posts) { [] }",
+        "author.singleton_class.__send__(:define_method, :posts) { [] }",
+        "author.singleton_class.public_send(:define_method, :posts) { [] }",
+    ] {
+        probed(&format!("  def self.given(id)\n    author = Author.find(id)\n    {given}\n    [author.posts.size, author.posts.empty?, author.posts.any?]\n  end\n"))
+            .run_ruby(
+                r##"a = Author.create!(name: "a")
+Post.create!(title: "p", author_id: a.id)
+got = Probe.given(a.id)
+raise "#{got.inspect}, Rails [0, true, false]" unless got == [0, true, false]
+"##,
+            )
+            .assert_passes();
+    }
+}
+
+/// The name of the reader a record is given can come from the caller, and the call can be a class's that is no model.
+#[test]
+fn a_reader_under_a_computed_name_is_the_one_counted() {
+    for given in [
+        "record.define_singleton_method(name) { [] }",
+        "record.define_singleton_method(\"#{name.to_s.chomp('s')}s\") { [] }",
+        "record.instance_eval \"def #{name} = []\"",
+        "record.singleton_class.send(:define_method, name) { [] }",
+        "record.define_singleton_method(:none) { [] }\n    record.singleton_class.send(:alias_method, name, :none)",
+        "record.instance_exec { define_singleton_method(name) { [] } }",
+    ] {
+        probed("  def self.given(id)\n    author = Author.find(id)\n    Giver.give(author, :posts)\n    [author.posts.size, author.posts.empty?, author.posts.any?]\n  end\n")
+            .write("app/models/giver.rb", &format!("class Giver\n  def self.give(record, name)\n    {given}\n  end\nend\n"))
+            .run_ruby(
+                r##"a = Author.create!(name: "a")
+Post.create!(title: "p", author_id: a.id)
+got = Probe.given(a.id)
+raise "#{got.inspect}, Rails [0, true, false]" unless got == [0, true, false]
+"##,
+            )
+            .assert_passes();
+    }
+}
+
+/// An app's own tests replace the reader of a record, and what they run asks the replaced one.
+#[test]
+fn a_reader_a_test_replaces_is_the_one_asked() {
+    for replaced in [
+        "author.stubs(:posts).returns([])",
+        "author.stubs(posts: [])",
+        "author.expects(:posts).at_least_once.returns([])",
+        "return author.stub(:posts, []) { assert_equal [0, true, false], Probe.three(author) }",
+        "Author.any_instance.stubs(:posts).returns([])",
+        "author.define_singleton_method(:posts) { [] }",
+        "give(author, :posts)",
+        "author = Quiet.create!(name: \"b\")\n    Post.create!(title: \"p\", author_id: author.id)",
+    ] {
+        let quiet = if replaced.contains("Quiet") { "def posts = []" } else { "def quiet? = true" };
+        let give = if replaced.contains("give(") { "define_singleton_method(name) { [] }" } else { "respond_to?(name)" };
+        probed("  def self.three(author)\n    [author.posts.size, author.posts.empty?, author.posts.any?]\n  end\n")
+            .write("test/models/author_test.rb", &format!(r##"require "test_helper"
+require "minitest/mock"
+
+class AuthorTest < ActiveSupport::TestCase
+  class Quiet < Author
+    {quiet}
+  end
+
+  test "the reader it gives is the one asked" do
+    author = Author.create!(name: "a")
+    Post.create!(title: "p", author_id: author.id)
+    {replaced}
+    assert_equal [0, true, false], Probe.three(author)
+  end
+
+  private
+    def give(record, name)
+      record.{give}
+    end
+end
+"##))
+            .run_test("test/models/author_test.rb")
+            .assert_passes();
+    }
+}
+
+/// So can the name of the reader a record gives itself, by a method of its class, of one above or below, or of a module.
+#[test]
+fn a_reader_a_record_gives_itself_is_the_one_counted() {
+    const GIVE: &str = "  def give(name)\n    define_singleton_method(name) { [] }\n  end\n";
+    for (class, base, body) in [
+        ("author", "ApplicationRecord", "  has_many :posts\n\n"),
+        ("editor", "Author", ""),
+        ("application_record", "ActiveRecord::Base", "  self.abstract_class = true\n\n"),
+    ] {
+        let name = if class == "application_record" { "ApplicationRecord" } else { &format!("{}{}", class[..1].to_uppercase(), &class[1..]) };
+        given_by_itself(with_editor("").write(&format!("app/models/{class}.rb"), &format!("class {name} < {base}\n{body}{GIVE}end\n")));
+    }
+    given_by_itself(with_editor("  include Gives\n").write("app/models/concerns/gives.rb", &format!("module Gives\n{GIVE}end\n")));
+}
+
+fn given_by_itself(app: emit_and_run::Overlay) {
+    app.edit("app/models/probe.rb", READ_AS_AUTHOR, "  def self.given(id)\n    author = Editor.find(id)\n    author.give(:posts)\n    [author.posts.size, author.posts.empty?, author.posts.any?]\n  end\n")
+        .run_ruby(
+            r##"a = Author.create!(name: "a")
+Post.create!(title: "p", author_id: a.id)
+got = Probe.given(a.id)
+raise "#{got.inspect}, Rails [0, true, false]" unless got == [0, true, false]
+"##,
+        )
+        .assert_passes();
+}
+
+/// A computed name that cannot be the association's, one a class that is no model gives itself, or a name spelled beside
+/// something computed, leaves its reader counted.
+#[test]
+fn a_computed_name_of_another_shape_leaves_the_reader_counted() {
+    for flag in [
+        "record.define_singleton_method(\"post#{name}_flag\") { true }",
+        "record.define_singleton_method(:posted_flag, ->(*) { name == \"ed\" })",
+        "record.define_singleton_method(:posted_flag) { [1].chain([2], [3], [name]).to_a.last == \"ed\" }",
+    ] {
+        probed(&format!("{READ_AS_AUTHOR}\n  def self.flag(record, name)\n    {flag}\n  end\n"))
+            .write("app/models/preview.rb", "class Preview\n  ATTRIBUTES = %i[ title url ]\n  attr_accessor *ATTRIBUTES\n\n  def add(names)\n    names.each { |name| define_singleton_method(name) { [] } }\n  end\nend\n")
+            .run_ruby(
+                r##"a = Author.create!(name: "a")
+Post.create!(title: "p", author_id: a.id)
+Probe.flag(a, "ed")
+raise "not given" unless a.posted_flag
+log = Db.capture_sql { Probe.read_as_author(a.id) }
+raise "size is not counted: #{log.inspect}" unless log.count { |sql| sql.include?("COUNT(") } == 1
+"##,
+            )
+            .assert_passes();
+    }
+    with_editor("  include Hooked\n")
+        .write("app/models/concerns/hooked.rb", "module Hooked\n  extend ActiveSupport::Concern\n\n  included do\n    delegate :first, to: :shown\n  end\n\n  def shown\n    []\n  end\nend\n")
+        .run_ruby(
+            r##"asked = File.read("app/models/probe.rb")[/def self\.read_as_author.*?^  end/m]
+raise "the reader is not counted:\n#{asked}" unless asked.include?("posts_loaded?")
+"##,
+        )
+        .assert_passes();
+}
+
+/// `alias_method :entries, :posts` names the reader and defines another method: the reader is still the only one.
+#[test]
+fn another_name_for_the_reader_leaves_it_counted() {
+    probed(READ_AS_AUTHOR)
+        .edit("app/models/author.rb", "  has_many :posts\n", "  has_many :posts\n  alias_method :entries, :posts\n")
+        .run_ruby(
+            r##"a = Author.create!(name: "a")
+3.times { |i| Post.create!(title: "p#{i}", author_id: a.id) }
+got = nil
+log = Db.capture_sql { got = Probe.read_as_author(a.id) }
+raise "#{got.inspect}, Rails #{([[3, false, true]] * 2).inspect}" unless got == [[3, false, true]] * 2
+raise "size is not counted: #{log.inspect}" unless log.count { |sql| sql.include?("COUNT(") } == 1
+"##,
+        )
+        .assert_passes();
+}
+
 /// A concern's `included do` that defines the reader keeps it, whatever the emit makes of the block.
 #[test]
 fn a_reader_a_concern_s_hook_defines_is_the_one_asked() {
@@ -802,6 +975,48 @@ got = [size, a.beside, Page.new(a).two]
 raise "#{got.inspect}, Rails [5, [5, 2], 2]" unless got == [5, [5, 2], 2]
 copied = %w[author board].select { |model| File.read("app/models/#{model}.rb").include?("def beside") }
 raise "the concern's method is copied, whole, into #{copied.inspect}" unless copied.empty?
+"##,
+        )
+        .assert_passes();
+}
+
+const LATE: &str = r##"  has_many :posts
+  has_many :late_posts, -> { author = Author.first
+    where("posts.id > ?", author.posts.size) }, class_name: "Post"
+  has_many :late_authors, through: :late_posts, source: :author
+"##;
+
+/// A scope's own body counts too, and asks its owner once: the scope of a model, and the one of the association another
+/// goes through.
+#[test]
+fn a_count_inside_a_scope_asks_its_owner_once() {
+    app()
+        .edit("app/models/board.rb", "  has_many :posts\n", LATE)
+        .edit("app/models/post.rb", "class Post < ApplicationRecord\n", "class Post < ApplicationRecord\n  scope :past, ->(author) { where(\"posts.id > ?\", author.posts.size) }\n")
+        .run_ruby(
+            r##"a = Author.create!(name: "a")
+b = Author.create!(name: "b")
+board = Board.create!(name: "b")
+Post.create!(title: "early", board_id: board.id, author_id: b.id)
+3.times { |i| Post.create!(title: "p#{i}", author_id: a.id) }
+Post.create!(title: "late", board_id: board.id, author_id: b.id)
+got = []
+log = Db.capture_sql { got = [Post.past(a).map(&:title), board.late_authors.map(&:name)] }
+want = [["p2", "late"], ["b"]]
+raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
+raise "a scope reads the rows it counts: #{log.inspect}" unless log.count { |sql| sql.include?("COUNT(") } == 2 && log.length == 5
+{ "post" => /def self\.past.*?^  end/m, "board" => /def late_authors$.*?^  end/m }.each do |model, method|
+  asked = File.read("app/models/#{model}.rb")[method].scan("author.is_a?(Author)").length
+  raise "#{model}'s owner is asked #{asked} times" unless asked == 1
+end
+"##,
+        )
+        .assert_passes();
+    with_editor("  def posts\n    super.reject { |post| post.title == \"draft\" }\n  end\n")
+        .edit("app/models/board.rb", "  has_many :posts\n", LATE)
+        .run_ruby(
+            r##"asked = File.read("app/models/board.rb")[/def late_authors$.*?^  end/m]
+raise "the reader is passed over:\n#{asked}" unless asked.include?("author.posts.size") && !asked.include?("posts_loaded?")
 "##,
         )
         .assert_passes();
