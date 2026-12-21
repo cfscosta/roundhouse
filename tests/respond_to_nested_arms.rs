@@ -322,3 +322,51 @@ fn transaction_locals_follow_rubys_scoping() {
         "last0"
     );
 }
+
+/// A `next` the arm's own block owns has no block to leave once the arm runs after the `respond_to` block; one a
+/// nested iterator owns stays.
+#[test]
+fn an_arm_leaving_its_own_block_with_next_is_an_error() {
+    let refused = r#"class ProbesController < ApplicationController
+  def probe
+    respond_to do |format|
+      [1].each do
+        format.html { render html: "ok"; next }
+      end
+    end
+  end
+end
+"#;
+    let (_, errors) = probe_errors(refused, BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("next`/`break")), "{}", errors.join("\n"));
+    let kept = r#"class ProbesController < ApplicationController
+  def probe
+    respond_to do |format|
+      [1].each do
+        format.html { render html: [1, 2].map { |n| next n * 2 }.join }
+      end
+    end
+  end
+end
+"#;
+    let (_, errors) = probe_errors(kept, BuildTarget::Ruby);
+    assert!(!errors.iter().any(|e| e.contains("next`/`break")), "{}", errors.join("\n"));
+}
+
+/// Without an html arm, a json arm the Spinel tree cannot encode falls back to the registered `format.any`.
+#[test]
+fn a_json_fallback_without_an_html_arm_runs_the_registered_any() {
+    let controller = r#"class ProbesController < ApplicationController
+  def probe
+    respond_to do |format|
+      format.any { render html: "fallback" }
+      format.json { render json: JSON.parse("{}") } if params[:j]
+    end
+  end
+end
+"#;
+    let (emitted, errors) = probe_errors(controller, BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let src = std::fs::read_to_string(emitted.join("app/controllers/probes_controller.rb")).expect("controller");
+    assert!(src.contains(r#"registered_site(__rh_respond_arms, ["any", "json"], "any")"#), "{src}");
+}

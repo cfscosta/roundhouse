@@ -760,14 +760,15 @@ fn flatten_registered(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_
             },
         )
     };
-    // The html arm a json arm this tree cannot encode falls back to is the html site that REGISTERED first.
+    // The arm a json arm this tree cannot encode falls back to is the html site that REGISTERED first, else the
+    // first registered `format.any`, as the static dispatch falls back to `any` without an html arm.
     let html_var = Symbol::from("__rh_respond_html_arm");
     let html_sites: Vec<(usize, Expr)> = sites
         .iter()
         .zip(&outcomes)
         .enumerate()
         .filter_map(|(i, (a, o))| match o {
-            ArmOutcome::Body(b) if a.fmt == "html" => Some((i, b.clone())),
+            ArmOutcome::Body(b) if a.fmt == "html" || a.fmt == "any" => Some((i, b.clone())),
             _ => None,
         })
         .collect();
@@ -790,7 +791,38 @@ fn flatten_registered(body: &Expr, breadth: FormatBreadth, ctx: ActionFormats<'_
             span,
             ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: html_var.clone() }, value: first_html },
         );
-        Expr::new(span, ExprNode::Seq { exprs: vec![assign, chain] })
+        let first_any = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("registered_site"),
+                args: vec![var(), table(), str_lit("any")],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let html_missing = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: html_var.clone() })),
+                method: Symbol::from("<"),
+                args: vec![int(0)],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let or_any = Expr::new(
+            span,
+            ExprNode::If {
+                cond: html_missing,
+                then_branch: Expr::new(
+                    span,
+                    ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: html_var.clone() }, value: first_any },
+                ),
+                else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+            },
+        );
+        Expr::new(span, ExprNode::Seq { exprs: vec![assign, or_any, chain] })
     });
     let chosen = Expr::new(
         span,
@@ -865,14 +897,14 @@ fn log_registrations(e: &mut Expr, sites: &mut Vec<NegotiatedArm>, block_locals:
                 },
             )
         };
-        let reads_block_local = |body: &Expr| reads_any(body, block_locals);
+        let reads_block_local = |body: &Expr| reads_any(body, block_locals) || jumps_out_of_arm(body);
         let replacement = match classify_negotiated_stmt(e, false) {
             NegotiatedStmt::Arm(fmt, body) if reads_block_local(&body) => {
                 report_unrunnable_arm(
                     fmt.as_str(),
                     span,
-                    "its block reads a local of the block it is registered in, which no longer \
-                     exists when the arm runs after the `respond_to` block",
+                    "its block reads a local of the block it is registered in, or leaves its own block \
+                     with `next`/`break`; neither holds once the arm runs after the `respond_to` block",
                 );
                 Expr::new(span, ExprNode::Seq { exprs: vec![] })
             }
@@ -882,8 +914,9 @@ fn log_registrations(e: &mut Expr, sites: &mut Vec<NegotiatedArm>, block_locals:
                     report_unrunnable_arm(
                         "any",
                         span,
-                        "its block reads a local of the block it is registered in, which no \
-                         longer exists when the arm runs after the `respond_to` block",
+                        "its block reads a local of the block it is registered in, or leaves its own \
+                         block with `next`/`break`; neither holds once the arm runs after the \
+                         `respond_to` block",
                     );
                     Expr::new(span, ExprNode::Seq { exprs: vec![] })
                 } else {
@@ -1003,6 +1036,19 @@ fn lambda_bindings(e: &Expr) -> Vec<Symbol> {
 }
 
 /// The locals a block's own statements assign, not those of a block nested in it or of an arm's body.
+/// A `next` or `break` the arm's own block owns: moved out of the block, it has nothing to leave.
+fn jumps_out_of_arm(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Next { .. } | ExprNode::Break { .. } => true,
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => false,
+        _ => {
+            let mut found = false;
+            e.node.for_each_child(&mut |c| found = found || jumps_out_of_arm(c));
+            found
+        }
+    }
+}
+
 fn collect_assigned(e: &Expr, out: &mut Vec<Symbol>) {
     if is_arm_call(e) || matches!(&*e.node, ExprNode::Lambda { .. }) {
         return;
