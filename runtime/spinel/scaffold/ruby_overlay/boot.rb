@@ -381,6 +381,7 @@ require_relative "runtime/action_controller_head"
 # `Controller.action(name)`, which a gem's middleware calls (Warden's failure app).
 require_relative "runtime/action_controller_endpoint"
 require_relative "runtime/action_controller_render"
+require_relative "runtime/action_controller_render_cruby"
 # Rails' FlashHash keeps any key; the shared Flash keeps notice/alert, which every target can type.
 require_relative "runtime/flash_any_key"
 require_relative "runtime/active_record_attribute_keys"
@@ -394,6 +395,40 @@ require_relative "runtime/action_controller_send_data"
 # unshift so stdlib and bundled gems keep precedence.
 __rh_lib_dir = File.expand_path("lib", __dir__)
 $LOAD_PATH.push(__rh_lib_dir) if File.directory?(__rh_lib_dir) && !$LOAD_PATH.include?(__rh_lib_dir)
+
+# Rails 8 defaults `ActiveSupport::Logger.new(io)` to `SimpleFormatter`
+# (plain `"#{msg}\n"` without Ruby `::Logger::Formatter`'s timestamp header),
+# while still honoring custom `logger.formatter = ...`. Loaded after gems so
+# stdlib `logger` does not trigger duplicate-constant warnings, and before
+# `app/models` so subsequent `require_relative "../runtime/logger"` is a no-op.
+begin
+  prev_verbose = $VERBOSE
+  $VERBOSE = nil
+  require_relative "runtime/logger"
+rescue LoadError
+ensure
+  $VERBOSE = prev_verbose
+end
+if defined?(ActiveSupport::Logger)
+  module ActiveSupport
+    class Logger
+      unless const_defined?(:SimpleFormatter, false)
+        class SimpleFormatter < ::Logger::Formatter
+          def call(_severity, _timestamp, _progname, msg)
+            "#{String === msg ? msg : msg.inspect}\n"
+          end
+        end
+      end
+
+      alias_method :_rh_orig_initialize, :initialize unless method_defined?(:_rh_orig_initialize)
+
+      def initialize(io)
+        _rh_orig_initialize(io)
+        @formatter = SimpleFormatter.new
+      end
+    end
+  end
+end
 # The app/models.rb aggregator (generated — see apply_models_aggregator)
 # loads every model/support class. Model files only require their own
 # LOAD-time deps (superclass, class-body consts); method-body references
