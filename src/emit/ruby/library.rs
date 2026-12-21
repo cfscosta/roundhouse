@@ -5835,7 +5835,7 @@ fn plain_string_chain(e: &Expr) -> bool {
     let ExprNode::Send { recv: Some(r), method, block: None, .. } = &*e.node else { return false };
     matches!(e.ty, Some(crate::ty::Ty::Str))
         && matches!(r.ty, Some(crate::ty::Ty::Str))
-        && !matches!(method.as_str(), "+" | "concat" | "<<" | "safe_concat" | "to_s" | "to_str" | "html_safe" | "dup" | "itself")
+        && !matches!(method.as_str(), "+" | "concat" | "<<" | "safe_concat" | "to_s" | "to_str" | "html_safe" | "dup" | "clone" | "freeze" | "itself" | "presence")
         && (matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) || plain_string_chain(r))
 }
 
