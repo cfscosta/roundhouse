@@ -4804,9 +4804,8 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
     });
     let helper_ivar_data = helper_read_ivars(app);
     let HelperIvars { read: helper_ivars, controller_methods: helper_controller_methods, .. } = &*helper_ivar_data;
-    let read_ivars = HelperIvars { written: BTreeMap::new(), ..(*helper_ivar_data).clone() };
+    let read_ivars = HelperIvars { written: BTreeMap::new(), computed: false, ..(*helper_ivar_data).clone() };
     let view_ivars = view_assigned_ivars(app);
-    let bare_calls = helpers_called_from_elsewhere(app);
     let called_by_name = helpers_called_by_name(app);
     // Instance-method names the app defines anywhere that collide with a
     // framework view helper; only these need the ancestry lookup above.
@@ -5013,13 +5012,6 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             // functions with no instance to receive them.
             if is_helper_module && m.receiver == MethodReceiver::Instance {
                 m.receiver = MethodReceiver::Class;
-                // Every helper runs on the one view, so a private one still
-                // answers a bare call from a template or another helper
-                // module. That call now names this module, which a private
-                // method refuses.
-                if bare_calls.contains(&m.name) && app.helper_method_index.get(&m.name) == Some(&lc.name) {
-                    m.visibility = MethodVisibility::Public;
-                }
             }
             // Ground `…url_helpers.<x>_url(record?, host:)` → absolute-URL
             // interpolation BEFORE `rewrite_helper_calls` collapses the
@@ -5252,6 +5244,8 @@ struct HelperIvars {
     /// `@line ||= …` alone names its ivar as a target, and what it keeps is
     /// the view's, so that of one request.
     written: BTreeMap<Symbol, Symbol>,
+    /// Whether a helper asks for one by a name it makes.
+    computed: bool,
     controller_methods: BTreeSet<Symbol>,
 }
 
@@ -5270,7 +5264,8 @@ fn helper_read_ivars_walk(app: &App) -> HelperIvars {
     let helper_modules = helper_module_ids(app);
     let called_by_name = helpers_called_by_name(app);
     let mut written = BTreeSet::new();
-    let mut asked_by_name = BTreeSet::new();
+    let mut asked = BTreeSet::new();
+    let mut computed = false;
     let mut out = std::collections::BTreeSet::new();
     let mut rendered: Vec<(String, String)> = Vec::new();
     for lc in &app.library_classes {
@@ -5282,9 +5277,9 @@ fn helper_read_ivars_walk(app: &App) -> HelperIvars {
             let on_module = keeps_state_on_module(m, &lc.methods, called_by_name.contains(&lc.name));
             for e in m.params.iter().filter_map(|p| p.default.as_ref()).chain([&m.body]) {
                 collect_ivar_reads(e, &mut out);
-                collect_ivars_asked_by_name(e, &mut asked_by_name);
                 if !on_module {
-                    collect_ivar_writes(e, &mut written);
+                    collect_ivar_targets(e, &mut written);
+                    computed |= collect_ivars_asked_by_name(e, &mut asked);
                 }
             }
         }
@@ -5339,29 +5334,30 @@ fn helper_read_ivars_walk(app: &App) -> HelperIvars {
     for lc in app.library_classes.iter().filter(|lc| !helper_modules.contains(&lc.name) && in_controller(&lc.name)) {
         lc.methods.iter().for_each(|m| collect_ivar_targets(&m.body, &mut shared));
     }
-    // `instance_variable_get(:@line)` asks the module, so a name that is asked for that way stays there.
+    // `instance_variable_set("@#{name}", …)` can mean one that is asked for by its literal name, which it keeps then.
     let written = written
-        .into_iter()
-        .filter(|name| !out.contains(name) && !asked_by_name.contains(name))
+        .union(&asked)
+        .cloned()
+        .filter(|name| !out.contains(name))
         .map(|name| {
-            let kept = if shared.contains(&name) { name.clone() } else { Symbol::from(format!("_helper_{name}")) };
+            let kept = if shared.contains(&name) || computed && asked.contains(&name) { name.clone() } else { Symbol::from(format!("_helper_{name}")) };
             (name, kept)
         })
         .collect();
-    HelperIvars { read: out, written, controller_methods }
+    HelperIvars { read: out, written, computed, controller_methods }
 }
 
 /// Whether what `m`, one of a helper module's `methods`, keeps in an ivar it
 /// only writes stays on the module, for as long as the process: a registry
-/// filled at boot. That is one written `def self.x`, or under an `extend
-/// self` above it. `module_function` leaves two of each method, the module's
-/// own (`Badges.badge(:home)`) and the one that a view calls bare, and one is
-/// emitted for both. Where the app calls the module by its name
-/// ([`helpers_called_by_name`]) it is the module's, which such a call may have
-/// filled; elsewhere it is the view's.
+/// filled at boot. That is a method the module itself answers, `def self.x`
+/// or one that `module_function` or `extend self` gives it, where the app
+/// calls the module by its name ([`helpers_called_by_name`]). The latter two
+/// answer a view's bare call as well, and one method is emitted for both:
+/// where nothing calls the module by name it is the view's.
 fn keeps_state_on_module(m: &MethodDef, methods: &[MethodDef], called_by_name: bool) -> bool {
-    let copied = methods.iter().any(|o| o.receiver != m.receiver && o.name == m.name && o.body.span == m.body.span);
-    if copied { called_by_name } else { m.receiver == MethodReceiver::Class }
+    called_by_name
+        && (m.receiver == MethodReceiver::Class
+            || methods.iter().any(|o| o.receiver != m.receiver && o.name == m.name && o.body.span == m.body.span))
 }
 
 fn helper_module_ids(app: &App) -> BTreeSet<ClassId> {
@@ -5380,44 +5376,10 @@ fn collect_library_partial_keys(e: &Expr, out: &mut Vec<(String, String)>) {
 }
 
 fn collect_ivar_reads(e: &Expr, out: &mut std::collections::BTreeSet<Symbol>) {
-    match &*e.node {
-        ExprNode::Ivar { name } => {
-            out.insert(name.clone());
-        }
-        ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, .. }
-        | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { name }, .. } => {
-            out.insert(name.clone());
-        }
-        ExprNode::MultiAssign { targets, .. } => {
-            for target in targets {
-                if let crate::expr::LValue::Ivar { name } = target {
-                    out.insert(name.clone());
-                }
-            }
-        }
-        _ => {}
+    if let ExprNode::Ivar { name } = &*e.node {
+        out.insert(name.clone());
     }
     e.node.for_each_child(&mut |c| collect_ivar_reads(c, out));
-}
-
-/// The names a template calls bare, and those a helper module calls bare
-/// without defining them: a call that reaches another module's helper.
-fn helpers_called_from_elsewhere(app: &App) -> std::rc::Rc<std::collections::BTreeSet<Symbol>> {
-    crate::app_answers::of(app, "helpers called from elsewhere", || {
-        let helper_modules = helper_module_ids(app);
-        let mut out = std::collections::BTreeSet::new();
-        app.views.iter().for_each(|view| collect_bare_calls(&view.body, &mut out));
-        for lc in app.library_classes.iter().filter(|lc| helper_modules.contains(&lc.name)) {
-            let mut called = std::collections::BTreeSet::new();
-            for m in &lc.methods {
-                for e in m.params.iter().filter_map(|p| p.default.as_ref()).chain([&m.body]) {
-                    collect_bare_calls(e, &mut called);
-                }
-            }
-            out.extend(called.into_iter().filter(|name| !lc.methods.iter().any(|m| &m.name == name)));
-        }
-        out
-    })
 }
 
 /// The helper modules that the app calls by name (`BadgesHelper.badge(:home)`),
@@ -5447,28 +5409,27 @@ fn helpers_called_by_name(app: &App) -> std::rc::Rc<BTreeSet<ClassId>> {
     })
 }
 
-/// The ivars asked for by a literal name: `instance_variable_defined?(:@line)`.
-fn collect_ivars_asked_by_name(e: &Expr, out: &mut BTreeSet<Symbol>) {
-    if let ExprNode::Send { method, args, .. } = &*e.node
-        && matches!(method.as_str(), "instance_variable_get" | "instance_variable_set" | "instance_variable_defined?" | "remove_instance_variable")
-        && let Some(ExprNode::Lit { value: Literal::Sym { value: name } }) = args.first().map(|arg| &*arg.node)
-    {
-        out.extend(name.as_str().strip_prefix('@').map(Symbol::from));
-    }
-    if let ExprNode::Send { method, args, .. } = &*e.node
-        && method.as_str().contains("instance_variable")
-        && let Some(ExprNode::Lit { value: Literal::Str { value: name } }) = args.first().map(|arg| &*arg.node)
-    {
-        out.extend(name.strip_prefix('@').map(Symbol::from));
-    }
-    e.node.for_each_child(&mut |c| collect_ivars_asked_by_name(c, out));
+/// Whether `e` asks its own object for an ivar: `instance_variable_defined?(:@line)`,
+/// with the name where that is a literal.
+fn asks_for_ivar(e: &Expr) -> Option<Option<Symbol>> {
+    let ExprNode::Send { recv, method, args, .. } = &*e.node else { return None };
+    let own = recv.as_ref().is_none_or(|recv| matches!(&*recv.node, ExprNode::SelfRef));
+    let asks = matches!(method.as_str(), "instance_variable_get" | "instance_variable_set" | "instance_variable_defined?" | "remove_instance_variable");
+    let name = match &*args.first().filter(|_| own && asks)?.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+        _ => None,
+    };
+    Some(name.and_then(|name| name.strip_prefix('@')).map(Symbol::from))
 }
 
-fn collect_bare_calls(e: &Expr, out: &mut std::collections::BTreeSet<Symbol>) {
-    if let ExprNode::Send { recv: None, method, .. } = &*e.node {
-        out.insert(method.clone());
-    }
-    e.node.for_each_child(&mut |c| collect_bare_calls(c, out));
+/// Collects the names of [`asks_for_ivar`]; whether one is computed.
+fn collect_ivars_asked_by_name(e: &Expr, out: &mut BTreeSet<Symbol>) -> bool {
+    let asked = asks_for_ivar(e);
+    let mut computed = matches!(asked, Some(None));
+    out.extend(asked.flatten());
+    e.node.for_each_child(&mut |c| computed |= collect_ivars_asked_by_name(c, out));
+    computed
 }
 
 /// `@room` -> `ActionController::Current.controller.room` (or
@@ -5505,6 +5466,19 @@ fn rewrite_helper_ivars(e: &mut Expr, ivars: &HelperIvars) {
             ExprNode::Lit { value: crate::expr::Literal::Sym { value: Symbol::from(format!("@{}", name.as_str())) } },
         )
     };
+    if let Some(asked) = asks_for_ivar(e)
+        && let ExprNode::Send { recv, args, .. } = &mut *e.node
+    {
+        match asked {
+            Some(name) if ivars.has(&name) => {
+                *recv = Some(holder(&name));
+                args[0] = ivar_sym(&name);
+            }
+            None if ivars.computed => *recv = Some(current("view_state")),
+            _ => {}
+        }
+        return;
+    }
     match &*e.node {
         ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, value } if ivars.has(name) => {
             let name = name.clone();
