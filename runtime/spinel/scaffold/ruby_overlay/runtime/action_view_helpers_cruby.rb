@@ -107,10 +107,6 @@ module ActionView
       name
     end
 
-    def self.escape_attr_value(s)
-      CGI.escapeHTML(s.to_s)
-    end
-
     def self.render_attrs(attrs)
       return "" if attrs.empty?
       out = +""
@@ -120,18 +116,18 @@ module ActionView
         # A blank name is no attribute, as in the shared body.
         next if name.empty?
         if v.is_a?(Hash) && name == "class"
-          out << " class=\"" << escape_attr_value(v.filter_map { |ck, cv| ck.to_s if cv && !ck.to_s.empty? }.join(" ")) << "\""
+          out << " class=\"" << attr_escape(v.filter_map { |ck, cv| ck.to_s if cv && !ck.to_s.empty? }.join(" ")) << "\""
         elsif v.is_a?(Hash)
           v.each do |inner_k, inner_v|
             next if inner_v.nil?
             inner_name = nested_attribute_name(k, inner_k)
             next if inner_name.empty?
-            out << " " << inner_name << "=\"" << escape_attr_value(inner_v.to_s) << "\""
+            out << " " << inner_name << "=\"" << attr_escape(inner_v.to_s) << "\""
           end
         elsif boolean_attr?(name)
           out << " " << name << "=\"" << name << "\"" unless v == false
         else
-          out << " " << name << "=\"" << escape_attr_value(attr_value_text(name, v)) << "\""
+          out << " " << name << "=\"" << attr_escape(attr_value_text(name, v)) << "\""
         end
       end
       out
@@ -477,10 +473,12 @@ module ActionView
               out << tok
             end
           else
-            # Strip quoted literals before counting openers/closers so a
-            # self-contained statement (`<% if true; n = 1; end %>`) is not
-            # miscounted as an unclosed block scope.
+            # Strip quoted literals and collapse optional loop `do`
+            # (`for x in y do`, `while cond do`, `until cond do`) before
+            # counting openers/closers so a single loop or self-contained
+            # statement (`<% if true; n = 1; end %>`) is counted accurately.
             cleaned = inner.gsub(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/, "")
+                           .gsub(/\b(?:for|while|until)\b[^\n;]*?\bdo\b/, "for")
             opens = cleaned.scan(/\b(?:do|if|unless|case|while|until|for|begin)\b/).length
             closes = cleaned.scan(/\bend\b/).length
             if opens > closes && inner.match?(/\bdo(?:\s*\|[^|]*\|)?\z|\A(?:if|unless|case|while|until|for|begin)\b/)

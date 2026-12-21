@@ -225,8 +225,9 @@ end
     );
 }
 
-// A held NOT NULL owner key is read through its reader (the ivar is `@source_id_raw`), and a concern's own
-// `build_<name>` is not shadowed by a class-local builder.
+// A held NOT NULL owner key is read through its reader (the ivar is `@source_id_raw`), and the builders sit in the
+// model's generated association module, below its concerns: a concern's `build_<name>` overrides one, and its
+// `create_<name>` reaches one through `super`.
 #[test]
 fn cruby_has_one_builders_read_a_held_owner_key_and_keep_a_concerns_override() {
     let schema = r#"ActiveRecord::Schema[8.1].define(version: 1) do
@@ -252,13 +253,18 @@ end
   def build_profile(attrs = {})
     "concern"
   end
+
+  def create_profile(attrs = {})
+    super.tap { |p| p.account_source_id += 1 }
+  end
 end
 "#;
     let assertions = r#"
 a = Account.create!(source_id: 42)
 raise "concern override shadowed: #{a.build_profile.inspect}" unless a.build_profile == "concern"
 p = a.create_profile
-raise "owner key: #{p.account_source_id.inspect}" unless p.account_source_id == 42
+raise "owner key through a concern's super: #{p.account_source_id.inspect}" unless p.account_source_id == 43
+raise "builders sit below the concern: #{Account.ancestors.first(3).inspect}" unless Account.ancestors.index(ProfileBuilding) < Account.ancestors.index(Account::GeneratedAssociationMethods)
 puts "PASS held owner key and concern override"
 "#;
     let run = emit_and_run::empty_app()

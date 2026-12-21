@@ -350,7 +350,14 @@ class Wave11ViewTest < ActionView::TestCase
 
     nested_attr = tag.div(title: tag.a("x", href: '" onmouseover=alert(1) '))
     refute_includes nested_attr, '" onmouseover='
-    assert_includes nested_attr, "&lt;a href=&quot;"
+    assert_includes nested_attr, "href=&quot;"
+
+    for_loop_inline = render(inline: "<%= content_tag(:p) do %><% for n in [1, 2] do %><%= n %><% end %><% end %>")
+    assert_equal "<p>12</p>", for_loop_inline
+
+    indiff = { a: { b: 1 } }.public_send(:with_indifferent_access)
+    assert_equal 1, indiff.public_send(:deep_stringify_keys)[:a][:b]
+    assert_equal({ a: { b: 1 } }, indiff.public_send(:deep_symbolize_keys))
 
     escaped_block = render(layout: "shared/panel", locals: { kind: "info" }) { "<script>x</script>" }
     assert_includes escaped_block, "&lt;script&gt;x&lt;/script&gt;"

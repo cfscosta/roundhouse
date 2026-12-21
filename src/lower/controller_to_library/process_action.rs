@@ -3,7 +3,7 @@
 
 use crate::dialect::{AccessorKind, Action, Filter, FilterKind, MethodDef, MethodReceiver, Param};
 use crate::effect::EffectSet;
-use crate::expr::{Arm, ArrayStyle, Expr, ExprNode, Literal, Pattern, RescueClause};
+use crate::expr::{Arm, ArrayStyle, Expr, ExprNode, LValue, Literal, Pattern, RescueClause};
 use crate::ident::{Symbol, VarId};
 use crate::span::Span;
 use crate::ty::Ty;
@@ -11,15 +11,17 @@ use crate::ty::Ty;
 use super::rewrites;
 use super::util::method_name_for_action;
 
-/// A statement in the synthesized before_action preamble — the filter
-/// chain that runs ahead of the case dispatch. `Call` invokes a filter
+/// A filter in the chain around the case dispatch, in the order the
+/// filters were registered. `Call` invokes a filter
 /// method defined on this controller or an ancestor (`authenticate_user`
 /// on ApplicationController firing for every subclass action); `Block`
 /// inlines a block-form filter's body (`before_action { @page = page }`).
 /// `Lead` is not a filter: an always-on head of `process_action`
 /// (ParamsWrapper) that Rails runs outside the callback chain.
-/// A `Call` of an `Around` filter is a `prepend_around_action` at its
-/// place in the chain's head: everything after it runs in its block.
+/// Everything after a `Call` of an `Around` filter runs in its block. A
+/// `Call` of an `After` filter and a `Block` that is `after` run once the
+/// action has, the last registered first, inside the arounds registered
+/// before them.
 /// `halt_check` appends `return if performed?` after the statement —
 /// Rails' halting semantics: a filter that renders or redirects skips
 /// the action. It's set only when the filter body can respond, so
@@ -29,6 +31,7 @@ pub(super) enum PreambleStmt {
     Call { filter: Filter, halt_check: bool },
     Block {
         body: Expr,
+        after: bool,
         only: Vec<Symbol>,
         except: Vec<Symbol>,
         /// Same guard vocabulary a Symbol-target filter carries on
@@ -41,10 +44,6 @@ pub(super) enum PreambleStmt {
         unless_cond_expr: Option<Expr>,
         halt_check: bool,
     },
-    /// A `prepend_after_action` (named or block), hoisted in `prepends`
-    /// alongside `prepend_around_action` so both prepend kinds keep their
-    /// exact relative registration order.
-    PrependedAfter(Box<PreambleStmt>),
     /// Always-on head of `process_action` — not a before_action.
     Lead { body: Expr },
 }
@@ -81,26 +80,6 @@ pub(super) struct RescueHandler {
     pub active: Option<Expr>,
 }
 
-/// One around or after callback in the controller's wrap chain, kept in
-/// declaration order (inherited first) so an `after_action` registered
-/// before an `around_action` runs after it exits while one registered
-/// after it runs inside its block, matching Rails' `ActiveSupport::Callbacks`.
-pub(super) enum WrapEntry {
-    Around(Filter),
-    After(PreambleStmt),
-}
-
-/// The around and after filters that fire for this controller, each
-/// already narrowed by any `skip_*` that names it.
-#[derive(Default)]
-pub(super) struct WrapFilters {
-    /// Unified declaration order, inherited first: folding from the back
-    /// nests `Around` callbacks outside later entries and appends `After`
-    /// callbacks after them (reversing consecutive `after_action`s while
-    /// preserving relative nesting with `around_action`).
-    pub entries: Vec<WrapEntry>,
-}
-
 /// The dispatcher's parameter in a controller that reads `action_name`.
 pub(super) const ROUTED_ACTION: &str = "routed_action";
 
@@ -108,8 +87,7 @@ pub(super) const ROUTED_ACTION: &str = "routed_action";
 /// wrapper code and already lowered action tails, which must not be lowered
 /// a second time (a positional response body can look like a template name).
 pub(super) fn lower_dispatcher_bodies(
-    preamble: &mut [PreambleStmt],
-    wraps: &mut WrapFilters,
+    chain: &mut [PreambleStmt],
     rescues: &mut [RescueHandler],
     mut lower: impl FnMut(&Expr) -> Expr,
 ) {
@@ -118,26 +96,16 @@ pub(super) fn lower_dispatcher_bodies(
             *expr = lower(expr);
         }
     }
-    fn lower_stmt(stmt: &mut PreambleStmt, lower: &mut impl FnMut(&Expr) -> Expr) {
+    for stmt in chain {
         match stmt {
-            PreambleStmt::Call { filter, .. } => guards(filter, lower),
+            PreambleStmt::Call { filter, .. } => guards(filter, &mut lower),
             PreambleStmt::Block { body, if_cond_expr, unless_cond_expr, .. } => {
                 *body = lower(body);
                 for expr in [if_cond_expr, unless_cond_expr].into_iter().flatten() {
                     *expr = lower(expr);
                 }
             }
-            PreambleStmt::PrependedAfter(inner) => lower_stmt(inner, lower),
             PreambleStmt::Lead { .. } => {}
-        }
-    }
-    for stmt in preamble.iter_mut() {
-        lower_stmt(stmt, &mut lower);
-    }
-    for entry in &mut wraps.entries {
-        match entry {
-            WrapEntry::Around(filter) => guards(filter, &mut lower),
-            WrapEntry::After(stmt) => lower_stmt(stmt, &mut lower),
         }
     }
     for handler in rescues {
@@ -150,33 +118,20 @@ pub(super) fn lower_dispatcher_bodies(
 /// `rescue_from` handlers. Filter methods and actions are not here,
 /// because they run as methods of their own.
 pub(super) fn dispatcher_bodies<'a>(
-    preamble: &'a [PreambleStmt],
-    wraps: &'a WrapFilters,
+    chain: &'a [PreambleStmt],
     rescues: &'a [RescueHandler],
 ) -> Vec<&'a Expr> {
     let filter_guards =
         |f: &'a Filter| [&f.if_cond_expr, &f.unless_cond_expr].into_iter().flatten();
     let mut out: Vec<&Expr> = Vec::new();
-    fn collect_stmt<'a>(stmt: &'a PreambleStmt, out: &mut Vec<&'a Expr>) {
+    for stmt in chain {
         match stmt {
-            PreambleStmt::Call { filter, .. } => {
-                out.extend([&filter.if_cond_expr, &filter.unless_cond_expr].into_iter().flatten());
-            }
+            PreambleStmt::Call { filter, .. } => out.extend(filter_guards(filter)),
             PreambleStmt::Block { body, if_cond_expr, unless_cond_expr, .. } => {
                 out.push(body);
                 out.extend([if_cond_expr, unless_cond_expr].into_iter().flatten());
             }
-            PreambleStmt::PrependedAfter(inner) => collect_stmt(inner, out),
             PreambleStmt::Lead { body } => out.push(body),
-        }
-    }
-    for stmt in preamble {
-        collect_stmt(stmt, &mut out);
-    }
-    for entry in &wraps.entries {
-        match entry {
-            WrapEntry::Around(f) => out.extend(filter_guards(f)),
-            WrapEntry::After(stmt) => collect_stmt(stmt, &mut out),
         }
     }
     out.extend(rescues.iter().map(|h| &h.body));
@@ -184,13 +139,12 @@ pub(super) fn dispatcher_bodies<'a>(
 }
 
 pub(super) fn synthesize_process_action(
-    preamble: &[PreambleStmt],
+    chain: &[PreambleStmt],
     publics: &[Action],
     inherited: &[Symbol],
     enclosing_class: Symbol,
     deferred_tails: &crate::det::HashMap<Symbol, Expr>,
     rescues: &[RescueHandler],
-    wraps: &WrapFilters,
     reads_action_name: bool,
     missing: &[Symbol],
     csp_header: bool,
@@ -225,62 +179,24 @@ pub(super) fn synthesize_process_action(
         None
     };
 
-    enum PrependedWrap<'a> {
-        Around(&'a Filter),
-        After(&'a PreambleStmt),
-    }
-    fn after_stmt_of(a: &PreambleStmt, fsel: Selector<'_>) -> Expr {
-        match a {
-            PreambleStmt::Call { filter, .. } => filter_dispatch_stmt(filter, fsel),
-            PreambleStmt::Block {
-                body,
-                only,
-                except,
-                if_cond,
-                unless_cond,
-                if_cond_expr,
-                unless_cond_expr,
-                ..
-            } => match cond_from_guards(
-                only,
-                except,
-                if_cond,
-                unless_cond,
-                if_cond_expr,
-                unless_cond_expr,
-                fsel,
-            ) {
-                Some(cond) => syn(ExprNode::If {
-                    cond,
-                    then_branch: body.clone(),
-                    else_branch: empty_seq(),
-                }),
-                None => body.clone(),
-            },
-            PreambleStmt::PrependedAfter(inner) => after_stmt_of(inner, fsel),
-            PreambleStmt::Lead { body } => body.clone(),
-        }
-    }
-
-    // Each `prepend_around_action` and `prepend_after_action`, with the index
-    // in `stmts` where its scope begins; folded in reverse once the statements
-    // after it are built so relative prepend registration order is preserved.
-    let mut prepended_wraps: Vec<(usize, PrependedWrap<'_>)> = Vec::new();
-    for p in preamble {
-        let (stmt, halt_check) = match p {
+    let dispatches = !publics.is_empty() || !inherited.is_empty();
+    // Each around with where its block begins: the index in `stmts`, and
+    // how many after filters were registered before it. Folded once the
+    // statements after it are built.
+    let mut arounds: Vec<(usize, usize, &Filter)> = Vec::new();
+    let mut afters: Vec<Expr> = Vec::new();
+    for p in chain {
+        let (stmt, halt_check, is_after) = match p {
             PreambleStmt::Call { filter, .. } if matches!(filter.kind, FilterKind::Around) => {
-                prepended_wraps.push((stmts.len(), PrependedWrap::Around(filter)));
-                continue;
-            }
-            PreambleStmt::PrependedAfter(inner) => {
-                prepended_wraps.push((stmts.len(), PrependedWrap::After(inner)));
+                arounds.push((stmts.len(), afters.len(), filter));
                 continue;
             }
             PreambleStmt::Call { filter, halt_check } => {
-                (filter_dispatch_stmt(filter, fsel), *halt_check)
+                (filter_dispatch_stmt(filter, fsel), *halt_check, matches!(filter.kind, FilterKind::After))
             }
             PreambleStmt::Block {
                 body,
+                after,
                 only,
                 except,
                 if_cond,
@@ -305,80 +221,64 @@ pub(super) fn synthesize_process_action(
                     }),
                     None => body.clone(),
                 };
-                (stmt, *halt_check)
+                (stmt, *halt_check, *after)
             }
-            PreambleStmt::Lead { body } => (body.clone(), false),
+            PreambleStmt::Lead { body } => (body.clone(), false, false),
         };
+        if is_after {
+            // After the action returns: a halted chain has returned by
+            // then, and an action that raised is in the rescue.
+            if dispatches {
+                afters.push(stmt);
+            }
+            continue;
+        }
         stmts.push(stmt);
         if halt_check {
             stmts.push(halt_if_performed());
         }
     }
 
-    if !publics.is_empty() || !inherited.is_empty() {
-        // Fold `around_action` and `after_action` from the end of their
-        // unified registration chain, matching Rails' `ActiveSupport::Callbacks`:
-        // - `around_action` wraps everything registered after it
-        // - `after_action` runs after everything registered after it (so
-        //   consecutive `after_action`s run in reverse order, an `after_action`
-        //   declared after an `around_action` runs inside its block, and one
-        //   declared before an `around_action` runs after the around exits).
-        let mut dispatch = case_dispatch(publics, inherited, deferred_tails, param);
-        for entry in wraps.entries.iter().rev() {
-            match entry {
-                WrapEntry::After(a) => {
-                    let after_stmt = after_stmt_of(a, fsel);
-                    if let ExprNode::Seq { exprs } = &mut *dispatch.node {
-                        exprs.push(after_stmt);
-                    } else {
-                        dispatch = syn(ExprNode::Seq { exprs: vec![dispatch, after_stmt] });
-                    }
-                }
-                WrapEntry::Around(f) => {
-                    let wrapped = around_call(f, dispatch.clone());
-                    dispatch = match filter_cond(f, fsel) {
-                        Some(cond) => syn(ExprNode::If { cond, then_branch: wrapped, else_branch: dispatch }),
-                        None => wrapped,
-                    };
-                }
-            }
-        }
-        // Flatten a top-level `Seq` so `case_dispatch` and trailing `after_action`
-        // callbacks stay top-level statements in `process_action` (which other
-        // emitters such as Elixir rely on to bind the `case` result before
-        // running `after_action` callbacks).
-        match *dispatch.node {
-            ExprNode::Seq { exprs } => stmts.extend(exprs),
-            _ => stmts.push(dispatch),
-        }
+    if dispatches {
+        stmts.push(case_dispatch(publics, inherited, deferred_tails, param));
     }
-    // Fold `prepend_around_action` and `prepend_after_action` from the back:
-    // - `prepend_around_action` wraps everything after it in its block (with
-    //   a halted chain inside ending the block, not the dispatcher).
-    // - `prepend_after_action` runs after everything inside its scope (so one
-    //   registered after a `prepend_around_action` lands outside it and still
-    //   runs even if the around does not yield).
-    for (at, wrap) in prepended_wraps.into_iter().rev() {
-        match wrap {
-            PrependedWrap::Around(f) => {
-                let inner = halts_as_branches(stmts.split_off(at));
-                let wrapped = around_call(f, inner.clone());
-                stmts.push(match filter_cond(f, fsel) {
-                    Some(cond) => syn(ExprNode::If { cond, then_branch: wrapped, else_branch: inner }),
-                    None => wrapped,
-                });
-            }
-            PrependedWrap::After(a) => {
-                stmts.push(after_stmt_of(a, fsel));
-            }
+    // `around_action :m` — `m` runs everything registered after it, the
+    // action and its after filters too, by yielding: those statements
+    // become its block, innermost first. Under the filter's own guards;
+    // where they fail they run unwrapped, which is what Rails' skipped
+    // callback does. lobsters' `track_story_reads` loads the story and the
+    // read ribbon the story page renders, then bumps the ribbon after it.
+    //
+    // A halted chain inside it ends the block, not the dispatcher, so the
+    // around's code after `yield` still runs, as Rails' halted chain
+    // returns to it. An after filter outside that block asks `halted`,
+    // since Rails runs none once the chain is halted.
+    let mut halts_inside = false;
+    for (at, outer_afters, f) in arounds.into_iter().rev() {
+        push_afters(&mut stmts, afters.split_off(outer_afters), halts_inside);
+        let inner = stmts.split_off(at);
+        if inner.is_empty() {
+            continue;
         }
+        let marks = !afters.is_empty();
+        halts_inside |= marks && inner.iter().any(is_halt_if_performed);
+        let inner = halts_as_branches(inner, marks);
+        let wrapped = around_call(f, inner.clone());
+        stmts.push(match filter_cond(f, fsel) {
+            Some(cond) => syn(ExprNode::If { cond, then_branch: wrapped, else_branch: inner }),
+            None => wrapped,
+        });
+    }
+    push_afters(&mut stmts, afters, halts_inside);
+    if halts_inside {
+        stmts.insert(0, set_halted(false));
     }
     // Rails writes the CSP header in middleware, after the controller —
     // including an around_action that served a cached page and did not
     // yield. Only a chain that narrowed (or consulted)
     // `content_security_policy` pays for the call; `write_header`
     // no-ops when the request has no policy.
-    if (!publics.is_empty() || !inherited.is_empty()) && (csp_header || chain_mentions_csp(preamble, wraps)) {
+    if dispatches && (csp_header || chain_mentions_csp(chain)) {
         stmts.push(csp_header_stmt());
     }
 
@@ -1744,8 +1644,9 @@ fn around_call(f: &Filter, body: Expr) -> Expr {
 /// `stmts` as one body with each [`halt_if_performed`] turned into
 /// `if performed? then (nothing) else <the statements after it>`: a
 /// halted chain skips the rest of a block without a `return`, which
-/// would leave the dispatcher from inside it.
-fn halts_as_branches(stmts: Vec<Expr>) -> Expr {
+/// would leave the dispatcher from inside it. With `marks` it says so in
+/// [`HALTED`], for the after filters outside the block.
+fn halts_as_branches(stmts: Vec<Expr>, marks: bool) -> Expr {
     let mut out: Vec<Expr> = Vec::new();
     let mut rest = stmts.into_iter();
     while let Some(stmt) = rest.next() {
@@ -1753,8 +1654,8 @@ fn halts_as_branches(stmts: Vec<Expr>) -> Expr {
             let ExprNode::If { cond, .. } = *stmt.node else { unreachable!() };
             out.push(syn(ExprNode::If {
                 cond,
-                then_branch: empty_seq(),
-                else_branch: halts_as_branches(rest.collect()),
+                then_branch: if marks { set_halted(true) } else { empty_seq() },
+                else_branch: halts_as_branches(rest.collect(), marks),
             }));
             break;
         }
@@ -1763,6 +1664,33 @@ fn halts_as_branches(stmts: Vec<Expr>) -> Expr {
     match out.len() {
         1 => out.pop().unwrap(),
         _ => syn(ExprNode::Seq { exprs: out }),
+    }
+}
+
+/// The dispatcher's local that a chain halted inside an around's block
+/// sets.
+const HALTED: &str = "__halted";
+
+fn set_halted(value: bool) -> Expr {
+    syn(ExprNode::Assign {
+        target: LValue::Var { id: VarId(0), name: Symbol::from(HALTED) },
+        value: syn(ExprNode::Lit { value: Literal::Bool { value } }),
+    })
+}
+
+/// `afters`, given in the order they were registered, in the order Rails
+/// runs them: the last one first (`callbacks.rb`: "then runs the after
+/// callbacks in reverse order").
+fn push_afters(stmts: &mut Vec<Expr>, afters: Vec<Expr>, unless_halted: bool) {
+    let afters = afters.into_iter().rev();
+    if unless_halted && afters.len() > 0 {
+        stmts.push(syn(ExprNode::If {
+            cond: var_ref(HALTED),
+            then_branch: empty_seq(),
+            else_branch: syn(ExprNode::Seq { exprs: afters.collect() }),
+        }));
+    } else {
+        stmts.extend(afters);
     }
 }
 
@@ -2044,38 +1972,24 @@ fn case_dispatch(
 // effects/ty so the rest of the pipeline doesn't choke on them.
 // ---------------------------------------------------------------------------
 
-fn chain_mentions_csp(preamble: &[PreambleStmt], wraps: &WrapFilters) -> bool {
-    fn stmt_mentions_csp(stmt: &PreambleStmt) -> bool {
-        match stmt {
-            PreambleStmt::Block { body, if_cond_expr, unless_cond_expr, .. } => {
-                expr_calls(body, "content_security_policy")
-                    || if_cond_expr.as_ref().is_some_and(|e| expr_calls(e, "content_security_policy"))
-                    || unless_cond_expr
-                        .as_ref()
-                        .is_some_and(|e| expr_calls(e, "content_security_policy"))
-            }
-            PreambleStmt::Call { filter, .. } => {
-                filter.if_cond_expr.as_ref().is_some_and(|e| expr_calls(e, "content_security_policy"))
-                    || filter
-                        .unless_cond_expr
-                        .as_ref()
-                        .is_some_and(|e| expr_calls(e, "content_security_policy"))
-            }
-            PreambleStmt::PrependedAfter(inner) => stmt_mentions_csp(inner),
-            PreambleStmt::Lead { body } => expr_calls(body, "content_security_policy"),
+fn chain_mentions_csp(chain: &[PreambleStmt]) -> bool {
+    chain.iter().any(|stmt| match stmt {
+        PreambleStmt::Block { body, if_cond_expr, unless_cond_expr, .. } => {
+            expr_calls(body, "content_security_policy")
+                || if_cond_expr.as_ref().is_some_and(|e| expr_calls(e, "content_security_policy"))
+                || unless_cond_expr
+                    .as_ref()
+                    .is_some_and(|e| expr_calls(e, "content_security_policy"))
         }
-    }
-    preamble.iter().any(stmt_mentions_csp)
-        || wraps.entries.iter().any(|entry| match entry {
-            WrapEntry::After(stmt) => stmt_mentions_csp(stmt),
-            WrapEntry::Around(filter) => {
-                filter.if_cond_expr.as_ref().is_some_and(|e| expr_calls(e, "content_security_policy"))
-                    || filter
-                        .unless_cond_expr
-                        .as_ref()
-                        .is_some_and(|e| expr_calls(e, "content_security_policy"))
-            }
-        })
+        PreambleStmt::Call { filter, .. } => {
+            filter.if_cond_expr.as_ref().is_some_and(|e| expr_calls(e, "content_security_policy"))
+                || filter
+                    .unless_cond_expr
+                    .as_ref()
+                    .is_some_and(|e| expr_calls(e, "content_security_policy"))
+        }
+        PreambleStmt::Lead { body } => expr_calls(body, "content_security_policy"),
+    })
 }
 
 pub(super) fn expr_calls(expr: &Expr, name: &str) -> bool {

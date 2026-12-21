@@ -30,12 +30,12 @@ module Turbo
 
       def refresh(request_id: nil, **attrs)
         attr_str = +""
-        attr_str << " request-id=\"#{ActionView::ViewHelpers.escape_attr_value(request_id.to_s)}\"" unless request_id.nil?
+        attr_str << " request-id=\"#{ActionView::ViewHelpers.attr_escape(request_id.to_s)}\"" unless request_id.nil?
         attrs.each do |k, v|
           next if v.nil?
           name = ActionView::ViewHelpers.attribute_name(k)
           next if name.empty?
-          attr_str << " #{name}=\"#{ActionView::ViewHelpers.escape_attr_value(v.to_s)}\""
+          attr_str << " #{name}=\"#{ActionView::ViewHelpers.attr_escape(v.to_s)}\""
         end
         SafeString.new("<turbo-stream action=\"refresh\"#{attr_str}></turbo-stream>")
       end
@@ -70,9 +70,9 @@ module Turbo
 
       def build_tag(action_name, target: nil, targets: nil, content: nil)
         attr = if targets
-          "targets=\"#{ActionView::ViewHelpers.escape_attr_value(targets)}\""
+          "targets=\"#{ActionView::ViewHelpers.attr_escape(targets)}\""
         else
-          "target=\"#{ActionView::ViewHelpers.escape_attr_value(target.to_s)}\""
+          "target=\"#{ActionView::ViewHelpers.attr_escape(target.to_s)}\""
         end
         if content.nil?
           SafeString.new("<turbo-stream action=\"#{action_name}\" #{attr}></turbo-stream>")
