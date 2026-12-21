@@ -287,6 +287,10 @@ module ActiveRecord
   # allocation when no listener is subscribed to `"instantiation.active_record"`.
   module HydrateAllInstrumentation
     def _hydrate_all(sql)
+      listening = defined?(ActiveSupport::Notifications) &&
+                  ActiveSupport::Notifications.respond_to?(:listening?) &&
+                  ActiveSupport::Notifications.listening?("instantiation.active_record")
+      start = listening ? ActiveSupport::Notifications.monotonic_now : nil
       prev = Thread.current[:__rh_instantiation_batched]
       Thread.current[:__rh_instantiation_batched] = true
       begin
@@ -294,14 +298,12 @@ module ActiveRecord
       ensure
         Thread.current[:__rh_instantiation_batched] = prev
       end
-      if results.is_a?(Array) && !results.empty? &&
-         defined?(ActiveSupport::Notifications) &&
-         ActiveSupport::Notifications.respond_to?(:listening?) &&
-         ActiveSupport::Notifications.listening?("instantiation.active_record")
-        ActiveSupport::Notifications.instrument(
+      if listening && results.is_a?(Array) && !results.empty?
+        ActiveSupport::Notifications.publish(
           "instantiation.active_record",
-          record_count: results.length,
-          class_name: name
+          start,
+          ActiveSupport::Notifications.monotonic_now,
+          { record_count: results.length, class_name: name }
         )
       end
       results
@@ -310,15 +312,18 @@ module ActiveRecord
 
   module FromStmtInstrumentation
     def from_stmt(stmt)
+      listening = !Thread.current[:__rh_instantiation_batched] &&
+                  defined?(ActiveSupport::Notifications) &&
+                  ActiveSupport::Notifications.respond_to?(:listening?) &&
+                  ActiveSupport::Notifications.listening?("instantiation.active_record")
+      start = listening ? ActiveSupport::Notifications.monotonic_now : nil
       rec = super
-      if !rec.nil? && !Thread.current[:__rh_instantiation_batched] &&
-         defined?(ActiveSupport::Notifications) &&
-         ActiveSupport::Notifications.respond_to?(:listening?) &&
-         ActiveSupport::Notifications.listening?("instantiation.active_record")
-        ActiveSupport::Notifications.instrument(
+      if listening && !rec.nil?
+        ActiveSupport::Notifications.publish(
           "instantiation.active_record",
-          record_count: 1,
-          class_name: name
+          start,
+          ActiveSupport::Notifications.monotonic_now,
+          { record_count: 1, class_name: name }
         )
       end
       rec

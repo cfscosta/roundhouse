@@ -25,6 +25,8 @@
 #[path = "support/emit_and_run.rs"]
 #[allow(dead_code)]
 mod emit_and_run;
+#[path = "support/prerequisite.rs"]
+mod prerequisite;
 
 const WAVE21A_CONTROLLER: &str = r##"class Wave21aController < ApplicationController
   def show
@@ -156,18 +158,20 @@ fn cruby_wave21a_matches_native_rails_oracle() {
         .arg("-r")
         .arg(&oracle_lib)
         .arg("-e")
-        .arg(r#"puts(RailsOracle.available?("activerecord") && RailsOracle.available?("globalid"))"#)
+        .arg(r#"puts(RailsOracle.available?("activerecord", "activesupport", globalid: ">= 1.0"))"#)
         .output()
         .expect("spawn ruby oracle check");
     if String::from_utf8_lossy(&avail.stdout).trim() != "true" {
+        prerequisite::missing("Rails oracle with activerecord, activesupport, and globalid");
         return;
     }
     let script = r##"
-RailsOracle.activate("activerecord", "activesupport", "globalid")
+RailsOracle.activate("activerecord", "activesupport", globalid: ">= 1.0")
 require "active_record"
 require "global_id"
 
 ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:")
+ActiveRecord::Migration.verbose = false
 ActiveRecord::Schema.define do
   create_table :articles do |t|
     t.string :title
