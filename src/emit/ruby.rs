@@ -1904,25 +1904,17 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             // that class resolves lexically to the class's own constant
             // first, on both runtimes, and a name the file shares with
             // the runtime is no longer a collision.
-            if !lowered.constants.is_empty() {
-                let mut consts_block = String::new();
-                for (name, value) in &lowered.constants {
-                    let value_s = expr::with_emitted_file(&test_rb_path, || {
-                        super::ruby::expr::emit_expr(value)
-                    });
-                    writeln!(consts_block, "  {} = {}", name.as_str(), value_s).unwrap();
-                }
-                consts_block.push('\n');
-                emitted.content = splice_after_class_header(&emitted.content, &consts_block);
-            }
+            let tm_opt = app.test_modules.iter().find(|tm| tm.name == lc.name);
+            let mut nested_block = String::new();
+            let mut nested_names: crate::det::HashSet<String> = crate::det::HashSet::default();
             // Inner classes (declared inside the test class body in
             // Ruby — `class Validatable; include …; end` inside
             // ValidationsTest) hoist to file scope above the test
-            // class body so test methods that reference them by bare
-            // name resolve. CRuby would also accept the original
-            // nested form, but the IR has already flattened them via
-            // `lower_test_modules_with_inner`; emitting at file scope
-            // mirrors the TS pattern and keeps both targets aligned.
+            // class body on strict targets. On CRuby, body-declared
+            // non-module classes stay nested inside the test class body
+            // so lexical constant lookup (`Reply` inside `FakeSlack`)
+            // and qualified class names (`TokenCacheTest::CodedError`)
+            // match Ruby.
             if !lowered.inner_classes.is_empty() {
                 let mut companion_block = String::new();
                 for inner in &lowered.inner_classes {
@@ -1934,8 +1926,30 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                         inner_rb_path.clone(),
                         &fixture_siblings,
                     );
-                    companion_block.push_str(&strip_require_headers(&inner_emitted.content));
-                    companion_block.push('\n');
+                    let stripped = strip_require_headers(&inner_emitted.content);
+                    let keep_nested = cruby
+                        && !inner.is_module
+                        && !inner.name.0.as_str().contains("::")
+                        && tm_opt.is_some_and(|tm| {
+                            tm.body_classes.contains(&inner.name)
+                                && !tm.prepends.iter().any(|(_, m, _)| m == &inner.name)
+                        });
+                    if keep_nested {
+                        nested_names.insert(inner.name.0.as_str().to_string());
+                        for line in stripped.lines() {
+                            if line.is_empty() {
+                                nested_block.push('\n');
+                            } else {
+                                nested_block.push_str("  ");
+                                nested_block.push_str(line);
+                                nested_block.push('\n');
+                            }
+                        }
+                        nested_block.push('\n');
+                    } else {
+                        companion_block.push_str(&stripped);
+                        companion_block.push('\n');
+                    }
                     // RBS sidecar for the inner class. Its `.rb` body is
                     // spliced into the test file above (no standalone
                     // `.rb`), but RBS matches classes by name globally,
@@ -1949,7 +1963,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 // `Bid.prepend(BidHooks)` from the test class body, after
                 // the modules it names: the model keeps them for the run,
                 // as it does when Rails loads the class body.
-                if let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name) {
+                if let Some(tm) = tm_opt {
                     for (model, module, _) in &tm.prepends {
                         writeln!(companion_block, "{}.prepend({})", model.0.as_str(), module.0.as_str()).unwrap();
                     }
@@ -1957,10 +1971,48 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                         companion_block.push('\n');
                     }
                 }
-                // Splice companions ahead of the main class body but
-                // after the file-level `require_relative` headers
+                // Splice top-level companions ahead of the main class body
+                // but after the file-level `require_relative` headers
                 // produced by `emit_library_class_decl_with_synthesized`.
-                emitted.content = splice_after_requires(&emitted.content, &companion_block);
+                if !companion_block.is_empty() {
+                    emitted.content = splice_after_requires(&emitted.content, &companion_block);
+                }
+            }
+            // Class-body constant assignments (`TABLE = [...]`) go back
+            // INSIDE the class, at the top of its body — the source's
+            // own scope. When CRuby also nests body classes inside the
+            // class, keep constants ahead of nested classes unless a
+            // constant value references one of the nested classes.
+            let mut consts_block = String::new();
+            let mut consts_ref_nested = false;
+            if !lowered.constants.is_empty() {
+                for (name, value) in &lowered.constants {
+                    let value_s = expr::with_emitted_file(&test_rb_path, || {
+                        super::ruby::expr::emit_expr(value)
+                    });
+                    if !nested_names.is_empty()
+                        && nested_names.iter().any(|n| value_s.contains(n.as_str()))
+                    {
+                        consts_ref_nested = true;
+                    }
+                    writeln!(consts_block, "  {} = {}", name.as_str(), value_s).unwrap();
+                }
+                consts_block.push('\n');
+            }
+            if consts_ref_nested {
+                if !consts_block.is_empty() {
+                    emitted.content = splice_after_class_header(&emitted.content, &consts_block);
+                }
+                if !nested_block.is_empty() {
+                    emitted.content = splice_after_class_header(&emitted.content, &nested_block);
+                }
+            } else {
+                if !nested_block.is_empty() {
+                    emitted.content = splice_after_class_header(&emitted.content, &nested_block);
+                }
+                if !consts_block.is_empty() {
+                    emitted.content = splice_after_class_header(&emitted.content, &consts_block);
+                }
             }
             // Test files need the bootstrap (minitest/autorun + runtime
             // requires + adapter setup) before any model require resolves;
@@ -1990,13 +2042,26 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 writeln!(preamble, "require_relative \"../fixtures/{stem}\"").unwrap();
             }
             if cruby
-                && let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name)
-                && !tm.file_requires.is_empty()
+                && let Some(tm) = tm_opt
             {
-                let depth = emitted.path.parent().map(|p| p.components().count()).unwrap_or(0);
-                let prefix = "../".repeat(depth);
-                for req in &tm.file_requires {
-                    writeln!(preamble, "require_relative \"{prefix}{req}\"").unwrap();
+                if !tm.file_requires.is_empty() {
+                    let depth = emitted.path.parent().map(|p| p.components().count()).unwrap_or(0);
+                    let prefix = "../".repeat(depth);
+                    for req in &tm.file_requires {
+                        writeln!(preamble, "require_relative \"{prefix}{req}\"").unwrap();
+                    }
+                }
+                for req in &tm.gem_requires {
+                    let root_name = req.split('/').next().unwrap_or(req.as_str());
+                    let allowed = root_name == "puma"
+                        || app
+                            .gem_lock
+                            .as_ref()
+                            .is_some_and(|lock| lock.has(root_name));
+                    let req_line = format!("require \"{req}\"");
+                    if allowed && !emitted.content.contains(&req_line) && !preamble.contains(&req_line) {
+                        writeln!(preamble, "{req_line}").unwrap();
+                    }
                 }
             }
             emitted.content = format!("{preamble}{}", emitted.content);
@@ -2144,6 +2209,7 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -
             writeln!(s, "    if self.class.use_transactional_tests").unwrap();
             writeln!(s, "      ActiveRecord::Base.transaction(joinable: false) do").unwrap();
             writeln!(s, "        {tm}").unwrap();
+            writeln!(s, "        raise ActiveRecord::Rollback").unwrap();
             writeln!(s, "      end").unwrap();
             writeln!(s, "    else").unwrap();
             writeln!(s, "      {tm}").unwrap();
