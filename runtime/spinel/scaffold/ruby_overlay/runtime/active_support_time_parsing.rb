@@ -217,6 +217,13 @@ module ActiveSupport
   end
 
   # Not `Time.parse`: ActiveSupport's `TimeZone#parse` answers nil for no date and lands an offset in the app's zone.
+  # ActiveSupport's `String#in_time_zone`, `Time.zone.parse(self)`: a nil
+  # receiver has no such method, as in Rails.
+  def self.string_in_time_zone(str)
+    raise NoMethodError, "undefined method 'in_time_zone' for nil" if str.nil?
+    zone_parse(str)
+  end
+
   def self.zone_parse(str)
     parts = Date._parse(str, false)
     return nil if parts.empty?
@@ -273,9 +280,12 @@ end
 # (e.g. Data/Struct fields or plucked timestamps passed into helpers).
 class Time
   unless method_defined?(:in_time_zone)
-    def in_time_zone(zone = nil)
-      zone_name = if zone.nil?
-        ActiveSupport.zone_name(ActiveSupport.zone)
+    def in_time_zone(zone = :__rh_current_zone)
+      # Rails' explicit nil keeps the Time as it is; only an omitted zone is the current one. Not `ActiveSupport.zone`,
+      # which the runtime does not define: a nil zone name is `ActiveSupport.in_time_zone`'s own current zone.
+      return self if zone.nil?
+      zone_name = if zone == :__rh_current_zone
+        nil
       elsif zone.respond_to?(:name)
         zone.name
       else

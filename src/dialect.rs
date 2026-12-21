@@ -1441,6 +1441,9 @@ pub struct RepresentableField {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "template", rename_all = "snake_case")]
 pub enum LibraryClassOrigin {
+    /// The `has_one` builders of a model (ruby family), in the module the model includes first, as Rails'
+    /// GeneratedAssociationMethods: the model's own methods and its concerns override them and reach them by `super`.
+    GeneratedAssociationMethods,
     /// Methods lifted from a constant-assigned `Data.define` block. The call span
     /// links this class to its owner's constant so emission restores the block
     /// without changing its declaration order or lexical scope.
@@ -2674,6 +2677,12 @@ pub struct TestModule {
     /// the app ingest leaves it out with a warning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unharnessed: Option<ClassId>,
+    /// Top-level `require Rails.root.join("db/migrate/...")` /
+    /// `require_relative ".../db/migrate/..."` targets (root-relative
+    /// paths without `.rb`) loaded by this test file. Emitted on CRuby
+    /// where raw `db/migrate/*.rb` files are carried beside the tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_requires: Vec<String>,
 }
 
 impl TestModule {

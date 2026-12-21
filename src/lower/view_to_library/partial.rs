@@ -193,7 +193,7 @@ pub(super) fn emit_render_partial(rp: &RenderPartial<'_>, ctx: &ViewCtx) -> Opti
                 };
                 let object_first = o.span.start < entries[0].0.span.start;
                 let early = object_first.then(|| bind_object(&mut binds));
-                let bound = bind_local_values(entries, entries[0].1.span, &mut binds);
+                let bound = bind_local_values(entries, entries[0].1.span, ctx, &mut binds);
                 let object = early.unwrap_or_else(|| bind_object(&mut binds));
                 binds.push(accumulator_append_call(named_partial_object_call(partial, *arg, Some(&bound), Some(&object), ctx)?, ctx));
                 return Some(seq(binds));
@@ -466,7 +466,7 @@ fn bind_effectful_locals(
                 .filter(|n| n.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()))
                 .unwrap_or_else(|| i.to_string());
             let name = Symbol::from(format!("__local_{}_{key}", site.start));
-            binds.push(bind_temp(&name, v.clone()));
+            binds.push(bind_temp(&name, super::walker::rewrite_helpers_in_expr(v, ctx)));
             (k.clone(), Expr { span: v.span, ..var_ref(name) })
         })
         .collect()
@@ -474,7 +474,7 @@ fn bind_effectful_locals(
 
 /// Every `locals:` value but a literal, bound to a temp in order (see
 /// `bind_effectful_locals`, which binds only the ones that run code).
-fn bind_local_values(entries: &[(Expr, Expr)], site: Span, binds: &mut Vec<Expr>) -> Vec<(Expr, Expr)> {
+fn bind_local_values(entries: &[(Expr, Expr)], site: Span, ctx: &ViewCtx, binds: &mut Vec<Expr>) -> Vec<(Expr, Expr)> {
     entries
         .iter()
         .enumerate()
@@ -486,7 +486,7 @@ fn bind_local_values(entries: &[(Expr, Expr)], site: Span, binds: &mut Vec<Expr>
                 .filter(|n| n.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()))
                 .unwrap_or_else(|| i.to_string());
             let name = Symbol::from(format!("__local_{}_{key}", site.start));
-            binds.push(bind_temp(&name, v.clone()));
+            binds.push(bind_temp(&name, super::walker::rewrite_helpers_in_expr(v, ctx)));
             (k.clone(), Expr { span: v.span, ..var_ref(name) })
         })
         .collect()
@@ -609,19 +609,13 @@ fn partial_extra_args(ctx: &ViewCtx, module: &str, method: &str) -> Vec<Expr> {
     // gets one fewer arg here → arity mismatch. The dir-singular exclusion
     // applies only to convention-inferred (non-strict) partials.
     let strict = ctx.strict_locals.get(&key);
-    let declared: crate::det::HashSet<&str> = strict
-        .map(|ps| ps.iter().map(|p| p.name.as_str()).collect())
-        .unwrap_or_default();
     let is_strict = strict.is_some();
     ctx.partial_ivars
         .get(&key)
         .map(|ivars| {
             ivars
                 .iter()
-                .filter(|n| {
-                    (is_strict || !record_is_ivar || n.as_str() != record_name)
-                        && !declared.contains(n.as_str())
-                })
+                .filter(|n| is_strict || !record_is_ivar || n.as_str() != record_name)
                 // Caller bodies are post-ivar-rewrite: an ivar lives
                 // there as the CALLER's local for it (`@for` → `for_`,
                 // see `ivar_local_names`). The partial binds it by
@@ -1205,19 +1199,13 @@ fn partial_extra_named_args(
     let key = (module.to_string(), method.to_string());
     let record_is_ivar = ctx.ivar_records.contains(&key);
     let strict = ctx.strict_locals.get(&key);
-    let declared: crate::det::HashSet<&str> = strict
-        .map(|ps| ps.iter().map(|p| p.name.as_str()).collect())
-        .unwrap_or_default();
     let is_strict = strict.is_some();
     ctx.partial_ivars
         .get(&key)
         .map(|ivars| {
             ivars
                 .iter()
-                .filter(|n| {
-                    (is_strict || !record_is_ivar || n.as_str() != record_name)
-                        && !declared.contains(n.as_str())
-                })
+                .filter(|n| is_strict || !record_is_ivar || n.as_str() != record_name)
                 .map(|n| {
                     let safe = ctx.ivar_local(n.as_str());
                     (safe.clone(), var_ref(Symbol::from(safe)))
@@ -1416,7 +1404,7 @@ fn named_partial_call_bound(
                         ExprNode::Lit { value: Literal::Sym { value } }
                             if value.as_str() == name =>
                         {
-                            Some(v.clone())
+                            Some(super::walker::rewrite_helpers_in_expr(v, ctx))
                         }
                         _ => None,
                     })
@@ -1697,7 +1685,9 @@ fn locals_extra_args(
     if let Some(decl) = ctx.strict_locals.get(&(module_camel.to_string(), method_sym.to_string())) {
         let lookup = |name: &str| {
             entries.iter().find_map(|(k, v)| match &*k.node {
-                ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name => Some(v.clone()),
+                ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name => {
+                    Some(super::walker::rewrite_helpers_in_expr(v, ctx))
+                }
                 _ => None,
             })
         };
@@ -1727,7 +1717,7 @@ fn locals_extra_args(
                 .iter()
                 .find_map(|(k, v)| match &*k.node {
                     ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key => {
-                        Some(v.clone())
+                        Some(super::walker::rewrite_helpers_in_expr(v, ctx))
                     }
                     _ => None,
                 })
