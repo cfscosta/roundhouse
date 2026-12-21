@@ -187,32 +187,30 @@ pub fn app_broadcasts_live(app: &crate::app::App) -> bool {
 /// were logged and reached no browser.
 fn is_live_broadcast_call(expr: &Expr) -> bool {
     if let ExprNode::Send { recv, method, .. } = &*expr.node {
-        if recv.is_none() || matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::SelfRef)) {
-            if matches!(
-                method.as_str(),
-                "broadcast_replace_to"
-                    | "broadcast_replace_later_to"
-                    | "broadcast_update_to"
-                    | "broadcast_update_later_to"
-                    | "broadcast_append_to"
-                    | "broadcast_append_later_to"
-                    | "broadcast_prepend_to"
-                    | "broadcast_prepend_later_to"
-                    | "broadcast_remove_to"
-                    | "broadcast_before_to"
-                    | "broadcast_after_to"
-                    | "broadcast_action_to"
-                    | "broadcast_action_later_to"
-                    | "broadcast_render_to"
-                    | "broadcast_render_later_to"
-                    | "broadcast_replace"
-                    | "broadcast_replace_later"
-                    | "broadcast_update"
-                    | "broadcast_update_later"
-                    | "broadcast_remove"
-            ) {
-                return true;
-            }
+        if matches!(
+            method.as_str(),
+            "broadcast_replace_to"
+                | "broadcast_replace_later_to"
+                | "broadcast_update_to"
+                | "broadcast_update_later_to"
+                | "broadcast_append_to"
+                | "broadcast_append_later_to"
+                | "broadcast_prepend_to"
+                | "broadcast_prepend_later_to"
+                | "broadcast_remove_to"
+                | "broadcast_before_to"
+                | "broadcast_after_to"
+                | "broadcast_action_to"
+                | "broadcast_action_later_to"
+                | "broadcast_render_to"
+                | "broadcast_render_later_to"
+                | "broadcast_replace"
+                | "broadcast_replace_later"
+                | "broadcast_update"
+                | "broadcast_update_later"
+                | "broadcast_remove"
+        ) {
+            return true;
         }
         if let Some(recv) = recv {
             let names_streams_channel = matches!(

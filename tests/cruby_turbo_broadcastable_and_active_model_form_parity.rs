@@ -22,6 +22,10 @@ end
             "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
         )
         .write(
+            "app/views/accounts/_signal.html.erb",
+            r#"<span class="signal"><%= account.name %></span>"#,
+        )
+        .write(
             "app/models/account.rb",
             r#"class Account < ApplicationRecord
   def notify_heartbeat!
@@ -29,6 +33,7 @@ end
     broadcast_replace_to self, :install, target: "install_#{id}", html: "<span>ok</span>"
     broadcast_update_later_to [ self, :heartbeat ], target: "count_#{id}", content: "1"
     broadcast_remove_to [ self, :heartbeat ], target: "old_#{id}"
+    broadcast_render_to [ self, :heartbeat ], html: "<turbo-stream action=\"replace\" target=\"raw_#{id}\"><template>hi</template></turbo-stream>"
   end
 end
 "#,
@@ -73,12 +78,21 @@ Broadcasts.reset_log! if defined?(Broadcasts)
 acct.notify_heartbeat!
 
 entries = Broadcasts.log
-raise "expected 4 broadcasts, got #{entries.inspect}" unless entries.length == 4
-raise "unexpected actions: #{entries.map { |e| e[:action] }.inspect}" unless entries.map { |e| e[:action] } == [ :replace, :replace, :update, :remove ]
+raise "expected 5 broadcasts, got #{entries.inspect}" unless entries.length == 5
+raise "unexpected actions: #{entries.map { |e| e[:action] }.inspect}" unless entries.map { |e| e[:action] } == [ :replace, :replace, :update, :remove, :message ]
 raise "target 0 mismatch" unless entries[0][:target] == "signal_#{acct.id}"
+raise "partial html 0 mismatch: #{entries[0][:html].inspect}" unless entries[0][:html].include?('<span class="signal">Worker 1</span>')
 raise "html 1 mismatch" unless entries[1][:html] == "<span>ok</span>"
 raise "html 2 mismatch" unless entries[2][:html] == "1"
 raise "target 3 mismatch" unless entries[3][:target] == "old_#{acct.id}"
+raise "render raw payload mismatch: #{entries[4].inspect}" unless entries[4][:payload] == "<turbo-stream action=\"replace\" target=\"raw_#{acct.id}\"><template>hi</template></turbo-stream>"
+
+begin
+  acct.broadcast_replace_to([ acct, :heartbeat ], target: "missing", partial: "accounts/nonexistent")
+  raise "expected missing partial broadcast to raise"
+rescue NotImplementedError
+  # expected: never silently broadcast empty body when partial is missing
+end
 
 form = SampleForm.new("Initial")
 form.apply_params({ "interval_minutes" => "15", "enabled" => "1", "tag_list" => [ "a", "b" ] })
@@ -96,6 +110,8 @@ dyn_sym = :interval_minutes
 dyn_str = "interval_minutes"
 raise "errors.where(sym) failed" unless form.errors.where(dyn_sym).map(&:message) == [ "must be positive" ]
 raise "errors.where(str) failed" unless form.errors.where(dyn_str).map(&:message) == [ "must be positive" ]
+raise "errors.where(sym, str) should not match symbolic :blank" unless form.errors.where(:title, "can't be blank").empty?
+raise "errors.of_kind?(sym, str) should match message" unless form.errors.of_kind?(:title, "can't be blank")
 raise "errors.of_kind? failed" unless form.errors.of_kind?(:title, :blank)
 raise "errors.include? failed" unless form.errors.include?(:interval_minutes)
 raise "errors.messages_for failed" unless form.errors.messages_for(:interval_minutes) == [ "must be positive" ]

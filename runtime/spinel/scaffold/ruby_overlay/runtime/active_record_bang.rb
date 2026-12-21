@@ -115,17 +115,18 @@ module ActiveRecord
         args.size == 1 && (key.is_a?(Symbol) || key.is_a?(String)) ? @record.error_messages_for(key.to_s) : super
       end
 
+      def clear
+        super
+        @record.error_details.clear
+        self
+      end
+
       def messages
         ActiveSupport.errors_messages(@record.error_details)
       end
 
       def full_messages
         to_a
-      end
-
-      def clear
-        @record.error_details.clear
-        super
       end
 
       def objects
@@ -141,20 +142,28 @@ module ActiveRecord
           @record.error_details.select { |e| e.attribute == attr && e.symbolic && e.kind == kind }
         else
           kind = type.to_s
-          @record.error_details.select { |e| e.attribute == attr && (e.message == kind || (!e.symbolic && e.kind == kind)) }
+          @record.error_details.select { |e| e.attribute == attr && !e.symbolic && e.kind == kind }
         end
       end
 
       def of_kind?(attribute, type = :invalid)
-        where(attribute, type).any?
+        if type.is_a?(Symbol)
+          where(attribute, type).any?
+        else
+          @record.error_messages_for(attribute.to_s).include?(type.to_s)
+        end
       end
 
       def added?(attribute, type = :invalid, **options)
-        matches = where(attribute, type, **options)
-        if options.empty? && type.is_a?(Symbol)
-          matches.any? { |e| !e.respond_to?(:optionless) || e.optionless }
+        if type.is_a?(Symbol)
+          matches = where(attribute, type, **options)
+          if options.empty?
+            matches.any? { |e| !e.respond_to?(:optionless) || e.optionless }
+          else
+            matches.any?
+          end
         else
-          matches.any?
+          @record.error_messages_for(attribute.to_s).include?(type.to_s)
         end
       end
 
@@ -211,7 +220,8 @@ module ActiveRecord
         return self if equal?(other)
         if other.respond_to?(:objects)
           other.objects.dup.each do |e|
-            add(e.attribute, _detail_type(e), message: e.message)
+            optless = e.respond_to?(:optionless) ? e.optionless : true
+            _append_error_detail(e.attribute, _detail_type(e), e.message, optless)
           end
         elsif other.respond_to?(:each)
           other.each { |m| add(:base, m.to_s) }
@@ -222,7 +232,8 @@ module ActiveRecord
       def import(error, override_options = {})
         attr = (override_options[:attribute] || error.attribute).to_s
         type = override_options.key?(:type) ? override_options[:type] : _detail_type(error)
-        add(attr, type, message: error.message)
+        optless = error.respond_to?(:optionless) ? error.optionless : true
+        _append_error_detail(attr, type, error.message, optless)
       end
 
       # Runtime fallback for `errors.add(attribute, type = :invalid, **options)`
@@ -255,6 +266,16 @@ module ActiveRecord
         else
           kind
         end
+        optionless = options.all? { |k, _| k == :message || k == :strict }
+        _append_error_detail(attr, type, msg, optionless)
+      end
+
+      private
+
+      def _append_error_detail(attribute, type, msg, optionless)
+        attr = attribute.to_s
+        symbolic = type.is_a?(Symbol)
+        kind = type.to_s
         full = if attr == "base"
           msg
         else
@@ -262,13 +283,10 @@ module ActiveRecord
           "#{human} #{msg}"
         end
         self << full
-        optionless = options.all? { |k, _| k == :message || k == :strict }
         detail = ActiveRecord::ErrorDetail.new(attr, kind, msg, full, symbolic, optionless)
         @record.error_details << detail
         detail
       end
-
-      private
 
       def _detail_type(detail)
         if detail.respond_to?(:type)
@@ -458,6 +476,17 @@ module ActiveRecord
 
     def broadcast_remove(**rendering)
       broadcast_remove_to(self, **_default_broadcast_target_options(rendering))
+    end
+
+    # Rails' `attribute_in_database`: parse temporal columns' stored timestamp
+    # strings into zoned `Time` objects, matching `#slice` and column readers.
+    def attribute_in_database(name)
+      val = attribute_was(name.to_s)
+      if val.is_a?(String) && self.class.schema_time_columns.include?(name.to_sym)
+        ActiveSupport.present_db(ActiveSupport.parse_db_time(val))
+      else
+        val
+      end
     end
   end
 end

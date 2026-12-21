@@ -81,10 +81,10 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
             ));
             continue;
         }
-        let writers = attribute_writers(&lc.methods);
+        let (writers, custom_setters) = attribute_writers(&lc.methods);
         let owner = lc.name.clone();
         if !defines(lc, "initialize") {
-            lc.methods.push(attributes_initialize(&owner, Span::synthetic(), &writers, &[], &[]));
+            lc.methods.push(attributes_initialize(&owner, Span::synthetic(), &writers, &custom_setters, &[]));
         }
         if !defines(lc, "assign_attributes") {
             lc.methods.push(attributes_assign_attributes(&owner, Span::synthetic(), &writers));
@@ -109,7 +109,7 @@ fn decline_reason(lc: &LibraryClass) -> Option<&'static str> {
     if defines(lc, "validate") || declares_validates(lc) {
         return Some("class declares validations, which this pass does not lower");
     }
-    if attribute_writers(&lc.methods).is_empty() {
+    if attribute_writers(&lc.methods).0.is_empty() {
         return Some("class declares no attribute writers to assign through");
     }
     None
@@ -132,44 +132,49 @@ fn declares_validates(lc: &LibraryClass) -> bool {
 }
 
 /// The public attribute writers (`attr_writer` / `attr_accessor` or public
-/// 1-arg `def foo=` setters), in declaration order, excluding any writer
-/// overridden with non-public visibility.
-fn attribute_writers(methods: &[MethodDef]) -> Vec<Symbol> {
-    let mut non_public: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+/// 1-arg `def foo=` setters), in declaration order, using the effective (final)
+/// visibility of each writer. Returns `(all_public_writers, custom_setters)`
+/// so `initialize` routes hand-written setters through their setter method.
+fn attribute_writers(methods: &[MethodDef]) -> (Vec<Symbol>, Vec<Symbol>) {
+    let mut effective: crate::det::HashMap<Symbol, (crate::dialect::MethodVisibility, bool)> =
+        crate::det::HashMap::default();
+    let mut order: Vec<Symbol> = Vec::new();
     for m in methods {
-        if m.receiver == MethodReceiver::Instance
-            && m.visibility != crate::dialect::MethodVisibility::Public
-            && let Some(base) = m.name.as_str().strip_suffix('=')
-        {
-            non_public.insert(Symbol::from(base));
-        }
-    }
-    let mut out = Vec::new();
-    for m in methods {
-        if m.receiver != MethodReceiver::Instance
-            || m.visibility != crate::dialect::MethodVisibility::Public
-        {
+        if m.receiver != MethodReceiver::Instance {
             continue;
         }
-        let is_attr_writer = m.kind == AccessorKind::AttributeWriter;
-        let is_custom_setter = m.kind == AccessorKind::Method && m.params.len() == 1;
-        if !is_attr_writer && !is_custom_setter {
-            continue;
-        }
-        let name = m.name.as_str();
-        let Some(base) = name.strip_suffix('=') else { continue };
+        let Some(base) = m.name.as_str().strip_suffix('=') else { continue };
         let mut chars = base.chars();
         if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
             continue;
         }
+        let is_attr_writer = m.kind == AccessorKind::AttributeWriter;
+        let is_custom_setter = m.kind == AccessorKind::Method && m.params.len() == 1;
         let base = Symbol::from(base);
-        if !non_public.contains(&base) && !out.contains(&base) {
-            out.push(base);
+        if is_attr_writer || is_custom_setter {
+            if !effective.contains_key(&base) {
+                order.push(base.clone());
+            }
+            effective.insert(base, (m.visibility, is_custom_setter));
+        } else {
+            effective.insert(base, (crate::dialect::MethodVisibility::Private, false));
         }
     }
-    out
+    let mut out = Vec::new();
+    let mut custom = Vec::new();
+    for base in order {
+        if let Some(&(vis, is_custom)) = effective.get(&base)
+            && vis == crate::dialect::MethodVisibility::Public
+        {
+            out.push(base.clone());
+            if is_custom {
+                custom.push(base);
+            }
+        }
+    }
+    (out, custom)
 }
 
 /// `def initialize(attrs = {}) @href = attrs[:href]; … end` — the

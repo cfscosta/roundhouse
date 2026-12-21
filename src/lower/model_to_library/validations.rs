@@ -487,32 +487,38 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
     // writers (`attr_accessor`, `attr_writer`, `attribute`, and public 1-arg
     // `def foo=`) — never `attr_reader`-only attributes or private setters.
     if !defines_assign_attributes {
-        let mut non_public_writers: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        // Track effective (final) visibility per `foo=` setter: a later public
+        // definition overrides an earlier private one, and vice versa.
+        let mut effective_vis: crate::det::HashMap<Symbol, crate::dialect::MethodVisibility> =
+            crate::det::HashMap::default();
+        for m in methods.iter() {
+            if m.receiver == MethodReceiver::Instance
+                && let Some(stem) = m.name.as_str().strip_suffix('=')
+            {
+                effective_vis.insert(Symbol::from(stem), m.visibility);
+            }
+        }
         for item in &model.body {
             if let crate::dialect::ModelBodyItem::Method { method, .. } = item
                 && method.receiver == MethodReceiver::Instance
-                && method.visibility != crate::dialect::MethodVisibility::Public
                 && let Some(stem) = method.name.as_str().strip_suffix('=')
             {
-                non_public_writers.insert(Symbol::from(stem));
+                effective_vis.insert(Symbol::from(stem), method.visibility);
             }
         }
-        for m in methods.iter() {
-            if m.receiver == MethodReceiver::Instance
-                && m.visibility != crate::dialect::MethodVisibility::Public
-                && let Some(stem) = m.name.as_str().strip_suffix('=')
-            {
-                non_public_writers.insert(Symbol::from(stem));
-            }
-        }
+        let is_public_writer = |sym: &Symbol| -> bool {
+            effective_vis
+                .get(sym)
+                .is_none_or(|vis| *vis == crate::dialect::MethodVisibility::Public)
+        };
         let mut assignable: Vec<Symbol> = Vec::new();
         for name in super::markers::attr_declared(model, false) {
-            if !non_public_writers.contains(&name) && !assignable.contains(&name) {
+            if is_public_writer(&name) && !assignable.contains(&name) {
                 assignable.push(name);
             }
         }
         for name in &attribute_api {
-            if !non_public_writers.contains(name) && !assignable.contains(name) {
+            if is_public_writer(name) && !assignable.contains(name) {
                 assignable.push(name.clone());
             }
         }
@@ -532,7 +538,7 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
                 continue;
             }
             let sym = Symbol::from(stem);
-            if !non_public_writers.contains(&sym) && !assignable.contains(&sym) {
+            if is_public_writer(&sym) && !assignable.contains(&sym) {
                 assignable.push(sym);
             }
         }
