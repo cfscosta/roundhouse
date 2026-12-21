@@ -2010,7 +2010,13 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             for sib_name in &sibling_test_deps[idx] {
                 if let Some(sib_path) = test_paths.get(sib_name.as_str()) {
                     let rel = sib_path.strip_prefix("test").unwrap_or(sib_path).with_extension("");
-                    writeln!(preamble, "require_relative \"../{}\"", rel.display()).unwrap();
+                    writeln!(preamble, "__rh_prev_sib = $__rh_loading_sibling_test").unwrap();
+                    writeln!(preamble, "$__rh_loading_sibling_test = true").unwrap();
+                    writeln!(preamble, "begin").unwrap();
+                    writeln!(preamble, "  require_relative \"../{}\"", rel.display()).unwrap();
+                    writeln!(preamble, "ensure").unwrap();
+                    writeln!(preamble, "  $__rh_loading_sibling_test = __rh_prev_sib").unwrap();
+                    writeln!(preamble, "end").unwrap();
                 }
             }
             for ctl_stem in &controller_deps[idx] {
@@ -2163,6 +2169,7 @@ fn collect_test_extra_requires(
         parent_class: Option<&str>,
         test_paths: &crate::det::HashMap<&str, PathBuf>,
         controller_stems: &crate::det::HashMap<&str, String>,
+        include_siblings: bool,
         sibs: &mut std::collections::BTreeSet<String>,
         ctls: &mut std::collections::BTreeSet<String>,
     ) {
@@ -2177,7 +2184,8 @@ fn collect_test_extra_requires(
                 if let Some(stem) = controller_stems.get(prefix.as_str()) {
                     ctls.insert(stem.clone());
                 }
-                if prefix.as_str() != self_class
+                if include_siblings
+                    && prefix.as_str() != self_class
                     && parent_class != Some(prefix.as_str())
                     && test_paths.contains_key(prefix.as_str())
                 {
@@ -2186,21 +2194,25 @@ fn collect_test_extra_requires(
             }
         }
         expr.node.for_each_child(&mut |c| {
-            walk(c, self_class, parent_class, test_paths, controller_stems, sibs, ctls)
+            walk(c, self_class, parent_class, test_paths, controller_stems, include_siblings, sibs, ctls)
         });
     }
+    // Load-time class constants may reference both controllers and sibling split
+    // test classes (`TEMPLATE = BaseTest::TEMPLATE`). Method bodies only add
+    // controller requires so a method-only cross-reference between two test
+    // classes never introduces a load-time require cycle.
     for (_, value) in &lowered.constants {
-        walk(value, self_class, parent_class, test_paths, controller_stems, sibs, ctls);
+        walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
     }
     for m in &lowered.test_class.methods {
-        walk(&m.body, self_class, parent_class, test_paths, controller_stems, sibs, ctls);
+        walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
     }
     for inner in &lowered.inner_classes {
         for (_, value) in &inner.constants {
-            walk(value, self_class, parent_class, test_paths, controller_stems, sibs, ctls);
+            walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
         }
         for m in &inner.methods {
-            walk(&m.body, self_class, parent_class, test_paths, controller_stems, sibs, ctls);
+            walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
         }
     }
 }
@@ -2252,7 +2264,7 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
         writeln!(s, "end").unwrap();
     }
     if guard_as_main {
-        writeln!(s, "if File.expand_path($PROGRAM_NAME) == File.expand_path(__FILE__)").unwrap();
+        writeln!(s, "unless $__rh_loading_sibling_test").unwrap();
     }
     writeln!(s, "__failed = 0").unwrap();
     writeln!(s, "__skipped = 0").unwrap();
