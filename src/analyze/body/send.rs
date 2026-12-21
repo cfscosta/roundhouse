@@ -5119,7 +5119,8 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         | "underscore" | "dasherize" | "titleize" | "titlecase"
         | "upcase_first" | "downcase_first"
         | "humanize" | "demodulize" | "deconstantize" | "classify"
-        | "foreign_key" | "parameterize" | "truncate" | "truncate_words" | "truncate_bytes"
+        | "foreign_key"
+        | "parameterize" | "truncate" | "truncate_words" | "truncate_bytes"
         | "squish" | "remove" | "indent" | "strip_heredoc"
         | "html_safe" | "to_query" | "to_param" => Ty::Str,
         "constantize" | "safe_constantize" => unknown(),
