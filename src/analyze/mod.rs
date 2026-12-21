@@ -10571,23 +10571,26 @@ fn redefined_reader_names(items: &[ModelBodyItem], out: &mut BTreeSet<Symbol>) {
             {
                 out.insert(method.name.clone());
             }
-            ModelBodyItem::Unknown { expr, .. } => {
-                let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
-                if matches!(
-                    method.as_str(),
-                    "alias_method" | "define_method" | "attr_reader" | "attr_accessor"
-                ) {
-                    // `alias_method :new, :old` and `define_method :name`
-                    // redefine their first argument; `attr_*` every one.
-                    let take = if method.as_str().starts_with("attr_") { args.len() } else { 1 };
-                    for arg in args.iter().take(take) {
-                        if let ExprNode::Lit { value: crate::expr::Literal::Sym { value } } = &*arg.node {
-                            out.insert(value.clone());
-                        }
-                    }
-                }
-            }
+            ModelBodyItem::Unknown { expr, .. } => redefined_by_call(expr, out),
             _ => {}
+        }
+    }
+}
+
+/// [`redefined_reader_names`] for one class-body call.
+pub(crate) fn redefined_by_call(call: &Expr, out: &mut BTreeSet<Symbol>) {
+    let ExprNode::Send { recv: None, method, args, .. } = &*call.node else { return };
+    if matches!(
+        method.as_str(),
+        "alias_method" | "define_method" | "attr_reader" | "attr_accessor"
+    ) {
+        // `alias_method :new, :old` and `define_method :name`
+        // redefine their first argument; `attr_*` every one.
+        let take = if method.as_str().starts_with("attr_") { args.len() } else { 1 };
+        for arg in args.iter().take(take) {
+            if let ExprNode::Lit { value: crate::expr::Literal::Sym { value } } = &*arg.node {
+                out.insert(value.clone());
+            }
         }
     }
 }

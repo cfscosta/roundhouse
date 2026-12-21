@@ -357,6 +357,108 @@ fn has_many_size_empty_and_any_answer_as_rails_does() {
     assert!(run.stdout.contains("has_many cardinality passed"), "{}", run.stdout);
 }
 
+/// `app()` with one more `Probe` method, and what the script prints.
+fn probed(method: &str) -> emit_and_run::Overlay {
+    app().edit("app/models/probe.rb", "module Probe\n", &format!("module Probe\n{method}\n"))
+}
+
+/// Only the three calls change: what a method asks of the same collection beside them is answered by the reader's
+/// Array, as before, loaded records and built ones included. `any?` with a pattern is that Array's in any method.
+#[test]
+fn the_calls_beside_a_has_many_size_keep_the_reader_s_array() {
+    probed(
+        r##"  def self.beside(author)
+    [author.posts.size, author.posts.any?(Post), author.posts.any?(Basket), author.posts.first(2).length]
+  end
+
+  def self.beside_held(shelf)
+    [shelf.books.size, shelf.books.last(1).map(&:title), shelf.books.first(9).length]
+  end
+
+  def self.beside_a_query(author)
+    [author.posts.where(title: "p0").count, author.posts.any?(Post), author.posts.any?(Basket)]
+  end
+"##,
+    )
+    .run_ruby(
+        r##"a = Author.create!(name: "a")
+3.times { |i| Post.create!(title: "p#{i}", author_id: a.id) }
+shelf = Shelf.create!(name: "s")
+Book.create!(title: "one", shelf_id: shelf.id)
+got = [Probe.beside(Author.find(a.id)), Probe.beside(Probe.preloaded(a.id)),
+       Probe.beside_held(Probe.shelf_with_built_book(shelf.id)), Probe.beside_a_query(Author.find(a.id))]
+want = [[3, true, false, 2], [3, true, false, 2], [2, ["draft"], 2], [1, true, false]]
+raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
+"##,
+    )
+    .assert_passes();
+}
+
+/// A record read as an `Author` may be a subclass's (`Editor`, its body `body`), whose own `posts` is the reader Rails
+/// counts, loaded or not.
+fn own_reader(body: &str) {
+    probed("  def self.cardinality(author)\n    [author.posts.size, author.posts.empty?, author.posts.any?]\n  end\n")
+        .edit("db/schema.rb", "create_table \"authors\", force: :cascade do |t|\n", "create_table \"authors\", force: :cascade do |t|\n    t.string \"type\"\n")
+        .write("app/models/concerns/curated.rb", "module Curated\n  def posts\n    super.reject { |post| post.title == \"draft\" }\n  end\nend\n")
+        .write("app/models/editor.rb", &format!("class Editor < Author\n{body}end\n"))
+        .run_ruby(
+            r##"editor = Editor.create!(name: "e")
+Post.create!(title: "draft", author_id: editor.id)
+got = [Probe.cardinality(Author.find(editor.id)), Probe.cardinality(Probe.preloaded(editor.id))]
+Post.create!(title: "out", author_id: editor.id)
+got << Probe.cardinality(Author.find(editor.id))
+want = [[0, true, false], [0, true, false], [1, false, true]]
+raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
+"##,
+        )
+        .assert_passes();
+}
+
+#[test]
+fn a_subclass_s_own_reader_is_the_one_counted() {
+    own_reader("  def posts\n    super.reject { |post| post.title == \"draft\" }\n  end\n");
+    own_reader("  define_method(:posts) { super().reject { |post| post.title == \"draft\" } }\n");
+}
+
+#[test]
+fn a_module_s_reader_in_a_subclass_is_the_one_counted() {
+    own_reader("  include Curated\n");
+    own_reader("  prepend Curated\n");
+}
+
+/// A local named after the model may hold an object that is none, whose `posts` is its own Array.
+#[test]
+fn an_owner_that_may_be_no_model_keeps_its_own_array() {
+    probed("  def self.either(model)\n    author = model ? Author.first : Basket.new\n    [author.posts.size, author.posts.empty?, author.posts.any?]\n  end\n")
+        .run_ruby(
+            r##"a = Author.create!(name: "a")
+3.times { |i| Post.create!(title: "p#{i}", author_id: a.id) }
+got = [Probe.either(true), Probe.either(false)]
+want = [[3, false, true], [2, false, true]]
+raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
+"##,
+        )
+        .assert_passes();
+}
+
+/// The local that holds an owner read once is the call's own: neither the method's local nor another call's.
+#[test]
+fn the_owner_s_local_is_the_call_s_own() {
+    let run = probed("  def self.beside_a_local\n    __rh_posts_owner = :kept\n    [Author.first.posts.size, Author.last.posts.size, __rh_posts_owner]\n  end\n")
+        .run_ruby(
+            r##"a = Author.create!(name: "a")
+3.times { |i| Post.create!(title: "p#{i}", author_id: a.id) }
+Author.create!(name: "b")
+got = Probe.beside_a_local
+raise "#{got.inspect}, Rails [3, 0, :kept]" unless got == [3, 0, :kept]
+source = File.read("app/models/probe.rb")[/def self\.beside_a_local.*?^  end/m]
+owners = source.scan(/\((__rh_\w+) = Author/).flatten
+raise "one local for two calls: #{owners.inspect}" unless owners.length == 2 && owners.uniq == owners
+"##,
+        );
+    run.assert_passes();
+}
+
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn has_many_size_empty_and_any_answer_as_rails_does_on_spinel() {

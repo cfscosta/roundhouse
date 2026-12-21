@@ -1496,9 +1496,13 @@ fn lowered_article_partial_pluralize_uses_inflector() {
     // Inflector's String label entry point, shared with app helpers. The
     // count is the association's `size`: the loaded rows, or a COUNT
     // (`tests/emit_and_run/has_many_cardinality.rs`).
+    let owner = src
+        .split_once("Inflector.pluralize_formatted((if (")
+        .and_then(|(_, rest)| rest.split_once(" = article)."))
+        .map_or("", |(name, _)| name);
     assert!(
-        src.contains("Inflector.pluralize_formatted((if (__rh_comments_owner = article).")
-            && src.contains("__rh_comments_owner.comments.size")
+        owner.starts_with("__rh_comments_")
+            && src.contains(&format!("{owner}.comments.size"))
             && src.contains("end).to_s, \"comment\")"),
         "expected Inflector.pluralize; got:\n{src}",
     );

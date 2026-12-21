@@ -1481,10 +1481,11 @@ pub struct AssocRegistry {
     /// scopes (`-> { order(number: :desc) }`) are unseedable for queries,
     /// yet neutral for constructing new associated rows.
     has_many_build_unseedable: crate::det::HashSet<(ClassId, Symbol)>,
-    /// `(model, has_many name)` whose reader replaces its target's default scope on the foreign key, as Rails'
-    /// association condition stands in for it (`default_scope::reader_replaces_scope`). The seed's `Relation.new`
-    /// applies that scope and ANDs the key on top, so `size`, `empty?` and `any?` keep the reader there.
-    has_many_scope_replaced: crate::det::HashSet<(ClassId, Symbol)>,
+    /// `(model, has_many name)` whose `size`, `empty?` and `any?` only its reader answers, not the seed's foreign key.
+    /// Either the reader replaces its target's default scope on that key, as Rails' association condition stands in for
+    /// it (`default_scope::reader_replaces_scope`): the seed's `Relation.new` applies the scope and ANDs the key on top.
+    /// Or the app writes a reader of its own (`mark_own_readers`), which is the one Rails calls.
+    has_many_reader_counts: crate::det::HashSet<(ClassId, Symbol)>,
     /// `(model, has_many name)` -> the OWNER column the foreign key
     /// matches, for every has_many declaring `primary_key:` (absent
     /// means `id`). The seed's `where(fk => owner.<key>)` and the
@@ -1874,6 +1875,78 @@ impl AssocRegistry {
             _ => AssocBuildTarget::Declined,
         }
     }
+    /// May a value of this type be an object that is no model: a class the registry has no table for, alone or as an
+    /// arm of a union?
+    fn may_be_no_model(&self, ty: &crate::ty::Ty) -> bool {
+        match ty {
+            crate::ty::Ty::Class { id, .. } => !self.is_model(id),
+            crate::ty::Ty::Union { variants } => variants.iter().any(|arm| self.may_be_no_model(arm)),
+            _ => false,
+        }
+    }
+    /// Record in `has_many_reader_counts` the has_many readers the app writes itself, in a model, a subclass or a
+    /// module either includes or prepends, under every model a record that answers with one may be read as. Written as
+    /// a `def`, or by a class-body call (`define_method(:posts) { … }`).
+    fn mark_own_readers(&mut self, app: &crate::App) {
+        use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, ModelBodyItem};
+        let readers = |methods: &mut dyn Iterator<Item = &MethodDef>, calls: &[&Expr]| -> Vec<Symbol> {
+            let mut names = std::collections::BTreeSet::new();
+            calls.iter().for_each(|call| crate::analyze::redefined_by_call(call, &mut names));
+            names.extend(methods.filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.clone()));
+            names.into_iter().filter(|name| self.is_has_many_name(name)).collect()
+        };
+        let mixed_in = |calls: &[&Expr]| -> Vec<ClassId> {
+            let mut modules = Vec::new();
+            for call in calls {
+                if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
+                    && matches!(method.as_str(), "include" | "prepend")
+                {
+                    modules.extend(args.iter().filter_map(|arg| match &*arg.node {
+                        ExprNode::Const { path } => Some(crate::analyze::mixin_path_id(path)),
+                        _ => None,
+                    }));
+                }
+            }
+            modules
+        };
+        let (modules, classes): (Vec<_>, Vec<_>) = app.library_classes.iter().partition(|c| c.is_module);
+        let of_class = |c: &LibraryClass| readers(&mut c.methods.iter(), &c.unknown_calls.iter().collect::<Vec<_>>());
+        let modules: Vec<(&ClassId, Vec<Symbol>)> =
+            modules.into_iter().map(|c| (&c.name, of_class(c))).filter(|(_, names)| !names.is_empty()).collect();
+        let parents: crate::det::HashMap<&ClassId, &ClassId> = (app.models.iter().map(|m| (&m.name, &m.parent)))
+            .chain(classes.iter().map(|c| (&c.name, &c.parent)))
+            .filter_map(|(class, parent)| Some((class, parent.as_ref()?)))
+            .collect();
+        let of_models = app.models.iter().map(|m| {
+            let calls: Vec<&Expr> = m
+                .body
+                .iter()
+                .filter_map(|item| match item {
+                    ModelBodyItem::Unknown { expr, .. } => Some(expr),
+                    _ => None,
+                })
+                .collect();
+            (&m.name, readers(&mut m.methods(), &calls), vec![mixed_in(&calls)])
+        });
+        let defined = of_models.chain(classes.iter().map(|c| {
+            let calls: Vec<&Expr> = c.unknown_calls.iter().collect();
+            (&c.name, of_class(c), vec![c.includes.clone(), mixed_in(&calls)])
+        }));
+        let mut marked = Vec::new();
+        for (class, mut names, includes) in defined {
+            let read_as: Vec<&ClassId> = std::iter::successors(Some(class), |c| parents.get(*c).copied())
+                .take(parents.len() + 1)
+                .filter(|c| self.is_model(c))
+                .collect();
+            // Not for an app whose modules define none: the walk indexes every library class.
+            if !read_as.is_empty() && !modules.is_empty() {
+                let included = crate::app::include_ancestors(includes, &crate::det::HashSet::default(), &app.library_classes);
+                names.extend(modules.iter().filter(|(id, _)| included.contains(id)).flat_map(|(_, names)| names.clone()));
+            }
+            marked.extend(read_as.iter().flat_map(|model| names.iter().map(|name| ((*model).clone(), name.clone()))));
+        }
+        self.has_many_reader_counts.extend(marked);
+    }
     /// Drop every fact recorded for `model.<name>`: a later declaration
     /// of the name replaces the earlier one whatever either's kind, and
     /// records only what it declares itself, which may be nothing (an
@@ -1897,7 +1970,7 @@ impl AssocRegistry {
             has_many_unseedable,
             has_many_build_unseedable,
             build_unseedable_names: _,
-            has_many_scope_replaced,
+            has_many_reader_counts,
             has_many_owner_key,
             assoc_extension,
             has_many_inverse,
@@ -1909,7 +1982,7 @@ impl AssocRegistry {
             has_many_poly,
         } = self;
         let key = (model.clone(), name.clone());
-        has_many_scope_replaced.remove(&key);
+        has_many_reader_counts.remove(&key);
         join_tails.remove(&key);
         unrenderable_join_scopes.remove(&key);
         belongs_to_fk.remove(&key);
@@ -2140,6 +2213,7 @@ pub fn belongs_to_inverse(models: &[Model], owner: &Model, assoc: &Association) 
 pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let mut reg = build_assoc_registry(&app.models).with_finder_classes(&crate::analyze::source_finder_classes(app, &resolver));
+    reg.mark_own_readers(app);
     for model in &app.models {
         for name in crate::analyze::aasm_surface::scope_names(model, app) {
             reg.runtime_scopes.insert((model.name.clone(), name));
@@ -2275,7 +2349,7 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         reg.has_many_build_unseedable.insert((m.name.clone(), name.clone()));
                     }
                     if crate::lower::default_scope::reader_replaces_scope(models, a) {
-                        reg.has_many_scope_replaced.insert((m.name.clone(), name.clone()));
+                        reg.has_many_reader_counts.insert((m.name.clone(), name.clone()));
                     }
                     if let Some(interface) = as_interface {
                         // Rails stores the base class: an STI subclass's rows name its table's root model
@@ -3000,16 +3074,7 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                 && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. }));
             // Not a bare `count`: the loaded Array answers that the same, where `count(column)` is the Array's own `count(obj)`.
             let counts_column = method.as_str() == "count" && args.len() == 1 && block.is_none();
-            // `size`, `empty?` and `any?` answer the same number from the Array, but only after loading every row:
-            // Rails' CollectionAssociation reads its loaded target, else runs a COUNT or a `SELECT 1 … LIMIT 1`. The
-            // seed answers them so, for an owner it can take apart (`rewrite_send` asks for its model too).
-            let asks_cardinality = args.is_empty()
-                && block.is_none()
-                && matches!(method.as_str(), "size" | "empty?" | "any?")
-                && matches!(&*r.node, ExprNode::Send { recv, .. } if recv.as_ref().is_none_or(|owner| {
-                    owner_repeats_safely(owner) || owner_reads_once(owner)
-                }));
-            if is_where || is_held_update || counts_column || asks_cardinality || method.as_str().starts_with("find_by_") && block.is_none()
+            if is_where || is_held_update || counts_column || method.as_str().starts_with("find_by_") && block.is_none()
                 || is_relation_terminal(method.as_str(), args, block.as_ref())
                     && matches!(
                         method.as_str(),
@@ -3056,6 +3121,42 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
     }
     walk(expr, assocs, &mut found);
     found
+}
+
+/// Is `e` itself a has_many read's `size`, `empty?` or `any?`, on an owner the seed can take apart? An Array answers
+/// the same number, but only after loading every row: Rails' CollectionAssociation reads its loaded target, else runs a
+/// COUNT or a `SELECT 1 … LIMIT 1`, and so does the seed (`rewrite_send`, which asks for the owner's model too).
+fn asks_assoc_cardinality(e: &Expr, assocs: &AssocRegistry) -> bool {
+    let ExprNode::Send { recv: Some(read), method, args, block: None, .. } = &*e.node else { return false };
+    let ExprNode::Send { recv: owner, method: aname, args: aargs, block: None, .. } = &*read.node else { return false };
+    args.is_empty()
+        && aargs.is_empty()
+        && matches!(method.as_str(), "size" | "empty?" | "any?")
+        && assocs.is_has_many_name(aname)
+        && owner.as_ref().is_none_or(|owner| owner_repeats_safely(owner) || owner_reads_once(owner))
+}
+
+/// True when `expr` asks a has_many for its `size`, `empty?` or `any?` ([`rewrite_assoc_cardinality`]).
+pub fn mentions_assoc_cardinality(expr: &Expr, assocs: &AssocRegistry) -> bool {
+    let mut found = asks_assoc_cardinality(expr, assocs);
+    expr.node.for_each_child(&mut |c| found = found || mentions_assoc_cardinality(c, assocs));
+    found
+}
+
+/// [`rewrite_call_site`] for a body no gate above admits: each has_many's `size`, `empty?` and `any?` alone. What the
+/// body asks of the same collection beside them (`posts.first(2)`, `posts.any?(Post)`) an Array answers too, from the
+/// records the reader holds, so those calls stay as written.
+pub fn rewrite_assoc_cardinality(
+    expr: &mut Expr,
+    regs: &Registries<'_>,
+    class_self: Option<&ClassId>,
+    instance_self: Option<&ClassId>,
+) {
+    if asks_assoc_cardinality(expr, regs.assocs) {
+        rewrite_call_site(expr, regs, class_self, instance_self);
+    } else {
+        expr.node.for_each_child_mut(&mut |c| rewrite_assoc_cardinality(c, regs, class_self, instance_self));
+    }
 }
 
 /// True when `expr` calls an association EXTENSION method through an
@@ -3639,13 +3740,15 @@ fn is_relation_terminal(name: &str, args: &[Expr], block: Option<&Expr>) -> bool
         // relation (`room.messages.find_each(&:destroy)`), where the
         // association read alone is an Array with no `find_each`.
         "find_each" | "find_in_batches" => true,
+        // Not `any?(Post)`: a pattern is matched against the records, by the Array; `Relation#any?` takes none.
+        "any?" => args.is_empty(),
         // A column sum (`post.comments.sum(:votes)`); Array's `sum` takes
         // an initial value or a block, never a column.
         // `sum_integer` is the lowering's spelling of `sum(:col)` on an integer column.
         "sum" | "sum_integer" => args.len() == 1 && block.is_none() && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }),
         _ => matches!(
             name,
-            "ids" | "pluck" | "count" | "first" | "last" | "exists?" | "any?" | "empty?" | "size"
+            "ids" | "pluck" | "count" | "first" | "last" | "exists?" | "empty?" | "size"
                 | "length"
                 | "destroy_all"
                 | "delete_all"
@@ -6196,13 +6299,13 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             || ctx.assocs.runtime_scopes.contains(&(target.clone(), method.clone()));
                         // `size`, `empty?` and `any?` are answered by an Array too, the same: only an owner whose
                         // model declares the association, by its type or its name, takes the relation for them, and
-                        // not where the reader replaces the target's default scope on the key (the seed would AND
-                        // both). Any other keeps the reader's Array, as an object that is no model must.
+                        // not where the reader alone counts right (`has_many_reader_counts`). Any other keeps the
+                        // reader's Array, as an object that is no model must.
                         let asks_cardinality =
                             args.is_empty() && block.is_none() && matches!(method.as_str(), "size" | "empty?" | "any?");
                         let cardinality_owner = owner_model.as_ref().is_some_and(|m| {
-                            !ctx.assocs.has_many_scope_replaced.contains(&(m.clone(), aname.clone()))
-                        }) && !matches!(ir.ty.as_ref(), Some(crate::ty::Ty::Class { id, .. }) if !ctx.assocs.is_model(id));
+                            !ctx.assocs.has_many_reader_counts.contains(&(m.clone(), aname.clone()))
+                        }) && !ir.ty.as_ref().is_some_and(|ty| ctx.assocs.may_be_no_model(ty));
                         let is_term = is_relation_terminal(method.as_str(), &args, block.as_ref())
                             && (!asks_cardinality || cardinality_owner);
                         // A registered class method takes the same
@@ -6253,11 +6356,12 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 // The answer names the owner up to seven times. Rails reads it once, and an owner
                                 // that is a call (`Author.first`, a has_one reader, a helper) is read once here too:
                                 // its first mention, the condition's first operand, which always runs, assigns it to
-                                // a local (`(owner = …).loaded?`), and every other mention reads that local.
+                                // a local (`(owner = …).loaded?`), and every other mention reads that local. The local
+                                // is named by the call's place, as `memoize_finder_owner`'s: no other call assigns it.
                                 let (first, rest) = if owner_repeats_safely(ir) {
                                     (ir.clone(), ir.clone())
                                 } else {
-                                    let name = Symbol::from(format!("__rh_{aname}_owner"));
+                                    let name = Symbol::from(format!("__rh_{aname}_{}_owner", span.start));
                                     let mut bound = syn(span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
                                     bound.ty = ir.ty.clone();
                                     let target = crate::expr::LValue::Var { id: crate::ident::VarId(0), name };

@@ -2322,6 +2322,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     crate::lower::for_each_hook_body_ref(app, &mut |body| {
         wants_assoc_lookup = wants_assoc_lookup
             || crate::lower::scope_chain::mentions_assoc_lookup(body, &assocs)
+            || crate::lower::scope_chain::mentions_assoc_cardinality(body, &assocs)
             || crate::lower::scope_chain::mentions_assoc_constructor(body, &assocs)
             || crate::lower::scope_chain::mentions_assoc_alias(body, &assocs);
     });
@@ -2601,6 +2602,8 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 for d in out.params.iter_mut().filter_map(|p| p.default.as_mut()) {
                     if mentions_instance(d) {
                         crate::lower::scope_chain::rewrite_call_site(d, &regs, None, owner);
+                    } else {
+                        crate::lower::scope_chain::rewrite_assoc_cardinality(d, &regs, None, owner);
                     }
                 }
                 out
@@ -2829,6 +2832,13 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                     class_self.as_ref(),
                     instance_self.as_ref(),
                 );
+            } else {
+                crate::lower::scope_chain::rewrite_assoc_cardinality(
+                    &mut m.body,
+                    &regs,
+                    class_self.as_ref(),
+                    instance_self.as_ref(),
+                );
             }
             // An instance method's parameter DEFAULT is evaluated in the
             // method's own scope, so it is a call site too — campfire's
@@ -2840,6 +2850,13 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 if let Some(d) = p.default.as_mut() {
                     if mentions(d) {
                         crate::lower::scope_chain::rewrite_call_site(
+                            d,
+                            &regs,
+                            class_self.as_ref(),
+                            instance_self.as_ref(),
+                        );
+                    } else {
+                        crate::lower::scope_chain::rewrite_assoc_cardinality(
                             d,
                             &regs,
                             class_self.as_ref(),
