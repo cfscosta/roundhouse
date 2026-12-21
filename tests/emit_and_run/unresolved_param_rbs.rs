@@ -184,3 +184,20 @@ fn a_value_an_uncalled_method_passes_on_ships_untyped() {
         assert!(text.contains(line), "{line}: {text}");
     }
 }
+
+/// acts_as_tenant's shape: an uncalled `with_tenant(tenant)` sets the class-side writer, which sets the instance's
+/// ivar; the class-side reader answers the instance reader. Both readers ship `untyped`: declared `nil` (the only typed
+/// write), Spinel answered nil inside `with_tenant` and the tenant was never stamped.
+#[test]
+fn a_reader_answering_a_marked_reader_ships_untyped() {
+    let (tree, _errors) = emit_and_run::real_blog()
+        .write(
+            "app/models/holder.rb",
+            "class Holder\n  def self.instance\n    @instance ||= new\n  end\n\n  def initialize\n    @value = nil\n  end\n\n  def value\n    @value\n  end\n\n  def value=(v)\n    @value = v\n  end\n\n  def self.value\n    Holder.instance.value\n  end\n\n  def self.value=(v)\n    Holder.instance.value = v\n  end\n\n  def self.with_value(v)\n    Holder.value = v\n    yield\n  end\nend\n",
+        )
+        .emit(BuildTarget::Spinel);
+    let text = std::fs::read_to_string(tree.join("app/models/holder.rbs")).expect("holder sidecar");
+    for line in ["def value: () -> untyped", "def self.value: () -> untyped"] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+}

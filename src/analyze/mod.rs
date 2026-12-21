@@ -15001,6 +15001,32 @@ fn forwarded_from_uncalled(app: &App) -> BTreeSet<(ParamKey, Option<usize>)> {
             out.insert((((*owner).clone(), m.name.clone(), m.receiver), None));
         }
     }
+    // A method answering such a reader's call as its own (`def self.current_tenant = instance.current_tenant`).
+    loop {
+        let before = out.len();
+        for (owner, m) in &defs {
+            let mut tail = &m.body;
+            while let ExprNode::Seq { exprs } = &*tail.node {
+                let Some(last) = exprs.last() else { break };
+                tail = last;
+            }
+            let ExprNode::Send { recv, method, .. } = &*tail.node else { continue };
+            let callee: Option<ParamKey> = match recv.as_ref().map(|r| (&*r.node, r.ty.as_ref())) {
+                None | Some((ExprNode::SelfRef, _)) => Some(((*owner).clone(), method.clone(), m.receiver)),
+                Some((ExprNode::Const { path }, _)) => {
+                    Some((ClassId(Symbol::from(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"))), method.clone(), MethodReceiver::Class))
+                }
+                Some((_, Some(Ty::Class { id, .. }))) => Some((id.clone(), method.clone(), MethodReceiver::Instance)),
+                _ => None,
+            };
+            if callee.is_some_and(|c| out.contains(&(c, None))) {
+                out.insert((((*owner).clone(), m.name.clone(), m.receiver), None));
+            }
+        }
+        if out.len() == before {
+            break;
+        }
+    }
     out
 }
 
