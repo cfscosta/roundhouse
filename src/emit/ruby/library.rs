@@ -6076,7 +6076,7 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
         return false;
     }
     // Not looked up as `send` / `public_send` (an unknown name counts as safe), unless the module defines that method itself.
-    let own = |name: &Symbol| index.get(name).is_some_and(|cid| cid.0.as_str() == joined);
+    let own = |name: &Symbol| HELPER_METHODS.with(|h| h.borrow().get(&joined).is_some_and(|ms| ms.contains(name.as_str())));
     let (mut method, mut args): (Symbol, &[Expr]) = (method.clone(), args.as_slice());
     while matches!(method.as_str(), "send" | "__send__" | "public_send") && !own(&method) {
         let Some((first, rest)) = args.split_first() else { break };
