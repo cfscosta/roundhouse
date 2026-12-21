@@ -43,3 +43,19 @@ fn a_time_select_default_out_of_range_or_an_html_id_is_reported() {
         assert!(errors.iter().any(|e| e.contains("form.time_select")), "{call}: {errors:#?}");
     }
 }
+
+/// `time_separator:` joins the hour and minute selects as written, unescaped, and nil keeps `" : "` (actionview 8.1.4).
+#[test]
+fn a_time_separator_joins_the_selects_as_rails_does() {
+    let run = super::emit_and_run::real_blog()
+        .edit("db/schema.rb", "    t.string \"title\"\n", "    t.string \"title\"\n    t.time \"starts_at\"\n")
+        .write(
+            "app/views/articles/_form.html.erb",
+            "<%= form_with(model: article) do |form| %><%= form.time_select :starts_at, { default: { hour: \"00\", minute: \"00\" }, time_separator: \"hours\" } %>|<%= form.time_select :starts_at, time_separator: \"<b>&</b>\" %>|<%= form.time_select :starts_at, time_separator: nil %><% end %>\n",
+        )
+        .run_ruby(
+            "io = +\"\"\nViews::Articles.form_into(io, Article.new, nil, nil)\ngot = io.scan(/<\\/select>\\n([^<|]*(?:<b>&<\\/b>)?)<select/).flatten\nraise \"separators #{got.inspect}\" unless got == [\"hours\", \"<b>&</b>\", \" : \"]\nputs \"separator passed\"\n",
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("separator passed"), "{}", run.stdout);
+}
