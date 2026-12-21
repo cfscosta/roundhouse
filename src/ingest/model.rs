@@ -255,6 +255,7 @@ pub(super) fn ingest_model_with_enum_constants(
         }
         // The body's own statements, which a `Struct.new(*KEYS)` among them reads.
         let enclosing = class.body().map(flatten_statements).unwrap_or_default();
+        let multi_constants = super::multi_constants::ClassSide::of(&owner, &enclosing);
         let mut walk: Vec<WalkStmt<'_>> = Vec::with_capacity(stmts.len());
         for (at, statement) in stmts.into_iter().enumerate() {
             // A settled load-only conditional: the include its branch is, or nothing.
@@ -610,7 +611,19 @@ pub(super) fn ingest_model_with_enum_constants(
             let classified = {
                 let was = CLASSIFYING_MODEL_BODY.with(|c| c.replace(true));
                 let consts = if spliced { &hook_consts } else { &class_consts };
-                let items = ingest_model_body_items(&stmt, &owner, file, leading, Some(&mut class_attr_defaults), consts);
+                // `LEAD_IN, OLD_AFTER = 4 * 30, 2.weeks`: one constant write per target.
+                let writes = if spliced { Ok(None) } else { multi_constants.constant_writes(stmt, file) };
+                let items = match writes {
+                    Ok(Some(writes)) => {
+                        let mut leading = leading;
+                        Ok(writes
+                            .into_iter()
+                            .map(|expr| ModelBodyItem::Unknown { expr, leading_comments: std::mem::take(&mut leading), leading_blank_line: false })
+                            .collect())
+                    }
+                    Ok(None) => ingest_model_body_items(&stmt, &owner, file, leading, Some(&mut class_attr_defaults), consts),
+                    Err(err) => Err(err),
+                };
                 CLASSIFYING_MODEL_BODY.with(|c| c.set(was));
                 items
             };
@@ -1121,11 +1134,141 @@ pub(super) fn ingest_model_body_items(
                     None => {} // unsupported options — fall through Unknown
                 }
             }
+            if matches!(name.as_str(), "broadcasts_refreshes" | "broadcasts_refreshes_to")
+                && call.block().is_none()
+            {
+                if let Some(out) = expand_broadcasts_refreshes(
+                    &call,
+                    name.as_str(),
+                    owner,
+                    file,
+                    leading_comments.clone(),
+                    span,
+                )? {
+                    return Ok(out);
+                }
+            }
         }
     }
     let mut items = vec![ingest_model_body_item(stmt, owner, file, leading_comments, class_consts)?];
     crate::dialect::replace_validation_callbacks(&mut items);
     Ok(items)
+}
+
+/// Expand turbo-rails' `broadcasts_refreshes` / `broadcasts_refreshes_to`
+/// declarations into their equivalent `after_*_commit` callbacks calling
+/// `::Turbo::StreamsChannel.broadcast_refresh_later_to` / `broadcast_refresh_to`.
+fn expand_broadcasts_refreshes(
+    call: &ruby_prism::CallNode<'_>,
+    name: &str,
+    owner: &ClassId,
+    file: &str,
+    leading_comments: Vec<Comment>,
+    span: Span,
+) -> IngestResult<Option<Vec<ModelBodyItem>>> {
+    let args: Vec<Node<'_>> = call
+        .arguments()
+        .map(|a| a.arguments().iter().collect())
+        .unwrap_or_default();
+    let mk = |node: ExprNode| Expr::new(span, node);
+    let streams_channel = || {
+        mk(ExprNode::Const {
+            path: vec![Symbol::from("::Turbo"), Symbol::from("StreamsChannel")],
+        })
+    };
+    let make_commit = |hook: &str, method: &str, target_expr: Expr, comments: Vec<Comment>| {
+        let broadcast_call = mk(ExprNode::Send {
+            recv: Some(streams_channel()),
+            method: Symbol::from(method),
+            args: vec![target_expr],
+            block: None,
+            parenthesized: true,
+        });
+        let block = mk(ExprNode::Lambda {
+            params: Vec::new(),
+            rest_param: None,
+            extra_params: Vec::new(),
+            block_param: None,
+            block_locals: Vec::new(),
+            body: broadcast_call,
+            block_style: crate::expr::BlockStyle::Brace,
+        });
+        ModelBodyItem::Unknown {
+            expr: mk(ExprNode::Send {
+                recv: None,
+                method: Symbol::from(hook),
+                args: Vec::new(),
+                block: Some(block),
+                parenthesized: false,
+            }),
+            leading_comments: comments,
+            leading_blank_line: false,
+        }
+    };
+
+    if name == "broadcasts_refreshes" {
+        if args.len() > 1 {
+            return Ok(None);
+        }
+        let create_stream = if let Some(arg) = args.first() {
+            ingest_expr(arg, file)?
+        } else {
+            let plural_name = crate::naming::pluralize_snake(
+                &owner
+                    .0
+                    .as_str()
+                    .trim_start_matches("::")
+                    .replace("::", "_"),
+            );
+            mk(ExprNode::Lit {
+                value: Literal::Str { value: plural_name },
+            })
+        };
+        return Ok(Some(vec![
+            make_commit("after_create_commit", "broadcast_refresh_later_to", create_stream, leading_comments),
+            make_commit("after_update_commit", "broadcast_refresh_later_to", mk(ExprNode::SelfRef), Vec::new()),
+            make_commit("after_destroy_commit", "broadcast_refresh_to", mk(ExprNode::SelfRef), Vec::new()),
+        ]));
+    }
+
+    // `broadcasts_refreshes_to(stream)` — symbol association/method name,
+    // literal stream string, or 0/1-param lambda.
+    if args.len() != 1 {
+        return Ok(None);
+    }
+    let stream_arg = &args[0];
+    let target_expr = if let Some(sym) = symbol_value(stream_arg) {
+        mk(ExprNode::Send {
+            recv: Some(mk(ExprNode::SelfRef)),
+            method: Symbol::from(sym.as_str()),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        })
+    } else {
+        let ingested = ingest_expr(stream_arg, file)?;
+        match &*ingested.node {
+            ExprNode::Lambda { params, rest_param, extra_params, .. }
+                if rest_param.is_none() && extra_params.is_empty() && params.len() <= 1 =>
+            {
+                let call_args = if params.is_empty() { vec![] } else { vec![mk(ExprNode::SelfRef)] };
+                mk(ExprNode::Send {
+                    recv: Some(ingested),
+                    method: Symbol::from("call"),
+                    args: call_args,
+                    block: None,
+                    parenthesized: true,
+                })
+            }
+            _ => ingested,
+        }
+    };
+    Ok(Some(vec![make_commit(
+        "after_commit",
+        "broadcast_refresh_later_to",
+        target_expr,
+        leading_comments,
+    )]))
 }
 
 /// What a `cattr_*` / `mattr_*` declaration's default does to a class
@@ -2616,7 +2759,7 @@ impl ConstTaint {
             proven_reads,
             top_level: stmts
                 .iter()
-                .filter(|s| s.as_constant_write_node().is_some())
+                .filter(|s| s.as_constant_write_node().is_some() || super::multi_constants::pairs_to_fold(s).is_some())
                 .map(|s| s.location().start_offset())
                 .collect(),
             top_writes: Default::default(),
@@ -2784,6 +2927,39 @@ impl ConstTaint {
         }
     }
 
+    /// `NAME = written` at the top of the body.
+    fn top_write(&mut self, name: String, written: &Node<'_>) {
+        // `NAME = Ractor.make_shareable(value)` is `value`, frozen: it aliases what `value` reads, not `Ractor`.
+        let value = make_shareable_value(written);
+        let value = value.as_ref().unwrap_or(written);
+        let (aliased, derived) = constant_reads_classified(value);
+        for read in &aliased {
+            self.aliases.push((name.clone(), read.clone()));
+        }
+        for read in &derived {
+            self.derived.push((read.clone(), name.clone()));
+        }
+        // The keys array does not alias the enum's namespace, so namespace
+        // mutation must not taint a snapshot through that alias.
+        fn fresh_keys(node: &Node<'_>) -> bool {
+            if let Some(inner) = single_parenthesized(node) { return fresh_keys(&inner); }
+            let Some(call) = node.as_call_node() else { return false };
+            if call.arguments().is_some() || call.block().is_some() { return false; }
+            match constant_id_str(&call.name()).as_ref() {
+                "keys" => true,
+                "freeze" | "dup" => call.receiver().is_some_and(|receiver| fresh_keys(&receiver)),
+                _ => false,
+            }
+        }
+        if !fresh_keys(value) {
+            self.snapshot_aliases
+                .extend(aliased.into_iter().map(|read| (name.clone(), read)));
+            self.snapshot_derived
+                .extend(derived.into_iter().map(|read| (read, name.clone())));
+        }
+        *self.top_writes.entry(name).or_default() += 1;
+    }
+
     fn taint(&mut self, name: Option<ruby_prism::ConstantId<'_>>) {
         if let Some(name) = name {
             self.tainted.insert(constant_id_str(&name).to_string());
@@ -2795,34 +2971,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
         let name = constant_id_str(&node.name()).to_string();
         if self.top_level.contains(&node.location().start_offset()) {
-            // `NAME = Ractor.make_shareable(value)` is `value`, frozen: it aliases what `value` reads, not `Ractor`.
-            let value = make_shareable_value(&node.value()).unwrap_or_else(|| node.value());
-            let (aliased, derived) = constant_reads_classified(&value);
-            for read in &aliased {
-                self.aliases.push((name.clone(), read.clone()));
-            }
-            for read in &derived {
-                self.derived.push((read.clone(), name.clone()));
-            }
-            // The keys array does not alias the enum's namespace, so namespace
-            // mutation must not taint a snapshot through that alias.
-            fn fresh_keys(node: &Node<'_>) -> bool {
-                if let Some(inner) = single_parenthesized(node) { return fresh_keys(&inner); }
-                let Some(call) = node.as_call_node() else { return false };
-                if call.arguments().is_some() || call.block().is_some() { return false; }
-                match constant_id_str(&call.name()).as_ref() {
-                    "keys" => true,
-                    "freeze" | "dup" => call.receiver().is_some_and(|receiver| fresh_keys(&receiver)),
-                    _ => false,
-                }
-            }
-            if !fresh_keys(&value) {
-                self.snapshot_aliases
-                    .extend(aliased.into_iter().map(|read| (name.clone(), read)));
-                self.snapshot_derived
-                    .extend(derived.into_iter().map(|read| (read, name.clone())));
-            }
-            *self.top_writes.entry(name).or_default() += 1;
+            self.top_write(name, &node.value());
         } else {
             self.tainted.insert(name);
         }
@@ -2932,9 +3081,19 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
         self.escape(&node.value());
         ruby_prism::visit_global_variable_write_node(self, node);
     }
-    // `a, b = MODES, OTHER`: each right-hand element escapes.
+    // `a, b = MODES, OTHER`: each right-hand element escapes, but for
+    // `MIN, STATES = 2, MODES` at the top of the body, a write of each.
     fn visit_multi_write_node(&mut self, node: &ruby_prism::MultiWriteNode<'pr>) {
         let value = node.value();
+        if self.top_level.contains(&node.location().start_offset())
+            && let Some(pairs) = super::multi_constants::pairs_to_fold(&node.as_node())
+        {
+            for (name, written) in pairs {
+                self.top_write(name, &written);
+            }
+            ruby_prism::Visit::visit(self, &value);
+            return;
+        }
         match value.as_array_node() {
             Some(array) => array.elements().iter().for_each(|el| self.escape(&el)),
             None => self.escape(&value),
@@ -2946,7 +3105,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
 /// The one expression inside `( … )`: `inclusion: (Kinds::ALL)` reads
 /// what `inclusion: Kinds::ALL` does. `None` for anything else, including
 /// `(a; b)`.
-pub(super) fn single_parenthesized<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
+pub(crate) fn single_parenthesized<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
     let body = node.as_parentheses_node()?.body()?;
     let mut stmts = flatten_statements(body);
     (stmts.len() == 1).then(|| stmts.pop().unwrap())
@@ -3021,6 +3180,14 @@ pub(super) struct ClassConsts {
     /// folded or not — anything an unqualified constant path's first
     /// segment could resolve to before Ruby reaches the top level.
     defined_names: crate::det::HashSet<String>,
+    /// Constants written more than once, written conditionally, mutated, or
+    /// aliased into a mutable binding (`ConstTaint::scan`), so runtime lookup
+    /// at validation time would disagree with the value at class load time.
+    pub(super) tainted_names: crate::det::HashSet<String>,
+    /// Untainted single-assigned constants in this class whose RHS is an array
+    /// literal (optionally `.freeze`d) that could not be statically folded into
+    /// `lists` (for example `RESERVED = [*OTHER, "x"].freeze`).
+    pub(super) runtime_array_names: crate::det::HashSet<String>,
     /// The class sits directly at the top level (`class User`, not
     /// `module Admin; class User` nor `class Admin::User`), so its
     /// lexical scope is only its own body. Set by `ingest_model`;
@@ -3081,9 +3248,28 @@ impl ClassConsts {
         // `NAME << x` leaves no value it could trust. Refusing beats a
         // wrong one: the validation stays the reported gap.
         let tainted = ConstTaint::scan(stmts);
+        self.tainted_names.extend(tainted.iter().cloned());
         for stmt in stmts {
             self.collect_stmt(stmt, &tainted, file);
+            for (name, value) in super::multi_constants::pairs_to_fold(stmt).unwrap_or_default() {
+                self.collect_write(name, value, &tainted, file);
+            }
         }
+    }
+
+    fn is_array_literal_node(node: &Node<'_>) -> bool {
+        if let Some(arr) = node.as_array_node() {
+            return arr.elements().iter().any(|el| el.as_splat_node().is_some());
+        }
+        if let Some(call) = node.as_call_node()
+            && call.name().as_slice() == b"freeze"
+            && call.arguments().is_none()
+            && call.block().is_none()
+            && let Some(recv) = call.receiver()
+        {
+            return Self::is_array_literal_node(&recv);
+        }
+        false
     }
 
     pub(super) fn collect_stmt(
@@ -3103,13 +3289,16 @@ impl ClassConsts {
             self.defined_names.insert(first);
         }
         let Some(cw) = stmt.as_constant_write_node() else { return };
-        self.defined_names.insert(constant_id_str(&cw.name()).to_string());
-        let name = constant_id_str(&cw.name()).to_string();
+        self.collect_write(constant_id_str(&cw.name()).to_string(), cw.value(), tainted, file);
+    }
+
+    fn collect_write(&mut self, name: String, written: Node<'_>, tainted: &crate::det::HashSet<String>, file: &str) {
+        self.defined_names.insert(name.clone());
         if tainted.contains(&name) {
             return;
         }
         // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
-        let value = make_shareable_value(&cw.value()).unwrap_or_else(|| cw.value());
+        let value = make_shareable_value(&written).unwrap_or(written);
         if let Some(truth) = self.truthiness(&value) {
             self.truth_values.insert(name.clone(), truth);
         }
@@ -3143,6 +3332,8 @@ impl ClassConsts {
         }
         if let Some(list) = list {
             self.lists.insert(name.clone(), list);
+        } else if Self::is_array_literal_node(&value) {
+            self.runtime_array_names.insert(name.clone());
         }
         if let Some(range) = range {
             self.ranges.insert(name.clone(), range);
@@ -4547,17 +4738,31 @@ fn parse_callback(
                 match key.as_str() {
                     // Every lifecycle listed (rails-settings-cached's `on: %i[create update destroy]`) is no `on:`
                     // at all; a subset of them fires on each lifecycle it names.
-                    // Not a validation hook's: there `on:` is the validation context, which a plain `valid?` lacks.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some_and(|list| {
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some_and(|list| {
                         let mut named: Vec<String> = list.elements().iter().filter_map(|e| symbol_value(&e)).collect();
                         named.sort();
                         named.dedup();
-                        list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                        if matches!(hook, CallbackHook::AfterCommit) {
+                            list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                        } else {
+                            false
+                        }
                     }) => {
                         saw_on = true;
                     }
-                    // A subset of them fires on each lifecycle it names, as several single-`on:` callbacks would.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some() => {
+                    // A subset of lifecycles (`on: %i[create update]`) fires on each lifecycle it names,
+                    // as several single-`on:` callbacks would. Custom validation contexts stay declined.
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some() => {
                         saw_on = true;
                         let list = assoc.value().as_array_node()?;
                         // `on: []` never fires in Rails, and no `on` here reads as every lifecycle.
@@ -5442,7 +5647,7 @@ fn parse_association(
             match key.as_str() {
                 // `"::Portal"` keeps its root until `resolve_namespaced_targets`, which looks nowhere else for it.
                 "class_name" => {
-                    class_name = string_value(&value);
+                    class_name = string_value(&value).or_else(|| symbol_value(&value));
                     // `class_name: Doorkeeper.config.access_token_class.to_s`: what the initializers leave it naming, once known.
                     if class_name.is_none()
                         && let Ok(expr) = ingest_expr(&value, file)
