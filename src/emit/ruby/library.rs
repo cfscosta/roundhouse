@@ -10433,6 +10433,21 @@ pub(crate) fn apply_constant_rooting(
         }))
         .collect();
     let known = |n: &str| class_names.contains(n);
+    // Every value constant, by full name, whichever opening of its
+    // namespace assigns it. One assigned in `class << self` belongs to the
+    // singleton class, where no method of the namespace looks it up.
+    let value_names: crate::det::HashSet<String> = app
+        .library_classes
+        .iter()
+        .chain(lcs.iter())
+        .flat_map(|c| {
+            c.constants
+                .iter()
+                .filter(|(_, value)| value.decisions & crate::expr::SINGLETON_BODY == 0)
+                .map(|(constant, _)| format!("{}::{constant}", c.name.0))
+        })
+        .collect();
+    let known_value = |n: &str| value_names.contains(n);
     // A top-level path the app defines, counting a namespace it only
     // opens on the way to a class: `module Audit; module Events; class
     // Item` gives `Audit::Events` no record of its own, yet a template's
@@ -10483,10 +10498,20 @@ pub(crate) fn apply_constant_rooting(
         // A parameter's default is evaluated in the method's lexical
         // scope, as its body is: `def tag(value = Util.tag)` in a
         // compact `class Gadget::Thing` reads `::Util`.
+        // A value constant the declaration defines itself (`Thing = 1` in
+        // `module Gadget::Thing`), in this opening or another, is the
+        // innermost lexical binding, as a class or module of its own is
+        // (`known` below), and keeps its read.
+        let unopened: Vec<Symbol> = lc
+            .unopened_name_segments
+            .iter()
+            .filter(|seg| !value_names.contains(&format!("{name}::{seg}")))
+            .cloned()
+            .collect();
         for m in &mut lc.methods {
-            root_shadowed_constants(&mut m.body, name, &shadowing, &prefixes, &known, &top_level);
+            root_shadowed_constants(&mut m.body, name, &shadowing, &unopened, &prefixes, &known, &known_value, &top_level);
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
-                root_shadowed_constants(default, name, &shadowing, &prefixes, &known, &top_level);
+                root_shadowed_constants(default, name, &shadowing, &unopened, &prefixes, &known, &known_value, &top_level);
             }
         }
     }
@@ -10496,17 +10521,20 @@ fn root_shadowed_constants(
     expr: &mut Expr,
     own: &str,
     shadowing: &[String],
+    unopened: &[Symbol],
     prefixes: &[String],
     known: &dyn Fn(&str) -> bool,
+    known_value: &dyn Fn(&str) -> bool,
     top_level: &dyn Fn(&str) -> bool,
 ) {
     expr.node.for_each_child_mut(&mut |c| {
-        root_shadowed_constants(c, own, shadowing, prefixes, known, top_level)
+        root_shadowed_constants(c, own, shadowing, unopened, prefixes, known, known_value, top_level)
     });
     let ExprNode::Const { path } = &mut *expr.node else {
         return;
     };
     let joined = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+    let bare = path.len() == 1;
     let Some(head) = path.first_mut() else { return };
     // Idempotent: a head already carrying the root marker is skipped, so
     // running the pass twice can't produce `::::Stats`.
@@ -10553,6 +10581,17 @@ fn root_shadowed_constants(
     // `Views::Stats` referencing `Stats`, `Message::Broadcasts`
     // referencing the runtime's `Broadcasts`) …
     let by_own_segment = shadowing.iter().any(|s| s == head.as_str());
+    // A segment of the declaration's own name that the source's compact
+    // form never opened (`Bot` in `module User::Bot`): the source meant the
+    // top-level one unless the nested reading has a target
+    // (`User::Bot::Helper`). A bare `Bot` has none to find: its nested
+    // reading is the declaration itself, never in scope in the source.
+    let by_compact_name = unopened.contains(head)
+        && (bare
+            || !prefixes.iter().any(|p| {
+                let nested = format!("{p}::{joined}");
+                known(&nested) || known_value(&nested)
+            }));
     // … or an ENCLOSING namespace defines it and the full path under
     // that namespace does not exist, which is the nesting the emit
     // introduced. See the prefix note at the call site.
@@ -10566,7 +10605,7 @@ fn root_shadowed_constants(
         known(&format!("{p}::{}", head.as_str()))
             && (!known(&format!("{p}::{joined}")) || (view && top_level(&joined)))
     });
-    if !by_own_segment && !by_enclosing {
+    if !by_own_segment && !by_enclosing && !by_compact_name {
         return;
     }
     // The path renders as `path.join("::")`, so a leading marker on the
@@ -10981,6 +11020,7 @@ fn synthesize_module_lc(
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
