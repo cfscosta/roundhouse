@@ -181,28 +181,6 @@ module ActiveRecord
       end
     end
 
-    # Emit `instantiation.active_record` for explicit-`select` relations too
-    # (the default `@select_sql.nil?` path fires via `_hydrate_all`).
-    alias_method :rh_shared_load_records, :load_records
-
-    def load_records
-      listening = !@select_sql.nil? &&
-                  defined?(ActiveSupport::Notifications) &&
-                  ActiveSupport::Notifications.respond_to?(:listening?) &&
-                  ActiveSupport::Notifications.listening?("instantiation.active_record")
-      start = listening ? ActiveSupport::Notifications.monotonic_now : nil
-      records = rh_shared_load_records
-      if listening && records.is_a?(Array) && !records.empty?
-        ActiveSupport::Notifications.publish(
-          "instantiation.active_record",
-          start,
-          ActiveSupport::Notifications.monotonic_now,
-          { record_count: records.length, class_name: @model.name }
-        )
-      end
-      records
-    end
-
     # Rails resolves `belongs_to` association names passed to `where` / `find_by` /
     # `where.not` (`where(user: u)`, `where(column: [c1, c2])`, `where(owner: poly)`)
     # into their foreign-key (and polymorphic `*_type`) columns. Lowering rewrites
@@ -654,6 +632,31 @@ module ActiveRecord
       end
     end
   end
+
+  # Emit `instantiation.active_record` for explicit-`select` relations too
+  # (the default `@select_sql.nil?` path fires via `_hydrate_all`).
+  # Prepended so it composes cleanly with `RelationSqlLoadName` (also prepended)
+  # instead of `alias_method` creating a super-chain cycle.
+  module RelationInstantiationInstrumentation
+    def load_records
+      listening = !@select_sql.nil? &&
+                  defined?(ActiveSupport::Notifications) &&
+                  ActiveSupport::Notifications.respond_to?(:listening?) &&
+                  ActiveSupport::Notifications.listening?("instantiation.active_record")
+      start = listening ? ActiveSupport::Notifications.monotonic_now : nil
+      records = super
+      if listening && records.is_a?(Array) && !records.empty?
+        ActiveSupport::Notifications.publish(
+          "instantiation.active_record",
+          start,
+          ActiveSupport::Notifications.monotonic_now,
+          { record_count: records.length, class_name: @model.name }
+        )
+      end
+      records
+    end
+  end
+  Relation.prepend(RelationInstantiationInstrumentation)
 
   module Associations
     # Array-backed association proxy returned by CRuby direct `has_many`
