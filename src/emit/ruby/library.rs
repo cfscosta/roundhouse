@@ -6075,17 +6075,18 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
     if !index.values().any(|cid| cid.0.as_str() == joined) {
         return false;
     }
-    // Not looked up as `send`: a private helper is called as `Helper.send(:name, ...)`, and an unknown name counts as safe.
-    // Not resolved through a module's own `send`, which answers for itself.
-    let own_send = index.get(method).is_some_and(|cid| cid.0.as_str() == joined);
-    let (method, args): (Symbol, &[Expr]) = match (method.as_str(), args.split_first()) {
-        ("send" | "__send__", Some((first, rest))) if !own_send => match &*first.node {
-            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => (value.clone(), rest),
-            ExprNode::Lit { value: crate::expr::Literal::Str { value } } => (Symbol::from(value.as_str()), rest),
+    // Not looked up as `send` (an unknown name counts as safe), unless the module defines its own `send`, which answers for itself.
+    let own_send = index.get(&Symbol::from("send")).is_some_and(|cid| cid.0.as_str() == joined);
+    let (mut method, mut args): (Symbol, &[Expr]) = (method.clone(), args.as_slice());
+    while matches!(method.as_str(), "send" | "__send__") && !own_send {
+        let Some((first, rest)) = args.split_first() else { break };
+        method = match &*first.node {
+            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.clone(),
+            ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Symbol::from(value.as_str()),
             _ => return false,
-        },
-        _ => (method.clone(), args.as_slice()),
-    };
+        };
+        args = rest;
+    }
     match PLAIN_HELPERS.with(|p| p.borrow().get(&(joined.clone(), method.as_str().to_string())).cloned()) {
         None => true,
         Some(HelperReturn::Plain) => false,
