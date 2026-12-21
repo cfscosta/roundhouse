@@ -217,6 +217,13 @@ module ActiveSupport
   end
 
   # Not `Time.parse`: ActiveSupport's `TimeZone#parse` answers nil for no date and lands an offset in the app's zone.
+  # ActiveSupport's `String#in_time_zone`, `Time.zone.parse(self)`: a nil
+  # receiver has no such method, as in Rails.
+  def self.string_in_time_zone(str)
+    raise NoMethodError, "undefined method 'in_time_zone' for nil" if str.nil?
+    zone_parse(str)
+  end
+
   def self.zone_parse(str)
     parts = Date._parse(str, false)
     return nil if parts.empty?
@@ -268,10 +275,43 @@ module ActiveSupport
     end
   end
 
+  def self.resolve_zone_local(data, y, mo, d, h, mi, s, nsec)
+    guess = Time.utc(y, mo, d, h, mi, s).to_i
+    epoch = guess - data.offset_at(guess - data.offset_at(guess))
+    if epoch + data.offset_at(epoch) != guess
+      # Spring-forward DST gap (e.g. 02:30 in America/New_York): advance by
+      # an hour until the wall time exists, matching Rails' TimeWithZone.
+      later = guess
+      tries = 0
+      while epoch + data.offset_at(epoch) != later && tries < 24
+        later += 3600
+        epoch = later - data.offset_at(later - data.offset_at(later))
+        tries += 1
+      end
+    else
+      # Fall-back repeated wall time: prefer the earlier (daylight) instant.
+      [3600, 1800].each do |step|
+        earlier = epoch - step
+        if earlier + data.offset_at(earlier) == guess
+          epoch = earlier
+          break
+        end
+      end
+    end
+    ActiveSupport.present_in_zone(Time.at(epoch, nsec, :nsec), data)
+  end
+
   class TimeZone
     unless respond_to?(:[])
       def self.[](name)
         lookup(name)
+      end
+    end
+
+    unless method_defined?(:local)
+      def local(*args)
+        t = Time.utc(*args)
+        ActiveSupport.resolve_zone_local(@data, t.year, t.month, t.day, t.hour, t.min, t.sec, t.nsec)
       end
     end
 
@@ -284,10 +324,8 @@ module ActiveSupport
       mday = parts.fetch(:mday, parts[:year] || parts[:mon] ? 1 : now.day)
       sec = parts.fetch(:sec, 0) + parts.fetch(:sec_fraction, 0)
       unless parts[:offset]
-        guess = Time.utc(year, mon, mday, parts.fetch(:hour, 0), parts.fetch(:min, 0), sec.to_i).to_i
-        epoch = guess - @data.offset_at(guess - @data.offset_at(guess))
         nsec = ((sec - sec.to_i) * 1_000_000_000).to_i
-        return ActiveSupport.present_in_zone(Time.at(epoch, nsec, :nsec), @data)
+        return ActiveSupport.resolve_zone_local(@data, year, mon, mday, parts.fetch(:hour, 0), parts.fetch(:min, 0), sec.to_i, nsec)
       end
       ActiveSupport.present_in_zone(Time.new(year, mon, mday, parts.fetch(:hour, 0), parts.fetch(:min, 0), sec, parts[:offset]), @data)
     end
@@ -298,21 +336,42 @@ class Time
   unless respond_to?(:zone)
     def self.zone
       data = ActiveSupport.current_zone
-      if data
-        ActiveSupport::TimeZone.new(data.name, data)
-      else
-        ActiveSupport::TimeZone.new("UTC", ActiveSupport::TimeZoneData.new("UTC", [], [], 0, [], []))
-      end
+      return nil if data.nil?
+      pair = Thread.current[:rh_time_zone_name]
+      name = pair && pair[0].equal?(data) ? pair[1] : data.name
+      ActiveSupport::TimeZone.new(name, data)
     end
 
     def self.zone=(value)
       if value.nil?
         Thread.current[:rh_time_zone] = nil
-      elsif value.is_a?(ActiveSupport::TimeZone)
-        Thread.current[:rh_time_zone] = ActiveSupport.find_zone!(value.name)
+        Thread.current[:rh_time_zone_name] = nil
       else
-        Thread.current[:rh_time_zone] = ActiveSupport.find_zone!(value.to_s)
+        display = value.is_a?(ActiveSupport::TimeZone) ? value.name : value.to_s
+        data = ActiveSupport.find_zone!(display)
+        Thread.current[:rh_time_zone] = data
+        Thread.current[:rh_time_zone_name] = [data, display]
       end
+    end
+  end
+end
+
+# Rails' `Time#in_time_zone(zone = Time.zone)` for dynamic/untyped Time values
+# (e.g. Data/Struct fields or plucked timestamps passed into helpers).
+class Time
+  unless method_defined?(:in_time_zone)
+    def in_time_zone(zone = :__rh_current_zone)
+      # Rails' explicit nil keeps the Time as it is; only an omitted zone is the current one. Not `ActiveSupport.zone`,
+      # which the runtime does not define: a nil zone name is `ActiveSupport.in_time_zone`'s own current zone.
+      return self if zone.nil?
+      zone_name = if zone == :__rh_current_zone
+        nil
+      elsif zone.respond_to?(:name)
+        zone.name
+      else
+        zone.to_s
+      end
+      ActiveSupport.in_time_zone(self, zone_name)
     end
   end
 end

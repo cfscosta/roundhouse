@@ -362,7 +362,26 @@ module ActionText
     end
 
     def content_type
-      self["content-type"]
+      v = self["content-type"]
+      return v unless v == ""
+      b = blob
+      b.nil? ? "" : b.content_type
+    end
+
+    def image?
+      content_type.start_with?("image/")
+    end
+
+    def audio?
+      content_type.start_with?("audio/")
+    end
+
+    def video?
+      content_type.start_with?("video/")
+    end
+
+    def text?
+      content_type.start_with?("text/")
     end
 
     # Rails: `node_attributes["caption"].presence` — nil when the node
@@ -1191,11 +1210,16 @@ module ActionText
       start = 0
       depth_paren = 0
       depth_bracket = 0
+      quote = ""
       i = 0
       n = text.length
       while i < n
         ch = text[i, 1].to_s
-        if ch == "("
+        if quote != ""
+          quote = "" if ch == quote
+        elsif ch == "\"" || ch == "'"
+          quote = ch
+        elsif ch == "("
           depth_paren = depth_paren + 1
         elsif ch == ")" && depth_paren > 0
           depth_paren = depth_paren - 1
@@ -2206,6 +2230,17 @@ module ActionText
     # safe-list sanitizer under Action Text's two allow-lists.
     def self.sanitize_action_text_content(html)
       sanitizer.sanitize(html, tags: allowed_tags, attributes: allowed_attributes)
+    end
+
+    # Rails' `ActionText::ContentHelper#sanitizer_allowed_tags` /
+    # `#sanitizer_allowed_attributes` instance methods (used when a class or
+    # scrubber does `Class.new { include ActionText::ContentHelper }.new`).
+    def sanitizer_allowed_tags
+      ActionText::ContentHelper.allowed_tags
+    end
+
+    def sanitizer_allowed_attributes
+      ActionText::ContentHelper.allowed_attributes
     end
   end
 

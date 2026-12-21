@@ -131,7 +131,6 @@ module ActiveRecord
     @null: bool
     @none: bool
     def unload_records: () -> void
-    def reset: () -> Relation
     def null_relation?: () -> bool
     def explicit_none?: () -> bool
     def mark_null!: () -> void
@@ -292,6 +291,7 @@ module ActiveRecord
     def none: () -> Relation
     def none!: () -> Relation
     def reload: () -> Relation
+    def reset: () -> Relation
     def load: () -> Relation
     def load_async: () -> Relation
     # `records` is `untyped`, NOT `Array[untyped]`: the body only stores

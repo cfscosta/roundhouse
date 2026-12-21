@@ -34,11 +34,18 @@ module Rails
 
     # Rails' `ActiveSupport::CachingKeyGenerator` backed by PBKDF2-HMAC-SHA256
     # over `secret_key_base` (Rails 8.1 default digest and 1000 iterations).
+    # Cached at the class level because `Rails.application` allocates a fresh
+    # `Application` wrapper on each call; secret is snapshotted (`dup.freeze`)
+    # so in-place mutations (`Rails.secret_key_base.replace(...)`) invalidate.
     def key_generator
-      secret = secret_key_base.to_s
+      Rails::Application.cached_key_generator(secret_key_base.to_s)
+    end
+
+    def self.cached_key_generator(secret)
       if @key_generator.nil? || @key_generator_secret != secret
-        @key_generator_secret = secret
-        @key_generator = KeyGenerator.new(secret)
+        snapshot = secret.dup.freeze
+        @key_generator_secret = snapshot
+        @key_generator = KeyGenerator.new(snapshot)
       end
       @key_generator
     end
