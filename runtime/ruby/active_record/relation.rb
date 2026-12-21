@@ -670,8 +670,35 @@ module ActiveRecord
     # The in-place step of `where` / `where!`, the binds as one list.
     def where_args!(condition, args)
       merge_seedable_scope(condition) if condition.is_a?(Hash)
-      add_condition(condition, args, false)
+      if condition.is_a?(Hash)
+        # A clause for each column, as Rails keeps them, another table's
+        # (`where(articles: { title: "a", body: "b" })`) too:
+        # `unscope(where: :body)` then takes that one out.
+        condition.each do |key, value|
+          if value.is_a?(Hash) && other_table_conditions?(key, value)
+            value.each do |column, inner|
+              nested = {}
+              nested[column] = inner
+              one = {}
+              one[key] = nested
+              add_condition(one, args, false)
+            end
+          else
+            one = {}
+            one[key] = value
+            add_condition(one, args, false)
+          end
+        end
+      else
+        add_condition(condition, args, false)
+      end
       self
+    end
+
+    # A Hash on a coded column is its value, as Rails' `has_column?` makes
+    # it, and any other is conditions on the table the key names.
+    def other_table_conditions?(key, value)
+      !(coded_column?(key.to_s) && @model._coded_forces_equality(key.to_s, value))
     end
 
     # An association's scope: `where(fk => owner.id)` that ALSO presets
@@ -745,7 +772,7 @@ module ActiveRecord
       # is always true — sticky null would invert the relation.
       return self if val.is_a?(Array) && val.empty?
       pred = column_predicate(@model.primary_key.to_s, val)
-      push_where("NOT (#{pred})") unless pred.empty?
+      push_where_cols("NOT (#{pred})", [@model.primary_key.to_s]) unless pred.empty?
       self
     end
 
@@ -886,7 +913,8 @@ module ActiveRecord
 
     # `@wheres`, `@where_cols`, and `@where_null` are parallel lists:
     # entry i of cols names the columns a hash-built clause i constrains
-    # (empty for raw SQL / `or` / merge); `@where_null[i]` is true when
+    # (empty for raw SQL / `or` / `and`; a merged clause keeps those it
+    # had, see `merge!`); `@where_null[i]` is true when
     # that clause forced NullRelation. Every push and pop goes through
     # these so the lists cannot drift apart.
     def push_where(sql)
@@ -900,6 +928,9 @@ module ActiveRecord
       @where_null << null_clause
       self
     end
+
+    def where_columns = @where_cols
+    def opaque_wheres? = @opaque_wheres
 
     def pop_where
       own_wheres
@@ -915,10 +946,11 @@ module ActiveRecord
     # bare `unscope(where: :col)` target matches.
     # Rails' `unscope(where: :col)` / `unscope(where: [:a, :b])`: drop
     # every hash-built condition on those columns, keep the rest. Only
-    # the `where:` form exists here, and a clause built from one hash
-    # naming several columns cannot be split, so that case raises
-    # instead of dropping the other columns' conditions. Raw-SQL
-    # clauses are never touched, as in Rails.
+    # the `where:` form exists here. A `where` hash is a clause per key;
+    # one clause that still names several columns (`where.not` of two
+    # keys) cannot be split, so that case raises instead of dropping the
+    # other columns' conditions. Raw-SQL clauses are never touched, as in
+    # Rails.
     def unscope(where: nil)
       spawn.unscope!(where: where)
     end
@@ -1051,7 +1083,7 @@ module ActiveRecord
       own_lists
       @records = nil
       if @opaque_wheres
-        raise NotImplementedError, "unscope(where:) after merge or or: the merged conditions are not attributed to columns here, so they would silently survive"
+        raise NotImplementedError, "unscope(where:) after or, and, a through association's scope or a merge of an SQL condition: their conditions are not attributed to columns here, so they would silently survive"
       end
       targets = []
       if where.is_a?(Symbol) || where.is_a?(String)
@@ -1823,10 +1855,16 @@ module ActiveRecord
 
     def merge!(other)
       unload_records
-      other.where_clauses.each do |w|
-        push_where(w)
-        @opaque_wheres = true
+      # Each clause comes with the columns it is about, so `unscope(where: :discarded_at)`
+      # still finds it here. SQL has none: a range is compiled to it, and could be about any.
+      columns = other.where_columns
+      other.where_clauses.each_with_index do |w, i|
+        push_where_cols(w, columns[i])
+        @opaque_wheres = true if columns[i].empty?
       end
+      @opaque_wheres = true if other.opaque_wheres?
+      # What a record built through the other one starts with, for a relation on the same table.
+      @scope_attributes = @scope_attributes.merge(other.scope_attributes) if other.table_sql == @table
       merge_reference_names!(other)
       merge_orders!(other)
       mark_null! if other.null_relation?
@@ -4405,8 +4443,7 @@ module ActiveRecord
       @hash_columns = []
       parts = []
       hash.each do |key, val|
-        # (a Hash on a coded column is its value, as Rails' `has_column?` makes it, not another table's conditions)
-        if val.is_a?(Hash) && !(coded_column?(key.to_s) && @model._coded_forces_equality(key.to_s, val))
+        if val.is_a?(Hash) && other_table_conditions?(key, val)
           val.each do |col, v|
             qualified = "#{key}.#{col}"
             parts << column_predicate(qualified, v)
