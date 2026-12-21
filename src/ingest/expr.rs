@@ -4017,13 +4017,9 @@ fn ingest_call_block(
                         if let Some(b) = blk.as_block_node() {
                             let mut lambda = ingest_block_node_as_lambda(&b, file, true)?;
                             if constant_id_str(&call.name()) == "lambda" {
-                                if !defines_a_method(enclosing_method)
-                                    && lone_param_beside_unnamed_rest(b.parameters())
-                                    && let ExprNode::Lambda { rest_param, .. } = &mut *lambda.node
-                                {
-                                    *rest_param = None;
-                                }
                                 lambda.set_hint(Some(crate::expr::IrHint::StrictLambdaBlock));
+                            } else {
+                                mark_block_that_takes_a_row_apart(&mut lambda, enclosing_method, &b);
                             }
                             return Ok(Some(lambda));
                         }
@@ -4039,8 +4035,7 @@ fn ingest_call_block(
                 refuse_block_capture(lam.parameters(), file)?;
                 let extra_params = block_extra_params(lam.parameters(), file)?;
                 let params = block_param_names(lam.parameters());
-                let mut rest_param = lambda_rest_param(lam.parameters())
-                    .filter(|_| defines_a_method(enclosing_method) || !lone_param_beside_unnamed_rest(lam.parameters()));
+                let mut rest_param = lambda_rest_param(lam.parameters());
                 let body = unless_shadowed(lam.parameters(), || ingest_block_body(|| lam.parameters(), lam.body(), &mut rest_param, file))?;
                 let block_style = block_style_from_opening(lam.opening_loc().as_slice());
                 let mut lambda = Expr::new(
@@ -4097,8 +4092,30 @@ fn ingest_call_block(
     // `define_method(name) { |*args, &block| … }` and `lambda`/`proc` literals
     // keep their named `&block` parameter so block forwarding works identically
     // to stabby `->(name, &block) { … }`.
-    let keeps_block = defines_a_method(enclosing_method) || matches!(enclosing_method, "lambda" | "proc");
-    Ok(Some(ingest_block_node_as_lambda(&b, file, keeps_block)?))
+    let keeps_block = matches!(
+        enclosing_method,
+        "define_method" | "define_singleton_method" | "lambda" | "proc"
+    );
+    let mut block = ingest_block_node_as_lambda(&b, file, keeps_block)?;
+    mark_block_that_takes_a_row_apart(&mut block, enclosing_method, &b);
+    Ok(Some(block))
+}
+
+/// `rows.map { |id, *| … }` and `{ |id,| … }` bind the first of each row,
+/// `{ |id| … }` the row. The unnamed rest is not in the `Lambda`; beside a
+/// lone parameter it is what takes the row apart, so there a hint keeps it.
+/// Only for the methods that yield an element of a list: what another does
+/// with such a block may go by its arity.
+fn mark_block_that_takes_a_row_apart(block: &mut Expr, method: &str, source: &ruby_prism::BlockNode<'_>) {
+    let lone = matches!(&*block.node, ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, .. }
+        if params.len() == 1 && extra_params.is_empty());
+    let unnamed_rest = source
+        .parameters()
+        .and_then(|node| node.as_block_parameters_node()?.parameters())
+        .is_some_and(|pn| pn.rest().is_some() && pn.posts().iter().next().is_none() && pn.block().is_none());
+    if lone && unnamed_rest && crate::expr::ROW_YIELDING_METHODS.contains(&method) {
+        block.set_hint(Some(crate::expr::IrHint::TakesRowApart));
+    }
 }
 
 /// Ingest a literal block's params/body into a `Lambda` `Expr`. Shared
@@ -4781,37 +4798,8 @@ fn block_rest_param(params_node: Option<Node<'_>>) -> Option<Symbol> {
     let bpn = params_node.as_block_parameters_node()?;
     let pn = bpn.parameters()?;
     let rest = pn.rest()?;
-    if let Some(name) = rest.as_rest_parameter_node().and_then(|rp| rp.name()) {
-        return Some(Symbol::from(constant_id_str(&name)));
-    }
-    // `|id, *|` and `|id,|` bind the first element of an array the block is
-    // given, `|id|` the array itself: beside a lone parameter the unnamed
-    // rest is what takes it apart, so it is kept under a name.
-    let lone = pn.requireds().iter().count() == 1 && pn.optionals().iter().next().is_none();
-    lone.then(|| Symbol::from("__rest"))
-}
-
-/// `define_method(:pick) { |row| … }` takes one argument and no more, and
-/// takes no Array apart, where a block given to any other method lets the
-/// rest go: here `|row, *|` stays as written.
-fn defines_a_method(method: &str) -> bool {
-    matches!(method, "define_method" | "define_singleton_method")
-}
-
-/// `|row, *|` or `|row,|`, and nothing else. A block takes an Array apart
-/// for these; a lambda given as the block (`&lambda { |row, *| … }`) does
-/// not, so written as a block it is `|row|`.
-fn lone_param_beside_unnamed_rest(params_node: Option<Node<'_>>) -> bool {
-    params_node
-        .as_ref()
-        .and_then(|node| node.as_block_parameters_node())
-        .and_then(|bpn| bpn.parameters())
-        .is_some_and(|pn| {
-            pn.requireds().iter().count() == 1
-                && pn.optionals().iter().next().is_none()
-                && pn.posts().iter().next().is_none()
-                && pn.rest().is_some_and(|rest| rest.as_rest_parameter_node().is_none_or(|rp| rp.name().is_none()))
-        })
+    let rp = rest.as_rest_parameter_node()?;
+    Some(Symbol::from(constant_id_str(&rp.name()?)))
 }
 
 /// `block_rest_param` for a `->(...)` literal. A lambda counts its

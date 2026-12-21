@@ -1,8 +1,9 @@
 //! `|id, *|` and `|id,|` take the first of the Array a block is given: the
 //! unnamed rest was dropped, so the block took the Array itself. What is no
-//! Array is the parameter's as it is, and `&lambda { |row, *| … }` takes
-//! nothing apart. The script runs unchanged on Ruby 3.4, the page's test on
-//! Rails 8.1.
+//! Array is the parameter's as it is. Only where an element of a list is
+//! yielded: a callback, a method and a lambda are what they were. The
+//! script runs unchanged on Ruby 3.4, the page's test on Rails 8.1. The
+//! targets that write no Ruby take the row whole, as they did.
 
 use super::emit_and_run;
 
@@ -18,11 +19,32 @@ const PAGE: &str = r##"class Page
   end
 
   def self.by_lambda(rows) = rows.map(&lambda { |row, *| row })
-  def self.by_arrow(rows) = rows.map(&->(row, *) { row })
   def self.by_proc(rows) = rows.map(&proc { |id, *| id })
 
-  define_method(:leaf, &->(row, *) { row })
-  define_method(:sheet, &lambda { |row, *| row })
+  def self.nested(rows) = rows.map { |id, *| rows.sum { |other,| other * id } }
+  def self.read(rows) = rows.select { |id, *| id.present? && id.to_s > "1" }.map { |id, *| id.to_s }
+
+  def self.beside_an_index
+    rows = [ [ "a", "b" ], [ "c", "d" ] ]
+    [ rows.each_with_index.map { |row, *| row.first }, rows.each.with_index(1).select { |row, *| row.join == "cd" } ]
+  end
+
+  def self.counted
+    counts = { "a" => 1, "b" => 2 }
+    [ counts.each_with_index.map { |(name, count), *| count + 1 }, counts.each_value.map { |count,| count } ]
+  end
+
+  define_method(:line) { |row,| row }
+  COUNTED = lambda { |row,| row }
+
+  class Counter
+    def each(&block) = block.arity == 1 ? [ [ 5, 6 ] ].each { |row| block.call(row) } : []
+    def firsts
+      all = []
+      each { |id,| all << id }
+      all
+    end
+  end
 end
 "##;
 
@@ -38,10 +60,20 @@ check("|id,|", Page.heads(rows) == [ 1, 2 ])
 check("|row|", Page.wholes(rows) == rows)
 check("|id, *names|", Page.named(rows) == { 1 => [ "a", "b" ], 2 => [ "c", "d" ] })
 check("&lambda { |row, *| }", Page.by_lambda(rows) == rows)
-check("&->(row, *) { }", Page.by_arrow(rows) == rows)
 check("&proc { |id, *| }", Page.by_proc(rows) == [ 1, 2 ])
-check("define_method(&->(row, *) { })", [ Page.new.leaf(1, 2), Page.new.leaf([ 3, 4 ]) ] == [ 1, [ 3, 4 ] ])
-check("define_method(&lambda { |row, *| })", [ Page.new.sheet(1, 2), Page.new.sheet([ 3, 4 ]) ] == [ 1, [ 3, 4 ] ])
+check("one in another", Page.nested(rows) == [ 3, 6 ])
+check("the row of an enumerator", Page.beside_an_index == [ [ "a", "c" ], [ [ [ "c", "d" ], 2 ] ] ])
+check("the pair of an enumerator", Page.counted == [ [ 2, 3 ], [ 1, 2 ] ])
+check("what its first element is", Page.read(rows) == [ "2" ])
+check("a block's arity", Page::Counter.new.firsts == [ 5 ])
+def one_argument?
+  yield
+  false
+rescue ArgumentError
+  true
+end
+check("define_method { |row,| }", Page.new.line([ 3, 4 ]) == [ 3, 4 ] && one_argument? { Page.new.line(1, 2) })
+check("lambda { |row,| }", Page::COUNTED.call([ 3, 4 ]) == [ 3, 4 ] && one_argument? { Page::COUNTED.call(1, 2) })
 puts "unnamed rest passed"
 "##;
 
@@ -52,73 +84,48 @@ fn an_unnamed_rest_takes_the_first_of_the_array() {
     assert!(run.stdout.contains("unnamed rest passed"), "{}", run.stdout);
 }
 
-/// Jbuilder hands each element to the block as `map` does: a row is taken
-/// apart, a record is not.
+/// In a page, in a Jbuilder template around its keys, and in a callback,
+/// which is handed the record and no list's element.
 #[test]
-fn a_jbuilder_list_takes_the_first_of_each_row() {
+fn a_page_takes_the_first_of_each_row_and_a_callback_its_record() {
     const FILE: &str = "test/controllers/trips_controller_test.rb";
     emit_and_run::real_blog()
+        .edit("config/routes.rb", "  root \"articles#index\"\n", "  root \"articles#index\"\n  get \"/trips\", to: \"trips#index\"\n")
         .edit(
-            "config/routes.rb",
-            "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/trips\", to: \"trips#index\", defaults: { format: :json }\n  get \"/trips/stops\", to: \"trips#stops\", defaults: { format: :json }\n",
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  before_save { |article, *| article.title = article.title.strip }\n  def self.lengths(names) = names.index_with { |name, *| name.length }\n",
         )
         .write(
             "app/controllers/trips_controller.rb",
             r##"class TripsController < ApplicationController
-  before_action { @stops = [ [ "Ghent", 4 ], [ "Lille", 9 ] ] }
-
   def index
-    @articles = Article.order(:id).limit(2)
-  end
-
-  def stops
+    @stops = [ [ "Ghent", 4 ], [ "Lille", 9 ] ]
   end
 end
 "##,
         )
-        .write(
-            "app/views/trips/index.json.jbuilder",
-            r##"json.stops @stops do |town, *|
-  json.town town
-end
-json.towns(@stops) { |town,| json.name town }
-json.waits @stops do |town, *others|
-  json.town town
-  json.wait others.first
-end
-json.articles @articles do |article, *|
-  json.title article.title
-end
-json.rows(@stops, &->(row, *) { json.row row })
-"##,
-        )
-        .write(
-            "app/views/trips/stops.json.jbuilder",
-            r##"json.array! @stops do |town, *|
-  json.town town
-end
-"##,
-        )
+        .write("app/views/trips/index.html.erb", "<ul><% @stops.each do |town, *| %><li><%= town %></li><% end %></ul>\n")
+        .write("app/views/trips/index.json.jbuilder", "@stops.each do |town,|\n  json.far town if town == \"Lille\"\nend\n")
         .write(
             FILE,
             r##"require "test_helper"
 
 class TripsControllerTest < ActionDispatch::IntegrationTest
-  test "a row gives its first, a record itself" do
+  test "a page lists the first of each row" do
     get "/trips"
     assert_response :success
-    answer = JSON.parse(response.body)
-    assert_equal [ { "town" => "Ghent" }, { "town" => "Lille" } ], answer["stops"]
-    assert_equal [ { "name" => "Ghent" }, { "name" => "Lille" } ], answer["towns"]
-    assert_equal [ { "town" => "Ghent", "wait" => 4 }, { "town" => "Lille", "wait" => 9 } ], answer["waits"]
-    assert_equal Article.order(:id).limit(2).map { |article| { "title" => article.title } }, answer["articles"]
-    assert_equal [ { "row" => [ "Ghent", 4 ] }, { "row" => [ "Lille", 9 ] } ], answer["rows"]
+    assert_includes response.body, "<ul><li>Ghent</li><li>Lille</li></ul>"
   end
 
-  test "the whole answer is the list" do
-    get "/trips/stops"
-    assert_equal [ { "town" => "Ghent" }, { "town" => "Lille" } ], JSON.parse(response.body)
+  test "and so does a template that answers JSON" do
+    get "/trips", as: :json
+    assert_equal({ "far" => "Lille" }, JSON.parse(response.body))
+  end
+
+  test "a callback has its record, and a list of names its lengths" do
+    assert_equal "Lille", Article.create!(title: " Lille ", body: "A body long enough.").title
+    assert_equal({ "Ghent" => 5 }, Article.lengths([ "Ghent" ]))
   end
 end
 "##,
@@ -127,17 +134,19 @@ end
         .assert_passes();
 }
 
-/// A lambda is handed the row whole and nothing beside it (`tail` is empty). The block written for it would take the
-/// row apart, so a rest with a name stays refused there.
+/// A target that writes no Ruby is handed what it was handed before.
 #[test]
-fn a_lambda_with_a_named_rest_is_refused_in_a_jbuilder_list() {
-    let (emitted, _) = emit_and_run::real_blog()
-        .write("app/views/articles/rows.json.jbuilder", "json.array! @articles, &->(row, *tail) { json.row row.title; json.tail tail }\n")
-        .write("app/views/articles/keyed.json.jbuilder", "json.rows(@articles, &lambda { |row, *tail| json.row row.title })\n")
-        .emit(roundhouse::project::BuildTarget::Ruby);
-    for view in ["rows", "keyed"] {
-        let source = std::fs::read_to_string(emitted.join(format!("app/views/articles/{view}_json.rb"))).unwrap();
-        assert!(source.contains("jbuilder call with unrecognised arguments not supported"), "{view}:\n{source}");
-        assert!(!source.contains(".map"), "{view}:\n{source}");
+fn a_typed_target_takes_the_element_as_it_did() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  def self.keys = { \"a\" => 1 }.map { |key, *| key }\n  def self.words = [ \"a\", \"b\" ].map { |word,| word.upcase }\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Python);
+    assert!(errors.is_empty(), "{errors:?}");
+    let model = std::fs::read_to_string(emitted.join("app/v2/models.py")).unwrap();
+    for expected in ["[key for key in {", "[word.upper() for word in ["] {
+        assert!(model.contains(expected), "no {expected} in {model}");
     }
 }
