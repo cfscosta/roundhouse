@@ -5831,11 +5831,18 @@ enum HelperReturn {
 
 /// A framework element for the stricter evidence: not `options_for_select`, which hands a String argument back as given.
 /// A String method on a String variable, or on such a call (`name.upcase.strip`), that a SafeBuffer would answer plain.
+/// Not every other method: ActiveSupport keeps a SafeBuffer safe through the rest (`[]`, `slice`, `prepend`, `+`, …),
+/// so only its `UNSAFE_STRING_METHODS` and `gsub` / `sub` count.
 fn plain_string_chain(e: &Expr) -> bool {
     let ExprNode::Send { recv: Some(r), method, block: None, .. } = &*e.node else { return false };
     matches!(e.ty, Some(crate::ty::Ty::Str))
         && matches!(r.ty, Some(crate::ty::Ty::Str))
-        && !matches!(method.as_str(), "+" | "concat" | "<<" | "safe_concat" | "to_s" | "to_str" | "html_safe" | "dup" | "clone" | "freeze" | "itself" | "presence")
+        && matches!(
+            method.as_str(),
+            "capitalize" | "chomp" | "chop" | "delete" | "delete_prefix" | "delete_suffix" | "downcase" | "lstrip" | "next"
+                | "reverse" | "rstrip" | "scrub" | "squeeze" | "strip" | "succ" | "swapcase" | "tr" | "tr_s"
+                | "unicode_normalize" | "upcase" | "gsub" | "sub"
+        )
         && (matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) || plain_string_chain(r))
 }
 
