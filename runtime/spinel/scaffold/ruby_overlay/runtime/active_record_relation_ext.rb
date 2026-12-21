@@ -156,6 +156,30 @@ module ActiveRecord
       lines.join("\n")
     end
 
+    # Dynamic association joins (`joins(:card)`, `joins(card: :column)`,
+    # `left_outer_joins([:column, { card: :board }])`) when the receiver's
+    # model was not statically visible to `lower::scope_chain` (for example,
+    # a relation returned by a helper method). Resolves via `Model._join_tail`
+    # when present and falls back to `reflect_on_association` + target class
+    # metadata so nested Hashes and Arrays compose hop by hop.
+    def joins_specs!(method, specs)
+      raise ArgumentError, "The method .#{method}() must contain arguments." if specs.empty?
+      kind = method == "joins" ? "INNER JOIN" : "LEFT OUTER JOIN"
+      specs.each do |spec|
+        if spec.is_a?(String)
+          joins!(spec)
+        else
+          frags = rh_resolve_join_spec(@model, spec, kind)
+          if frags
+            frags.each { |frag| joins!(frag) }
+          else
+            joins!(spec)
+          end
+        end
+      end
+      self
+    end
+
     # Rails resolves `belongs_to` association names passed to `where` / `find_by` /
     # `where.not` (`where(user: u)`, `where(column: [c1, c2])`, `where(owner: poly)`)
     # into their foreign-key (and polymorphic `*_type`) columns. Lowering rewrites
@@ -522,6 +546,86 @@ module ActiveRecord
     def respond_to_missing?(method, include_private = false)
       @model.respond_to?(method) || [].respond_to?(method) || super
     end
+
+    private
+
+    def rh_resolve_join_spec(from_model, spec, kind)
+      case spec
+      when String
+        [spec]
+      when Symbol
+        frags, _next = rh_resolve_single_join(from_model, spec, kind)
+        frags
+      when Array
+        out = []
+        spec.each do |item|
+          part = rh_resolve_join_spec(from_model, item, kind)
+          return nil if part.nil?
+          out.concat(part)
+        end
+        out
+      when Hash
+        out = []
+        spec.each do |assoc, nested|
+          head, next_model = rh_resolve_single_join(from_model, assoc, kind)
+          return nil if head.nil? || next_model.nil?
+          out.concat(head)
+          tail = rh_resolve_join_spec(next_model, nested, kind)
+          return nil if tail.nil?
+          out.concat(tail)
+        end
+        out
+      end
+    end
+
+    def rh_resolve_single_join(from_model, assoc, kind)
+      return [nil, nil] if from_model.nil?
+      sym = assoc.to_sym
+      target = from_model._association_target_class(sym)
+      if from_model.respond_to?(:_join_tail)
+        tail = from_model._join_tail(sym)
+        unless tail.nil?
+          rendered = kind == "INNER JOIN" ? "#{kind} #{tail}" : "#{kind} #{tail.gsub(" INNER JOIN ", " #{kind} ")}"
+          return [[rendered], target]
+        end
+      end
+      return [nil, nil] unless from_model._association_direct_joinable?(sym)
+      refl = from_model.reflect_on_association(sym)
+      return [nil, nil] if refl.nil? || refl.polymorphic? || target.nil?
+      return [nil, nil] unless target.method(:_default_scope_where).owner == ActiveRecord::Base.singleton_class
+      return [nil, nil] unless target._sti_type_names.empty?
+      fk = refl.foreign_key
+      return [nil, nil] if fk.nil? || fk.empty?
+      adapter = ActiveRecord.adapter
+      from_table = adapter.quote_column_name(from_model.table_name)
+      to_table = adapter.quote_column_name(target.table_name)
+      q_fk = adapter.quote_column_name(fk)
+      frag = case refl.macro
+             when :belongs_to
+               q_pk = adapter.quote_column_name(target.primary_key)
+               "#{kind} #{to_table} ON #{to_table}.#{q_pk} = #{from_table}.#{q_fk}"
+             when :has_many, :has_one
+               q_pk = adapter.quote_column_name(from_model.primary_key)
+               "#{kind} #{to_table} ON #{to_table}.#{q_fk} = #{from_table}.#{q_pk}"
+             else
+               return [nil, nil]
+             end
+      [[frag], target]
+    end
+  end
+
+  module Reflection
+    class AssociationReflection
+      attr_writer :_target_class_name
+
+      def klass
+        cname = @_target_class_name
+        return nil if cname.nil? || cname.empty?
+        Object.const_get(cname)
+      rescue NameError
+        nil
+      end
+    end
   end
 
   module Associations
@@ -716,6 +820,51 @@ module ActiveRecord
         cache_ivar = :"@#{@_assoc_name}_cache"
         @_assoc_owner.instance_variable_set(loaded_ivar, false) if @_assoc_owner.instance_variable_defined?(loaded_ivar)
         @_assoc_owner.instance_variable_set(cache_ivar, nil) if @_assoc_owner.instance_variable_defined?(cache_ivar)
+      end
+    end
+  end
+
+  class Base
+    def self._association_class_name(name)
+      needle = name.to_s
+      names = _association_names
+      cnames = _association_class_names
+      i = names.length - 1
+      while i >= 0
+        return cnames[i].to_s if names[i].to_s == needle
+        i -= 1
+      end
+      ""
+    end
+
+    def self._association_direct_joinable?(name)
+      needle = name.to_s
+      names = _association_names
+      flags = _association_direct_joinable
+      i = names.length - 1
+      while i >= 0
+        return !!flags[i] if names[i].to_s == needle
+        i -= 1
+      end
+      false
+    end
+
+    def self._association_target_class(name)
+      cname = _association_class_name(name)
+      return nil if cname.empty?
+      Object.const_get(cname)
+    rescue NameError
+      nil
+    end
+
+    class << self
+      alias_method :rh_shared_reflect_on_association, :reflect_on_association
+
+      def reflect_on_association(name)
+        refl = rh_shared_reflect_on_association(name)
+        return nil if refl.nil?
+        refl._target_class_name = _association_class_name(name)
+        refl
       end
     end
   end
