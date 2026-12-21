@@ -1391,6 +1391,7 @@ module ActiveStorage
       @attachment_id = 0
       @blob = nil
       @staged = nil
+      @replaced = false
     end
 
     def variations
@@ -1410,6 +1411,14 @@ module ActiveStorage
       staged = @staged
       @staged = nil
       staged
+    end
+
+    # Whether `attach_blob` wrote an attachment directly for a persisted
+    # record since the last check; cancels a pending `record.<attr> = nil`.
+    def take_replaced
+      replaced = @replaced
+      @replaced = false
+      replaced
     end
 
     # The attachment row and its blob, in one join. `attachment_id` 0
@@ -1631,6 +1640,7 @@ module ActiveStorage
       load_row
       current = @blob
       if !(current.nil?) && current.id == blob.id
+        @replaced = true
         return nil
       end
       purge
@@ -1642,6 +1652,7 @@ module ActiveStorage
         "created_at" => ActiveSupport.db_now,
       })
       @row_loaded = false
+      @replaced = true
       nil
     end
 

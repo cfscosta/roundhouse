@@ -3580,7 +3580,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
     let mut generated: Vec<LibraryClass> = Vec::new();
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
-        let mut assocs: Vec<(Symbol, ClassId, Symbol, Symbol, Option<Symbol>, Span)> = Vec::new();
+        let mut assocs: Vec<(Symbol, ClassId, Symbol, Symbol, Option<Symbol>, Option<Symbol>, Span)> = Vec::new();
         for (span, assoc) in model.spanned_associations() {
             let Association::HasOne {
                 name,
@@ -3594,6 +3594,16 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 continue;
             };
             let owner_key = assoc.owner_key();
+            let inverse = app.models.iter().find(|m| m.name == *target).and_then(|target_model| {
+                // Explicit `inverse_of:` first, then automatic inverse matching
+                // this owner and foreign key (same rule as `inverse_seating`).
+                if let Association::HasOne { inverse_of: Some(explicit), .. } = assoc {
+                    if target_model.associations().any(|a| matches!(a, Association::BelongsTo { name: bt, .. } if bt == explicit)) {
+                        return Some(explicit.clone());
+                    }
+                }
+                crate::lower::scope_chain::automatic_inverse(&app.models, model, assoc)
+            });
             assocs.retain(|(n, ..)| n != name);
             assocs.push((
                 name.clone(),
@@ -3601,6 +3611,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 foreign_key.clone(),
                 owner_key,
                 as_interface.clone(),
+                inverse,
                 span,
             ));
         }
@@ -3609,13 +3620,24 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
         }
         let owner = model.name.0.as_str();
         let mut module: Option<LibraryClass> = None;
-        for (name, target, fk, owner_key, as_interface, span) in assocs {
+        for (name, target, fk, owner_key, as_interface, inverse, span) in assocs {
             let n = name.as_str();
             let fk = fk.as_str();
             let owner_key = owner_key.as_str();
             let target_const = target.0.as_str().trim_start_matches("::");
             let poly_line = match as_interface {
                 Some(intf) => format!("    merged[:{}_type] = {:?}\n", intf.as_str(), owner),
+                None => String::new(),
+            };
+            let inverse_line = match inverse {
+                Some(inv) => format!(
+                    "    if record.respond_to?(:_inverse_{inv})\n\
+                     \x20     record._inverse_{inv}(self)\n\
+                     \x20   elsif record.respond_to?(:{inv}=)\n\
+                     \x20     record.{inv} = self\n\
+                     \x20   end\n",
+                    inv = inv.as_str()
+                ),
                 None => String::new(),
             };
             let mut src = String::new();
@@ -3630,6 +3652,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
+                 {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   @{n}_cache = record\n\
                  \x20   @{n}_loaded = true\n\
@@ -3641,6 +3664,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
+                 {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   record.save\n\
                  \x20   @{n}_cache = record\n\
@@ -3653,6 +3677,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
+                 {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   raise ActiveRecord::RecordInvalid, record unless record.save\n\
                  \x20   @{n}_cache = record\n\
