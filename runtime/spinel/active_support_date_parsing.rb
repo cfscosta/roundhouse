@@ -27,7 +27,7 @@ module ActiveSupport
     raise ArgumentError, "invalid date" if parts.nil?
     return nil if parts.empty?
     seconds = parts[:seconds]
-    return ActiveSupport.present(Time.at(seconds)) if seconds
+    return ActiveSupport.present(Time.at(seconds + parts.fetch(:sec_fraction, 0))) if seconds
     now = ActiveSupport.now
     year = parts.fetch(:year, now.year)
     mon = parts.fetch(:mon, now.month)
@@ -39,7 +39,7 @@ module ActiveSupport
     nsec = frac ? (frac * 1_000_000_000).to_i : 0
     offset = parts[:offset]
     return ActiveSupport.local_time(year, mon, mday, hour, min, sec, nsec) if offset.nil?
-    ActiveSupport.present(Time.utc(year, mon, mday, hour, min, sec, nsec / 1000) - offset)
+    ActiveSupport.present(Time.at(Time.utc(year, mon, mday, hour, min, sec).to_i - offset, nsec, :nsec))
   end
 
   def self.format_db_date(value)

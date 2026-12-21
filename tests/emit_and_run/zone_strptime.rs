@@ -29,12 +29,23 @@ const UTC: &str = r##"got = [
   Stamp.at("1577934245", "%s").utc.iso8601,
 ]
 raise got.inspect unless got == ["2020-01-02T00:00:00Z", "2020-01-01T18:04:00Z", "2020-01-02T03:04:05Z"]
+frac = [
+  Stamp.at("1700000000.5", "%s.%N").utc.iso8601(3),
+  Stamp.at("2020-01-02 03:04:05.123456789 +0900", "%Y-%m-%d %H:%M:%S.%N %z").nsec,
+]
+raise frac.inspect unless frac == ["2023-11-14T22:13:20.500Z", 123456789]
 begin
   Stamp.at("nope", "%Y")
   raise "no error"
 rescue ArgumentError => e
   raise e.message unless e.message == "invalid date"
 end
+puts "zone strptime passed"
+"##;
+
+// A wall time the spring-forward gap skips moves on to 03:30, as TimeWithZone does.
+const EASTERN: &str = r##"got = Stamp.at("2024-03-10 02:30", "%Y-%m-%d %H:%M").utc.iso8601
+raise got unless got == "2024-03-10T07:30:00Z"
 puts "zone strptime passed"
 "##;
 
@@ -45,7 +56,7 @@ puts "zone strptime passed"
 
 #[test]
 fn zone_strptime_reads_in_the_apps_zone() {
-    for (zone, script) in [("UTC", UTC), ("Tokyo", TOKYO)] {
+    for (zone, script) in [("UTC", UTC), ("Tokyo", TOKYO), ("Eastern Time (US & Canada)", EASTERN)] {
         let run = app(zone).run_ruby(script);
         run.assert_passes();
         assert!(run.stdout.contains("zone strptime passed"), "{zone}: {}", run.stdout);
@@ -55,7 +66,7 @@ fn zone_strptime_reads_in_the_apps_zone() {
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn zone_strptime_reads_in_the_apps_zone_on_spinel() {
-    for (zone, script) in [("UTC", UTC), ("Tokyo", TOKYO)] {
+    for (zone, script) in [("UTC", UTC), ("Tokyo", TOKYO), ("Eastern Time (US & Canada)", EASTERN)] {
         let run = app(zone).run_spinel(script);
         run.assert_passes();
         assert!(run.stdout.contains("zone strptime passed"), "{zone}: {}", run.stdout);

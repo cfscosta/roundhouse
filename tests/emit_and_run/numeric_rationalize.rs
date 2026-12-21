@@ -11,6 +11,14 @@ const STOCK: &str = r##"class Stock
   def self.sum(a, b)
     (a.to_r + b.rationalize).to_f
   end
+
+  def self.mixed(a)
+    (a.to_r + 0.5).round(2)
+  end
+
+  def self.again(a)
+    a.rationalize.rationalize.to_s
+  end
 end
 "##;
 
@@ -18,8 +26,8 @@ fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog().write("app/models/stock.rb", STOCK)
 }
 
-const ASSERTIONS: &str = r##"got = [Stock.moved(0.1, 0.3), Stock.sum(1.5, 2), 0.1.rationalize.to_s]
-raise got.inspect unless got == [0.2, 3.5, "1/10"]
+const ASSERTIONS: &str = r##"got = [Stock.moved(0.1, 0.3), Stock.sum(1.5, 2), 0.1.rationalize.to_s, Stock.mixed(1), Stock.again(0.5)]
+raise got.inspect unless got == [0.2, 3.5, "1/10", 1.5, "1/2"]
 puts "rationalize passed"
 "##;
 

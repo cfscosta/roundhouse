@@ -2240,6 +2240,14 @@ module ActiveSupport
     return Time.at(Time.local(y, mo, d, h, mi, s).to_i, nsec, :nsec) if zone.nil?
     guess = Time.utc(y, mo, d, h, mi, s).to_i
     epoch = guess - zone.offset_at(guess - zone.offset_at(guess))
+    # A wall time a DST gap skips moves forward an hour at a time until it exists, as TimeWithZone does.
+    later = guess
+    tries = 0
+    while epoch + zone.offset_at(epoch) != later && tries < 24
+      later += 3600
+      epoch = later - zone.offset_at(later - zone.offset_at(later))
+      tries += 1
+    end
     present_in_zone(Time.at(epoch, nsec, :nsec), zone)
   end
 

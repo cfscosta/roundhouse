@@ -2693,6 +2693,15 @@ impl<'a> BodyTyper<'a> {
                 if id.0.as_str() == "BigDecimal" {
                     return bigdecimal_method(method, call_args).unwrap_or_else(unknown);
                 }
+                // Ruby answers a Float for Rational arithmetic with a Float operand.
+                if instance_receiver
+                    && id.0.as_str() == "Rational"
+                    && matches!(method.as_str(), "+" | "-" | "*" | "/" | "**")
+                    && call_args.first().is_some_and(|a| matches!(a.ty, Some(Ty::Float)))
+                    && !self.classes().get(id).is_some_and(|c| c.source_instance_methods.contains(method))
+                {
+                    return Ty::Float;
+                }
                 if instance_receiver
                     && id.0.as_str() == "Rational"
                     && matches!(method.as_str(), "round" | "floor" | "ceil" | "truncate")
