@@ -42,6 +42,8 @@ use crate::ident::Symbol;
 struct Options {
     allow_destroy: bool,
     reject_if: Option<RejectIf>,
+    /// `update_only: true`, which Rails reads for a one-to-one association only.
+    update_only: bool,
 }
 
 /// `reject_if:` (Rails 8.1.4): `:all_blank` skips an entry whose values,
@@ -78,6 +80,7 @@ fn declaration(expr: &Expr) -> Option<(Vec<Symbol>, Options)> {
                     let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node else { return None };
                     match (key.as_str(), &*value.node) {
                         ("allow_destroy", ExprNode::Lit { value: Literal::Bool { value } }) => options.allow_destroy = *value,
+                        ("update_only", ExprNode::Lit { value: Literal::Bool { value } }) => options.update_only = *value,
                         ("reject_if", ExprNode::Lit { value: Literal::Sym { value } }) => {
                             options.reject_if = Some(if value.as_str() == "all_blank" {
                                 RejectIf::AllBlank
@@ -216,6 +219,11 @@ fn targets(
                 }
                 _ => return None,
             };
+            // `update_only:` changes a one-to-one writer (it updates the record there whatever the id), which the
+            // generated source does not do; a collection's writer never reads it.
+            if options.update_only && kind != Kind::HasMany {
+                return None;
+            }
             // The target is one of the app's models (its constructor and
             // `save!` are the ones the generated source calls).
             // An STI subclass (a library class under a model) is built as itself, keyed and inversed as its base.

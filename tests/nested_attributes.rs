@@ -651,3 +651,34 @@ p [Article.find(a.id).remarks.map(&:body), Comment.where(article_id: a.id).count
     run.assert_passes();
     assert_eq!(run.stdout.trim(), r#"[["x"], 1]"#);
 }
+
+/// `update_only: true` is read for a one-to-one association only: on a has_many, activerecord 8.1.4 builds an
+/// entry without an id and updates one with an id, as without the option.
+#[test]
+fn update_only_on_a_has_many_is_ignored_as_rails_ignores_it() {
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "  has_many :comments, dependent: :destroy\n",
+            "  has_many :comments, dependent: :destroy\n  accepts_nested_attributes_for :comments, update_only: true\n",
+        )
+        .run_ruby(
+            r##"a = Article.create!(title: "t", body: "A body long enough to validate.", comments_attributes: [{ commenter: "c", body: "x" }])
+p a.comments.map(&:body)
+a.update(comments_attributes: [{ commenter: "c", body: "y" }, { id: a.comments.first.id, body: "x2" }])
+p Article.find(a.id).comments.map(&:body).sort
+"##,
+        );
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), "[\"x\"]\n[\"x2\", \"y\"]");
+}
+
+/// On a one-to-one association `update_only: true` updates the record there whatever the id, which the generated
+/// writer does not do, so the declaration stays reported.
+#[test]
+fn update_only_on_a_belongs_to_stays_reported() {
+    let (_, errors) = emit_and_run::real_blog()
+        .edit("app/models/comment.rb", "  belongs_to :article\n", "  belongs_to :article\n  accepts_nested_attributes_for :article, update_only: true\n")
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("accepts_nested_attributes_for")), "{errors:#?}");
+}
