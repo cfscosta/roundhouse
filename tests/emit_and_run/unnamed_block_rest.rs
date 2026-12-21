@@ -90,6 +90,7 @@ end
 json.articles @articles do |article, *|
   json.title article.title
 end
+json.rows(@stops, &->(row, *) { json.row row })
 "##,
         )
         .write(
@@ -112,6 +113,7 @@ class TripsControllerTest < ActionDispatch::IntegrationTest
     assert_equal [ { "name" => "Ghent" }, { "name" => "Lille" } ], answer["towns"]
     assert_equal [ { "town" => "Ghent", "wait" => 4 }, { "town" => "Lille", "wait" => 9 } ], answer["waits"]
     assert_equal Article.order(:id).limit(2).map { |article| { "title" => article.title } }, answer["articles"]
+    assert_equal [ { "row" => [ "Ghent", 4 ] }, { "row" => [ "Lille", 9 ] } ], answer["rows"]
   end
 
   test "the whole answer is the list" do
@@ -123,4 +125,19 @@ end
         )
         .run_test(FILE)
         .assert_passes();
+}
+
+/// A lambda is handed the row whole and nothing beside it (`tail` is empty). The block written for it would take the
+/// row apart, so a rest with a name stays refused there.
+#[test]
+fn a_lambda_with_a_named_rest_is_refused_in_a_jbuilder_list() {
+    let (emitted, _) = emit_and_run::real_blog()
+        .write("app/views/articles/rows.json.jbuilder", "json.array! @articles, &->(row, *tail) { json.row row.title; json.tail tail }\n")
+        .write("app/views/articles/keyed.json.jbuilder", "json.rows(@articles, &lambda { |row, *tail| json.row row.title })\n")
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    for view in ["rows", "keyed"] {
+        let source = std::fs::read_to_string(emitted.join(format!("app/views/articles/{view}_json.rb"))).unwrap();
+        assert!(source.contains("jbuilder call with unrecognised arguments not supported"), "{view}:\n{source}");
+        assert!(!source.contains(".map"), "{view}:\n{source}");
+    }
 }

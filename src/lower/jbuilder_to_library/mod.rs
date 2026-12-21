@@ -3502,13 +3502,16 @@ fn block_names_a_parameter(block: &Option<Expr>) -> bool {
 
 /// The element variable, the rest beside it and the body of a
 /// one-parameter block, `do |x| … end` / `{ |x, *| … }`. Anything else is
-/// not the shape.
+/// not the shape, a lambda with a rest (`&->(row, *tail) { … }`) included:
+/// it is handed the element whole, and the block written for it would take
+/// an Array apart.
 fn item_block(block: &Option<Expr>) -> Option<(Symbol, Option<Symbol>, &Expr)> {
     let block = block.as_ref()?;
     let ExprNode::Lambda { extra_params, params, rest_param, body, .. } = &*block.node else {
         return None;
     };
-    if !extra_params.is_empty() {
+    let strict = matches!(block.hint(), Some(crate::expr::IrHint::StrictLambdaBlock));
+    if !extra_params.is_empty() || strict && rest_param.is_some() {
         return None;
     }
     let [item_var] = params.as_slice() else {
