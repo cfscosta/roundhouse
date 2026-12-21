@@ -66,3 +66,13 @@ fn a_module_s_presence_given_an_argument_is_the_module_s() {
     assert!(out.status.success(), "{stderr}");
     assert!(!stderr.contains("Coercion#downcase"), "{stderr}");
 }
+
+/// The same module and caller, run: trimmed, blank and nil inputs.
+#[test]
+fn a_module_s_presence_runs_through_its_caller() {
+    emit_and_run::real_blog()
+        .write("app/models/coercion.rb", "module Coercion\n  module_function\n\n  def presence(str)\n    s = str.to_s.strip\n    s.empty? ? nil : s\n  end\nend\n")
+        .write("app/models/origin.rb", "class Origin\n  def run(payload) = origin(payload)&.downcase\n\n  def origin(payload) = Coercion.presence(payload[\"origin\"])\nend\n")
+        .run_ruby("got = [\" WEB \", \"  \", nil].map { |v| Origin.new.run({ \"origin\" => v }) }\nraise got.inspect unless got == [\"web\", nil, nil]\nputs \"module presence passed\"\n")
+        .assert_passes();
+}
