@@ -1081,7 +1081,9 @@ class ActionResponse
     @location = location
     @flash    = flash
     @cookies  = cookies
-    @content_type = content_type
+    # Not the rendered type alone: a `headers["Content-Type"]` the action set is what the dispatcher sends, as in Rails.
+    set = headers.find { |k, _| k.to_s.downcase == "content-type" }
+    @content_type = set.nil? || set[1].nil? ? content_type : set[1].to_s
     @cache_control_max_age = cache_control_max_age
     @cache_control_public = cache_control_public
     # The full typed store, when the caller has one — `cache_control`
@@ -1114,8 +1116,8 @@ class ActionResponse
 
   def headers
     out = {}
-    @extra_headers.each { |k, v| out[k.to_s.downcase] = v }
     out["content-type"] = @content_type
+    @extra_headers.each { |k, v| out[k.to_s.downcase] = v unless k.to_s.downcase == "content-type" }
     out["location"] = @location unless @location.nil?
     out
   end
@@ -1616,10 +1618,16 @@ class TestBase
   # which turbo-rails JSON-decodes and parses, answering every
   # `<turbo-stream>` element in it.
   def capture_turbo_stream_broadcasts(streamables, &block)
+    from = block && Rails.application.config_turbo_broadcast_delta ? Broadcasts.log.length : 0
     block.call if block
     stream = turbo_stream_name(streamables)
     elements = []
-    Broadcasts.log.each do |entry|
+    log = Broadcasts.log
+    from = 0 if from > log.length
+    i = from
+    while i < log.length
+      entry = log[i]
+      i += 1
       next unless entry[:stream] == stream
       if entry[:action] == :message
         payload = entry[:payload].to_s
@@ -1627,7 +1635,7 @@ class TestBase
         TurboStreamElement.scan(html, elements)
       else
         action = entry[:action].to_s
-        elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s)
+        elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s, entry[:html].to_s)
       end
     end
     elements
@@ -1650,9 +1658,10 @@ class TestBase
   # render_fragment` writes `action` always and `target` for every
   # action but `refresh`.
   class TurboStreamElement
-    def initialize(action, target)
+    def initialize(action, target, html = "")
       @action = action
       @target = target
+      @html = html
     end
 
     # Each `<turbo-stream …>` start tag in `html`, appended to `into`.
@@ -2990,6 +2999,7 @@ module RequestDispatch
     CgiIo.parse_form_into(query, from_query) unless query.empty?
     from_caller = stringify_keys({})
     request_body = +""
+    stringify_scalars = as != :json || wire_method == "GET"
     if params.is_a?(String)
       request_body = params.to_s
       # Rack parses a form-urlencoded String body into the params, as
@@ -2998,10 +3008,30 @@ module RequestDispatch
       CgiIo.parse_form_into(request_body, from_caller) if form_body?(headers)
     else
       params.each do |k, v|
+        key = k.to_s
         if v.is_a?(Hash)
-          from_caller[k.to_s] = stringify_keys(v)
+          nested = stringify_keys(v, stringify_scalars)
+          if stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, nested)
+          else
+            from_caller[key] = nested
+          end
+        elsif v.is_a?(Array)
+          list = stringify_list(v, stringify_scalars)
+          if stringify_scalars && key.end_with?("[]")
+            list.each { |item| CgiIo.assign_form_pair(from_caller, key, item) }
+          elsif stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, list)
+          else
+            from_caller[key] = list
+          end
         else
-          from_caller[k.to_s] = v
+          scalar = stringify_scalars ? stringify_scalar(v) : v
+          if stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, scalar)
+          else
+            from_caller[key] = scalar
+          end
         end
       end
     end
@@ -3091,6 +3121,35 @@ module RequestDispatch
     env["PATH_INFO"]      = request_path
     env["QUERY_STRING"]   = request_query
     controller.request = ActionDispatch::Request.for(env, merged)
+    req_ext = if !path_format.empty?
+      path_format
+    elsif !req_format.nil?
+      req_format.to_s
+    elsif as == :json
+      "json"
+    elsif as == :turbo_stream
+      "turbo_stream"
+    else
+      ""
+    end
+    xhr = env.fetch("HTTP_X_REQUESTED_WITH", "").to_s
+    req_ct = env.fetch("CONTENT_TYPE", "").to_s
+    accept_hdr = env.fetch("HTTP_ACCEPT", "").to_s
+    negotiated_format = if req_ext.empty? && accept_hdr.empty? && xhr.empty? && req_ct.empty?
+      "html"
+    else
+      ActionDispatch::MimeNegotiation.format_name(req_ext, accept_hdr, xhr, req_ct)
+    end
+    controller.request.format = negotiated_format
+    if path_format.empty? && req_format.nil? && as.nil? && negotiated_format != "html" &&
+       controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
+       controller.request_format == :html
+      controller.request_format = :json if negotiated_format == "json"
+      controller.request_format = :turbo_stream if negotiated_format == "turbo_stream"
+      controller.request_format = :rss if negotiated_format == "rss"
+      controller.request_format = :xml if negotiated_format == "xml"
+      controller.request_format = :js if negotiated_format == "js"
+    end
     controller.request.session = controller.session
     # What the gem middleware set in the Rack env (`env["warden"]`), the controller's request env too.
     @__rack_env&.each { |k, v| controller.request.env[k] = v unless controller.request.env.key?(k) }
@@ -3158,13 +3217,14 @@ module RequestDispatch
     # raises into the test, as does every exception under `:none`
     # (campfire's setting). `:all`'s 500 page is not modeled.
     rescues = Rails.application.config_test_show_exceptions != "none"
+    handled_error = false
     begin
       if Db.in_lease?
         cached = Db.query_cache_enabled?
         Db.query_cache_begin unless cached
         Db.read_snapshot_begin if snapshot
         begin
-          controller.process_action(action)
+          dispatch_controller_action(controller, action)
         ensure
           Db.read_snapshot_end if snapshot
           Db.query_cache_end unless cached
@@ -3175,7 +3235,7 @@ module RequestDispatch
           Db.query_cache_begin unless cached
           Db.read_snapshot_begin if snapshot
           begin
-            controller.process_action(action)
+            dispatch_controller_action(controller, action)
           ensure
             Db.read_snapshot_end if snapshot
             Db.query_cache_end unless cached
@@ -3184,6 +3244,7 @@ module RequestDispatch
       end
     rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound => e
       raise e unless rescues
+      handled_error = true
       if controller.request_format == :json
         controller.render(%({"status":404,"error":"Not Found"}), status: 404, content_type: "application/json; charset=UTF-8")
       else
@@ -3191,12 +3252,15 @@ module RequestDispatch
       end
     rescue ActionController::ParameterMissing, ActionController::BadRequest => e
       raise e unless rescues
+      handled_error = true
       controller.render("<h1>400 Bad Request</h1>", status: 400, content_type: "text/html; charset=utf-8")
     rescue ActionController::UnknownFormat => e
       raise e unless rescues
+      handled_error = true
       controller.render(controller.unacceptable_body, status: 406, content_type: controller.unacceptable_content_type)
-    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved => e
+    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidCrossOriginRequest => e
       raise e unless rescues
+      handled_error = true
       controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")
     end
     @__flash = controller.flash
@@ -3212,7 +3276,9 @@ module RequestDispatch
     hi = 0
     hn = controller.headers.size
     while hi < hn
-      copied_headers[controller.headers.key_at(hi)] = controller.headers.val_at(hi)
+      key = controller.headers.key_at(hi)
+      # Not kept for a rescued error: its page answers its own type, as the dispatcher sends it with no extra headers.
+      copied_headers[key] = controller.headers.val_at(hi) unless handled_error && key.to_s.downcase == "content-type"
       hi += 1
     end
     @__response = ActionResponse.new(
@@ -3238,6 +3304,10 @@ module RequestDispatch
     @request = @__request
     @response = @__response
     @__response
+  end
+
+  def dispatch_controller_action(controller, action)
+    controller.process_action(action)
   end
 
   # A `headers:` key as the env spells it — Rails' `Http::Headers#
@@ -3282,31 +3352,39 @@ module RequestDispatch
   # the spinel #585 early-return-vs-Hash-build unification gap, and
   # the Rust/Crystal/Kotlin equivalent of "force the whole signature
   # to Value-everywhere").
-  def stringify_keys(hash)
+  def stringify_keys(hash, stringify_scalars = false)
     out = {}
     hash.each do |k, v|
       if v.is_a?(Hash)
-        out[k.to_s] = stringify_keys(v)
+        out[k.to_s] = stringify_keys(v, stringify_scalars)
       elsif v.is_a?(Array)
         # A form's `items[][name]` arrives as String-keyed hashes too,
         # at any depth of nesting.
-        out[k.to_s] = stringify_list(v)
+        out[k.to_s] = stringify_list(v, stringify_scalars)
       else
-        out[k.to_s] = v
+        out[k.to_s] = stringify_scalars ? stringify_scalar(v) : v
       end
     end
     out
   end
 
-  def stringify_list(list)
+  def stringify_list(list, stringify_scalars = false)
     list.map do |item|
       if item.is_a?(Hash)
-        stringify_keys(item)
+        stringify_keys(item, stringify_scalars)
       elsif item.is_a?(Array)
-        stringify_list(item)
+        stringify_list(item, stringify_scalars)
       else
-        item
+        stringify_scalars ? stringify_scalar(item) : item
       end
+    end
+  end
+
+  def stringify_scalar(v)
+    if v.is_a?(Integer) || v.is_a?(Float) || v.is_a?(Symbol) || v == true || v == false
+      v.to_s
+    else
+      v
     end
   end
 

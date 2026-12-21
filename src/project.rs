@@ -6521,6 +6521,13 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
+    // tests (`require Rails.root.join("db/migrate/...")`) can load and
+    // execute them against `ActiveRecord::Migration` at runtime.
+    let migrate_dir = fixture.join("db/migrate");
+    if migrate_dir.is_dir() {
+        walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
+    }
     // `CableSolid`: config/cable.yml's solid_cable, over the sqlite3 gem
     // the CRuby Db shim loads. JRuby has no sqlite3 gem, so its tree
     // keeps the façade and broadcasts stay in each process there.
@@ -9179,9 +9186,20 @@ fn apply_attachable_locate(files: &mut [(String, String)], app: &App) {
     const UNSIGNED_TAIL: &str = "    # <<< generated: attachable-unsigned\n";
 
     let models = crate::lower::attachable::attachable_models(app);
+    let has_blobs = app
+        .schema
+        .tables
+        .keys()
+        .any(|name| name.as_str() == "active_storage_blobs");
+    let has_any = !models.is_empty() || has_blobs;
     let mut generated = String::from(HEAD);
-    if !models.is_empty() {
+    if has_any {
         generated.push_str("    def self.locate(model_name, id)\n      case model_name\n");
+        if has_blobs && !models.iter().any(|m| m.0.as_str() == "ActiveStorage::Blob") {
+            generated.push_str(
+                "      when \"ActiveStorage::Blob\"\n        ActiveStorage::Blob.find(id)\n",
+            );
+        }
         for model in &models {
             let name = model.0.as_str();
             generated.push_str(&format!(
@@ -9210,7 +9228,7 @@ fn apply_attachable_locate(files: &mut [(String, String)], app: &App) {
         if !path.ends_with("global_id_locator.rb") {
             continue;
         }
-        if !models.is_empty() {
+        if has_any {
             if let Some(start) = content.find(HEAD) {
                 if let Some(rel_end) = content[start..].find(TAIL) {
                     let end = start + rel_end + TAIL.len();
@@ -9489,8 +9507,13 @@ fn apply_app_requires(files: &mut [(String, String)], app: &App, target: Require
     let provided_by_tree = |lib: &str| {
         let require_line = format!("require {lib:?}");
         bundled_libraries().filter(|(konst, feature)| *feature == lib && !crate::gems::preloaded_constant(konst)).any(|(konst, _)| {
+            // Not an app file's declaration: the app required the library, so its `module` reopens the bundled one.
             files.iter().any(|(p, c)| {
-                p.ends_with(".rb") && defines_constant(c, konst) && !requires_feature(c, &require_line)
+                p.ends_with(".rb")
+                    && !p.starts_with("app/")
+                    && !p.starts_with("lib/")
+                    && defines_constant(c, konst)
+                    && !requires_feature(c, &require_line)
             })
         })
     };
@@ -10514,6 +10537,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::UnknownFormat",
     "ActionController::BadRequest",
     "ActionController::InvalidAuthenticityToken",
+    "ActionController::InvalidCrossOriginRequest",
     "ActionController::RoutingError",
     "ActionDispatch::Http::Parameters::ParseError",
     "AbstractController::ActionNotFound",
@@ -11463,6 +11487,34 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
             emit::diagnostics::report_unsupported(
                 expr.span, target, "locking relation",
                 format!("the SQLite locking relation is supplied by the Ruby-family runtime; the {target} runtime ships none"),
+            );
+        }
+        // `format.js` answers JavaScript, which Rails refuses to a GET no XMLHttpRequest asked for
+        // (`verify_same_origin_request`); only the Ruby family's runtime has the request to tell.
+        if !matches!(target, "ruby" | "jruby" | "spinel" | "futamura")
+            && let crate::expr::ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
+            // `format.any(:js)` / `format.all(:js)` register the same arm.
+            && (method.as_str() == "js"
+                || matches!(method.as_str(), "any" | "all")
+                    && args.iter().any(|a| matches!(&*a.node, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "js")))
+            && matches!(&r.ty, Some(crate::ty::Ty::Class { id, .. }) if id.0.as_str() == "ActionController::MimeResponds::Collector")
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "format.js",
+                format!("a `format.js` arm needs Rails' same-origin check of the request, which only the Ruby-family runtime makes; the {target} runtime ships none"),
+            );
+        }
+        // `String#in_time_zone` is the Ruby family's `ActiveSupport.zone_parse`; no strict runtime parses in the app's zone.
+        if crate::emit::ruby::zoneless_in_time_zone(expr).is_some()
+            && !matches!(target, "jruby" | "spinel" | "futamura")
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "String extension",
+                format!("`String#in_time_zone` parses in the app's zone through the Ruby-family runtime; the {target} runtime ships none"),
             );
         }
         // `runtime/ruby/active_record/connection.rb` carries `upsert_all` and the
@@ -15562,7 +15614,7 @@ fn drop_facades_the_program_defines(files: &mut [(String, String)]) {
 /// Constant → bundled library that provides it. One table, read by
 /// both the pass that writes the requires and the gate that checks a
 /// tree for missing ones — a second copy is how the rule drifts.
-const BUNDLED: [(&str, &str); 34] = [
+const BUNDLED: [(&str, &str); 35] = [
     // INERT in our trees, and deliberately: `runtime/spinel/base64.rb`
     // defines `Base64` without requiring the library, which the second
     // condition below reads as "the program defines it" and drops the
@@ -15676,6 +15728,8 @@ const BUNDLED: [(&str, &str); 34] = [
     // `OpenStruct.new(hash)`: a bundled gem on CRuby 4.0; without the
     // require both CRuby and spinel raise NameError on the constant.
     ("OpenStruct", "ostruct"),
+    // `Prism.parse(source)` / `Prism::Node`: Ruby's default parser gem (3.3+).
+    ("Prism", "prism"),
 ];
 
 fn bundled_libraries() -> impl Iterator<Item = (&'static str, &'static str)> {

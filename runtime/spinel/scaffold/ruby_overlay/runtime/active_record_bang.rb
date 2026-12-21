@@ -235,36 +235,31 @@ module ActiveRecord
       alias has_key? key?
 
       def each(&block)
-        entries = _error_entries
-        return entries.each unless block_given?
-        entries.each(&block)
+        return enum_for(:each) unless block_given?
+        _error_entries.each(&block)
         self
       end
 
       def map(&block)
-        entries = _error_entries
-        return entries.map unless block_given?
-        entries.map(&block)
+        return enum_for(:map) unless block_given?
+        _error_entries.map(&block)
       end
       alias collect map
 
       def flat_map(&block)
-        entries = _error_entries
-        return entries.flat_map unless block_given?
-        entries.flat_map(&block)
+        return enum_for(:flat_map) unless block_given?
+        _error_entries.flat_map(&block)
       end
 
       def select(&block)
-        entries = _error_entries
-        return entries.select unless block_given?
-        entries.select(&block)
+        return enum_for(:select) unless block_given?
+        _error_entries.select(&block)
       end
       alias filter select
 
       def reject(&block)
-        entries = _error_entries
-        return entries.reject unless block_given?
-        entries.reject(&block)
+        return enum_for(:reject) unless block_given?
+        _error_entries.reject(&block)
       end
 
       def filter_map(&block)
@@ -365,11 +360,20 @@ module ActiveRecord
 
       def _error_entries
         details = @record.error_details
-        if details.empty? && !empty?
-          to_a.map { |msg| ErrorEntry.new(ActiveRecord::ErrorDetail.new("base", msg.to_s, msg.to_s, msg.to_s, false, true)) }
-        else
-          details.map { |d| ErrorEntry.new(d) }
+        entries = details.map { |d| ErrorEntry.new(d) }
+        if length > details.length
+          seen = Hash.new(0)
+          details.each { |d| seen[d.full_message.to_s] += 1 }
+          to_a.each do |msg|
+            key = msg.to_s
+            if seen[key] > 0
+              seen[key] -= 1
+            else
+              entries << ErrorEntry.new(ActiveRecord::ErrorDetail.new("base", key, key, key, false, true))
+            end
+          end
         end
+        entries
       end
 
       def _resolve_error_symbol(sym, options)
@@ -441,6 +445,17 @@ module ActiveRecord
       ivar = :"@#{key}"
       return instance_variable_get(ivar) if instance_variable_defined?(ivar)
       self[key]
+    end
+
+    # Rails' `attribute_in_database`: parse temporal columns' stored timestamp
+    # strings into zoned `Time` objects, matching `#slice` and column readers.
+    def attribute_in_database(name)
+      val = attribute_was(name.to_s)
+      if val.is_a?(String) && self.class.schema_time_columns.include?(name.to_sym)
+        ActiveSupport.present_db(ActiveSupport.parse_db_time(val))
+      else
+        val
+      end
     end
   end
 
