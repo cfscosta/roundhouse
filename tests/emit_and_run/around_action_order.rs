@@ -17,7 +17,7 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/visit\", to: \"visits#show\"\n  get \"/stay\", to: \"stays#show\"\n  get \"/meal\", to: \"meals#show\"\n  get \"/nap\", to: \"naps#show\"\n  get \"/doze\", to: \"dozes#show\"\n  get \"/leaflet\", to: \"leaflets#show\"\n",
+            "  root \"articles#index\"\n  get \"/visit\", to: \"visits#show\"\n  get \"/stay\", to: \"stays#show\"\n  get \"/meal\", to: \"meals#show\"\n  get \"/nap\", to: \"naps#show\"\n  get \"/doze\", to: \"dozes#show\"\n  get \"/leaflet\", to: \"leaflets#show\"\n  get \"/poster\", to: \"posters#show\"\n  get \"/catalog\", to: \"catalogs#show\"\n  get \"/ticket\", to: \"tickets#show\"\n",
         )
         .write(
             "app/controllers/guarded_controller.rb",
@@ -203,6 +203,58 @@ end
 "#,
         )
         .write(
+            "app/controllers/posters_controller.rb",
+            r#"class PostersController < GuardedController
+  def show
+    fresh_when etag: "second print", template: false
+    @stops << "asked"
+    return if params[:short]
+    @stops << "long"
+  end
+end
+"#,
+        )
+        .write("app/views/posters/show.html.erb", "<p id=\"poster\"><%= @stops.last %></p>\n")
+        .write(
+            "app/controllers/catalogs_controller.rb",
+            r#"class CatalogsController < ApplicationController
+  before_action :answer_from_the_cache
+
+  def show
+    @line = "short"
+    return if params[:short]
+    @line = "long"
+  end
+
+  private
+
+  def answer_from_the_cache
+    fresh_when etag: "third print", template: false
+  end
+end
+"#,
+        )
+        .write("app/views/catalogs/show.html.erb", "<p id=\"catalog\"><%= @line %></p>\n")
+        .write(
+            "app/controllers/tickets_controller.rb",
+            r#"class TicketsController < GuardedController
+  before_action :new
+
+  def show
+    @stops << "show"
+    render plain: "a ticket"
+  end
+
+  private
+
+  def new
+    @stops << "new"
+    head :not_found if params[:full]
+  end
+end
+"#,
+        )
+        .write(
             FILE,
             r#"require "test_helper"
 
@@ -257,6 +309,38 @@ class VisitsControllerTest < ActionDispatch::IntegrationTest
     get "/leaflet", headers: { "If-None-Match" => response.headers["ETag"] }
     assert_response :not_modified
     assert_equal "arrive timed-in timed-out scoped-out", response.headers["X-Stops"]
+  end
+
+  test "an action that asks for a conditional GET renders its template unless that is 304" do
+    get "/poster"
+    assert_response :success
+    assert_select "p#poster", "long"
+    get "/poster", params: { short: "1" }
+    assert_response :success
+    assert_select "p#poster", "asked"
+    get "/poster", params: { short: "1" }, headers: { "If-None-Match" => response.headers["ETag"] }
+    assert_response :not_modified
+    assert_equal "", response.body
+  end
+
+  test "so does one behind a filter that asks" do
+    get "/catalog"
+    assert_select "p#catalog", "long"
+    get "/catalog", params: { short: "1" }
+    assert_response :success
+    assert_select "p#catalog", "short"
+    get "/catalog", params: { short: "1" }, headers: { "If-None-Match" => response.headers["ETag"] }
+    assert_response :not_modified
+    assert_equal "", response.body
+  end
+
+  test "a before_action may be called new" do
+    get "/ticket"
+    assert_response :success
+    assert_equal "arrive timed-in new show timed-out scoped-out reported", response.headers["X-Stops"]
+    get "/ticket", params: { full: "1" }
+    assert_response :not_found
+    assert_equal "arrive timed-in new timed-out scoped-out", response.headers["X-Stops"]
   end
 
   test "an around_action does not read what an after_action answered" do

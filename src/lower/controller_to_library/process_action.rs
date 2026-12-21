@@ -288,7 +288,13 @@ pub(super) fn synthesize_process_action(
     // yield. Only a chain that narrowed (or consulted)
     // `content_security_policy` pays for the call; `write_header`
     // no-ops when the request has no policy.
+    // A halted chain returns before it gets there, so it writes its own.
     if dispatches && (csp_header || chain_mentions_csp(chain)) {
+        for stmt in stmts.iter_mut().filter(|stmt| is_halt_if_performed(stmt)) {
+            if let ExprNode::If { then_branch, .. } = &mut *stmt.node {
+                *then_branch = syn(ExprNode::Seq { exprs: vec![csp_header_stmt(), then_branch.clone()] });
+            }
+        }
         stmts.push(csp_header_stmt());
     }
 
@@ -1636,7 +1642,7 @@ fn handler_search_clause(rescues: &[RescueHandler], exc: &Symbol) -> RescueClaus
 fn around_call(f: &Filter, body: Expr) -> Expr {
     syn(ExprNode::Send {
         recv: None,
-        method: f.target.clone(),
+        method: Symbol::from(method_name_for_action(f.target.as_str())),
         args: vec![],
         block: Some(syn(ExprNode::Lambda {
             extra_params: Vec::new(),
@@ -1752,7 +1758,7 @@ enum Selector<'a> {
 fn filter_dispatch_stmt(f: &Filter, sel: Selector<'_>) -> Expr {
     let target_call = syn(ExprNode::Send {
         recv: None,
-        method: f.target.clone(),
+        method: Symbol::from(method_name_for_action(f.target.as_str())),
         args: vec![],
         block: None,
         parenthesized: false,
