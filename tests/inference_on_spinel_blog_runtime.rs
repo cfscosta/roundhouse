@@ -816,7 +816,10 @@ fn untyped_subexpressions_baseline() {
     // MEASURED 1662 on `ActiveRecord::Result.inserting` (1657): the inlined `insert_all` hands each given row, an
     // attribute Hash of mixed values, to its block and keeps the Hash the block answers (+5, in
     // active_record/connection.rb).
-    const CEILING: usize = 1662;
+    // MEASURED 1670 on what was sent, cast by the column it goes to (1662): the bulk writes' `_cast_written` reads its
+    // unseeded `column` and `text`, and `where` asks `boolean_column?` with its unseeded `col` (+8, in
+    // active_record/connection.rb and relation.rb); connection.rbs and relation.rbs type them for the RBS-paired gate.
+    const CEILING: usize = 1670;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
