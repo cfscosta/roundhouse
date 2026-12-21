@@ -1915,8 +1915,8 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             // so lexical constant lookup (`Reply` inside `FakeSlack`)
             // and qualified class names (`TokenCacheTest::CodedError`)
             // match Ruby.
+            let mut companion_block = String::new();
             if !lowered.inner_classes.is_empty() {
-                let mut companion_block = String::new();
                 for inner in &lowered.inner_classes {
                     let inner_rb_path = PathBuf::from("test")
                         .join(format!("{}_inner.rb", test_file_stem(inner.name.0.as_str())));
@@ -1971,18 +1971,14 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                         companion_block.push('\n');
                     }
                 }
-                // Splice top-level companions ahead of the main class body
-                // but after the file-level `require_relative` headers
-                // produced by `emit_library_class_decl_with_synthesized`.
-                if !companion_block.is_empty() {
-                    emitted.content = splice_after_requires(&emitted.content, &companion_block);
-                }
             }
             // Class-body constant assignments (`TABLE = [...]`) go back
-            // INSIDE the class, at the top of its body — the source's
-            // own scope. When CRuby also nests body classes inside the
-            // class, keep constants ahead of nested classes unless a
-            // constant value references one of the nested classes.
+            // INSIDE the test class, at the top of its body — BEFORE
+            // splicing top-level companion classes ahead of it so
+            // `splice_after_class_header` always targets the test class
+            // header itself. When CRuby also nests body classes inside
+            // the test class, keep constants ahead of nested classes
+            // unless a constant value references one of them.
             let mut consts_block = String::new();
             let mut consts_ref_nested = false;
             if !lowered.constants.is_empty() {
@@ -2013,6 +2009,12 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 if !consts_block.is_empty() {
                     emitted.content = splice_after_class_header(&emitted.content, &consts_block);
                 }
+            }
+            // Splice top-level companions ahead of the main class body
+            // but after the file-level `require_relative` headers
+            // produced by `emit_library_class_decl_with_synthesized`.
+            if !companion_block.is_empty() {
+                emitted.content = splice_after_requires(&emitted.content, &companion_block);
             }
             // Test files need the bootstrap (minitest/autorun + runtime
             // requires + adapter setup) before any model require resolves;
