@@ -248,22 +248,27 @@ fn render_target<'a>(args: &'a [Expr], dir: &str) -> Option<(String, &'a [(Expr,
     Some((format!("{pdir}/_{base}"), entries))
 }
 
-/// Whether a `render` names `partial` by a String literal anywhere among its arguments (`partial: "x"` too).
+/// Whether a `render` names `partial` as its first argument or as `partial:`/`layout:`.
 fn names_partial(args: &[Expr], dir: &str, partial: &str) -> bool {
-    fn strings(e: &Expr, out: &mut Vec<String>) {
-        if let ExprNode::Lit {
+    let str_lit = |e: &Expr| match &*e.node {
+        ExprNode::Lit {
             value: Literal::Str { value },
-        } = &*e.node
-        {
-            out.push(value.clone());
+        } => Some(value.clone()),
+        _ => None,
+    };
+    let mut names: Vec<String> = Vec::new();
+    if let Some(first) = args.first() {
+        names.extend(str_lit(first));
+        if let ExprNode::Hash { entries, .. } = &*first.node {
+            for (k, v) in entries {
+                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "partial" | "layout"))
+                {
+                    names.extend(str_lit(v));
+                }
+            }
         }
-        e.node.for_each_child(&mut |c| strings(c, out));
     }
-    let mut found = Vec::new();
-    for a in args {
-        strings(a, &mut found);
-    }
-    found.iter().any(|name| {
+    names.iter().any(|name| {
         let (pdir, base) = name
             .rsplit_once('/')
             .map(|(d, b)| (d.to_string(), b.to_string()))
@@ -429,6 +434,21 @@ fn redirect(e: &mut Expr, dir: &str, partial: &str, local: &Symbol, shapes: &[Sh
 
 /// A call that changes a list in place on `local` (`model.shift`, `model << x`).
 fn mutates(e: &Expr, local: &Symbol) -> bool {
+    // `model[0] ||= x` writes into the list.
+    if let ExprNode::OpAssign {
+        target: crate::expr::LValue::Index { recv, .. },
+        ..
+    } = &*e.node
+        && local_read(recv).as_ref() == Some(local)
+    {
+        return true;
+    }
+    // `m = model` aliases the list, which a later `m.shift` changes in Rails and not in a copy's fresh literal.
+    if let ExprNode::Assign { value, .. } = &*e.node
+        && local_read(value).as_ref() == Some(local)
+    {
+        return true;
+    }
     if let ExprNode::Send {
         recv: Some(r),
         method,
@@ -703,7 +723,9 @@ fn list_assignments(
         } => {
             let entry = out.entry(name.clone()).or_insert_with(|| Some(Vec::new()));
             match (&*value.node, in_block, entry.as_mut()) {
-                (ExprNode::Array { .. }, false, Some(lists)) => lists.push(value.clone()),
+                (ExprNode::Array { .. }, false, Some(lists)) if shape_of(value).is_some() => {
+                    lists.push(value.clone())
+                }
                 _ => *entry = None,
             }
         }
@@ -752,12 +774,20 @@ fn mark_assignments(e: &mut Expr, local: &Symbol, flag: &Symbol, k: &mut usize) 
             },
         );
         *k += 1;
-        // Ahead of the assignment, which stays the statement's value.
+        // After the assignment (one that raises leaves both as they were), the list read last so it stays the
+        // statement's value.
         let assign = std::mem::replace(e, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+        let value = Expr::new(
+            span,
+            ExprNode::Var {
+                id: crate::ident::VarId(0),
+                name: local.clone(),
+            },
+        );
         *e = Expr::new(
             span,
             ExprNode::Seq {
-                exprs: vec![marker, assign],
+                exprs: vec![assign, marker, value],
             },
         );
         return;

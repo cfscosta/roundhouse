@@ -142,3 +142,23 @@ puts "inner passed"
     run.assert_passes();
     assert!(run.stdout.contains("inner passed"), "{}", run.stdout);
 }
+
+/// Only lists of Symbols and named reads are written in place: `[:admin, Article.new]`, whose record the form
+/// lowering does not read from a list, and a partial list aliased then changed, stay reported.
+#[test]
+fn lists_the_lowering_cannot_read_stay_reported() {
+    for (view, partial) in [
+        ("<% route = [:admin, Article.new] %><%= form_with(model: route) do |f| %><%= f.text_field :title %><% end %>\n", None),
+        (
+            "<%= render \"list_form\", model: [:admin, @article] %>\n",
+            Some("<% m = model %><% m.shift %><%= form_with(model: model) do |f| %><%= f.text_field :title %><% end %>\n"),
+        ),
+    ] {
+        let mut overlay = app().write("app/views/articles/edit.html.erb", view);
+        if let Some(p) = partial {
+            overlay = overlay.write("app/views/articles/_list_form.html.erb", p);
+        }
+        let (_, errors) = overlay.emit(roundhouse::project::BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains("form record list")), "{view}: {errors:#?}");
+    }
+}
