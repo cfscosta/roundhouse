@@ -8476,7 +8476,7 @@ impl Analyzer {
             }
             ExprNode::Raise { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out),
             ExprNode::Return { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, caller, out),
-            ExprNode::Super { args } => {
+            ExprNode::Super { args, .. } => {
                 if let Some(args) = args {
                     for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, caller, out); }
                 }
@@ -12448,6 +12448,20 @@ fn resolve_rbs_declared_ty(ty: &Ty, scope: &str, classes: &HashMap<ClassId, Clas
     }
 }
 
+/// The one of `targets` a constant receiver names: the class it was typed
+/// as, or its path as written, `::Current` the same as `Current`.
+fn named_target(recv: &crate::expr::Expr, targets: &crate::det::HashSet<&ClassId>) -> Option<ClassId> {
+    let ExprNode::Const { path } = &*recv.node else { return None };
+    if let Some(Ty::Class { id, .. }) = &recv.ty
+        && targets.contains(id)
+    {
+        return Some(id.clone());
+    }
+    let written = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+    let candidate = ClassId(Symbol::from(written.as_str()));
+    targets.contains(&candidate).then_some(candidate)
+}
+
 /// Each `<Const>.<name> = <value>` where `<Const>` is one of `targets`,
 /// in tree order: the class, the attribute and the value's type. A
 /// write whose value carries no shape is left out, so one untyped
@@ -12466,46 +12480,42 @@ fn collect_const_attr_writes(
     // so attributes assigned only through scoped `set` still seed their types,
     // skipping any class with a hand-written `def self.set`.
     if let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node {
-        if let ExprNode::Const { path } = &*recv.node {
-            let resolved_id = match &recv.ty {
-                Some(Ty::Class { id, .. }) if targets.contains(id) => Some(id.clone()),
-                _ => {
-                    let joined = path
-                        .iter()
-                        .map(|s| s.as_str())
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("::");
-                    let candidate = ClassId(Symbol::from(joined.as_str()));
-                    targets.contains(&candidate).then_some(candidate)
+        if let Some(target) = named_target(recv, targets) {
+            if block.is_none()
+                && let (Some(attr), [value]) = (method.as_str().strip_suffix('='), args.as_slice())
+            {
+                if let Some(ty) = value.ty.as_ref().filter(|t| !t.is_open()) {
+                    out.push((target, Symbol::from(attr), ty.clone()));
                 }
-            };
-            if let Some(target) = resolved_id {
-                if block.is_none()
-                    && let (Some(attr), [value]) = (method.as_str().strip_suffix('='), args.as_slice())
-                {
-                    if let Some(ty) = value.ty.as_ref().filter(|t| !t.is_open()) {
-                        out.push((target, Symbol::from(attr), ty.clone()));
-                    }
-                } else if method.as_str() == "set"
-                    && !custom_set.contains(&target)
-                    && block.as_ref().is_some_and(|b| matches!(&*b.node, ExprNode::Lambda { .. }))
-                    && let [opts] = args.as_slice()
-                    && let ExprNode::Hash { entries, .. } = &*opts.node
-                {
-                    for (k, v) in entries {
-                        let attr = match &*k.node {
-                            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
-                            ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
-                            _ => None,
-                        };
-                        if let (Some(attr), Some(ty)) = (attr, Analyzer::class_object_expr_ty(v).filter(|t| !t.is_open())) {
-                            out.push((target.clone(), Symbol::from(attr), ty));
-                        }
+            } else if method.as_str() == "set"
+                && !custom_set.contains(&target)
+                && block.as_ref().is_some_and(|b| matches!(&*b.node, ExprNode::Lambda { .. }))
+                && let [opts] = args.as_slice()
+                && let ExprNode::Hash { entries, .. } = &*opts.node
+            {
+                for (k, v) in entries {
+                    let attr = match &*k.node {
+                        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
+                        ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
+                        _ => None,
+                    };
+                    if let (Some(attr), Some(ty)) = (attr, Analyzer::class_object_expr_ty(v).filter(|t| !t.is_open())) {
+                        out.push((target.clone(), Symbol::from(attr), ty));
                     }
                 }
             }
         }
+    }
+    // `||=` and `&&=` write what is on their right, or leave the attribute as it was.
+    if let ExprNode::OpAssign {
+        target: LValue::Attr { recv, name },
+        op: crate::expr::OpAssignOp::OrOr | crate::expr::OpAssignOp::AndAnd,
+        value,
+    } = &*expr.node
+        && let Some(target) = named_target(recv, targets)
+        && let Some(ty) = value.ty.as_ref().filter(|t| !t.is_open())
+    {
+        out.push((target, name.clone(), ty.clone()));
     }
     expr.node.for_each_child(&mut |c| collect_const_attr_writes(c, targets, custom_set, out));
 }
