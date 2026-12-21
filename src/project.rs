@@ -17618,6 +17618,8 @@ pub(crate) fn yaml_contains_literal_credentials(content: &str) -> bool {
                 false
             }
             serde_yaml_ng::Value::Sequence(seq) => seq.iter().any(inspect_value),
+            // A URL anywhere, not only under a String key: a sequence item or a value under a non-String key.
+            serde_yaml_ng::Value::String(s) => url_has_literal_password(s),
             // Not passed over: a tag (`!config {password: ...}`) wraps the mapping it applies to.
             serde_yaml_ng::Value::Tagged(tagged) => inspect_value(&tagged.value),
             _ => false,
@@ -17648,6 +17650,13 @@ mod yaml_credential_tests {
         assert!(has("production:\n  password: abc<%= 1 %>\n"));
         assert!(!has("production:\n  url: postgres://user:<%= ENV['PW'] %>@localhost/app\n"));
         assert!(!has("production:\n  url: <%= ENV['DATABASE_URL'] %>\n"));
+    }
+
+    #[test]
+    fn a_url_in_a_sequence_or_under_a_non_string_key_is_inspected() {
+        assert!(has("hosts:\n  - postgres://user:hunter2@db/app\n"));
+        assert!(has("1: postgres://user:hunter2@db/app\n"));
+        assert!(!has("hosts:\n  - postgres://db/app\n"));
     }
 
     #[test]
