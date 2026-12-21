@@ -109,10 +109,13 @@ if defined?(Turbo::StreamsChannel)
         matched = false
         html.to_s.scan(/<turbo-stream\b([^>]*)>(.*?)<\/turbo-stream>/m) do |attr_str, inner|
           matched = true
-          action = attr_str[/\baction=["']([^"']+)["']/, 1] || "replace"
-          target = attr_str[/\btarget=["']([^"']+)["']/, 1] || ""
+          action_m = attr_str.match(/(?:^|\s)action=(?:"([^"]*)"|'([^']*)')/)
+          action = (action_m && (action_m[1] || action_m[2]))
+          action = "replace" if action.nil? || action.empty?
+          target_m = attr_str.match(/(?:^|\s)target=(?:"([^"]*)"|'([^']*)')/)
+          target = (target_m && (target_m[1] || target_m[2])) || ""
           body = inner[/\A\s*<template>(.*)<\/template>\s*\z/m, 1] || inner
-          extra = attr_str.gsub(/\s*\b(?:action|target)=["'][^"']*["']/, "").strip
+          extra = attr_str.gsub(/(?:^|\s)(?:action|target)=(?:"[^"]*"|'[^']*')/, "").strip
           Broadcasts.record(
             action: action.to_sym,
             stream: stream_name,
@@ -167,13 +170,22 @@ if defined?(Turbo::StreamsChannel)
         locals.each { |k, v| loc_map[k.to_sym] = v }
         meth = mod.method(method_name)
         pos_args = []
+        pending_opt_nils = 0
         kw_args = {}
         meth.parameters.each do |kind, pname|
           case kind
           when :req
+            pending_opt_nils.times { pos_args << nil }
+            pending_opt_nils = 0
             pos_args << loc_map[pname]
           when :opt
-            pos_args << (loc_map.key?(pname) ? loc_map[pname] : nil)
+            if loc_map.key?(pname)
+              pending_opt_nils.times { pos_args << nil }
+              pending_opt_nils = 0
+              pos_args << loc_map[pname]
+            else
+              pending_opt_nils += 1
+            end
           when :keyreq, :key
             kw_args[pname] = loc_map[pname] if loc_map.key?(pname)
           end
