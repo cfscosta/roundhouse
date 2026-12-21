@@ -6288,17 +6288,17 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         let is_chain = is_relation_chain_method(method.as_str())
                             || (method.as_str() == "all" && args.is_empty() && block.is_none())
                             || ctx.assocs.runtime_scopes.contains(&(target.clone(), method.clone()));
-                        // `size`, `empty?` and `any?` are answered by an Array too, the same: only an owner whose
-                        // model declares the association, by its type or its name, takes the relation for them, and
-                        // not where the reader alone counts right (`has_many_reader_counts`). Any other keeps the
-                        // reader's Array, as an object that is no model must.
+                        // `size`, `empty?` and `any?` are answered by an Array too, the same: only an owner with a
+                        // model that declares the association, by its type or its name, takes the relation for them,
+                        // and not where the reader alone counts right (`has_many_reader_counts`). Any other keeps the
+                        // reader's Array.
                         let asks_cardinality =
                             args.is_empty() && block.is_none() && matches!(method.as_str(), "size" | "empty?" | "any?");
-                        let cardinality_owner = owner_model.as_ref().is_some_and(|m| {
-                            !ctx.assocs.has_many_reader_counts.contains(&(m.clone(), aname.clone()))
-                        }) && !matches!(ir.ty.as_ref(), Some(crate::ty::Ty::Class { id, .. }) if !ctx.assocs.is_model(id));
+                        let counted_model = owner_model.as_ref().filter(|m| {
+                            asks_cardinality && !ctx.assocs.has_many_reader_counts.contains(&((*m).clone(), aname.clone()))
+                        });
                         let is_term = is_relation_terminal(method.as_str(), &args, block.as_ref())
-                            && (!asks_cardinality || cardinality_owner);
+                            && (!asks_cardinality || counted_model.is_some());
                         // A registered class method takes the same
                         // threaded relation a scope does, but reads it as
                         // its CREATE scope rather than as a filter — so
@@ -6342,12 +6342,17 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             // (the seed's `fk IS NULL` would count rows that belong to no owner). The reader is that
                             // Array, with no relation built. A model that holds records apart from its target answers
                             // from the held-records helper while it holds any, as Rails counts unsaved ones too.
-                            if is_term && asks_cardinality {
+                            //
+                            // The owner is asked for its class first, `self` too: a type or a name says which model it
+                            // should be, and a local assigned again in a block, a method overridden below, a block run
+                            // on another object make it a `Board`, whose key would count another author's posts. One
+                            // that is not the model answers from its own reader.
+                            if let Some(model) = counted_model {
                                 let ty = expr.ty.clone();
-                                // The answer names the owner up to seven times. Rails reads it once, and an owner
+                                // The answer names the owner up to eight times. Rails reads it once, and an owner
                                 // that is a call (`Author.first`, a has_one reader, a helper) is read once here too:
                                 // its first mention, the condition's first operand, which always runs, assigns it to
-                                // a local (`(owner = …).loaded?`), and every other mention reads that local. The local
+                                // a local (`(owner = …).is_a?`), and every other mention reads that local. The local
                                 // is named by the call's place, as `memoize_finder_owner`'s: no other call assigns it.
                                 let (first, rest) = if owner_repeats_safely(ir) {
                                     (ir.clone(), ir.clone())
@@ -6360,27 +6365,21 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                     assign.ty = ir.ty.clone();
                                     (assign, bound)
                                 };
-                                // An owner no type says is a model is taken for one by its name alone (`author`), and may be
-                                // any object with such a reader: a `Board`, whose key would count another author's posts. It
-                                // is asked first, and answers from its own reader when it is not that model.
-                                let named = owner_model.as_ref().filter(|_| {
-                                    !matches!(&*ir.node, ExprNode::SelfRef) && ctx.assocs.owner_models(ir, aname).is_none()
-                                });
-                                let is_named =
-                                    named.map(|m| put(span, Some(first.clone()), Symbol::from("is_a?"), vec![const_expr(span, m)], None, true));
-                                let first = if is_named.is_some() { rest.clone() } else { first };
                                 let read = |m: String| put(span, Some(rest.clone()), Symbol::from(m), vec![], None, false);
-                                let read_first = |m: String| put(span, Some(first.clone()), Symbol::from(m), vec![], None, false);
                                 let either = |op, left, right| {
                                     syn(span, ExprNode::BoolOp { op, surface: crate::expr::BoolOpSurface::Symbol, left, right })
                                 };
-                                let in_hand = if held {
+                                let is_model = put(span, Some(first), Symbol::from("is_a?"), vec![const_expr(span, model)], None, true);
+                                let another = put(span, Some(is_model), Symbol::from("!"), vec![], None, false);
+                                let loaded = read(format!("{aname}_loaded?"));
+                                let from_reader = if held {
                                     let none_held = put(span, Some(read(format!("__held_{aname}_list"))), Symbol::from("empty?"), vec![], None, false);
-                                    either(crate::expr::BoolOpKind::And, read_first(format!("{aname}_loaded?")), none_held)
+                                    either(crate::expr::BoolOpKind::Or, another, either(crate::expr::BoolOpKind::And, loaded, none_held))
                                 } else {
-                                    either(crate::expr::BoolOpKind::Or, read_first("new_record?".to_string()), read(format!("{aname}_loaded?")))
+                                    let new = either(crate::expr::BoolOpKind::Or, another, read("new_record?".to_string()));
+                                    either(crate::expr::BoolOpKind::Or, new, loaded)
                                 };
-                                let from_hand = put(span, Some(read(aname.to_string())), method.clone(), vec![], None, false);
+                                let own = put(span, Some(read(aname.to_string())), method.clone(), vec![], None, false);
                                 let mut seed = seed;
                                 replace_owner(&mut seed, ir, &rest);
                                 let asked = if held {
@@ -6388,13 +6387,8 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 } else {
                                     put(span, Some(seed), method, vec![], None, false)
                                 };
-                                *expr = syn(span, ExprNode::If { cond: in_hand, then_branch: from_hand.clone(), else_branch: asked });
-                                expr.ty = ty.clone();
-                                if let Some(is_named) = is_named {
-                                    let answer = expr.clone();
-                                    *expr = syn(span, ExprNode::If { cond: is_named, then_branch: answer, else_branch: from_hand });
-                                    expr.ty = ty;
-                                }
+                                *expr = syn(span, ExprNode::If { cond: from_reader, then_branch: own, else_branch: asked });
+                                expr.ty = ty;
                                 return None;
                             }
                             // A collection terminal on a model that holds

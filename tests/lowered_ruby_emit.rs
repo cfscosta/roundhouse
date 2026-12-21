@@ -1497,8 +1497,8 @@ fn lowered_article_partial_pluralize_uses_inflector() {
     // count is the association's `size`: the loaded rows, or a COUNT
     // (`tests/emit_and_run/has_many_cardinality.rs`).
     let owner = src
-        .split_once("Inflector.pluralize_formatted((if (")
-        .and_then(|(_, rest)| rest.split_once(" = article)."))
+        .split_once("Inflector.pluralize_formatted((if !((")
+        .and_then(|(_, rest)| rest.split_once(" = article).is_a?(Article))"))
         .map_or("", |(name, _)| name);
     assert!(
         owner.starts_with("__rh_comments_")

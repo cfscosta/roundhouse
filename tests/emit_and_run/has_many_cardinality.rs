@@ -96,11 +96,6 @@ end
     Author.first.posts.size
   end
 
-  def self.basket_size
-    basket = Basket.new
-    basket.posts.size
-  end
-
   # Two owners of different models, each read once, behind the same association name in one method.
   def self.two_owners
     [Author.first.posts.size, Board.first.posts.size]
@@ -172,12 +167,6 @@ end
 "##)
         .write("app/models/project.rb", r##"class Project < ApplicationRecord
   belongs_to :account
-end
-"##)
-        .write("app/models/basket.rb", r##"class Basket
-  def posts
-    [1, 2]
-  end
 end
 "##)
         .write("app/models/desk.rb", r##"class Desk < ApplicationRecord
@@ -289,12 +278,11 @@ expect("preloaded queries", log, [])
 built = objects { Probe.size_of(loaded) } - objects { loaded.posts.size }
 raise "a loaded target's size builds #{built} objects more than its reader" if built > 2
 
-# A query as the owner runs once; an object that is no model answers from its own Array.
+# A query as the owner runs once.
 got, log = queries { Probe.first_size }
 expect("query owner answers", got, 3)
 expect("query owner queries", log.length, 2)
 raise "query owner reads the rows: #{log.inspect}" unless log[1].include?("COUNT(")
-expect("plain object", Probe.basket_size, 2)
 board = Board.create!(name: "b")
 Post.create!(title: "pinned", board_id: board.id)
 got, log = queries { Probe.two_owners }
@@ -372,7 +360,11 @@ fn probed(method: &str) -> emit_and_run::Overlay {
 fn the_calls_beside_a_has_many_size_keep_the_reader_s_array() {
     probed(
         r##"  def self.beside(author)
-    [author.posts.size, author.posts.any?(Post), author.posts.any?(Basket), author.posts.first(2).length]
+    [author.posts.size, author.posts.any?(Post), author.posts.any?(Board), author.posts.first(2).length]
+  end
+
+  def self.beside_each(id)
+    [beside(Author.find(id)), beside(preloaded(id))]
   end
 
   def self.beside_held(shelf)
@@ -380,7 +372,7 @@ fn the_calls_beside_a_has_many_size_keep_the_reader_s_array() {
   end
 
   def self.beside_a_query(author)
-    [author.posts.where(title: "p0").count, author.posts.any?(Post), author.posts.any?(Basket)]
+    [author.posts.where(title: "p0").count, author.posts.any?(Post), author.posts.any?(Board)]
   end
 "##,
     )
@@ -389,8 +381,10 @@ fn the_calls_beside_a_has_many_size_keep_the_reader_s_array() {
 3.times { |i| Post.create!(title: "p#{i}", author_id: a.id) }
 shelf = Shelf.create!(name: "s")
 Book.create!(title: "one", shelf_id: shelf.id)
-got = [Probe.beside(Author.find(a.id)), Probe.beside(Probe.preloaded(a.id)),
-       Probe.beside_held(Probe.shelf_with_built_book(shelf.id)), Probe.beside_a_query(Author.find(a.id))]
+got = []
+log = Db.capture_sql { got = Probe.beside_each(a.id) }
+raise "size is not counted: #{log.inspect}" unless log.count { |sql| sql.include?("COUNT(") } == 1
+got += [Probe.beside_held(Probe.shelf_with_built_book(shelf.id)), Probe.beside_a_query(Author.find(a.id))]
 want = [[3, true, false, 2], [3, true, false, 2], [2, ["draft"], 2], [1, true, false]]
 raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
 "##,
@@ -401,17 +395,31 @@ raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
 /// A record read as an `Author` may be a subclass's (`Editor`, its body `body`), whose own `posts` is the reader Rails
 /// counts, loaded or not.
 fn own_reader(body: &str) {
-    probed("  def self.cardinality(author)\n    [author.posts.size, author.posts.empty?, author.posts.any?]\n  end\n")
-        .edit("db/schema.rb", "create_table \"authors\", force: :cascade do |t|\n", "create_table \"authors\", force: :cascade do |t|\n    t.string \"type\"\n")
-        .write("app/models/concerns/curated.rb", "module Curated\n  def posts\n    super.reject { |post| post.title == \"draft\" }\n  end\nend\n")
-        .write("app/models/editor.rb", &format!("class Editor < Author\n{body}end\n"))
+    own_reader_in(with_editor(body));
+}
+
+fn with_editor(body: &str) -> emit_and_run::Overlay {
+    probed(READ_AS_AUTHOR).write("app/models/editor.rb", &format!("class Editor < Author\n{body}end\n"))
+}
+
+const CURATED: &str = "module Curated\n  def posts\n    super.reject { |post| post.title == \"draft\" }\n  end\nend\n";
+
+const READ_AS_AUTHOR: &str = r##"  def self.read_as_author(id)
+    [Author.find(id), Author.includes(:posts).find(id)].map do |author|
+      [author.posts.size, author.posts.empty?, author.posts.any?]
+    end
+  end
+"##;
+
+fn own_reader_in(app: emit_and_run::Overlay) {
+    app.edit("db/schema.rb", "create_table \"authors\", force: :cascade do |t|\n", "create_table \"authors\", force: :cascade do |t|\n    t.string \"type\"\n")
         .run_ruby(
             r##"editor = Editor.create!(name: "e")
 Post.create!(title: "draft", author_id: editor.id)
-got = [Probe.cardinality(Author.find(editor.id)), Probe.cardinality(Probe.preloaded(editor.id))]
+got = Probe.read_as_author(editor.id)
 Post.create!(title: "out", author_id: editor.id)
-got << Probe.cardinality(Author.find(editor.id))
-want = [[0, true, false], [0, true, false], [1, false, true]]
+got += Probe.read_as_author(editor.id)
+want = [[0, true, false]] * 2 + [[1, false, true]] * 2
 raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
 "##,
         )
@@ -421,6 +429,10 @@ raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
 #[test]
 fn a_subclass_s_own_reader_is_the_one_counted() {
     own_reader("  def posts\n    super.reject { |post| post.title == \"draft\" }\n  end\n");
+}
+
+#[test]
+fn a_reader_a_subclass_defines_by_a_call_is_the_one_counted() {
     for call in ["define_method(:posts)", "define_method(\"posts\")", "self.define_method(:posts)"] {
         own_reader(&format!("  {call} {{ super().reject {{ |post| post.title == \"draft\" }} }}\n"));
     }
@@ -428,27 +440,69 @@ fn a_subclass_s_own_reader_is_the_one_counted() {
 
 #[test]
 fn a_module_s_reader_in_a_subclass_is_the_one_counted() {
-    own_reader("  include Curated\n");
-    own_reader("  prepend Curated\n");
+    for mixin in ["include", "prepend"] {
+        own_reader_in(with_editor(&format!("  {mixin} Curated\n")).write("app/models/concerns/curated.rb", CURATED));
+    }
 }
 
-/// A local named after the model may hold an object that is none, whose `posts` is its own Array.
+/// A local named after the model may hold an object that is none, or a record of a model with a `posts` of its own that
+/// is no association: each answers from its own reader.
 #[test]
-fn an_owner_that_may_be_no_model_keeps_its_own_array() {
-    probed("  def self.either(model)\n    author = model ? Author.first : Basket.new\n    [author.posts.size, author.posts.empty?, author.posts.any?]\n  end\n")
+fn an_owner_that_may_be_another_class_keeps_its_own_reader() {
+    probed(
+        r##"  def self.author_or_basket(model)
+    author = model ? Author.first : Basket.new
+    [author.posts.size, author.posts.empty?, author.posts.any?]
+  end
+
+  def self.author_or_shelf(model)
+    author = model ? Author.first : Shelf.first
+    [author.posts.size, author.posts.empty?, author.posts.any?]
+  end
+
+  def self.basket_size
+    basket = Basket.new
+    basket.posts.size
+  end
+"##,
+    )
+    .write("app/models/basket.rb", "class Basket\n  def posts\n    [1, 2]\n  end\nend\n")
+    .edit("app/models/shelf.rb", "  has_many :books\n", "  has_many :books\n\n  def posts\n    []\n  end\n")
+    .run_ruby(
+        r##"a = Author.create!(name: "a")
+3.times { |i| Post.create!(title: "p#{i}", author_id: a.id) }
+Shelf.create!(name: "s")
+got = [true, false].flat_map { |model| [Probe.author_or_basket(model), Probe.author_or_shelf(model)] } + [Probe.basket_size]
+want = [[3, false, true], [3, false, true], [2, false, true], [0, true, false], 2]
+raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
+"##,
+    )
+    .assert_passes();
+}
+
+/// A union's arm that has no `posts` at all is not passed over for the arm its name picks: the call Rails refuses is
+/// `posts`, and it is `posts` that is refused.
+#[test]
+fn an_arm_without_the_association_keeps_the_reader() {
+    probed("  def self.either(model)\n    author = model ? Author.first : Shelf.first\n    author.posts.size\n  end\n")
         .run_ruby(
             r##"a = Author.create!(name: "a")
 3.times { |i| Post.create!(title: "p#{i}", author_id: a.id) }
-got = [Probe.either(true), Probe.either(false)]
-want = [[3, false, true], [2, false, true]]
-raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
+Shelf.create!(name: "s")
+raise "an Author's" unless Probe.either(true) == 3
+refused = begin
+  Probe.either(false)
+rescue NoMethodError => e
+  e.name
+end
+raise "#{refused.inspect}, Rails :posts" unless refused == :posts
 "##,
         )
         .assert_passes();
 }
 
 /// A parameter no type says is a model may hold a record of another one, whose key would count another author's posts,
-/// or an object that is none: each answers from its own reader.
+/// or an object that is none: it is asked its class, once, and each of those answers from its own reader.
 #[test]
 fn an_owner_known_by_its_name_alone_is_asked_its_class() {
     probed("  # No call in the app says what `author` is.\n  def self.named(author)\n    [author.posts.size, author.posts.empty?, author.posts.any?]\n  end\n\n  def self.named_by_a_call(page)\n    page.author.posts.size\n  end\n")
@@ -458,22 +512,153 @@ fn an_owner_known_by_its_name_alone_is_asked_its_class() {
 board = Board.create!(name: "b")
 Post.create!(title: "pinned", board_id: board.id)
 raise "the two keys must be the same" unless a.id == board.id
-got = [Author.find(a.id), Board.find(board.id), Basket.new].map { |owner| Probe.named(owner) }
+owners = [Author.find(a.id), Board.find(board.id), Struct.new(:posts).new([1, 2])]
+got = nil
+log = Db.capture_sql { got = owners.map { |owner| Probe.named(owner) } }
 want = [[3, false, true], [1, false, true], [2, false, true]]
 raise "#{got.inspect}, Rails #{want.inspect}" unless got == want
+raise "the author's posts are read: #{log.inspect}" if log.any? { |sql| sql.include?("title") && sql.include?("author_id = ") }
 Page = Struct.new(:owner, :reads) do
   def author
     self.reads += 1
     owner
   end
 end
-[[Author.find(a.id), 3], [Board.find(board.id), 1]].each do |owner, size|
-  page = Page.new(owner, 0)
-  got = [Probe.named_by_a_call(page), page.reads]
-  raise "#{owner.class}: #{got.inspect}, Rails #{[size, 1].inspect}" unless got == [size, 1]
-end
+got = owners.map { |owner| page = Page.new(owner, 0); [Probe.named_by_a_call(page), page.reads] }
+raise "#{got.inspect}, Rails [[3, 1], [1, 1], [2, 1]]" unless got == [[3, 1], [1, 1], [2, 1]]
 "##,
         )
+        .assert_passes();
+}
+
+/// An author with three posts and a board with none, under one id: a count by the wrong key answers three.
+const AUTHOR_AND_BOARD: &str = r##"author = Author.create!(name: "a")
+3.times { |i| Post.create!(title: "p#{i}", author_id: author.id) }
+board = Board.create!(name: "b")
+raise "the two keys must be the same" unless author.id == board.id
+OF_AUTHOR = [3, false, true]
+OF_BOARD = [0, true, false]
+def expect(label, got, want)
+  raise "#{label}: #{got.inspect}, Rails #{want.inspect}" unless got == want
+end
+"##;
+
+/// A type says which model an owner should be, not which it is: a local is assigned again in a block, an ivar in a method
+/// called in between, a reader is another one below, a method is called by reference. The record's own reader answers.
+#[test]
+fn an_owner_that_is_not_what_its_type_says_keeps_its_own_reader() {
+    probed(
+        r##"  def self.three(owner)
+    [owner.posts.size, owner.posts.empty?, owner.posts.any?]
+  end
+
+  def self.three_by_reference
+    [three(Author.first), Board.all.to_a.map(&method(:three))]
+  end
+
+  def self.assigned_in_a_block
+    owner = Author.first
+    [1].each { |_| owner = Board.first }
+    [owner.posts.size, owner.posts.empty?, owner.posts.any?]
+  end
+
+  def self.assigned_in_a_loop
+    owner = Author.first
+    2.times.map do
+      answer = [owner.posts.size, owner.posts.empty?, owner.posts.any?]
+      owner = Board.first
+      answer
+    end
+  end
+
+  # A shelf holds the books built on it, so its count asks the held ones too.
+  def self.assigned_past_a_shelf
+    owner = Shelf.first
+    [1].each { |_| owner = Struct.new(:books).new([1, 2]) }
+    [owner.books.size, owner.books.empty?, owner.books.any?]
+  end
+"##,
+    )
+    .write("app/models/report.rb", "class Report
+  def owner
+    Author.first
+  end
+
+  def three
+    [owner.posts.size, owner.posts.empty?, owner.posts.any?]
+  end
+
+  def three_after_a_turn
+    @owner = Author.first
+    turn
+    [@owner.posts.size, @owner.posts.empty?, @owner.posts.any?]
+  end
+
+  def turn
+    @owner = Board.first
+  end
+end
+")
+    .write("app/models/board_report.rb", "class BoardReport < Report
+  def owner
+    Board.first
+  end
+end
+")
+    .run_ruby(&format!(
+        "{AUTHOR_AND_BOARD}{}",
+        r##"Shelf.create!(name: "s")
+expect("by reference", Probe.three_by_reference, [OF_AUTHOR, [OF_BOARD]])
+expect("in a block", Probe.assigned_in_a_block, OF_BOARD)
+expect("in a loop", Probe.assigned_in_a_loop, [OF_AUTHOR, OF_BOARD])
+expect("past a shelf", Probe.assigned_past_a_shelf, [2, false, true])
+expect("overridden below", [Report.new.three, BoardReport.new.three], [OF_AUTHOR, OF_BOARD])
+expect("an ivar", Report.new.three_after_a_turn, OF_BOARD)
+"##
+    ))
+    .assert_passes();
+}
+
+/// `self` may be another model's record too: in a block it runs, in a concern under a model's name that another model
+/// includes, in a concern an initializer gives to another model.
+#[test]
+fn a_self_of_another_model_keeps_its_own_reader() {
+    app()
+        .edit("app/models/author.rb", "  has_many :posts
+", "  include Countable
+  has_many :posts
+
+  def three_of(board)
+    board.instance_eval { [posts.size, posts.empty?, posts.any?] }
+  end
+")
+        .edit("app/models/board.rb", "  has_many :posts
+", "  include Author::Tallied
+  has_many :posts
+")
+        .write("app/models/concerns/countable.rb", "module Countable
+  def three
+    [posts.size, posts.empty?, posts.any?]
+  end
+end
+")
+        .write("app/models/author/tallied.rb", "module Author::Tallied
+  def tally
+    [posts.size, posts.empty?, posts.any?]
+  end
+end
+")
+        .write("config/initializers/countable.rb", "Rails.application.config.to_prepare do
+  Board.include(Countable)
+end
+")
+        .run_ruby(&format!(
+            "{AUTHOR_AND_BOARD}{}",
+            r##"expect("in a block", author.three_of(board), OF_BOARD)
+expect("in a model's concern", board.tally, OF_BOARD)
+expect("in a concern", [author.three, board.three], [OF_AUTHOR, OF_BOARD])
+"##
+        ))
         .assert_passes();
 }
 
