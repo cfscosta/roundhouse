@@ -484,9 +484,14 @@ fn emit_form_inline(
     // If the block body still references the builder variable after inlining
     // (e.g. passing `form` to a helper `inbox_shape_fields(form)` or calling a
     // builder method that wasn't macro-inlined), bind a runtime FormBuilder so
-    // the local resolves instead of raising NameError.
+    // the local resolves instead of raising NameError. Require at least one
+    // accumulator write in `body_stmts` so a bare Ruby-expression brace block
+    // like `form_with(url: "/b") { |f| f.text_field(:q) }` (whose return value
+    // `walk_counting` does not capture) fails loudly rather than silently
+    // rendering an empty `<form>`.
     if !builder_bound
         && !form_param_str.is_empty()
+        && body_stmts.iter().any(|s| expr_writes_accumulator(s, &inner_ctx.accumulator))
         && body_stmts.iter().any(|s| expr_references_form_param(s, form_param_str))
     {
         let fallback_builder = custom_builder(args).unwrap_or_else(|| {
@@ -2098,6 +2103,24 @@ fn find_kwarg_local_name(args: &[Expr]) -> Option<String> {
     None
 }
 
+
+/// True when `expr` writes to the ERB accumulator (`<acc> << ...`), distinguishing
+/// template blocks from bare single-expression Ruby blocks.
+fn expr_writes_accumulator(expr: &Expr, acc: &str) -> bool {
+    if let ExprNode::Send { recv: Some(r), method, .. } = &*expr.node
+        && method.as_str() == "<<"
+        && matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == acc)
+    {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| {
+        if !found && expr_writes_accumulator(c, acc) {
+            found = true;
+        }
+    });
+    found
+}
 
 /// True when `expr` still reads `form_param` as a `Var` or bare 0-arg `Send`
 /// (not shadowed by a nested lambda parameter of the same name).
