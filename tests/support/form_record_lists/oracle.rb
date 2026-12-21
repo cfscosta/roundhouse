@@ -35,3 +35,10 @@ view = controller.view_context
   html = view.render(partial: "articles/list_form", locals: { model: model })
   puts "#{label}: #{html.gsub(/<input type="hidden" name="authenticity_token"[^>]*>/, "").strip}"
 end
+# A view's own local holding the list, reassigned under a condition.
+[["T", "local admin"], ["P", "local plain"]].each do |title, label|
+  record = Article.create!(title: title)
+  view.assign(article: record)
+  html = view.render(template: "articles/local_list")
+  puts "#{label}: #{html.gsub(/<input type="hidden" name="authenticity_token"[^>]*>/, "").gsub(%r{/#{record.id}"}, "/ID\"").strip}"
+end

@@ -465,3 +465,159 @@ fn substitute(e: &mut Expr, local: &Symbol, shape: &Shape) {
     e.node
         .for_each_child_mut(&mut |c| substitute(c, local, shape));
 }
+
+/// A view's own local holding a literal record list, `route = [:admin, @company]` (once, or reassigned under a
+/// condition), read by a form, `form_with model: route`: each assignment records which list it made
+/// (`__route_v = k`), and the form becomes one form per list, chosen by that record, each with its list written in
+/// place, as Rails reads whichever list the local holds when the form runs.
+pub(super) fn specialize_view_locals(app: &mut App) {
+    for view in &mut app.views {
+        let mut lists: crate::det::HashMap<Symbol, Option<Vec<Expr>>> = crate::det::HashMap::default();
+        list_assignments(&view.body, false, &mut lists);
+        let mut used = Vec::new();
+        form_list_locals(&view.body, &mut used);
+        for local in used {
+            let Some(Some(variants)) = lists.get(&local) else { continue };
+            let variants = variants.clone();
+            let flag = Symbol::from(format!("__{}_v", local.as_str()));
+            let mut k = 0usize;
+            if variants.len() > 1 {
+                mark_assignments(&mut view.body, &local, &flag, &mut k);
+            }
+            split_forms(&mut view.body, &local, &flag, &variants);
+        }
+    }
+}
+
+/// Every assignment of a local: its literal lists, or None once one is anything else or sits inside a block.
+fn list_assignments(e: &Expr, in_block: bool, out: &mut crate::det::HashMap<Symbol, Option<Vec<Expr>>>) {
+    match &*e.node {
+        ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } => {
+            let entry = out.entry(name.clone()).or_insert_with(|| Some(Vec::new()));
+            match (&*value.node, in_block, entry.as_mut()) {
+                (ExprNode::Array { .. }, false, Some(lists)) if shape_of(value).is_some() => lists.push(value.clone()),
+                _ => *entry = None,
+            }
+        }
+        ExprNode::OpAssign { target: crate::expr::LValue::Var { name, .. }, .. } => {
+            out.insert(name.clone(), None);
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for t in targets {
+                if let crate::expr::LValue::Var { name, .. } = t {
+                    out.insert(name.clone(), None);
+                }
+            }
+        }
+        _ => {}
+    }
+    let inner = in_block || matches!(&*e.node, ExprNode::Lambda { .. });
+    e.node.for_each_child(&mut |c| list_assignments(c, inner, out));
+}
+
+/// `route = [...]` becomes `route = [...]; __route_v = k`, k counting the assignments in source order.
+fn mark_assignments(e: &mut Expr, local: &Symbol, flag: &Symbol, k: &mut usize) {
+    if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, .. } = &*e.node
+        && name == local
+    {
+        let span = e.span;
+        let marker = Expr::new(span, ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: flag.clone() },
+            value: Expr::new(span, ExprNode::Lit { value: Literal::Int { value: *k as i64 } }),
+        });
+        *k += 1;
+        let assign = std::mem::replace(e, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+        *e = Expr::new(span, ExprNode::Seq { exprs: vec![assign, marker] });
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| mark_assignments(c, local, flag, k));
+}
+
+/// Each statement holding a form that reads `local` as its model becomes one copy per list, the last as the
+/// fallback: the statement, not the form call, so the template's output around the form stays the form lowering's.
+fn split_forms(e: &mut Expr, local: &Symbol, flag: &Symbol, variants: &[Expr]) {
+    if let ExprNode::Seq { exprs } = &mut *e.node {
+        for stmt in exprs.iter_mut() {
+            if !reads_form_list(stmt, local) {
+                split_forms(stmt, local, flag, variants);
+                continue;
+            }
+            let span = stmt.span;
+            let with_list = |list: &Expr| {
+                let mut copy = stmt.clone();
+                write_form_list(&mut copy, local, list);
+                copy
+            };
+            let mut chain = with_list(variants.last().expect("a list"));
+            for (k, list) in variants.iter().enumerate().rev().skip(1) {
+                let cond = Expr::new(span, ExprNode::Send {
+                    recv: Some(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: flag.clone() })),
+                    method: Symbol::from("=="),
+                    args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Int { value: k as i64 } })],
+                    block: None,
+                    parenthesized: false,
+                });
+                chain = Expr::new(span, ExprNode::If { cond, then_branch: with_list(list), else_branch: chain });
+            }
+            *stmt = chain;
+        }
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| split_forms(c, local, flag, variants));
+}
+
+fn is_form_on(e: &Expr, local: &Symbol) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. }
+        if matches!(method.as_str(), "form_with" | "form_for")
+            && form_model(args, method.as_str() == "form_with").and_then(local_read).as_ref() == Some(local))
+}
+
+fn reads_form_list(e: &Expr, local: &Symbol) -> bool {
+    if is_form_on(e, local) {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || reads_form_list(c, local));
+    found
+}
+
+fn write_form_list(e: &mut Expr, local: &Symbol, list: &Expr) {
+    if is_form_on(e, local)
+        && let ExprNode::Send { method, args, .. } = &mut *e.node
+    {
+        let form_with = method.as_str() == "form_with";
+        if let Some(model) = form_model_mut(args, form_with) {
+            // Rails' `model: [x]` is `model: x`.
+            *model = match &*list.node {
+                ExprNode::Array { elements, .. } if elements.len() == 1 && !matches!(&*elements[0].node, ExprNode::Lit { .. }) => elements[0].clone(),
+                _ => list.clone(),
+            };
+        }
+    }
+    e.node.for_each_child_mut(&mut |c| write_form_list(c, local, list));
+}
+
+fn form_model(args: &[Expr], form_with: bool) -> Option<&Expr> {
+    if !form_with {
+        return args.first();
+    }
+    args.iter().find_map(|a| match &*a.node {
+        ExprNode::Hash { entries, .. } => entries
+            .iter()
+            .find_map(|(k, v)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "model").then_some(v)),
+        _ => None,
+    })
+}
+
+fn form_model_mut(args: &mut [Expr], form_with: bool) -> Option<&mut Expr> {
+    if !form_with {
+        return args.first_mut();
+    }
+    args.iter_mut().find_map(|a| match &mut *a.node {
+        ExprNode::Hash { entries, .. } => entries
+            .iter_mut()
+            .find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "model"))
+            .map(|(_, v)| v),
+        _ => None,
+    })
+}

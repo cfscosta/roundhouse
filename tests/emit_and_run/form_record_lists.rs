@@ -16,7 +16,7 @@ fn app() -> super::emit_and_run::Overlay {
 fn a_partial_handed_record_lists_posts_where_rails_does() {
     let run = app().run_ruby(&format!(
         r##"EXPECTED = {EXPECTED:?}
-want = EXPECTED.lines.map {{ |l| l.split(": ", 2)[1].strip }}
+want = EXPECTED.lines.first(4).map {{ |l| l.split(": ", 2)[1].strip }}
 render = ->(article) {{
   io = +""
   Views::Articles.edit_into(io, article, nil, nil)
@@ -39,7 +39,7 @@ fn an_unsupported_form_beside_it_stays_an_error_in_the_copies() {
     let (_, errors) = app()
         .write(
             "app/views/articles/_list_form.html.erb",
-            "<%= form_with(model: model) do |f| %><%= f.text_field :title %><% end %><% route = [:admin, @article] %><%= form_with(model: route) do |g| %><%= g.text_field :title %><% end %>\n",
+            "<%= form_with(model: model) do |f| %><%= f.text_field :title %><% end %><% route = [:admin] + [@article] %><%= form_with(model: route) do |g| %><%= g.text_field :title %><% end %>\n",
         )
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("form record list")), "{errors:#?}");
@@ -60,4 +60,27 @@ puts "singleton passed"
         );
     run.assert_passes();
     assert!(run.stdout.contains("singleton passed"), "{}", run.stdout);
+}
+
+/// A view's own local holding the list, reassigned under a condition: the form posts where the list the local holds
+/// when it runs sends it (`support/form_record_lists/oracle.rb`).
+#[test]
+fn a_views_own_list_local_posts_where_rails_does() {
+    let run = app()
+        .write("app/views/articles/edit.html.erb", include_str!("../support/form_record_lists/views/articles/local_list.html.erb"))
+        .run_ruby(&format!(
+            r##"EXPECTED = {EXPECTED:?}
+want = EXPECTED.lines.last(2).map {{ |l| l.split(": ", 2)[1].strip }}
+got = ["T", "P"].map do |title|
+  a = Article.create!(title: title, body: "A body long enough to validate.")
+  io = +""
+  Views::Articles.edit_into(io, Article.find(a.id), nil, nil)
+  io.gsub(/<input type="hidden" name="authenticity_token"[^>]*>/, "").gsub(%r{{/#{{a.id}}"}}, "/ID\"").strip
+end
+raise "forms:\n#{{got.join("\n")}}\nwant:\n#{{want.join("\n")}}" unless got == want
+puts "local list passed"
+"##
+        ));
+    run.assert_passes();
+    assert!(run.stdout.contains("local list passed"), "{}", run.stdout);
 }
