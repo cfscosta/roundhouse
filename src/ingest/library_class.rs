@@ -4701,7 +4701,7 @@ fn walk_decl_body_hosted<'pr>(
             if let Some(idx) = out
                 .methods
                 .iter()
-                .position(|e| e.name == m.name && e.receiver == m.receiver)
+                .rposition(|e| e.name == m.name && e.receiver == m.receiver)
             {
                 let existing = &out.methods[idx];
                 let existing_is_attr_half = existing.signature.is_none()
@@ -4913,7 +4913,7 @@ fn walk_decl_body_hosted<'pr>(
                     if extend_self_promoted.contains(&source) {
                         extend_self_promoted.push(out.methods.len());
                     } else if extend_self_ahead && copy.receiver == MethodReceiver::Instance {
-                        extend_self_copies.push(class_side_copy(&copy));
+                        queue_alias_class_copy(&mut out.methods, &copy, &extend_self_promoted, &mut extend_self_copies);
                     }
                     out.methods.push(copy);
                     continue;
@@ -5354,17 +5354,7 @@ fn walk_decl_body_hosted<'pr>(
                                 };
                                 method.name_span = name_span;
                                 visibility.apply(&statement, &mut method);
-                                // Skip when a `def` of this name already
-                                // walked (unusual order); a later `def`
-                                // replaces via the push path above.
-                                if !out.methods.iter().any(|e| {
-                                    e.name == method.name && e.receiver == method.receiver
-                                }) {
-                                    if extend_self_ahead && method.receiver == MethodReceiver::Instance {
-                                        extend_self_copies.push(class_side_copy(&method));
-                                    }
-                                    out.methods.push(method);
-                                }
+                                place_accessor(&mut out.methods, method, extend_self_ahead, &extend_self_promoted, &mut extend_self_copies);
                             }
                             if want_writer {
                                 let mut method = if is_class_attr {
@@ -5374,14 +5364,7 @@ fn walk_decl_body_hosted<'pr>(
                                 };
                                 method.name_span = name_span;
                                 visibility.apply(&statement, &mut method);
-                                if !out.methods.iter().any(|e| {
-                                    e.name == method.name && e.receiver == method.receiver
-                                }) {
-                                    if extend_self_ahead && method.receiver == MethodReceiver::Instance {
-                                        extend_self_copies.push(class_side_copy(&method));
-                                    }
-                                    out.methods.push(method);
-                                }
+                                place_accessor(&mut out.methods, method, extend_self_ahead, &extend_self_promoted, &mut extend_self_copies);
                             }
                             // Rails' instance copies, which a module's includer or extender calls (Doorkeeper's
                             // `extend Registry` then `register`, which reads `flows`): the owner's value.
@@ -5424,7 +5407,7 @@ fn walk_decl_body_hosted<'pr>(
                         if extend_self_promoted.contains(&source) {
                             extend_self_promoted.push(out.methods.len());
                         } else if extend_self_ahead && copy.receiver == MethodReceiver::Instance {
-                            extend_self_copies.push(class_side_copy(&copy));
+                            queue_alias_class_copy(&mut out.methods, &copy, &extend_self_promoted, &mut extend_self_copies);
                         }
                         out.methods.push(copy);
                     }
@@ -6332,6 +6315,48 @@ fn alias_source_named(from: &str, methods: &[MethodDef], receiver: MethodReceive
     (0..methods.len()).rev().find(|at| {
         methods[*at].name.as_str() == from && (methods[*at].receiver == receiver || promoted.contains(at))
     })
+}
+
+fn queue_alias_class_copy(methods: &mut Vec<MethodDef>, copy: &MethodDef, extend_self_promoted: &[usize], extend_self_copies: &mut Vec<MethodDef>) {
+    admit_class_copy(methods, class_side_copy(copy), extend_self_promoted, extend_self_copies);
+}
+
+/// The class-side form `extend self` gives an instance method written after the line.
+fn admit_class_copy(methods: &mut Vec<MethodDef>, copy: MethodDef, extend_self_promoted: &[usize], extend_self_copies: &mut Vec<MethodDef>) {
+    // Not queued behind a def below `extend self` of the name, whose class form the final filter would keep as an explicit `def self.`; nor written over it, which a source-ordered `BEFORE = target` between the two still calls.
+    if extend_self_promoted.iter().any(|at| methods[*at].name == copy.name) {
+        methods.push(copy);
+    } else {
+        extend_self_copies.push(copy);
+    }
+}
+
+fn place_accessor(
+    methods: &mut Vec<MethodDef>,
+    method: MethodDef,
+    extend_self_ahead: bool,
+    extend_self_promoted: &[usize],
+    extend_self_copies: &mut Vec<MethodDef>,
+) {
+    let existing = methods.iter().rposition(|e| e.name == method.name && e.receiver == method.receiver);
+    let queue_copy = extend_self_ahead && method.receiver == MethodReceiver::Instance;
+    match existing {
+        None => {
+            if queue_copy {
+                extend_self_copies.retain(|copy| copy.name != method.name);
+                admit_class_copy(methods, class_side_copy(&method), extend_self_promoted, extend_self_copies);
+            }
+            methods.push(method);
+        }
+        // Not skipped after a real `def`: Ruby's `attr_reader` replaces it. Nor replaced in place: a source-ordered body can call the def between the two (`BEFORE = x`), and `module_function :name` already copied it, so both stay and the later one wins. An accessor half, or a def below `extend self` kept in its class-method form alone, keeps the earlier walk.
+        Some(idx) if methods[idx].kind == crate::dialect::AccessorKind::Method && !extend_self_promoted.contains(&idx) => {
+            if queue_copy {
+                admit_class_copy(methods, class_side_copy(&method), extend_self_promoted, extend_self_copies);
+            }
+            methods.push(method);
+        }
+        Some(_) => {}
+    }
 }
 
 /// The class-method form `extend self` gives an instance method, beside the instance form.
