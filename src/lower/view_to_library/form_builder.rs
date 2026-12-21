@@ -2606,7 +2606,7 @@ fn emit_fields_for(
         overridden: if binding.builder.is_some() { binding.overridden.clone() } else { Default::default() },
         builder: binding.builder.clone(),
         form_param: nested_param_str.clone(),
-        model_name,
+        model_name: model_name.clone(),
         model_class: if unread {
             None
         } else if positional.get(1).is_some() {
@@ -2624,7 +2624,7 @@ fn emit_fields_for(
         recordless: (binding.recordless || unread) && positional.get(1).is_none(),
         child_counters: Default::default(),
     });
-    let body = super::form_with::rewrite_form_object_reads(body, &nested_param_str, &record_var);
+    let body = super::form_with::rewrite_form_object_reads(body, &nested_param_str, &record_var, &model_name);
     let body = if binding.overridden.contains("index") {
         body
     } else {
@@ -2711,7 +2711,7 @@ fn emit_nested_collection_fields(
         overridden: if binding.builder.is_some() { binding.overridden.clone() } else { Default::default() },
         builder: binding.builder.clone(),
         form_param: param.to_string(),
-        model_name,
+        model_name: model_name.clone(),
         model_class: binding.metadata_class(ctx).and_then(|owner| ctx.nested_record_classes.get(&(owner.to_owned(), nested.as_str().to_owned())).cloned()),
         record_var: record_var.clone(),
         form_method_var: binding.form_method_var.clone(),
@@ -2719,7 +2719,7 @@ fn emit_nested_collection_fields(
         recordless: false,
         child_counters: Default::default(),
     });
-    let body = super::form_with::rewrite_form_object_reads(body, param, &record_var);
+    let body = super::form_with::rewrite_form_object_reads(body, param, &record_var, &model_name);
     let tag = body.span.start;
     let assign = |name: &str, value: Expr| Expr::new(Span::synthetic(), ExprNode::Assign {
         target: super::LValue::Var { id: VarId(0), name: Symbol::from(name) },

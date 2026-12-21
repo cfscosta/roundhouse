@@ -536,7 +536,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             // DISCARDS the returned markup. Route the append into a
             // throwaway accumulator so the call still happens but
             // nothing lands on the page.
-            let is_local = |n: &str| ctx.is_local(n);
+            let is_local = |n: &str| ctx.is_local(n) || ctx.assigned_locals.iter().any(|a| a == n);
             let is_options_ivar = |n: &str| ctx.is_options_ivar(n);
             if let Some(rp) = classify_render_partial(
                 None,
@@ -1191,7 +1191,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     if let ExprNode::BoolOp { op: BoolOpKind::Or, left, right, .. } = &*inner.node
         && let ExprNode::Send { recv, method, args: sa, block, .. } = &*left.node
     {
-        let is_local = |n: &str| ctx.is_local(n);
+        let is_local = |n: &str| ctx.is_local(n) || ctx.assigned_locals.iter().any(|a| a == n);
         let is_options_ivar = |n: &str| ctx.is_options_ivar(n);
         let flag = Symbol::from(format!("__rendered_{}", inner.span.start));
         if let Some(rp) = classify_render_partial(
@@ -1228,7 +1228,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // or named-partial dispatch. Wins over the helper classifier
     // because `render` is reserved.
     if let ExprNode::Send { recv, method, args: sa, block, .. } = &*inner.node {
-        let is_local = |n: &str| ctx.is_local(n);
+        let is_local = |n: &str| ctx.is_local(n) || ctx.assigned_locals.iter().any(|a| a == n);
         let is_options_ivar = |n: &str| ctx.is_options_ivar(n);
         if let Some(rp) = classify_render_partial(
             recv.as_ref(),
