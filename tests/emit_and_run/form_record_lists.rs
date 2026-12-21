@@ -31,3 +31,33 @@ puts "record lists passed"
     run.assert_passes();
     assert!(run.stdout.contains("record lists passed"), "{}", run.stdout);
 }
+
+/// A copy keeps what the partial leaves unsupported as an error: the original, which nothing renders now, is gone
+/// rather than reported unreachable over the spans the copies share.
+#[test]
+fn an_unsupported_form_beside_it_stays_an_error_in_the_copies() {
+    let (_, errors) = app()
+        .write(
+            "app/views/articles/_list_form.html.erb",
+            "<%= form_with(model: model) do |f| %><%= f.text_field :title %><% end %><% route = [:admin, @article] %><%= form_with(model: route) do |g| %><%= g.text_field :title %><% end %>\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("form record list")), "{errors:#?}");
+}
+
+/// Only the form reads `model: [@article]` as `@article`; the partial's local is still the one-element list.
+#[test]
+fn a_one_element_list_stays_a_list_outside_the_form() {
+    let run = app()
+        .write("app/views/articles/_list_form.html.erb", "<%= model.length %><%= form_with(model: model) do |f| %><%= f.text_field :title %><% end %>\n")
+        .write("app/views/articles/edit.html.erb", "<%= render \"list_form\", model: [@article] %>\n")
+        .run_ruby(
+            r##"io = +""
+Views::Articles.edit_into(io, Article.new, nil, nil)
+raise "body: #{io}" unless io.start_with?("1<form action=\"/articles\"")
+puts "singleton passed"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("singleton passed"), "{}", run.stdout);
+}
