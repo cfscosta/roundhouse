@@ -3208,7 +3208,8 @@ pub(crate) fn ancestor_chain<'a>(controller: &Controller, all: &'a [Controller])
     let mut chain: Vec<&'a Controller> = Vec::new();
     let mut cur = controller.parent.as_ref();
     while let Some(pid) = cur {
-        if chain.len() >= 8 {
+        // As long as the whole list: it goes round.
+        if chain.len() >= all.len() {
             break;
         }
         let Some(p) = all.iter().find(|c| &c.name == pid) else { break };

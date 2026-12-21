@@ -17,7 +17,7 @@ fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  patch \"/renaming\", to: \"renamings#update\"\n  patch \"/recaption\", to: \"recaptions#update\"\n  patch \"/import\", to: \"imports#update\"\n  patch \"/export\", to: \"exports#update\"\n  patch \"/hook\", to: \"hooks#update\"\n  patch \"/ping\", to: \"pings#update\"\n  patch \"/letter\", to: \"letters#update\"\n  patch \"/parcel\", to: \"parcels#update\"\n  get \"/sign_in\", to: \"hooks#sign_in\"\n",
+            "  root \"articles#index\"\n  patch \"/renaming\", to: \"renamings#update\"\n  patch \"/recaption\", to: \"recaptions#update\"\n  patch \"/import\", to: \"imports#update\"\n  patch \"/export\", to: \"exports#update\"\n  patch \"/hook\", to: \"hooks#update\"\n  patch \"/ping\", to: \"pings#update\"\n  patch \"/letter\", to: \"letters#update\"\n  patch \"/parcel\", to: \"parcels#update\"\n  patch \"/stamp\", to: \"stamps#update\"\n  patch \"/seal\", to: \"seals#update\"\n  get \"/sign_in\", to: \"hooks#sign_in\"\n",
         )
         .write(
             "app/controllers/office_controller.rb",
@@ -127,12 +127,14 @@ end
 
   def sign_in
     session[:who] = "ann"
-    head :ok
+    cookies[:seen] = "yes"
+    redirect_to root_path, notice: "Hello"
   end
 
   def update
     @article.update!(title: "Hooked by #{session[:who] || "nobody"}")
-    head :ok
+    cookies[:hooked] = "yes"
+    render plain: [cookies[:seen].presence, request.cookie_jar[:seen].presence, request.cookie_jar[:hooked], request.flash.to_h.size].inspect
   end
 
   private
@@ -198,6 +200,46 @@ end
             "class ParcelsController < CountersController\n  protect_from_forgery with: :exception\n\n  def update = stamp(\"Parcel\")\nend\n",
         )
         .write(
+            "app/controllers/cabinet_controller.rb",
+            "class CabinetController < CountersController\nend\n",
+        )
+        .write(
+            "app/controllers/shelf_controller.rb",
+            "class ShelfController < CabinetController\nend\n",
+        )
+        .write(
+            "app/controllers/drawer_controller.rb",
+            "class DrawerController < ShelfController\nend\n",
+        )
+        .write(
+            "app/controllers/folder_controller.rb",
+            "class FolderController < DrawerController\nend\n",
+        )
+        .write(
+            "app/controllers/page_controller.rb",
+            "class PageController < FolderController\nend\n",
+        )
+        .write(
+            "app/controllers/line_controller.rb",
+            "class LineController < PageController\nend\n",
+        )
+        .write(
+            "app/controllers/word_controller.rb",
+            "class WordController < LineController\nend\n",
+        )
+        .write(
+            "app/controllers/letterhead_controller.rb",
+            "class LetterheadController < WordController\nend\n",
+        )
+        .write(
+            "app/controllers/stamps_controller.rb",
+            "class StampsController < LetterheadController\n  def update = stamp(\"Stamp\")\nend\n",
+        )
+        .write(
+            "app/controllers/seals_controller.rb",
+            "class SealsController < LetterheadController\n  protect_from_forgery with: :exception\n\n  def update = stamp(\"Seal\")\nend\n",
+        )
+        .write(
             FILE,
             r#"require "test_helper"
 
@@ -252,7 +294,8 @@ class RenamingsControllerTest < ActionDispatch::IntegrationTest
       get "/sign_in"
       patch "/hook"
       assert_response :ok
-      assert_equal "", response.body
+      assert_equal '[nil, nil, "yes", 0]', response.body
+      assert_nil cookies[:hooked].presence
       assert_equal "Hooked by nobody", Article.order(:id).first.title
       patch "/hook", params: { key: "secret" }
       assert_response :ok
@@ -281,6 +324,17 @@ class RenamingsControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "a strategy named far up the chain holds until another is named" do
+    asking_for_a_token do
+      get "/sign_in"
+      patch "/seal"
+      assert_response :unprocessable_content
+      patch "/stamp"
+      assert_response :ok
+      assert_equal "Stamp by nobody", Article.order(:id).first.title
+    end
+  end
+
   test "who is let through reaches the action" do
     patch "/renaming", params: { as: "editor" }
     assert_response :success
@@ -306,4 +360,22 @@ end
 #[test]
 fn a_filter_that_refuses_through_another_method_halts() {
     app().run_test(FILE).assert_passes();
+}
+
+/// The dispatcher parks the browser's cookies on the request, which the test harness does not.
+#[test]
+fn a_forged_request_has_no_cookies_of_the_browser() {
+    app()
+        .run_ruby(
+            r#"
+require "stringio"
+Article.create!(title: "Kept", body: "A long enough body")
+ActionController::Base.allow_forgery_protection = true
+env = { "REQUEST_METHOD" => "PATCH", "PATH_INFO" => "/hook", "QUERY_STRING" => "", "HTTP_ACCEPT" => "text/html", "HTTP_COOKIE" => "seen=yes" }
+response = Main.dispatch_core(env, StringIO.new(""))
+raise "answered #{response[0]} #{response[1]}" unless response[0] == 200 && response[1].to_s == '[nil, nil, "yes", 0]'
+raise "sent #{response[4]}" if response[4].key?("hooked") || response[4].key?(:hooked)
+"#,
+        )
+        .assert_passes();
 }

@@ -98,12 +98,16 @@ module ActionController
       return nil if verified_request?
       empty = ActionDispatch::Session.new
       assign_http_session(empty)
-      @flash = ActionDispatch::Flash.new
-      self.cookies = ActionController::CookieJar.new.discard_writes
+      flash = ActionDispatch::Flash.new
+      @flash = flash
+      jar = ActionController::CookieJar.new.discard_writes
+      self.cookies = jar
       req = ActionController::Current.request
       unless req.nil?
         req.session = empty
         req.session_options[:skip] = true
+        req.flash = flash
+        req.cookie_jar = jar
       end
       nil
     end
