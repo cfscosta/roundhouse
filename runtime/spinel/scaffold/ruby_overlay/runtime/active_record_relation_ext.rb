@@ -130,27 +130,20 @@ module ActiveRecord
       rh_shared_integer_list_predicate(qcol, vals, limit)
     end
 
-    # Rails' 2-argument `from(subquery, alias_name)` where `subquery` may be a
-    # Relation or SQL string. The shared `from` takes a single String for strict
-    # targets; CRuby widens it here without adding union dispatch to Spinel.
-    alias_method :rh_shared_from, :from
+    # Rails' 2-argument `from(sql_string, subquery_name)`: delegate Relation
+    # sources and 1-arg calls to the shared `from!` so `@from_name` and
+    # `from_names_table?` stay intact, and wrap a String + subquery_name here.
     alias_method :rh_shared_from!, :from!
 
-    def from(source, subquery_name = nil)
-      spawn.from!(source, subquery_name)
-    end
-
     def from!(source, subquery_name = nil)
-      if source.is_a?(ActiveRecord::Relation)
-        alias_name = subquery_name.nil? ? @table : subquery_name.to_s
-        quoted = ActiveRecord.adapter.quote_column_name(alias_name)
-        return rh_shared_from!("(#{source.to_sql}) #{quoted}")
+      if !source.is_a?(ActiveRecord::Relation) && !subquery_name.nil? && !source.nil?
+        unload_records
+        @from_name = subquery_name.to_s
+        quoted = ActiveRecord.adapter.quote_column_name(@from_name)
+        @from = "(#{source}) #{quoted}"
+        return self
       end
-      if !subquery_name.nil? && !source.nil?
-        quoted = ActiveRecord.adapter.quote_column_name(subquery_name.to_s)
-        return rh_shared_from!("(#{source}) #{quoted}")
-      end
-      rh_shared_from!(source)
+      rh_shared_from!(source, subquery_name)
     end
 
     # Rails' `where.missing(:assoc)` / `where.associated(:assoc)`. Zero-arg

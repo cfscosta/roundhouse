@@ -257,11 +257,6 @@ module ActiveRecord
       snap.instance_of?(Hash) && !snap.compare_by_identity? ? snap : {}.merge!(snap)
     end
 
-    # Rails' `Model.from(source, subquery_name = nil)` forwarding to Relation#from.
-    def self.from(source, subquery_name = nil)
-      ActiveRecord::Relation.new(self).from(source, subquery_name)
-    end
-
     # Rails' `ActiveModel::AttributeMethods::BeforeTypeCast#read_attribute_before_type_cast`:
     # returns the raw stored ivar (`@<attr>_raw` for temporal columns, `@<attr>`
     # for serialized / rich-text columns like `ActionText::RichText#body`, or
