@@ -306,21 +306,3 @@ class Time
     end
   end
 end
-
-class Date
-  unless method_defined?(:in_time_zone)
-    def in_time_zone(zone = :__rh_current_zone)
-      return to_time if zone.nil?
-      tz = if zone == :__rh_current_zone
-        cur = ActiveSupport.respond_to?(:current_zone) ? ActiveSupport.current_zone : nil
-        ActiveSupport::TimeZone.lookup(cur ? cur.name : "UTC")
-      elsif zone.is_a?(ActiveSupport::TimeZone)
-        zone
-      else
-        ActiveSupport::TimeZone.lookup(zone.to_s)
-      end
-      raise ArgumentError, "Invalid Timezone: #{zone}" if tz.nil?
-      tz.local(year, month, day, 0, 0, 0)
-    end
-  end
-end
