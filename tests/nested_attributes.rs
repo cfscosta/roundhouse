@@ -626,9 +626,9 @@ fn nested_attributes_over_sti_targets_on_ruby() {
 }
 
 #[test]
-#[ignore = "requires Spinel; run in its CI lane"]
+#[ignore = "requires the Spinel toolchain"]
 fn nested_attributes_over_sti_targets_on_spinel() {
-    let run = sti_app().run_spinel(include_str!("support/nested_attributes_sti/script.rb"));
+    let run = sti_app().run_spinel_with_db(include_str!("support/nested_attributes_sti/script.rb"));
     run.assert_passes();
     assert_eq!(run.stdout.trim(), include_str!("support/nested_attributes_sti/expected.txt").trim());
 }
