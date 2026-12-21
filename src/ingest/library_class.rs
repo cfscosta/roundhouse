@@ -6317,11 +6317,17 @@ fn alias_source_named(from: &str, methods: &[MethodDef], receiver: MethodReceive
     })
 }
 
-fn queue_alias_class_copy(methods: &mut [MethodDef], copy: &MethodDef, extend_self_promoted: &[usize], extend_self_copies: &mut Vec<MethodDef>) {
-    // Not queued behind a def below `extend self` of the alias's name: that def is the module's instance method, which the later alias replaces, and the final filter would let the def win as an explicit `def self.`.
-    match extend_self_promoted.iter().rev().copied().find(|at| methods[*at].name == copy.name) {
-        Some(at) => methods[at] = class_side_copy(copy),
-        None => extend_self_copies.push(class_side_copy(copy)),
+fn queue_alias_class_copy(methods: &mut Vec<MethodDef>, copy: &MethodDef, extend_self_promoted: &[usize], extend_self_copies: &mut Vec<MethodDef>) {
+    admit_class_copy(methods, class_side_copy(copy), extend_self_promoted, extend_self_copies);
+}
+
+/// The class-side form `extend self` gives an instance method written after the line.
+fn admit_class_copy(methods: &mut Vec<MethodDef>, copy: MethodDef, extend_self_promoted: &[usize], extend_self_copies: &mut Vec<MethodDef>) {
+    // Not queued behind a def below `extend self` of the name, whose class form the final filter would keep as an explicit `def self.`; nor written over it, which a source-ordered `BEFORE = target` between the two still calls.
+    if extend_self_promoted.iter().any(|at| methods[*at].name == copy.name) {
+        methods.push(copy);
+    } else {
+        extend_self_copies.push(copy);
     }
 }
 
@@ -6338,14 +6344,14 @@ fn place_accessor(
         None => {
             if queue_copy {
                 extend_self_copies.retain(|copy| copy.name != method.name);
-                extend_self_copies.push(class_side_copy(&method));
+                admit_class_copy(methods, class_side_copy(&method), extend_self_promoted, extend_self_copies);
             }
             methods.push(method);
         }
         // Not skipped after a real `def`: Ruby's `attr_reader` replaces it. Nor replaced in place: a source-ordered body can call the def between the two (`BEFORE = x`), and `module_function :name` already copied it, so both stay and the later one wins. An accessor half, or a def below `extend self` kept in its class-method form alone, keeps the earlier walk.
         Some(idx) if methods[idx].kind == crate::dialect::AccessorKind::Method && !extend_self_promoted.contains(&idx) => {
             if queue_copy {
-                extend_self_copies.push(class_side_copy(&method));
+                admit_class_copy(methods, class_side_copy(&method), extend_self_promoted, extend_self_copies);
             }
             methods.push(method);
         }

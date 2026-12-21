@@ -303,3 +303,51 @@ end
         .run_test("test/models/seeded_test.rb")
         .assert_passes();
 }
+
+/// An alias below the line copies over a def below it only from where it stands: a constant between the two still
+/// calls the def.
+#[test]
+fn a_constant_between_a_promoted_def_and_its_alias_calls_the_def() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/aimer.rb",
+            "module Aimer\n  @seed = 0\n\n  def source\n    1\n  end\n\n  extend self\n\n  def target\n    2\n  end\n\n  BEFORE = target\n  alias target source\nend\n",
+        )
+        .write(
+            "test/models/aimer_test.rb",
+            r##"require "test_helper"
+
+class AimerTest < ActiveSupport::TestCase
+  test "the constant saw the def, the module answers the alias" do
+    assert_equal 2, Aimer::BEFORE
+    assert_equal 1, Aimer.target
+  end
+end
+"##,
+        )
+        .run_test("test/models/aimer_test.rb")
+        .assert_passes();
+}
+
+/// A reader written after a def below the line answers on the module as well.
+#[test]
+fn a_reader_after_a_promoted_def_answers_on_the_module() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/reread.rb",
+            "module Reread\n  @seed = 0\n\n  extend self\n\n  def x\n    2\n  end\n  attr_reader :x\nend\n",
+        )
+        .write(
+            "test/models/reread_test.rb",
+            r##"require "test_helper"
+
+class RereadTest < ActiveSupport::TestCase
+  test "the reader written last answers" do
+    assert_nil Reread.x
+  end
+end
+"##,
+        )
+        .run_test("test/models/reread_test.rb")
+        .assert_passes();
+}
