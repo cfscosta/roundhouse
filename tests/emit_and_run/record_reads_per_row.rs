@@ -212,3 +212,19 @@ check("a transaction seen through it",
        base.transaction { base.connection_pool.with_connection(&:transaction_open?) }], [false, true])
 "##);
 }
+
+/// A row's fragment is filed under `[:views, version, key]`, and each Symbol of it was copied before it was appended.
+#[test]
+fn a_cache_key_takes_a_symbol_by_its_name() {
+    run(r##"
+cache = ActiveSupport::Cache
+words, names = ["views", ["rooms", "row"]], [:views, [:rooms, :row]]
+check("objects a key of Symbols costs beside one of Strings",
+      objects { cache.append_cache_key(+"", names) }, objects { cache.append_cache_key(+"", words) })
+check("a key", cache.expand_cache_key([:views, ["v1", :rooms, 7, nil, true, [:row, "x"]]]), "views/v1/rooms/7//true/row/x")
+check("a key with a record", cache.expand_cache_key([:views, ROOM]), "views/rooms/#{ROOM.id}")
+check("a Symbol alone", cache.expand_cache_key(:views), "views")
+check("a Symbol first, then written on", cache.expand_cache_key([:views]) << "!", "views!")
+check("the Symbol after it", :views.name, "views")
+"##);
+}
