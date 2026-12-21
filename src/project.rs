@@ -10745,7 +10745,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "Net::HTTPHeaderSyntaxError" | "Net::HTTPError" | "Net::HTTPRetriableError"
         | "Net::HTTPClientException" | "Net::HTTPFatalError" | "Net::ProtocolError"
         | "Net::ProtoFatalError" | "Net::ProtoServerError" | "Net::ProtoRetriableError"
-        | "Net::WriteTimeout" | "Net::HTTPInformation"
+        | "Net::WriteTimeout" | "Net::HTTPInformation" | "Net::HTTPClientError" | "Net::HTTPServerError"
         // `packages/strscan` and `packages/zlib` on spinel; no strict runtime carries either.
         | "StringScanner" | "Zlib::GzipWriter" | "Zlib::Deflate" | "Zlib::GzipReader" | "Zlib::Error"
         | "Zlib::BEST_COMPRESSION" | "Zlib::MAX_WBITS" | "Zlib::FINISH"
@@ -11500,13 +11500,26 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         }
         if !matches!(target, "jruby" | "spinel")
             && let crate::expr::ExprNode::Const { path } = &*expr.node
-            && matches!(path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect::<Vec<_>>()[..], ["RUBY_VERSION" | "RUBY_PLATFORM" | "RUBY_ENGINE"] | ["Object", "RUBY_VERSION" | "RUBY_PLATFORM" | "RUBY_ENGINE"])
+            && matches!(path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect::<Vec<_>>()[..], ["RUBY_VERSION" | "RUBY_PLATFORM" | "RUBY_ENGINE" | "RUBY_DESCRIPTION"] | ["Object", "RUBY_VERSION" | "RUBY_PLATFORM" | "RUBY_ENGINE" | "RUBY_DESCRIPTION"])
         {
             emit::diagnostics::report_unsupported(
                 expr.span,
                 target,
                 "bundled_constant",
                 format!("`{}` is the running Ruby's, which the {target} emit has none of", path.last().map(|s| s.as_str()).unwrap_or_default()),
+            );
+        }
+        // Ruby's stdlib and spinel's packages carry these; no strict runtime does.
+        if !matches!(target, "jruby" | "spinel")
+            && let crate::expr::ExprNode::Const { path } = &*expr.node
+            && matches!(path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect::<Vec<_>>()[..],
+                ["Digest", "SHA384" | "SHA512"] | ["File", "FNM_DOTMATCH"])
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "bundled_constant",
+                format!("`{}` is Ruby's stdlib, which the {target} runtime does not supply", path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")),
             );
         }
         // A strict emit spelled these as methods its class objects do not have.

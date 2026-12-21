@@ -461,7 +461,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // `Digest::BLAKE3` is the digest gem's from 3.3.0 (Ruby 4.0 bundles
     // 3.2.1); `project.rs::report_digest_blake3` keeps it to the targets
     // that carry it.
-    for digest in ["Digest::MD5", "Digest::SHA1", "Digest::SHA256", "Digest::BLAKE3"] {
+    for digest in ["Digest::MD5", "Digest::SHA1", "Digest::SHA256", "Digest::SHA384", "Digest::SHA512", "Digest::BLAKE3"] {
         let instance = Ty::Class { id: ClassId(Symbol::from(digest)), args: vec![].into() };
         register_stdlib_class(classes, digest, &[
             ("hexdigest", Ty::Str), ("digest", Ty::Str),
@@ -1571,7 +1571,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
     // `res.is_a?(Net::HTTPSuccess)` — lobsters' Github; spinel's
     // `packages/net` defines the same response family.
-    for response in ["Net::HTTPInformation", "Net::HTTPRedirection", "Net::HTTPOK", "Net::HTTPSuccess"] {
+    for response in ["Net::HTTPInformation", "Net::HTTPRedirection", "Net::HTTPOK", "Net::HTTPSuccess", "Net::HTTPClientError", "Net::HTTPServerError"] {
         register_stdlib_class(classes, response, &[], &[]);
     }
     // The implementation is bundled on Ruby/Spinel. Other targets
