@@ -35,7 +35,16 @@ end
 end
 "##;
 
+    let duration_formatting_rb = r##"module DurationFormatting
+  def duration_label(seconds)
+    "#{seconds}s total"
+  end
+end
+"##;
+
     let duration_helper_rb = r##"module DurationHelper
+  include DurationFormatting
+
   def step_duration(seconds)
     "#{seconds}s"
   end
@@ -63,6 +72,11 @@ end
     helpers = ApplicationController.helpers
     helpers.step_duration(seconds)
   end
+
+  def self.included_lib_via_proxy(seconds)
+    helpers = ApplicationController.helpers
+    helpers.duration_label(seconds)
+  end
 end
 "#;
 
@@ -80,6 +94,9 @@ end
     <%= send(kind, "choice", "opt1", kind == :check_box_tag, id: "choice_#{kind}", data: { target: "box" }) %>
   <% end %>
 </div>
+"#;
+
+    let signal_stream_erb = r#"<turbo-stream action="replace" target="board_signal"><template><span><%= board.name %></span></template></turbo-stream>
 "#;
 
     let probe = r##"
@@ -104,11 +121,17 @@ raise "missing helper checkbox attrs: #{html}" unless html.include?('checked="ch
 raise "missing dynamic checkbox: #{html}" unless html.include?('<input type="checkbox" name="choice" id="choice_check_box_tag" value="opt1"')
 raise "missing dynamic radio: #{html}" unless html.include?('<input type="radio" name="choice" id="choice_radio_button_tag" value="opt1"')
 
-# 3. ApplicationController.helpers (direct and saved proxy reference)
+# 1b. Trailing-options form check_box_tag("accept", "1", { disabled: true }) stays unchecked & disabled
+trailing_cb = ActionView::ViewHelpers.check_box_tag("accept", "1", { disabled: true })
+raise "trailing options should not check: #{trailing_cb}" if trailing_cb.include?('checked="checked"')
+raise "trailing options missing disabled: #{trailing_cb}" unless trailing_cb.include?('disabled="disabled"')
+
+# 3. ApplicationController.helpers (direct, saved proxy reference, and included lib module)
 raise "expected 45s direct, got #{Formatter.direct(45).inspect}" unless Formatter.direct(45) == "45s"
 raise "expected 90s proxy, got #{Formatter.via_proxy(90).inspect}" unless Formatter.via_proxy(90) == "90s"
+raise "expected 15s total included lib proxy, got #{Formatter.included_lib_via_proxy(15).inspect}" unless Formatter.included_lib_via_proxy(15) == "15s total"
 
-# 4. Turbo::StreamsChannel.broadcast_action_later_to & broadcast_render_later_to
+# 4. Turbo::StreamsChannel.broadcast_action_later_to, broadcast_render_later_to, broadcast_refresh_to
 Broadcasts.reset_log!
 b.notify_reload
 log = Broadcasts.log
@@ -116,7 +139,32 @@ raise "expected 2 broadcasts, got #{log.inspect}" unless log.size == 2
 raise "expected reload action, got #{log[0].inspect}" unless log[0][:action] == :reload && log[0][:stream] == "#{b.to_gid_param}:page" && log[0][:attributes].include?('targets="#now, #flow"')
 frag = Broadcasts.render_fragment(action: log[0][:action], target: log[0][:target], html: log[0][:html], attributes: log[0][:attributes])
 raise "unexpected reload fragment: #{frag}" unless frag == '<turbo-stream targets="#now, #flow" action="reload"><template></template></turbo-stream>'
-raise "expected render broadcast, got #{log[1].inspect}" unless log[1][:action] == :render && log[1][:stream] == "#{b.to_gid_param}:page"
+raise "expected rendered replace broadcast from partial, got #{log[1].inspect}" unless log[1][:action] == :replace && log[1][:stream] == "#{b.to_gid_param}:page" && log[1][:target] == "board_signal" && log[1][:html].include?("Engenharia")
+
+# 4b. Content precedence over html, record target DOM ID, attribute hash serialization, target escaping, refresh attributes, raw stream doc
+Broadcasts.reset_log!
+Turbo::StreamsChannel.broadcast_refresh_to("boards", request_id: "req-1")
+Turbo::StreamsChannel.broadcast_action_to("boards", action: :replace, target: b, content: "new", html: "old", attributes: { method: :morph })
+Turbo::StreamsChannel.broadcast_action_to("boards", action: :update, target: 'board"1', content: "ok")
+Turbo::StreamsChannel.broadcast_action_to("boards", action: :remove, targets: ".stale")
+raw_doc = '<turbo-stream action="append" target="items"><template><li>hi</li></template></turbo-stream>'
+wire = []
+prev_transport = Broadcasts::TRANSPORTS[0]
+capture_transport = Object.new
+capture_transport.define_singleton_method(:broadcast) { |stream, payload| wire << [stream, payload] }
+Broadcasts.set_transport(capture_transport)
+begin
+  Turbo::StreamsChannel.broadcast_render_to("boards", html: raw_doc)
+ensure
+  Broadcasts.set_transport(prev_transport)
+end
+log2 = Broadcasts.log
+raise "refresh missing request-id: #{log2[0].inspect}" unless log2[0][:attributes].include?('request-id="req-1"')
+raise "content precedence / record target / attr hash failed: #{log2[1].inspect}" unless log2[1][:html] == "new" && log2[1][:target] == "board_#{b.id}" && log2[1][:attributes].include?('method="morph"')
+raise "target escaping failed: #{log2[2].inspect}" unless log2[2][:target] == "board&quot;1"
+rm_frag = Broadcasts.render_fragment(action: log2[3][:action], target: log2[3][:target], html: log2[3][:html], attributes: log2[3][:attributes])
+raise "remove targets fragment failed: #{rm_frag}" unless rm_frag == '<turbo-stream targets=".stale" action="remove"></turbo-stream>'
+raise "raw broadcast_render_to double-wrapped: #{wire.inspect}" unless wire == [["boards", raw_doc]]
 
 puts "ALL_OK"
 "##;
@@ -128,10 +176,12 @@ puts "ALL_OK"
         .write("app/controllers/application_controller.rb", app_controller)
         .write("app/models/board.rb", board_rb)
         .write("app/models/formatter.rb", formatter_rb)
+        .write("lib/duration_formatting.rb", duration_formatting_rb)
         .write("app/helpers/duration_helper.rb", duration_helper_rb)
         .write("app/helpers/inbox_helper.rb", inbox_helper_rb)
         .write("app/controllers/picks_controller.rb", picks_controller_rb)
         .write("app/views/picks/show.html.erb", show_erb)
+        .write("app/views/boards/_signal.turbo_stream.erb", signal_stream_erb)
         .run_ruby(probe);
 
     run.assert_passes();

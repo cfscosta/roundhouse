@@ -207,6 +207,31 @@ module ActionView
       out
     end
 
+    # Rails' `ActionView::Helpers::TranslationHelper#localize` / `#l`:
+    # formats a Time or Date with an explicit strftime String or an I18n
+    # `time.formats.*` / `date.formats.*` key (with Rails default fallbacks).
+    def self.localize(object, format: :default, locale: nil)
+      return "" if object.nil?
+      fmt = if format.is_a?(String)
+        format
+      else
+        key = object.is_a?(Time) ? "time.formats.#{format}" : "date.formats.#{format}"
+        found = I18n.translate_runtime(key, {}, "", false, false)
+        if !found.start_with?("Translation missing:")
+          found
+        elsif object.is_a?(Time)
+          format.to_s == "short" ? "%d %b %H:%M" : "%Y-%m-%d %H:%M:%S %z"
+        else
+          format.to_s == "short" ? "%b %d" : "%Y-%m-%d"
+        end
+      end
+      object.strftime(fmt)
+    end
+
+    def self.l(object, format: :default, locale: nil)
+      localize(object, format: format, locale: locale)
+    end
+
     # Ruby-family reopen of `radio_button_tag_build` and `radio_button_tag`:
     # normalizes mixed String/Symbol keys into Symbol keys (matching
     # `render_attrs`'s Symbol-keyed contract on Spinel) and uses Ruby `*args`
@@ -241,9 +266,7 @@ module ActionView
       end
     end
 
-    # Bare `check_box_tag name[, value[, checked]][, opts]` — Rails'
-    # `FormTagHelper#check_box_tag` for helper bodies and dynamic calls.
-    def self.check_box_tag(name, value = "1", checked = false, opts = {})
+    def self.check_box_tag_build(name, value, is_checked, opts)
       name_s = name.to_s
       attrs = {}
       attrs[:type] = "checkbox"
@@ -255,8 +278,40 @@ module ActionView
           attrs[k.to_sym] = v
         end
       end
-      attrs[:checked] = "checked" if checked && !attr_falsy?(checked)
+      attrs[:checked] = "checked" if is_checked
       "<input#{render_attrs(attrs)}>"
+    end
+
+    # Bare `check_box_tag name[, value[, checked]][, opts]` — Rails'
+    # `FormTagHelper#check_box_tag` for helper bodies and dynamic calls.
+    def self.check_box_tag(name, *args)
+      if args.length > 3
+        raise ArgumentError, "wrong number of arguments (given #{args.length + 1}, expected 1..4)"
+      end
+      if args.length == 0
+        check_box_tag_build(name, "1", false, nil)
+      elsif args.length == 1
+        a0 = args[0]
+        if a0.is_a?(Hash)
+          check_box_tag_build(name, "1", false, a0)
+        else
+          check_box_tag_build(name, a0, false, nil)
+        end
+      elsif args.length == 2
+        a0 = args[0]
+        a1 = args[1]
+        if a1.is_a?(Hash)
+          check_box_tag_build(name, a0, false, a1)
+        else
+          check_box_tag_build(name, a0, !attr_falsy?(a1), nil)
+        end
+      else
+        a0 = args[0]
+        a1 = args[1]
+        a2 = args[2]
+        is_checked = !attr_falsy?(a1)
+        check_box_tag_build(name, a0, is_checked, a2.is_a?(Hash) ? a2 : nil)
+      end
     end
 
     # `hidden_field_tag "boost[content]", "\u{1F389}"` →

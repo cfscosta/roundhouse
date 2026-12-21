@@ -114,42 +114,88 @@ module ActionView
         # A blank name is no attribute, as in the shared body.
         next if name.empty?
         if v.is_a?(Hash) && name == "class"
-          out << " class=\"" << html_escape(v.filter_map { |ck, cv| ck.to_s if cv && !ck.to_s.empty? }.join(" ")) << "\""
+          out << " class=\"" << attr_escape(v.filter_map { |ck, cv| ck.to_s if cv && !ck.to_s.empty? }.join(" ")) << "\""
         elsif v.is_a?(Hash)
           v.each do |inner_k, inner_v|
             next if inner_v.nil?
             inner_name = nested_attribute_name(k, inner_k)
             next if inner_name.empty?
-            out << " " << inner_name << "=\"" << html_escape(inner_v.to_s) << "\""
+            out << " " << inner_name << "=\"" << attr_escape(inner_v.to_s) << "\""
           end
         elsif boolean_attr?(name)
           out << " " << name << "=\"" << name << "\"" unless v == false
         else
-          out << " " << name << "=\"" << html_escape(attr_value_text(name, v)) << "\""
+          out << " " << name << "=\"" << attr_escape(attr_value_text(name, v)) << "\""
         end
       end
       out
+    end
+
+    def self.form_input_tag(ty, name, id, value_attr, opts)
+      out = {}
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          out[k.to_s] = v
+        end
+      end
+      if out.key?("type") && (out["type"].nil? || out["type"] == false)
+        out.delete("type")
+      end
+      maxlength = out["maxlength"]
+      size_attr = (!out.key?("size") && !maxlength.nil? && !maxlength.to_s.empty?) ? %( size="#{html_escape(maxlength.to_s)}") : ""
+      type_attr = out.key?("type") ? "" : %( type="#{html_escape(ty)}")
+      val_part = out.key?("value") ? "" : value_attr
+      name_attr = (out.key?("name") || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (out.key?("id") || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      "<input#{render_attrs(out)}#{size_attr}#{type_attr}#{val_part}#{name_attr}#{id_attr} />"
+    end
+
+    def self.form_text_area_tag(name, id, escaped_body, opts)
+      out = {}
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          out[k.to_s] = v
+        end
+      end
+      body = if out.key?("value")
+        raw_val = out.delete("value")
+        raw_val.nil? ? "" : html_escape(raw_val.to_s)
+      else
+        escaped_body
+      end
+      if out.key?("size")
+        size = out.delete("size")
+        unless size.nil?
+          parts = size.to_s.split("x", 2)
+          out["cols"] = parts[0] unless out.key?("cols")
+          out["rows"] = parts[1] if parts.length > 1 && !out.key?("rows")
+        end
+      end
+      name_attr = (out.key?("name") || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (out.key?("id") || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      "<textarea#{render_attrs(out)}#{name_attr}#{id_attr}>\n#{body}</textarea>"
     end
   end
 
   # Dynamic helper fallback for `Views::*` modules on CRuby when a template
   # calls `send(helper_name, ...)` (e.g. `send(:check_box_tag, ...)` or
-  # `send(:radio_button_tag, ...)`). Static calls never enter `method_missing`.
+  # `send(:radio_button_tag, ...)`). Consults the app-helper proxy first so app
+  # overrides take precedence over framework helpers, matching static dispatch.
   module ViewDynamicDispatch
     def method_missing(name, *args, **kwargs, &block)
+      if defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_app_helpers_proxy)
+        proxy = ActionController::Base.rh_app_helpers_proxy
+        return proxy.public_send(name, *args, **kwargs, &block) if proxy.respond_to?(name)
+      end
       if ActionView::ViewHelpers.respond_to?(name)
         return ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
-      end
-      if defined?(ActionController::Base) && ActionController::Base.respond_to?(:helpers)
-        proxy = ActionController::Base.helpers
-        return proxy.public_send(name, *args, **kwargs, &block) if proxy.respond_to?(name)
       end
       super
     end
 
     def respond_to_missing?(name, include_private = false)
-      ActionView::ViewHelpers.respond_to?(name) ||
-        (defined?(ActionController::Base) && ActionController::Base.respond_to?(:helpers) && ActionController::Base.helpers.respond_to?(name)) ||
+      (defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_app_helpers_proxy) && ActionController::Base.rh_app_helpers_proxy.respond_to?(name)) ||
+        ActionView::ViewHelpers.respond_to?(name) ||
         super
     end
 
@@ -165,17 +211,25 @@ module ActionView
   end
 end
 
-# Rails' `ApplicationController.helpers` / `ActionController::Base.helpers`
-# class-level proxy: exposes registered `app/helpers/*` module functions,
-# `ActionView::ViewHelpers`, and `RouteHelpers` for callers that hold a
-# reference (`helpers = ApplicationController.helpers; helpers.foo(...)`).
+# Rails' `ApplicationController.helpers` class-level proxy: exposes registered
+# `app/helpers/*` (and included lib helper owner) module functions according to
+# the compiler's `helper_method_index`, falling back to `ActionView::ViewHelpers`
+# and `RouteHelpers` for callers that hold a reference
+# (`helpers = ApplicationController.helpers; helpers.foo(...)`).
+# `ActionController::Base.helpers` itself returns `ActionView::ViewHelpers`,
+# matching Rails where app helpers are mounted on `ApplicationController`.
 module ActionController
   class HelperProxy
-    def initialize(modules)
+    def initialize(modules, method_owners = {})
       @modules = modules
+      @method_owners = method_owners
     end
 
     def method_missing(name, *args, **kwargs, &block)
+      owner = @method_owners[name.to_s]
+      if owner && owner.respond_to?(name)
+        return owner.public_send(name, *args, **kwargs, &block)
+      end
       @modules.each do |mod|
         return mod.public_send(name, *args, **kwargs, &block) if mod.respond_to?(name)
       end
@@ -189,7 +243,9 @@ module ActionController
     end
 
     def respond_to_missing?(name, include_private = false)
-      @modules.any? { |mod| mod.respond_to?(name) } ||
+      owner = @method_owners[name.to_s]
+      (owner && owner.respond_to?(name)) ||
+        @modules.any? { |mod| mod.respond_to?(name) } ||
         ActionView::ViewHelpers.respond_to?(name) ||
         (defined?(RouteHelpers) && RouteHelpers.respond_to?(name)) ||
         super
@@ -201,19 +257,45 @@ module ActionController
       @rh_helper_modules ||= []
     end
 
-    def self.register_helpers(*mods)
+    def self.rh_helper_method_owners
+      @rh_helper_method_owners ||= {}
+    end
+
+    def self.register_helpers(*mods, method_owners: nil)
       list = ActionController::Base.rh_helper_modules
       mods.each { |m| list << m if m && !list.include?(m) }
+      if method_owners.is_a?(Hash)
+        owners = ActionController::Base.rh_helper_method_owners
+        method_owners.each { |k, v| owners[k.to_s] = v if v }
+      end
       ActionController::Base.instance_variable_set(:@rh_helpers_proxy, nil)
     end
 
-    def self.helpers
+    def self.rh_app_helpers_proxy
       proxy = ActionController::Base.instance_variable_get(:@rh_helpers_proxy)
       if proxy.nil?
-        proxy = HelperProxy.new(ActionController::Base.rh_helper_modules)
+        proxy = HelperProxy.new(
+          ActionController::Base.rh_helper_modules,
+          ActionController::Base.rh_helper_method_owners
+        )
         ActionController::Base.instance_variable_set(:@rh_helpers_proxy, proxy)
       end
       proxy
     end
+
+    def self.helpers
+      return ActionView::ViewHelpers if equal?(ActionController::Base)
+      ActionController::Base.rh_app_helpers_proxy
+    end
   end
+end
+
+module I18n
+  def self.localize(object, format: :default, locale: nil)
+    ActionView::ViewHelpers.localize(object, format: format, locale: locale)
+  end unless respond_to?(:localize)
+
+  def self.l(object, format: :default, locale: nil)
+    ActionView::ViewHelpers.localize(object, format: format, locale: locale)
+  end unless respond_to?(:l)
 end
