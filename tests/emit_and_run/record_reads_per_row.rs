@@ -134,3 +134,24 @@ check("a condition on a model with no scope", Message.where(title: "two").map(&:
 check("and the model after it", Message.order(:id).map(&:title), %w[one two three])
 "##);
 }
+
+/// A chain on a has_many asks each row it loads whether its key was selected, before it seats the owner on it.
+#[test]
+fn asking_a_row_for_a_column_builds_no_list_of_columns() {
+    run(r##"
+row = Message.order(:id).first
+pin = Pin.order(:id).first
+check("objects to ask a row for a column", [objects { row.has_attribute?(:room_id) }, objects { pin.has_attribute?(:room_id) }], [0.0, 0.0])
+check("a column, an attribute, an association, a stranger",
+      [row.has_attribute?(:title), row.has_attribute?(:draft), row.has_attribute?(:room), row.has_attribute?(:nope)],
+      [true, true, false, false])
+some = Message.select(:id, :title).order(:id).first
+check("a row of two columns", [some.has_attribute?(:title), some.has_attribute?(:room_id), some.has_attribute?(:id)], [true, false, true])
+check("each class its own columns",
+      [Message.column_names, Pin.column_names, Room.column_names, Rooms::Open.column_names],
+      [%w[id room_id title points sent_at], %w[id room_id title hidden], %w[id name type], %w[id name type]])
+check("each class's lists", [Message, Pin, Room, Rooms::Open].map { |m| [m.schema_columns, m.schema_attribute_api_names] }, [[%i[id room_id title points sent_at], [:draft]], [%i[id room_id title hidden], []], [%i[id name type], []], [%i[id name type], []]])
+check("writing in the lists", [error_of { Message.schema_columns << :mine }, error_of { Pin.schema_attribute_api_names << :mine }], [FrozenError, FrozenError])
+check("the owner each row holds", [ROOM.reload.messages.to_a, ROOM.late.to_a].map { |rows| rows.map { |m| m.room.equal?(ROOM) } }, [[true] * 3, [true] * 3])
+"##);
+}
