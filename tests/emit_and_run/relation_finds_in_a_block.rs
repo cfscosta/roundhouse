@@ -1,9 +1,10 @@
 //! `relation.find { … }` is Enumerable's and answers nil when no record
 //! matches, unlike `find(id)`. Typed as the latter, `long_one.present?`
 //! was folded to true. And a parameter that one typed caller fills with
-//! nil is not nil for the callers the analyzer cannot type: its
-//! `present?` was folded to false for all of them. The script runs
-//! unchanged in the generated blog on Rails 8.1 (`bin/rails runner`).
+//! nil, or with a record, is not that for the callers the analyzer cannot
+//! type: its `present?` was folded to false, or to true, for all of them.
+//! The script runs unchanged in the generated blog on Rails 8.1
+//! (`bin/rails runner`).
 
 use super::emit_and_run;
 
@@ -26,6 +27,10 @@ const GREETER: &str = r##"class Greeter
 
   def to_anyone = hello(nil)
   def to(name) = hello(name)
+
+  def about(article) = article.present? ? "about #{article.title}" : "about nothing"
+  def about_first = about(Article.order(:id).first!)
+  def about_any(article) = about(article)
 end
 "##;
 
@@ -39,6 +44,8 @@ raise "did not find" unless shelf.first_titled.id == second.id && shelf.anything
 greeter = Greeter.new
 raise "no name" unless greeter.to_anyone == "hello, whoever you are" && greeter.to(nil) == greeter.to_anyone
 raise "a name" unless greeter.to("Ann") == "hello, Ann"
+raise "a record" unless greeter.about_first == "about First" && greeter.about_any(second) == "about Second"
+raise "no record" unless greeter.about_any(nil) == "about nothing"
 puts "found in a block"
 "##;
 

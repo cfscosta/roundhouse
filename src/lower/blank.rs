@@ -610,8 +610,11 @@ fn try_rewrite(
             }
             // The same join, folded to "never blank": one caller hands in a
             // record, another what the analyzer could not type, so nil may
-            // come in as well.
-            (Grounding::NeverBlank { nilable: false }, true) => Grounding::NeverBlank { nilable: true },
+            // come in as well. Not where the parameter is declared as the
+            // record, which has no nil to ask for.
+            (Grounding::NeverBlank { nilable: false }, true) if defs.runtime_strings => {
+                Grounding::NeverBlank { nilable: true }
+            }
             (Grounding::AlwaysNil, true) => Grounding::Runtime,
             (g, _) => g,
         };
