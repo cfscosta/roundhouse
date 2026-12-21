@@ -121,6 +121,8 @@ mod time_tag;
 mod attribute_name_escape;
 #[path = "emit_and_run/multiparameter_params.rs"]
 mod multiparameter_params;
+#[path = "emit_and_run/fields_for_records.rs"]
+mod fields_for_records;
 #[path = "emit_and_run/time_select.rs"]
 mod time_select;
 #[path = "support/time_select_app.rs"]
@@ -890,6 +892,8 @@ mod stdlib_email_regexp;
 mod constant_arithmetic_bounds;
 #[path = "emit_and_run/validates_symbol_or_conditions.rs"]
 mod validates_symbol_or_conditions;
+#[path = "emit_and_run/private_helper_escape.rs"]
+mod private_helper_escape;
 #[path = "emit_and_run/stdlib_uri_make_regexp.rs"]
 mod stdlib_uri_make_regexp;
 #[path = "emit_and_run/kernel_uri.rs"]
@@ -23241,8 +23245,12 @@ mod response_header_alias;
 mod assert_select_equality;
 #[path = "emit_and_run/request_headers_merge.rs"]
 mod request_headers_merge;
+#[path = "emit_and_run/refusal_through_parent.rs"]
+mod refusal_through_parent;
 #[path = "emit_and_run/prepend_around_action.rs"]
 mod prepend_around_action;
+#[path = "emit_and_run/around_action_order.rs"]
+mod around_action_order;
 #[path = "emit_and_run/url_for_controller_index.rs"]
 mod url_for_controller_index;
 #[path = "emit_and_run/redirect_content_type.rs"]

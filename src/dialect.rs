@@ -2683,6 +2683,12 @@ pub struct TestModule {
     /// scope on CRuby before the test class body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_level_loads: Vec<Expr>,
+    /// Top-level `require Rails.root.join("db/migrate/...")` /
+    /// `require_relative ".../db/migrate/..."` targets (root-relative
+    /// paths without `.rb`) loaded by this test file. Emitted on CRuby
+    /// where raw `db/migrate/*.rb` files are carried beside the tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_requires: Vec<String>,
 }
 
 impl TestModule {

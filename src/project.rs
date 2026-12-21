@@ -6521,6 +6521,13 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
+    // tests (`require Rails.root.join("db/migrate/...")`) can load and
+    // execute them against `ActiveRecord::Migration` at runtime.
+    let migrate_dir = fixture.join("db/migrate");
+    if migrate_dir.is_dir() {
+        walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
+    }
     // `CableSolid`: config/cable.yml's solid_cable, over the sqlite3 gem
     // the CRuby Db shim loads. JRuby has no sqlite3 gem, so its tree
     // keeps the façade and broadcasts stay in each process there.
@@ -9183,9 +9190,20 @@ fn apply_attachable_locate(files: &mut [(String, String)], app: &App) {
     const UNSIGNED_TAIL: &str = "    # <<< generated: attachable-unsigned\n";
 
     let models = crate::lower::attachable::attachable_models(app);
+    let has_blobs = app
+        .schema
+        .tables
+        .keys()
+        .any(|name| name.as_str() == "active_storage_blobs");
+    let has_any = !models.is_empty() || has_blobs;
     let mut generated = String::from(HEAD);
-    if !models.is_empty() {
+    if has_any {
         generated.push_str("    def self.locate(model_name, id)\n      case model_name\n");
+        if has_blobs && !models.iter().any(|m| m.0.as_str() == "ActiveStorage::Blob") {
+            generated.push_str(
+                "      when \"ActiveStorage::Blob\"\n        ActiveStorage::Blob.find(id)\n",
+            );
+        }
         for model in &models {
             let name = model.0.as_str();
             generated.push_str(&format!(
@@ -9214,7 +9232,7 @@ fn apply_attachable_locate(files: &mut [(String, String)], app: &App) {
         if !path.ends_with("global_id_locator.rb") {
             continue;
         }
-        if !models.is_empty() {
+        if has_any {
             if let Some(start) = content.find(HEAD) {
                 if let Some(rel_end) = content[start..].find(TAIL) {
                     let end = start + rel_end + TAIL.len();
