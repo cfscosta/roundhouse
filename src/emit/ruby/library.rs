@@ -3581,7 +3581,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
     let mut generated: Vec<LibraryClass> = Vec::new();
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
-        let mut assocs: Vec<(Symbol, ClassId, Symbol, Symbol, Option<Symbol>, Span)> = Vec::new();
+        let mut assocs: Vec<(Symbol, ClassId, Symbol, Symbol, Option<Symbol>, Option<Symbol>, Span)> = Vec::new();
         for (span, assoc) in model.spanned_associations() {
             let Association::HasOne {
                 name,
@@ -3595,6 +3595,16 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 continue;
             };
             let owner_key = assoc.owner_key();
+            let inverse = app.models.iter().find(|m| m.name == *target).and_then(|target_model| {
+                // Explicit `inverse_of:` first, then automatic inverse matching
+                // this owner and foreign key (same rule as `inverse_seating`).
+                if let Association::HasOne { inverse_of: Some(explicit), .. } = assoc {
+                    if target_model.associations().any(|a| matches!(a, Association::BelongsTo { name: bt, .. } if bt == explicit)) {
+                        return Some(explicit.clone());
+                    }
+                }
+                crate::lower::scope_chain::automatic_inverse(&app.models, model, assoc)
+            });
             assocs.retain(|(n, ..)| n != name);
             assocs.push((
                 name.clone(),
@@ -3602,6 +3612,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 foreign_key.clone(),
                 owner_key,
                 as_interface.clone(),
+                inverse,
                 span,
             ));
         }
@@ -3610,13 +3621,24 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
         }
         let owner = model.name.0.as_str();
         let mut module: Option<LibraryClass> = None;
-        for (name, target, fk, owner_key, as_interface, span) in assocs {
+        for (name, target, fk, owner_key, as_interface, inverse, span) in assocs {
             let n = name.as_str();
             let fk = fk.as_str();
             let owner_key = owner_key.as_str();
             let target_const = target.0.as_str().trim_start_matches("::");
             let poly_line = match as_interface {
                 Some(intf) => format!("    merged[:{}_type] = {:?}\n", intf.as_str(), owner),
+                None => String::new(),
+            };
+            let inverse_line = match inverse {
+                Some(inv) => format!(
+                    "    if record.respond_to?(:_inverse_{inv})\n\
+                     \x20     record._inverse_{inv}(self)\n\
+                     \x20   elsif record.respond_to?(:{inv}=)\n\
+                     \x20     record.{inv} = self\n\
+                     \x20   end\n",
+                    inv = inv.as_str()
+                ),
                 None => String::new(),
             };
             let mut src = String::new();
@@ -3631,6 +3653,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
+                 {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   @{n}_cache = record\n\
                  \x20   @{n}_loaded = true\n\
@@ -3642,6 +3665,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
+                 {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   record.save\n\
                  \x20   @{n}_cache = record\n\
@@ -3654,6 +3678,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   merged[:{fk}] = self.{owner_key}\n\
                  {poly_line}\
                  \x20   record = ::{target_const}.new(merged)\n\
+                 {inverse_line}\
                  \x20   yield(record) if block_given?\n\
                  \x20   raise ActiveRecord::RecordInvalid, record unless record.save\n\
                  \x20   @{n}_cache = record\n\
@@ -4809,6 +4834,22 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
     let view_helper_methods = runtime_view_helper_methods();
     // A helper whose `super` would carry a caller's block: the grounded call can't take it, so such a helper is left out.
     let called_with_block = helpers_called_with_block(lcs, app);
+    // Helper module methods declared `private` keep `private_class_method`
+    // visibility after promotion so `Helper.respond_to?(:priv)` stays false and
+    // `public_send` refuses them; cross-module/view calls rewritten via
+    // `helper_method_index` invoke them through `.send(:name, ...)` to match
+    // Rails mixing every helper module into the same `ActionView::Base` instance.
+    let private_helper_methods: crate::det::HashSet<(ClassId, Symbol)> = app
+        .library_classes
+        .iter()
+        .filter(|lc| helper_modules.contains(&lc.name) && !controller_names.contains(&lc.name))
+        .flat_map(|lc| {
+            lc.methods
+                .iter()
+                .filter(|m| m.visibility == crate::dialect::MethodVisibility::Private)
+                .map(|m| (lc.name.clone(), m.name.clone()))
+        })
+        .collect();
     for lc in lcs.iter_mut() {
         // CONTROLLERS in the index provide `helper_method`s to views:
         // only the call-site rewrite applies to them — their methods
@@ -4991,6 +5032,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 rewrite_helper_calls(
                     default,
                     &app.helper_method_index,
+                    &private_helper_methods,
                     &route_helpers,
                     &url_helper_classes,
                     rewrite_request,
@@ -5007,6 +5049,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             rewrite_helper_calls(
                 &mut m.body,
                 &app.helper_method_index,
+                &private_helper_methods,
                 &route_helpers,
                 &url_helper_classes,
                 rewrite_request,
@@ -5222,8 +5265,22 @@ fn collect_library_partial_keys(e: &Expr, out: &mut Vec<(String, String)>) {
 }
 
 fn collect_ivar_reads(e: &Expr, out: &mut std::collections::BTreeSet<Symbol>) {
-    if let ExprNode::Ivar { name } = &*e.node {
-        out.insert(name.clone());
+    match &*e.node {
+        ExprNode::Ivar { name } => {
+            out.insert(name.clone());
+        }
+        ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, .. }
+        | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { name }, .. } => {
+            out.insert(name.clone());
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for target in targets {
+                if let crate::expr::LValue::Ivar { name } = target {
+                    out.insert(name.clone());
+                }
+            }
+        }
+        _ => {}
     }
     e.node.for_each_child(&mut |c| collect_ivar_reads(c, out));
 }
@@ -5362,7 +5419,7 @@ fn rewrite_helper_ivars(
                 .into_iter()
                 .map(|t| match t {
                     crate::expr::LValue::Ivar { name } if names.contains(&name) => {
-                        let temp = Symbol::from(format!("__rh_helper_{}", name.as_str()));
+                        let temp = Symbol::from(format!("__rh_helper_{}_{}", name.as_str(), span.start));
                         sets.push(Expr::new(
                             span,
                             ExprNode::Send {
@@ -5379,7 +5436,7 @@ fn rewrite_helper_ivars(
                 })
                 .collect();
             // Not the bare multiple assignment first: the Seq then answers the last write, where Ruby answers the right side.
-            let saved = Symbol::from("__rh_masgn_value");
+            let saved = Symbol::from(format!("__rh_masgn_value_{}", span.start));
             let saved_read = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: saved.clone() });
             let mut exprs = vec![
                 Expr::new(
@@ -6019,6 +6076,18 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
     if !index.values().any(|cid| cid.0.as_str() == joined) {
         return false;
     }
+    // Not looked up as `send` / `public_send` (an unknown name counts as safe), unless the module defines that method itself.
+    let own = |name: &Symbol| HELPER_METHODS.with(|h| h.borrow().get(&joined).is_some_and(|ms| ms.contains(name.as_str())));
+    let (mut method, mut args): (Symbol, &[Expr]) = (method.clone(), args.as_slice());
+    while matches!(method.as_str(), "send" | "__send__" | "public_send") && !own(&method) {
+        let Some((first, rest)) = args.split_first() else { break };
+        method = match &*first.node {
+            ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.clone(),
+            ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Symbol::from(value.as_str()),
+            _ => return false,
+        };
+        args = rest;
+    }
     match PLAIN_HELPERS.with(|p| p.borrow().get(&(joined.clone(), method.as_str().to_string())).cloned()) {
         None => true,
         Some(HelperReturn::Plain) => false,
@@ -6379,6 +6448,7 @@ fn pluralize_receiver_may_be_string(ty: &crate::ty::Ty) -> bool {
 fn rewrite_helper_calls(
     expr: &mut Expr,
     index: &HashMap<Symbol, ClassId>,
+    private_helpers: &crate::det::HashSet<(ClassId, Symbol)>,
     route_helpers: &crate::det::HashSet<Symbol>,
     url_helper_classes: &crate::det::HashSet<Symbol>,
     rewrite_request: bool,
@@ -6391,6 +6461,7 @@ fn rewrite_helper_calls(
         rewrite_helper_calls(
             c,
             index,
+            private_helpers,
             route_helpers,
             url_helper_classes,
             rewrite_request,
@@ -6803,13 +6874,32 @@ fn rewrite_helper_calls(
         } else {
             method
         };
-        *expr.node = ExprNode::Send {
-            recv: Some(Expr::new(span, ExprNode::Const { path })),
-            method,
-            args,
-            block,
-            parenthesized: true,
-        };
+        let is_private_helper = index
+            .get(&method)
+            .is_some_and(|module| private_helpers.contains(&(module.clone(), method.clone())));
+        if is_private_helper {
+            let mut send_args = Vec::with_capacity(args.len() + 1);
+            send_args.push(Expr::new(
+                span,
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value: method } },
+            ));
+            send_args.extend(args);
+            *expr.node = ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Const { path })),
+                method: Symbol::from("send"),
+                args: send_args,
+                block,
+                parenthesized: true,
+            };
+        } else {
+            *expr.node = ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Const { path })),
+                method,
+                args,
+                block,
+                parenthesized: true,
+            };
+        }
     }
 
     // `RouteHelpers.<x>_path(…, params: h)` → `RouteHelpers.<x>_path(…) +
@@ -11912,6 +12002,113 @@ fn emit_library_class_decl_inner(
         writeln!(s).unwrap();
     }
 
+    // On CRuby, a model's included concern may override a column/enum/association
+    // accessor and call `super` (e.g. `def wait_for_merge=(v); @flag = true; super; end`).
+    // In Rails, generated attribute/association accessors live in an anonymous module
+    // included *before* concerns, so the concern sits ahead of them in the ancestor
+    // chain. Synthesized accessors emitted directly on the model class would sit ahead
+    // of every `include` and shadow the concern completely. Move any colliding synthetic
+    // instance accessor into `GeneratedAttributeMethods` included before the class's
+    // `include`s so the MRO matches Rails.
+    let mut generated_for_super: Vec<usize> = Vec::new();
+    if app.native_library_keywords
+        && !lc.is_module
+        && !lc.includes.is_empty()
+        && app.models.iter().any(|m| m.name == lc.name)
+    {
+        let mut concern_methods: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        let mut seen_mods: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+        let mut queue: Vec<ClassId> = lc.includes.clone();
+        while let Some(inc_id) = queue.pop() {
+            if !seen_mods.insert(inc_id.clone()) {
+                continue;
+            }
+            let found = classes
+                .iter()
+                .chain(app.library_classes.iter())
+                .find(|c| c.name == inc_id);
+            if let Some(mod_lc) = found {
+                for m in &mod_lc.methods {
+                    if m.receiver == MethodReceiver::Instance {
+                        concern_methods.insert(m.name.clone());
+                    }
+                }
+                for next_inc in &mod_lc.includes {
+                    queue.push(next_inc.clone());
+                }
+            }
+        }
+        if !concern_methods.is_empty() {
+            for (index, m) in lc.methods.iter().enumerate() {
+                if m.receiver != MethodReceiver::Instance || !m.name_span.is_synthetic() {
+                    continue;
+                }
+                let mname = m.name.as_str();
+                if mname.starts_with('_')
+                    || matches!(
+                        mname,
+                        "initialize"
+                            | "validate"
+                            | "valid?"
+                            | "before_validation"
+                            | "after_validation"
+                            | "before_save"
+                            | "after_save"
+                            | "before_create"
+                            | "after_create"
+                            | "before_update"
+                            | "after_update"
+                            | "before_destroy"
+                            | "after_destroy"
+                            | "after_commit"
+                            | "after_create_commit"
+                            | "after_update_commit"
+                            | "after_destroy_commit"
+                            | "after_initialize"
+                            | "after_touch"
+                            | "reload"
+                    )
+                {
+                    continue;
+                }
+                if !concern_methods.contains(&m.name) {
+                    continue;
+                }
+                if lc.conditional_definitions.iter().any(|c| c.contains(m)) {
+                    continue;
+                }
+                if lc.methods.iter().any(|other| {
+                    other.receiver == MethodReceiver::Instance
+                        && other.name == m.name
+                        && !other.name_span.is_synthetic()
+                }) {
+                    continue;
+                }
+                generated_for_super.push(index);
+            }
+        }
+    }
+    if !generated_for_super.is_empty() {
+        let mod_name = if lc.constants.iter().any(|(c, _)| c.as_str() == "GeneratedAttributeMethods")
+            || nested.borrow().names.iter().any(|n| n.as_str() == "GeneratedAttributeMethods")
+        {
+            "RoundhouseGeneratedAttributeMethods"
+        } else {
+            "GeneratedAttributeMethods"
+        };
+        let inner_pad = format!("{body_pad}  ");
+        writeln!(s, "{body_pad}module {mod_name}").unwrap();
+        for (slot, &index) in generated_for_super.iter().enumerate() {
+            if slot > 0 {
+                writeln!(s).unwrap();
+            }
+            render_library_method(&mut s, &lc.methods[index], &inner_pad);
+        }
+        writeln!(s, "{body_pad}end").unwrap();
+        writeln!(s, "{body_pad}include {mod_name}").unwrap();
+        writeln!(s).unwrap();
+    }
+
     // An include whose `self.included(base)` hook calls class methods of
     // this class, or names its methods by symbol, runs after them, as in
     // the source (see `hooked_include_position`); the rest open the body.
@@ -12191,14 +12388,17 @@ fn emit_library_class_decl_inner(
     // source `@ivar` writes; emit them before the interleaved body.
     if ordered_body {
         let mut first = true;
-        for m in lc.methods.iter().filter(|m| !method_in_ordered_body(m)) {
+        for (index, m) in lc.methods.iter().enumerate().filter(|(_, m)| !method_in_ordered_body(m)) {
+            if generated_for_super.binary_search(&index).is_ok() {
+                continue;
+            }
             if !first {
                 writeln!(s).unwrap();
             }
             first = false;
             render_method(&mut s, m);
         }
-        if lc.methods.iter().any(|m| !method_in_ordered_body(m)) && !body.is_empty() {
+        if lc.methods.iter().enumerate().any(|(index, m)| !method_in_ordered_body(m) && generated_for_super.binary_search(&index).is_err()) && !body.is_empty() {
             writeln!(s).unwrap();
         }
     }
@@ -12280,7 +12480,7 @@ fn emit_library_class_decl_inner(
                 writeln!(s, "{body_pad}{}", include_line(inc)).unwrap();
                 writeln!(s).unwrap();
             }
-            if moved_methods.binary_search(&index).is_ok() {
+            if moved_methods.binary_search(&index).is_ok() || generated_for_super.binary_search(&index).is_ok() {
                 continue;
             }
             render_method(&mut s, m);
@@ -12293,6 +12493,10 @@ fn emit_library_class_decl_inner(
             nested.borrow_mut().write_include(&mut s, depth, lc, inc);
             writeln!(s, "{body_pad}{}", include_line(inc)).unwrap();
         }
+    }
+
+    if app.native_object_extend {
+        emit_cruby_struct_methods(&mut s, lc, &body_pad);
     }
 
     // Finite class-side initialization is lowered IR, not replay of a
@@ -12342,6 +12546,186 @@ fn emit_library_class_decl_inner(
     }
 
     EmittedFile { path: out_path, content: s }
+}
+
+/// CRuby-only Ruby `Struct` instance/class methods (`[]`, `[]=`, `members`,
+/// `values`/`to_a`, `to_h`, `dig`, `==`, `deconstruct`, `deconstruct_keys`)
+/// on lowered `Struct.new(...)` classes and `StructSuperclass` bases.
+/// Skips any method name the struct body already defines.
+fn emit_cruby_struct_methods(s: &mut String, lc: &LibraryClass, pad: &str) {
+    let members = match lc.origin.as_ref() {
+        Some(LibraryClassOrigin::StructConstant { members, .. })
+        | Some(LibraryClassOrigin::StructSuperclass { members, .. }) => members,
+        _ => return,
+    };
+    let has_instance = |name: &str| {
+        lc.methods
+            .iter()
+            .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name)
+    };
+    let has_class = |name: &str| {
+        lc.methods
+            .iter()
+            .any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == name)
+    };
+    let slot_of = |member: &str| -> String {
+        if let Some(stem) = member.strip_suffix('?') {
+            format!("__q_{stem}")
+        } else if let Some(stem) = member.strip_suffix('!') {
+            format!("__b_{stem}")
+        } else {
+            member.to_string()
+        }
+    };
+    let sym_list = members
+        .iter()
+        .map(|m| format!(":{:?}", m.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let n = members.len();
+
+    if !has_class("members") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def self.members").unwrap();
+        writeln!(s, "{pad}  [{sym_list}]").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("members") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def members").unwrap();
+        writeln!(s, "{pad}  [{sym_list}]").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("[]") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def [](key)").unwrap();
+        writeln!(s, "{pad}  _rh_struct_read(key)").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("[]=") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def []=(key, value)").unwrap();
+        writeln!(s, "{pad}  if key.is_a?(Symbol) || key.is_a?(String)").unwrap();
+        writeln!(s, "{pad}    case key.to_sym").unwrap();
+        for m in members {
+            writeln!(s, "{pad}    when :{:?} then @{} = value", m.as_str(), slot_of(m.as_str())).unwrap();
+        }
+        writeln!(s, "{pad}    else raise NameError, \"no member '#{{key}}' in struct\"").unwrap();
+        writeln!(s, "{pad}    end").unwrap();
+        writeln!(s, "{pad}  else").unwrap();
+        writeln!(s, "{pad}    i = key.is_a?(Integer) ? key : (key.respond_to?(:to_int) ? key.to_int : (raise TypeError, \"no implicit conversion of #{{key.class}} into Integer\"))").unwrap();
+        writeln!(s, "{pad}    idx = i < 0 ? i + {n} : i").unwrap();
+        writeln!(s, "{pad}    case idx").unwrap();
+        for (i, m) in members.iter().enumerate() {
+            writeln!(s, "{pad}    when {i} then @{} = value", slot_of(m.as_str())).unwrap();
+        }
+        writeln!(s, "{pad}    else raise IndexError, \"offset #{{i}} too small for struct(size:{n})\"").unwrap();
+        writeln!(s, "{pad}    end").unwrap();
+        writeln!(s, "{pad}  end").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    let vals = members
+        .iter()
+        .map(|m| format!("@{}", slot_of(m.as_str())))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pairs = members
+        .iter()
+        .map(|m| format!(":{:?} => @{}", m.as_str(), slot_of(m.as_str())))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !has_instance("values") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def values").unwrap();
+        writeln!(s, "{pad}  [{vals}]").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("to_a") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def to_a").unwrap();
+        writeln!(s, "{pad}  [{vals}]").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("deconstruct") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def deconstruct").unwrap();
+        writeln!(s, "{pad}  [{vals}]").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("to_h") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def to_h(&block)").unwrap();
+        writeln!(s, "{pad}  h = {{ {pairs} }}").unwrap();
+        writeln!(s, "{pad}  block ? h.to_h(&block) : h").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("deconstruct_keys") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def deconstruct_keys(keys)").unwrap();
+        writeln!(s, "{pad}  return {{ {pairs} }} if keys.nil?").unwrap();
+        writeln!(s, "{pad}  return {{}} if keys.length > {n}").unwrap();
+        writeln!(s, "{pad}  h = {{}}").unwrap();
+        writeln!(s, "{pad}  keys.each do |k|").unwrap();
+        writeln!(s, "{pad}    h[k] = _rh_struct_read(k)").unwrap();
+        writeln!(s, "{pad}  rescue NameError, IndexError").unwrap();
+        writeln!(s, "{pad}    next").unwrap();
+        writeln!(s, "{pad}  end").unwrap();
+        writeln!(s, "{pad}  h").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("dig") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def dig(key, *rest)").unwrap();
+        writeln!(s, "{pad}  val = begin").unwrap();
+        writeln!(s, "{pad}    _rh_struct_read(key)").unwrap();
+        writeln!(s, "{pad}  rescue NameError, IndexError").unwrap();
+        writeln!(s, "{pad}    return nil").unwrap();
+        writeln!(s, "{pad}  end").unwrap();
+        writeln!(s, "{pad}  rest.empty? || val.nil? ? val : val.dig(*rest)").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    if !has_instance("==") {
+        writeln!(s).unwrap();
+        writeln!(s, "{pad}def ==(other)").unwrap();
+        writeln!(s, "{pad}  return true if equal?(other)").unwrap();
+        writeln!(s, "{pad}  return false unless other.instance_of?(self.class)").unwrap();
+        writeln!(s, "{pad}  pair = [object_id, other.object_id]").unwrap();
+        writeln!(s, "{pad}  seen = (Thread.current[:__rh_struct_eq] ||= {{}})").unwrap();
+        writeln!(s, "{pad}  return true if seen[pair]").unwrap();
+        writeln!(s, "{pad}  seen[pair] = true").unwrap();
+        writeln!(s, "{pad}  begin").unwrap();
+        writeln!(s, "{pad}    _rh_struct_values == other._rh_struct_values").unwrap();
+        writeln!(s, "{pad}  ensure").unwrap();
+        writeln!(s, "{pad}    seen.delete(pair)").unwrap();
+        writeln!(s, "{pad}  end").unwrap();
+        writeln!(s, "{pad}end").unwrap();
+    }
+    writeln!(s).unwrap();
+    writeln!(s, "{pad}def _rh_struct_read(key)").unwrap();
+    writeln!(s, "{pad}  if key.is_a?(Symbol) || key.is_a?(String)").unwrap();
+    writeln!(s, "{pad}    case key.to_sym").unwrap();
+    for m in members {
+        writeln!(s, "{pad}    when :{:?} then @{}", m.as_str(), slot_of(m.as_str())).unwrap();
+    }
+    writeln!(s, "{pad}    else raise NameError, \"no member '#{{key}}' in struct\"").unwrap();
+    writeln!(s, "{pad}    end").unwrap();
+    writeln!(s, "{pad}  else").unwrap();
+    writeln!(s, "{pad}    i = key.is_a?(Integer) ? key : (key.respond_to?(:to_int) ? key.to_int : (raise TypeError, \"no implicit conversion of #{{key.class}} into Integer\"))").unwrap();
+    writeln!(s, "{pad}    idx = i < 0 ? i + {n} : i").unwrap();
+    writeln!(s, "{pad}    case idx").unwrap();
+    for (i, m) in members.iter().enumerate() {
+        writeln!(s, "{pad}    when {i} then @{}", slot_of(m.as_str())).unwrap();
+    }
+    writeln!(s, "{pad}    else raise IndexError, \"offset #{{i}} too small for struct(size:{n})\"").unwrap();
+    writeln!(s, "{pad}    end").unwrap();
+    writeln!(s, "{pad}  end").unwrap();
+    writeln!(s, "{pad}end").unwrap();
+    writeln!(s, "{pad}private :_rh_struct_read").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "{pad}def _rh_struct_values").unwrap();
+    writeln!(s, "{pad}  [{vals}]").unwrap();
+    writeln!(s, "{pad}end").unwrap();
+    writeln!(s, "{pad}protected :_rh_struct_values").unwrap();
 }
 
 /// `text`, the emitted `expr`, inside a `class << self` when the source
@@ -13412,7 +13796,7 @@ fn app_partial_call_contracts(
     app: &App,
 ) -> std::rc::Rc<crate::det::HashMap<(String, String), crate::lower::view_to_library::PartialCallContract>> {
     crate::app_answers::of(app, "partial call contracts", || {
-        crate::lower::view_to_library::partial_call_contracts(&app.views, &app.controllers, &app.library_classes)
+        crate::lower::view_to_library::partial_call_contracts(&app.views, &app.controllers, &app.library_classes, &app.models)
     })
 }
 
@@ -14502,6 +14886,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
             m.kind == crate::dialect::AccessorKind::Method
                 && m.name.as_str().strip_suffix('=').is_some_and(|c| held.iter().any(|h| h.as_str() == c))
         };
+        let mut cast_cols: BTreeSet<Symbol> = BTreeSet::new();
         for m in &mut lc.methods {
             if m.receiver == MethodReceiver::Instance {
                 cast_stored_defaults(&mut m.body, &casts);
@@ -14547,15 +14932,8 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 continue;
             }
             cast_param_reads(value, &param, cast);
-            // Not the column's type for the parameter: the writer casts whatever it is handed, and a sidecar declaring
-            // `Integer?` makes Spinel trust a seed a caller outside the app contradicts (`w.count = "5"`).
-            if let Some(Ty::Fn(f)) = m.signature.as_mut() {
-                let mut params: Vec<crate::ty::Param> = f.params.to_vec();
-                if let Some(first) = params.first_mut() {
-                    first.ty = std::sync::Arc::new(Ty::Untyped);
-                }
-                f.params = params.into();
-            }
+            widen_cast_writer_signature(m);
+            cast_cols.insert(col.clone());
             if checked.contains(&col) {
                 let keep_raw = sp_expr(ExprNode::Assign {
                     target: crate::expr::LValue::Ivar { name: raw_ivar(&col) },
@@ -14565,7 +14943,24 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 m.body = sp_expr(ExprNode::Seq { exprs: vec![keep_raw, cast_write] });
             }
         }
+        // Not only the body that casts: a clone-shared writer keeps its public `<col>=` as a wrapper around it.
+        for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
+            if m.name.as_str().strip_suffix('=').is_some_and(|c| cast_cols.contains(&Symbol::from(c))) {
+                widen_cast_writer_signature(m);
+            }
+        }
     }
+}
+
+/// A casting writer's signature: it takes whatever it is handed, and answers the cast's result, which may be nil.
+fn widen_cast_writer_signature(m: &mut crate::dialect::MethodDef) {
+    let Some(Ty::Fn(f)) = m.signature.as_mut() else { return };
+    let mut params: Vec<crate::ty::Param> = f.params.to_vec();
+    if let Some(first) = params.first_mut() {
+        first.ty = std::sync::Arc::new(Ty::Untyped);
+    }
+    f.params = params.into();
+    f.ret = std::sync::Arc::new(crate::analyze::union_of((*f.ret).clone(), Ty::Nil));
 }
 
 /// `<enum>_before_type_cast` answers what was assigned until the record

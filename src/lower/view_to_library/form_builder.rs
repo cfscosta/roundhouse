@@ -450,7 +450,7 @@ fn wrap_field_errors(
     binding: &FormBuilderBinding,
     ctx: &ViewCtx,
 ) -> Vec<Expr> {
-    if !kind.wraps_field_errors() || !binding.metadata_class(ctx).is_some_and(|class| ctx.i18n.has_errors_for(class)) || ctx.i18n.field_error_proc().is_some() {
+    if !kind.wraps_field_errors() || binding.recordless || !binding.metadata_class(ctx).is_some_and(|class| ctx.i18n.has_errors_for(class)) || ctx.i18n.field_error_proc().is_some() {
         return out;
     }
     let Some(field_sym) = field_symbol(field) else { return out };
@@ -2576,7 +2576,20 @@ fn emit_fields_for(
         .unwrap_or_else(|| Symbol::from(format!("{}_form", nested.as_str())));
     let nested_param_str = nested_param.as_str().to_string();
 
-    let record_expr = positional.get(1).map(|e| (*e).clone()).unwrap_or_else(|| {
+    let owner = binding.metadata_class(ctx);
+    let nested_kind = owner.and_then(|owner| ctx.nested_attributes.get(&(owner.to_owned(), nested.as_str().to_owned())).copied());
+    // Rails' `fields_for` reads the association only when the model accepts nested attributes for it; otherwise the
+    // nested builder's object is nil (`Tags::Base#retrieve_object` finds no `@comment[article]`).
+    // Only where no model of the app accepts nested attributes under this name: a parent class or a concern may.
+    // Under a builder that holds nil, Rails' `nested_attributes_association?` asks nil, and the nested builder holds nil too.
+    let unread = positional.get(1).is_none()
+        && (binding.recordless
+            || (owner.is_some()
+                && nested_kind.is_none()
+                && !ctx.nested_attributes.keys().any(|(_, name)| name == nested.as_str())));
+    let record_expr = if unread {
+        Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
+    } else { positional.get(1).map(|e| (*e).clone()).unwrap_or_else(|| {
         send(
             Some(Expr::new(
                 Span::synthetic(),
@@ -2587,7 +2600,7 @@ fn emit_fields_for(
             None,
             false,
         )
-    });
+    }) };
     let record_var = Symbol::from(format!("{nested_param_str}_record"));
     let mut out = vec![Expr::new(
         Span::synthetic(),
@@ -2599,9 +2612,6 @@ fn emit_fields_for(
 
     // Rails' `fields_for_with_nested_attributes` for a has_one/belongs_to the model accepts nested attributes for:
     // `parent[assoc_attributes]`, nothing for a nil association, and the record's hidden id when it is persisted.
-    let nested_kind = binding
-        .metadata_class(ctx)
-        .and_then(|owner| ctx.nested_attributes.get(&(owner.to_owned(), nested.as_str().to_owned())).copied());
     if nested_kind == Some(true) {
         return emit_nested_collection_fields(binding, nested, &nested_param, positional, opts, body, ctx);
     }
@@ -2627,7 +2637,9 @@ fn emit_fields_for(
         builder: binding.builder.clone(),
         form_param: nested_param_str.clone(),
         model_name,
-        model_class: if positional.get(1).is_some() {
+        model_class: if unread {
+            None
+        } else if positional.get(1).is_some() {
             super::form_with::form_model_class(&record_expr, "", ctx)
         } else {
             binding.metadata_class(ctx).and_then(|owner| ctx.nested_record_classes
@@ -2639,7 +2651,7 @@ fn emit_fields_for(
         // no form of its own.
         form_method_var: binding.form_method_var.clone(),
         id_prefix: binding.id_prefix.clone(),
-        recordless: binding.recordless && positional.get(1).is_none(),
+        recordless: (binding.recordless || unread) && positional.get(1).is_none(),
         child_counters: Default::default(),
     });
     let body = super::form_with::rewrite_form_object_reads(body, &nested_param_str, &record_var);
@@ -3139,9 +3151,19 @@ fn emit_time_select(args: &[Expr], binding: &FormBuilderBinding, ctx: &ViewCtx) 
     );
     // As its text: a nil reads "", which the helper takes as no value.
     let value = send(Some(field_value_read(binding, field_sym.clone(), ctx)), "to_s", vec![], None, false);
+    // Rails joins the selects with it as written, unescaped; nil keeps the default.
+    let separator = entries(args.get(1))
+        .iter()
+        .find_map(|(k, v)| match (&*k.node, &*v.node) {
+            (ExprNode::Lit { value: Literal::Sym { value: key } }, ExprNode::Lit { value: Literal::Str { value } }) if key.as_str() == "time_separator" => {
+                Some(value.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| " : ".to_string());
     let call = view_helpers_call(
         "time_select_html",
-        vec![lit_str(name), lit_str(id), value, now, default_of("hour"), default_of("minute"), attrs, hidden_attrs],
+        vec![lit_str(name), lit_str(id), value, now, default_of("hour"), default_of("minute"), attrs, hidden_attrs, lit_str(separator)],
     );
     vec![accumulator_append_call(call, ctx)]
 }

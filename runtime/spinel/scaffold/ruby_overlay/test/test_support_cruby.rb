@@ -387,19 +387,23 @@ module RequestDispatch
     def dispatch_controller_action(controller, action)
       @html_document = nil
       @__select_root = nil
-      if ActiveSupport::Notifications.process_listening?
-        processing = ActiveSupport::Notifications.start_processing(controller.class.name, action.to_s)
-        action_exception = nil
-        begin
+      begin
+        if ActiveSupport::Notifications.process_listening?
+          processing = ActiveSupport::Notifications.start_processing(controller.class.name, action.to_s)
+          action_exception = nil
+          begin
+            super
+          rescue Exception => ex
+            action_exception = ex
+            raise
+          ensure
+            ActiveSupport::Notifications.process_action(controller.class.name, action.to_s, processing, controller, action_exception) unless processing == 0.0
+          end
+        else
           super
-        rescue Exception => ex
-          action_exception = ex
-          raise
-        ensure
-          ActiveSupport::Notifications.process_action(controller.class.name, action.to_s, processing, controller, action_exception) unless processing == 0.0
         end
-      else
-        super
+      ensure
+        ActiveSupport.reset_current_attributes!
       end
     end
   end
@@ -442,16 +446,91 @@ require_relative "../runtime/active_support_testing_time_helpers"
 # once that teardown returns or raises, so a stub cannot outlive its
 # test into the next one's fixture reset (which runs before `setup`).
 module RoundhouseAfterTeardown
+  def setup
+    ActiveSupport.reset_current_attributes!
+    super
+  end
+
   def teardown
     super
   ensure
     @html_document = nil
     @__select_root = nil
+    ActiveSupport.reset_current_attributes!
     after_teardown
   end
 end
 
 class TestBase
+  # CRuby Nokogiri-backed `TurboStreamElement` so `capture_turbo_stream_broadcasts`
+  # entries answer `at_css`, `css`, `text`, `inner_html`, `to_html`, and attribute
+  # reads on `<template>` payloads just like turbo-rails.
+  class TurboStreamElement
+    def initialize(action, target, html = "", node = nil)
+      @action = action
+      @target = target
+      @html = html.to_s
+      @node = node
+    end
+
+    def self.scan(html, into)
+      Nokogiri::HTML::DocumentFragment.parse(html.to_s).css("turbo-stream").each do |el|
+        into << new(el["action"], el["target"], "", el)
+      end
+      into
+    end
+
+    def [](name)
+      key = name.to_s
+      return @node[key] if @node
+      case key
+      when "action" then @action
+      when "target" then @target
+      else
+        dom_node[key]
+      end
+    end
+
+    def at_css(*args)
+      dom_node.at_css(*args)
+    end
+
+    def css(*args)
+      dom_node.css(*args)
+    end
+
+    def text
+      dom_node.text
+    end
+
+    def inner_html
+      dom_node.inner_html
+    end
+
+    def to_html
+      dom_node.to_html
+    end
+
+    def to_s
+      to_html
+    end
+
+    private
+
+    def dom_node
+      @node ||= begin
+        markup = if defined?(Broadcasts) && Broadcasts.respond_to?(:render_fragment)
+          Broadcasts.render_fragment(action: @action.to_s.to_sym, target: @target.to_s, html: @html)
+        else
+          target_attr = @target.nil? || @target.to_s.empty? ? "" : %( target="#{CGI.escapeHTML(@target.to_s)}")
+          body = @action.to_s == "refresh" || @action.to_s == "remove" ? "" : "<template>#{@html}</template>"
+          %(<turbo-stream action="#{CGI.escapeHTML(@action.to_s)}"#{target_attr}>#{body}</turbo-stream>)
+        end
+        Nokogiri::HTML::DocumentFragment.parse(markup).at_css("turbo-stream")
+      end
+    end
+  end
+
   remove_method :travel_to, :travel, :travel_back, :freeze_time
   include ActiveSupport::Testing::TimeHelpers
 

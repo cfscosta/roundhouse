@@ -1867,6 +1867,9 @@ impl AssocRegistry {
             }
             None => match self.declaring_class_by_name(owner, assoc) {
                 Some(class) => vec![read(class)],
+                None if matches!(self.has_many_by_name.get(assoc), Some(None)) => {
+                    return AssocBuildTarget::Declined;
+                }
                 None => self
                     .assoc_builds
                     .iter()
@@ -2107,6 +2110,32 @@ pub fn automatic_inverse(models: &[Model], owner: &Model, assoc: &Association) -
     }
 }
 
+/// Explicit `inverse_of: :name` on a `has_many` or `has_one` (including
+/// scoped associations and ones with an explicit `foreign_key:`): Rails
+/// seats the named `belongs_to` on `target` directly instead of running
+/// automatic-inverse inference.
+pub fn explicit_inverse(models: &[Model], owner: &Model, assoc: &Association) -> Option<Symbol> {
+    let (Association::HasMany { target, through: None, inverse_of: Some(inverse), .. }
+    | Association::HasOne { target, through: None, inverse_of: Some(inverse), .. }) = assoc
+    else {
+        return None;
+    };
+    let declared = models
+        .iter()
+        .find(|tm| &tm.name == target)?
+        .associations()
+        .filter(|ta| ta.name() == inverse)
+        .last()?;
+    match declared {
+        Association::BelongsTo { name: bt, target: bt_target, polymorphic: false, .. }
+            if bt_target == &owner.name =>
+        {
+            Some(bt.clone())
+        }
+        _ => None,
+    }
+}
+
 /// The `has_one` on the target that Rails finds as `owner`'s `belongs_to`
 /// automatic inverse: named after the declaring model (`Captain
 /// belongs_to :fleet` -> `Fleet has_one :captain`), on the same foreign
@@ -2187,7 +2216,104 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
             }
         }
     }
+    let helper_modules: crate::det::HashSet<&crate::ident::ClassId> =
+        app.helper_method_index.values().collect();
+    reg.mark_ambiguous_from_library_classes(&app.library_classes, Some(&helper_modules));
     reg
+}
+
+/// Extract member names from a `Data.define(:a, :b, ...)` or
+/// `Struct.new(:a, :b, ...)` factory call (with or without a block).
+fn factory_call_members(expr: &Expr) -> Vec<Symbol> {
+    let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node else {
+        return Vec::new();
+    };
+    let ExprNode::Const { path } = &*recv.node else {
+        return Vec::new();
+    };
+    let last = path.last().map(|s| s.as_str());
+    let is_factory = (last == Some("Data") && method.as_str() == "define")
+        || (last == Some("Struct") && method.as_str() == "new");
+    if !is_factory {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for arg in args {
+        match &*arg.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => out.push(value.clone()),
+            ExprNode::Lit { value: Literal::Str { value } }
+                if value.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase() || *b == b'_') =>
+            {
+                out.push(Symbol::from(value.as_str()));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+impl AssocRegistry {
+    /// Any non-helper `LibraryClass` (`Data.define`, `Struct`, PORO, concern)
+    /// that defines an instance method, struct/data member, or nested
+    /// `Data.define`/`Struct.new` constant with the same name as a `has_many`
+    /// association makes bare by-name lookup ambiguous on untyped receivers
+    /// (e.g. `TagCards::Stop#steps` vs `Team has_many :steps`).
+    pub(crate) fn mark_ambiguous_from_library_classes(
+        &mut self,
+        library_classes: &[crate::dialect::LibraryClass],
+        helper_modules: Option<&crate::det::HashSet<&crate::ident::ClassId>>,
+    ) {
+        let mut mark = |name: &Symbol| {
+            if self.has_many_by_name.contains_key(name) {
+                self.has_many_by_name.insert(name.clone(), None);
+            }
+        };
+        for lc in library_classes {
+            let is_helper = lc.is_module
+                && match helper_modules {
+                    Some(set) => set.contains(&lc.name),
+                    None => lc.name.0.as_str().ends_with("Helper"),
+                };
+            if is_helper
+                || lc.methods.iter().any(|m| m.name.as_str() == "ams_serializable_hash")
+                || matches!(
+                    lc.origin.as_ref(),
+                    Some(
+                        crate::dialect::LibraryClassOrigin::ActiveModelSerializer { .. }
+                            | crate::dialect::LibraryClassOrigin::RepresentableDecorator { .. }
+                            | crate::dialect::LibraryClassOrigin::ResourceParams { .. }
+                            | crate::dialect::LibraryClassOrigin::ResourceRow { .. }
+                    )
+                )
+            {
+                continue;
+            }
+            for m in &lc.methods {
+                if m.receiver == crate::dialect::MethodReceiver::Instance && !m.name_span.is_synthetic() {
+                    mark(&m.name);
+                }
+            }
+            if let Some((members, _)) = lc.data_define() {
+                for member in members {
+                    mark(member);
+                }
+            }
+            match lc.origin.as_ref() {
+                Some(crate::dialect::LibraryClassOrigin::StructConstant { members, .. })
+                | Some(crate::dialect::LibraryClassOrigin::StructSuperclass { members, .. }) => {
+                    for member in members {
+                        mark(member);
+                    }
+                }
+                _ => {}
+            }
+            for (_const_name, value) in &lc.constants {
+                for member in factory_call_members(value) {
+                    mark(&member);
+                }
+            }
+        }
+    }
 }
 
 pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
@@ -2422,6 +2548,31 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
     for name in hidden {
         if reg.has_many_by_name.contains_key(&name) {
             reg.has_many_by_name.insert(name, None);
+        }
+    }
+    // A model's own non-association instance method (e.g. `Loop#steps` beside
+    // `Team has_many :steps`) or nested `Data.define`/`Struct.new` constant
+    // also makes bare by-name lookup ambiguous.
+    for m in models {
+        for method in m.methods() {
+            if method.receiver == crate::dialect::MethodReceiver::Instance
+                && !method.name_span.is_synthetic()
+                && reg.has_many_by_name.contains_key(&method.name)
+                && !reg.has_many_fk.contains_key(&(m.name.clone(), method.name.clone()))
+            {
+                reg.has_many_by_name.insert(method.name.clone(), None);
+            }
+        }
+        for item in &m.body {
+            if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item
+                && let ExprNode::Assign { target: crate::expr::LValue::Const { .. }, value } = &*expr.node
+            {
+                for member in factory_call_members(value) {
+                    if reg.has_many_by_name.contains_key(&member) {
+                        reg.has_many_by_name.insert(member, None);
+                    }
+                }
+            }
         }
     }
     let unseedable_names: crate::det::HashSet<Symbol> = reg
@@ -2987,8 +3138,8 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                             // Array's `load` is private (Kernel#load), so
                             // `post.comments.load` is a NoMethodError on the
                             // reader's Array too.
-                            | "load" | "load_async" | "from" | "extract_associated"
-                    ) && (args.is_empty() || !matches!(method.as_str(), "load" | "load_async")))
+                            | "load" | "load_async" | "reset" | "from" | "extract_associated"
+                    ) && (args.is_empty() || !matches!(method.as_str(), "load" | "load_async" | "reset")))
                 // `owner.items.all`: Array answers no `all` either.
                 || (method.as_str() == "all" && args.is_empty() && block.is_none())
                 // Nor a scope a gem defines as the class loads (aasm's per-state scope).
@@ -6175,6 +6326,17 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 }
                                 return None;
                             }
+                        }
+                        if held && method.as_str() == "reset" && args.is_empty() && block.is_none() {
+                            *expr = put(
+                                span,
+                                Some(ir.clone()),
+                                Symbol::from(format!("__{aname}_reset")),
+                                vec![],
+                                None,
+                                false,
+                            );
+                            return None;
                         }
                         let is_scope = ctx.scope_of(&target, &method);
                         // `all` on the association is its relation, as
