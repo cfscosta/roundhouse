@@ -3,8 +3,8 @@
 //! (`….to_i`), so the title below became "0". Only a scalar is expected: a
 //! Hash or an Array under the key is a bad request, as is nothing at all.
 //! What a record is found by, or a key column is compared with on another
-//! table or set to in a bulk write, stays an id, also when a local or a
-//! method holds it in between. The tests pass unchanged in the generated
+//! table, stays an id, also when a local or a method holds it in between. The
+//! tests pass unchanged in the generated
 //! blog on Rails 8.1 (`bin/rails test`).
 
 use super::emit_and_run;
@@ -46,6 +46,7 @@ fn app() -> emit_and_run::Overlay {
     now = Time.current
     Comment.insert_all([{ article_id: params.expect(:to), commenter: "Bob", body: params.expect(:comment), mail_id: params.expect(:mail), created_at: now, updated_at: now }])
     there = Article.joins(:comments).where(comments: { article_id: [ params.expect(:to) ], body: params.expect(:comment), mail_id: params.expect(:mail) })
+    there = there.where("comments.article_id" => params.expect(:to))
     render plain: there.pluck(:title).join(", ")
   end
 
@@ -121,6 +122,17 @@ class RenamingsControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "a bulk write, a condition or a find without one is a bad request" do
+    comment = Article.order(:id).first.comments.create!(commenter: "Ann", body: "Nice")
+    post "/renaming", params: { comment: "Moved", mail: "m-42" }
+    assert_response :bad_request
+    assert_equal comment.article_id, Comment.find(comment.id).article_id
+    get "/renaming/by_title"
+    assert_response :bad_request
+    get "/renaming", params: { title: "A title" }
+    assert_response :bad_request
+  end
+
   test "one that was not sent, or is no scalar, is a bad request" do
     article = Article.order(:id).last
     [ {}, { title: { a: "b" } }, { title: [ "a" ] } ].each do |sent|
@@ -147,15 +159,15 @@ fn searches() -> emit_and_run::Overlay {
         .edit(
             "db/schema.rb",
             "    t.string \"commenter\"\n",
-            "    t.string \"commenter\"\n    t.integer \"mood\", default: 0, null: false\n    t.boolean \"pinned\", default: false, null: false\n",
+            "    t.string \"commenter\"\n    t.integer \"votes\"\n    t.integer \"mood\", default: 0, null: false\n    t.boolean \"pinned\", default: false, null: false\n",
         )
         .edit(
             "db/schema.rb",
             "  add_foreign_key \"comments\", \"articles\"\n",
-            "  create_table \"passes\", id: :string, force: :cascade do |t|\n    t.string \"label\"\n  end\n\n  add_foreign_key \"comments\", \"articles\"\n",
+            "  create_table \"passes\", primary_key: \"code\", id: :string, force: :cascade do |t|\n    t.string \"label\"\n  end\n\n  add_foreign_key \"comments\", \"articles\"\n",
         )
         .edit("app/models/comment.rb", "  belongs_to :article\n", "  belongs_to :article\n  enum :mood, { glad: 0, sad: 1 }\n")
-        .write("app/models/pass.rb", "class Pass < ApplicationRecord\nend\n")
+        .write("app/models/pass.rb", "class Pass < ApplicationRecord\n  self.primary_key = \"code\"\nend\n")
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
@@ -164,13 +176,13 @@ fn searches() -> emit_and_run::Overlay {
         .edit(
             "app/controllers/application_controller.rb",
             "  stale_when_importmap_changes\n",
-            "  stale_when_importmap_changes\n\n  private\n\n  def wanted = params.expect(:to)\n",
+            "  stale_when_importmap_changes\n\n  private\n\n  def wanted = asked\n\n  def asked\n    sent = params.expect(:to)\n    sent\n  end\n",
         )
         .write(
             "app/controllers/searches_controller.rb",
             r##"class SearchesController < ApplicationController
   def index
-    comments = Comment.where(mood: params.expect(:mood), pinned: params.expect(:pinned))
+    comments = Comment.where(mood: params.expect(:mood), pinned: params.expect(:pinned)).where("comments.pinned" => params.expect(:pinned))
     articles = Article.where("title = ?", params.expect(:title)).or(Article.where("title = :title", title: params.expect(:title)))
     render plain: "#{comments.pluck(:commenter)} #{articles.count}", status: params.expect(:code)
   end
@@ -181,7 +193,13 @@ fn searches() -> emit_and_run::Overlay {
     render plain: Article.joins(:comments).where(comments: { article_id: wanted }).pluck(:title).join(", ")
   end
 
-  def pass = render(plain: Pass.find(params.expect(:pass)).label)
+  def pass
+    label = Pass.find(params.expect(:id)).label
+    case label
+    when params.expect(:but) then head(:no_content)
+    else render(plain: label)
+    end
+  end
 end
 "##,
         )
@@ -214,12 +232,21 @@ class SearchesControllerTest < ActionDispatch::IntegrationTest
     assert_equal 2, Comment.where(pinned: true).count
   end
 
+  test "a bulk write reads a text for an integer as Rails does" do
+    [ [ "5-a-slug", 5 ], [ "1e2", 1 ], [ "none", 0 ], [ " ", nil ] ].each do |text, votes|
+      Comment.update_all(votes: text)
+      assert_equal [ votes, votes ], Comment.pluck(:votes), text
+    end
+  end
+
   test "a record with a String key is found by what was sent" do
     pass = Pass.new(label: "Monday")
     pass.id = "7-mon"
     pass.save!
-    get "/search/pass", params: { pass: "7-mon" }
+    get "/search/pass", params: { id: "7-mon", but: "Friday" }
     assert_equal "Monday", response.body
+    get "/search/pass", params: { id: "7-mon", but: "Monday" }
+    assert_response :no_content
   end
 end
 "##,

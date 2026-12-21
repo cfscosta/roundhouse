@@ -2435,11 +2435,11 @@ module ActiveRecord
     end
 
     # What was sent (`update_all(article_id: params[:to])`) as Rails casts
-    # it for an enum, a boolean or an integer column: "2-a-slug" is 2, and a
-    # text with no number at its start nil. One the column can't hold is
-    # left for the database to refuse. A text for an enum that stores text
-    # is written as given: it may be the stored one already, which
-    # `lower::enum_symbols` writes for a literal label.
+    # it for an enum, a boolean or an integer column: "2-a-slug" is 2, "a"
+    # is 0 and a blank nil. One the column can't hold is left for the
+    # database to refuse. A text for an enum that stores text is written as
+    # given: it may be the stored one already, which `lower::enum_symbols`
+    # writes for a literal label.
     def self._cast_written(column, text)
       if schema_enum_columns.include?(column)
         stored = _enum_where_value(column.to_s, text)
@@ -2449,7 +2449,8 @@ module ActiveRecord
       return text unless schema_integer_query_limits.key?(column)
       cast = IntegerKeyCast.parse(text)
       return cast.value if cast.valid
-      text.to_i == 0 ? nil : text
+      return nil if ActiveSupport.blank?(text)
+      text.to_i == 0 ? 0 : text
     end
 
     # Not in base.rb: a block here would put one on every strict target's runtime.

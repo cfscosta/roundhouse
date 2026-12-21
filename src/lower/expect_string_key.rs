@@ -10,14 +10,14 @@
 //! whatever was sent. It answers the scalar that was sent, and raises where
 //! there was none, as Rails' `expect` (permit, then require) does. It stays
 //! an id where a record is found by it, and where it goes with a key column
-//! (`article_id:`) to a bulk write or a condition on another table, which
-//! the runtime does not cast. So does what a local, an instance variable or
-//! a method of the controller, its parent's or its child's too, holds that
-//! is used in one of those places.
+//! (`article_id:`) to a condition on another table, which the runtime does
+//! not cast. So does what a local, an instance variable or a method of the
+//! controller, its parent's or its child's too, holds that is used in one of
+//! those places.
 
 use crate::app::App;
 use crate::dialect::ControllerBodyItem;
-use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::expr::{Expr, ExprNode, LValue, Literal, Pattern};
 use crate::ident::{ClassId, Symbol};
 use crate::lower::controller_to_library::ancestor_chain;
 use crate::lower::params_permit::expected_scalar;
@@ -25,37 +25,49 @@ use crate::ty::Ty;
 
 const CONDITION_METHODS: &[&str] = &["find_by", "find_by!", "find_sole_by", "where", "exists?"];
 
-/// Calls whose Hash goes to the database as it is: the writes that skip the
-/// model, and with it the cast of its attributes, and the conditions beside
-/// [`CONDITION_METHODS`].
-const UNCAST: &[&str] = &[
-    "update_all", "insert", "insert!", "insert_all", "insert_all!", "upsert", "upsert_all", "not", "rewhere",
-];
+/// Writes that skip the model. The runtime casts their values by the column.
+const BULK_WRITES: &[&str] = &["update_all", "insert", "insert!", "insert_all", "insert_all!", "upsert", "upsert_all"];
+
+/// Conditions beside [`CONDITION_METHODS`].
+const FURTHER_CONDITIONS: &[&str] = &["not", "rewhere"];
 
 type Names = crate::det::HashSet<String>;
-/// By model, the names of some of its columns.
-type StringColumns = crate::det::HashMap<String, Names>;
 
 pub fn apply_expect_string_keys(app: &mut App) {
-    apply_string_columns(app);
     let keys = Keys::of(app);
     let lines: Vec<Vec<ClassId>> = app.controllers.iter().map(|c| ancestor_chain(c, &app.controllers).into_iter().chain([c]).map(|c| c.name.clone()).collect()).collect();
-    // What an instance variable or a method holds is used in any body, a local in its own only.
-    let used: Vec<Names> = app.controllers.iter_mut().map(|controller| {
-        let mut shared = Names::default();
-        each_body(&mut controller.body, &mut |_, body| shared.extend(held_in(body, &keys).into_iter().filter(|name| !is_local(name))));
-        shared
-    }).collect();
+    // By controller, the instance variables and methods used as an id. Those are read in any body, a local in its own only.
+    let mut used = vec![Names::default(); lines.len()];
+    let below = |line: &[ClassId], other: &[ClassId]| line.last().is_some_and(|name| other.contains(name));
+    let shared = |used: &[Names], i: usize| -> Names {
+        let family = used.iter().zip(&lines).filter(|(_, line)| below(line, &lines[i]) || below(&lines[i], line));
+        family.flat_map(|(names, _)| names).cloned().collect()
+    };
+    let mut grew = true;
+    while std::mem::take(&mut grew) {
+        for (i, controller) in app.controllers.iter_mut().enumerate() {
+            let family = shared(&used, i);
+            each_body(&mut controller.body, &mut |method, body| {
+                for name in held_in(body, answered(method, &family), &keys, &family) {
+                    grew |= !is_local(&name) && used[i].insert(name);
+                }
+            });
+        }
+    }
     for (i, controller) in app.controllers.iter_mut().enumerate() {
-        let family = used.iter().zip(&lines).filter(|(_, line)| line.contains(&controller.name) || line.last().is_some_and(|name| lines[i].contains(name)));
-        let shared: Names = family.flat_map(|(names, _)| names).cloned().collect();
+        let family = shared(&used, i);
         each_body(&mut controller.body, &mut |method, body| {
-            let mut held = held_in(body, &keys);
-            held.extend(shared.iter().cloned());
-            let answers = method.is_some_and(|name| shared.contains(&method_name(name)));
-            walk(body, if answers { Place::Id } else { Place::Value }, &keys, &held, &mut |e, id| take_value(e, id, &keys));
+            let answer = answered(method, &family);
+            let mut held = held_in(body, answer, &keys, &family);
+            held.extend(family.iter().cloned());
+            walk(body, answer, &keys, &held, &mut |e, place| take_value(e, place, &keys));
         });
     }
+}
+
+/// What a body answers is an id if its method is used as one.
+fn answered(method: Option<&Symbol>, ids: &Names) -> Place<'static> {
+    if method.is_some_and(|name| ids.contains(&method_name(name))) { Place::Id } else { Place::Value }
 }
 
 /// All the Ruby a controller runs: its methods, with their names, a block
@@ -84,8 +96,8 @@ struct Columns {
 }
 
 impl Columns {
-    /// `article_id: …` of a write or a condition. A `customer_id` that is a
-    /// String column, or no column of the app, is what was sent.
+    /// `article_id: …` of a condition. A `customer_id` that is a String
+    /// column, or no column of the app, is what was sent.
     fn has(&self, name: &str) -> bool {
         names_an_id(name) && (name == "id" || self.integers.contains(name)) && !self.others.contains(name)
     }
@@ -95,7 +107,7 @@ struct Keys {
     all: Columns,
     tables: crate::det::HashMap<String, Columns>,
     /// The models whose primary key is no integer.
-    text_keyed: StringColumns,
+    text_keyed: Names,
 }
 
 impl Keys {
@@ -115,7 +127,7 @@ impl Keys {
         for model in &app.models {
             let key = model.primary_key.as_ref().map_or("id", |key| key.as_str());
             if keys.tables.get(model.table.0.as_str()).is_some_and(|columns| columns.others.contains(key)) {
-                keys.text_keyed.insert(model.name.0.as_str().to_string(), Names::default());
+                keys.text_keyed.insert(model.name.0.as_str().to_string());
             }
         }
         keys
@@ -132,32 +144,36 @@ impl Keys {
 enum Place<'a> {
     Value,
     Id,
-    /// An argument that names columns: `own` for a lookup's, where an
-    /// integer or an association (`article:`) is compared with an id, and
-    /// the `table` of a condition on another one.
+    /// What was sent, also under a key that names an id.
+    Sent,
+    /// A condition: `own` for a lookup's, where an integer or an association
+    /// (`article:`) is compared with an id, and the `table` of one on another.
     Columns { own: bool, table: Option<&'a str> },
+    /// The columns of a bulk write.
+    Row,
 }
 
 /// The names a body uses as an id, and those that hand theirs on to them
-/// (`to = sent`).
-fn held_in(body: &mut Expr, keys: &Keys) -> Names {
+/// (`to = sent`) or to one of `shared`.
+fn held_in(body: &mut Expr, answer: Place<'_>, keys: &Keys, shared: &Names) -> Names {
     let mut held = Names::default();
     loop {
-        let before = held.clone();
-        walk(body, Place::Value, keys, &before, &mut |e, id| held.extend(name_read(e).filter(|_| id)));
-        if held.len() == before.len() {
+        let before: Names = held.union(shared).cloned().collect();
+        let found = held.len();
+        walk(body, answer, keys, &before, &mut |e, place| held.extend(name_read(e).filter(|_| place == Place::Id)));
+        if held.len() == found {
             return held;
         }
     }
 }
 
 /// `visit` is shown each `params.expect(:key)` and each name read, and
-/// whether an id is wanted there. What is assigned to one of `held` is.
-fn walk(expr: &mut Expr, place: Place<'_>, keys: &Keys, held: &Names, visit: &mut dyn FnMut(&mut Expr, bool)) {
+/// where it goes. What is assigned to one of `held` is an id.
+fn walk(expr: &mut Expr, place: Place<'_>, keys: &Keys, held: &Names, visit: &mut dyn FnMut(&mut Expr, Place<'_>)) {
     if expected_key(expr).is_some() || name_read(expr).is_some() {
-        return visit(expr, place == Place::Id);
+        return visit(expr, place);
     }
-    let branch = if place == Place::Id { Place::Id } else { Place::Value };
+    let branch = if matches!(place, Place::Id | Place::Sent) { place } else { Place::Value };
     match &mut *expr.node {
         ExprNode::Seq { exprs } => {
             let last = exprs.len().saturating_sub(1);
@@ -176,8 +192,7 @@ fn walk(expr: &mut Expr, place: Place<'_>, keys: &Keys, held: &Names, visit: &mu
         }
         ExprNode::Assign { target: target @ (LValue::Var { .. } | LValue::Ivar { .. }), value }
         | ExprNode::OpAssign { target: target @ (LValue::Var { .. } | LValue::Ivar { .. }), value, .. } => {
-            let id = place == Place::Id || held.contains(&name_written(target));
-            walk(value, if id { Place::Id } else { Place::Value }, keys, held, visit);
+            walk(value, if held.contains(&name_written(target)) { Place::Id } else { branch }, keys, held, visit);
         }
         ExprNode::Array { elements, .. } => {
             let inner = if let Place::Columns { table, .. } = place { Place::Columns { own: false, table } } else { place };
@@ -188,33 +203,52 @@ fn walk(expr: &mut Expr, place: Place<'_>, keys: &Keys, held: &Names, visit: &mu
         ExprNode::Case { scrutinee, arms } => {
             walk(scrutinee, Place::Value, keys, held, visit);
             for arm in arms.iter_mut() {
+                if let Pattern::Expr { expr } = &mut arm.pattern {
+                    walk(expr, Place::Value, keys, held, visit);
+                }
                 if let Some(guard) = &mut arm.guard {
                     walk(guard, Place::Value, keys, held, visit);
                 }
                 walk(&mut arm.body, branch, keys, held, visit);
             }
         }
-        ExprNode::Hash { entries, .. } if matches!(place, Place::Columns { .. }) => {
-            let Place::Columns { own, table } = place else { return };
+        ExprNode::Hash { entries, .. } => {
             for (key, value) in entries.iter_mut() {
-                let name = column_name(key);
-                let columns = keys.under(table);
-                let id = name.is_some_and(|name| columns.has(name) || own && expected_key(value).is_some() && !columns.others.contains(name));
-                walk(value, if id { Place::Id } else { Place::Columns { own: false, table: name } }, keys, held, visit);
+                let inner = match (place, column_name(key)) {
+                    (Place::Row, _) => Place::Sent,
+                    (Place::Columns { own, table }, Some(name)) => {
+                        // `"comments.article_id" => …` is `comments: { article_id: … }`.
+                        let (table, name) = name.split_once('.').map_or((table, name), |(table, name)| (Some(table), name));
+                        let columns = keys.under(table);
+                        if matches!(&*value.node, ExprNode::Hash { .. }) {
+                            Place::Columns { own: false, table: Some(name) }
+                        } else if columns.others.contains(name) {
+                            Place::Sent
+                        } else if columns.has(name) || own && expected_key(value).is_some() {
+                            Place::Id
+                        } else {
+                            Place::Value
+                        }
+                    }
+                    _ => Place::Value,
+                };
+                walk(value, inner, keys, held, visit);
+                walk(key, Place::Value, keys, held, visit);
             }
         }
         ExprNode::Send { recv, method, args, block, .. } => {
             let m = method.as_str();
             let lookup = CONDITION_METHODS.contains(&m);
-            let text_key = recv.as_ref().and_then(|recv| queried(recv, &keys.text_keyed)).is_some();
+            let text_key = recv.as_ref().is_some_and(|recv| queries(recv, &keys.text_keyed));
             let only = args.len() == 1;
             for (i, arg) in args.iter_mut().enumerate() {
                 // `Article.exists?(params.expect(:article))`, not the title of `where("title = ?", title)`.
                 let key = m == "find" || only && lookup && (expected_key(arg).is_some() || m == "exists?" && name_read(arg).is_some());
                 let argument = match key {
-                    true if text_key => Place::Value,
+                    true if text_key => Place::Sent,
                     true => Place::Id,
-                    false if i == 0 && (lookup || UNCAST.contains(&m)) => Place::Columns { own: lookup, table: None },
+                    false if i == 0 && (lookup || FURTHER_CONDITIONS.contains(&m)) => Place::Columns { own: lookup, table: None },
+                    false if i == 0 && BULK_WRITES.contains(&m) => Place::Row,
                     false => Place::Value,
                 };
                 walk(arg, argument, keys, held, visit);
@@ -230,13 +264,21 @@ fn walk(expr: &mut Expr, place: Place<'_>, keys: &Keys, held: &Names, visit: &mu
     }
 }
 
-fn take_value(expr: &mut Expr, id: bool, keys: &Keys) {
+fn take_value(expr: &mut Expr, place: Place<'_>, keys: &Keys) {
     let Some(name) = expected_key(expr) else { return };
-    if id || (names_an_id(name.as_str()) && !keys.all.others.contains(name.as_str())) {
+    if place != Place::Sent && names_an_id(name.as_str()) && !keys.all.others.contains(name.as_str()) {
         return;
     }
     let ExprNode::Send { recv: Some(params), .. } = &*expr.node else { return };
-    *expr = expected_scalar(expr.span, params, name.as_str().to_string());
+    let sent = expected_scalar(expr.span, params, name.as_str().to_string());
+    *expr = if place == Place::Id { called(called(sent, "to_s", Ty::Str), "to_i", Ty::Int) } else { sent };
+}
+
+fn called(recv: Expr, method: &str, ty: Ty) -> Expr {
+    let span = recv.span;
+    let mut call = Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args: vec![], block: None, parenthesized: false });
+    call.ty = Some(ty);
+    call
 }
 
 /// `to`, `@to` and `to()` for a local, an instance variable and a method of the controller.
@@ -281,67 +323,21 @@ fn names_an_id(name: &str) -> bool {
     name == "id" || name.ends_with("_id")
 }
 
-fn apply_string_columns(app: &mut App) {
-    let mut string_columns = StringColumns::default();
-    for model in &app.models {
-        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
-        let cols = table
-            .columns
-            .iter()
-            .filter(|c| matches!(c.col_type, crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text))
-            .map(|c| c.name.as_str().to_string())
-            .collect();
-        string_columns.insert(model.name.0.as_str().to_string(), cols);
-    }
-    if string_columns.is_empty() {
-        return;
-    }
-    for controller in &mut app.controllers {
-        each_body(&mut controller.body, &mut |_, body| rewrite(body, &string_columns));
-    }
-}
-
-fn rewrite(expr: &mut Expr, string_columns: &StringColumns) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, string_columns));
-    let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *expr.node else { return };
-    if !CONDITION_METHODS.contains(&method.as_str()) {
-        return;
-    }
-    let Some(columns) = queried(recv, string_columns).and_then(|m| string_columns.get(&m)) else { return };
-    let [arg] = args.as_mut_slice() else { return };
-    let ExprNode::Hash { entries, .. } = &mut *arg.node else { return };
-    for (k, v) in entries.iter_mut() {
-        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { continue };
-        if !columns.contains(key.as_str()) {
-            continue;
-        }
-        if let Some(name) = expected_key(v) {
-            *v = param_string(&name, v.span);
-        }
-    }
-}
-
-/// The one of `models` a receiver queries.
-fn queried(recv: &Expr, models: &StringColumns) -> Option<String> {
+/// Whether a receiver is one of `models`, or a relation or an association's
+/// collection over it.
+fn queries(recv: &Expr, models: &Names) -> bool {
     match &*recv.node {
-        ExprNode::Const { path } => Some(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")).filter(|name| models.contains_key(name)),
-        _ => recv.ty.as_ref().and_then(|ty| record_model(ty, models)),
+        ExprNode::Const { path } => models.contains(&path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")),
+        _ => recv.ty.as_ref().is_some_and(|ty| is_over(ty, models)),
     }
 }
 
-/// The model a receiver's type queries: the model itself, or the element
-/// of a relation or association collection over it.
-fn record_model(ty: &Ty, models: &StringColumns) -> Option<String> {
+fn is_over(ty: &Ty, models: &Names) -> bool {
     match ty.peel_nilable() {
-        Ty::Class { id, args } => {
-            if models.contains_key(id.0.as_str()) {
-                return Some(id.0.as_str().to_string());
-            }
-            args.iter().find_map(|a| record_model(a, models))
-        }
-        Ty::Array { elem } => record_model(elem, models),
-        Ty::Relation { of } => models.contains_key(of.0.as_str()).then(|| of.0.as_str().to_string()),
-        _ => None,
+        Ty::Class { id, args } => models.contains(id.0.as_str()) || args.iter().any(|a| is_over(a, models)),
+        Ty::Array { elem } => is_over(elem, models),
+        Ty::Relation { of } => models.contains(of.0.as_str()),
+        _ => false,
     }
 }
 
@@ -360,33 +356,4 @@ fn expected_key(v: &Expr) -> Option<Symbol> {
         ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
         _ => None,
     }
-}
-
-/// `params.fetch("key", "").to_s`, which the controller lowering reads off `@params`.
-fn param_string(key: &Symbol, span: crate::span::Span) -> Expr {
-    let str_lit = |s: &str| {
-        let mut e = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: s.to_string() } });
-        e.ty = Some(Ty::Str);
-        e
-    };
-    let fetched = Expr::new(
-        span,
-        ExprNode::Send {
-            // Not the `@params` ivar itself: the controller lowering turns a bare `params` into it, and an ivar written here is one no analysis typed.
-            recv: Some(Expr::new(
-                span,
-                ExprNode::Send { recv: None, method: Symbol::from("params"), args: vec![], block: None, parenthesized: false },
-            )),
-            method: Symbol::from("fetch"),
-            args: vec![str_lit(key.as_str()), str_lit("")],
-            block: None,
-            parenthesized: true,
-        },
-    );
-    let mut out = Expr::new(
-        span,
-        ExprNode::Send { recv: Some(fetched), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },
-    );
-    out.ty = Some(Ty::Str);
-    out
 }

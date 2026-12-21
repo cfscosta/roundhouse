@@ -4403,8 +4403,8 @@ module ActiveRecord
       qcol = col.include?(".") ? quote_qualified_ident(col) : "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(col)}"
       # A coded column's value, or each of an Array's (an `IN` list), is what the coder dumps, as Rails' serialized type
       # casts it for the database.
-      coded = own_column_name(col)
-      return coded_predicate(coded, qcol, val) if coded_column?(coded) && !val.is_a?(Relation)
+      own = own_column_name(col)
+      return coded_predicate(own, qcol, val) if coded_column?(own) && !val.is_a?(Relation)
       if val.is_a?(Relation)
         # A relation value is Rails' subquery form —
         # `where(story_id: Tagging.where(...).select(:story_id))` →
@@ -4443,7 +4443,7 @@ module ActiveRecord
         return uuid_value_predicate(qcol, val) if uuid_query_column?(col)
         limit = integer_query_limit(col)
         return integer_value_predicate(qcol, val, limit) if limit > 0
-        "#{qcol} = #{bind_literal(column_bound_value(col, val))}"
+        "#{qcol} = #{bind_literal(column_bound_value(own, val))}"
       end
     end
 
@@ -4621,7 +4621,8 @@ module ActiveRecord
     # `mark_null!` from `none` / lasting positive `where` only.
     def list_predicate(col, qcol, val)
       uuid = uuid_query_column?(col)
-      ids = val.map { |x| x.is_a?(Base) ? (uuid ? uuid_record_key(x) : x._primary_key_value) : column_bound_value(col, x) }
+      own = own_column_name(col)
+      ids = val.map { |x| x.is_a?(Base) ? (uuid ? uuid_record_key(x) : x._primary_key_value) : column_bound_value(own, x) }
       limit = integer_query_limit(col)
       if ids.empty?
         "1=0"
