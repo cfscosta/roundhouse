@@ -308,6 +308,10 @@ mod send_data_filename;
 mod vary_accept_contract;
 #[path = "spinel_toolchain/vary_accept.rs"]
 mod vary_accept;
+#[path = "support/respond_to_nested.rs"]
+mod respond_to_nested_contract;
+#[path = "spinel_toolchain/respond_to_nested.rs"]
+mod respond_to_nested;
 #[path = "support/erb_template.rs"]
 mod erb_template_contract;
 #[path = "support/bare_permit.rs"]

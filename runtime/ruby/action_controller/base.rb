@@ -786,6 +786,27 @@ module ActionController
       negotiate_in(order, false)
     end
 
+    # The site of the arm a `respond_to` runs when its arms registered from
+    # inside other code (a transaction, a rescue, a loop): `sites` in the
+    # order they registered, `formats[site]` each one's format. A format's
+    # first registration wins, as `Collector#custom` keeps it; -1 when no
+    # registered arm answers.
+    def negotiate_registered(sites, formats)
+      order = []
+      sites.each do |site|
+        fmt = formats[site]
+        order << fmt unless order.include?(fmt)
+      end
+      registered_site(sites, formats, negotiate_format(order))
+    end
+
+    # The first site in `sites` registered for `format`, or -1.
+    def registered_site(sites, formats, format)
+      # Not a `return` from inside `each` (a Void closure in Swift) nor a `while` (a loop helper Elixir drops here).
+      found = sites.find { |site| formats[site] == format }
+      found.nil? ? -1 : found
+    end
+
     # The implicit render's selection (see `template` above). A separate
     # method rather than an optional argument: Spinel resolves calls by
     # arity and does not honour the default.
@@ -1129,6 +1150,13 @@ module ActionController
     # response, so the before_action halting check sees it; nil clears
     # it, as in Rails, and `body` stays the String it always is.
     def response_body
+      @body
+    end
+
+    # Internal non-colliding reader for the rendered response body so a
+    # controller defining a private `def body` helper never shadows the
+    # dispatcher or test harness read.
+    def __rh_response_body
       @body
     end
 
