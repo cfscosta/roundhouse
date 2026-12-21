@@ -158,14 +158,18 @@ fn searches() -> emit_and_run::Overlay {
         .edit(
             "db/schema.rb",
             "    t.string \"commenter\"\n",
-            "    t.string \"commenter\"\n    t.integer \"votes\"\n    t.integer \"mood\", default: 0, null: false\n    t.boolean \"pinned\", default: false, null: false\n",
+            "    t.string \"commenter\"\n    t.integer \"votes\"\n    t.integer \"mood\", default: 0, null: false\n    t.boolean \"pinned\", default: false, null: false\n    t.string \"state\"\n",
         )
         .edit(
             "db/schema.rb",
             "  add_foreign_key \"comments\", \"articles\"\n",
             "  create_table \"passes\", primary_key: \"code\", id: :string, force: :cascade do |t|\n    t.string \"label\"\n  end\n\n  add_foreign_key \"comments\", \"articles\"\n",
         )
-        .edit("app/models/comment.rb", "  belongs_to :article\n", "  belongs_to :article\n  enum :mood, { glad: 0, sad: 1 }\n")
+        .edit(
+            "app/models/comment.rb",
+            "  belongs_to :article\n",
+            "  belongs_to :article\n  has_many :replies, class_name: \"Reply\", foreign_key: :article_id\n  enum :mood, { glad: 0, sad: 1 }\n  enum :state, { nothing: nil, weird: \"nothing\", plain: \"p\" }\n",
+        )
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord\n",
@@ -176,10 +180,14 @@ fn searches() -> emit_and_run::Overlay {
             "class TitlesController < ApplicationController\n  def show = render(plain: asked)\n\n  private\n\n  def asked = params.expect(:title)\nend\n",
         )
         .write("app/models/pass.rb", "class Pass < ApplicationRecord\n  self.primary_key = \"code\"\nend\n")
+        .write(
+            "app/models/reply.rb",
+            "class Reply < ApplicationRecord\n  self.table_name = \"comments\"\n  enum :commenter, { ann: \"a\", bob: \"b\" }\nend\n",
+        )
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/search\", to: \"searches#index\"\n  patch \"/search\", to: \"searches#update\"\n  get \"/search/pass\", to: \"searches#pass\"\n  get \"/search/title\", to: \"titles#show\"\n  get \"/search/articles\", to: \"searches#articles\"\n  get \"/search/ways\", to: \"searches#ways\"\n  get \"/search/held\", to: \"searches#held\"\n  get \"/search/elsewhere\", to: \"searches#elsewhere\"\n  get \"/search/session\", to: \"searches#session_text\"\n",
+            "  root \"articles#index\"\n  get \"/search\", to: \"searches#index\"\n  patch \"/search\", to: \"searches#update\"\n  get \"/search/pass\", to: \"searches#pass\"\n  get \"/search/title\", to: \"titles#show\"\n  get \"/search/articles\", to: \"searches#articles\"\n  get \"/search/ways\", to: \"searches#ways\"\n  get \"/search/held\", to: \"searches#held\"\n  get \"/search/elsewhere\", to: \"searches#elsewhere\"\n  get \"/search/session\", to: \"searches#session_text\"\n  get \"/search/qualified\", to: \"searches#qualified\"\n",
         )
         .edit(
             "app/controllers/application_controller.rb",
@@ -235,6 +243,14 @@ fn searches() -> emit_and_run::Overlay {
   end
 
   def session_text = render(plain: params.expect(:session_id))
+
+  def qualified
+    who = params.expect(:who)
+    counted = Comment.where("comments.commenter" => who).count
+    Comment.where(commenter: who).update_all(state: :weird)
+    stored = Comment.where(commenter: who).where("comments.state IS NOT NULL").count
+    render plain: [ counted, stored ].inspect
+  end
 
   def index
     comments = Comment.where(mood: params.expect(:mood), pinned: params.expect(:pinned)).where("comments.pinned" => params.expect(:pinned))
@@ -332,6 +348,12 @@ class SearchesControllerTest < ActionDispatch::IntegrationTest
   test "an id is one there however a method answers it" do
     get "/search/ways", params: { to: "#{@from.id}-a-slug" }
     assert_equal "1 [2, 2, 2, 2]", response.body
+  end
+
+  test "a key naming this model's own table is cast by this model, and a stored label is written" do
+    @from.comments.create!(commenter: "ann", body: "Nicest", mood: "glad", pinned: false)
+    get "/search/qualified", params: { who: "ann" }
+    assert_equal "[1, 1]", response.body
   end
 
   test "a key that ends as an id but is no column is what was sent" do

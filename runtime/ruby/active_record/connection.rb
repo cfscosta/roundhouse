@@ -2450,8 +2450,13 @@ module ActiveRecord
     def self._written_text_sql(column, text)
       adapter = ActiveRecord.adapter
       if schema_enum_columns.include?(column)
-        stored = _enum_where_value(column.to_s, text)
-        return stored.is_a?(String) ? adapter.escape_value(text) : adapter.escape_value(stored)
+        # A mapping that stores text writes the text as given: a literal
+        # label is already its stored value here (`lower::enum_symbols`
+        # writes that for a raw write), and reading it as a label again
+        # casts it twice — to nil, so `NULL`, where the stored text is
+        # another label's name.
+        return adapter.escape_value(text) unless schema_column_types[column] == :integer
+        return adapter.escape_value(_enum_where_value(column.to_s, text))
       end
       return adapter.escape_value(ActiveSupport.cast_boolean(text)) if schema_boolean_columns.include?(column)
       return adapter.escape_value(text) unless schema_integer_query_limits.key?(column)

@@ -436,7 +436,16 @@ fn push_condition_model(methods: &mut Vec<MethodDef>, model: &Model, models: &[M
     }
     let names = associations.iter().map(|(name, on)| (name.to_string(), *on));
     let plurals = associations.iter().map(|(name, on)| (crate::naming::pluralize(name), *on));
-    let tables = associations.iter().map(|(_, on)| (on.table.0.as_str().to_string(), *on));
+    // Never the model's own table: Rails reads a qualifier that names it as
+    // the current model (`TableMetadata#associated_table` takes an
+    // association of that NAME first and the own table next, an
+    // association's target table never), and this relation casts its own
+    // columns, even where another model shares the table.
+    let own = model.table.0.as_str();
+    let tables = associations
+        .iter()
+        .map(|(_, on)| (on.table.0.as_str().to_string(), *on))
+        .filter(|(name, _)| name.as_str() != own);
     let mut on: indexmap::IndexMap<String, &Model> = indexmap::IndexMap::new();
     for (name, model) in names.chain(plurals).chain(tables) {
         on.entry(name).or_insert(model);
