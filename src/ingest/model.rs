@@ -1121,11 +1121,141 @@ pub(super) fn ingest_model_body_items(
                     None => {} // unsupported options — fall through Unknown
                 }
             }
+            if matches!(name.as_str(), "broadcasts_refreshes" | "broadcasts_refreshes_to")
+                && call.block().is_none()
+            {
+                if let Some(out) = expand_broadcasts_refreshes(
+                    &call,
+                    name.as_str(),
+                    owner,
+                    file,
+                    leading_comments.clone(),
+                    span,
+                )? {
+                    return Ok(out);
+                }
+            }
         }
     }
     let mut items = vec![ingest_model_body_item(stmt, owner, file, leading_comments, class_consts)?];
     crate::dialect::replace_validation_callbacks(&mut items);
     Ok(items)
+}
+
+/// Expand turbo-rails' `broadcasts_refreshes` / `broadcasts_refreshes_to`
+/// declarations into their equivalent `after_*_commit` callbacks calling
+/// `::Turbo::StreamsChannel.broadcast_refresh_later_to` / `broadcast_refresh_to`.
+fn expand_broadcasts_refreshes(
+    call: &ruby_prism::CallNode<'_>,
+    name: &str,
+    owner: &ClassId,
+    file: &str,
+    leading_comments: Vec<Comment>,
+    span: Span,
+) -> IngestResult<Option<Vec<ModelBodyItem>>> {
+    let args: Vec<Node<'_>> = call
+        .arguments()
+        .map(|a| a.arguments().iter().collect())
+        .unwrap_or_default();
+    let mk = |node: ExprNode| Expr::new(span, node);
+    let streams_channel = || {
+        mk(ExprNode::Const {
+            path: vec![Symbol::from("::Turbo"), Symbol::from("StreamsChannel")],
+        })
+    };
+    let make_commit = |hook: &str, method: &str, target_expr: Expr, comments: Vec<Comment>| {
+        let broadcast_call = mk(ExprNode::Send {
+            recv: Some(streams_channel()),
+            method: Symbol::from(method),
+            args: vec![target_expr],
+            block: None,
+            parenthesized: true,
+        });
+        let block = mk(ExprNode::Lambda {
+            params: Vec::new(),
+            rest_param: None,
+            extra_params: Vec::new(),
+            block_param: None,
+            block_locals: Vec::new(),
+            body: broadcast_call,
+            block_style: crate::expr::BlockStyle::Brace,
+        });
+        ModelBodyItem::Unknown {
+            expr: mk(ExprNode::Send {
+                recv: None,
+                method: Symbol::from(hook),
+                args: Vec::new(),
+                block: Some(block),
+                parenthesized: false,
+            }),
+            leading_comments: comments,
+            leading_blank_line: false,
+        }
+    };
+
+    if name == "broadcasts_refreshes" {
+        if args.len() > 1 {
+            return Ok(None);
+        }
+        let create_stream = if let Some(arg) = args.first() {
+            ingest_expr(arg, file)?
+        } else {
+            let plural_name = crate::naming::pluralize_snake(
+                &owner
+                    .0
+                    .as_str()
+                    .trim_start_matches("::")
+                    .replace("::", "_"),
+            );
+            mk(ExprNode::Lit {
+                value: Literal::Str { value: plural_name },
+            })
+        };
+        return Ok(Some(vec![
+            make_commit("after_create_commit", "broadcast_refresh_later_to", create_stream, leading_comments),
+            make_commit("after_update_commit", "broadcast_refresh_later_to", mk(ExprNode::SelfRef), Vec::new()),
+            make_commit("after_destroy_commit", "broadcast_refresh_to", mk(ExprNode::SelfRef), Vec::new()),
+        ]));
+    }
+
+    // `broadcasts_refreshes_to(stream)` — symbol association/method name,
+    // literal stream string, or 0/1-param lambda.
+    if args.len() != 1 {
+        return Ok(None);
+    }
+    let stream_arg = &args[0];
+    let target_expr = if let Some(sym) = symbol_value(stream_arg) {
+        mk(ExprNode::Send {
+            recv: Some(mk(ExprNode::SelfRef)),
+            method: Symbol::from(sym.as_str()),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        })
+    } else {
+        let ingested = ingest_expr(stream_arg, file)?;
+        match &*ingested.node {
+            ExprNode::Lambda { params, rest_param, extra_params, .. }
+                if rest_param.is_none() && extra_params.is_empty() && params.len() <= 1 =>
+            {
+                let call_args = if params.is_empty() { vec![] } else { vec![mk(ExprNode::SelfRef)] };
+                mk(ExprNode::Send {
+                    recv: Some(ingested),
+                    method: Symbol::from("call"),
+                    args: call_args,
+                    block: None,
+                    parenthesized: true,
+                })
+            }
+            _ => ingested,
+        }
+    };
+    Ok(Some(vec![make_commit(
+        "after_commit",
+        "broadcast_refresh_later_to",
+        target_expr,
+        leading_comments,
+    )]))
 }
 
 /// What a `cattr_*` / `mattr_*` declaration's default does to a class
@@ -3021,6 +3151,14 @@ pub(super) struct ClassConsts {
     /// folded or not — anything an unqualified constant path's first
     /// segment could resolve to before Ruby reaches the top level.
     defined_names: crate::det::HashSet<String>,
+    /// Constants written more than once, written conditionally, mutated, or
+    /// aliased into a mutable binding (`ConstTaint::scan`), so runtime lookup
+    /// at validation time would disagree with the value at class load time.
+    pub(super) tainted_names: crate::det::HashSet<String>,
+    /// Untainted single-assigned constants in this class whose RHS is an array
+    /// literal (optionally `.freeze`d) that could not be statically folded into
+    /// `lists` (for example `RESERVED = [*OTHER, "x"].freeze`).
+    pub(super) runtime_array_names: crate::det::HashSet<String>,
     /// The class sits directly at the top level (`class User`, not
     /// `module Admin; class User` nor `class Admin::User`), so its
     /// lexical scope is only its own body. Set by `ingest_model`;
@@ -3081,9 +3219,25 @@ impl ClassConsts {
         // `NAME << x` leaves no value it could trust. Refusing beats a
         // wrong one: the validation stays the reported gap.
         let tainted = ConstTaint::scan(stmts);
+        self.tainted_names.extend(tainted.iter().cloned());
         for stmt in stmts {
             self.collect_stmt(stmt, &tainted, file);
         }
+    }
+
+    fn is_array_literal_node(node: &Node<'_>) -> bool {
+        if let Some(arr) = node.as_array_node() {
+            return arr.elements().iter().any(|el| el.as_splat_node().is_some());
+        }
+        if let Some(call) = node.as_call_node()
+            && call.name().as_slice() == b"freeze"
+            && call.arguments().is_none()
+            && call.block().is_none()
+            && let Some(recv) = call.receiver()
+        {
+            return Self::is_array_literal_node(&recv);
+        }
+        false
     }
 
     pub(super) fn collect_stmt(
@@ -3143,6 +3297,8 @@ impl ClassConsts {
         }
         if let Some(list) = list {
             self.lists.insert(name.clone(), list);
+        } else if Self::is_array_literal_node(&value) {
+            self.runtime_array_names.insert(name.clone());
         }
         if let Some(range) = range {
             self.ranges.insert(name.clone(), range);
@@ -4547,17 +4703,31 @@ fn parse_callback(
                 match key.as_str() {
                     // Every lifecycle listed (rails-settings-cached's `on: %i[create update destroy]`) is no `on:`
                     // at all; a subset of them fires on each lifecycle it names.
-                    // Not a validation hook's: there `on:` is the validation context, which a plain `valid?` lacks.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some_and(|list| {
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some_and(|list| {
                         let mut named: Vec<String> = list.elements().iter().filter_map(|e| symbol_value(&e)).collect();
                         named.sort();
                         named.dedup();
-                        list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                        if matches!(hook, CallbackHook::AfterCommit) {
+                            list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                        } else {
+                            false
+                        }
                     }) => {
                         saw_on = true;
                     }
-                    // A subset of them fires on each lifecycle it names, as several single-`on:` callbacks would.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some() => {
+                    // A subset of lifecycles (`on: %i[create update]`) fires on each lifecycle it names,
+                    // as several single-`on:` callbacks would. Custom validation contexts stay declined.
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some() => {
                         saw_on = true;
                         let list = assoc.value().as_array_node()?;
                         // `on: []` never fires in Rails, and no `on` here reads as every lifecycle.
