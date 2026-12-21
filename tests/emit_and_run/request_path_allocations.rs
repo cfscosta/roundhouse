@@ -34,7 +34,8 @@ fn a_column_name_is_quoted_in_one_string() {
 # The shared body: the overlay's super, or the method itself where nothing overlays it.
 quote = SqliteAdapter.method(:quote_column_name)
 shared = quote.super_method || quote
-names = [:title, "title", "articles", :"weird name", "a\"b", "\"", "", "héllo", "caf\xE9".dup.force_encoding("ISO-8859-1"), 42, nil]
+renamed = Class.new(String) { def to_s = "actual" }.new("other")
+names = [:title, "title", "articles", :"weird name", "a\"b", "\"", "", "héllo", "caf\xE9".dup.force_encoding("ISO-8859-1"), 42, nil, renamed]
 names.each do |name|
   got = SqliteAdapter.quote_column_name(name)
   want = shared.call(name)

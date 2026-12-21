@@ -2468,9 +2468,11 @@ SQLite3::Database.prepend(SQLite3::DataVersionGeneration)
 # on every statement it writes (a Campfire page ~30-60, a message POST 68).
 # Interpolation reads a Symbol's name without copying it, so an identifier
 # with no `"` inside is the quoted String alone; one with a `"` takes the
-# shared body. The same text and encoding either way.
+# shared body, and so does anything but a plain String or Symbol: interpolation
+# skips the `to_s` a String subclass defines. The same text and encoding either way.
 module SqliteAdapterQuoteOnce
   def quote_column_name(name)
+    return super unless name.instance_of?(Symbol) || name.instance_of?(String)
     quoted = "\"#{name}\""
     return quoted if quoted.index("\"", 1) == quoted.length - 1
     super
