@@ -13,7 +13,8 @@ const SHELF: &str = r##"class Shelf
 
   def long_one = Article.where(id: @articles).find { |article| article.body.length > 5000 }
   def first_titled = Article.where(id: @articles).order(:id).find { it.title == "Second" }
-  def anything_long? = long_one.present?
+  def long_or(fallback) = Article.where(id: @articles).find(fallback) { |article| article.body.length > 5000 }
+  def anything_long? = long_one.present? || long_or(nil).present?
   def anything_titled? = first_titled.present?
   def none_long? = long_one.blank?
 end
@@ -38,7 +39,7 @@ const SCRIPT: &str = r##"Article.destroy_all
 first = Article.create!(title: "First", body: "A body long enough.")
 second = Article.create!(title: "Second", body: "A body long enough.")
 shelf = Shelf.new([first.id, second.id])
-raise "found what is not there" unless shelf.long_one.nil?
+raise "found what is not there" unless shelf.long_one.nil? && shelf.long_or(nil).nil?
 raise "present? of nothing found" if shelf.anything_long? || !shelf.none_long?
 raise "did not find" unless shelf.first_titled.id == second.id && shelf.anything_titled?
 greeter = Greeter.new
