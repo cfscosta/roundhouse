@@ -196,6 +196,8 @@ module ActiveStorage
       end
     end
 
+    BLOB_COLUMNS = %w[id key filename content_type metadata service_name byte_size checksum created_at].freeze
+
     class << self
       alias_method :columns_uncached, :columns
       alias_method :_shared_create_and_upload!, :create_and_upload!
@@ -278,6 +280,45 @@ module ActiveStorage
         blob.instance_variable_set(:@pending_upload_data, data)
         blob
       end
+
+      # ActiveRecord-compatible `Blob.find_by(id: ...)` / `find_by(key: ...)`
+      # used by `belongs_to :blob, class_name: "ActiveStorage::Blob"` and
+      # direct lookups on CRuby.
+      def find_by(conditions = nil, *args, **kwargs)
+        adapter = ActiveRecord.adapter
+        sql = +"SELECT #{columns("b")} FROM active_storage_blobs b"
+        if conditions.is_a?(String)
+          idx = 0
+          clause = conditions.gsub("?") do
+            val = args[idx]
+            idx += 1
+            adapter.escape_value(val)
+          end
+          sql << " WHERE #{clause}" unless clause.empty?
+        else
+          conds = conditions.is_a?(Hash) ? conditions.merge(kwargs) : kwargs
+          unless conds.empty?
+            clauses = []
+            conds.each do |k, v|
+              col = k.to_s
+              raise ArgumentError, "Unknown ActiveStorage::Blob column: #{col}" unless BLOB_COLUMNS.include?(col)
+              if v.nil?
+                clauses << "b.#{col} IS NULL"
+              elsif v.is_a?(Array)
+                return nil if v.empty?
+                escaped = v.map { |item| adapter.escape_value(item) }.join(", ")
+                clauses << "b.#{col} IN (#{escaped})"
+              else
+                clauses << "b.#{col} = #{adapter.escape_value(v)}"
+              end
+            end
+            sql << " WHERE " << clauses.join(" AND ")
+          end
+        end
+        sql << " LIMIT 1"
+        rows = adapter.select_rows(sql)
+        rows.empty? ? nil : from_row(rows[0])
+      end
     end
   end
 
@@ -297,6 +338,8 @@ module ActiveStorage
   # and `<attr>_attachments` proxies (e.g. `ActionText::RichText#embeds_attachments`).
   class AttachedMany
     include Enumerable
+    # Not the shared runtime's loops on CRuby: Enumerable's keep the blockless Enumerator and `find`'s fallback.
+    remove_method :select, :reject, :find, :filter_map
 
     def each(&block)
       return attachments.each unless block_given?
