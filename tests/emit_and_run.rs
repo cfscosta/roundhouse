@@ -21846,6 +21846,9 @@ mod date_time_package;
 #[path = "emit_and_run/zone_strptime.rs"]
 mod zone_strptime;
 
+#[path = "emit_and_run/numeric_rationalize.rs"]
+mod numeric_rationalize;
+
 #[path = "emit_and_run/date_error.rs"]
 mod date_error;
 

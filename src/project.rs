@@ -3364,6 +3364,8 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                     _ => None,
                 },
                 (Some(_), "fetch") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#fetch"),
+                // The Rational these answer is CRuby's and Spinel's own; no strict runtime carries one.
+                (Some(_), "rationalize" | "to_r") if matches!(recv_ty, Some(Ty::Int | Ty::Float)) => Some("Numeric#rationalize"),
                 (Some(_), "grapheme_clusters") if matches!(recv_ty, Some(Ty::Str)) => Some("String#grapheme_clusters"),
                 (Some(_), "truncate_bytes") if matches!(recv_ty, Some(Ty::Str)) => Some("String#truncate_bytes"),
                 // Typed for the CSRF token's XOR (runtime/ruby/action_controller/authenticity_token.rb, which
