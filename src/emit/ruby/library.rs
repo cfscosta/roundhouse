@@ -13423,7 +13423,8 @@ fn partition_deferred_constants(lc: &LibraryClass) -> (Vec<usize>, Vec<usize>, b
 /// level, `X` as `::X`. See `emit_library_class_decl_inner`.
 fn read_constants_from_top_level(expr: &mut Expr) {
     if let ExprNode::Const { path } = &mut *expr.node {
-        if path.first().is_some_and(|segment| !segment.as_str().is_empty()) {
+        // `apply_constant_rooting` marks the first segment itself (`::Note`): such a path is read from there already.
+        if path.first().is_some_and(|segment| !segment.as_str().is_empty() && !segment.as_str().starts_with("::")) {
             path.insert(0, Symbol::from(""));
         }
     }

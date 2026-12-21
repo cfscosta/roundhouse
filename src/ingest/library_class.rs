@@ -840,6 +840,11 @@ fn ingest_library_classes_impl(
                     let Some(name) = path.pop() else { continue };
                     if path.join("::") != class.name.0.as_str()
                         || stmt.location().start_offset() < statement.location().end_offset() { continue; }
+                    // `Loaf::Oven = Data.define(…)` beside `Loaf = Data.define(…)` is a class of its own, made by its own turn here.
+                    if file_data_class(&stmt, file)?.is_some() {
+                        own_constants.insert(stmt.location().start_offset());
+                        continue;
+                    }
                     let mut value = ingest_expr(&write.value(), file)?;
                     file_values.insert(value.span.start);
                     // The RHS is evaluated at file scope, not in the reopened class.
@@ -1087,6 +1092,8 @@ fn data_literal(value: &Expr) -> bool {
         ExprNode::Lit { value } => !matches!(value, Literal::Regex { .. }),
         ExprNode::Array { elements, .. } => elements.iter().all(data_literal),
         ExprNode::Hash { entries, .. } => entries.iter().all(|(key, value)| data_literal(key) && data_literal(value)),
+        // `"this side up".freeze`: a literal's own `freeze` answers the literal.
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if method.as_str() == "freeze" && args.is_empty() => data_literal(recv),
         _ => false,
     }
 }
