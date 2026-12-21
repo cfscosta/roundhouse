@@ -902,6 +902,13 @@ module ActiveRecord
       {}
     end
 
+    # The model a condition under another name (`where(comments: { … })`)
+    # is on (Relation#column_predicate). Models with associations list
+    # theirs.
+    def self._condition_model(_name)
+      nil
+    end
+
     # The PostgreSQL uuid columns whose query values cast as Rails' uuid
     # type does (Relation#uuid_query_column?). Schema-generated models on
     # PostgreSQL list theirs.
@@ -1556,7 +1563,7 @@ module ActiveRecord
         parts.push("#{col} = COALESCE(#{col}, 0) + #{delta.to_i}")
       end
       key = ActiveRecord.adapter.quote_column_name(primary_key.to_s)
-      sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{key} = #{ActiveRecord.adapter.escape_value(id)}"
+      sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{key} = #{ActiveRecord.adapter.escape_value(_cast_primary_key(id))}"
       ActiveRecord.adapter.execute_ddl(sql)
       ActiveRecord.adapter.changes
     end
@@ -2426,11 +2433,11 @@ module ActiveRecord
     end
 
     # One value of a bulk write as SQL: an Array through `encode_written`
-    # and a String through the column's type first, every value through the
+    # first, a String through the column's type, every value through the
     # adapter's quoting.
     def self._written_sql(column, value)
       value = encode_written(column, value) if value.is_a?(Array)
-      value = _cast_written(column.to_sym, value) if value.is_a?(String)
+      return _written_text_sql(column.to_sym, value) if value.is_a?(String)
       ActiveRecord.adapter.escape_value(value)
     end
 
@@ -2440,17 +2447,18 @@ module ActiveRecord
     # database to refuse. A text for an enum that stores text is written as
     # given: it may be the stored one already, which `lower::enum_symbols`
     # writes for a literal label.
-    def self._cast_written(column, text)
+    def self._written_text_sql(column, text)
+      adapter = ActiveRecord.adapter
       if schema_enum_columns.include?(column)
         stored = _enum_where_value(column.to_s, text)
-        return stored.is_a?(String) ? text : stored
+        return stored.is_a?(String) ? adapter.escape_value(text) : adapter.escape_value(stored)
       end
-      return ActiveSupport.cast_boolean(text) if schema_boolean_columns.include?(column)
-      return text unless schema_integer_query_limits.key?(column)
+      return adapter.escape_value(ActiveSupport.cast_boolean(text)) if schema_boolean_columns.include?(column)
+      return adapter.escape_value(text) unless schema_integer_query_limits.key?(column)
       cast = IntegerKeyCast.parse(text)
-      return cast.value if cast.valid
-      return nil if ActiveSupport.blank?(text)
-      text.to_i == 0 ? 0 : text
+      return adapter.escape_value(cast.value) if cast.valid
+      return adapter.escape_value(nil) if ActiveSupport.blank?(text)
+      text.to_i == 0 ? adapter.escape_value(0) : adapter.escape_value(text)
     end
 
     # Not in base.rb: a block here would put one on every strict target's runtime.

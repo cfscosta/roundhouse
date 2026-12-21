@@ -1576,9 +1576,10 @@ fn every_runtime_method_body_concretely_typed() {
     // because a strict target cannot stringify a part narrowed to String (+2 in action_view/view_helpers.rb).
     // MEASURED 1246 with `ActionController::InvalidCrossOriginRequest` (1245): its `initialize(msg = …)` hands the
     // message to `super` as `InvalidAuthenticityToken`'s does (+1 in action_controller/parameter_missing.rb).
-    // MEASURED 1247 with a String cast for a boolean column (1246): `column_bound_value` asks one thing more of its
-    // value, which has no type before it is asked (+1 in active_record/relation.rb).
-    const CEILING: usize = 1247;
+    // MEASURED 1248 with what was sent cast by its column (1246): `column_bound_value` asks one thing more of its value,
+    // which has no type before it is asked (+1 in active_record/relation.rb), and a bulk write tests what an enum stores
+    // for a label, an Integer or a String (+1 in active_record/connection.rb).
+    const CEILING: usize = 1248;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

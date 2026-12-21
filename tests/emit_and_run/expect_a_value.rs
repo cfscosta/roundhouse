@@ -2,10 +2,9 @@
 //! record. Every one-symbol `expect` was read as a record's id
 //! (`….to_i`), so the title below became "0". Only a scalar is expected: a
 //! Hash or an Array under the key is a bad request, as is nothing at all.
-//! What a record is found by, or a key column is compared with on another
-//! table, stays an id, also when a local or a method holds it in between. The
-//! tests pass unchanged in the generated
-//! blog on Rails 8.1 (`bin/rails test`).
+//! What takes it casts it, a condition on another table as well, also when
+//! a local or a method holds it in between. The tests pass unchanged in the
+//! generated blog on Rails 8.1 (`bin/rails test`).
 
 use super::emit_and_run;
 
@@ -167,11 +166,20 @@ fn searches() -> emit_and_run::Overlay {
             "  create_table \"passes\", primary_key: \"code\", id: :string, force: :cascade do |t|\n    t.string \"label\"\n  end\n\n  add_foreign_key \"comments\", \"articles\"\n",
         )
         .edit("app/models/comment.rb", "  belongs_to :article\n", "  belongs_to :article\n  enum :mood, { glad: 0, sad: 1 }\n")
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  scope :said_on, ->(id) { joins(:comments).where(comments: { article_id: id }) }\n",
+        )
+        .write(
+            "app/controllers/titles_controller.rb",
+            "class TitlesController < ApplicationController\n  def show = render(plain: asked)\n\n  private\n\n  def asked = params.expect(:title)\nend\n",
+        )
         .write("app/models/pass.rb", "class Pass < ApplicationRecord\n  self.primary_key = \"code\"\nend\n")
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/search\", to: \"searches#index\"\n  patch \"/search\", to: \"searches#update\"\n  get \"/search/pass\", to: \"searches#pass\"\n",
+            "  root \"articles#index\"\n  get \"/search\", to: \"searches#index\"\n  patch \"/search\", to: \"searches#update\"\n  get \"/search/pass\", to: \"searches#pass\"\n  get \"/search/title\", to: \"titles#show\"\n  get \"/search/articles\", to: \"searches#articles\"\n  get \"/search/ways\", to: \"searches#ways\"\n  get \"/search/held\", to: \"searches#held\"\n  get \"/search/elsewhere\", to: \"searches#elsewhere\"\n  get \"/search/session\", to: \"searches#session_text\"\n",
         )
         .edit(
             "app/controllers/application_controller.rb",
@@ -181,8 +189,56 @@ fn searches() -> emit_and_run::Overlay {
         .write(
             "app/controllers/searches_controller.rb",
             r##"class SearchesController < ApplicationController
+  attr_reader :kept
+
+  def articles
+    here = { pinned: params.expect(:pinned), mood: params.expect(:mood), votes: params.expect(:votes) }
+    either = Article.joins(:comments).where("comments.mood" => [ params.expect(:mood), "none" ])
+    found = Article.joins(:comments).where(comments: { pinned: params.expect(:pinned), mood: params.expect(:mood), votes: params.expect(:votes) })
+    render plain: [ found.pluck(:title), either.count, Comment.where(here).count ].inspect
+  end
+
+  def ways
+    @kept = params.expect(:to)
+    titles = [ returned, rescued, kept, renamed ].map { |key| key.to_i }
+    found = [
+      Article.joins(:comments).where(comments: { article_id: returned }),
+      Article.joins(:comments).where(comments: { article_id: rescued }),
+      Article.joins(:comments).where(comments: { article_id: kept }),
+      Article.joins(:comments).where(comments: { article_id: renamed })
+    ]
+    render plain: "#{titles.uniq.size} #{found.map(&:count)}"
+  end
+
+  def held
+    @pinned = params.expect(:pinned)
+    mood = params.expect(:mood)
+    to = params.expect(:to)
+    found = Article.joins(:comments).where(comments: { pinned: @pinned, mood: mood })
+    counts = [ Comment.where(article: to), Comment.joins(:article).where(article: { id: to }), Comment.where.not(article_id: to) ].map(&:count)
+    render plain: [ found.pluck(:title), counts, Article.exists?(to), Article.find_by(id: to)&.id, @pinned.length, mood.present? ].inspect
+  end
+
+  def elsewhere
+    there = { comments: { article_id: params.expect(:to) } }
+    rated = { comments: { votes: params[:votes] } }
+    found = [
+      Article.said_on(params.expect(:to)),
+      Article.joins(:comments).where(there),
+      Comment.joins(:article).where(articles: { id: params.expect(:to) }),
+      Article.joins(:comments).where(rated),
+      Article.joins(:comments).where.not(rated),
+      Article.joins(:comments).where(comments: { votes: [ params[:votes] ] })
+    ].map(&:count)
+    Comment.increment_counter(:votes, params.expect(:comment))
+    render plain: found.inspect
+  end
+
+  def session_text = render(plain: params.expect(:session_id))
+
   def index
     comments = Comment.where(mood: params.expect(:mood), pinned: params.expect(:pinned)).where("comments.pinned" => params.expect(:pinned))
+    comments = comments.where("comments.mood" => params.expect(:mood)).where("comments.mood" => [ params.expect(:mood), nil ])
     articles = Article.where("title = ?", params.expect(:title)).or(Article.where("title = :title", title: params.expect(:title)))
     render plain: "#{comments.pluck(:commenter)} #{articles.count}", status: params.expect(:code)
   end
@@ -200,6 +256,22 @@ fn searches() -> emit_and_run::Overlay {
     else render(plain: label)
     end
   end
+
+  private
+
+  def returned
+    return params.expect(:to) if params[:to].present?
+    0
+  end
+
+  def rescued
+    params.expect(:to)
+  rescue ActionController::ParameterMissing
+    0
+  end
+
+  def named = params.expect(:to)
+  alias_method :renamed, :named
 end
 "##,
         )
@@ -221,6 +293,57 @@ class SearchesControllerTest < ActionDispatch::IntegrationTest
     assert_equal "[\"Bob\"] 1", response.body
     get "/search", params: { mood: "glad", pinned: "false", title: "none", code: "200" }
     assert_equal "[\"Ann\"] 0", response.body
+    get "/search", params: { mood: "1-a-slug", pinned: "true", title: "none", code: "200" }
+    assert_equal "[\"Bob\"] 0", response.body
+  end
+
+  test "so are those of another table" do
+    Comment.where(commenter: "Ann").update_all(votes: 5)
+    Comment.where(commenter: "Bob").update_all(votes: 0, article_id: @to.id)
+    get "/search/articles", params: { pinned: "false", mood: "glad", votes: "5 stars" }
+    assert_equal "[[\"#{@from.title}\"], 1, 1]", response.body
+    get "/search/articles", params: { pinned: "true", mood: "sad", votes: "0" }
+    assert_equal "[[\"#{@to.title}\"], 1, 1]", response.body
+    get "/search/articles", params: { pinned: "false", mood: "sad", votes: "0" }
+    assert_equal "[[], 1, 0]", response.body
+  end
+
+  test "so is one that is held first" do
+    Comment.where(commenter: "Bob").update_all(article_id: @to.id)
+    get "/search/held", params: { pinned: "false", mood: "glad", to: "#{@from.id}-a-slug" }
+    assert_equal "[[\"#{@from.title}\"], [1, 1, 1], true, #{@from.id}, 5, true]", response.body
+    get "/search/held", params: { pinned: "true", mood: "sad", to: "0" }
+    assert_equal "[[\"#{@to.title}\"], [0, 0, 2], false, nil, 4, true]", response.body
+  end
+
+  test "a scope, a Hash that is held and a counter cast it too" do
+    ann = Comment.find_by!(commenter: "Ann")
+    ann.update!(votes: 0)
+    get "/search/elsewhere", params: { to: "#{@from.id}-a-slug", votes: "0", comment: "#{ann.id}-ann" }
+    assert_equal "[2, 2, 2, 1, 0, 1]", response.body
+    assert_equal 1, ann.reload.votes
+    [ "", "none" ].each do |votes|
+      get "/search/elsewhere", params: { to: "#{@from.id}-a-slug", votes: votes, comment: "none" }
+      assert_equal "[2, 2, 2, 0, 0, 0]", response.body, votes
+    end
+    assert_equal 1, ann.reload.votes
+  end
+
+  test "an id is one there however a method answers it" do
+    get "/search/ways", params: { to: "#{@from.id}-a-slug" }
+    assert_equal "1 [2, 2, 2, 2]", response.body
+  end
+
+  test "a key that ends as an id but is no column is what was sent" do
+    get "/search/session", params: { session_id: "cs_12" }
+    assert_equal "cs_12", response.body
+    get "/search/session"
+    assert_response :bad_request
+  end
+
+  test "a method that replaces the parent's answers its own" do
+    get "/search/title", params: { title: "Monday" }
+    assert_equal "Monday", response.body
   end
 
   test "a bulk write casts them by the column" do
@@ -256,4 +379,20 @@ end
 #[test]
 fn it_is_cast_by_the_column_it_goes_to() {
     searches().run_test(SEARCHES).assert_passes();
+}
+
+/// The other runtimes have no `ParameterMissing`: there the key is read as before.
+#[test]
+fn a_target_without_the_exception_reads_it_as_an_id() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .edit(
+            "app/controllers/articles_controller.rb",
+            "  # GET /articles/new\n",
+            "  def rename\n    article = Article.find(params.expect(:article))\n    article.update(title: params.expect(:title))\n    redirect_to article\n  end\n\n  # GET /articles/new\n",
+        )
+        .edit("config/routes.rb", "  root \"articles#index\"\n", "  root \"articles#index\"\n  patch \"/rename\", to: \"articles#rename\"\n")
+        .emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:?}");
+    let controller = std::fs::read_to_string(emitted.join("src/controllers/articles_controller.rs")).unwrap();
+    assert!(controller.contains("fn rename") && !controller.contains("require_key"), "{controller}");
 }

@@ -4398,9 +4398,20 @@ module ActiveRecord
     # `hidden_stories.user_id`, not `user_id`, after `joins(:hidings)`.
     # Each part is quoted, as `pluck` does: a column named after an SQL
     # keyword (`index`, `order`) is a syntax error bare.
+    # A column of another table casts its values by the model the
+    # condition is on, as this relation's own does by `@model`.
     def column_predicate(col, val)
       col = sql_ident(col)
-      qcol = col.include?(".") ? quote_qualified_ident(col) : "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(col)}"
+      return value_predicate(col, "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(col)}", val) unless col.include?(".")
+      qcol = quote_qualified_ident(col)
+      table, name = col.split(".", 2)
+      other = @model._condition_model(table.to_s)
+      return value_predicate(col, qcol, val) if other.nil?
+      Relation.new(other, false).value_predicate(name.to_s, qcol, val)
+    end
+
+    # `qcol` compared with a value, cast as `@model`'s `col`.
+    def value_predicate(col, qcol, val)
       # A coded column's value, or each of an Array's (an `IN` list), is what the coder dumps, as Rails' serialized type
       # casts it for the database.
       own = own_column_name(col)
@@ -4415,7 +4426,7 @@ module ActiveRecord
         # its primary key here, not every column.
         "#{qcol} IN (#{val.to_subquery_sql})"
       elsif val.is_a?(Array)
-        enum_column?(col) ? enum_list_predicate(col, qcol, val) : list_predicate(col, qcol, val)
+        enum_column?(own) ? enum_list_predicate(own, qcol, val) : list_predicate(col, qcol, val)
       elsif val.is_a?(Range)
         range_predicate(qcol, val)
       elsif val.nil?
@@ -4433,11 +4444,11 @@ module ActiveRecord
           return key.nil? ? "#{qcol} IS NULL" : uuid_value_predicate(qcol, key)
         end
         "#{qcol} = #{bind_literal(val._primary_key_value)}"
-      elsif enum_column?(col)
+      elsif enum_column?(own)
         # An enum label held in a variable (the literal ones were cast
         # when the app was lowered): its stored value, and a label no
         # mapping names is nil, which Rails writes as `IS NULL`.
-        stored = @model._enum_where_value(col, val)
+        stored = @model._enum_where_value(own, val)
         stored.nil? ? "#{qcol} IS NULL" : "#{qcol} = #{bind_literal(stored)}"
       else
         return uuid_value_predicate(qcol, val) if uuid_query_column?(col)
@@ -4642,7 +4653,7 @@ module ActiveRecord
     # smallint`, `where(is_not_deleted: true)`) is 1 or 0, which
     # PostgreSQL's integer compares with and its TRUE does not, and what
     # was sent for a boolean column ("false") is that boolean. Every
-    # other value, and a column of another table, binds as given. The
+    # other value, and a column of a table no association names, binds as given. The
     # boolean test comes first: `schema_column_types` builds its hash on
     # each call, and every `where(id: ids)` element passes through here.
     # An Integer, the usual value, returns before it: it is never `true`
