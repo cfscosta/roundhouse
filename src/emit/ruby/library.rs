@@ -2812,7 +2812,10 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                         &assoc_class_methods,
                     )
                     || (class_self.is_some()
-                        && crate::lower::scope_chain::mentions_bare_chain_start(e))
+                        && crate::lower::scope_chain::mentions_bare_chain_start(
+                            e,
+                            crate::lower::scope_chain::defines_own_unscoped(&app.models, class_self.as_ref()),
+                        ))
             };
             if !ivar_seeds.is_empty() {
                 crate::lower::scope_chain::rewrite_call_site_seeded(

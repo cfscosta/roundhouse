@@ -4162,7 +4162,7 @@ fn synth_initialize(
     if let (Some(crate::lower::default_scope::DefaultScope::Dynamic(scope)), super::RuntimeRelation::Present) =
         (crate::lower::default_scope::default_scope(model), runtime_relation)
     {
-        stmts.push(seed_dynamic_scope(owner, table, &scope.columns, &attrs, &belongs_to));
+        stmts.push(seed_dynamic_scope(owner, table, model, &scope.columns, &attrs, &belongs_to));
     }
 
     // A scope whose columns are not known here seeds whichever its relation
@@ -4176,7 +4176,7 @@ fn synth_initialize(
         let loading = bool_send(var_ref(attrs.clone()), "equal?", hydrate_attrs_const());
         stmts.push(Expr::new(
             Span::synthetic(),
-            ExprNode::If { cond: loading, then_branch: nil_lit(), else_branch: seed_dynamic_scope(owner, table, &columns, &attrs, &belongs_to) },
+            ExprNode::If { cond: loading, then_branch: nil_lit(), else_branch: seed_dynamic_scope(owner, table, model, &columns, &attrs, &belongs_to) },
         ));
     }
 
@@ -6172,6 +6172,7 @@ fn belongs_to_writes(assoc: &Association, column: &Symbol) -> bool {
 fn seed_dynamic_scope(
     owner: &ClassId,
     table: &Table,
+    model: &Model,
     columns: &[Symbol],
     attrs: &Symbol,
     belongs_to: &[&Association],
@@ -6223,11 +6224,20 @@ fn seed_dynamic_scope(
                 parenthesized: false,
             },
         );
+        // A temporal column's storage slot holds the DB text, and the
+        // scope's value is a Time, so it goes through the public writer,
+        // which formats it — as Rails' own `scope_for_create` assignment
+        // does. Written raw, the reader parsed a Time as text.
+        let setter = if ColumnSlot::classify(col, model).is_temporal() {
+            Symbol::from(format!("{}=", col.name.as_str()))
+        } else {
+            col_storage_setter(col)
+        };
         let assign = Expr::new(
             Span::synthetic(),
             ExprNode::Send {
                 recv: Some(self_ref()),
-                method: col_storage_setter(col),
+                method: setter,
                 args: vec![value],
                 block: None,
                 parenthesized: false,

@@ -74,10 +74,13 @@ const RELATION_SCOPE: &str = "_default_scope_";
 /// its own. All of a model's declarations or none: one that stays a gap
 /// must not leave the others applied beside a reported error. Nor those of
 /// an abstract class: the models below it inherit them in Rails, while each
-/// model's own SQL is written from its own declarations.
+/// model's own SQL is written from its own declarations. Nor a model
+/// [`stays_a_gap`] names.
 pub fn name_relation_scopes(app: &mut crate::App) {
+    let gaps = stays_a_gap(app);
     for model in &mut app.models {
-        if relation_scopes(model).is_some()
+        if gaps.contains(&model.name)
+            || relation_scopes(model).is_some()
             || default_scope(model).is_some()
             || super::model_to_library::markers::is_abstract_class(model)
         {
@@ -105,6 +108,40 @@ pub fn name_relation_scopes(app: &mut crate::App) {
             });
         }
     }
+}
+
+/// The models whose `default_scope` stays the error main reports, because
+/// something about the model would make the lowered scope answer wrongly:
+///
+/// * a `new` that is not the framework's, or an aliased `initialize`: the
+///   factories hand `new` the sentinel attributes rather than build the
+///   scope while a row loads (`schema::loads_without_its_scope`), and such
+///   a `new` may not take them.
+/// * a table a second model reads as well: the exception a running scope
+///   grants is keyed by table (`Relation.unscoped_tables`), so that model
+///   would lose its own scope while this one runs.
+/// * a declaration carried in from a concern: the splice brings the body
+///   in unqualified, so the concern's own constants would read the
+///   includer's, and in source order, where Ruby runs the `included`
+///   hooks of `include A, B` the other way about.
+fn stays_a_gap(app: &crate::App) -> Vec<ClassId> {
+    use crate::analyze::forwarding::ConstructorContract;
+    let constructors = crate::analyze::forwarding::constructor_contracts(app);
+    app.models
+        .iter()
+        .filter(|model| {
+            matches!(
+                constructors.get(&model.name),
+                Some(ConstructorContract::CustomNew(_) | ConstructorContract::UnknownLookup)
+            ) || model
+                .body
+                .iter()
+                .any(|item| matches!(item, ModelBodyItem::Alias { new, .. } if new.as_str() == "initialize"))
+                || app.models.iter().filter(|m| m.table.0.as_str() == model.table.0.as_str()).count() > 1
+                || declarations(model).any(|decl| decl.span.file != model.span.file)
+        })
+        .map(|model| model.name.clone())
+        .collect()
 }
 
 /// The names of the scopes [`name_relation_scopes`] gave this model.

@@ -19,6 +19,7 @@ const SCHEMA: &str = r##"ActiveRecord::Schema[8.1].define(version: 1) do
     t.string "language", default: "en"
     t.integer "seconds"
     t.integer "album_id"
+    t.datetime "aired_at"
   end
   create_table "plays", force: :cascade do |t|
     t.integer "song_id"
@@ -399,4 +400,71 @@ fn a_default_scope_of_another_shape_stays_an_error() {
         .write("app/models/play.rb", "class Play < Kept\nend\n")
         .run_ruby("puts 1\n");
     assert!(run.errors.iter().any(|e| e.contains("default_scope")), "{:#?}", run.errors);
+}
+
+/// The models whose scope cannot be lowered keep the error main reports:
+/// Rails hands a custom `new` the scope's values, a second model on the
+/// table would lose its own scope while this one runs, and a concern's
+/// declaration is spliced in unqualified and in source order.
+#[test]
+fn a_model_the_scope_cannot_be_lowered_for_stays_an_error() {
+    let own_new = app()
+        .write(
+            "app/models/play.rb",
+            "class Play < ApplicationRecord\n  default_scope { order(:listener) }\n\n  def self.new = super(listener: \"ann\")\nend\n",
+        )
+        .run_ruby("puts 1\n");
+    assert!(own_new.errors.iter().any(|e| e.contains("default_scope")), "{:#?}", own_new.errors);
+
+    let two_models = app()
+        .write("app/models/archived_play.rb", "class ArchivedPlay < ApplicationRecord\n  self.table_name = \"plays\"\nend\n")
+        .run_ruby("puts 1\n");
+    assert!(two_models.errors.iter().any(|e| e.contains("default_scope")), "{:#?}", two_models.errors);
+
+    let from_a_concern = app()
+        .write(
+            "app/models/concerns/listened.rb",
+            "module Listened\n  extend ActiveSupport::Concern\n\n  included do\n    default_scope { order(:listener) }\n  end\nend\n",
+        )
+        .write("app/models/play.rb", "class Play < ApplicationRecord\n  include Listened\nend\n")
+        .run_ruby("puts 1\n");
+    assert!(from_a_concern.errors.iter().any(|e| e.contains("default_scope")), "{:#?}", from_a_concern.errors);
+}
+
+/// A `def self.unscoped` of the app's own names what its body answers, as
+/// it does on main, and the chain after it reads that.
+#[test]
+fn a_models_own_unscoped_is_its_own_method() {
+    const SCRIPT: &str = r##"raise "picked" unless Play.picked == ["x"]
+raise "taken" unless Play.taken == ["x", "y"]
+puts "the model's own unscoped"
+"##;
+    let run = app()
+        .write(
+            "app/models/play.rb",
+            "class Play < ApplicationRecord\n  def self.unscoped = [\"x\", \"y\", \"z\"]\n\n  def self.picked = unscoped.first(1)\n  def self.taken = Play.unscoped.first(2)\nend\n",
+        )
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("the model's own unscoped"), "{}", run.stdout);
+}
+
+/// A scope that names a temporal column seeds `new` through the writer
+/// that formats it, as Rails' scope attributes do: the column's storage
+/// slot holds the DB text, and its reader parses that.
+#[test]
+fn a_scope_that_names_a_time_seeds_it_through_the_writer() {
+    const SCRIPT: &str = r##"song = Song.new(name: "hum")
+raise "no time" if song.aired_at.nil?
+raise "another year" unless song.aired_at.year == Time.now.year
+puts "a seeded time"
+"##;
+    let run = app()
+        .write(
+            "app/models/song.rb",
+            "class Song < ApplicationRecord\n  belongs_to :album, optional: true\n  default_scope { where(aired_at: Time.now).order(:name) }\nend\n",
+        )
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("a seeded time"), "{}", run.stdout);
 }

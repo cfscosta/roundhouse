@@ -129,6 +129,7 @@ pub fn build_unique_keys(app: &crate::App) -> UniqueKeys {
 pub fn build_scope_registry(models: &[Model]) -> ScopeRegistry {
     let mut reg: ScopeRegistry = HashMap::default();
     for m in models {
+        let own_unscoped = defines_own_unscoped(models, Some(&m.name));
         let map = reg.entry(m.name.clone()).or_default();
         for item in &m.body {
             match item {
@@ -140,7 +141,7 @@ pub fn build_scope_registry(models: &[Model]) -> ScopeRegistry {
                         // Relation threading cannot append a formal to `...`
                         // or treat its nameless packet as fixed arity.
                         && !method.params.iter().any(|p| p.forwarding)
-                        && mentions_bare_chain_start(&method.body) =>
+                        && mentions_bare_chain_start(&method.body, own_unscoped) =>
                 {
                     // Declared scopes win on a name collision.
                     map.entry(method.name.clone())
@@ -3417,9 +3418,9 @@ pub fn mentions_model_insert_all(expr: &Expr, models: &HashSet<ClassId>) -> bool
 /// implicit-self query root a model's own class method uses
 /// (`self.where(key: key)` in `Keystore.value_for`). Only meaningful for
 /// bodies rewritten with `class_self` set.
-pub fn mentions_bare_chain_start(expr: &Expr) -> bool {
+pub fn mentions_bare_chain_start(expr: &Expr, own_unscoped: bool) -> bool {
     let mut found = false;
-    fn walk(e: &Expr, found: &mut bool) {
+    fn walk(e: &Expr, own_unscoped: bool, found: &mut bool) {
         if *found {
             return;
         }
@@ -3431,17 +3432,30 @@ pub fn mentions_bare_chain_start(expr: &Expr) -> bool {
             if self_rooted
                 && (is_relation_chain_method(method.as_str())
                     || method.as_str() == "all"
-                    || is_unscoped_root(method, args, block.as_ref())
+                    || (!own_unscoped && is_unscoped_root(method, args, block.as_ref()))
                     || (recv.is_none() && counted_terminal(method, args, block.as_ref()).is_some()))
             {
                 *found = true;
                 return;
             }
         }
-        e.node.for_each_child(&mut |c| walk(c, found));
+        e.node.for_each_child(&mut |c| walk(c, own_unscoped, found));
     }
-    walk(expr, &mut found);
+    walk(expr, own_unscoped, &mut found);
     found
+}
+
+/// Whether this model answers `unscoped` with a class method of its own:
+/// the name then names what that body answers, as it does on main, and no
+/// bare call of it opens a relation chain.
+pub fn defines_own_unscoped(models: &[Model], model: Option<&ClassId>) -> bool {
+    model.is_some_and(|id| {
+        models.iter().any(|m| {
+            &m.name == id
+                && m.methods()
+                    .any(|meth| meth.receiver == crate::dialect::MethodReceiver::Class && meth.name.as_str() == "unscoped")
+        })
+    })
 }
 
 /// Relation methods that return a Relation — calls on them stay on the
@@ -5671,7 +5685,8 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
         // the threaded `__rel` included, that the chain after it starts at.
         None if is_unscoped_root(&method, &args, block.as_ref())
             && let Some(self_model) =
-                ctx.scope_body.as_ref().map(|(m, _)| m).or(ctx.class_self.as_ref()).cloned() =>
+                ctx.scope_body.as_ref().map(|(m, _)| m).or(ctx.class_self.as_ref()).cloned()
+            && ctx.user_returns.class_method_owner(&self_model, &method).is_none() =>
         {
             *expr = put(span, Some(const_expr(span, &self_model)), method, args, block, parenthesized);
             Some(self_model)
@@ -5865,7 +5880,12 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         return None;
                     }
                 }
-                if is_unscoped_root(&method, &args, block.as_ref()) {
+                // Not a `def self.unscoped` of the app's own: that name
+                // then answers whatever its body does, and the chain after
+                // it reads that.
+                if is_unscoped_root(&method, &args, block.as_ref())
+                    && ctx.user_returns.class_method_owner(&m, &method).is_none()
+                {
                     *expr = put(span, Some(r), method, args, block, parenthesized);
                     return Some(m);
                 }
