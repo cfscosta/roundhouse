@@ -612,8 +612,10 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             }
             // Not the framework's alone: an ivar a filter writes that is not spliced into this body (one whose target
             // returns early stays a preamble call) was typed by the analyzer from the filter's binding, and retyping
-            // from scratch would leave every read of it unresolved.
-            let method_ivars = with_analyzed_ivar_reads(&framework_ivars, &method.body);
+            // from scratch would leave every read of it unresolved. One that only the template reads takes its type
+            // from the template.
+            let mut method_ivars = with_analyzed_ivar_reads(&framework_ivars, &method.body);
+            seed_ivars_only_a_template_reads(&method.body, &classes, &mut method_ivars);
             crate::lower::typing::type_method_body(method, &classes, &method_ivars);
             // Bracket, broadcast, and arel all need the first typing
             // pass and do not consume each other's newly-stamped types,
@@ -3878,6 +3880,57 @@ fn with_analyzed_ivar_reads(
         out.entry(name).or_insert(ty);
     }
     out
+}
+
+/// Each ivar `body` hands a template and does not write itself, typed as the template's own parameter where `ivars`
+/// has nothing for it: `def show; end` behind a `before_action :set_article` that stays a call reads `@article`
+/// nowhere but in the synthesized `Views::Articles.show(@article)`.
+fn seed_ivars_only_a_template_reads(
+    body: &Expr,
+    classes: &crate::det::HashMap<ClassId, crate::analyze::ClassInfo>,
+    ivars: &mut crate::det::HashMap<Symbol, Ty>,
+) {
+    fn walk<'a>(
+        e: &'a Expr,
+        classes: &'a crate::det::HashMap<ClassId, crate::analyze::ClassInfo>,
+        passed: &mut Vec<(&'a Symbol, &'a Ty)>,
+        written: &mut crate::det::HashSet<&'a Symbol>,
+    ) {
+        let mut writes = |target: &'a crate::expr::LValue| {
+            if let crate::expr::LValue::Ivar { name } = target {
+                written.insert(name);
+            }
+        };
+        match &*e.node {
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => writes(target),
+            ExprNode::MultiAssign { targets, .. } => targets.iter().for_each(writes),
+            ExprNode::Send { recv: Some(recv), method, args, .. } => {
+                if let ExprNode::Const { path } = &*recv.node
+                    && path.first().is_some_and(|root| root.as_str() == "Views")
+                    && let Some(view) = classes.get(&ClassId(Symbol::from(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::"))))
+                    && let Some(Ty::Fn(sig)) = view.class_methods.get(method)
+                {
+                    for (arg, param) in args.iter().zip(sig.params.iter()) {
+                        if let ExprNode::Ivar { name } = &*arg.node
+                            && !param.ty.is_open()
+                            && !param.ty.is_unknown()
+                        {
+                            passed.push((name, &param.ty));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, classes, passed, written));
+    }
+    let (mut passed, mut written) = (Vec::new(), crate::det::HashSet::default());
+    walk(body, classes, &mut passed, &mut written);
+    for (name, ty) in passed {
+        if !written.contains(name) {
+            ivars.entry(name.clone()).or_insert_with(|| ty.clone());
+        }
+    }
 }
 
 /// `from` → `to` for every bare local read in `body`.

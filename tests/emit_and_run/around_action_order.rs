@@ -360,3 +360,27 @@ end
 fn filters_run_inside_the_around_actions_registered_before_them() {
     app().run_test(FILE).assert_passes();
 }
+
+/// A filter that stays a call leaves `def show; end` with no read of `@article` but the template's argument, and
+/// that has the type the template declares: Crystal refuses the `Article?` of the ivar there.
+#[test]
+fn what_only_the_template_reads_keeps_its_type_behind_a_filter_that_stays_a_call() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .edit(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\n",
+            "class ApplicationController < ActionController::Base\n  after_action :count_visit\n\n  def count_visit\n    @visits = 1\n  end\n",
+        )
+        .edit(
+            "app/controllers/articles_controller.rb",
+            "      @article = Article.find(params.expect(:id))\n",
+            "      @article = Article.find(params.expect(:id))\n      head :forbidden if @article.title == \"Secret\"\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Crystal);
+    assert!(errors.is_empty(), "{errors:?}");
+    let controller = std::fs::read_to_string(emitted.join("src/controllers/articles_controller.cr")).unwrap();
+    assert!(controller.contains("set_article if [:show, :edit, :update, :destroy].includes?(action_name)"), "{controller}");
+    for view in ["show", "edit"] {
+        assert!(controller.contains(&format!("Views::Articles.{view}(@article.not_nil!, ")), "{view}:\n{controller}");
+    }
+}
