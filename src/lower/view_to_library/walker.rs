@@ -2448,7 +2448,7 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                             "+",
                             vec![super::route_helpers_call(
                                 "query_suffix",
-                                vec![rewrite_helpers_in_expr(extra, ctx)],
+                                vec![super::helpers::route_query_suffix_arg(extra, ctx)],
                             )],
                             None,
                             false,
@@ -2505,7 +2505,7 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                         "+",
                         vec![super::route_helpers_call(
                             "query_suffix",
-                            vec![rewrite_helpers_in_expr(extra, ctx)],
+                            vec![super::helpers::route_query_suffix_arg(extra, ctx)],
                         )],
                         None,
                         false,

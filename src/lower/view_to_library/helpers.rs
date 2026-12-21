@@ -1694,14 +1694,25 @@ pub(super) fn split_route_helper_query_arg<'a>(
         .copied()
         .unwrap_or(required_arity);
     if let Some(last) = args.last() {
-        let is_non_kw_literal = matches!(&*last.node, ExprNode::Hash { kwargs: true, .. } | ExprNode::Lit { .. });
+        let is_non_kw_literal = matches!(
+            &*last.node,
+            ExprNode::Hash { kwargs: true, .. } | ExprNode::Lit { .. } | ExprNode::Splat { .. }
+        );
         if args.len() == max_arity + 1 && !is_non_kw_literal {
-            return (&args[..max_arity], Some(last));
+            let query = match &*last.node {
+                ExprNode::KeywordSplat { value } => value,
+                _ => last,
+            };
+            return (&args[..max_arity], Some(query));
         }
         // When a route has optional positional segments (`top(/:length)`), a
         // trailing scalar/untyped argument fills the optional segment rather
-        // than being split as a query Hash; only split an explicit Hash value.
+        // than being split as a query Hash; only split an explicit Hash value
+        // or keyword splat.
         if args.len() > required_arity && args.len() <= max_arity {
+            if let ExprNode::KeywordSplat { value } = &*last.node {
+                return (&args[..args.len() - 1], Some(value));
+            }
             let is_hash_value = matches!(&*last.node, ExprNode::Hash { kwargs: false, .. })
                 || last
                     .ty
@@ -1716,6 +1727,19 @@ pub(super) fn split_route_helper_query_arg<'a>(
     (args, None)
 }
 
+pub(super) fn route_query_suffix_arg(extra: &Expr, ctx: &ViewCtx) -> Expr {
+    let inner = match &*extra.node {
+        ExprNode::KeywordSplat { value } => value,
+        _ => extra,
+    };
+    let mut arg = rewrite_helpers_in_expr(inner, ctx);
+    // `RouteHelpers.query_suffix(hash)` takes the query Hash positionally;
+    // clear `ERASED_KEYWORD_SPLAT` so Ruby emit does not re-splat `**{}`
+    // into 0 positional arguments.
+    arg.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+    arg
+}
+
 pub(super) fn emit_route_helper_path_call(name: &str, args: &[Expr], ctx: &ViewCtx) -> Expr {
     let (seg_args, trailing_query) = split_route_helper_query_arg(name, args, ctx);
     let route_args = rewrite_path_args(name, seg_args, ctx);
@@ -1724,7 +1748,7 @@ pub(super) fn emit_route_helper_path_call(name: &str, args: &[Expr], ctx: &ViewC
         Some(extra) => send(
             Some(base),
             "+",
-            vec![route_helpers_call("query_suffix", vec![rewrite_helpers_in_expr(extra, ctx)])],
+            vec![route_helpers_call("query_suffix", vec![route_query_suffix_arg(extra, ctx)])],
             None,
             false,
         ),

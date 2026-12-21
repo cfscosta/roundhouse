@@ -1140,7 +1140,7 @@ fn route_helperize(url: Expr, route_helpers: &impl Fn() -> Expr, ctx: &ViewCtx) 
                     vec![send(
                         Some(route_helpers()),
                         "query_suffix",
-                        vec![super::walker::rewrite_helpers_in_expr(extra, ctx)],
+                        vec![super::helpers::route_query_suffix_arg(extra, ctx)],
                         None,
                         true,
                     )],
@@ -1162,7 +1162,7 @@ fn route_helperize(url: Expr, route_helpers: &impl Fn() -> Expr, ctx: &ViewCtx) 
                     vec![send(
                         Some(route_helpers()),
                         "query_suffix",
-                        vec![super::walker::rewrite_helpers_in_expr(extra, ctx)],
+                        vec![super::helpers::route_query_suffix_arg(extra, ctx)],
                         None,
                         true,
                     )],
