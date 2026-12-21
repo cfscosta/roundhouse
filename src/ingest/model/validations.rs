@@ -2102,6 +2102,11 @@ fn inclusion_values(node: &Node<'_>, class_consts: &super::ClassConsts) -> Optio
     if node.as_array_node().is_some() {
         return class_consts.list(node).map(InclusionSpec::List);
     }
+    // Integer endpoints that fold (`1..MAX_POSITION`, `(LIMIT - 2)..LIMIT`),
+    // as numericality's `in:` reads them; a Float literal end falls through.
+    if let Some(range) = class_consts.range(node) {
+        return Some(InclusionSpec::Range(range));
+    }
     let range = node.as_range_node()?;
     let left = number_value(&range.left()?)?;
     let right = number_value(&range.right()?)?;
