@@ -336,6 +336,17 @@ fn unwrap_respond_to_inner(
     breadth: FormatBreadth,
     ctx: ActionFormats<'_>,
 ) -> Expr {
+    let mut out = expr.clone();
+    unwrap_respond_to_in_place(&mut out, with_format_dispatch, breadth, ctx);
+    out
+}
+
+fn unwrap_respond_to_in_place(
+    expr: &mut Expr,
+    with_format_dispatch: bool,
+    breadth: FormatBreadth,
+    ctx: ActionFormats<'_>,
+) {
     // Top-level `respond_to` with a block — replace the whole Send
     // with its flattened body. This short-circuits the structural
     // recursion so we don't re-enter the respond_to's Send/Lambda
@@ -353,109 +364,46 @@ fn unwrap_respond_to_inner(
                          write would land on the action's own `format` local"
                     ),
                 );
-                return expr.clone();
+                return;
             }
             let renamed = rename_format_binding(block);
             let lambda_body = unwrap_lambda(&renamed);
-            if with_format_dispatch && breadth.negotiates {
-                return flatten_negotiated(lambda_body, breadth, ctx);
-            }
-            return flatten_respond_to_body(lambda_body, with_format_dispatch, breadth, ctx);
+            *expr = if with_format_dispatch && breadth.negotiates {
+                flatten_negotiated(lambda_body, breadth, ctx)
+            } else {
+                flatten_respond_to_body(lambda_body, with_format_dispatch, breadth, ctx)
+            };
+            return;
         }
     }
-    let recurse = |e: &Expr| unwrap_respond_to_inner(e, with_format_dispatch, breadth, ctx);
-    let new_node = match &*expr.node {
+    let mut walk = |e: &mut Expr| unwrap_respond_to_in_place(e, with_format_dispatch, breadth, ctx);
+    match &mut *expr.node {
         // In source order, each statement adding the locals it assigns: a later `respond_to` sees them as the
         // action's, an earlier one does not (Ruby binds a local from its first assignment on).
-        ExprNode::Seq { exprs } => ExprNode::Seq {
-            exprs: exprs
-                .iter()
-                .map(|e| {
-                    let out = recurse(e);
-                    let mut assigned = Vec::new();
-                    collect_assigned(e, &mut assigned);
-                    ACTION_LOCALS.with(|l| l.borrow_mut().extend(assigned));
-                    out
-                })
-                .collect(),
-        },
-        // The condition runs, and binds what it assigns, before either branch.
-        ExprNode::If { cond, then_branch, else_branch } => {
-            let cond = recurse(cond);
-            let mut assigned = Vec::new();
-            collect_assigned(&cond, &mut assigned);
-            ACTION_LOCALS.with(|l| l.borrow_mut().extend(assigned));
-            ExprNode::If { cond, then_branch: recurse(then_branch), else_branch: recurse(else_branch) }
-        }
-        ExprNode::Send { recv, method, args, block, parenthesized } => ExprNode::Send {
-            recv: recv.as_ref().map(&recurse),
-            method: method.clone(),
-            args: args.iter().map(&recurse).collect(),
-            block: block.as_ref().map(&recurse),
-            parenthesized: *parenthesized,
-        },
-        ExprNode::BoolOp { op, surface, left, right } => ExprNode::BoolOp {
-            op: *op,
-            surface: *surface,
-            left: recurse(left),
-            right: recurse(right),
-        },
-        ExprNode::Lambda { rest_param, extra_params, params, block_param, block_locals, body, block_style } => ExprNode::Lambda { rest_param: rest_param.clone(), extra_params: extra_params.clone(),
-            params: params.clone(),
-            block_param: block_param.clone(),
-            block_locals: block_locals.clone(),
-            // A block's own assignments are its locals, not the action's.
-            body: {
-                let saved = ACTION_LOCALS.with(|l| l.borrow().clone());
-                let out = recurse(body);
-                ACTION_LOCALS.with(|l| l.replace(saved));
-                out
-            },
-            block_style: *block_style,
-        },
-        ExprNode::Assign { target, value } => {
-            let new_target = match target {
-                LValue::Attr { recv, name } => LValue::Attr {
-                    recv: recurse(recv),
-                    name: name.clone(),
-                },
-                LValue::Index { recv, index } => LValue::Index {
-                    recv: recurse(recv),
-                    index: recurse(index),
-                },
-                other => other.clone(),
-            };
-            ExprNode::Assign {
-                target: new_target,
-                value: recurse(value),
+        ExprNode::Seq { exprs } => {
+            for e in exprs.iter_mut() {
+                let mut assigned = Vec::new();
+                collect_assigned(e, &mut assigned);
+                walk(e);
+                ACTION_LOCALS.with(|l| l.borrow_mut().extend(assigned));
             }
         }
-        ExprNode::Array { elements, style } => ExprNode::Array {
-            elements: elements.iter().map(&recurse).collect(),
-            style: *style,
-        },
-        ExprNode::Hash { entries, kwargs } => ExprNode::Hash {
-            entries: entries
-                .iter()
-                .map(|(k, v)| (recurse(k), recurse(v)))
-                .collect(),
-            kwargs: *kwargs,
-        },
-        // Literal, Const, Var, Ivar, Apply, Case, Yield, Raise,
-        // RescueModifier, StringInterp, Let — no respond_to inside
-        // today's fixtures; clone-verbatim. If future fixtures nest
-        // respond_to inside these variants the recursion extends
-        // here.
-        other => other.clone(),
-    };
-    Expr {
-        span: expr.span,
-        node: Box::new(new_node),
-        ty: expr.ty.clone(),
-        effects: expr.effects.clone(),
-        leading_blank_line: expr.leading_blank_line,
-        cold: expr.cold.clone(),
-        decisions: expr.decisions,
+        // The condition runs, and binds what it assigns, before either branch.
+        ExprNode::If { cond, then_branch, else_branch } => {
+            let mut assigned = Vec::new();
+            collect_assigned(cond, &mut assigned);
+            walk(cond);
+            ACTION_LOCALS.with(|l| l.borrow_mut().extend(assigned));
+            walk(then_branch);
+            walk(else_branch);
+        }
+        // A block's own assignments are its locals, not the action's.
+        ExprNode::Lambda { body, .. } => {
+            let saved = ACTION_LOCALS.with(|l| l.borrow().clone());
+            walk(body);
+            ACTION_LOCALS.with(|l| l.replace(saved));
+        }
+        _ => expr.node.for_each_child_mut(&mut walk),
     }
 }
 

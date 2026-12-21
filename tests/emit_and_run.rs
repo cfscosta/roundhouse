@@ -23243,8 +23243,12 @@ mod response_header_alias;
 mod assert_select_equality;
 #[path = "emit_and_run/request_headers_merge.rs"]
 mod request_headers_merge;
+#[path = "emit_and_run/refusal_through_parent.rs"]
+mod refusal_through_parent;
 #[path = "emit_and_run/prepend_around_action.rs"]
 mod prepend_around_action;
+#[path = "emit_and_run/around_action_order.rs"]
+mod around_action_order;
 #[path = "emit_and_run/url_for_controller_index.rs"]
 mod url_for_controller_index;
 #[path = "emit_and_run/redirect_content_type.rs"]
