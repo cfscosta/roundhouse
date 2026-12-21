@@ -992,6 +992,16 @@ pub(crate) fn alias_methods(controller: &Controller) -> impl Iterator<Item = (Sy
     })
 }
 
+/// The method `name` is in the controller itself: an alias is followed to
+/// what `apply_alias_methods` copies for it.
+fn own_method<'a>(controller: &'a Controller, name: &Symbol) -> Option<&'a Action> {
+    let copied = alias_method_pairs(controller)
+        .into_iter()
+        .rev()
+        .fold(name.clone(), |name, (new_name, old_name)| if new_name == name { old_name } else { name });
+    [&copied, name].into_iter().find_map(|name| controller.actions().find(|a| &a.name == name))
+}
+
 fn apply_alias_methods(controller: &Controller, methods: &mut Vec<MethodDef>) {
     for (new_name, old_name) in alias_method_pairs(controller) {
         let Some(old) = methods.iter().find(|m| m.name == old_name).cloned() else {
@@ -1423,13 +1433,22 @@ fn build_methods(
     // Every own method counts, routed or not, and so do its parameter
     // defaults. A dynamic send whose name is not a literal
     // (`send(params[:step])`) may reach any of them, so it keeps every
-    // target.
+    // target. A handler of `rescue_from`, here or above, calls the method it
+    // names or those its block does, and an alias needs the method it copies.
     let mut called_by_bodies: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     let mut sends_dynamically = false;
     for a in publics.iter().chain(helper_publics.iter()).chain(privs.iter()) {
         collect_self_send_names(&a.body, &mut called_by_bodies, &mut sends_dynamically);
         for default in a.formal_params().iter().filter_map(|p| p.default.as_ref()) {
             collect_self_send_names(default, &mut called_by_bodies, &mut sends_dynamically);
+        }
+    }
+    for handler in collect_rescue_handlers(controller, all_controllers, format_breadth) {
+        collect_self_send_names(&handler.body, &mut called_by_bodies, &mut sends_dynamically);
+    }
+    for (new_name, old_name) in alias_method_pairs(controller).into_iter().rev() {
+        if called_by_bodies.contains(&new_name) {
+            called_by_bodies.insert(old_name);
         }
     }
     let filter_target_names: crate::det::HashSet<&Symbol> = before_filters
@@ -3690,7 +3709,7 @@ fn insert_baseline_controller_methods(info: &mut crate::analyze::ClassInfo) {
 /// and `with:` naming a handler method. A block PARAMETER binds the
 /// exception; a `with:` handler is called with it when the method takes
 /// one, and bare when it does not — Rails allows both arities and the
-/// method is on this controller, so the arity is known here.
+/// method is on this controller or above it, so the arity is known here.
 ///
 /// Anything else — a splat of classes, a String class name, a `with:`
 /// whose value is not a Symbol — is left alone rather than guessed at:
@@ -3706,10 +3725,30 @@ fn collect_rescue_handlers(
     // Inherited declarations precede subclass declarations; last wins.
     let mut chain = ancestor_chain(controller, all_controllers);
     chain.push(controller);
-    for c in chain {
-        let handler_arity = |name: &Symbol| -> Option<usize> {
-            c.actions().find(|a| &a.name == name).map(|a| a.params.fields.len())
+    // The method a `with:` names is called on this controller: its own, or
+    // the nearest ancestor's, whichever class declares the handler. Rails
+    // calls it bare where its arity is 0 and hands it the exception
+    // otherwise, so an optional parameter, a rest or `(...)` takes it.
+    let takes_exception = |name: &Symbol| {
+        let arity = |c: &&Controller| -> Option<(usize, bool)> {
+            if let Some(a) = own_method(c, name) {
+                let optional = !a.opt_params.is_empty()
+                    || a.rest_param.is_some()
+                    || a.anonymous_formal == Some(crate::dialect::AnonymousFormal::Forwarding);
+                return Some((a.params.fields.len(), optional));
+            }
+            // `attr_reader :handler` is a method of no parameters, and the
+            // nearest class's reader is what Rails calls.
+            collect_attr_accessor_methods(c).into_iter().find(|m| &m.name == name).map(|m| (m.params.len(), false))
         };
+        chain.iter().rev().find_map(|c| arity(&c)).is_some_and(|(required, optional)| match required {
+            0 => optional,
+            // Two required parameters raise in Rails, which hands the handler
+            // one exception; here the call stays bare, as on main.
+            required => required == 1,
+        })
+    };
+    for &c in &chain {
         // A declaration under a class-body `if`/`unless Rails.env.<env>?` is registered or not as the class loads; the
         // environment does not change after, so its handler re-raises where the condition says it was never declared.
         let mut guards: Vec<Expr> = Vec::new();
@@ -3778,8 +3817,7 @@ fn collect_rescue_handlers(
             }
             let body = match (&with, block) {
                 (Some(name), _) => {
-                    let takes_exception = handler_arity(name) == Some(1);
-                    let args = if takes_exception {
+                    let args = if takes_exception(name) {
                         vec![Expr::new(
                             span,
                             ExprNode::Var { id: crate::ident::VarId(0), name: exc.clone() },
