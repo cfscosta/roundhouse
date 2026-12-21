@@ -98,17 +98,27 @@ pub(super) fn unread_class_parameter(block: &ruby_prism::BlockNode<'_>) -> bool 
     !reads.1
 }
 
+/// A constant a `Data.define` block writes, with the factory constant it
+/// belongs ahead of: `(factory, name, value)`.
+pub(super) type BlockConstant = (Symbol, Symbol, Expr);
+
 /// Lift direct custom factory constants from an owner's body into library classes.
 /// Preserve instance and `self` methods, keyword formals, and instance visibility;
 /// reject block parameters and other statements instead of discarding them.
+///
+/// A constant the block writes (`PATH_RE = /…/`) is the owner's, not the
+/// factory's: the block is a closure, so its constant writes go to the
+/// lexical scope, the module or class around `X = Data.define`. They come
+/// back separately, for the owner's constants.
 pub(super) fn collect(
     body: Option<Node<'_>>,
     owner: &ClassId,
     file: &str,
-) -> IngestResult<Vec<LibraryClass>> {
+) -> IngestResult<(Vec<LibraryClass>, Vec<BlockConstant>)> {
     let mut factories = Vec::new();
+    let mut constants: Vec<BlockConstant> = Vec::new();
     let Some(body) = body else {
-        return Ok(factories);
+        return Ok((factories, constants));
     };
     let statements = flatten_statements(body);
     let data_names = statements.iter().filter_map(|stmt| stmt.as_constant_write_node()).filter(|write| write.value().as_call_node().is_some_and(|call| constant_id_str(&call.name()) == "define" && call.receiver().and_then(|recv| constant_path_of(&recv)).is_some_and(|path| path == ["Data"]))).map(|write| constant_id_str(&write.name()).to_string()).collect::<Vec<_>>();
@@ -197,13 +207,19 @@ pub(super) fn collect(
                 );
                 let classes = super::library_class::ingest_library_classes(source.as_bytes(), file)?;
                 methods.extend(classes.into_iter().flat_map(|c| c.methods));
+            } else if let Some(write) = statement.as_constant_write_node() {
+                constants.push((
+                    Symbol::from(constant_id_str(&name)),
+                    Symbol::from(constant_id_str(&write.name())),
+                    ingest_expr(&write.value(), file)?,
+                ));
             } else if !statement.as_call_node().is_some_and(|call| {
                 visibility::marker(&call)
                     && call.receiver().is_none()
                     && call.block().is_none()
                     && matches!(
                         constant_id_str(&call.name()),
-                        "public" | "protected" | "private"
+                        "public" | "protected" | "private" | "private_class_method"
                     )
             }) {
                 return Err(unsupported());
@@ -231,7 +247,7 @@ pub(super) fn collect(
             unknown_calls,
         });
     }
-    Ok(factories)
+    Ok((factories, constants))
 }
 
 /// Whether the block writes `def <name>`, an instance method that takes nothing.

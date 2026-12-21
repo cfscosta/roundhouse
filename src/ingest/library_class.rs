@@ -704,7 +704,13 @@ fn ingest_library_classes_impl(
             lc.constants.retain(|(name, _)| !structs.iter().any(|(s, _)| s == name));
             lc.constants.retain(|(name, _)| !made.iter().any(|(s, _)| s == name));
         }
-        out.extend(super::data_factory::collect(class.body(), &owner, file)?.into_iter().filter(|c| fresh(c)));
+        let (factories, block_constants) = super::data_factory::collect(class.body(), &owner, file)?;
+        if let Some(lc) = lc.as_mut() {
+            hoist_block_constants(lc, block_constants, file)?;
+        } else if !block_constants.is_empty() {
+            return Err(IngestError::Unsupported { file: file.into(), message: "a constant in a Data.define block of a reopened class is not modeled".into() });
+        }
+        out.extend(factories.into_iter().filter(|c| fresh(c)));
         out.extend(lc);
         out.extend(data_block_classes(class.body(), &owner, file)?.into_iter().filter(|c| fresh(c)));
         // Not before the owner: the struct is named under it, so the owner has to exist first.
@@ -733,7 +739,9 @@ fn ingest_library_classes_impl(
         lc.constants.retain(|(name, _)| !structs.iter().any(|(s, _)| s == name));
         let made = super::class_new_factory::constant_classes(Some(&owner), module.body(), file);
         lc.constants.retain(|(name, _)| !made.iter().any(|(s, _)| s == name));
-        out.extend(super::data_factory::collect(module.body(), &owner, file)?);
+        let (factories, block_constants) = super::data_factory::collect(module.body(), &owner, file)?;
+        hoist_block_constants(&mut lc, block_constants, file)?;
+        out.extend(factories);
         out.push(lc);
         out.extend(data_block_classes(module.body(), &owner, file)?);
         out.extend(structs.into_iter().map(|(_, s)| s));
@@ -10308,4 +10316,18 @@ fn mutates_constant(e: &Expr, name: &str) -> bool {
     let mut found = false;
     e.node.for_each_child(&mut |child| found = found || mutates_constant(child, name));
     found
+}
+
+/// The constants a `Data.define` block writes join its owner's, ahead of
+/// the factory constant: Ruby defines them while the block runs, before
+/// `X = Data.define(…)` assigns. A name the owner writes too is refused.
+fn hoist_block_constants(lc: &mut LibraryClass, constants: Vec<super::data_factory::BlockConstant>, file: &str) -> IngestResult<()> {
+    for (factory, name, value) in constants {
+        if lc.constants.iter().any(|(n, _)| *n == name) {
+            return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{name}` written both in a Data.define block and its owner is not modeled") });
+        }
+        let at = lc.constants.iter().position(|(n, _)| *n == factory).unwrap_or(lc.constants.len());
+        lc.constants.insert(at, (name, value));
+    }
+    Ok(())
 }

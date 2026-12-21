@@ -820,6 +820,8 @@ mod validates_options;
 mod validates_uniqueness;
 #[path = "emit_and_run/validates_inclusion_constants.rs"]
 mod validates_inclusion_constants;
+#[path = "emit_and_run/data_block_constants.rs"]
+mod data_block_constants;
 #[path = "emit_and_run/uniqueness_default_scoped.rs"]
 mod uniqueness_default_scoped;
 #[path = "emit_and_run/uniqueness_association_attribute.rs"]
