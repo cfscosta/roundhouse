@@ -16,7 +16,8 @@
 //!   Class w/ own  left as-is when the app class defines the
 //!   definition    predicate itself; grounded via `empty?` when it
 //!                 defines that (`ActiveRecord::Relation` included)
-//!   A record      blank? → `r.nil?` on the Ruby family
+//!   A record      blank? → `r.nil?` on the Ruby family, unless the
+//!                 model answers `nil?` itself (a null object)
 //!   other Class / blank? → `false` (a non-nil value with no `empty?`
 //!   Int/Float/    is never blank — matches AS, where `0` and
 //!   Sym/Time      `Time.now` are present)
@@ -250,7 +251,11 @@ impl AppDefinitions {
                 }
             }
         }
-        let records = classes.iter().filter(|(_, info)| ruby_family && info.active_record_model).map(|(id, _)| id.clone()).collect();
+        let records = classes
+            .iter()
+            .filter(|(_, info)| ruby_family && info.active_record_model && !info.instance_methods.contains_key(&crate::ident::Symbol::from("nil?")))
+            .map(|(id, _)| id.clone())
+            .collect();
         Self { own_predicate, own_empty, records, held_unset: HashSet::default(), runtime_strings: true }
     }
 
@@ -283,7 +288,15 @@ impl AppDefinitions {
             super::validations::held_unset_columns(&app.models, &app.schema)
                 .into_iter()
                 .collect();
-        let records = app.models.iter().filter(|_| runtime_strings).map(|m| m.name.clone()).collect();
+        // A model that answers `nil?` itself is a null object: Rails' own
+        // `blank?` never asks it, so asking would make a record that is
+        // there blank.
+        let records = app
+            .models
+            .iter()
+            .filter(|m| runtime_strings && !m.methods().any(|method| method.name.as_str() == "nil?"))
+            .map(|m| m.name.clone())
+            .collect();
         Self { own_predicate, own_empty, records, held_unset, runtime_strings }
     }
 }
@@ -621,7 +634,8 @@ fn try_rewrite(
         // A record is asked, where the answer was folded to a constant. Its
         // type is no proof: `relation.find { … }` is typed as `find(id)`,
         // which raises where the block's answers nil, and of a parameter's
-        // callers one hands in a record and another what has no type.
+        // callers one hands in a record and another what has no type. A model
+        // with a `nil?` of its own is not among them: see `AppDefinitions`.
         let read = is_effect_free_reader(r);
         let grounding = match (grounding, r.ty.as_ref()) {
             (Grounding::NeverBlank { nilable: false }, Some(Ty::Class { id, .. })) if read && defs.records.contains(id) => {

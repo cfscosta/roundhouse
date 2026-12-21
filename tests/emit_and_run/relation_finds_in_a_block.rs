@@ -3,7 +3,8 @@
 //! `long_one.present?` was folded to true. And a parameter that one typed
 //! caller fills with nil, or with a record, is not that for the callers the
 //! analyzer cannot type: its `present?` was folded to false, or to true,
-//! for all of them. A null object, whose `nil?` says true, is present.
+//! for all of them. A null object, whose `nil?` says true, is present, as
+//! is a record of a model that answers `nil?` itself.
 //! The script runs unchanged in the generated blog on Rails 8.1
 //! (`bin/rails runner`).
 
@@ -85,4 +86,23 @@ fn a_typed_parameter_is_not_asked_for_nil_in_rust() {
     assert!(errors.is_empty(), "{errors:?}");
     let test = std::fs::read_to_string(emitted.join("src/tests/article.rs")).unwrap();
     assert!(test.contains("fn test_all_there") && !test.contains("article.is_none()"), "{test}");
+}
+
+/// A model that answers `nil?` itself stands in for "no record", and
+/// Rails' `blank?` never asks it: such a record is present.
+#[test]
+fn a_model_that_answers_nil_itself_is_present() {
+    const SCRIPT: &str = r##"raise "a null record" unless Article.missing.present? && !Article.missing.blank? && Article.missing.presence
+raise "a record" unless Article.create!(title: "First", body: "A body long enough.").present?
+puts "a null record is present"
+"##;
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  def self.missing = new(title: \"Missing\")\n  def nil? = title == \"Missing\"\n",
+        )
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("a null record is present"), "{}", run.stdout);
 }
