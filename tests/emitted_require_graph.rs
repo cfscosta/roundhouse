@@ -305,7 +305,7 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      ActiveJob::EnqueueError, ActiveJob::Continuable,
      ActionDispatch::Http::Parameters::ParseError,
      ActionView::Template, ActionView::Template::Error,
-     ActionView::OutputBuffer, ActionView::LookupContext]
+     ActionView::OutputBuffer, ActionView::LookupContext, ActionView::PartialIteration]
   end
 end
 "#),
