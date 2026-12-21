@@ -2709,17 +2709,7 @@ fn build_filter_preamble(
         }
         Some(f)
     };
-    // Rails' `forgery_protection_strategy` is a class attribute: the last `protect_from_forgery` up the chain sets
-    // it for the one callback, wherever that callback sits; the implicit default is `:exception`.
-    let forgery_strategy = chain
-        .iter()
-        .copied()
-        .chain(std::iter::once(controller))
-        .flat_map(|c| c.filters())
-        .filter_map(|f| f.forgery_strategy.as_ref())
-        .last()
-        .map(|s| s.as_str().to_string())
-        .unwrap_or_default();
+    let forgery_strategy = forgery_strategy(controller, &chain);
     let push_call = |f: &Filter, preamble: &mut Vec<PreambleStmt>| {
         let Some(f) = narrow(f) else { return };
         let f = &f;
@@ -2729,7 +2719,7 @@ fn build_filter_preamble(
             // answers 422 on a forged request — so the chain halts
             // after it.
             if f.target.as_str() == VERIFY_AUTHENTICITY_TOKEN {
-                let handler = match forgery_strategy.as_str() {
+                let handler = match forgery_strategy {
                     "null_session" => Some("verify_authenticity_token_or_null_session"),
                     "reset_session" => Some("verify_authenticity_token_or_reset_session"),
                     _ => None,
@@ -3289,11 +3279,12 @@ fn overlaid(controller: &Controller, all: &[Controller]) -> bool {
         .any(|c| c.actions().any(|a| a.name.as_str() == name))
 }
 
-fn ancestor_chain<'a>(controller: &Controller, all: &'a [Controller]) -> Vec<&'a Controller> {
+pub(crate) fn ancestor_chain<'a>(controller: &Controller, all: &'a [Controller]) -> Vec<&'a Controller> {
     let mut chain: Vec<&'a Controller> = Vec::new();
     let mut cur = controller.parent.as_ref();
     while let Some(pid) = cur {
-        if chain.len() >= 8 {
+        // As long as the whole list: it goes round.
+        if chain.len() >= all.len() {
             break;
         }
         let Some(p) = all.iter().find(|c| &c.name == pid) else { break };
@@ -3517,17 +3508,37 @@ fn answers_within(
     found
 }
 
+/// Rails' `forgery_protection_strategy` is a class attribute: the last
+/// `protect_from_forgery` up the chain sets it for the one callback, wherever
+/// that callback sits; the implicit default is `:exception`.
+pub(crate) fn forgery_strategy<'a>(controller: &'a Controller, ancestors: &[&'a Controller]) -> &'a str {
+    ancestors
+        .iter()
+        .copied()
+        .chain(std::iter::once(controller))
+        .flat_map(|c| c.filters())
+        .filter_map(|f| f.forgery_strategy.as_ref())
+        .last()
+        .map_or("exception", |s| s.as_str())
+}
+
 /// The body a receiverless call of `name` runs on this controller: its own
 /// method's, or its nearest ancestor's (`ancestors` is root first, as
 /// [`ancestor_chain`] gives them). One that calls `super` brings the next
-/// one with it.
+/// one with it. Above them all the runtime has a `verify_authenticity_token`,
+/// which answers 422 under most strategies: under the others it answers
+/// nothing, and a check for an answer finds none.
 fn visit_method(controller: &Controller, ancestors: &[&Controller], name: &Symbol, visit: &mut dyn FnMut(&Expr)) {
     for c in std::iter::once(controller).chain(ancestors.iter().rev().copied()) {
         let Some(m) = c.actions().find(|m| &m.name == name) else { continue };
         visit(&m.body);
         if !calls_super(&m.body) {
-            break;
+            return;
         }
+    }
+    if name.as_str() == VERIFY_AUTHENTICITY_TOKEN {
+        let head = ExprNode::Send { recv: None, method: Symbol::from("head"), args: vec![], block: None, parenthesized: true };
+        visit(&Expr::new(Span::synthetic(), head));
     }
 }
 

@@ -743,7 +743,7 @@ fn lower_controllers_for_spinel_slice(
         routed.entry(r.controller).or_default().insert(r.action);
     }
     let route_ids = crate::lower::routes::ruby_family_helper_id_segments(app);
-    crate::lower::lower_controllers_with_arel_views_assocs_and_routes(
+    let mut lcs = crate::lower::lower_controllers_with_arel_views_assocs_and_routes(
         controllers,
         model_extras,
         crate::lower::controller_to_library::LowerControllerOptions {
@@ -767,7 +767,9 @@ fn lower_controllers_for_spinel_slice(
                 lock.has("jbuilder") && !lock.gemfile_requires.get("jbuilder").is_some_and(|features| features.is_empty())
             }),
         },
-    )
+    );
+    crate::lower::forgery_strategy::state_forgery_strategies(&mut lcs, &app.controllers);
+    lcs
 }
 
 /// Render pre-lowered controller `LibraryClass`es to one

@@ -143,6 +143,7 @@ pub(crate) mod active_record_instance_methods;
 pub(crate) mod active_support_instance_methods;
 pub mod route_param_recall;
 pub mod expect_string_key;
+pub(crate) mod forgery_strategy;
 pub mod defined_ivar_memo;
 pub mod defined_const_fold;
 mod diverging_args;
