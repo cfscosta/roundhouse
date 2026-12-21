@@ -170,8 +170,9 @@ module ActiveRecord
     # `scope_for_association`, which ignores the current scope. The
     # compiler's association seeds are `Relation.new(Target)` too; the
     # `where_scope` seed (a class method reached through an association)
-    # drops what it copied, but the `where` seeds (an association chain
-    # such as `owner.items.where(…)`, a through reader, a preload batch)
+    # drops what it copied, and so does the preload batch of a belongs_to,
+    # but the `where` seeds (an association chain such as
+    # `owner.items.where(…)`, a through reader, the other preload batches)
     # cannot be told from a class-level `Target.where`, so under a
     # `scoping` of their target model they keep that scope.
     def initialize(model, scoped = true)
@@ -330,8 +331,9 @@ module ActiveRecord
     # An association's relation ignores the current scope, as Rails'
     # `scope_for_association` does: put back what a root built outside
     # any `scoping` holds (the bare relation, then the default scope).
-    # Only the compiler's association seed reaches it, `where_scope`
-    # straight on a `Relation.new`, so nothing else is lost.
+    # Only the compiler reaches it, straight on a `Relation.new` (the
+    # association seed `where_scope`, the preload batch of a belongs_to),
+    # so nothing else is lost.
     def drop_inherited_scope!
       return self unless @inherited_scope
       @inherited_scope = false
@@ -1637,7 +1639,7 @@ module ActiveRecord
       unload_records
       cols = []
       specs.each do |spec|
-        cols << (spec.is_a?(Symbol) ? "#{@table}.#{spec}" : spec.to_s)
+        cols << (spec.is_a?(Symbol) ? "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(spec.to_s)}" : spec.to_s)
       end
       @select_sql = cols.join(", ")
       self
@@ -1723,8 +1725,10 @@ module ActiveRecord
       out = copy_string_list(@joins)
       # Not every name the SQL qualifies by: only a hash condition (`"name".`) or `references(:name)` joins in Rails.
       # The model's own table qualifies its hash conditions; that names no association.
+      # `references(:assoc)` joins the association's unaliased table (so `ORDER BY columns.position` resolves);
+      # a hash condition `where(assoc: { ... })` keeps the `"assoc".` marker for the aliased join.
       named = @wheres.join(" ").gsub("#{quoted_table}.", "")
-      @references.each { |name| named = named + " \"" + name + "\"." }
+      @references.each { |name| named = named + " \"__ref_" + name + "\"." }
       copy_string_list(@model._eager_load_joins(@includes, named, @joins.join(" "))).each do |join|
         out << join unless out.include?(join)
       end
@@ -1950,6 +1954,12 @@ module ActiveRecord
     # `reload` — drop the loaded records; the next terminal re-queries and
     # reflects committed changes.
     def reload
+      unload_records
+      self
+    end
+
+    # Rails' `reset` — drop the loaded records without re-querying immediately.
+    def reset
       unload_records
       self
     end
@@ -4156,7 +4166,7 @@ module ActiveRecord
     end
 
     def bound_sql
-      select_sql_with("#{@table}.*")
+      select_sql_with("#{quoted_table}.*")
     end
 
     # This relation rendered as a CONDITION value — `where(id: other)`
@@ -4166,7 +4176,7 @@ module ActiveRecord
     # `<table>.*` is right at top level and wrong here, and sqlite says
     # so out loud: "sub-select returns 5 columns - expected 1".
     def to_subquery_sql
-      select_sql_with("#{@table}.#{@model.primary_key}")
+      select_sql_with("#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(@model.primary_key)}")
     end
 
     # Shared body. `default_cols` is the projection when the caller
@@ -4828,28 +4838,27 @@ module ActiveRecord
     # unbound and read as NULL: every lookup missed and every Ping
     # created a new direct room.
     def substitute_named_binds(sql, binds)
-      out = ""
-      i = 0
-      n = sql.length
-      while i < n
-        ch = sql[i, 1].to_s
-        prev = i > 0 ? sql[i - 1, 1].to_s : ""
-        nxt = sql[i + 1, 1].to_s
-        if ch == ":" && prev != ":" && nxt != ":" && named_bind_start?(nxt)
-          j = i + 1
-          j += 1 while j < n && named_bind_char?(sql[j, 1].to_s)
-          name = sql[i + 1, j - i - 1].to_s
-          key = name.to_sym
-          if binds.key?(key)
-            value = binds[key]
-            # An empty list is NULL, as Rails' `quote_bound_value` writes it (and the positional `bound_list`).
-            out = out + (value.is_a?(Array) ? (value.empty? ? "NULL" : escape_list(value)) : bound_text(value))
-            i = j
-            next
-          end
+      parts = sql.split(":", -1)
+      out = parts[0].to_s
+      index = 1
+      while index < parts.length
+        part = parts[index].to_s
+        stop = 0
+        # The second colon of a `::` has nothing between it and the first.
+        if (index == 1 || !parts[index - 1].to_s.empty?) && named_bind_start?(part[0, 1].to_s)
+          stop = 1
+          stop += 1 while stop < part.length && named_bind_char?(part[stop, 1].to_s)
         end
-        out = out + ch
-        i += 1
+        key = part[0, stop].to_s.to_sym
+        if stop > 0 && binds.key?(key)
+          value = binds[key]
+          # An empty list is NULL, as Rails' `quote_bound_value` writes it (and the positional `bound_list`).
+          out = out + (value.is_a?(Array) ? (value.empty? ? "NULL" : escape_list(value)) : bound_text(value))
+          out = out + part[stop, part.length - stop].to_s
+        else
+          out = out + ":" + part
+        end
+        index += 1
       end
       out
     end
