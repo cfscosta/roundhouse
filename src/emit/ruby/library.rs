@@ -15703,7 +15703,10 @@ enum PreloadKind {
     /// owner's key is read from the column (`r[:<fk>]`), not from its
     /// reader, as Rails' `Preloader` reads `_read_attribute(foreign_key)`
     /// past a method the model defines under the column's name.
-    BelongsTo { fk: String, target: String, table: String, key_list: &'static str },
+    /// `default_scoped`: the target has a `default_scope`, so its rows load
+    /// through the Relation that applies it and a hidden one reads as nil,
+    /// as the lazy reader and Rails' preloader answer.
+    BelongsTo { fk: String, target: String, table: String, key_list: &'static str, default_scoped: bool },
     /// (fk column on the target, target class, `direct_select`: the
     /// target's table and key helper when the batch can write its SELECT)
     HasMany { fk: String, owner_key: String, target: String, direct: Option<String> },
@@ -15751,8 +15754,8 @@ enum PreloadKind {
     PlainText { attr: String, owner: String },
 }
 
-/// Would `assoc`'s raw-SQL batch (belongs_to, `through:`) load rows of a
-/// model whose `default_scope` the runtime Relation applies
+/// Would `assoc`'s joined `through:` batch load rows of a model whose
+/// `default_scope` the runtime Relation applies
 /// (`lower::default_scope`): its target, or its `through:` model?
 fn touches_default_scoped(model: &crate::dialect::Model, assoc: &crate::dialect::Association, app: &App) -> bool {
     use crate::dialect::Association;
@@ -15760,19 +15763,15 @@ fn touches_default_scoped(model: &crate::dialect::Model, assoc: &crate::dialect:
         app.models.iter().any(|m| &m.name == id && crate::lower::default_scope::default_scope(m).is_some())
     };
     let (target, through) = match assoc {
-        Association::BelongsTo { target, .. } => (target, None),
         Association::HasMany { target, through, .. } | Association::HasOne { target, through, .. } => {
             (target, through.as_ref())
         }
         _ => return false,
     };
-    // A direct has_many / has_one batch writes its own SELECT only when
-    // `Relation.new(<target>)` would add no condition, and loads through
-    // that Relation, which applies the scope itself, when a default scope
-    // applies (`batch_load`).
-    let Some(thr) = through else {
-        return matches!(assoc, Association::BelongsTo { .. }) && scoped(target);
-    };
+    // A direct batch loads through `Relation.new(<target>)`, which applies
+    // the scope itself, when a default scope applies: `batch_load` for
+    // has_many / has_one, `default_scoped` for belongs_to.
+    let Some(thr) = through else { return false };
     scoped(target) || {
         model.associations().any(|a| {
             a.name() == thr
@@ -15791,12 +15790,6 @@ fn direct_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialect::As
     if crate::lower::assoc_primary_key::unsupported_reason(model, &app.models, assoc).is_some() {
         return None;
     }
-    // A belongs_to batch is raw SQL; one that loads a default-scoped
-    // model keeps its lazy reader, whose Relation applies the scope,
-    // rather than load the rows it hides.
-    if touches_default_scoped(model, assoc, app) {
-        return None;
-    }
     let model_exists = |id: &ClassId| app.models.iter().any(|m| &m.name == id);
     match assoc {
         // A scoped one keeps its lazy reader, which finds through the
@@ -15806,6 +15799,13 @@ fn direct_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialect::As
         // may be an app model all the same.
         Association::BelongsTo { target, foreign_key, scope: None, polymorphic: false, .. } => {
             let target_model = app.models.iter().find(|m| &m.name == target)?;
+            // The batch loads and seats by `id`. One that finds by another
+            // column (`primary_key: :code`, or a target whose own key is not
+            // `id`) keeps its lazy reader.
+            let key = crate::lower::scope_chain::association_primary_key(&app.models, target, assoc.declared_primary_key());
+            if key.as_str() != "id" {
+                return None;
+            }
             // A uuid / string key is a quoted literal in `IN (...)`;
             // the integer helper would `to_i` it to its leading
             // digits and find nothing (cf. #310 for `Relation#ids`).
@@ -15815,6 +15815,7 @@ fn direct_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialect::As
                 target: target.0.as_str().to_string(),
                 table: table_literal(app, target),
                 key_list: if string_key { "escape_string_list" } else { "escape_int_list" },
+                default_scoped: crate::lower::default_scope::default_scope(target_model).is_some(),
             })
         }
         // This loader only applies the foreign-key predicate. A scope
@@ -16197,7 +16198,15 @@ fn preload_methods_source(model: &crate::dialect::Model, app: &App) -> String {
             // preloader skips a loaded association); the batch loads the
             // rest and answers both for the next level, in one Array typed
             // from `by_id.values` (Spinel can't add a separately built one).
-            PreloadKind::BelongsTo { fk, target, table, key_list } => {
+            PreloadKind::BelongsTo { fk, target, table, key_list, default_scoped } => {
+                let load = if *default_scoped {
+                    // Not what a `scoping { … }` around it narrows to: Rails' preloader reads no current scope.
+                    format!("ActiveRecord::Relation.new({target}).drop_inherited_scope!.where({{id: ids}}).to_a")
+                } else {
+                    format!(
+                        "{target}._hydrate_all(\"SELECT \" + {target}._columns_sql + \" FROM {table} WHERE {table}.id IN (\" + Db.{key_list}(ids) + \")\")"
+                    )
+                };
                 let _ = write!(
                     src,
                     r#"
@@ -16212,7 +16221,7 @@ def self._preload_batch_{name}(records)
   ids.uniq!
   by_id = {{}}
   if ids.length > 0
-    {target}._hydrate_all("SELECT " + {target}._columns_sql + " FROM {table} WHERE {table}.id IN (" + Db.{key_list}(ids) + ")").each do |rec|
+    {load}.each do |rec|
       by_id[rec.id] = rec
     end
   end
@@ -16668,6 +16677,8 @@ end
             // The target's own table, bare: the batch's `table` is spelled
             // for the string literal its SELECT is written in
             // (`table_literal`), and this JOIN is written through `{:?}`.
+            // A default-scoped target's ON clause would need its scope.
+            PreloadKind::BelongsTo { default_scoped: true, .. } => continue,
             PreloadKind::BelongsTo { fk, target, .. } => {
                 let Some(t) = app.models.iter().find(|m| m.name.0.as_str() == target) else { continue };
                 (t.table.0.as_str().to_string(), format!("{{t}}.id = {own}.{fk}"))

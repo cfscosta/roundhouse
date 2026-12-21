@@ -170,8 +170,9 @@ module ActiveRecord
     # `scope_for_association`, which ignores the current scope. The
     # compiler's association seeds are `Relation.new(Target)` too; the
     # `where_scope` seed (a class method reached through an association)
-    # drops what it copied, but the `where` seeds (an association chain
-    # such as `owner.items.where(…)`, a through reader, a preload batch)
+    # drops what it copied, and so does the preload batch of a belongs_to,
+    # but the `where` seeds (an association chain such as
+    # `owner.items.where(…)`, a through reader, the other preload batches)
     # cannot be told from a class-level `Target.where`, so under a
     # `scoping` of their target model they keep that scope.
     def initialize(model, scoped = true)
@@ -330,8 +331,9 @@ module ActiveRecord
     # An association's relation ignores the current scope, as Rails'
     # `scope_for_association` does: put back what a root built outside
     # any `scoping` holds (the bare relation, then the default scope).
-    # Only the compiler's association seed reaches it, `where_scope`
-    # straight on a `Relation.new`, so nothing else is lost.
+    # Only the compiler reaches it, straight on a `Relation.new` (the
+    # association seed `where_scope`, the preload batch of a belongs_to),
+    # so nothing else is lost.
     def drop_inherited_scope!
       return self unless @inherited_scope
       @inherited_scope = false
