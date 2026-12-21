@@ -1422,6 +1422,9 @@ pub struct AssocRegistry {
     /// has_many only — a `:through` receiver would need the join seed,
     /// left untouched until an app exercises it.
     has_many_fk: HashMap<(ClassId, Symbol), (ClassId, Symbol)>,
+    /// The has_many associations whose `delete_all` deletes the rows: `dependent: :destroy` or `:delete_all`. Rails
+    /// nullifies the foreign key of every other one's rows (`delete_or_nullify_all_records`).
+    has_many_deleting: HashSet<(ClassId, Symbol)>,
     /// has_many name -> (target model, foreign-key column) when the name
     /// is UNIQUE across all models (`merged_stories` → Story), `None`
     /// when ambiguous (`comments` lives on both Story and User). Lets
@@ -1890,6 +1893,7 @@ impl AssocRegistry {
             assoc_table,
             aliased_join_tails,
             has_many_fk,
+            has_many_deleting,
             has_many_by_name: _,
             unseedable_names: _,
             tables: _,
@@ -1915,6 +1919,7 @@ impl AssocRegistry {
         assoc_table.remove(&key);
         aliased_join_tails.remove(&key);
         has_many_fk.remove(&key);
+        has_many_deleting.remove(&key);
         has_many_unseedable.remove(&key);
         has_many_build_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
@@ -2366,6 +2371,7 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     as_interface,
                     scope,
                     extension,
+                    dependent,
                     ..
                 } => {
                     if !extension.is_empty() {
@@ -2419,6 +2425,9 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         (m.name.clone(), name.clone()),
                         (target.clone(), foreign_key.clone()),
                     );
+                    if matches!(dependent, crate::dialect::Dependent::Destroy | crate::dialect::Dependent::DeleteAll) {
+                        reg.has_many_deleting.insert((m.name.clone(), name.clone()));
+                    }
                     reg.assoc_table
                         .insert((m.name.clone(), name.clone()), Symbol::from(t.as_str()));
                     reg.assoc_target
@@ -6041,6 +6050,22 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             ExprNode::SelfRef => ctx.instance_self.clone(),
                             _ => assoc_read_target(ir, aname, ctx.assocs).and_then(|(owner, _, _)| owner),
                         };
+                        // Not the rows deleted for every has_many: Rails' `collection.delete_all` nullifies the foreign key unless the
+                        // association is `dependent: :destroy` or `:delete_all`.
+                        if method.as_str() == "delete_all"
+                            && args.is_empty()
+                            && block.is_none()
+                            && owner_model.as_ref().is_some_and(|m| !ctx.assocs.has_many_deleting.contains(&(m.clone(), aname.clone())))
+                        {
+                            method = Symbol::from("update_all");
+                            args = vec![syn(span, ExprNode::Hash {
+                                entries: vec![(
+                                    syn(span, ExprNode::Lit { value: Literal::Sym { value: fk.clone() } }),
+                                    syn(span, ExprNode::Lit { value: Literal::Nil }),
+                                )],
+                                kwargs: false,
+                            })];
+                        }
                         let type_entry = ctx.assocs.has_many_poly(owner_model.as_ref(), aname).map(|(col, owner_class)| {
                             (
                                 syn(span, ExprNode::Lit { value: Literal::Sym { value: col.clone() } }),
