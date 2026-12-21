@@ -144,3 +144,19 @@ puts "file_and_data_carried passed"
     run.assert_passes();
     assert!(run.stdout.contains("file_and_data_carried passed"), "{}", run.stdout);
 }
+
+#[test]
+fn base_controller_rendering_view_does_not_cycle_with_subclass_reference_in_view() {
+    let run = emit_and_run::real_blog()
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\n  def render_shared\n    render \"shared/banner\"\n  end\nend\n",
+        )
+        .write(
+            "app/views/shared/banner.html.erb",
+            "<%= ArticlesController.name %>\n",
+        )
+        .run_ruby("puts 'booted_cleanly'\n");
+    run.assert_passes();
+    assert!(run.stdout.contains("booted_cleanly"), "{}", run.stdout);
+}

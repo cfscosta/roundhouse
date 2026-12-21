@@ -37,6 +37,11 @@ thread_local! {
     /// Spinel tree, which keeps those constants on the class and drops
     /// the statements.
     static BODY_STATEMENTS: Cell<bool> = const { Cell::new(false) };
+    /// True while emitting a Spinel application tree (`BuildTarget::Spinel` or
+    /// direct `emit_spinel`). Off for CRuby/JRuby trees (where `BODY_STATEMENTS`
+    /// is set) and off for standalone expression round-trip emission
+    /// (`roundhouse-ast --round-trip`).
+    static SPINEL_APP_EMIT: Cell<bool> = const { Cell::new(false) };
     /// Direct, locked unknown-gem namespaces admitted by the Ruby project
     /// emitter. Other targets retain their constant refusal.
     static EXTERNAL_GEM_NAMESPACES: RefCell<std::collections::BTreeSet<String>> = const {
@@ -65,6 +70,7 @@ pub(super) struct Settings {
     core_class_reopen: bool,
     futamura_box: bool,
     body_statements: bool,
+    spinel_app_emit: bool,
     external_gem_namespaces: std::collections::BTreeSet<String>,
     external_includes: std::collections::BTreeMap<String, Vec<String>>,
     emitted_file: Option<std::path::PathBuf>,
@@ -76,6 +82,7 @@ impl Settings {
             core_class_reopen: IN_CORE_CLASS_REOPEN.with(Cell::get),
             futamura_box: FUTAMURA_BOX.with(Cell::get),
             body_statements: BODY_STATEMENTS.with(Cell::get),
+            spinel_app_emit: SPINEL_APP_EMIT.with(Cell::get),
             external_gem_namespaces: EXTERNAL_GEM_NAMESPACES.with(|c| c.borrow().clone()),
             external_includes: EXTERNAL_INCLUDES.with(|c| c.borrow().clone()),
             emitted_file: EMITTED_FILE.with(|c| c.borrow().clone()),
@@ -88,6 +95,7 @@ impl Settings {
         IN_CORE_CLASS_REOPEN.with(|c| c.set(self.core_class_reopen));
         FUTAMURA_BOX.with(|c| c.set(self.futamura_box));
         BODY_STATEMENTS.with(|c| c.set(self.body_statements));
+        SPINEL_APP_EMIT.with(|c| c.set(self.spinel_app_emit));
         EXTERNAL_GEM_NAMESPACES.with(|c| *c.borrow_mut() = self.external_gem_namespaces.clone());
         EXTERNAL_ROOT_INDEX.with(|c| *c.borrow_mut() = crate::gems::ExternalRootIndex::new(&self.external_gem_namespaces));
         EXTERNAL_INCLUDES.with(|c| *c.borrow_mut() = self.external_includes.clone());
@@ -163,6 +171,23 @@ pub(crate) fn with_body_statements<R>(f: impl FnOnce() -> R) -> R {
 
 pub(crate) fn carries_body_statements() -> bool {
     BODY_STATEMENTS.with(Cell::get)
+}
+
+/// Run `f` with `SPINEL_APP_EMIT` set to `yes`, restoring the previous value.
+pub(crate) fn with_spinel_app_emit<R>(yes: bool, f: impl FnOnce() -> R) -> R {
+    // Not a set after `f()`: a panic the test harness catches would leave the flag on for the thread's next emit.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPINEL_APP_EMIT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SPINEL_APP_EMIT.with(|c| c.replace(yes)));
+    f()
+}
+
+fn spinel_app_emit_enabled() -> bool {
+    SPINEL_APP_EMIT.with(Cell::get) && !BODY_STATEMENTS.with(Cell::get)
 }
 
 pub(super) fn with_external_gem_namespaces<R>(
@@ -401,6 +426,16 @@ fn emit_node(n: &ExprNode) -> String {
                 let base = format!("{}.[]({})", emit_postfix_recv(r), args_s.join(", "));
                 return emit_do_block(&base, b);
             }
+            // A block (`RSA.new(pem) { passphrase }`) cannot follow the parenthesized `PKey.read` rewrite.
+            if let (Some(r), Some(b)) = (recv.as_ref(), block.as_ref())
+                && method.as_str() == "new"
+                && matches!(&*r.node, ExprNode::Const { path }
+                    if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["OpenSSL", "PKey", "RSA"]))
+            {
+                let args_s: Vec<String> = args.iter().map(emit_arg).collect();
+                let base = format!("{}.new({})", emit_postfix_recv(r), args_s.join(", "));
+                return emit_do_block(&base, b);
+            }
             let base = emit_send_base(recv.as_ref(), method, args, *parenthesized || (brace && !args.is_empty()));
             match block {
                 None => base,
@@ -513,7 +548,11 @@ fn emit_node(n: &ExprNode) -> String {
             let rhs = emit_expr(value);
             // `x = (y if c)`: bare, `x = y if c` assigns only when `c`
             // holds, where the `if` without an else gives nil.
-            let rhs = if is_multi_seq(value) || assigns_as_modifier_if(value) || is_word_bool_op(value) {
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
                 format!("({rhs})")
             } else {
                 rhs
@@ -527,7 +566,15 @@ fn emit_node(n: &ExprNode) -> String {
             // `x ||= (y if c)`, every form below: bare, the modifier
             // guards the assignment.
             let rhs = emit_expr(value);
-            let rhs = if assigns_as_modifier_if(value) || is_word_bool_op(value) { format!("({rhs})") } else { rhs };
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
             // `ENV[k] ||= v`: spinel models ENV only as a call receiver,
             // and an op-assign target reads it as a value. Expand to the
             // read-then-write Ruby defines it as.
@@ -593,13 +640,19 @@ fn emit_node(n: &ExprNode) -> String {
                 format!("return {}", paren_multiline(emit_expr(value)))
             }
         }
-        ExprNode::Super { args } => match args {
-            None => "super".to_string(),
-            Some(args) => {
-                let args_s: Vec<String> = args.iter().map(emit_keyword_forward_arg).collect();
-                format!("super({})", args_s.join(", "))
+        ExprNode::Super { args, block } => {
+            let base = match args {
+                None => "super".to_string(),
+                Some(args) => {
+                    let args_s: Vec<String> = args.iter().map(emit_keyword_forward_arg).collect();
+                    format!("super({})", args_s.join(", "))
+                }
+            };
+            match block {
+                None => base,
+                Some(b) => emit_do_block(&base, b),
             }
-        },
+        }
         ExprNode::Next { value } => match value {
             None => "next".to_string(),
             Some(v) => format!("next {}", paren_multiline(emit_expr(v))),
@@ -636,7 +689,18 @@ fn emit_node(n: &ExprNode) -> String {
         ExprNode::MultiAssign { targets, value } => {
             let lhs: Vec<String> = targets.iter().map(emit_lvalue).collect();
             let rhs = emit_expr(value);
-            let rhs = if is_word_bool_op(value) { format!("({rhs})") } else { rhs };
+            // Group multi-statement Seq / Let / modifier-if / word-bool RHS
+            // identically to Assign: bare newlines otherwise assign the first
+            // statement to the targets and discard the rest (e.g. `a, b = Current.set(...) { ... }`).
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
             if lhs.len() == 1 {
                 format!("{}, = {rhs}", lhs[0])
             } else {
@@ -957,6 +1021,9 @@ fn emit_bool_op_operand(
             return format!("({s})");
         }
         ExprNode::Seq { exprs } if exprs.len() > 1 => {
+            return format!("({s})");
+        }
+        ExprNode::Let { .. } => {
             return format!("({s})");
         }
         // `..`/`...` bind looser than `&&`/`||`: `r || a..b` is
@@ -1291,6 +1358,7 @@ fn recv_needs_parens(r: &Expr) -> bool {
     }
     match &*r.node {
         ExprNode::Seq { exprs } if exprs.len() > 1 => true,
+        ExprNode::Let { .. } => true,
         ExprNode::BoolOp { .. } | ExprNode::Range { .. } | ExprNode::RescueModifier { .. } => true,
         // `raise E.new(m).f` raises `E.new(m).f`: the call would bind inside the raise's argument.
         ExprNode::Raise { .. } | ExprNode::Return { .. } => true,
@@ -1484,6 +1552,42 @@ pub(super) fn emit_send_base(
                     && path.iter().rev().skip(1).all(|s| s.as_str().is_empty()))
             {
                 return format!("{}.now.utc", emit_expr(r));
+            }
+        }
+    }
+    // `OpenSSL::PKey::RSA.new(pem_or_der)` (or `RSA.new(pem, "")` with empty
+    // passphrase): Spinel's `packages/openssl` parses PEM/DER keys via
+    // `OpenSSL::PKey.read(pem_or_der)` (its `RSA#initialize` takes raw
+    // modulus/exponent bytes). Only rewrite during Spinel application emission:
+    // CRuby/JRuby handle `RSA.new(pem[, ""])` natively (preserving RSAError for
+    // non-RSA keys and non-prompting empty passphrases on encrypted PEMs), and
+    // expression round-trip (`roundhouse-ast --round-trip`) must preserve IR.
+    // Also restrict to String-typed / String-literal arg 0 so integer bit-length
+    // generation (`RSA.new(2048)` or `RSA.new(ENV.fetch("RSA_BITS", 2048))`)
+    // stays untouched, and verify the decoded key is actually an RSA key.
+    let rsa_pem_arg = spinel_app_emit_enabled()
+        && (args.len() == 1
+            || (args.len() == 2
+                && matches!(&*args[1].node, ExprNode::Lit { value: Literal::Str { value } } if value.is_empty())))
+        && (matches!(args[0].ty, Some(Ty::Str))
+            || matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } }));
+    if m == "new" && rsa_pem_arg {
+        if let Some(r) = recv {
+            if let ExprNode::Const { path } = &*r.node
+                && {
+                    let mut segs = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty());
+                    segs.next() == Some("OpenSSL")
+                        && segs.next() == Some("PKey")
+                        && segs.next() == Some("RSA")
+                        && segs.next().is_none()
+                }
+            {
+                // A rooted receiver (`::OpenSSL`) stays rooted: an app module's own `OpenSSL` would take a bare one.
+                let o = if path.first().is_some_and(|s| s.as_str().is_empty()) { "::OpenSSL" } else { "OpenSSL" };
+                return format!(
+                    "({o}::PKey.read({}).tap {{ |_rh_k| raise(defined?({o}::PKey::RSAError) ? {o}::PKey::RSAError : {o}::PKey::PKeyError, \"Neither PUB key nor PRIV key: not an RSA key\") unless _rh_k.is_a?({o}::PKey::RSA) }})",
+                    args_s[0]
+                );
             }
         }
     }
@@ -1827,7 +1931,7 @@ fn with_block_locals(ps: Vec<String>, block_locals: &[Symbol]) -> String {
 /// body; `do … end` spans multiple lines when the body has newlines.
 pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
     use crate::expr::BlockStyle;
-    let ExprNode::Lambda { params, rest_param, extra_params, block_locals, body, block_style, .. } = &*block.node else {
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, block_style, .. } = &*block.node else {
         // A non-Lambda block expression is a Proc FORWARD (`&block` —
         // ingest lowers the block-pass arg to a bare Var in the block
         // slot). Rendering it as a literal `{ block }` block made the
@@ -1851,7 +1955,10 @@ pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
     // The splat has to survive to the emitted source: the body reads
     // `args`, and an emitted module answers a bare name from its own
     // functions when no local binds it.
-    let ps = lambda_params(params, extra_params, rest_param.as_ref());
+    let mut ps = lambda_params(params, extra_params, rest_param.as_ref());
+    if let Some(b) = block_param {
+        ps.push(format!("&{b}"));
+    }
     let params_str = if ps.is_empty() && block_locals.is_empty() {
         String::new()
     } else {
