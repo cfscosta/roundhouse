@@ -47,6 +47,7 @@ end
 const ITEMS_CONTROLLER: &str = r#"class ItemsController < ApplicationController
   def index
     @tabs = [[:items, "Items", "/items"], [:tags, "Tags", "/tags"]]
+    @picks = ["a", "b"]
     @people_present = PeoplePair::Pair.new(requester: "alice@example.com", approver: nil)
     @people_empty = PeoplePair::Pair.new(requester: nil, approver: nil)
     @tag = Tag.new(name: "alpha")
@@ -104,14 +105,23 @@ const INDEX_VIEW: &str = r#"<section class="page">
     <% @tabs.each do |key, label, path| %>
       <%= link_to tag.span(label, class: "control-label"), path, class: "tab", data: { key: key } %>
     <% end %>
+    <%= link_to(tag.span { concat("Hello") }, "/items", class: "concat-link") %>
+    <%= link_to(tag.div(class: "nested-concat") { concat(tag.span { concat("A") }); concat("B") }, "/items", class: "nested-link") %>
+    <% mut_path = "/old" %>
+    <%= link_to((mut_path = "/new"; "Mutated"), mut_path, class: "mut-link") %>
   </nav>
 
   <%= form_with url: tags_path, method: :post, scope: :tag do |f| %>
     <%= f.label :name, "Tag name", for: "new_tag_name" %>
     <%= f.text_field :name, id: "new_tag_name" %>
     <%= render "items/team_select", form: f, id: "new_tag_team" %>
+    <%= f.select :name, ["a", "b"], { selected: @picks.shift }, id: "once_select" %>
+    <%= f.select :team_id, [["One", 1], ["Two", 2]], { selected: nil }, multiple: true, id: "nil_multi" %>
+    <%= f.select :team_id, [["One", 1], ["Two", 2]], { selected: [1, 2] }, multiple: true, id: "int_multi" %>
+    <%= f.select :team_id, [["One", 1], ["Two", 2]], { selected: [2] }, id: "arr_single" %>
     <%= f.submit "Create" %>
   <% end %>
+  <span class="picks-left"><%= @picks.join(",") %></span>
 
   <%= render "items/tag_badge", tag: @tag %>
   <%= render "items/entry", people: @people_present %>
@@ -202,5 +212,80 @@ puts html
     assert!(
         html.contains(r#"<p class="people-none">None</p>"#),
         "expected falsy custom any? branch, got:\n{html}"
+    );
+
+    // 5. Capture concat normalization in expression-position tag blocks (flat + nested).
+    assert!(
+        html.contains(r#"class="concat-link" href="/items"><span>Hello</span></a>"#)
+            || html.contains(r#"href="/items" class="concat-link"><span>Hello</span></a>"#),
+        "expected concat inside tag.span capture, got:\n{html}"
+    );
+    assert!(
+        html.contains(r#"<div class="nested-concat"><span>A</span>B</div>"#),
+        "expected nested concat captures without _cap shadowing, got:\n{html}"
+    );
+
+    // 6. Label-first evaluation order when label mutates a local URL variable.
+    assert!(
+        html.contains(r#"class="mut-link" href="/new">Mutated</a>"#)
+            || html.contains(r#"href="/new" class="mut-link">Mutated</a>"#),
+        "expected label-first evaluation to pick updated /new URL, got:\n{html}"
+    );
+
+    // 7. `selected:` evaluated once, `selected: nil` on multiple, and array normalization.
+    assert!(
+        html.contains(r#"<span class="picks-left">b</span>"#),
+        "expected selected: @picks.shift to run once leaving 'b', got:\n{html}"
+    );
+    assert!(
+        html.contains(r#"id="once_select"><option selected="selected" value="a">a</option><option value="b">b</option></select>"#),
+        "expected only 'a' selected when picks.shift runs once, got:\n{html}"
+    );
+    assert!(
+        html.contains(r#"multiple="multiple" id="nil_multi"><option value="1">One</option><option value="2">Two</option></select>"#),
+        "expected nil selected on multiple select to select nothing without raising, got:\n{html}"
+    );
+    assert!(
+        html.contains(r#"multiple="multiple" id="int_multi"><option selected="selected" value="1">One</option><option selected="selected" value="2">Two</option></select>"#),
+        "expected integer array selected: [1, 2] to select both options, got:\n{html}"
+    );
+    assert!(
+        html.contains(r#"id="arr_single"><option value="1">One</option><option selected="selected" value="2">Two</option></select>"#),
+        "expected array selected: [2] on single select to select option 2, got:\n{html}"
+    );
+}
+
+#[test]
+fn nested_tag_builder_in_view_stays_unescaped_without_form_with_entry() {
+    // Non-Ruby targets (e.g. TypeScript) construct `ViewLowerCtx::new` with
+    // `form_with_entry = false`. Nested `tag.label(tag.span("Search"))` must
+    // still avoid escaping the inner tag element.
+    let dir = std::env::temp_dir().join(format!(
+        "roundhouse-nested-tag-ts-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("app/views/items")).unwrap();
+    std::fs::write(
+        dir.join("app/views/items/show.html.erb"),
+        r#"<%= link_to tag.label(tag.span("Search")), "/items" %>"#,
+    )
+    .unwrap();
+    let app = roundhouse::ingest::ingest_app(&dir).expect("ingest");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let vctx = roundhouse::lower::ViewLowerCtx::new(&app);
+    let view_lcs = roundhouse::lower::preliminary_view_classes(&app.views, &vctx);
+    let debug = format!("{:#?}", view_lcs);
+    // Only the innermost literal string "Search" should be passed to html_escape —
+    // neither `<label>` nor `<span>` should be wrapped in html_escape or `.html_safe`.
+    assert_eq!(
+        debug.matches("\"html_escape\"").count(),
+        1,
+        "only the inner text literal should be html_escaped when form_with_entry=false:\n{debug}"
+    );
+    assert!(
+        !debug.contains("\"html_safe\""),
+        "no synthetic .html_safe should remain when form_with_entry=false:\n{debug}"
     );
 }

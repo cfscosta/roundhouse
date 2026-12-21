@@ -405,9 +405,7 @@ fn emit_form_inline(
     //    to `<label>...`/`<input>...` HTML.
     // A builder of another class (`builder: MoneyFormBuilder`) whose own methods the body calls: Rails' object, at
     // request time, for those calls (`form.money_field :title`), as the lowering expands only the stock fields.
-    if let Some(builder) = custom_builder(args)
-        && has_custom_builder
-    {
+    let build_builder_assign = |builder_const: Expr| {
         // Rails' object name is the model's `param_key`, a String.
         let object_name = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: comps.model_name.clone() } });
         let template = send(Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("Base")] })), "new", Vec::new(), None, false);
@@ -442,13 +440,20 @@ fn emit_form_inline(
             }
         }
         let options = Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: false });
-        out.push(Expr::new(
+        Expr::new(
             Span::synthetic(),
             ExprNode::Assign {
                 target: LValue::Var { id: VarId(0), name: Symbol::from(form_param_str) },
-                value: send(Some(builder), "new", vec![object_name, record, template, options], None, true),
+                value: send(Some(builder_const), "new", vec![object_name, record, template, options], None, true),
             },
-        ));
+        )
+    };
+    let mut builder_bound = false;
+    if let Some(builder) = custom_builder(args)
+        && has_custom_builder
+    {
+        out.push(build_builder_assign(builder));
+        builder_bound = true;
     }
     let mut inner_ctx = ctx.with_locals([form_param_str.to_string()]);
     inner_ctx.form_records.push(FormBuilderBinding {
@@ -463,11 +468,47 @@ fn emit_form_inline(
         overridden,
         child_counters: Default::default(),
     });
-    // `f.object` is the one FormBuilder method used in EXPRESSION
-    // position (`errors_for f.object`) — substitute the record local
-    // before the walk so downstream classifiers see a plain Var.
-    let body = rewrite_form_object_reads(body, form_param_str, &record_var);
-    out.extend(super::walk_counting(&body, &inner_ctx));
+    let keeps_index = inner_ctx.form_records.last().is_some_and(|b| b.overridden.contains("index"));
+    // `f.object` and `f.object_name` are FormBuilder readers used in EXPRESSION
+    // position (`errors_for f.object`, `param = f.object_name`) — substitute
+    // them before the walk so downstream classifiers see plain values.
+    let body = rewrite_form_object_reads(body, form_param_str, &record_var, &comps.model_name);
+    let body = if keeps_index {
+        body
+    } else {
+        let (bind, index) = bind_builder_index(form_param_str, body.span.start, &comps.opts_entries, &["index", "child_index"]);
+        out.extend(bind);
+        rewrite_form_index_reads(&body, form_param_str, &index)
+    };
+    let body_stmts = super::walk_counting(&body, &inner_ctx);
+    // If the block body still references the builder variable after inlining
+    // (e.g. passing `form` to a helper `inbox_shape_fields(form)` or calling a
+    // builder method that wasn't macro-inlined), bind a runtime FormBuilder so
+    // the local resolves instead of raising NameError. Require at least one
+    // accumulator write in `body_stmts` so a bare Ruby-expression brace block
+    // like `form_with(url: "/b") { |f| f.text_field(:q) }` (whose return value
+    // `walk_counting` does not capture) fails loudly rather than silently
+    // rendering an empty `<form>`.
+    if !builder_bound
+        && !form_param_str.is_empty()
+        && body_stmts.iter().any(|s| expr_writes_accumulator(s, &inner_ctx.accumulator))
+        && body_stmts.iter().any(|s| expr_references_form_param(s, form_param_str))
+    {
+        let fallback_builder = custom_builder(args).unwrap_or_else(|| {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Const {
+                    path: vec![
+                        Symbol::from("ActionView"),
+                        Symbol::from("Helpers"),
+                        Symbol::from("FormBuilder"),
+                    ],
+                },
+            )
+        });
+        out.push(build_builder_assign(fallback_builder));
+    }
+    out.extend(body_stmts);
 
     // 5. Close `</form>`.
     out.push(accumulator_append_call(
@@ -2024,6 +2065,7 @@ fn calls_unexpanded(body: &Expr, form_param: &str, overridden: &crate::det::Hash
         if let ExprNode::Send { recv, method, args, .. } = &*e.node
             && (recv.as_ref().is_some_and(|r| is_form(r))
                 && method.as_str() != "object"
+                && (method.as_str() != "index" || overridden.contains("index"))
                 && (crate::lower::classify_form_builder_method(method.as_str()).is_none() || overridden.contains(method.as_str()))
                 || args.iter().any(hands))
         {
@@ -2064,32 +2106,141 @@ fn find_kwarg_local_name(args: &[Expr]) -> Option<String> {
 }
 
 
-/// Replace `<form_param>.object` reads with the record local
-/// (`f.object` → `f_record`). Runs over the form block body before the
-/// walk; every other `f.<method>` stays for the macro-inline dispatch.
-pub(super) fn rewrite_form_object_reads(body: &Expr, form_param: &str, record_var: &Symbol) -> Expr {
-    fn walk(e: &Expr, form_param: &str, record_var: &Symbol) -> Expr {
-        if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node {
-            if method.as_str() == "object" && args.is_empty() {
-                // The builder reference is a Var inside a form_with
-                // lambda (a real block param) but a bare zero-arg Send
-                // in a bound PARTIAL (the form local dropped out of
-                // the partial's params, so nothing declares it).
-                if form_param_ref_name(r).is_some_and(|n| n == form_param) {
-                    return Expr::new(
-                        e.span,
-                        ExprNode::Var { id: crate::ident::VarId(0), name: record_var.clone() },
-                    );
-                }
+/// True when `expr` writes to the ERB accumulator (`<acc> << ...`), distinguishing
+/// template blocks from bare single-expression Ruby blocks.
+fn expr_writes_accumulator(expr: &Expr, acc: &str) -> bool {
+    if let ExprNode::Send { recv: Some(r), method, .. } = &*expr.node
+        && method.as_str() == "<<"
+        && matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == acc)
+    {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| {
+        if !found && expr_writes_accumulator(c, acc) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// True when `expr` still reads `form_param` as a `Var` or bare 0-arg `Send`
+/// (not shadowed by a nested lambda parameter of the same name).
+fn expr_references_form_param(expr: &Expr, form_param: &str) -> bool {
+    if form_param_ref_name(expr) == Some(form_param) {
+        return true;
+    }
+    if let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*expr.node {
+        let shadows = params.iter().any(|p| p.as_str() == form_param)
+            || rest_param.as_ref().is_some_and(|p| p.as_str() == form_param)
+            || extra_params.iter().any(|p| p.name.as_str() == form_param)
+            || block_param.as_ref().is_some_and(|p| p.as_str() == form_param)
+            || block_locals.iter().any(|p| p.as_str() == form_param);
+        if shadows {
+            return false;
+        }
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| {
+        if !found && expr_references_form_param(c, form_param) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Replace `<form_param>.object` reads with the record local (`f.object` →
+/// `f_record`) and `<form_param>.object_name` reads with the model name
+/// literal (`f.object_name` → `"connector"`). Runs over the form block body
+/// before the walk; every other `f.<method>` stays for macro-inline dispatch.
+pub(super) fn rewrite_form_object_reads(
+    body: &Expr,
+    form_param: &str,
+    record_var: &Symbol,
+    model_name: &str,
+) -> Expr {
+    fn walk(e: &Expr, form_param: &str, record_var: &Symbol, model_name: &str) -> Expr {
+        if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node
+            && args.is_empty()
+            && form_param_ref_name(r).is_some_and(|n| n == form_param)
+        {
+            if method.as_str() == "object" {
+                return Expr::new(
+                    e.span,
+                    ExprNode::Var { id: crate::ident::VarId(0), name: record_var.clone() },
+                );
+            }
+            if method.as_str() == "object_name" && !model_name.is_empty() {
+                return Expr::new(
+                    e.span,
+                    ExprNode::Lit { value: Literal::Str { value: model_name.to_string() } },
+                );
             }
         }
         let mut out = e.clone();
         out.node.for_each_child_mut(&mut |c| {
-            *c = walk(c, form_param, record_var);
+            *c = walk(c, form_param, record_var, model_name);
         });
         out
     }
-    walk(body, form_param, record_var)
+    walk(body, form_param, record_var, model_name)
+}
+
+/// Replace `<form_param>.index` reads with what Rails' builder holds as its `index`: a nested collection child's
+/// index, an `index:`/`child_index:` option, or nil.
+pub(super) fn rewrite_form_index_reads(body: &Expr, form_param: &str, index: &Expr) -> Expr {
+    fn walk(e: &Expr, form_param: &str, index: &Expr) -> Expr {
+        if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node
+            && method.as_str() == "index"
+            && args.is_empty()
+            && form_param_ref_name(r).is_some_and(|n| n == form_param)
+        {
+            return Expr::new(e.span, index.node.as_ref().clone());
+        }
+        // Not past a block that names its own builder the same: `f.fields_for … do |f|` reads the nested one.
+        if let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*e.node
+            && (params.iter().chain(rest_param).chain(block_param).chain(block_locals).any(|p| p.as_str() == form_param)
+                || extra_params.iter().any(|p| p.name.as_str() == form_param))
+        {
+            return e.clone();
+        }
+        let mut out = e.clone();
+        out.node.for_each_child_mut(&mut |c| {
+            *c = walk(c, form_param, index);
+        });
+        out
+    }
+    walk(body, form_param, index)
+}
+
+/// The builder's `index` as Rails reads it, `options[:index] || options[:child_index]`, bound once to a local as the
+/// options Hash is evaluated once: the binding, if any option is given, and what its reads become.
+pub(super) fn bind_builder_index(form_param: &str, tag: u32, opts: &[(Expr, Expr)], keys: &[&str]) -> (Option<Expr>, Expr) {
+    let given: Vec<Expr> = keys
+        .iter()
+        .filter_map(|key| {
+            opts.iter().find_map(|(k, v)| {
+                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == *key).then(|| v.clone())
+            })
+        })
+        .collect();
+    let last_given = keys.last().is_some_and(|last| {
+        opts.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == *last))
+    });
+    let mut given = given;
+    // Not the option as given: Rails reads `options[:index] || options[:child_index]`, so a lone `index: false` is nil.
+    if !given.is_empty() && !last_given {
+        given.push(Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
+    }
+    let Some(value) = given.into_iter().reduce(|left, right| {
+        Expr::new(Span::synthetic(), ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left, right })
+    }) else {
+        return (None, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
+    };
+    // Not one name per builder parameter: a nested block naming its builder the same binds its own (`tag`, its source offset).
+    let name = Symbol::from(format!("rh_{form_param}_index{tag}"));
+    let bind = Expr::new(Span::synthetic(), ExprNode::Assign { target: super::LValue::Var { id: VarId(0), name: name.clone() }, value });
+    (Some(bind), Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name }))
 }
 
 /// The name a form-builder receiver reference carries: a `Var` (block
@@ -2277,6 +2428,7 @@ mod tests {
             ivar_locals: Default::default(),
             own_flash: Default::default(),
             held_ivars: Vec::new(),
+            non_model_locals: Vec::new(),
             temp_seq: Default::default(),
             ivar_models: Rc::new(
                 ivar_models
