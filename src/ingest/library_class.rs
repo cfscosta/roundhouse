@@ -707,7 +707,13 @@ fn ingest_library_classes_impl(
             lc.constants.retain(|(name, _)| !structs.iter().any(|(s, _)| s == name));
             lc.constants.retain(|(name, _)| !made.iter().any(|(s, _)| s == name));
         }
-        out.extend(super::data_factory::collect(class.body(), &owner, file)?.into_iter().filter(|c| fresh(c)));
+        let (factories, block_constants) = super::data_factory::collect(class.body(), &owner, file)?;
+        if let Some(lc) = lc.as_mut() {
+            hoist_block_constants(lc, block_constants, file)?;
+        } else if !block_constants.is_empty() {
+            return Err(IngestError::Unsupported { file: file.into(), message: "a constant in a Data.define block of a reopened class is not modeled".into() });
+        }
+        out.extend(factories.into_iter().filter(|c| fresh(c)));
         out.extend(lc);
         out.extend(data_block_classes(class.body(), &owner, file)?.into_iter().filter(|c| fresh(c)));
         // Not before the owner: the struct is named under it, so the owner has to exist first.
@@ -738,7 +744,9 @@ fn ingest_library_classes_impl(
         lc.constants.retain(|(name, _)| !structs.iter().any(|(s, _)| s == name));
         let made = super::class_new_factory::constant_classes(Some(&owner), module.body(), file);
         lc.constants.retain(|(name, _)| !made.iter().any(|(s, _)| s == name));
-        out.extend(super::data_factory::collect(module.body(), &owner, file)?);
+        let (factories, block_constants) = super::data_factory::collect(module.body(), &owner, file)?;
+        hoist_block_constants(&mut lc, block_constants, file)?;
+        out.extend(factories);
         out.push(lc);
         out.extend(data_block_classes(module.body(), &owner, file)?);
         out.extend(structs.into_iter().map(|(_, s)| s));
@@ -986,10 +994,48 @@ fn ingest_library_classes_impl(
     }
     if file_level {
         let made_here: Vec<&str> = factories.iter().map(|c| c.name.0.as_str()).collect();
-        let openings = super::top_level_mixins::openings(&root, file, &made_here);
+        let mut openings = super::top_level_mixins::openings(&root, file, &made_here);
+        mark_data_factory_constants(&mut openings, &out, &factories);
         out.extend(openings);
     }
     Ok(super::class_new_factory::order_with_file_classes(factories, out))
+}
+
+/// `Sel::LEVELS = %w[…].freeze` below the `Sel = Data.define(…) do … end`
+/// of the same file is the factory's own constant, not a second opening of
+/// it. Such an opening takes the factory's origin, and
+/// `top_level_mixins::settle`, which knows every class the path may name,
+/// hands the constant over. Literals only: any other value may run code
+/// between the two writes, so it stays an opening, which `analyze::data`
+/// reports. So does one below any code the file's class bodies run after
+/// the factory: the write moves up to the factory, and that code could tell
+/// (`Sel.const_defined?(:LEVELS)`).
+fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[LibraryClass], factories: &[LibraryClass]) {
+    let runs = |statement: &Expr| match &*statement.node {
+        ExprNode::Assign { value, .. } => !data_literal(value),
+        _ => !data_literal(statement),
+    };
+    let running: Vec<u32> = classes.iter().chain(factories).chain(openings.iter())
+        .flat_map(|class| {
+            class.constants.iter().map(|(_, value)| value)
+                .chain(&class.class_ivar_initializers)
+                .chain(&class.unknown_calls)
+                .filter(|statement| runs(statement))
+                .map(|statement| statement.span.start)
+                .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
+        })
+        .collect();
+    for opening in openings {
+        let [(_, value)] = opening.constants.as_slice() else { continue };
+        let Some(origin) = classes.iter().find(|class| class.name == opening.name).and_then(|class| class.origin.as_ref()) else { continue };
+        let crate::dialect::LibraryClassOrigin::DataFactory { declaration_span } = origin else { continue };
+        if data_literal(value)
+            && value.span.start >= declaration_span.end
+            && !running.iter().any(|at| (declaration_span.end..value.span.start).contains(at))
+        {
+            opening.origin = Some(origin.clone());
+        }
+    }
 }
 
 /// The block of `NAME = Data.define(:a, :b) do def … end end`, when that
@@ -1093,7 +1139,7 @@ fn data_method_statement(stmt: &Node<'_>) -> bool {
         .is_some_and(|call| call.arguments().is_none_or(|args| args.arguments().iter().all(|arg| super::util::symbol_or_string_value(&arg).is_some())))
 }
 
-fn data_literal(value: &Expr) -> bool {
+pub(super) fn data_literal(value: &Expr) -> bool {
     match &*value.node {
         ExprNode::Lit { value } => !matches!(value, Literal::Regex { .. }),
         ExprNode::Array { elements, .. } => elements.iter().all(data_literal),
@@ -1209,6 +1255,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
             members,
             span: super::util::node_span(&call.as_node(), file),
             class_constant_start: None,
+            superclass_of: None,
         }),
         constants,
         conditional_definitions,
@@ -1600,8 +1647,9 @@ pub(super) fn library_class_from_node_with_scope(
     library_class_and_struct_base(class, scope, file).map(|(lc, _)| lc)
 }
 
-/// The class, plus the synthesized base a `Struct.new(...)` superclass
-/// expression turned into (`None` for every ordinary class).
+/// The class, plus the synthesized base a `Struct.new(...)` or
+/// `Data.define(...)` superclass expression turned into (`None` for
+/// every ordinary class).
 pub(super) fn library_class_and_struct_base(
     class: &ruby_prism::ClassNode<'_>,
     scope: &[String],
@@ -1635,9 +1683,15 @@ pub(super) fn library_class_and_struct_base(
     } else {
         None
     };
-    let parent = match &struct_members {
-        Some(_) => Some(struct_base_id(&owner)),
-        None => parent,
+    let data_base = if parent.is_none() {
+        class.superclass().and_then(|n| data_superclass(&owner, &n, file))
+    } else {
+        None
+    };
+    let parent = match (&struct_members, &data_base) {
+        (Some(_), _) => Some(struct_base_id(&owner)),
+        (None, Some(base)) => Some(base.name.clone()),
+        (None, None) => parent,
     };
     let deferred = parent.is_none()
         && class.superclass().is_some_and(|n| super::configured_superclass::defer(&owner, &n, source_parent_span, file));
@@ -1760,16 +1814,17 @@ pub(super) fn library_class_and_struct_base(
     };
     let base = struct_members
         .as_ref()
-        .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init));
+        .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init))
+        .or(data_base);
     class_initializers.extend(take_class_ivar_initializers(&mut unknown_calls));
     Ok((
         LibraryClass {
             name: owner,
             is_module: false,
             parent,
-            // Struct.new bases replace the source superclass expression;
+            // Generated bases replace the source superclass expression;
             // keep the source span only when the Const parent survived.
-            parent_span: if struct_members.is_some() {
+            parent_span: if base.is_some() {
                 Span::synthetic()
             } else {
                 source_parent_span
@@ -2568,6 +2623,26 @@ fn struct_superclass_members(node: &ruby_prism::Node<'_>) -> Option<(Vec<Symbol>
         return None;
     }
     Some((members, keyword_init))
+}
+
+/// `Data.define(:a, :b)` in SUPERCLASS position: the anonymous class it
+/// makes, named `XData` beside the `X` it serves as [`struct_base_id`]
+/// names a struct's. It is a class of its own, not `X` itself, so `super`
+/// in a method of `X` that overrides a member reaches the reader. `None`
+/// for a block or members that are not distinct literal Symbols, which
+/// stay reported.
+fn data_superclass(owner: &ClassId, node: &ruby_prism::Node<'_>, file: &str) -> Option<LibraryClass> {
+    let call = node.as_call_node()?;
+    if call.name().as_slice() != b"define" || call.block().is_some() || static_constant_path(&call.receiver()?)? != ["Data"] {
+        return None;
+    }
+    let origin = crate::dialect::LibraryClassOrigin::DataDefine {
+        members: data_members(&call)?,
+        span: super::util::node_span(node, file),
+        class_constant_start: None,
+        superclass_of: Some(owner.0.clone()),
+    };
+    Some(struct_library_class(ClassId(Symbol::from(format!("{}Data", owner.0.as_str()))), Vec::new(), origin))
 }
 
 /// The name given to the anonymous struct that stood in superclass
@@ -5621,9 +5696,11 @@ fn walk_decl_body_hosted<'pr>(
     }
 
     // Not kept beside an earlier instance method of the name (an `attr_reader :value`): the module function replaces it, and only a later `def` wins.
+    // A copy appended here is older than the next copy of its name, which replaces it.
+    let appended = out.methods.len();
     for (at, copy) in module_function_copies {
         match out.methods.iter().position(|e| e.name == copy.name && e.receiver == MethodReceiver::Instance) {
-            Some(existing) if existing < at => out.methods[existing] = copy,
+            Some(existing) if existing < at || existing >= appended => out.methods[existing] = copy,
             Some(_) => {}
             None => out.methods.push(copy),
         }
@@ -6911,7 +6988,10 @@ pub(super) fn ingest_test_helper_method(
     owner: &ClassId,
     file: &str,
 ) -> IngestResult<crate::dialect::MethodDef> {
-    ingest_library_method_inner(def, owner, file, false, true)
+    let preserve_kw = def.parameters().is_some_and(|pn| {
+        !pn.keywords().is_empty() && pn.keyword_rest().is_some()
+    });
+    ingest_library_method_inner(def, owner, file, preserve_kw, true)
 }
 
 /// Ingest a library method, optionally retaining keyword parameters even where
@@ -10273,4 +10353,19 @@ fn mutates_constant(e: &Expr, name: &str) -> bool {
     let mut found = false;
     e.node.for_each_child(&mut |child| found = found || mutates_constant(child, name));
     found
+}
+
+/// The constants a `Data.define` block writes join its owner's, ahead of
+/// the factory constant: Ruby defines them while the block runs, before
+/// `X = Data.define(…)` assigns. `data_factory::collect` refuses a name the
+/// owner writes too; one two blocks write is refused here.
+fn hoist_block_constants(lc: &mut LibraryClass, constants: Vec<super::data_factory::BlockConstant>, file: &str) -> IngestResult<()> {
+    for (factory, name, value) in constants {
+        if lc.constants.iter().any(|(n, _)| *n == name) {
+            return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{name}` written in two Data.define blocks is not modeled") });
+        }
+        let at = lc.constants.iter().position(|(n, _)| *n == factory).unwrap_or(lc.constants.len());
+        lc.constants.insert(at, (name, value));
+    }
+    Ok(())
 }

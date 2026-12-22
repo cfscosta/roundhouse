@@ -839,12 +839,17 @@ fn untyped_subexpressions_baseline() {
     // its value on to the model the condition is on (+10, in active_record/connection.rb and relation.rb);
     // connection.rbs and relation.rbs type them for the RBS-paired gate.
     // MEASURED 1670 merging the two above.
-    // MEASURED 1679 on `group_count_of(column)` and appending `select(*specs)` (1670):
-    // nothing in the spinel-blog fixture calls `group_count_of` (its unseeded `column`
-    // parameter reads as untyped on this RBS-less probe) and switching internal projection
-    // helpers to `reselect` leaves `select` / `append_select_specs!` unseeded (+9, all in
-    // active_record/relation.rb); relation.rbs types them for the RBS-paired gate.
-    const CEILING: usize = 1679;
+    // MEASURED 1673 on `joins_with_kind!` / `join_fragment_for` / `join_already_present?` consulting
+    // `@model._join_tail(spec)` and deduplicating join kinds (+3, in active_record/relation.rb); relation.rbs and
+    // base.rbs type them for the RBS-paired gate.
+    // +15 for the grouped aggregates: `group_sum`, `group_sum_integer`, `group_count_of` and their shared SQL take a
+    // column or an SQL string, which this probe reads without its RBS, as `sum`'s `expr` is read.
+    // MEASURED 1688 merging the two above.
+    // MEASURED 1690 with `increment!` and its kin (+2, in active_record/connection.rb): the attribute's name and the
+    // amount are read here without their RBS.
+    // +9 for appending `select(*specs)` / `append_select_specs!` (switching internal projection helpers to `reselect`
+    // leaves `select` / `append_select_specs!` unseeded in active_record/relation.rb); relation.rbs types them.
+    const CEILING: usize = 1699;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
