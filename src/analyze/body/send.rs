@@ -1170,7 +1170,7 @@ impl<'a> BodyTyper<'a> {
             Ty::Array { elem } => match method.as_str() {
                 "each" | "map" | "collect" | "flat_map" | "collect_concat"
                 | "select" | "filter" | "find_all" | "reject" | "reverse_each"
-                | "find" | "detect" | "sort_by" | "group_by" | "min_by" | "max_by" | "minmax_by"
+                | "find" | "detect" | "sort_by" | "group_by" | "min_by" | "max_by" | "minmax_by" | "minmax"
                 | "partition" | "sum" | "filter_map" | "map!" | "collect!"
                 | "index" | "find_index"
                 | "any?" | "all?" | "none?" | "one?"

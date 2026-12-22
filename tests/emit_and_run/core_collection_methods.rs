@@ -74,6 +74,10 @@ const REPORT: &str = r##"class Report
     numbers.shuffle.sort
   end
 
+  def self.by_length(words)
+    words.minmax { |a, b| a.length <=> b.length }
+  end
+
   def self.rate(total)
     total.nonzero? ? 10 / total : 0.0
   end
@@ -96,7 +100,7 @@ got = [
   Report.second_day(from).to_s, Report.busiest({ "a" => 3, "b" => 1 }), Report.weekend(from, to),
   Report.week(Date.new(2027, 1, 1)), Report.real_date?(2026, 2, 30), Report.real_date?(2026, 2, 28),
   Report.extremes({ "a" => 3, "b" => 1, "c" => 2 }), Report.by_parity({ "a" => 3, "b" => 2 }),
-  Report.odd_ones([1, 2, 3]), Report.shuffled([3, 1, 2]), Report.rate(4.0), Report.rate(0.0)
+  Report.odd_ones([1, 2, 3]), Report.shuffled([3, 1, 2]), Report.by_length(["bbb", "a", "cc"]), Report.rate(4.0), Report.rate(0.0)
 ]
 want = [
   [[1, 3], [2, 4]], [["00", 0], ["01", 1], ["02", 2]], [8, 12],
@@ -104,7 +108,7 @@ want = [
   "2026-02-02", ["b", "a"], [2, [1, 2], true],
   [53, 2026, 5], false, true,
   [["b", 1], ["a", 3]], { true => [["a", 3]], false => [["b", 2]] },
-  [1, 3], [1, 2, 3], 2.5, 0.0
+  [1, 3], [1, 2, 3], ["a", "bbb"], 2.5, 0.0
 ]
 raise got.inspect unless got == want
 puts "core collections passed"
@@ -149,11 +153,12 @@ end
 #[test]
 fn a_strict_target_reports_the_methods_it_lacks() {
     let source = "class Report\n  def self.columns\n    [[1, 2], [3, 4]].transpose\n  end\n\n  def self.mixed\n    [3, 1].shuffle\n  end\n\n  \
-        def self.parity\n    { \"a\" => 1 }.group_by { |_k, v| v.odd? }\n  end\n\n  def self.walk\n    (1..2).each_with_index { |n, at| n + at }\n  end\nend\n";
+        def self.parity\n    { \"a\" => 1 }.group_by { |_k, v| v.odd? }\n  end\n\n  def self.walk\n    (1..2).each_with_index { |n, at| n + at }\n  end\n\n  \
+        def self.over\n    (1..).find { |n| n > 2 }\n  end\nend\n";
     let (_, errors) = emit_and_run::real_blog()
         .write("app/models/report.rb", source)
         .emit(roundhouse::project::BuildTarget::Rust);
-    for construct in ["Array#transpose", "Array#shuffle", "Hash#group_by", "Range#each_with_index"] {
+    for construct in ["Array#transpose", "Array#shuffle", "Hash#group_by", "Range#each_with_index", "Range's Enumerable calls"] {
         assert!(errors.iter().any(|e| e.contains(construct)), "{construct}: {errors:#?}");
     }
 }

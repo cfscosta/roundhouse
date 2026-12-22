@@ -3377,8 +3377,9 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (Some(_), "nonzero?") if matches!(recv_ty, Some(Ty::Float)) => Some("Float#nonzero?"),
                 (Some(_), "each_with_index") if matches!(recv_ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Range") => Some("Range#each_with_index"),
                 // `lower::range_enumerable` leaves these on the range: a bound's class is unknown, or nil makes it endless.
-                (Some(_), name) if (name == "to_a" || crate::lower::range_enumerable::THROUGH_ARRAY.contains(&name))
-                    && matches!(recv_ty, Some(Ty::Class { id, args }) if id.0.as_str() == "Range" && !matches!(args.as_slice(), [Ty::Int] | [Ty::Str]))
+                (Some(r), name) if (name == "to_a" || crate::lower::range_enumerable::THROUGH_ARRAY.contains(&name))
+                    && (matches!(&*r.node, ExprNode::Range { end: None, .. })
+                        || matches!(recv_ty, Some(Ty::Class { id, args }) if id.0.as_str() == "Range" && !matches!(args.as_slice(), [Ty::Int] | [Ty::Str])))
                     && crate::lower::range_enumerable::iterated_elem(recv_ty).is_some() => Some("Range's Enumerable calls on bounds not known to be Integers"),
                 (Some(_), "grapheme_clusters") if matches!(recv_ty, Some(Ty::Str)) => Some("String#grapheme_clusters"),
                 (Some(_), "truncate_bytes") if matches!(recv_ty, Some(Ty::Str)) => Some("String#truncate_bytes"),
