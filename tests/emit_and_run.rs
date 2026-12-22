@@ -834,6 +834,8 @@ mod validates_options;
 mod validates_uniqueness;
 #[path = "emit_and_run/validates_inclusion_constants.rs"]
 mod validates_inclusion_constants;
+#[path = "emit_and_run/redefined_private_method.rs"]
+mod redefined_private_method;
 #[path = "emit_and_run/uniqueness_default_scoped.rs"]
 mod uniqueness_default_scoped;
 #[path = "emit_and_run/uniqueness_association_attribute.rs"]
@@ -902,6 +904,8 @@ mod validates_constant_splat;
 mod cross_class_constants;
 #[path = "emit_and_run/regex_literal_hash_guard.rs"]
 mod regex_literal_hash_guard;
+#[path = "emit_and_run/stdlib_values.rs"]
+mod stdlib_values;
 #[path = "emit_and_run/numericality_allow_nil_blank.rs"]
 mod numericality_allow_nil_blank;
 #[path = "emit_and_run/stdlib_email_regexp.rs"]
@@ -23722,6 +23726,8 @@ mod unreachable_partials;
 mod mixed_in_constants;
 #[path = "emit_and_run/struct_predicate_members.rs"]
 mod struct_predicate_members;
+#[path = "emit_and_run/data_superclass.rs"]
+mod data_superclass;
 #[path = "emit_and_run/data_class_shapes.rs"]
 mod data_class_shapes;
 #[path = "emit_and_run/params_compact_blank.rs"]

@@ -1209,6 +1209,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
             members,
             span: super::util::node_span(&call.as_node(), file),
             class_constant_start: None,
+            superclass_of: None,
         }),
         constants,
         conditional_definitions,
@@ -1600,8 +1601,9 @@ pub(super) fn library_class_from_node_with_scope(
     library_class_and_struct_base(class, scope, file).map(|(lc, _)| lc)
 }
 
-/// The class, plus the synthesized base a `Struct.new(...)` superclass
-/// expression turned into (`None` for every ordinary class).
+/// The class, plus the synthesized base a `Struct.new(...)` or
+/// `Data.define(...)` superclass expression turned into (`None` for
+/// every ordinary class).
 pub(super) fn library_class_and_struct_base(
     class: &ruby_prism::ClassNode<'_>,
     scope: &[String],
@@ -1635,9 +1637,15 @@ pub(super) fn library_class_and_struct_base(
     } else {
         None
     };
-    let parent = match &struct_members {
-        Some(_) => Some(struct_base_id(&owner)),
-        None => parent,
+    let data_base = if parent.is_none() {
+        class.superclass().and_then(|n| data_superclass(&owner, &n, file))
+    } else {
+        None
+    };
+    let parent = match (&struct_members, &data_base) {
+        (Some(_), _) => Some(struct_base_id(&owner)),
+        (None, Some(base)) => Some(base.name.clone()),
+        (None, None) => parent,
     };
     let deferred = parent.is_none()
         && class.superclass().is_some_and(|n| super::configured_superclass::defer(&owner, &n, source_parent_span, file));
@@ -1760,16 +1768,17 @@ pub(super) fn library_class_and_struct_base(
     };
     let base = struct_members
         .as_ref()
-        .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init));
+        .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init))
+        .or(data_base);
     class_initializers.extend(take_class_ivar_initializers(&mut unknown_calls));
     Ok((
         LibraryClass {
             name: owner,
             is_module: false,
             parent,
-            // Struct.new bases replace the source superclass expression;
+            // Generated bases replace the source superclass expression;
             // keep the source span only when the Const parent survived.
-            parent_span: if struct_members.is_some() {
+            parent_span: if base.is_some() {
                 Span::synthetic()
             } else {
                 source_parent_span
@@ -2568,6 +2577,26 @@ fn struct_superclass_members(node: &ruby_prism::Node<'_>) -> Option<(Vec<Symbol>
         return None;
     }
     Some((members, keyword_init))
+}
+
+/// `Data.define(:a, :b)` in SUPERCLASS position: the anonymous class it
+/// makes, named `XData` beside the `X` it serves as [`struct_base_id`]
+/// names a struct's. It is a class of its own, not `X` itself, so `super`
+/// in a method of `X` that overrides a member reaches the reader. `None`
+/// for a block or members that are not distinct literal Symbols, which
+/// stay reported.
+fn data_superclass(owner: &ClassId, node: &ruby_prism::Node<'_>, file: &str) -> Option<LibraryClass> {
+    let call = node.as_call_node()?;
+    if call.name().as_slice() != b"define" || call.block().is_some() || constant_path_of(&call.receiver()?)? != ["Data"] {
+        return None;
+    }
+    let origin = crate::dialect::LibraryClassOrigin::DataDefine {
+        members: data_members(&call)?,
+        span: super::util::node_span(node, file),
+        class_constant_start: None,
+        superclass_of: Some(owner.0.clone()),
+    };
+    Some(struct_library_class(ClassId(Symbol::from(format!("{}Data", owner.0.as_str()))), Vec::new(), origin))
 }
 
 /// The name given to the anonymous struct that stood in superclass
@@ -5621,9 +5650,11 @@ fn walk_decl_body_hosted<'pr>(
     }
 
     // Not kept beside an earlier instance method of the name (an `attr_reader :value`): the module function replaces it, and only a later `def` wins.
+    // A copy appended here is older than the next copy of its name, which replaces it.
+    let appended = out.methods.len();
     for (at, copy) in module_function_copies {
         match out.methods.iter().position(|e| e.name == copy.name && e.receiver == MethodReceiver::Instance) {
-            Some(existing) if existing < at => out.methods[existing] = copy,
+            Some(existing) if existing < at || existing >= appended => out.methods[existing] = copy,
             Some(_) => {}
             None => out.methods.push(copy),
         }
@@ -6911,7 +6942,10 @@ pub(super) fn ingest_test_helper_method(
     owner: &ClassId,
     file: &str,
 ) -> IngestResult<crate::dialect::MethodDef> {
-    ingest_library_method_inner(def, owner, file, false, true)
+    let preserve_kw = def.parameters().is_some_and(|pn| {
+        !pn.keywords().is_empty() && pn.keyword_rest().is_some()
+    });
+    ingest_library_method_inner(def, owner, file, preserve_kw, true)
 }
 
 /// Ingest a library method, optionally retaining keyword parameters even where

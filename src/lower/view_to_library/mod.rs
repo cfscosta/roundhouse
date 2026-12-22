@@ -272,6 +272,9 @@ pub struct ViewLowerCtx<'a> {
     /// Generated RouteHelpers function name -> how many REQUIRED
     /// positionals it takes. See the ViewCtx field of the same name.
     route_helper_arity: std::rc::Rc<crate::det::HashMap<String, usize>>,
+    /// Generated RouteHelpers function name -> maximum positional arity
+    /// (required + optional path segments, excluding keyword/rest params).
+    route_helper_max_arity: std::rc::Rc<crate::det::HashMap<String, usize>>,
     /// Partials with a `<%# locals: (…) -%>` header, keyed by ViewKey →
     /// their declared keyword locals (excluding the first/positional
     /// record). Render call sites consult it to bind provided locals by
@@ -306,7 +309,7 @@ impl<'a> ViewLowerCtx<'a> {
         // suffix, a Rails optional group, a `scope defaults:` segment and
         // the query-param keywords all arrive with defaults, and none of
         // them is an argument a member-path call site has to fill.
-        let route_helpers: Vec<(String, usize)> =
+        let route_helpers: Vec<(String, usize, usize)> =
             crate::lower::lower_routes_to_library_functions(app)
                 .into_iter()
                 .map(|f| {
@@ -315,7 +318,12 @@ impl<'a> ViewLowerCtx<'a> {
                         .iter()
                         .filter(|p| p.default.is_none() && !p.keyword && !p.rest)
                         .count();
-                    (f.name.as_str().to_string(), required)
+                    let max_pos = f
+                        .params
+                        .iter()
+                        .filter(|p| !p.keyword && !p.rest && !p.forwarding)
+                        .count();
+                    (f.name.as_str().to_string(), required, max_pos)
                 })
                 .collect();
         let known_models: Vec<String> = app.models.iter().map(|m| m.name.0.as_str().to_string()).collect();
@@ -375,7 +383,7 @@ impl<'a> ViewLowerCtx<'a> {
             partial_form_bindings: partial_form_bindings(&app.views, &app.library_classes),
             i18n: std::rc::Rc::new(crate::i18n::FormI18n::of(app)),
             route_helper_names: std::rc::Rc::new(
-                route_helpers.iter().map(|(n, _)| n.clone()).collect(),
+                route_helpers.iter().map(|(n, _, _)| n.clone()).collect(),
             ),
             app_helper_names: std::rc::Rc::new(
                 app.helper_method_index.keys().map(|n| n.as_str().to_string()).collect(),
@@ -387,7 +395,12 @@ impl<'a> ViewLowerCtx<'a> {
                     .chain(app.generated_route_helpers.iter().flat_map(|m| [m.name.as_str().to_string(), m.name.as_str().replace("_path", "_url")]))
                     .collect(),
             ),
-            route_helper_arity: std::rc::Rc::new(route_helpers.into_iter().collect()),
+            route_helper_arity: std::rc::Rc::new(
+                route_helpers.iter().map(|(n, req, _)| (n.clone(), *req)).collect(),
+            ),
+            route_helper_max_arity: std::rc::Rc::new(
+                route_helpers.into_iter().map(|(n, _, max_pos)| (n, max_pos)).collect(),
+            ),
             strict_locals: std::rc::Rc::new(strict_locals_by_key(&app.views, &app.library_classes)),
             yielding_partials: std::rc::Rc::new(yielding),
             collection_element_locals: std::rc::Rc::new(element_locals),
@@ -925,6 +938,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         direct_route_helpers: lx.direct_route_helpers.clone(),
         i18n: lx.i18n.clone(),
         route_helper_arity: lx.route_helper_arity.clone(),
+        route_helper_max_arity: lx.route_helper_max_arity.clone(),
         form_wrappers: lx.form_wrappers.clone(),
         builder_overrides: lx.builder_overrides.clone(),
         hidden_autocomplete: lx.hidden_autocomplete,
@@ -5076,17 +5090,34 @@ fn declared_local_ty(
 /// so the param was `untyped` and every read inside the loop
 /// (`ms.comments.build`) was gradual.
 fn closure_ivar_ty(view: &View, name: &str, known_models: &[String], app: &App) -> crate::ty::Ty {
-    let by_name = ivar_ty(name, known_models);
-    if !matches!(by_name, crate::ty::Ty::Untyped) {
-        return by_name;
-    }
-    app.view_ivar_types
+    let from_controller = app
+        .view_ivar_types
         .get(&view.name)
         .and_then(|ivars| ivars.get(&Symbol::from(name)))
         .filter(|t| !matches!(t, crate::ty::Ty::Untyped | crate::ty::Ty::Var { .. }))
         .filter(|t| !mentions_relation(t))
-        .cloned()
-        .unwrap_or(by_name)
+        .cloned();
+    // Mirror `declared_local_ty`: a controller assigning a scalar (String,
+    // Integer, etc.) to an ivar whose name happens to match a model
+    // (`@tag = Card.normalize_tag(...)` when a `Tag` model also exists)
+    // is a fact that wins over the name-based convention guess.
+    if let Some(ref ty) = from_controller {
+        if matches!(
+            ty.peel_nilable(),
+            crate::ty::Ty::Str
+                | crate::ty::Ty::Int
+                | crate::ty::Ty::Float
+                | crate::ty::Ty::Bool
+                | crate::ty::Ty::Sym
+        ) {
+            return ty.clone();
+        }
+    }
+    let by_name = ivar_ty(name, known_models);
+    if !matches!(by_name, crate::ty::Ty::Untyped) {
+        return by_name;
+    }
+    from_controller.unwrap_or(by_name)
 }
 
 /// Does this type mention an unspecialized `Relation`? Such a type is
@@ -5104,14 +5135,14 @@ fn mentions_relation(ty: &crate::ty::Ty) -> bool {
     }
 }
 
-/// This view's ivars the analyzer typed `String` (`App::view_ivar_types`).
+/// This view's ivars the analyzer typed `String` (or `String?`) (`App::view_ivar_types`).
 fn view_str_ivars(app: &App, view_name: &Symbol) -> crate::det::HashSet<String> {
     app.view_ivar_types
         .get(view_name)
         .map(|ivars| {
             ivars
                 .iter()
-                .filter(|(_, ty)| matches!(ty, crate::ty::Ty::Str))
+                .filter(|(_, ty)| matches!(ty.peel_nilable(), crate::ty::Ty::Str))
                 .map(|(name, _)| name.as_str().to_string())
                 .collect()
         })
@@ -6302,6 +6333,7 @@ pub(super) struct ViewCtx {
     /// keeps the argument — the same "no route table, assume the
     /// pre-gating shape" convention `route_helper_names` uses.
     pub(super) route_helper_arity: std::rc::Rc<crate::det::HashMap<String, usize>>,
+    pub(super) route_helper_max_arity: std::rc::Rc<crate::det::HashMap<String, usize>>,
     /// Helper methods that wrap a builder-yielding form helper
     /// (`form_wrapper_helpers`). A call site passing a block is spliced
     /// to the wrapped call so the form-builder macro-inline can see
@@ -7312,6 +7344,9 @@ impl ViewCtx {
             next.ivar_params.retain(|x| x != &n);
             next.held_ivars.retain(|held| held != &n);
             next.non_model_locals.retain(|x| x != &n);
+            if next.str_ivars.contains(&n) {
+                std::rc::Rc::make_mut(&mut next.str_ivars).remove(&n);
+            }
             if !next.locals.iter().any(|x| x == &n) {
                 next.locals.push(n);
             }

@@ -2460,8 +2460,22 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                 // reaches first (Rails mixes app helpers in above the url
                 // helpers), so it stays a call to that method.
                 if ctx.route_helper_names.contains(&path_helper) && !ctx.app_helper_names.contains(method.as_str()) {
-                    let args = route_args(method.as_str(), args, ctx);
-                    let mut call = super::absolute_url_interp(stem, args);
+                    let (seg_args, trailing_query) =
+                        super::helpers::split_route_helper_query_arg(method.as_str(), args, ctx);
+                    let route_args = route_args(method.as_str(), seg_args, ctx);
+                    let mut call = super::absolute_url_interp(stem, route_args);
+                    if let Some(extra) = trailing_query {
+                        call = send(
+                            Some(call),
+                            "+",
+                            vec![super::route_helpers_call(
+                                "query_suffix",
+                                vec![super::helpers::route_query_suffix_arg(extra, ctx)],
+                            )],
+                            None,
+                            false,
+                        );
+                    }
                     call.inherit_span(e.span);
                     return call;
                 }
@@ -2493,11 +2507,36 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                 call.inherit_span(e.span);
                 return call;
             }
-            let args = if ctx.route_helper_names.contains(method.as_str()) {
-                route_args(method.as_str(), args, ctx)
-            } else {
-                args.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect()
-            };
+            if ctx.route_helper_names.contains(method.as_str()) {
+                let (seg_args, trailing_query) =
+                    super::helpers::split_route_helper_query_arg(method.as_str(), args, ctx);
+                let route_args = route_args(method.as_str(), seg_args, ctx);
+                let mut call = Expr::new(
+                    e.span,
+                    ExprNode::Send {
+                        recv: None,
+                        method: method.clone(),
+                        args: route_args,
+                        block: None,
+                        parenthesized: *parenthesized,
+                    },
+                );
+                if let Some(extra) = trailing_query {
+                    call = send(
+                        Some(call),
+                        "+",
+                        vec![super::route_helpers_call(
+                            "query_suffix",
+                            vec![super::helpers::route_query_suffix_arg(extra, ctx)],
+                        )],
+                        None,
+                        false,
+                    );
+                }
+                call.inherit_span(e.span);
+                return call;
+            }
+            let args = args.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect();
             ExprNode::Send {
                 recv: None,
                 method: method.clone(),
@@ -3184,6 +3223,7 @@ mod tests {
             direct_route_helpers: Default::default(),
             i18n: Default::default(),
             route_helper_arity: Default::default(),
+            route_helper_max_arity: Default::default(),
             form_wrappers: Default::default(),
             builder_overrides: Default::default(),
             hidden_autocomplete: false,

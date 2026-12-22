@@ -1643,18 +1643,33 @@ module ActiveRecord
 
     def joins_specs!(method, specs)
       raise ArgumentError, "The method .#{method}() must contain arguments." if specs.empty?
-      specs.each { |spec| joins!(spec) }
+      kind = method == "joins" ? "INNER JOIN" : "LEFT OUTER JOIN"
+      specs.each { |spec| joins_with_kind!(kind, spec) }
       self
     end
 
     def joins!(spec)
+      joins_with_kind!("INNER JOIN", spec)
+    end
+
+    def joins_with_kind!(kind, spec)
       unload_records
-      frag = join_fragment(spec)
-      unless @joins.include?(frag)
+      frag = join_fragment_for(kind, spec)
+      unless join_already_present?(frag)
         own_joins
         @joins << frag
       end
       self
+    end
+
+    def normalize_join_kind(frag)
+      frag.gsub("LEFT OUTER JOIN ", "INNER JOIN ").gsub("LEFT JOIN ", "INNER JOIN ")
+    end
+
+    def join_already_present?(frag)
+      return true if @joins.include?(frag)
+      norm = normalize_join_kind(frag)
+      @joins.any? { |existing| normalize_join_kind(existing) == norm }
     end
 
     def left_outer_joins(*specs)
@@ -1662,7 +1677,18 @@ module ActiveRecord
     end
 
     def join_fragment(spec)
+      join_fragment_for("INNER JOIN", spec)
+    end
+
+    def join_fragment_for(kind, spec)
       return spec if spec.is_a?(String)
+      if spec.is_a?(Symbol)
+        tail = @model._join_tail(spec)
+        unless tail.nil?
+          adjusted = kind == "INNER JOIN" ? tail : tail.gsub(" INNER JOIN ", " #{kind} ")
+          return "#{kind} #{adjusted}"
+        end
+      end
       raise("joins(#{spec}): an association join is resolved at transpile " \
             "time and this one was not — the receiver's class has no entry " \
             "in the association registry (an STI subclass, a habtm, or an " \
@@ -3248,10 +3274,12 @@ module ActiveRecord
     # hydrated model fields; otherwise SQLite returns temporal values as text.
     def cast_schema_value(value, column)
       return nil if value.nil?
-      return ActiveSupport.cast_boolean(value) if @model.schema_boolean_columns.include?(column)
-      return ActiveSupport.parse_db_time(value) if @model.schema_time_columns.include?(column)
-      return cast_schema_date(value) if @model.schema_date_columns.include?(column)
-      return value.to_f if @model.schema_decimal_columns.include?(column)
+      unless column.nil?
+        return ActiveSupport.cast_boolean(value) if @model.schema_boolean_columns.include?(column)
+        return ActiveSupport.parse_db_time(value) if @model.schema_time_columns.include?(column)
+        return cast_schema_date(value) if @model.schema_date_columns.include?(column)
+        return value.to_f if @model.schema_decimal_columns.include?(column)
+      end
       value
     end
     private :cast_schema_value
@@ -3809,14 +3837,17 @@ module ActiveRecord
         @select_sql = prior
       end
       if columns.length == 1
+        col0 = columns[0]
+        cast0 = schema_group_column(col0.to_s)
         first_key = unambiguous ? plain_keys[0].to_s : "v0"
-        return rows.map { |row| @model.decode_plucked(columns[0], row[first_key]) }
+        return rows.map { |row| cast_schema_value(@model.decode_plucked(col0, row[first_key]), cast0) }
       end
+      casts = columns.map { |col| schema_group_column(col.to_s) }
       rows.map do |row|
         values = []
         columns.each_with_index do |col, index|
           row_key = unambiguous ? plain_keys[index].to_s : "v#{index}"
-          values << @model.decode_plucked(col, row[row_key])
+          values << cast_schema_value(@model.decode_plucked(col, row[row_key]), casts[index])
         end
         values
       end
@@ -3878,7 +3909,7 @@ module ActiveRecord
         values = []
         row.each do |name, value|
           column = plain.key?(name) ? plain[name] : name
-          values << @model.decode_plucked(column, value)
+          values << cast_schema_value(@model.decode_plucked(column, value), schema_group_column(column))
         end
         if values.length < expected
           raise ArgumentError, "pluck expected #{expected} columns but the row has #{values.length}: result columns share a name, give them distinct names with AS"
