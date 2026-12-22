@@ -1059,7 +1059,7 @@ module ActiveRecord
       nil
     end
 
-    def add_reference(table, ref_name, type: :integer, foreign_key: false, index: true, null: true, polymorphic: false, **_options)
+    def add_reference(table, ref_name, type: :integer, foreign_key: false, index: true, null: true, polymorphic: false, default: NO_DEFAULT, **_options)
       if foreign_key && polymorphic
         raise ArgumentError, "Cannot add a foreign key on a polymorphic reference"
       end
@@ -1070,6 +1070,7 @@ module ActiveRecord
       else type.to_s
       end
       sql = +"ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{quote_column_name(col_name)} #{sql_type}"
+      sql << " DEFAULT " << quote_default_for_ddl(default, type) unless default.equal?(NO_DEFAULT)
       sql << " NOT NULL" if null == false
       if foreign_key
         fk_opts = foreign_key.is_a?(Hash) ? foreign_key : {}
@@ -1090,8 +1091,9 @@ module ActiveRecord
       end
       if index
         idx_cols = polymorphic ? ["#{ref_name}_type", col_name] : [col_name]
-        idx_name = "index_#{table}_on_#{ref_name}"
-        execute("CREATE INDEX IF NOT EXISTS #{quote_table_name(idx_name)} ON #{quote_table_name(table)} (#{idx_cols.map { |c| quote_column_name(c) }.join(", ")})")
+        idx_opts = index.is_a?(Hash) ? index.transform_keys(&:to_sym) : {}
+        idx_opts = { name: "index_#{table}_on_#{ref_name}" }.merge(idx_opts) if polymorphic
+        add_index(table, idx_cols, **idx_opts)
       end
       nil
     end
