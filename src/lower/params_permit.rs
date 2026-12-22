@@ -521,12 +521,9 @@ fn rewrite_element_calls(expr: &mut Expr, item: &Symbol, lists: &HelperLists) {
 /// permit then require: a nested or blank value raises `ParameterMissing`.
 fn element_filter(e: &Expr) -> Option<Expr> {
     let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node else { return None };
-    let params_const = || Expr::new(e.span, ExprNode::Const { path: vec![Symbol::from("Params")] });
-    let allowed = |names: Vec<String>| allowed_scalars(e.span, r, names);
     if method.as_str() == "expect" {
         let [key] = args.as_slice() else { return None };
-        let name = sym_name(key)?;
-        return Some(send(e.span, Some(params_const()), "require_key", vec![allowed(vec![name.clone()]), str_lit(e.span, name)]));
+        return Some(expected_scalar(e.span, r, sym_name(key)?));
     }
     if matches!(args.last().map(|a| &*a.node), Some(ExprNode::Hash { .. })) {
         return filtered_call(e);
@@ -534,7 +531,14 @@ fn element_filter(e: &Expr) -> Option<Expr> {
     if args.is_empty() {
         return None;
     }
-    Some(allowed(filter_names(args)?))
+    Some(allowed_scalars(e.span, r, filter_names(args)?))
+}
+
+/// `recv.expect(:name)`: Rails' permit then require.
+pub(super) fn expected_scalar(span: crate::span::Span, recv: &Expr, name: String) -> Expr {
+    let params_const = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
+    let permitted = allowed_scalars(span, recv, vec![name.clone()]);
+    send(span, Some(params_const), "require_key", vec![permitted, str_lit(span, name)])
 }
 
 /// `params[:spec]&.dig(:arch)`, which ingest binds as `(__safe_nav = params[:spec]) && __safe_nav.dig(:arch)`: the

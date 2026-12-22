@@ -515,6 +515,7 @@ module ActiveRecord
     def bound_exists_sql: (Integer n) -> String
     def hash_conditions: (Hash[String | Symbol, untyped] hash) -> String
     def column_predicate: (String col, Relation | Array[untyped] | Base | String | Integer | Float | bool | nil val) -> String
+    def value_predicate: (String col, String qcol, Relation | Array[untyped] | Base | String | Integer | Float | bool | nil val) -> String
     def range_predicate: (String qcol, untyped range) -> String
     def bounds_predicate: (String qcol, Time | Date | String | Integer | Float | nil lower, Time | Date | String | Integer | Float | nil upper, bool exclusive) -> String
     def range_bound_sql: (untyped bound) -> String?
@@ -533,6 +534,7 @@ module ActiveRecord
     def substitute_named_binds: (String sql, Hash[Symbol, untyped] binds) -> String
     def bound_text: (untyped value) -> String
     def column_bound_value: (String col, untyped val) -> untyped
+    def boolean_column?: (String col) -> bool
     def integer_column?: (String col) -> bool
     def coded_column?: (String col) -> bool
     def coded_predicate: (String col, String qcol, untyped val) -> String

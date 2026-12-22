@@ -422,6 +422,69 @@ fn push_schema_integer_query_limits(methods: &mut Vec<MethodDef>, model: &Model,
     });
 }
 
+/// `def self._condition_model(name)`: the model a condition under another
+/// name (`where(comments: { … })`) is on, whose columns cast its values
+/// (Relation#column_predicate). Rails takes the association of that name,
+/// then the one it is the plural of, then the table that was joined.
+fn push_condition_model(methods: &mut Vec<MethodDef>, model: &Model, models: &[Model]) {
+    let associations: Vec<(&str, &Model)> = model
+        .associations()
+        .filter_map(|a| Some((a.name().as_str(), models.iter().find(|m| Some(&m.name) == a.target())?)))
+        .collect();
+    if associations.is_empty() {
+        return;
+    }
+    let names = associations.iter().map(|(name, on)| (name.to_string(), *on));
+    let plurals = associations.iter().map(|(name, on)| (crate::naming::pluralize(name), *on));
+    // Never the model's own table: Rails reads a qualifier that names it as
+    // the current model (`TableMetadata#associated_table` takes an
+    // association of that NAME first and the own table next, an
+    // association's target table never), and this relation casts its own
+    // columns, even where another model shares the table.
+    let own = model.table.0.as_str();
+    let tables = associations
+        .iter()
+        .map(|(_, on)| (on.table.0.as_str().to_string(), *on))
+        .filter(|(name, _)| name.as_str() != own);
+    let mut on: indexmap::IndexMap<String, &Model> = indexmap::IndexMap::new();
+    for (name, model) in names.chain(plurals).chain(tables) {
+        on.entry(name).or_insert(model);
+    }
+    let name = Symbol::from("name");
+    let class = |id: &ClassId| Ty::Class { id: id.clone(), args: vec![].into() };
+    let ty = Ty::Union { variants: vec![class(&ClassId(Symbol::from("ActiveRecord::Base"))), Ty::Nil].into() };
+    let named = || with_ty(var_ref(name.clone()), Ty::Str);
+    let arm = |pattern, body| crate::expr::Arm { pattern, guard: None, body };
+    let mut arms: Vec<crate::expr::Arm> = on
+        .into_iter()
+        .map(|(key, model)| {
+            let path = std::iter::once("").chain(model.name.0.as_str().split("::")).map(Symbol::from).collect();
+            let body = with_ty(Expr::new(Span::synthetic(), ExprNode::Const { path }), class(&model.name));
+            arm(crate::expr::Pattern::Lit { value: Literal::Str { value: key } }, body)
+        })
+        .collect();
+    let inherited = Expr::new(Span::synthetic(), ExprNode::Super { args: Some(vec![named()]), block: None });
+    arms.push(arm(crate::expr::Pattern::Wildcard, with_ty(inherited, ty.clone())));
+    let body = with_ty(Expr::new(Span::synthetic(), ExprNode::Case { scrutinee: named(), arms }), ty.clone());
+    methods.push(MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: Span::synthetic(),
+        name: Symbol::from("_condition_model"),
+        receiver: MethodReceiver::Class,
+        params: vec![Param::positional(name.clone())],
+        body,
+        signature: Some(fn_sig(vec![(name, Ty::Str)], ty)),
+        effects: EffectSet::default(),
+        enclosing_class: Some(model.name.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    });
+}
+
 /// `def self.schema_uuid_query_columns; [:id, :owner_id]; end`: on
 /// PostgreSQL, the uuid columns whose query values Relation casts as
 /// Rails' OID::Uuid does (Relation#uuid_query_column?), so a blank or
@@ -1008,6 +1071,7 @@ pub(super) fn push_schema_methods(
         }
         push_schema_integer_query_limits(methods, model, table);
         push_schema_uuid_query_columns(methods, model, table);
+        push_condition_model(methods, model, models);
     }
     let json_coder = crate::lower::serialize::json_serialize_columns(model);
     if table.columns.iter().any(|c| json_coder.contains(&c.name)) {
