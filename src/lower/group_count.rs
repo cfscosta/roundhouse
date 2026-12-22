@@ -127,7 +127,7 @@ fn rewrite(expr: &mut Expr) {
 /// name: the typer read the schema, and its value type is what callers were checked against.
 fn rewrite_column_aggregate(expr: &mut Expr) {
     let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else { return };
-    if !takes_column(args) || group_in_relation_chain(recv).is_none() {
+    if !takes_column(args) || group_in_relation_chain(recv).is_none() || !may_be_relation(recv) {
         return;
     }
     let (name, value) = match method.as_str() {
@@ -141,6 +141,11 @@ fn rewrite_column_aggregate(expr: &mut Expr) {
     if !matches!(expr.ty, Some(Ty::Hash { .. })) {
         expr.ty = Some(Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(value) });
     }
+}
+
+/// Not an app class with a `group` of its own, which answers `sum` itself.
+fn may_be_relation(recv: &Expr) -> bool {
+    recv.ty.as_ref().is_none_or(|t| t.is_unknown() || super::relation_select_block::relation_shaped(t))
 }
 
 /// One positional column or SQL string, as Rails' `sum` and `count` take it.
@@ -157,7 +162,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         &*expr.node,
         // `size` on a relation not loaded yet is Rails' `count(:all)`.
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
-            if matches!(method.as_str(), "count" | "size") && args.is_empty() && group_in_relation_chain(recv).is_some()
+            if matches!(method.as_str(), "count" | "size") && args.is_empty() && group_in_relation_chain(recv).is_some() && may_be_relation(recv)
     );
     if is_source_count {
         let ExprNode::Send { method, .. } = &mut *expr.node else { unreachable!() };

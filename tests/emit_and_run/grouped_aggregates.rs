@@ -35,8 +35,28 @@ const TALLY: &str = r##"class Tally
     out.sort
   end
 
+  def self.first_size
+    Comment.group(:commenter).order(commenter: :desc).limit(1).size
+  end
+
+  def self.buckets
+    Buckets.new.group(:a).sum(:b)
+  end
+
   def self.held(scope)
     scope.group(:commenter)
+  end
+end
+"##;
+
+const BUCKETS: &str = r##"class Buckets
+  def group(name)
+    @name = name
+    self
+  end
+
+  def sum(name)
+    "#{@name}+#{name}"
   end
 end
 "##;
@@ -59,6 +79,8 @@ class TallyTest < ActiveSupport::TestCase
     assert_equal((a.id + c.id + d.id) * 0.5, Tally.halves["ann"])
     assert_equal ["ann"], Tally.ranked
     assert_equal({ "ann" => 3, "bob" => 1 }, Tally.sizes)
+    assert_equal({ "bob" => 1 }, Tally.first_size)
+    assert_equal "a+b", Tally.buckets
     assert_equal ["ann/First one/#{one.id * 2}", "ann/Second one/#{two.id}", "bob/First one/#{one.id}"], Tally.by_pair
   end
 
@@ -72,7 +94,7 @@ end
 "##;
 
 fn app() -> emit_and_run::Overlay {
-    emit_and_run::real_blog().write("app/models/tally.rb", TALLY).write("test/models/tally_test.rb", TEST)
+    emit_and_run::real_blog().write("app/models/tally.rb", TALLY).write("app/models/buckets.rb", BUCKETS).write("test/models/tally_test.rb", TEST)
 }
 
 #[test]

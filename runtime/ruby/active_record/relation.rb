@@ -3289,6 +3289,11 @@ module ActiveRecord
     # distinct projection counts distinct values per group (#343).
     def group_count
       return {} if @null
+      if @distinct && !(@limit.nil? && @offset.nil?)
+        raise NotImplementedError, "a grouped count of a distinct select with a limit" unless @select_sql.nil?
+        # Not the subquery below: its outer rows hold no column the order names. Rails counts the distinct keys too.
+        return group_count_of(primary_key.to_sym)
+      end
       key = @groups.join(", ")
       names = []
       selects = []
@@ -3333,9 +3338,9 @@ module ActiveRecord
         else
           "#{@select_sql}, #{projection}, COUNT(*) AS n"
         end
-        append_group_having(
+        append_window(append_group_having(
           append_join_where("#{cte_prefix}SELECT #{proj} FROM #{from_source}")
-        )
+        ))
       end
       h = {}
       rows = ActiveRecord.adapter.select_rows(sql)
@@ -3391,7 +3396,8 @@ module ActiveRecord
     # projection it may name, and DISTINCT moves into the aggregate.
     def grouped_aggregate_sql(function, expr)
       name = expr.to_s
-      term = expr.is_a?(Symbol) || name.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) ? aggregate_column(name) : name
+      # Not every Symbol: `:"items.id"` names its table already.
+      term = name.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) ? aggregate_column(name) : name
       # Not twice: a String that says DISTINCT itself takes the relation's off (Rails' `distinct_select?`).
       dist = @distinct && !(expr.is_a?(String) && name.match?(/\bdistinct[\s(]/i)) ? "DISTINCT " : ""
       selects = []
