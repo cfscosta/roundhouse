@@ -2155,6 +2155,11 @@ impl Analyzer {
                 rounds.restamp.end = LoopEnd::Settled(round);
                 break;
             }
+            // Not left to the settled round: a return that nests itself (aasm's callbacks answer arrays of what they
+            // answer) moves every pass, and the slot kept the type of the callers that have one.
+            if app.pins_unresolved_params && rounds.restamp.passes + 1 >= FIXPOINT_CAP && self.inferred_params == before {
+                self.pin_open_params();
+            }
             if rounds.restamp.passes == FIXPOINT_CAP {
                 break;
             }
