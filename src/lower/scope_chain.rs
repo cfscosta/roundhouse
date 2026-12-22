@@ -341,11 +341,26 @@ pub struct UserMethodReturns {
     /// Scopes whose body answers something OTHER than a relation (see
     /// [`non_relation_scopes`]). A call to one ends the chain's model.
     pub non_relation_scopes: HashSet<(ClassId, Symbol)>,
+    /// Instance method names declared on non-AR library classes (`CardListColumns#shown`,
+    /// `EpicList#shown`). Used to prevent `sole_scope_owner` from mistaking an
+    /// untyped non-AR collection method for a uniquely-named model scope.
+    pub non_ar_instance_methods: HashSet<Symbol>,
 }
 
 impl UserMethodReturns {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_non_ar_classes(mut self, classes: &[crate::dialect::LibraryClass]) -> Self {
+        for lc in classes {
+            for m in &lc.methods {
+                if m.receiver == crate::dialect::MethodReceiver::Instance {
+                    self.non_ar_instance_methods.insert(m.name.clone());
+                }
+            }
+        }
+        self
     }
 
     /// The model whose source `def self.<method>` a call on `model`
@@ -7195,9 +7210,37 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
             // which is the hazard `counted_terminal`'s own note names.
             if let Some(counted) = counted_terminal(&method, &args, block.as_ref()) {
                 // A scope proved to answer something else (a `Page`)
-                // names no relation, wherever it sits.
-                let names_a_scope = matches!(&*r.node, ExprNode::Send { method: rname, .. }
-                    if ctx.sole_scope_owner(rname).is_some_and(|owner| ctx.scope_keeps_relation(owner, rname)));
+                // names no relation, wherever it sits. Likewise, a method name
+                // also declared on a non-AR library class (e.g. `EpicList#shown`
+                // colliding with `LoopAlert.shown`) cannot assume an untyped
+                // receiver is a Relation.
+                let inner_is_relation_like = |inner: &Option<Expr>| -> bool {
+                    let Some(base) = inner else { return false };
+                    if let Some(crate::ty::Ty::Class { id, .. }) = base.ty.as_ref() {
+                        if id.0.as_str() == "ActiveRecord::Relation" || ctx.models.contains(id) {
+                            return true;
+                        }
+                    }
+                    match &*base.node {
+                        ExprNode::Const { path } => path.last().is_some_and(|c| ctx.models.contains(&ClassId(c.clone()))),
+                        ExprNode::Send { method: prev, .. } => {
+                            ctx.assocs.join_tails.keys().any(|(_, a)| a == prev)
+                                || ctx.assocs.assoc_table.keys().any(|(_, a)| a == prev)
+                                || ctx.sole_scope_owner(prev).is_some()
+                                || matches!(
+                                    prev.as_str(),
+                                    "all" | "where" | "order" | "reorder" | "rewhere" | "joins"
+                                        | "left_joins" | "left_outer_joins" | "includes" | "preload"
+                                        | "eager_load" | "distinct" | "limit" | "offset" | "group"
+                                        | "having" | "select" | "merge" | "unscoped" | "unscope" | "not"
+                                )
+                        }
+                        _ => false,
+                    }
+                };
+                let names_a_scope = matches!(&*r.node, ExprNode::Send { recv: inner, method: rname, .. }
+                    if (!ctx.user_returns.non_ar_instance_methods.contains(rname) || inner_is_relation_like(inner))
+                        && ctx.sole_scope_owner(rname).is_some_and(|owner| ctx.scope_keeps_relation(owner, rname)));
                 if names_a_scope {
                     *expr = put(span, Some(r), counted, args, block, parenthesized);
                     return None;
