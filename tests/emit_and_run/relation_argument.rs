@@ -105,3 +105,17 @@ fn a_models_query_handed_to_a_relation_parameter_is_reported() {
     assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:#?}");
 }
 
+
+/// The parent controller's memoized helper is typed when the controller is retyped for its library class, so its
+/// association is seeded even when another model declares an association of the same name.
+#[test]
+fn a_parent_helpers_association_is_seeded_beside_a_same_named_one() {
+    let overlay = || {
+        scoped_app()
+            .edit("db/schema.rb", "  create_table \"articles\", force: :cascade do |t|\n", "  create_table \"photos\", force: :cascade do |t|\n    t.string \"name\"\n  end\n\n  create_table \"articles\", force: :cascade do |t|\n")
+            .write("app/models/photo.rb", "class Photo < ApplicationRecord\n  has_many :comments, class_name: \"Article\", foreign_key: :id\nend\n")
+    };
+    let (_, errors) = overlay().emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    overlay().run_test("test/controllers/articles_controller_test.rb").assert_passes();
+}
