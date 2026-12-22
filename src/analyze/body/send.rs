@@ -2710,6 +2710,15 @@ impl<'a> BodyTyper<'a> {
                 }
                 if instance_receiver
                     && id.0.as_str() == "Rational"
+                    && matches!(method.as_str(), "+" | "-" | "*" | "/" | "%")
+                    && call_args.first().is_some_and(|a| matches!(&a.ty, Some(Ty::Union { variants })
+                        if variants.iter().any(|v| matches!(v, Ty::Float)) && variants.iter().all(|v| matches!(v, Ty::Int | Ty::Float))))
+                    && !self.classes().get(id).is_some_and(|c| c.source_instance_methods.contains(method))
+                {
+                    return Ty::Union { variants: vec![Ty::Class { id: id.clone(), args: vec![].into() }, Ty::Float].into() };
+                }
+                if instance_receiver
+                    && id.0.as_str() == "Rational"
                     && matches!(method.as_str(), "round" | "floor" | "ceil" | "truncate")
                     && !self.classes().get(id).is_some_and(|c| c.source_instance_methods.contains(method))
                 {

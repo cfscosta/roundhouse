@@ -71,4 +71,6 @@ fn zone_strptime_reads_in_the_apps_zone_on_spinel() {
 fn zone_strptime_is_reported_on_a_strict_target() {
     let (_, errors) = app("UTC").emit(roundhouse::project::BuildTarget::Rust);
     assert!(errors.iter().any(|e| e.contains("Time.zone.strptime")), "{errors:#?}");
+    // The call alone: not the whole-app Date refusal `app_uses_date` would bring.
+    assert!(!errors.iter().any(|e| e.contains("Date-only values are not supported")), "{errors:#?}");
 }
