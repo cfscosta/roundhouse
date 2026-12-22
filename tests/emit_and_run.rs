@@ -23750,6 +23750,8 @@ mod yjit_boot;
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]
 mod empty_base_list_override;
+#[path = "emit_and_run/record_instance_methods.rs"]
+mod record_instance_methods;
 #[path = "emit_and_run/relation_argument.rs"]
 mod relation_argument;
 #[path = "emit_and_run/relation_beside_a_join.rs"]

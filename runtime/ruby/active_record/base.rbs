@@ -390,6 +390,7 @@ module ActiveRecord
     def stamps_timestamps?: () -> bool
 
     def valid?: () -> bool
+    def invalid?: () -> bool
     def validate!: () -> bool
 
     # Equality protocol intentionally not defined here — see comment

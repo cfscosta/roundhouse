@@ -211,6 +211,10 @@ module ActiveRecord
     def _run_destroy_callbacks: () ?{ () -> untyped } -> untyped
     def _run_validation_callbacks: () ?{ () -> untyped } -> untyped
     def update_columns: (Hash[Symbol | String, untyped] attributes) -> bool
+    def increment: (String | Symbol attribute, ?untyped by) -> Base
+    def decrement: (String | Symbol attribute, ?untyped by) -> Base
+    def increment!: (String | Symbol attribute, ?untyped by, ?touch: untyped) -> Base
+    def decrement!: (String | Symbol attribute, ?untyped by, ?touch: untyped) -> Base
     def delete: () -> Base
     def _as_json_only: (Array[Symbol] only) -> Hash[String, untyped]
     # Nil and uncastable request keys reject before the scalar adapter.
