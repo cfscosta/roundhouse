@@ -3132,7 +3132,7 @@ impl Analyzer {
             // cleanly.
             let mut flow_ivars: HashMap<Symbol, Ty> = HashMap::default();
             let methods: Vec<&crate::dialect::MethodDef> = model.methods().collect();
-            extract_methods_ivar_assignments(methods.iter().copied(), methods.iter().copied(), &mut flow_ivars);
+            extract_methods_ivar_assignments(methods.iter().copied(), methods.iter().copied(), &mut flow_ivars, app.pins_unresolved_params);
             for scope in model.scopes() {
                 extract_ivar_assignments(&scope.body, &mut flow_ivars);
             }
@@ -3182,6 +3182,7 @@ impl Analyzer {
                     methods.iter().copied().filter(|m| m.receiver == MethodReceiver::Class),
                     methods.iter().copied(),
                     &mut class_method_ivars,
+                    app.pins_unresolved_params,
                 );
                 let mut class_side_ctx = reseeded_ctx.clone();
                 for (name, ty) in class_body_ivars {
@@ -3446,6 +3447,7 @@ impl Analyzer {
                     lookup: None,
                     models_by_ivar: Some(&models_by_ivar),
                     hash_readers: None,
+                    untyped_keys: false,
                 };
                 for (name, body) in &action_bodies {
                     let mut ivars = HashMap::default();
@@ -3715,6 +3717,7 @@ impl Analyzer {
                     lookup: Some(&lookup),
                     models_by_ivar: Some(&models_by_ivar),
                     hash_readers: None,
+                    untyped_keys: false,
                 };
                 for (name, body) in &chained_bodies {
                     let mut ivars = HashMap::default();
@@ -3928,6 +3931,7 @@ impl Analyzer {
                     lookup: None,
                     models_by_ivar: Some(&models_by_ivar),
                     hash_readers: None,
+                    untyped_keys: false,
                 };
                 for action in controller.actions() {
                     let mut ivars: HashMap<Symbol, Ty> = HashMap::default();
@@ -4149,6 +4153,7 @@ impl Analyzer {
                     lookup: None,
                     models_by_ivar: Some(&models_by_ivar),
                     hash_readers: None,
+                    untyped_keys: false,
                 };
                 extract_ivar_assignments_in(&action.body, &mut ivars, &env);
                 bind_framework_assigned_ivars(&action.body, &mut ivars);
@@ -4929,11 +4934,11 @@ impl Analyzer {
                 extract_ivar_assignments_in(initializer, &mut class_body_ivars, &ivar_set::IvarNameEnv::NONE);
             }
             let mut flow_ivars: HashMap<Symbol, Ty> = HashMap::default();
-            extract_methods_ivar_assignments(&lc.methods, &lc.methods, &mut flow_ivars);
+            extract_methods_ivar_assignments(&lc.methods, &lc.methods, &mut flow_ivars, app.pins_unresolved_params);
             // Not started empty: a reader's index write (`stores[k] = v`) would type `@stores = Concurrent::Map.new` as a Hash.
             // Only the class side reads it: an instance's ivar of the name is another variable.
             let mut class_side_flow = class_body_ivars.clone();
-            extract_methods_ivar_assignments(&lc.methods, &lc.methods, &mut class_side_flow);
+            extract_methods_ivar_assignments(&lc.methods, &lc.methods, &mut class_side_flow, app.pins_unresolved_params);
             class_side_flow.retain(|name, _| class_body_ivars.contains_key(name));
             if mailer_names.contains(&lc_name) {
                 let mut pending: Vec<ClassId> = lc.includes.clone();
@@ -12815,6 +12820,7 @@ pub(crate) fn extract_methods_ivar_assignments<'a>(
     methods: impl IntoIterator<Item = &'a crate::dialect::MethodDef>,
     class_methods: impl IntoIterator<Item = &'a crate::dialect::MethodDef> + Clone,
     out: &mut HashMap<Symbol, Ty>,
+    untyped_keys: bool,
 ) {
     let readers = [crate::dialect::MethodReceiver::Instance, crate::dialect::MethodReceiver::Class]
         .map(|side| hash_readers(class_methods.clone().into_iter(), side));
@@ -12825,6 +12831,7 @@ pub(crate) fn extract_methods_ivar_assignments<'a>(
             lookup: None,
             models_by_ivar: None,
             hash_readers: Some(&readers[(method.receiver == crate::dialect::MethodReceiver::Class) as usize]),
+            untyped_keys,
         };
         extract_ivar_assignments_in(&method.body, out, &env);
     }
@@ -12952,11 +12959,12 @@ pub(crate) fn extract_ivar_assignments_in(
     // (#617).
     let mut index_writes: std::collections::BTreeMap<Symbol, (Option<Ty>, Ty)> = std::collections::BTreeMap::new();
     for (name, key, value) in walk.index_writes {
-        let key = key.filter(|k| !matches!(k, Ty::Var { .. } | Ty::Untyped | Ty::Bottom));
+        let key = key.filter(|k| !matches!(k, Ty::Var { .. } | Ty::Bottom) && (env.untyped_keys || !matches!(k, Ty::Untyped)));
         let joined = match index_writes.remove(&name) {
             Some((prev_key, prev)) => (
                 // Not dropped for one unknown key: `@h[:runs] = 1; @h[name] = 2` still writes the Symbol `:runs`.
                 match (prev_key, key) {
+                    (Some(Ty::Untyped), Some(k)) | (Some(k), Some(Ty::Untyped)) => Some(k),
                     (Some(a), Some(b)) => Some(crate::analyze::body::union_of(a, b)),
                     (Some(a), None) | (None, Some(a)) => Some(a),
                     (None, None) => None,
@@ -12968,7 +12976,7 @@ pub(crate) fn extract_ivar_assignments_in(
         index_writes.insert(name, joined);
     }
     for (name, (key, value)) in index_writes {
-        widen_hash_ivar_value(out, &name, key, value);
+        widen_hash_ivar_value(out, &name, key, value, env.untyped_keys);
         walk.touched.insert(name);
     }
     // The size bound applies once to each slot the walk wrote, after
@@ -13195,15 +13203,17 @@ fn walk_ivar_assignments(
 /// | Nil`, a hash that is nil on some path), joins `Hash[K, incoming]`
 /// with [`body::join_ivar_slot`], the join the plain assignments use;
 /// a pending key collapses to `Str` since `[]=` writes use `key.to_s`
-/// strings in the runtime conventions here. A slot with no value yet
+/// strings in the runtime conventions here, unless `untyped_keys`, where it
+/// stays pending (`@events[name] = e`, where `name` may be a Symbol). A slot with no value yet
 /// (absent, `nil` or a pending `Var`) gains `Hash[Str, incoming]`. A
 /// slot holding anything else, such as a class instance (`@hash =
 /// Foo.new`), is left alone: that class's own `[]=` runs, and the
 /// widening exists to grow empty-Hash-literal types, not to retype
 /// class instances.
-fn widen_hash_ivar_value(out: &mut HashMap<Symbol, Ty>, name: &Symbol, written_key: Option<Ty>, incoming: Ty) {
+fn widen_hash_ivar_value(out: &mut HashMap<Symbol, Ty>, name: &Symbol, written_key: Option<Ty>, incoming: Ty, untyped_keys: bool) {
     // Not `Str` whatever the key: `@tags = {}; @tags[:lines] = n` typed `Hash[String, _]` and the emit rewrote `:lines` to `"lines"`.
-    let fallback = || std::sync::Arc::new(written_key.clone().unwrap_or(Ty::Str));
+    // Not `Untyped` under `untyped_keys`: it would hold against the key's type once a later round finds it.
+    let fallback = || std::sync::Arc::new(written_key.clone().unwrap_or(if untyped_keys { crate::analyze::body::unknown() } else { Ty::Str }));
     let Some(existing) = out.get(name) else {
         out.insert(name.clone(), Ty::Hash { key: fallback(), value: std::sync::Arc::new(incoming) });
         return;
@@ -13221,8 +13231,8 @@ fn widen_hash_ivar_value(out: &mut HashMap<Symbol, Ty>, name: &Symbol, written_k
     }
     let key = match arms.iter().find(|v| matches!(v, Ty::Hash { .. })) {
         Some(Ty::Hash { key, .. }) if !matches!(**key, Ty::Var { .. }) => match &written_key {
-            Some(w) => std::sync::Arc::new(crate::analyze::body::union_of((**key).clone(), w.clone())),
-            None => key.clone(),
+            Some(w) if !matches!(w, Ty::Untyped) => std::sync::Arc::new(crate::analyze::body::union_of((**key).clone(), w.clone())),
+            _ => key.clone(),
         },
         Some(_) => fallback(),
         None if arms.iter().all(|v| matches!(v, Ty::Nil | Ty::Var { .. })) => fallback(),
