@@ -108,11 +108,15 @@ puts "a null record is present"
 }
 
 /// The `nil?` of a concern is the including model's too, and it sits in a
-/// class of its own: a record found in a block is still present.
+/// class of its own: a record found in a block is still present, a record
+/// read through a nilable type (`find_by`) with it, and one the block did
+/// not find is still absent.
 #[test]
 fn a_concerns_nil_leaves_a_record_present() {
     const SCRIPT: &str = r##"Article.create!(title: "Missing", body: "A body long enough.")
 raise "a null record" unless Shelf.new.present_answer && !Shelf.new.blank_answer
+raise "a null record read as nilable" unless Shelf.new.by_title_present?
+raise "nothing found" if Shelf.new.nowhere_present? || !Shelf.new.nowhere_blank?
 puts "a concern's null record is present"
 "##;
     let run = emit_and_run::real_blog()
@@ -127,7 +131,7 @@ puts "a concern's null record is present"
         )
         .write(
             "app/models/shelf.rb",
-            "class Shelf\n  def missing = Article.all.find { |a| a.title == \"Missing\" }\n  def present_answer = missing.present?\n  def blank_answer = missing.blank?\nend\n",
+            "class Shelf\n  def missing = Article.all.find { |a| a.title == \"Missing\" }\n  def present_answer = missing.present?\n  def blank_answer = missing.blank?\n\n  def by_title = Article.find_by(title: \"Missing\")\n  def by_title_present? = by_title.present?\n\n  def nowhere = Article.all.find { |a| a.title == \"Nowhere\" }\n  def nowhere_present? = nowhere.present?\n  def nowhere_blank? = nowhere.blank?\nend\n",
         )
         .run_ruby(SCRIPT);
     run.assert_passes();
@@ -137,14 +141,15 @@ puts "a concern's null record is present"
 /// The `nil?` an abstract parent of the app declares answers for its
 /// models too, since Ruby resolves the call through the ancestors. Rails
 /// reads such a record as present all the same (`blank?` asks `!self`,
-/// never `nil?`), so the fold leaves these records alone, and a lowered
-/// caller's `present?` answers what Rails answers.
+/// never `nil?`), and a record that is not there is absent: so the nil arm
+/// stays, asked by identity, and the three answers are Rails' three.
 #[test]
 fn a_parents_nil_leaves_a_record_present() {
     const SCRIPT: &str = r##"article = Article.create!(title: "First", body: "A body long enough.")
 shelf = Shelf.new(article.id)
 raise "a record" unless shelf.present_answer && !shelf.blank_answer
 raise "a null record" unless shelf.gone_present? && !shelf.gone_blank?
+raise "nothing found" if shelf.missing_present? || !shelf.missing_blank?
 puts "a parent's null record is present"
 "##;
     let run = emit_and_run::real_blog()
@@ -173,6 +178,10 @@ puts "a parent's null record is present"
     article.gone!
     article.blank?
   end
+
+  def missing = Article.where(id: @id).find { |article| article.title == "Missing" }
+  def missing_present? = missing.present?
+  def missing_blank? = missing.blank?
 end
 "##,
         )

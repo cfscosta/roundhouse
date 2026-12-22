@@ -16,8 +16,9 @@
 //!   Class w/ own  left as-is when the app class defines the
 //!   definition    predicate itself; grounded via `empty?` when it
 //!                 defines that (`ActiveRecord::Relation` included)
-//!   A record      blank? → `r.nil?` on the Ruby family, unless the model
-//!                 or a module of the app answers `nil?` (a null object)
+//!   A record      blank? → `r.nil?` on the Ruby family, or
+//!                 `r.equal?(nil)` where the model, an ancestor of it or a
+//!                 module of the app answers `nil?` (a null object)
 //!   other Class / blank? → `false` (a non-nil value with no `empty?`
 //!   Int/Float/    is never blank — matches AS, where `0` and
 //!   Sym/Time      `Time.now` are present)
@@ -214,6 +215,11 @@ pub(crate) struct AppDefinitions {
     /// The models, on the Ruby family: there a value typed as a record is
     /// asked whether it is nil, where the others declare it as one.
     records: HashSet<ClassId>,
+    /// Those of them whose `nil?` the app answers itself, its own body's or
+    /// one it inherits from a class of the app. A record of such a model is
+    /// still asked whether it is nil, but through `equal?(nil)`, which no
+    /// method of the app can answer for it.
+    nil_overridden: HashSet<ClassId>,
     /// `(Model, column)` pairs held nilable at `@<col>_raw` for a presence
     /// check (`validations::hold_unset_presence_columns`), whose public getter
     /// returns a non-nil fallback (`0`). `blank?` / `present?` / `presence`
@@ -305,21 +311,29 @@ impl AppDefinitions {
         let nil_q = crate::ident::Symbol::from("nil?");
         let a_module_answers_nil =
             classes.values().any(|info| info.is_module && info.instance_methods.contains_key(&nil_q));
-        let records = if ruby_family && !a_module_answers_nil {
-            classes
-                .iter()
-                .filter(|(id, info)| info.active_record_model && !registry_answers_nil(classes, id))
-                .map(|(id, _)| id.clone())
-                .collect()
-        } else {
+        let models = || classes.iter().filter(|(_, info)| info.active_record_model).map(|(id, _)| id.clone());
+        let records: HashSet<ClassId> = if ruby_family { models().collect() } else { HashSet::default() };
+        let nil_overridden = if !ruby_family {
             HashSet::default()
+        } else if a_module_answers_nil {
+            records.clone()
+        } else {
+            models().filter(|id| registry_answers_nil(classes, id)).collect()
         };
         let current_attributes: HashSet<String> = classes
             .iter()
             .filter(|(_, info)| info.is_current_attributes)
             .map(|(id, _)| id.0.as_str().trim_start_matches("::").to_string())
             .collect();
-        Self { own_predicate, own_empty, records, held_unset: HashSet::default(), current_attributes, runtime_strings: true }
+        Self {
+            own_predicate,
+            own_empty,
+            records,
+            nil_overridden,
+            held_unset: HashSet::default(),
+            current_attributes,
+            runtime_strings: true,
+        }
     }
 
     pub(crate) fn collect(app: &App, runtime_strings: bool) -> Self {
@@ -352,26 +366,34 @@ impl AppDefinitions {
                 .into_iter()
                 .collect();
         // A model that answers `nil?` itself is a null object: Rails' own
-        // `blank?` never asks it, so asking would make a record that is
-        // there blank. A module's `nil?` is the including model's too and
-        // sits in a library class of its own, which the model's methods do
-        // not name, so one anywhere in the app leaves every record to the
-        // fold rather than ground it against a null object's answer.
+        // `blank?` never asks it, so the nil test for one of its records
+        // asks `equal?(nil)` instead, which the app cannot answer. A
+        // module's `nil?` is the including model's too and sits in a library
+        // class of its own, which neither the model's methods nor its
+        // ancestors name, so one anywhere in the app makes that the test for
+        // every record.
         let a_module_answers_nil = app
             .library_classes
             .iter()
             .any(|lc| lc.is_module && lc.methods.iter().any(|method| method.name.as_str() == "nil?"));
-        let records = if runtime_strings && !a_module_answers_nil {
-            app.models.iter().filter(|m| !answers_nil(app, &m.name)).map(|m| m.name.clone()).collect()
+        let records: HashSet<ClassId> = if runtime_strings {
+            app.models.iter().map(|m| m.name.clone()).collect()
         } else {
             HashSet::default()
+        };
+        let nil_overridden = if !runtime_strings {
+            HashSet::default()
+        } else if a_module_answers_nil {
+            records.clone()
+        } else {
+            app.models.iter().map(|m| m.name.clone()).filter(|name| answers_nil(app, name)).collect()
         };
         let current_attributes: HashSet<String> = app
             .current_attribute_classes
             .iter()
             .map(|id| id.0.as_str().trim_start_matches("::").to_string())
             .collect();
-        Self { own_predicate, own_empty, records, held_unset, current_attributes, runtime_strings }
+        Self { own_predicate, own_empty, records, nil_overridden, held_unset, current_attributes, runtime_strings }
     }
 }
 
@@ -767,8 +789,9 @@ fn try_rewrite(
         // A record is asked, where the answer was folded to a constant. Its
         // type is no proof: `relation.find { … }` is typed as `find(id)`,
         // which raises where the block's answers nil, and of a parameter's
-        // callers one hands in a record and another what has no type. A model
-        // with a `nil?` of its own is not among them: see `AppDefinitions`.
+        // callers one hands in a record and another what has no type. How
+        // that nil is asked for is settled at the rewrite: a model with a
+        // `nil?` the app answers is asked by identity, see `AppDefinitions`.
         let read = is_effect_free_reader(r);
         let grounding = match (grounding, r.ty.as_ref()) {
             (Grounding::NeverBlank { nilable: false }, Some(Ty::Class { id, .. })) if read && defs.records.contains(id) => {
@@ -904,7 +927,18 @@ fn try_rewrite(
         Container { nilable, whitespace } => {
             rewrite_emptyable(span, r, later, pred, nilable, whitespace)
         }
-        NeverBlank { nilable } => rewrite_never_blank(span, r, pred, nilable),
+        NeverBlank { nilable } => {
+            // Where the app answers `nil?` for this model, `x.nil?` would
+            // read that answer rather than ask whether the record is there,
+            // so the nil arm is `x.equal?(nil)`, which nothing can override.
+            // A nilable receiver is `Article | Nil`, so the arm is asked of
+            // the type the union leaves once Nil is out.
+            let by_identity = match non_nil_ty(&r) {
+                Ty::Class { id, .. } => defs.nil_overridden.contains(&id),
+                _ => false,
+            };
+            rewrite_never_blank(span, r, pred, nilable, by_identity)
+        }
         BoolLike => rewrite_bool(span, r, pred),
         AlwaysNil => match pred {
             Pred::Blank => lit_bool(span, true),
@@ -1148,13 +1182,20 @@ fn rewrite_emptyable(
     }
 }
 
-fn rewrite_never_blank(span: crate::span::Span, r: Expr, pred: Pred, nilable: bool) -> Expr {
+fn rewrite_never_blank(
+    span: crate::span::Span,
+    r: Expr,
+    pred: Pred,
+    nilable: bool,
+    by_identity: bool,
+) -> Expr {
+    let is_nil = |r| if by_identity { identity_nil_check(span, r) } else { nil_check(span, r) };
     match (pred, nilable) {
         // Purity was already required for the folds.
         (Pred::Blank, false) => lit_bool(span, false),
         (Pred::Present, false) => lit_bool(span, true),
-        (Pred::Blank, true) => nil_check(span, r),
-        (Pred::Present, true) => not(span, nil_check(span, r)),
+        (Pred::Blank, true) => is_nil(r),
+        (Pred::Present, true) => not(span, is_nil(r)),
         // presence of a never-blank value is the value itself —
         // nil stays nil, everything else is present.
         (Pred::Presence, _) => r,
@@ -1326,6 +1367,24 @@ pub(crate) fn synthesized_string_blank(span: crate::span::Span, recv: Expr) -> E
 
 fn nil_check(span: crate::span::Span, r: Expr) -> Expr {
     send0(span, r, "nil?", Ty::Bool)
+}
+
+/// `r.equal?(nil)` — the same question where `nil?` is the app's to answer.
+/// `BasicObject#equal?` is identity and Rails leaves it alone, so a record
+/// that is there answers false however the model spells `nil?`, and `nil`
+/// itself answers true.
+fn identity_nil_check(span: crate::span::Span, r: Expr) -> Expr {
+    mk(
+        span,
+        ExprNode::Send {
+            recv: Some(r),
+            method: Symbol::new("equal?"),
+            args: vec![lit_nil(span)],
+            block: None,
+            parenthesized: true,
+        },
+        Ty::Bool,
+    )
 }
 
 fn not(span: crate::span::Span, e: Expr) -> Expr {
