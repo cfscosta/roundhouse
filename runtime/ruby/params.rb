@@ -52,6 +52,8 @@ module Params
       mode = modes.fetch(key, "hash")
       if mode == "scalars"
         filtered[key] = sub.fetch(key, nil) if Params.scalar_list_provided(sub, key)
+      elsif mode == "scalar_or_list"
+        filtered[key] = Params.scalar_or_list(sub, key) if Params.scalar_or_list_provided(sub, key)
       else
         value = Params.nested(sub, key, allowed, mode)
         filtered[key] = value unless value.nil?
@@ -375,6 +377,31 @@ module Params
     value.is_a?(Array) && Params.scalars_only(value)
   end
 
+  # When a key is permitted as BOTH scalar and array (`permit(:k, k: [])`),
+  # accept either a scalar value or an array of scalars, preserving original
+  # value types (booleans, numbers, strings, and scalar array elements).
+  def self.scalar_or_list(sub, key)
+    return nil unless sub.key?(key)
+    value = sub.fetch(key, nil)
+    if value.is_a?(Array)
+      Params.scalars_only(value) ? value : nil
+    elsif value.is_a?(Hash) || value.nil?
+      nil
+    else
+      value
+    end
+  end
+
+  def self.scalar_or_list_provided(sub, key)
+    return false unless sub.key?(key)
+    value = sub.fetch(key, nil)
+    if value.is_a?(Array)
+      Params.scalars_only(value)
+    else
+      !value.is_a?(Hash) && !value.nil?
+    end
+  end
+
   def self.nested_provided(sub, key, allowed, mode)
     !Params.nested(sub, key, allowed, mode).nil?
   end
@@ -386,17 +413,35 @@ module Params
   # Not `key?` asked of a value that is no Hash: a controller's typed params object answers `delete` and `[]` by
   # either key itself.
   def self.indifferent_delete(hash, key)
-    return nil if hash.nil?
+    raise NoMethodError, "undefined method 'delete' for nil" if hash.nil?
     return hash.delete(key) unless hash.is_a?(Hash)
     return hash.delete(key) if hash.key?(key)
-    hash.delete(key.to_s)
+    key.is_a?(Symbol) ? hash.delete(key.to_s) : nil
   end
 
   def self.indifferent_read(hash, key)
-    return nil if hash.nil?
+    raise NoMethodError, "undefined method '[]' for nil" if hash.nil?
     return hash[key] unless hash.is_a?(Hash)
     return hash[key] if hash.key?(key)
-    hash[key.to_s]
+    key.is_a?(Symbol) ? hash[key.to_s] : hash[key]
+  end
+
+  def self.indifferent_key?(hash, key)
+    return hash.key?(key) unless hash.is_a?(Hash)
+    return true if hash.key?(key)
+    key.is_a?(Symbol) ? hash.key?(key.to_s) : false
+  end
+
+  def self.indifferent_fetch(hash, key)
+    return hash.fetch(key) unless hash.is_a?(Hash)
+    return hash[key] if hash.key?(key)
+    key.is_a?(Symbol) ? hash.fetch(key.to_s) : hash.fetch(key)
+  end
+
+  def self.indifferent_fetch_or(hash, key, default)
+    return hash.fetch(key, default) unless hash.is_a?(Hash)
+    return hash[key] if hash.key?(key)
+    key.is_a?(Symbol) ? hash.fetch(key.to_s, default) : hash.fetch(key, default)
   end
 
   # `params.permit(*names)` over names a program computes (Symbols or Strings): the scalars under them.
