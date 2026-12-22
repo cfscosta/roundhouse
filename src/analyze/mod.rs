@@ -7484,7 +7484,11 @@ impl Analyzer {
                         && !shape.slots.iter().any(|(_, kind)| matches!(kind, ParamKind::KeywordRest))
                         && !kw_tys.keys.is_empty()
                         && params_by_method.keyword_named.get(&key).and_then(|named| named.as_ref())
-                            .is_some_and(|named| !kw_tys.keys.iter().any(|(k, _)| named.contains(k)))
+                            .is_some_and(|named| {
+                                !kw_tys.keys.iter().any(|(k, _)| named.contains(k))
+                                    // Nor onto a keyword, where Ruby raises: `to_csv(option: x)` over `def to_csv(company:)`.
+                                    && shape.slots.get(positional).is_some_and(|(name, _)| !named.contains(name))
+                            })
                 };
                 let direct = params_by_method.get(&key);
                 let shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| {

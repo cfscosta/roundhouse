@@ -70,3 +70,14 @@ fn a_module_two_siblings_include_stands_behind_both() {
     assert!(!packed.contains("Hash["), "{packed}");
     app().run_ruby("raise TaggedHost.new.tag_text unless TaggedHost.new.tag_text == \"earlier text\" && PlainHost.new.one == \"1\" && TaggedHost.new.tag_hash == \"1\" && PlainHost.new.pack == 3\n").assert_passes();
 }
+
+/// A call whose keys the method does not name is no evidence about its keywords (`History.export(current: x)` where
+/// analysis reaches `Stock.export(company:)`, which Ruby would raise for).
+#[test]
+fn keys_a_method_does_not_name_are_not_its_first_keywords_hash() {
+    let app = emit_and_run::real_blog()
+        .write("app/models/stock_owner.rb", "class StockOwner\n  def label = \"owner\"\nend\n")
+        .write("app/models/stock.rb", "class Stock\n  class << self\n    def export(company:, id: nil)\n      company.label + id.to_s\n    end\n  end\n\n  def self.run(all)\n    return export(company: StockOwner.new, id: 1) unless all\n\n    export(current: StockOwner.new, option: { a: 1 })\n  end\nend\n");
+    let errors = app.check_errors();
+    assert!(!errors.iter().any(|e| e.contains("label")), "{errors:#?}");
+}
