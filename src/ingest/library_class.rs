@@ -987,7 +987,12 @@ fn ingest_library_classes_impl(
     if file_level {
         let made_here: Vec<&str> = factories.iter().map(|c| c.name.0.as_str()).collect();
         let mut openings = super::top_level_mixins::openings(&root, file, &made_here);
-        openings.retain_mut(|opening| !join_data_factory(opening, &mut out));
+        // One write opens each class its path may name, innermost first; only the innermost is certain.
+        let mut writes = HashSet::default();
+        openings.retain_mut(|opening| {
+            let innermost = opening.constants.iter().all(|(_, value)| writes.insert(value.span));
+            !(innermost && join_data_factory(opening, &mut out))
+        });
         out.extend(openings);
     }
     Ok(super::class_new_factory::order_with_file_classes(factories, out))
@@ -996,8 +1001,15 @@ fn ingest_library_classes_impl(
 /// `Sel::LEVELS = %w[…].freeze` below the `Sel = Data.define(…) do … end`
 /// of the same file is the factory's own constant, not a second opening of
 /// it. Literals only: any other value may run code between the two writes,
-/// so it stays an opening, which `analyze::data` reports.
+/// so it stays an opening, which `analyze::data` reports. So does one below
+/// an owner's own computed constant or call: the write moves up to the
+/// factory, and that code could tell (`Sel.const_defined?(:LEVELS)`).
 fn join_data_factory(opening: &mut LibraryClass, classes: &mut [LibraryClass]) -> bool {
+    let owner = opening.name.0.as_str().rsplit_once("::").map(|(owner, _)| owner.to_string());
+    let running: Vec<u32> = classes.iter().filter(|class| Some(class.name.0.as_str()) == owner.as_deref())
+        .flat_map(|class| class.constants.iter().map(|(_, value)| value).filter(|value| !data_literal(value)).chain(&class.unknown_calls))
+        .map(|value| value.span.start)
+        .collect();
     let Some(factory) = classes.iter_mut().find(|class| class.name == opening.name) else { return false };
     let Some(crate::dialect::LibraryClassOrigin::DataFactory { declaration_span }) = factory.origin else { return false };
     let joins = !opening.constants.is_empty()
@@ -1006,6 +1018,7 @@ fn join_data_factory(opening: &mut LibraryClass, classes: &mut [LibraryClass]) -
         && opening.constants.iter().all(|(name, value)| {
             data_literal(value)
                 && value.span.start >= declaration_span.end
+                && !running.iter().any(|at| (declaration_span.end..value.span.start).contains(at))
                 && !factory.constants.iter().any(|(written, _)| written == name)
         });
     if joins {
