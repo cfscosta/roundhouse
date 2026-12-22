@@ -104,9 +104,11 @@ The test jobs download its exact artifact ID, including on failed-job reruns.
 They retain the fixture, Ruby gems, system libraries, and Rust toolchain needed
 by test bodies, but do not rebuild the workspace.
 
-The unit producer uses `opt-level=0` for the `roundhouse` package.
-Dependencies stay optimized. Local test defaults and production profiles
-stay unchanged.
+The unit producer builds the library and the CLI at the test profile's
+`opt-level` and the test crates at `opt-level=0`
+(`scripts/ci-rustc-test-opt0`). Local test defaults and production profiles
+stay unchanged. Documentation tests, which Nextest does not run, are checked
+by `build-roundhouse` against the debug library it has already compiled.
 
 Each job checks the source SHA, archive digest, workspace paths, case identities,
 and ignored states before execution. The four hash partitions must be disjoint

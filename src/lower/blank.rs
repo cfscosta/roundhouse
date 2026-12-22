@@ -16,8 +16,9 @@
 //!   Class w/ own  left as-is when the app class defines the
 //!   definition    predicate itself; grounded via `empty?` when it
 //!                 defines that (`ActiveRecord::Relation` included)
-//!   A record      blank? → `r.nil?` on the Ruby family, unless the model
-//!                 or a module of the app answers `nil?` (a null object)
+//!   A record      blank? → `r.nil?` on the Ruby family, or
+//!                 `ActiveSupport.blank?(r)` where the model, an ancestor of
+//!                 it or a module of the app answers `nil?` (a null object)
 //!   other Class / blank? → `false` (a non-nil value with no `empty?`
 //!   Int/Float/    is never blank — matches AS, where `0` and
 //!   Sym/Time      `Time.now` are present)
@@ -214,6 +215,13 @@ pub(crate) struct AppDefinitions {
     /// The models, on the Ruby family: there a value typed as a record is
     /// asked whether it is nil, where the others declare it as one.
     records: HashSet<ClassId>,
+    /// The models whose `nil?` the app answers itself: their own body's, one
+    /// they inherit from a class of the app, or one a module of the app
+    /// declares. A `blank?` or `present?` on a record of such a model is
+    /// grounded through the shared runtime predicate, which asks the app
+    /// nothing. Not a subset of `records`: the two are read for different
+    /// questions, and a model with its own `nil?` is only in this one.
+    nil_overridden: HashSet<ClassId>,
     /// `(Model, column)` pairs held nilable at `@<col>_raw` for a presence
     /// check (`validations::hold_unset_presence_columns`), whose public getter
     /// returns a non-nil fallback (`0`). `blank?` / `present?` / `presence`
@@ -227,6 +235,59 @@ pub(crate) struct AppDefinitions {
     /// `AlwaysNil`.
     current_attributes: HashSet<String>,
     runtime_strings: bool,
+}
+
+/// The same walk over the analyzer's class registry, whose `ClassInfo`
+/// carries the parent it resolves inherited calls through. A class the
+/// registry does not hold ends the walk, so the framework's own classes
+/// above the app's abstract parent are not asked.
+fn registry_answers_nil(
+    classes: &crate::det::HashMap<ClassId, crate::analyze::ClassInfo>,
+    model: &ClassId,
+) -> bool {
+    let nil_q = Symbol::from("nil?");
+    let mut at = Some(model.clone());
+    let mut seen: HashSet<ClassId> = HashSet::default();
+    while let Some(name) = at {
+        if !seen.insert(name.clone()) {
+            return false;
+        }
+        let Some(info) = classes.get(&name) else { return false };
+        if info.instance_methods.contains_key(&nil_q) {
+            return true;
+        }
+        at = info.parent.clone();
+    }
+    false
+}
+
+/// Whether a model answers `nil?`: its own body's, or one it inherits from
+/// a class of the app, an abstract parent's (`ApplicationRecord`'s) above
+/// all. Ruby resolves the call through the ancestors, so a `nil?` declared
+/// up there answers for every model under it, and a record of one is a null
+/// object as much as one whose own body declares it. The walk stops at a
+/// class the app does not declare, and at a parent it has already seen, so
+/// however deep the chain is it is read to the end and a cycle in the
+/// ingested data cannot spin (`rooted_constants` walks parents the same
+/// way).
+fn answers_nil(app: &App, model: &ClassId) -> bool {
+    let mut at = Some(model.clone());
+    let mut seen: HashSet<ClassId> = HashSet::default();
+    while let Some(name) = at {
+        if !seen.insert(name.clone()) {
+            return false;
+        }
+        let as_model = app.models.iter().find(|m| m.name == name);
+        if as_model.is_some_and(|m| m.methods().any(|method| method.name.as_str() == "nil?")) {
+            return true;
+        }
+        let as_class = app.library_classes.iter().find(|lc| lc.name == name);
+        if as_class.is_some_and(|lc| lc.methods.iter().any(|method| method.name.as_str() == "nil?")) {
+            return true;
+        }
+        at = as_model.and_then(|m| m.parent.clone()).or_else(|| as_class.and_then(|lc| lc.parent.clone()));
+    }
+    false
 }
 
 impl AppDefinitions {
@@ -269,12 +330,31 @@ impl AppDefinitions {
         } else {
             HashSet::default()
         };
+        let nil_overridden = if ruby_family {
+            classes
+                .iter()
+                .filter(|(id, info)| {
+                    info.active_record_model && (a_module_answers_nil || registry_answers_nil(classes, id))
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        } else {
+            HashSet::default()
+        };
         let current_attributes: HashSet<String> = classes
             .iter()
             .filter(|(_, info)| info.is_current_attributes)
             .map(|(id, _)| id.0.as_str().trim_start_matches("::").to_string())
             .collect();
-        Self { own_predicate, own_empty, records, held_unset: HashSet::default(), current_attributes, runtime_strings: true }
+        Self {
+            own_predicate,
+            own_empty,
+            records,
+            nil_overridden,
+            held_unset: HashSet::default(),
+            current_attributes,
+            runtime_strings: true,
+        }
     }
 
     pub(crate) fn collect(app: &App, runtime_strings: bool) -> Self {
@@ -306,12 +386,13 @@ impl AppDefinitions {
             super::validations::held_unset_columns(&app.models, &app.schema)
                 .into_iter()
                 .collect();
-        // A model that answers `nil?` itself is a null object: Rails' own
-        // `blank?` never asks it, so asking would make a record that is
-        // there blank. A module's `nil?` is the including model's too and
-        // sits in a library class of its own, which the model's methods do
-        // not name, so one anywhere in the app leaves every record to the
-        // fold rather than ground it against a null object's answer.
+        // A model that answers `nil?` itself is a null object, and so is one
+        // whose ancestor or whose module answers it: `nil_overridden` holds
+        // them, and the predicate on such a record goes to the shared runtime
+        // one rather than to a nil test of the app's own. A module's `nil?`
+        // is the including model's too and sits in a library class of its
+        // own, which neither the model's methods nor its ancestors name, so
+        // one anywhere in the app covers every record.
         let a_module_answers_nil = app
             .library_classes
             .iter()
@@ -325,12 +406,21 @@ impl AppDefinitions {
         } else {
             HashSet::default()
         };
+        let nil_overridden = if runtime_strings {
+            app.models
+                .iter()
+                .filter(|m| a_module_answers_nil || answers_nil(app, &m.name))
+                .map(|m| m.name.clone())
+                .collect()
+        } else {
+            HashSet::default()
+        };
         let current_attributes: HashSet<String> = app
             .current_attribute_classes
             .iter()
             .map(|id| id.0.as_str().trim_start_matches("::").to_string())
             .collect();
-        Self { own_predicate, own_empty, records, held_unset, current_attributes, runtime_strings }
+        Self { own_predicate, own_empty, records, nil_overridden, held_unset, current_attributes, runtime_strings }
     }
 }
 
@@ -726,12 +816,29 @@ fn try_rewrite(
         // A record is asked, where the answer was folded to a constant. Its
         // type is no proof: `relation.find { … }` is typed as `find(id)`,
         // which raises where the block's answers nil, and of a parameter's
-        // callers one hands in a record and another what has no type. A model
-        // with a `nil?` of its own is not among them: see `AppDefinitions`.
+        // callers one hands in a record and another what has no type. How
+        // that nil is asked is the next question, see `nil_overridden`.
         let read = is_effect_free_reader(r);
         let grounding = match (grounding, r.ty.as_ref()) {
             (Grounding::NeverBlank { nilable: false }, Some(Ty::Class { id, .. })) if read && defs.records.contains(id) => {
                 Grounding::NeverBlank { nilable: true }
+            }
+            (g, _) => g,
+        };
+        // A model whose `nil?` the app answers cannot be asked it: Rails'
+        // `blank?` never does (`respond_to?(:empty?) ? !!empty? : false`), so
+        // the answer would be the null object's rather than whether the
+        // record is there. The shared runtime predicate is what the untyped
+        // receivers already use, it asks neither `nil?` nor an `equal?` the
+        // app could reopen as readily, and it answers for the nil a record's
+        // type does not rule out as well as for the record. A nilable
+        // receiver is `Article | Nil`, so the type is read with `Nil` out.
+        // `presence` is left alone: it is the value itself either way.
+        let grounding = match (grounding, pred) {
+            (Grounding::NeverBlank { .. }, Pred::Blank | Pred::Present)
+                if matches!(non_nil_ty(r), Ty::Class { ref id, .. } if defs.nil_overridden.contains(id)) =>
+            {
+                Grounding::Runtime
             }
             (g, _) => g,
         };

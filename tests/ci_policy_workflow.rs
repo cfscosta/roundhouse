@@ -140,6 +140,13 @@ fn shared_debug_compiler_is_selected_and_built_without_waiting_for_tests() {
         Some("roundhouse-debug-bin")
     );
     assert_eq!(upload["with"]["retention-days"].as_u64(), Some(1));
+    let docs_pos = steps
+        .iter()
+        .position(|step| step["name"].as_str() == Some("Check documentation tests"))
+        .expect("Nextest runs no documentation tests");
+    let docs = &steps[docs_pos];
+    assert_eq!(docs["run"].as_str(), Some("cargo test --locked --doc --profile dev"));
+    assert!(docs.get("if").is_none() && docs.get("continue-on-error").is_none());
     let stage_pos = steps
         .iter()
         .position(|step| step["name"].as_str() == Some("Stage current-run debug roundhouse binary"))
@@ -148,7 +155,7 @@ fn shared_debug_compiler_is_selected_and_built_without_waiting_for_tests() {
         .iter()
         .position(|step| step["id"].as_str() == Some("roundhouse-bin"))
         .unwrap();
-    assert!(stage_pos < upload_pos);
+    assert!(stage_pos < docs_pos && docs_pos < upload_pos);
 }
 
 #[test]
