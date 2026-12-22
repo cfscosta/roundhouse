@@ -472,8 +472,14 @@ fn source(target: &Target) -> String {
     // Rails destroys a has_many's records with `destroy!`, so one that refuses rolls the save back, and a singular
     // target with `destroy`.
     let destroy_call = if *kind == Kind::HasMany { "destroy!" } else { "destroy" };
+    // Not one whose mark `reload` took off. A singular target still loaded is destroyed below, once.
+    let still_doomed = if *kind == Kind::HasMany {
+        "record.marked_for_destruction? && !record.destroyed?".to_string()
+    } else {
+        format!("record.marked_for_destruction? && !record.destroyed? && !({name}_loaded? && record.equal?(self.{name}))")
+    };
     let destroy_doomed = format!(
-        "    unless {doomed}.nil?\n      __rh_gone = {doomed}\n      {doomed} = nil\n      __rh_gone.each {{ |record| record.{destroy_call} unless record.destroyed? }}\n    end\n"
+        "    unless {doomed}.nil?\n      __rh_gone = {doomed}\n      {doomed} = nil\n      __rh_gone.each {{ |record| record.{destroy_call} if {still_doomed} }}\n    end\n"
     );
     // A singular target the app itself marked: nested attributes autosave it.
     let destroy_marked = |clear: &str, destroy: &str| format!(
@@ -481,7 +487,7 @@ fn source(target: &Target) -> String {
     );
     let save = match kind {
         Kind::BelongsTo => format!(
-            "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        next if child.marked_for_destruction?\n        child.save!\n        self.{foreign_key} = child.id\n      end\n    end\n{destroy_target}    self.{foreign_key} = nil unless {doomed}.nil? || {doomed}.empty?\n  end\n\n  before_save :__nested_{name}_save\n\n  def __nested_{name}_destroy\n{destroy_doomed}  end\n\n  after_save :__nested_{name}_destroy\n\n  def __nested_{name}_marked\n    return true if !{doomed}.nil? && !{doomed}.empty?\n    return false unless {name}_loaded?\n    __rh_target = {name}\n    !__rh_target.nil? && __rh_target.marked_for_destruction?\n  end\n\n",
+            "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        next if child.marked_for_destruction?\n        child.save!\n        self.{foreign_key} = child.id\n      end\n    end\n{destroy_target}    self.{foreign_key} = nil if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n  end\n\n  before_save :__nested_{name}_save\n\n  def __nested_{name}_destroy\n{destroy_doomed}  end\n\n  after_save :__nested_{name}_destroy\n\n  def __nested_{name}_marked\n    return true if !{doomed}.nil? && {doomed}.any? {{ |record| record.marked_for_destruction? }}\n    return false unless {name}_loaded?\n    __rh_target = {name}\n    !__rh_target.nil? && __rh_target.marked_for_destruction?\n  end\n\n",
             destroy_target = destroy_marked(&format!("        self.{foreign_key} = nil\n"), "throw :abort if __rh_target.persisted? && !__rh_target.destroy")
         ),
         Kind::HasMany | Kind::HasOne => {

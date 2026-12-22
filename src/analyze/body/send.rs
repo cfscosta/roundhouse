@@ -2269,7 +2269,12 @@ impl<'a> BodyTyper<'a> {
         // runtime answers a Relation, and `lower::enumerable_ext` reads
         // the untyped half of `rel.presence || [x]` as its sign that
         // the value may be either.
-        if method.as_str() == "presence" {
+        //
+        // A class defining its own `presence` (a helper taking the value,
+        // `presence(str)`) is not ActiveSupport's: its declaration answers.
+        // ActiveSupport's takes no argument, so a call given one is never
+        // it, even before the owner's method table is complete.
+        if method.as_str() == "presence" && args.is_empty() && !self.owns_operator(recv_ty, method, !instance_receiver) {
             if let Some(ty) = recv_ty.filter(|ty| {
                 !matches!(ty, Ty::Var { .. } | Ty::Array { .. } | Ty::Untyped)
             }) {
@@ -2410,7 +2415,10 @@ impl<'a> BodyTyper<'a> {
         // Universal Ruby methods — available on every object regardless
         // of receiver type. Resolved first so `nil?`, `is_a?`, etc.
         // don't fall through to per-type method tables that would miss.
-        if let Some(ty) = universal_method(method) {
+        // Not a class's own `presence`, whose declaration says what it answers.
+        if !(method.as_str() == "presence" && self.owns_operator(recv_ty, method, !instance_receiver))
+            && let Some(ty) = universal_method(method)
+        {
             return ty;
         }
         // Captured before the match: the `Ty::Class { id, args }` arm

@@ -1827,7 +1827,8 @@ fn fail_when_marked(check: Expr, marked: Symbol) -> Expr {
 /// built or updated by the association's nested-attributes writer is
 /// waiting for the save. A record the writer marked for destruction
 /// counts as absent, as Rails' presence check reads it: the check also
-/// fails when the generated `__nested_<assoc>_marked` answers true.
+/// fails when the generated `__nested_<assoc>_marked` answers true,
+/// whatever changes are waiting for it.
 fn skip_when_nested_pending(check: Expr, assoc_name: &Symbol) -> Expr {
     let ExprNode::If { cond, then_branch, else_branch } = &*check.node else { return check };
     let pending = ivar(&Symbol::from(format!("__nested_{}", assoc_name.as_str())));
@@ -1837,11 +1838,11 @@ fn skip_when_nested_pending(check: Expr, assoc_name: &Symbol) -> Expr {
         send(pending, "empty?", vec![]),
     );
     let marked = self_call(Symbol::from(format!("__nested_{}_marked", assoc_name.as_str())));
-    let missing = bool_op(BoolOpKind::Or, cond.clone(), marked);
+    let missing = bool_op(BoolOpKind::And, cond.clone(), none_pending);
     Expr::new(
         check.span,
         ExprNode::If {
-            cond: bool_op(BoolOpKind::And, missing, none_pending),
+            cond: bool_op(BoolOpKind::Or, missing, marked),
             then_branch: then_branch.clone(),
             else_branch: else_branch.clone(),
         },
