@@ -13551,9 +13551,12 @@ fn apply_spinel_sql_functions(files: &mut Vec<(String, String)>, app: &App) -> R
 /// include). The stub-slot clears — mocha's and webmock's — go in
 /// whichever of the two was demanded, because the slots they clear are
 /// defined by runtime files every helper requires, not by either gem.
+const STUB_LIFECYCLE_SETUP: &str = "  def setup\n    SchemaSetup.reset! if defined?(SchemaSetup)";
+const STUB_LIFECYCLE_TEARDOWN: &str = "  def teardown\n  end";
+
 fn patch_stub_lifecycle(helper: &mut String, with_mocha: bool) {
-    const SETUP: &str = "  def setup\n    SchemaSetup.reset! if defined?(SchemaSetup)";
-    const TEARDOWN: &str = "  def teardown\n  end";
+    const SETUP: &str = STUB_LIFECYCLE_SETUP;
+    const TEARDOWN: &str = STUB_LIFECYCLE_TEARDOWN;
 
     if helper.contains("Mocha::API") || helper.contains("HttpStub.clear") {
         return;
@@ -13573,6 +13576,7 @@ fn patch_stub_lifecycle(helper: &mut String, with_mocha: bool) {
         };
         helper.replace_range(at..at + SETUP.len(), &with_include);
     }
+    // Not left to the next setup's clears: the shim loads the fixtures before it, and their ERB would read this test's stubs.
     // The slots' own verifies run in teardown whether or not the gem is
     // there: a count filed by `expect_<m>(n)` and not met raises here,
     // which the autorun shim charges to the test that filed it — the
@@ -13581,10 +13585,10 @@ fn patch_stub_lifecycle(helper: &mut String, with_mocha: bool) {
     if let Some(at) = helper.find(TEARDOWN) {
         let verified = if with_mocha {
             format!(
-                "  def teardown\n{verifies}    mocha_verify if defined?(Mocha)\n  ensure\n    mocha_teardown if defined?(Mocha)\n  end"
+                "  def teardown\n{verifies}    mocha_verify if defined?(Mocha)\n  ensure\n{clears}    mocha_teardown if defined?(Mocha)\n  end"
             )
         } else {
-            format!("  def teardown\n{verifies}  end")
+            format!("  def teardown\n{verifies}  ensure\n{clears}  end")
         };
         helper.replace_range(at..at + TEARDOWN.len(), &verified);
     }
@@ -17669,6 +17673,17 @@ pub(crate) fn yaml_contains_literal_credentials(content: &str) -> bool {
     match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&scrubbed) {
         Ok(doc) => inspect_value(&doc),
         Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod stub_lifecycle_anchor_tests {
+    // patch_stub_lifecycle skips a splice it cannot find without a word, which took mocha and campfire down at once.
+    #[test]
+    fn the_shipped_test_helper_carries_both_splice_anchors() {
+        let helper = include_str!("../runtime/spinel/test/test_helper.rb");
+        assert!(helper.contains(super::STUB_LIFECYCLE_SETUP), "test_helper.rb lost the setup anchor patch_stub_lifecycle splices at");
+        assert!(helper.contains(super::STUB_LIFECYCLE_TEARDOWN), "test_helper.rb lost the teardown anchor patch_stub_lifecycle splices at");
     }
 }
 
