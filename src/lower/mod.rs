@@ -143,6 +143,7 @@ pub(crate) mod active_record_instance_methods;
 pub(crate) mod active_support_instance_methods;
 pub mod route_param_recall;
 pub mod expect_string_key;
+pub(crate) mod forgery_strategy;
 pub mod defined_ivar_memo;
 pub mod defined_const_fold;
 mod diverging_args;
@@ -926,7 +927,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("params_residue");
     params_permit::apply_params_permit_lowering(app);
     ran!("params_permit");
-    controller_to_library::params::lower_value_reads(app);
+    controller_to_library::params::lower_value_reads(
+        app,
+        matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
+    );
     ran!("params_value_reads");
     diags.extend(indifferent_access::apply_indifferent_access_lowering(app));
     ran!("indifferent_access");
@@ -2087,6 +2091,7 @@ pub fn module_funcs_to_library_class(
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
