@@ -388,15 +388,10 @@ pub(super) fn ingest_model_with_enum_constants(
                             enum_validated.push(expanded.column.clone());
                         }
                         if let Some(mapping) = expanded.mapping {
-                            if mapping
-                                .iter()
-                                .all(|(label, stored)| matches!(stored, Literal::Str { value } if value == label))
-                            {
-                                class_consts.note_enum_labels(
-                                    expanded.column.as_str(),
-                                    mapping.iter().map(|(label, _)| label.clone()).collect(),
-                                );
-                            }
+                            class_consts.note_enum_labels(
+                                expanded.column.as_str(),
+                                mapping.iter().map(|(label, _)| label.clone()).collect(),
+                            );
                             enums.insert(expanded.column, mapping);
                         }
                         let mut blank = leading_blank;
@@ -3409,10 +3404,16 @@ pub(super) struct ClassConsts {
     element_hash_keys: crate::det::HashMap<String, Vec<Literal>>,
     /// An enum the class body declared so far, by the class method Rails
     /// names after it (`enum :status` → `statuses`): its labels, which
-    /// `statuses.keys` answers. Only an enum whose every label is also the
-    /// String it stores (`{ password: "password" }`): a lowered check
-    /// reads the stored value, and only there do the two agree.
+    /// `statuses.keys` answers. The labels, whatever the enum stores: the
+    /// lowered check turns them into stored values where it reads those
+    /// (`model_to_library::validations`).
     enum_labels: crate::det::HashMap<String, Vec<String>>,
+    /// Where the body reads one of its own enums through its own name
+    /// (`Product.statuses` in `class Product`), by the call's offsets.
+    own_enum_reads: crate::det::HashSet<(usize, usize)>,
+    /// Where it reads `statuses` or `self.statuses` and a class method of
+    /// that name is defined over the enum's.
+    redefined_reads: crate::det::HashSet<(usize, usize)>,
     enum_key_lists: crate::det::HashMap<(usize, usize), Vec<Literal>>,
     enum_key_constants: crate::det::HashSet<String>,
 }
@@ -3692,11 +3693,14 @@ impl ClassConsts {
             if constant_id_str(&call.name()) == "freeze" && call.arguments().is_none() && call.block().is_none() {
                 return self.hash_keys_of(&call.receiver()?);
             }
-            // `statuses` (or `self.statuses`): an enum this body declared
-            // above, whose mapping's keys are its labels as Strings.
+            // `statuses` (or `self.statuses`, `Product.statuses`): an enum
+            // this body declared above, whose mapping's keys are its labels
+            // as Strings.
             if call.arguments().is_none()
                 && call.block().is_none()
-                && call.receiver().is_none_or(|r| r.as_self_node().is_some())
+                && (self.own_enum_reads.contains(&(node.location().start_offset(), node.location().end_offset()))
+                    || call.receiver().is_none_or(|r| r.as_self_node().is_some())
+                        && !self.redefined_reads.contains(&(node.location().start_offset(), node.location().end_offset())))
             {
                 let labels = self.enum_labels.get(constant_id_str(&call.name()))?;
                 return Some(labels.iter().map(|l| Literal::Str { value: l.clone() }).collect());
@@ -3981,16 +3985,24 @@ impl ClassConsts {
             constants: &'a enum_constants::EnumConstants,
             owners: &'a [String],
             lists: &'a mut crate::det::HashMap<(usize, usize), Vec<Literal>>,
+            own: &'a mut crate::det::HashSet<(usize, usize)>,
+            redefined: &'a mut crate::det::HashSet<(usize, usize)>,
         }
         impl<'pr> ruby_prism::Visit<'pr> for Lists<'_> {
             fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
                 if let Some(list) = self.constants.enum_key_list(&node.as_node(), self.owners) {
                     self.lists.insert((node.location().start_offset(), node.location().end_offset()), list);
                 }
+                if self.constants.reads_own_enum(node, self.owners) {
+                    self.own.insert((node.location().start_offset(), node.location().end_offset()));
+                }
+                if self.constants.redefines_own_read(node, self.owners) {
+                    self.redefined.insert((node.location().start_offset(), node.location().end_offset()));
+                }
                 ruby_prism::visit_call_node(self, node);
             }
         }
-        let mut lists = Lists { constants, owners, lists: &mut self.enum_key_lists };
+        let mut lists = Lists { constants, owners, lists: &mut self.enum_key_lists, own: &mut self.own_enum_reads, redefined: &mut self.redefined_reads };
         for stmt in stmts {
             ruby_prism::Visit::visit(&mut lists, stmt);
         }
