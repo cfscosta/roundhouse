@@ -3927,9 +3927,12 @@ fn analyzed_record_return(controller: &Controller, name: &Symbol, sig: &Ty) -> T
     if !matches!(*f.ret, Ty::Untyped) {
         return sig.clone();
     }
-    let Some(body_ty) = controller.actions().find(|a| &a.name == name).and_then(|a| a.body.ty.clone()) else {
+    let Some(action) = controller.actions().find(|a| &a.name == name) else { return sig.clone() };
+    // Not with an early `return`: the body's type is only its last value's, which leaves the returned ones out.
+    if has_return(&action.body) {
         return sig.clone();
-    };
+    }
+    let Some(body_ty) = action.body.ty.clone() else { return sig.clone() };
     let record = |t: &Ty| matches!(t, Ty::Class { .. });
     let ok = match &body_ty {
         Ty::Class { .. } => true,
@@ -3942,6 +3945,15 @@ fn analyzed_record_return(controller: &Controller, name: &Symbol, sig: &Ty) -> T
     let mut f = f.clone();
     f.ret = std::sync::Arc::new(body_ty);
     Ty::Fn(f)
+}
+
+fn has_return(e: &Expr) -> bool {
+    if matches!(&*e.node, ExprNode::Return { .. }) {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || (!matches!(&*c.node, ExprNode::Lambda { .. }) && has_return(c)));
+    found
 }
 
 fn with_analyzed_ivar_reads(

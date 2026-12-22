@@ -84,6 +84,12 @@ fn scoped_app() -> emit_and_run::Overlay {
         .edit("app/controllers/articles_controller.rb", "class ArticlesController < ApplicationController\n", "class ArticlesController < ApplicationController\n  include Scoped\n")
         .edit("app/controllers/articles_controller.rb", "    @articles = Article.includes(:comments).order(created_at: :desc)", "    @articles = Article.includes(:comments).newest_first")
         .edit("app/controllers/articles_controller.rb", "  def show\n  end", "  def show\n    @commenters = scoped(@article.comments).by_commenter.map(&:commenter)\n    @first = scoped(@article.comments, column: :article_id).by_commenter.first\n    @oldest = scoped(Article.first.comments).by_commenter.first\n    @mine = scoped(current_article.comments).by_commenter.to_a\n  end")
+        .edit("app/views/articles/show.html.erb", "<h2", "<p id=\"scoped\"><%= @commenters.join(\",\") %>|<%= @first&.commenter %>|<%= @mine.map(&:commenter).join(\",\") %></p>\n<h2")
+        .edit(
+            "test/controllers/articles_controller_test.rb",
+            "    assert_select \"h2\", \"Comments\"\n",
+            "    assert_select \"h2\", \"Comments\"\n    names = @article.comments.order(:commenter).map(&:commenter)\n    assert_select \"#scoped\", \"#{names.join(\",\")}|#{names.first}|#{names.join(\",\")}\"\n",
+        )
         .edit("app/controllers/application_controller.rb", "  stale_when_importmap_changes\n", "  stale_when_importmap_changes\n\n  private\n\n  def current_article\n    @current_article ||= Article.find(params.expect(:id)) if params[:id]\n  end\n")
 }
 
@@ -118,4 +124,13 @@ fn a_parent_helpers_association_is_seeded_beside_a_same_named_one() {
     let (_, errors) = overlay().emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.is_empty(), "{errors:#?}");
     overlay().run_test("test/controllers/articles_controller_test.rb").assert_passes();
+}
+
+/// An association read loaded into records first (`comments.select { … }`) is records, not the relation.
+#[test]
+fn an_association_read_loaded_first_is_reported() {
+    let errors = scoped_app()
+        .edit("app/controllers/articles_controller.rb", "    @articles = Article.includes(:comments).newest_first", "    @articles = Article.includes(:comments).newest_first\n    @picked = scoped(Article.first.comments.select { |c| c.body.present? })")
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:#?}");
 }
