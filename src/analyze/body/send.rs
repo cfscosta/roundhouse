@@ -2698,6 +2698,16 @@ impl<'a> BodyTyper<'a> {
                 if id.0.as_str() == "BigDecimal" {
                     return bigdecimal_method(method, call_args).unwrap_or_else(unknown);
                 }
+                // Ruby answers a Float for Rational arithmetic with a Float operand.
+                if instance_receiver
+                    && id.0.as_str() == "Rational"
+                    && matches!(method.as_str(), "+" | "-" | "*" | "/" | "%" | "**")
+                    && call_args.first().is_some_and(|a| matches!(a.ty, Some(Ty::Float)))
+                    && !self.classes().get(id).is_some_and(|c| c.source_instance_methods.contains(method))
+                {
+                    // Not Float for `**`: a negative base to a fractional power answers a Complex.
+                    return if method.as_str() == "**" { Ty::Untyped } else { Ty::Float };
+                }
                 if instance_receiver
                     && id.0.as_str() == "Rational"
                     && matches!(method.as_str(), "round" | "floor" | "ceil" | "truncate")
@@ -5235,9 +5245,9 @@ pub(super) fn int_method(method: &Symbol) -> Ty {
         "nonzero?" => Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() },
         // `upto` / `downto` / `step` return the receiver with a block and
         // an Enumerator without one; the two are not told apart here.
-        // `to_d` / `to_r` / `to_c` build BigDecimal / Rational / Complex,
-        // which the registry does not model.
-        "to_r" | "to_c" | "rationalize" | "coerce" => Ty::Untyped,
+        // `to_c` builds a Complex, which the registry does not model.
+        "to_r" | "rationalize" => Ty::Class { id: ClassId(Symbol::from("Rational")), args: vec![].into() },
+        "to_c" | "coerce" => Ty::Untyped,
         // ActiveSupport Numeric duration helpers — `1.day`, `2.hours`,
         // `30.minutes`, etc. Each returns an ActiveSupport::Duration
         // instance; we don't model that structurally so propagate
@@ -5313,6 +5323,7 @@ pub(super) fn float_method(method: &Symbol, args: &[crate::expr::Expr]) -> Ty {
     match method.as_str() {
         "to_s" | "inspect" => Ty::Str,
         "to_d" => bigdecimal(),
+        "to_r" | "rationalize" => Ty::Class { id: ClassId(Symbol::from("Rational")), args: vec![].into() },
         "round" | "ceil" | "floor" | "truncate" => digits_rounding(args, Ty::Float),
         "to_i" | "to_int" => Ty::Int,
         "to_f" | "abs" | "fdiv" | "clamp" | "modulo" => Ty::Float,

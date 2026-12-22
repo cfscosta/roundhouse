@@ -10547,6 +10547,15 @@ pub(crate) fn zoneless_in_time_zone(expr: &Expr) -> Option<&Expr> {
     (named && string_or_nil(r.ty.as_ref())).then_some(r)
 }
 
+/// `Time.zone` (or `::Time.zone`).
+pub(crate) fn is_time_zone_call(e: &Expr) -> bool {
+    matches!(&*e.node,
+        ExprNode::Send { recv: Some(z), method, args, block: None, .. }
+            if method.as_str() == "zone" && args.is_empty()
+                && matches!(&*z.node, ExprNode::Const { path }
+                    if path.last().is_some_and(|s| s.as_str() == "Time") && path[..path.len() - 1].iter().all(|s| s.as_str().is_empty())))
+}
+
 // Not left as `Time.parse`: a time-only string takes its date from now, and `travel_to` moves only `ActiveSupport.now`.
 fn rewrite_time_parse(expr: &mut Expr) {
     expr.node.for_each_child_mut(&mut |c| rewrite_time_parse(c));
@@ -10565,6 +10574,17 @@ fn rewrite_time_parse(expr: &mut Expr) {
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node else {
         return;
     };
+    if method.as_str() == "strptime" && args.len() == 2 && is_time_zone_call(r) {
+        let args = args.clone();
+        *expr.node = ExprNode::Send {
+            recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
+            method: Symbol::from("zone_strptime"),
+            args,
+            block: None,
+            parenthesized: true,
+        };
+        return;
+    }
     if method.as_str() != "parse" || args.len() != 1 {
         return;
     }
