@@ -7465,7 +7465,7 @@ impl Analyzer {
                     let children = children.get_or_insert_with(|| self.subclasses_by_parent());
                     let below = self.overrides_below(children, defined, class_id, &key, from.as_ref());
                     let beside = if *recv == SiteRecv::Instance && !defined.contains(&key) && self.classes.get(class_id).is_some_and(|c| c.is_module) {
-                        lookups.get_or_insert_with(|| self.module_hosts(defined)).answers(defined, class_id, method)
+                        lookups.get_or_insert_with(|| self.module_hosts(defined)).answers(defined, class_id, method, from.as_ref())
                     } else {
                         Vec::new()
                     };
@@ -7563,13 +7563,21 @@ impl Analyzer {
             }
         }
         let mut hosts = ModuleHosts { lookups: Vec::new(), by_module: HashMap::default(), names: defined.iter().map(|key| &key.1).collect() };
-        for id in self.classes.keys() {
-            let mut lookup = Vec::new();
-            let mut cur = Some(id);
-            while let Some(class) = cur.filter(|c| !lookup.contains(c) && lookup.len() < 512) {
-                lookup.push(class);
-                modules(&self.classes, class, &mut lookup);
-                cur = self.classes.get(class).and_then(|c| c.parent.as_ref());
+        for (id, _) in self.classes.iter().filter(|(_, c)| !c.is_module) {
+            let mut chain = vec![id];
+            while let Some(parent) = self.classes.get(chain[chain.len() - 1]).and_then(|c| c.parent.as_ref())
+                && chain.len() < 64
+                && !chain.contains(&parent)
+            {
+                chain.push(parent);
+            }
+            // From the top down: Ruby adds no module a superclass has already.
+            let mut lookup: Vec<&ClassId> = Vec::new();
+            for class in chain.into_iter().rev() {
+                let mut own = lookup.clone();
+                modules(&self.classes, class, &mut own);
+                let added = own.split_off(lookup.len());
+                lookup = std::iter::once(class).chain(added).chain(lookup).collect();
             }
             if lookup.len() > 1 {
                 for module in lookup.iter().filter(|c| self.classes.get(**c).is_some_and(|c| c.is_module)) {
@@ -11801,16 +11809,19 @@ struct ModuleHosts<'a> {
 
 impl ModuleHosts<'_> {
     /// The `def`s a module's call on its own `self` reaches when it defines none itself: in each class that includes
-    /// it, the nearest one (aasm's persistence module calls a method its ORM module defines).
-    fn answers(&self, defined: &BTreeSet<ParamKey>, module: &ClassId, method: &Symbol) -> Vec<ParamKey> {
+    /// it, the nearest one (aasm's persistence module calls a method its ORM module defines). Not in a class that never
+    /// runs the calling method, `from`, as the module wrote it.
+    fn answers(&self, defined: &BTreeSet<ParamKey>, module: &ClassId, method: &Symbol, from: Option<&Symbol>) -> Vec<ParamKey> {
         if !self.names.contains(method) {
             return Vec::new();
         }
+        let nearest = |lookup: &Vec<&ClassId>, name: &Symbol| {
+            lookup.iter().map(|owner| ((*owner).clone(), name.clone(), MethodReceiver::Instance)).find(|key| defined.contains(key))
+        };
         let hosts = self.by_module.get(module).into_iter().flatten().map(|i| &self.lookups[*i]);
         let found: BTreeSet<ParamKey> = hosts
-            .filter_map(|lookup| {
-                lookup.iter().map(|owner| ((*owner).clone(), method.clone(), MethodReceiver::Instance)).find(|key| defined.contains(key))
-            })
+            .filter(|lookup| from.is_none_or(|from| nearest(lookup, from).is_none_or(|key| key.0 == *module)))
+            .filter_map(|lookup| nearest(lookup, method))
             .collect();
         found.into_iter().collect()
     }
