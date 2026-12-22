@@ -1414,6 +1414,16 @@ impl LibraryClass {
         }
     }
 
+    /// The subclass a generated base serves: `X` for the base of a
+    /// `class X < Struct.new(…)` or `class X < Data.define(…)`.
+    pub(crate) fn generated_base_owner(&self) -> Option<&Symbol> {
+        match &self.origin {
+            Some(LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner),
+            Some(LibraryClassOrigin::DataDefine { superclass_of, .. }) => superclass_of.as_ref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn data_class_constant(&self, index: usize) -> bool {
         matches!(&self.origin, Some(LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) if index >= *start)
     }
@@ -1563,6 +1573,10 @@ pub enum LibraryClassOrigin {
         span: Span,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class_constant_start: Option<usize>,
+        /// The full path of `X` when this is the generated base of a
+        /// `class X < Data.define(:a, :b)`, as `StructSuperclass`'s `owner`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        superclass_of: Option<Symbol>,
     },
     /// The `Oj` stand-in an app under `Oj.mimic_JSON` reaches (`ingest::oj`).
     Oj,

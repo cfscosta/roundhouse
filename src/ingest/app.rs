@@ -12954,7 +12954,7 @@ fn record_library_ingest_failure(app: &mut App, path: &str, err: &IngestError) {
 /// The classes of `classes` the file declares in `outer`'s body: named
 /// under it, or written inside it with a rooted name (`class ::Parser`
 /// in a model is top-level, though only this walk reaches it). The
-/// generated base of a kept `class X < Struct.new(...)` is kept with it,
+/// generated base of a kept `class X < Struct.new(...)` or `class X < Data.define(...)` is kept with it,
 /// whatever its name.
 fn nested_under(
     source: &[u8],
@@ -12965,13 +12965,9 @@ fn nested_under(
     let parsed = super::prism::parse_silent(source);
     let inside = super::util::declared_inside(&parsed.node(), outer.0.as_str());
     let declared = |name: &str| name.starts_with(&prefix) || inside.contains(name);
-    let struct_owner = |c: &crate::dialect::LibraryClass| match &c.origin {
-        Some(crate::dialect::LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner.as_str().to_string()),
-        _ => None,
-    };
     classes
         .into_iter()
-        .filter(|c| declared(c.name.0.as_str()) || struct_owner(c).is_some_and(|owner| declared(&owner)))
+        .filter(|c| declared(c.name.0.as_str()) || c.generated_base_owner().is_some_and(|owner| declared(owner.as_str())))
         .collect()
 }
 
@@ -12980,17 +12976,14 @@ fn nested_under(
 /// Struct.new(:tag)` beside `class Pair < Struct.new(:value)`, in this opening of the owner or another), the two
 /// would be one class and the later `initialize` would replace the earlier. Ruby's base is anonymous, so it takes
 /// the first of `XStruct2`, `XStruct3`, … that nothing names, and the classes that inherit it follow (#2562).
+/// The `XData` of a `class X < Data.define(…)` moves the same way.
 ///
 /// Every name is compared as the constant path Ruby resolves it to: what a reopened `Object` declares (`class Object;
 /// PairStruct2 = 5; end`, a class or module in its body, or a struct subclass whose base is `Object::PairStruct`) is
 /// recorded under `Object::` and is the top-level name, and a file of constants alone writes its constants at the
 /// top level.
 fn rename_colliding_struct_bases(app: &mut App, initializer_defined: &[crate::dialect::LibraryClass]) {
-    use crate::dialect::{LibraryClass, LibraryClassOrigin};
-    let owner_of = |lc: &LibraryClass| match &lc.origin {
-        Some(LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner.clone()),
-        _ => None,
-    };
+    let owner_of = |lc: &crate::dialect::LibraryClass| lc.generated_base_owner().cloned();
     let canonical = |name: &str| name.strip_prefix("Object::").unwrap_or(name).to_string();
     let mut taken: HashSet<String> = HashSet::default();
     // A class or module's own name (a generated base's is what may move) and its constants: the support files' and,

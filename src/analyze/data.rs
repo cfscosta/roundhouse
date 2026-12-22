@@ -113,6 +113,12 @@ pub(super) fn register(
         let Some(info) = classes.get_mut(&class.name) else { continue };
         let instance = add_data_methods(app, info, &class.name, members.iter().cloned());
         factories.insert(span, instance);
+        // `class X < Data.define(…)`: `X.new` and `X#with` answer an `X`, not its generated base.
+        if let Some(owner) = class.generated_base_owner().map(|owner| ClassId(owner.clone()))
+            && let Some(info) = classes.get_mut(&owner)
+        {
+            add_data_methods(app, info, &owner, members.iter().cloned());
+        }
     }
     factories
 }
