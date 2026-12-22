@@ -1693,22 +1693,9 @@ impl<'a> BodyTyper<'a> {
     /// `method_missing`'s, or an untyped one) rather than absent.
     fn descendant_instance_answers_known(&self, of: &ClassId, method: &Symbol) -> Option<Vec<Ty>> {
         let classes = self.classes();
-        let below = |id: &ClassId| {
-            let mut seen = crate::det::HashSet::default();
-            let mut current = classes.get(id).and_then(|c| c.parent.clone());
-            while let Some(p) = current {
-                if &p == of {
-                    return true;
-                }
-                if !seen.insert(p.clone()) {
-                    break;
-                }
-                current = classes.get(&p).and_then(|c| c.parent.clone());
-            }
-            false
-        };
         let mut out: Vec<Ty> = Vec::new();
-        for (id, cls) in classes.iter().filter(|(id, _)| below(id)) {
+        for id in self.strict_descendants(of).iter() {
+            let Some(cls) = classes.get(id) else { continue };
             // Not a subclass whose answer comes from a module it mixes in: dispatch reads it in an order this does not.
             if !cls.instance_methods.contains_key(method) && cls.includes.iter().any(|m| self.lookup_in_module(m, method).is_some()) {
                 return None;

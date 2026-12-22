@@ -687,6 +687,8 @@ pub struct BodyTyper<'a> {
     /// statement in the enclosing `Seq` (so a subsequent read of `Const` is not stamped as
     /// `DiagnosticKind::Unsupported { construct: "constant" }`).
     dynamically_loaded_constants: std::cell::RefCell<crate::det::HashSet<String>>,
+    /// [`Self::strict_descendants`] per class asked about: `classes` does not change while this typer lives.
+    strict_descendants: std::cell::RefCell<HashMap<ClassId, std::sync::Arc<[ClassId]>>>,
 }
 
 impl<'a> BodyTyper<'a> {
@@ -973,7 +975,33 @@ impl<'a> BodyTyper<'a> {
             scope_bindings: std::cell::RefCell::new(None),
             block_selector_param: std::cell::RefCell::new(None),
             dynamically_loaded_constants: std::cell::RefCell::new(crate::det::HashSet::default()),
+            strict_descendants: std::cell::RefCell::new(HashMap::default()),
         }
+    }
+
+    /// The classes whose parent chain reaches `of`, in `classes`' iteration order.
+    pub(super) fn strict_descendants(&self, of: &ClassId) -> std::sync::Arc<[ClassId]> {
+        if let Some(found) = self.strict_descendants.borrow().get(of) {
+            return found.clone();
+        }
+        let classes = self.classes();
+        let below = |id: &ClassId| {
+            let mut seen = crate::det::HashSet::default();
+            let mut current = classes.get(id).and_then(|c| c.parent.clone());
+            while let Some(p) = current {
+                if &p == of {
+                    return true;
+                }
+                if !seen.insert(p.clone()) {
+                    break;
+                }
+                current = classes.get(&p).and_then(|c| c.parent.clone());
+            }
+            false
+        };
+        let found: std::sync::Arc<[ClassId]> = classes.keys().filter(|id| below(id)).cloned().collect();
+        self.strict_descendants.borrow_mut().insert(of.clone(), found.clone());
+        found
     }
 
     /// Retype lambdas stored in this sequence once a later statement has
@@ -2245,22 +2273,7 @@ impl<'a> BodyTyper<'a> {
 
     // A value typed `A` may be an instance of a subclass of A, whose own `try`, `respond_to?` or method answers.
     fn descendants_never_answer(&self, of: &ClassId, asked: &Symbol) -> bool {
-        let classes = self.classes();
-        let below = |id: &ClassId| {
-            let mut seen = crate::det::HashSet::default();
-            let mut current = classes.get(id).and_then(|c| c.parent.clone());
-            while let Some(p) = current {
-                if &p == of {
-                    return true;
-                }
-                if !seen.insert(p.clone()) {
-                    break;
-                }
-                current = classes.get(&p).and_then(|c| c.parent.clone());
-            }
-            false
-        };
-        classes.keys().filter(|id| below(id)).all(|id| {
+        self.strict_descendants(of).iter().all(|id| {
             self.never_responds(&Ty::Class { id: id.clone(), args: Vec::new().into() }, asked)
                 && !self.chain_defines(id, &Symbol::from("try"))
                 && !self.chain_defines(id, &Symbol::from("respond_to?"))
