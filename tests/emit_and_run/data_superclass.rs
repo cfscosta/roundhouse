@@ -113,9 +113,35 @@ fn other_data_superclasses_stay_reported() {
     for source in [
         "class Card < Data.define(*MEMBERS)\nend\n",
         "class Card < Data.define(:face, :face)\nend\n",
+        "class Card < factory::Data.define(:face)\nend\n",
+        "module Shop\n  class Data\n    def self.define(*) = Class.new\n  end\n\n  class Card < Data.define(:face)\n  end\nend\n",
         "class Card < (Data.define(:face) { def label = face })\nend\n",
     ] {
         let (_, errors) = emit_and_run::empty_app().write("app/models/card.rb", source).emit(roundhouse::project::BuildTarget::Ruby);
         assert!(errors.iter().any(|error| error.contains("superclass")), "{source}: {errors:#?}");
+    }
+}
+
+/// `Shop::Data` loads before the generated base, which still inherits from the built-in `Data`.
+#[test]
+fn a_rooted_data_is_the_built_in_one_beside_an_app_s_own() {
+    let run = emit_and_run::empty_app()
+        .write("app/models/shop/data.rb", "module Shop\n  class Data\n    def label = \"mine\"\n  end\nend\n")
+        .write("app/models/shop/card.rb", "module Shop\n  class Card < ::Data.define(:face)\n    def label = \"card #{face}\"\n  end\nend\n")
+        .run_ruby("Shop::Data.new\ngot = [Shop::Card.new(face: 1).label, Shop::Data.new.label]\nraise got.inspect unless got == [\"card 1\", \"mine\"]\n");
+    run.assert_passes();
+}
+
+/// `new` and `with` answer the class that receives them, at any depth.
+#[test]
+fn a_subclass_of_a_data_subclass_keeps_its_own_type() {
+    use roundhouse::{ident::{ClassId, Symbol}, ty::Ty};
+    let source = "class Profile < Data.define(:locale)\nend\nclass Wide < Profile\n  def self.made = Wide.new(locale: 1)\n  def self.moved = Wide.new(locale: 1).with(locale: 2)\nend\n";
+    let tree = [(std::path::PathBuf::from("app/models/profile.rb"), source.as_bytes().to_vec())].into_iter().collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+    roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
+    let wide = app.library_classes.iter().find(|class| class.name.0.as_str() == "Wide").expect("Wide");
+    for method in &wide.methods {
+        assert_eq!(method.body.ty, Some(Ty::Class { id: ClassId(Symbol::from("Wide")), args: vec![].into() }), "{}", method.name);
     }
 }
