@@ -467,6 +467,8 @@ mod helper_translate;
 mod helper_escape;
 #[path = "emit_and_run/helper_escape_args.rs"]
 mod helper_escape_args;
+#[path = "emit_and_run/helper_name_on_ancestor.rs"]
+mod helper_name_on_ancestor;
 #[path = "emit_and_run/helper_memo_per_request.rs"]
 mod helper_memo_per_request;
 #[path = "emit_and_run/controller_view_assigns.rs"]
@@ -896,6 +898,8 @@ mod attribute_api_boolean_cast;
 mod hash_fetch_one_arg;
 #[path = "emit_and_run/numericality_unknown_option.rs"]
 mod numericality_unknown_option;
+#[path = "emit_and_run/numericality_equal_to_other_than.rs"]
+mod numericality_equal_to_other_than;
 #[path = "emit_and_run/belongs_to_nil_writer.rs"]
 mod belongs_to_nil_writer;
 #[path = "emit_and_run/model_defined_guard.rs"]
@@ -23754,6 +23758,8 @@ mod record_as_json_in_literal;
 mod empty_base_list_override;
 #[path = "emit_and_run/record_instance_methods.rs"]
 mod record_instance_methods;
+#[path = "emit_and_run/subclass_redeclared_association.rs"]
+mod subclass_redeclared_association;
 #[path = "emit_and_run/relation_argument.rs"]
 mod relation_argument;
 #[path = "emit_and_run/relation_beside_a_join.rs"]

@@ -6563,6 +6563,10 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    // rails_pulse is a Rails Engine gem (its entry file requires ActiveSupport::Concern
+    // and Railties, which the standalone Ruby/JRuby tree does not load). Ship
+    // Roundhouse's pure-Ruby `runtime/gems/rails_pulse` package instead.
+    apply_ruby_rails_pulse_package(&mut files, app)?;
     // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
     // tests (`require Rails.root.join("db/migrate/...")`) can load and
     // execute them against `ActiveRecord::Migration` at runtime.
@@ -10791,6 +10795,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // `packages/strscan` and `packages/zlib` on spinel; no strict runtime carries either.
         | "StringScanner" | "Zlib::GzipWriter" | "Zlib::Deflate" | "Zlib::GzipReader" | "Zlib::Error"
         | "Zlib::BEST_COMPRESSION" | "Zlib::MAX_WBITS" | "Zlib::FINISH"
+        | "Nokogiri::VERSION"
         | "OpenSSL::Digest::SHA1" | "OpenSSL::Digest::SHA256"
         | "OpenSSL::Digest::SHA384" | "OpenSSL::Digest::SHA512" | "OpenSSL" | "OpenSSL::KDF"
         | "OpenSSL::PKey" | "OpenSSL::PKey::PKey" | "OpenSSL::PKey::EC" | "OpenSSL::PKey::EC::Group"
@@ -11498,6 +11503,17 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("Zlib::{flag} is a bundled zlib constant, which the {target} runtime does not supply"),
             );
         }
+        if !matches!(target, "jruby" | "spinel")
+            && let crate::expr::ExprNode::Const { path } = &*expr.node
+            && path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).eq(["Nokogiri", "VERSION"])
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "bundled_constant",
+                format!("Nokogiri::VERSION is a nokogiri gem constant, which the {target} runtime does not supply"),
+            );
+        }
         // A Hash value, so the class/module gate does not see it either.
         if !matches!(target, "jruby" | "spinel")
             && let crate::expr::ExprNode::Const { path } = &*expr.node
@@ -12130,6 +12146,47 @@ fn apply_gem_packages(files: &mut Vec<(String, String)>, app: &App) -> Result<()
         .find(|(p, _)| p == "boot.rb")
         .ok_or("apply_gem_packages: no boot.rb")?;
     let at = boot.find(ANCHOR).ok_or("apply_gem_packages: boot.rb lost its runtime/request_hooks require")? + ANCHOR.len();
+    boot.insert_str(at, &boot_lines);
+    Ok(())
+}
+
+/// Ship Roundhouse's pure-Ruby `rails_pulse` remote-mode package on Ruby/JRuby
+/// trees when the app loads `rails_pulse`: the upstream gem is a Rails Engine
+/// requiring `ActiveSupport::Concern` and `Rails::Engine` at require time.
+fn apply_ruby_rails_pulse_package(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    const ANCHOR: &str = "require_relative \"runtime/gem_facades\"\n";
+    let Some(lock) = app.gem_lock.as_ref() else { return Ok(()) };
+    let Some(package) = crate::gems::GEM_PACKAGES.iter().find(|p| p.gem == "rails_pulse") else {
+        return Ok(());
+    };
+    if !package_loads(lock, package) {
+        return Ok(());
+    }
+    let dir = format!("runtime/gems/{}", package.dir);
+    crate::runtime_files::walk_into(&dir, &format!("{dir}/"), files)?;
+    let mut boot_lines = format!("require_relative \"{dir}/{}\"\n", package.entry);
+    let settings: Vec<&str> = app
+        .gem_package_settings
+        .iter()
+        .filter(|s| s.gem == package.gem && s.carried())
+        .map(|s| s.statement.as_str())
+        .collect();
+    if !settings.is_empty() {
+        boot_lines.push_str(&format!("# {}'s settings from config/initializers.\n", package.gem));
+        for statement in settings {
+            boot_lines.push_str(statement);
+            boot_lines.push('\n');
+        }
+    }
+    let (_, boot) = files
+        .iter_mut()
+        .rev()
+        .find(|(p, _)| p == "boot.rb")
+        .ok_or("apply_ruby_rails_pulse_package: no boot.rb")?;
+    let at = boot
+        .find(ANCHOR)
+        .ok_or("apply_ruby_rails_pulse_package: boot.rb lost its runtime/gem_facades require")?
+        + ANCHOR.len();
     boot.insert_str(at, &boot_lines);
     Ok(())
 }

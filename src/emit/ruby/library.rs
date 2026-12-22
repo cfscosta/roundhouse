@@ -7060,6 +7060,11 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 .map(|m| (lc.name.clone(), m.name.clone()))
         })
         .collect();
+    // Every opening of each library class, by name: the ancestry walk below runs once per class in `lcs`.
+    let mut openings: HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>> = HashMap::default();
+    for c in &app.library_classes {
+        openings.entry(&c.name).or_default().push(c);
+    }
     for lc in lcs.iter_mut() {
         // CONTROLLERS in the index provide `helper_method`s to views:
         // only the call-site rewrite applies to them — their methods
@@ -7150,21 +7155,26 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 if class != &lc.name {
                     order.push(class);
                 }
-                let parts: Vec<&crate::dialect::LibraryClass> = app.library_classes.iter().filter(|c| &c.name == class).collect();
+                let parts: &[&crate::dialect::LibraryClass] = openings.get(class).map_or(&[], Vec::as_slice);
                 // Popped last-in first: the parent goes on before the modules, which come off last included first.
                 pending.extend(parts.iter().filter_map(|p| p.parent.as_ref()));
                 pending.extend(parts.iter().flat_map(|p| p.includes.iter()));
             }
-            for name in app.helper_method_index.keys() {
-                let first = order.iter().find(|class| {
-                    app.library_classes
-                        .iter()
-                        .filter(|c| &c.name == **class)
-                        .any(|c| c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == *name))
-                });
+            // Each helper name goes to the first class in `order` that defines it.
+            let mut answered = crate::det::HashSet::default();
+            for class in &order {
                 // The same test that turns a helper module's methods into its functions (`is_helper_module`).
-                if first.is_some_and(|class| !helper_modules.contains(*class) || controller_names.contains(*class)) {
-                    inherited_instance.insert(name.clone());
+                let keeps_call = !helper_modules.contains(*class) || controller_names.contains(*class);
+                for c in openings.get(*class).into_iter().flatten() {
+                    for m in &c.methods {
+                        if m.receiver == MethodReceiver::Instance
+                            && app.helper_method_index.contains_key(&m.name)
+                            && answered.insert(m.name.clone())
+                            && keeps_call
+                        {
+                            inherited_instance.insert(m.name.clone());
+                        }
+                    }
                 }
             }
             // A concern's bare call runs on the class that includes it, so
@@ -15005,6 +15015,26 @@ fn emit_library_class_decl_inner(
     };
     let render_method = |s: &mut String, m: &MethodDef| {
         if render_conditional(s, m) {
+            return;
+        }
+        // On CRuby/JRuby, a tableless `ActiveModel::Model`/`Validations` class
+        // does not inherit `ActiveRecord::Base#errors`, so wrap its synthetic
+        // `@errors` accumulator in `ActiveRecord::Base::ErrorMessages` just
+        // like `ActiveRecord::Base#errors` on the overlay.
+        if app.native_object_extend
+            && lc.parent.is_none()
+            && m.receiver == MethodReceiver::Instance
+            && m.name.as_str() == "errors"
+            && m.name_span.is_synthetic()
+            && m.params.is_empty()
+            && lc.methods.iter().any(|other| other.receiver == MethodReceiver::Instance && other.name.as_str() == "error_details")
+        {
+            writeln!(s, "{body_pad}def errors").unwrap();
+            writeln!(s, "{body_pad}  e = @errors").unwrap();
+            writeln!(s, "{body_pad}  return @errors = ActiveRecord::Base::ErrorMessages.new(self, ActiveRecord::Base::NO_ERROR_MESSAGES) if e.nil?").unwrap();
+            writeln!(s, "{body_pad}  @errors = ActiveRecord::Base::ErrorMessages.new(self, e) if e.instance_of?(Array)").unwrap();
+            writeln!(s, "{body_pad}  @errors").unwrap();
+            writeln!(s, "{body_pad}end").unwrap();
             return;
         }
         if lc.data_define().is_some_and(|(_, span)| m.name_span.file == span.file && m.name_span.start >= span.start && m.name_span.end <= span.end) {
