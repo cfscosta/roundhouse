@@ -1306,6 +1306,11 @@ pub struct LibraryClass {
     /// emitter to re-derive it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nullable_columns: Vec<Symbol>,
+    /// Segments of this class's own name that the source never opened as a lexical scope. A compact
+    /// `module Jquery::Rails` goes through `Jquery` and `Rails`, yet its body is inside only `Jquery::Rails`, so
+    /// a bare `Rails` there is the top-level one. Emitters that nest every segment need this to keep that reading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unopened_name_segments: Vec<Symbol>,
     /// Provenance tag for synthesized classes. `None` for source-derived
     /// classes; populated when the lowerer creates per-resource
     /// specializations (e.g. `<Model>Row`, `<Resource>Params`) so future
@@ -2689,6 +2694,12 @@ pub struct TestModule {
     /// where raw `db/migrate/*.rb` files are carried beside the tests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_requires: Vec<String>,
+    /// Top-level bare gem/library `require "..."` statements written in this
+    /// test file (e.g. `require "puma"`, `require "puma/server"`), excluding
+    /// test-harness and Rails framework entries. Re-emitted on CRuby when the
+    /// gem is available in the app's bundle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gem_requires: Vec<String>,
 }
 
 impl TestModule {
