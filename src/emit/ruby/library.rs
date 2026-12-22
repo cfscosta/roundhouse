@@ -2506,7 +2506,9 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // whose app declares no scope; campfire declares several, which is
     // why it never showed there).
     let mut wants_assoc_lookup = false;
+    let mut wants_cardinality = false;
     crate::lower::for_each_hook_body_ref(app, &mut |body| {
+        wants_cardinality = wants_cardinality || crate::lower::scope_chain::mentions_assoc_cardinality(body, &assocs);
         wants_assoc_lookup = wants_assoc_lookup
             || crate::lower::scope_chain::mentions_assoc_lookup(body, &assocs)
             || crate::lower::scope_chain::mentions_assoc_constructor(body, &assocs)
@@ -2521,7 +2523,10 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             _ => false,
         })
     });
-    if !crate::lower::scope_chain::any_scopes(&scopes)
+    // An app that asks this pass for nothing but a has_many's `size`, `empty?` and `any?` gets those three rewritten
+    // in its methods, and none of what the pass does to a body whole: no relation seeded from an ivar another method
+    // bound, no copy of a shared concern's methods.
+    let cardinality_alone = !crate::lower::scope_chain::any_scopes(&scopes)
         && assoc_class_methods.is_empty()
         && !wants_assoc_lookup
         // An app with no scopes at all can still declare an association
@@ -2530,8 +2535,8 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         && !wants_model_chain
         && !has_uniqueness_conditions
         && query_arguments.is_empty()
-        && app.relation_params.chained.is_empty()
-    {
+        && app.relation_params.chained.is_empty();
+    if cardinality_alone && !wants_cardinality {
         return;
     }
     drop(_span);
@@ -2539,6 +2544,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     let names = crate::lower::scope_chain::all_scope_names(&scopes);
     let user_returns = crate::lower::scope_chain::build_user_method_returns(&app.models);
     let unique_keys = crate::lower::scope_chain::build_unique_keys(app);
+    let own_readers = crate::lower::scope_chain::OwnReaders::new(app);
     let regs = crate::lower::scope_chain::Registries {
         scopes: &scopes,
         models: &models,
@@ -2550,6 +2556,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         owner_objects: true,
         controller_body: false,
         relation_params: Some(&app.relation_params),
+        own_readers: Some(&own_readers),
     };
     let controller_names: crate::det::HashSet<&crate::ident::ClassId> =
         app.controllers.iter().map(|c| &c.name).collect();
@@ -2621,7 +2628,9 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                     .flatten()
                     .filter(|owner| model_named.contains_key(owner))
             });
-        if let Some(model) = model_named.get(&lc.name).copied() {
+        if let Some(model) = model_named.get(&lc.name).copied()
+            && !cardinality_alone
+        {
             crate::lower::model_to_library::push_scope_methods(
                 &mut lc.methods,
                 model,
@@ -2662,6 +2671,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                         &models,
                         &assocs,
                         &unique_keys,
+                        None,
                     );
                 }
             }
@@ -2758,7 +2768,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         // one that answers the same in the model (`load_time_stable`).
         let mut includer_copies: Vec<MethodDef> = Vec::new();
         let mut carried_conditionals: Vec<crate::dialect::ConditionalDefinitions> = Vec::new();
-        if is_model {
+        if is_model && !cardinality_alone {
             let chain = app
                 .models
                 .iter()
@@ -2788,6 +2798,8 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 for d in out.params.iter_mut().filter_map(|p| p.default.as_mut()) {
                     if mentions_instance(d) {
                         crate::lower::scope_chain::rewrite_call_site(d, &regs, None, owner);
+                    } else {
+                        crate::lower::scope_chain::rewrite_assoc_cardinality(d, &regs, None, owner);
                     }
                 }
                 out
@@ -2973,7 +2985,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             if m.name.as_str().starts_with("__scope_") {
                 continue;
             }
-            let ivar_seeds = crate::lower::scope_chain::ivar_seeds_for(&m.body, &ivar_bindings);
+            let ivar_seeds = if cardinality_alone {
+                Vec::new()
+            } else {
+                crate::lower::scope_chain::ivar_seeds_for(&m.body, &ivar_bindings)
+            };
             let class_self = (m.receiver == MethodReceiver::Class)
                 .then(|| if is_model { Some(lc.name.clone()) } else { concern_owner.clone() })
                 .flatten();
@@ -3004,6 +3020,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                             crate::lower::scope_chain::defines_own_unscoped(&app.models, class_self.as_ref()),
                         ))
             };
+            let mentions = |e: &Expr| !cardinality_alone && mentions(e);
             if !ivar_seeds.is_empty() {
                 crate::lower::scope_chain::rewrite_call_site_seeded(
                     &mut m.body,
@@ -3014,6 +3031,13 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 );
             } else if mentions(&m.body) {
                 crate::lower::scope_chain::rewrite_call_site(
+                    &mut m.body,
+                    &regs,
+                    class_self.as_ref(),
+                    instance_self.as_ref(),
+                );
+            } else {
+                crate::lower::scope_chain::rewrite_assoc_cardinality(
                     &mut m.body,
                     &regs,
                     class_self.as_ref(),
@@ -3030,6 +3054,13 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 if let Some(d) = p.default.as_mut() {
                     if mentions(d) {
                         crate::lower::scope_chain::rewrite_call_site(
+                            d,
+                            &regs,
+                            class_self.as_ref(),
+                            instance_self.as_ref(),
+                        );
+                    } else {
+                        crate::lower::scope_chain::rewrite_assoc_cardinality(
                             d,
                             &regs,
                             class_self.as_ref(),
@@ -4480,20 +4511,22 @@ pub(crate) fn apply_through_assoc_lowering(lcs: &mut [LibraryClass], app: &App) 
 /// Registries a through association's scope body is threaded through
 /// before it is evaluated on its own model's relation (see
 /// [`through_hop_scope`]).
-struct HopRegistries {
+struct HopRegistries<'a> {
     scopes: crate::lower::scope_chain::ScopeRegistry,
     models: crate::det::HashSet<ClassId>,
     assocs: crate::lower::scope_chain::AssocRegistry,
     unique_keys: crate::lower::scope_chain::UniqueKeys,
+    own_readers: crate::lower::scope_chain::OwnReaders<'a>,
 }
 
-impl HopRegistries {
-    fn build(app: &App) -> Self {
+impl<'a> HopRegistries<'a> {
+    fn build(app: &'a App) -> Self {
         HopRegistries {
             scopes: crate::lower::scope_chain::build_scope_registry(&app.models),
             models: crate::lower::scope_chain::model_set(&app.models),
             assocs: crate::lower::scope_chain::build_assoc_registry_for_app(app),
             unique_keys: crate::lower::scope_chain::build_unique_keys(app),
+            own_readers: crate::lower::scope_chain::OwnReaders::new(app),
         }
     }
 }
@@ -4559,6 +4592,7 @@ fn through_hop_scope(
         &regs.models,
         &regs.assocs,
         &regs.unique_keys,
+        Some(&regs.own_readers),
     );
     // A body that never reads its relation is not a relation chain, and
     // stays unapplied, unless it ends in a literal `nil` or `false`: that
