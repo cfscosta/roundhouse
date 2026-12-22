@@ -187,8 +187,41 @@ Swift, Kotlin, C#, Elixir, Python, Rust, TypeScript, WASM, or the
 extra-language smoke matrix. Broad Spinel and extra-target red are
 follow-up work on the three-hour scheduled Full validation cycle, not a
 merge gate for later unrelated Ruby PRs. That schedule remains the
-extra-language ledger, broad Spinel poll (unpinned `matz/spinel`), and
-publication path.
+extra-language ledger, broad Spinel suite (on the pinned revision, below),
+and publication path.
+
+### The Spinel revision
+
+Every run builds the `matz/spinel` commit that `.github/spinel-revision`
+names. A red Spinel check is then about the change under test, not about
+what Spinel merged in the meantime.
+
+`Spinel roll` (`.github/workflows/spinel-roll.yml`) moves the pin. Every
+three hours, or started by hand (with a `revision`, or the head of
+Spinel's `master`), it runs the Spinel lanes of `ci:gems` on the candidate.
+Each `spinel-toolchain` and `spinel-framework` shard then runs its failures
+again on both revisions, up to six per shard. The pin moves, by a commit to
+`main`, when both hold:
+
+- no test fails on the candidate that passes on the pinned revision;
+- nothing is left undecided: a shard that did not report, a seventh failure
+  in one shard, or a failed `spinel-build` or `spinel-compare` (those two
+  have no second run).
+
+A test that fails on both revisions does not hold the pin: the failure is
+Roundhouse's, or one Spinel already had. Otherwise the pin stays, the run
+is red, and the issue "Spinel roll is blocked" is rewritten with the tests
+and a link to the Spinel commits in between. The roll that moves the pin
+closes it.
+
+The roll does not judge the Campfire Spinel lanes, `spinel-smoke` or
+`sidekiq-live`, so a roll can turn those red. It does not search the range
+for the commit either: the issue names the range and the tests.
+
+A PR that needs a newer Spinel edits `.github/spinel-revision` itself and
+takes `ci:spinel` or `ci:gems`, so its own run is the check. A PR that
+changes the roll (`spinel-roll.yml`, `scripts/ci-spinel-roll*`) runs it as
+a dry run: nothing is pushed and no issue is touched.
 
 ## Request full, Spinel, focus, or fresh validation
 
