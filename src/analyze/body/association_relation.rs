@@ -47,8 +47,10 @@ impl<'a> BodyTyper<'a> {
     pub(super) fn relation_argument(&self, arg: &Expr, ctx: &Ctx) -> Option<Result<Ty, ()>> {
         let is_model = |id: &ClassId| self.classes().get(id).is_some_and(|c| c.table.is_some() || c.active_record_model);
         // A model's own query (`Comment.where(…)`, `Comment.all`): the lowering loads it into records in argument position.
+        let self_ty = if ctx.class_side { None } else { ctx.self_ty.as_ref() };
         let mut cur = arg;
-        while let ExprNode::Send { recv: Some(r), .. } = &*cur.node {
+        // Not a has_many read the seed takes (`Article.first.comments`): that one is handed over as its relation.
+        while !self.seeded_has_many_read(cur, self_ty) && let ExprNode::Send { recv: Some(r), .. } = &*cur.node {
             if let ExprNode::Const { path } = &*r.node
                 && is_model(&ClassId(Symbol::from(path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::"))))
             {
@@ -63,7 +65,6 @@ impl<'a> BodyTyper<'a> {
             return records.then_some(Err(()));
         };
         let Ty::Class { id: target, .. } = &**elem else { return None };
-        let self_ty = if ctx.class_side { None } else { ctx.self_ty.as_ref() };
         let seeded = match &*arg.node {
             ExprNode::Var { name, .. } => ctx.has_many_locals.contains_key(name),
             _ => self.seeded_has_many_read(arg, self_ty),
