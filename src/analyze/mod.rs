@@ -7465,7 +7465,7 @@ impl Analyzer {
                     let children = children.get_or_insert_with(|| self.subclasses_by_parent());
                     let below = self.overrides_below(children, defined, class_id, &key, from.as_ref());
                     let beside = if *recv == SiteRecv::Instance && !defined.contains(&key) && self.classes.get(class_id).is_some_and(|c| c.is_module) {
-                        lookups.get_or_insert_with(|| self.module_hosts(defined)).answers(defined, class_id, method, from.as_ref())
+                        lookups.get_or_insert_with(|| self.module_hosts(defined)).answers(defined, class_id, method)
                     } else {
                         Vec::new()
                     };
@@ -7553,14 +7553,27 @@ impl Analyzer {
     }
 
     fn module_hosts<'a>(&'a self, defined: &'a BTreeSet<ParamKey>) -> ModuleHosts<'a> {
-        fn modules<'a>(classes: &'a HashMap<ClassId, ClassInfo>, of: &ClassId, out: &mut Vec<&'a ClassId>) {
-            let Some(info) = classes.get(of) else { return };
-            for module in info.includes.iter().rev() {
-                if !out.contains(&module) {
-                    out.push(module);
-                    modules(classes, module, out);
+        // Ruby's `include`: each module goes in right after the class, with its own ancestors behind it, and one that is
+        // there already keeps its place, the rest going in behind it.
+        fn modules<'a>(classes: &'a HashMap<ClassId, ClassInfo>, of: &ClassId, inherited: &[&'a ClassId], depth: usize) -> Vec<&'a ClassId> {
+            let mut out: Vec<&'a ClassId> = Vec::new();
+            let Some(info) = classes.get(of).filter(|_| depth < 32) else { return out };
+            for module in &info.includes {
+                let mut at = 0;
+                for m in std::iter::once(module).chain(modules(classes, module, &[], depth + 1)) {
+                    if inherited.contains(&m) {
+                        continue;
+                    }
+                    match out.iter().position(|have| *have == m) {
+                        Some(have) => at = have + 1,
+                        None => {
+                            out.insert(at, m);
+                            at += 1;
+                        }
+                    }
                 }
             }
+            out
         }
         let mut hosts = ModuleHosts { lookups: Vec::new(), by_module: HashMap::default(), names: defined.iter().map(|key| &key.1).collect() };
         for (id, _) in self.classes.iter().filter(|(_, c)| !c.is_module) {
@@ -7574,9 +7587,7 @@ impl Analyzer {
             // From the top down: Ruby adds no module a superclass has already.
             let mut lookup: Vec<&ClassId> = Vec::new();
             for class in chain.into_iter().rev() {
-                let mut own = lookup.clone();
-                modules(&self.classes, class, &mut own);
-                let added = own.split_off(lookup.len());
+                let added = modules(&self.classes, class, &lookup, 0);
                 lookup = std::iter::once(class).chain(added).chain(lookup).collect();
             }
             if lookup.len() > 1 {
@@ -11809,9 +11820,9 @@ struct ModuleHosts<'a> {
 
 impl ModuleHosts<'_> {
     /// The `def`s a module's call on its own `self` reaches when it defines none itself: in each class that includes
-    /// it, the nearest one (aasm's persistence module calls a method its ORM module defines). Not in a class that never
-    /// runs the calling method, `from`, as the module wrote it.
-    fn answers(&self, defined: &BTreeSet<ParamKey>, module: &ClassId, method: &Symbol, from: Option<&Symbol>) -> Vec<ParamKey> {
+    /// it, the nearest one (aasm's persistence module calls a method its ORM module defines). A class that overrides the
+    /// calling method counts too: its `super` runs the module's, and a type too wide is safe where one too narrow is not.
+    fn answers(&self, defined: &BTreeSet<ParamKey>, module: &ClassId, method: &Symbol) -> Vec<ParamKey> {
         if !self.names.contains(method) {
             return Vec::new();
         }
@@ -11820,7 +11831,6 @@ impl ModuleHosts<'_> {
         };
         let hosts = self.by_module.get(module).into_iter().flatten().map(|i| &self.lookups[*i]);
         let found: BTreeSet<ParamKey> = hosts
-            .filter(|lookup| from.is_none_or(|from| nearest(lookup, from).is_none_or(|key| key.0 == *module)))
             .filter_map(|lookup| nearest(lookup, method))
             .collect();
         found.into_iter().collect()
