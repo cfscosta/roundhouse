@@ -2449,6 +2449,12 @@ struct ConstTaint {
     top_level: crate::det::HashSet<usize>,
     top_writes: crate::det::HashMap<String, usize>,
     tainted: crate::det::HashSet<String>,
+    /// Constant names rebound anywhere outside plain top-level `NAME = …`
+    /// (operator/or/and/multi/path writes, non-top-level `NAME = …`, or
+    /// `const_set`/`remove_const`). Unlike `tainted`, value escapes and
+    /// calls on an object held by a constant do not taint immutable values
+    /// such as `Regexp` constants.
+    rebinding_tainted: crate::det::HashSet<String>,
     /// `ALIAS = MODES` / `ALIAS = MODES.freeze` (any constant whose object
     /// the right-hand side may share): the two may be one object, so a
     /// mutation through either taints both.
@@ -2810,10 +2816,26 @@ fn constant_reads_classified(node: &Node<'_>) -> (Vec<String>, Vec<String>) {
             self.derived_only = prev;
         }
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-            if VALUE_COPY_METHODS.contains(&constant_id_str(&node.name()).as_ref()) {
+            let method = constant_id_str(&node.name());
+            let is_regexp_factory = matches!(method.as_ref(), "union" | "new" | "compile" | "escape" | "quote")
+                && node
+                    .receiver()
+                    .and_then(|r| enum_constants::EnumConstants::path(&r))
+                    .is_some_and(|p| p == "Regexp" || p == "::Regexp");
+            if VALUE_COPY_METHODS.contains(&method.as_ref()) || is_regexp_factory {
                 let prev = self.derived_only;
                 self.derived_only = true;
-                ruby_prism::visit_call_node(self, node);
+                if is_regexp_factory {
+                    // Visit arguments only (skip the `Regexp` receiver constant).
+                    if let Some(args) = node.arguments() {
+                        ruby_prism::visit_arguments_node(self, &args);
+                    }
+                    if let Some(block) = node.block() {
+                        ruby_prism::Visit::visit(self, &block);
+                    }
+                } else {
+                    ruby_prism::visit_call_node(self, node);
+                }
                 self.derived_only = prev;
             } else {
                 // A non-copy call inside interpolation (e.g. `"#{BOX << PAT}"`)
@@ -2834,6 +2856,8 @@ fn constant_reads_classified(node: &Node<'_>) -> (Vec<String>, Vec<String>) {
 pub(super) struct TreeTaint {
     /// The names it may leave with another value, over its alias edges.
     pub(super) tainted: crate::det::HashSet<String>,
+    /// The names rebound or removed (used for immutable `Regexp` constants).
+    pub(super) rebinding_tainted: crate::det::HashSet<String>,
     /// The names whose keys it may change: `tainted` but for the
     /// constants only an element read lets out.
     pub(super) keys: crate::det::HashSet<String>,
@@ -2873,6 +2897,7 @@ impl ConstTaint {
                 .collect(),
             top_writes: Default::default(),
             tainted: Default::default(),
+            rebinding_tainted: Default::default(),
             aliases: Vec::new(),
             derived: Vec::new(),
             snapshot_aliases: Vec::new(),
@@ -2909,6 +2934,7 @@ impl ConstTaint {
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
+            rebinding_tainted: Default::default(),
             aliases: Vec::new(),
             derived: Vec::new(),
             snapshot_aliases: Vec::new(),
@@ -2921,6 +2947,7 @@ impl ConstTaint {
         ruby_prism::Visit::visit(&mut scan, root);
         let ConstTaint {
             mut tainted,
+            mut rebinding_tainted,
             aliases,
             derived,
             snapshot_aliases,
@@ -2934,9 +2961,10 @@ impl ConstTaint {
         Self::alias_closure(&mut keys, &aliases, &derived);
         tainted.extend(element_escapes);
         let mut snapshot_taint = tainted.clone();
-        snapshot_taint.extend(named_writes);
+        snapshot_taint.extend(named_writes.iter().cloned());
+        rebinding_tainted.extend(named_writes);
         Self::alias_closure(&mut tainted, &aliases, &derived);
-        TreeTaint { tainted, keys, reflected, aliases, derived, snapshot_taint, snapshot_aliases, snapshot_derived }
+        TreeTaint { tainted, rebinding_tainted, keys, reflected, aliases, derived, snapshot_taint, snapshot_aliases, snapshot_derived }
     }
 
     /// The names a source that runs at boot may leave with another value:
@@ -2950,12 +2978,18 @@ impl ConstTaint {
         root: &Node<'_>,
         direct_writes: crate::det::HashSet<usize>,
         namespaces: crate::det::HashSet<String>,
-    ) -> (crate::det::HashSet<String>, Vec<(String, String)>, Vec<(String, String)>) {
+    ) -> (
+        crate::det::HashSet<String>,
+        crate::det::HashSet<String>,
+        Vec<(String, String)>,
+        Vec<(String, String)>,
+    ) {
         let mut scan = ConstTaint {
             proven_reads: Default::default(),
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
+            rebinding_tainted: Default::default(),
             aliases: Vec::new(),
             derived: Vec::new(),
             snapshot_aliases: Vec::new(),
@@ -2966,13 +3000,14 @@ impl ConstTaint {
             element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
-        let ConstTaint { mut tainted, aliases, derived, named_writes, element_escapes, .. } = scan;
+        let ConstTaint { mut tainted, mut rebinding_tainted, aliases, derived, named_writes, element_escapes, .. } = scan;
         tainted.extend(element_escapes);
-        tainted.extend(named_writes);
+        tainted.extend(named_writes.iter().cloned());
+        rebinding_tainted.extend(named_writes);
         // Unclosed: an alias one boot source writes and another mutates
         // through is one object, so the caller closes over every boot
         // source's edges together (`EnumConstants::finish`).
-        (tainted, aliases, derived)
+        (tainted, rebinding_tainted, aliases, derived)
     }
 
     /// [`Self::alias_closure`] for a caller that collects taints, alias edges,
@@ -3085,7 +3120,9 @@ impl ConstTaint {
 
     fn taint(&mut self, name: Option<ruby_prism::ConstantId<'_>>) {
         if let Some(name) = name {
-            self.tainted.insert(constant_id_str(&name).to_string());
+            let s = constant_id_str(&name).to_string();
+            self.rebinding_tainted.insert(s.clone());
+            self.tainted.insert(s);
         }
     }
 
@@ -3111,6 +3148,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
         if self.top_level.contains(&node.location().start_offset()) {
             self.top_write(name, &node.value());
         } else {
+            self.rebinding_tainted.insert(name.clone());
             self.tainted.insert(name);
         }
         ruby_prism::visit_constant_write_node(self, node);
@@ -3885,7 +3923,37 @@ impl ClassConsts {
             {
                 continue;
             }
-            let Some((owner, member, table)) = constants.owner_constant(&key, owners) else {
+            if let Some((owner, member, table)) = constants.owner_constant(&key, owners) {
+                if Some(owner.as_str()) == own {
+                    continue;
+                }
+                if let Some(value) = table.scalars.get(&member) {
+                    self.scalars.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.atoms.get(&member) {
+                    self.atoms.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.truth_values.get(&member) {
+                    self.truth_values.insert(key.clone(), *value);
+                }
+                if let Some(value) = table.lists.get(&member) {
+                    self.lists.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.ranges.get(&member) {
+                    self.ranges.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.hash_keys.get(&member) {
+                    self.hash_keys.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.integers.get(&member) {
+                    self.integers.insert(key.clone(), *value);
+                }
+                if let Some(value) = table.regexes.get(&member)
+                    && !(self.regexp_shadowed && table.from_union.contains(&member))
+                {
+                    self.regexes.insert(key.clone(), value.clone());
+                }
+            } else {
                 // A constant only an element read lets out: its keys, once
                 // app-wide key taint (and reflection / write counts) agrees.
                 if let Some((owner, member, table)) = constants.owner_constant_keys(&key, owners)
@@ -3897,36 +3965,13 @@ impl ClassConsts {
                 {
                     self.hash_keys.insert(key.clone(), value.clone());
                 }
-                continue;
-            };
-            if Some(owner.as_str()) == own {
-                continue;
-            }
-            if let Some(value) = table.scalars.get(&member) {
-                self.scalars.insert(key.clone(), value.clone());
-            }
-            if let Some(value) = table.atoms.get(&member) {
-                self.atoms.insert(key.clone(), value.clone());
-            }
-            if let Some(value) = table.truth_values.get(&member) {
-                self.truth_values.insert(key.clone(), *value);
-            }
-            if let Some(value) = table.lists.get(&member) {
-                self.lists.insert(key.clone(), value.clone());
-            }
-            if let Some(value) = table.ranges.get(&member) {
-                self.ranges.insert(key.clone(), value.clone());
-            }
-            if let Some(value) = table.hash_keys.get(&member) {
-                self.hash_keys.insert(key.clone(), value.clone());
-            }
-            if let Some(value) = table.integers.get(&member) {
-                self.integers.insert(key.clone(), *value);
-            }
-            if let Some(value) = table.regexes.get(&member)
-                && !(self.regexp_shadowed && table.from_union.contains(&member))
-            {
-                self.regexes.insert(key.clone(), value.clone());
+                if let Some((owner, member, table)) = constants.owner_regex_constant(&key, owners)
+                    && Some(owner.as_str()) != own
+                    && let Some(value) = table.regexes.get(&member)
+                    && !(self.regexp_shadowed && table.from_union.contains(&member))
+                {
+                    self.regexes.insert(key.clone(), value.clone());
+                }
             }
         }
     }
@@ -5666,8 +5711,31 @@ fn parse_scope(
     // `all` or `none` itself. A longer chain can still be falsy
     // (`where(x).presence`, `find_by(x)`, a helper returning nil).
     super::sql_functions::next_to_return_with(&mut body, &scope_next_value);
+    scope_tail_to_relation(&mut body);
 
     Ok(Some(Scope { name, params, body }))
+}
+
+/// The same `|| self` for a body that ends in a branch with no value:
+/// `scope :sung_by, ->(name) { where(singer: name) if name }` answers the
+/// relation when no name is given, not nil. Only a tail that is written
+/// (or left out, as by a modifier `if`) as nil or false is replaced.
+pub(crate) fn scope_tail_to_relation(body: &mut Expr) {
+    let span = body.span;
+    match &mut *body.node {
+        ExprNode::Lit { value: crate::expr::Literal::Nil | crate::expr::Literal::Bool { value: false } } => {
+            *body = scope_next_value(None, span);
+        }
+        ExprNode::Seq { exprs } => match exprs.last_mut() {
+            Some(last) => scope_tail_to_relation(last),
+            None => *body = scope_next_value(None, span),
+        },
+        ExprNode::If { then_branch, else_branch, .. } => {
+            scope_tail_to_relation(then_branch);
+            scope_tail_to_relation(else_branch);
+        }
+        _ => {}
+    }
 }
 
 /// The value a scope body's `next` returns from the class method it
