@@ -98,6 +98,8 @@ end
 
     let signal_stream_erb = r#"<turbo-stream action="replace" target="board_signal"><template><span><%= board.name %></span></template></turbo-stream>
 "#;
+    let form_partial_erb = r#"<%= form_with url: "/picks", method: :post do %><span><%= board.name %></span><% end %>
+"#;
 
     let probe = r##"
 require "stringio"
@@ -155,6 +157,7 @@ capture_transport.define_singleton_method(:broadcast) { |stream, payload| wire <
 Broadcasts.set_transport(capture_transport)
 begin
   Turbo::StreamsChannel.broadcast_render_to("boards", html: raw_doc)
+  Turbo::StreamsChannel.broadcast_render_to("boards", :page, html: raw_doc)
 ensure
   Broadcasts.set_transport(prev_transport)
 end
@@ -164,7 +167,27 @@ raise "content precedence / record target / attr hash failed: #{log2[1].inspect}
 raise "target escaping failed: #{log2[2].inspect}" unless log2[2][:target] == "board&quot;1"
 rm_frag = Broadcasts.render_fragment(action: log2[3][:action], target: log2[3][:target], html: log2[3][:html], attributes: log2[3][:attributes])
 raise "remove targets fragment failed: #{rm_frag}" unless rm_frag == '<turbo-stream targets=".stale" action="remove"></turbo-stream>'
-raise "raw broadcast_render_to double-wrapped: #{wire.inspect}" unless wire == [["boards", raw_doc]]
+raise "raw broadcast_render_to double-wrapped or variadic failed: #{wire.inspect}" unless wire == [["boards", raw_doc], ["boards:page", raw_doc]]
+
+# 4c. Variadic broadcast_render_later_to + broadcast partial CSRF isolation during active request
+Broadcasts.reset_log!
+Turbo::StreamsChannel.broadcast_render_later_to("boards", :page, partial: "boards/signal", locals: { board: b })
+raise "variadic broadcast_render_later_to failed: #{Broadcasts.log.inspect}" unless Broadcasts.log.size == 1 && Broadcasts.log[0][:stream] == "boards:page"
+
+req_ctrl = PicksController.new
+req_ctrl.session["_csrf_token"] = "secret-session-csrf"
+ActionController::Current.controller = req_ctrl
+Broadcasts.reset_log!
+begin
+  Turbo::StreamsChannel.broadcast_action_to("boards", action: :replace, target: "board_form", partial: "boards/form_partial", locals: { board: b })
+  raise "controller not restored after broadcast partial" unless ActionController::Current.controller.equal?(req_ctrl)
+  raise "broadcast flag leaked" if Thread.current[:view_broadcast_rendering]
+  form_html = Broadcasts.log[0][:html]
+  raise "broadcast partial leaked CSRF token: #{form_html}" if form_html.include?("authenticity_token")
+  raise "broadcast partial missing body: #{form_html}" unless form_html.include?("Engenharia")
+ensure
+  ActionController::Current.controller = nil
+end
 
 puts "ALL_OK"
 "##;
@@ -182,6 +205,7 @@ puts "ALL_OK"
         .write("app/controllers/picks_controller.rb", picks_controller_rb)
         .write("app/views/picks/show.html.erb", show_erb)
         .write("app/views/boards/_signal.turbo_stream.erb", signal_stream_erb)
+        .write("app/views/boards/_form_partial.html.erb", form_partial_erb)
         .run_ruby(probe);
 
     run.assert_passes();

@@ -349,13 +349,29 @@ module Turbo
     end
 
     def self._rh_render_broadcast_partial(partial, locals, **rendering)
-      if respond_to?(:_rh_render_turbo_stream_partial, true)
-        rendered = _rh_render_turbo_stream_partial(partial, locals || {})
-        return rendered.to_s unless rendered.nil?
-      end
-      if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:render_view_dynamic)
-        rendered = ActionView::ViewHelpers.render_view_dynamic(partial: partial, locals: locals || {}, **rendering)
-        return rendered.to_s unless rendered.nil?
+      prev_rendering = Thread.current[:view_broadcast_rendering]
+      prev_controller = defined?(ActionController::Current) ? ActionController::Current.controller : nil
+      prev_req_controller = Thread.current[:view_broadcast_request_controller]
+      begin
+        if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:begin_broadcast_render)
+          ActionView::ViewHelpers.begin_broadcast_render
+        else
+          Thread.current[:view_broadcast_rendering] = true
+        end
+        if respond_to?(:_rh_render_turbo_stream_partial, true)
+          rendered = _rh_render_turbo_stream_partial(partial, locals || {})
+          return rendered.to_s unless rendered.nil?
+        end
+        if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:render_view_dynamic)
+          rendered = ActionView::ViewHelpers.render_view_dynamic(partial: partial, locals: locals || {}, **rendering)
+          return rendered.to_s unless rendered.nil?
+        end
+      ensure
+        Thread.current[:view_broadcast_rendering] = prev_rendering
+        Thread.current[:view_broadcast_request_controller] = prev_req_controller
+        if defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller=)
+          ActionController::Current.controller = prev_controller
+        end
       end
       raise "Could not render partial #{partial.inspect} for Turbo::StreamsChannel broadcast"
     end
