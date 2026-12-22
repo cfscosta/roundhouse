@@ -485,8 +485,18 @@ fn record_key(name: &str) -> String {
     if is_rbs_ident(name.strip_suffix(['?', '!']).unwrap_or(name)) {
         format!("{name}:")
     } else {
-        format!(":{name:?} =>")
+        // Not `{:?}`: RBS does not read its `\u{…}`, and reads `\0` with the digits after it.
+        let quoted = name.replace('\\', r"\\").replace('"', r#"\""#).replace('\0', r"\x00");
+        format!(":\"{quoted}\" =>")
     }
+}
+
+/// Whether a rendered type is the bare name of a class, `A::B` or `::A`.
+fn is_class_name(ty: &str) -> bool {
+    ty.strip_prefix("::")
+        .unwrap_or(ty)
+        .split("::")
+        .all(|seg| is_rbs_ident(seg) && seg.starts_with(|c: char| c.is_ascii_uppercase()))
 }
 
 /// A positional parameter's name, which RBS lets a signature leave out.
@@ -761,15 +771,12 @@ fn ty_to_rbs_in(ty: &Ty, enclosing: &[&str]) -> String {
         Ty::Union { variants } => render_union(variants, enclosing),
         // The class object itself (`class_object_return_ty`), which RBS
         // spells `singleton(C)`; `Class[C]` is not an RBS type. It takes a
-        // class name only: `singleton(untyped)` does not parse, and a class
-        // object whose class is not known is a `Class`.
-        Ty::Class { id, args } if id.0.as_str() == "Class" && args.len() == 1 => match &args[0] {
-            Ty::Class { args: inner, .. } if !inner.is_empty() => core("Class"),
-            Ty::Class { .. } | Ty::Int | Ty::Float | Ty::Str | Ty::Sym | Ty::Date | Ty::Time | Ty::Relation { .. } => {
-                format!("singleton({})", rbs(&args[0]))
-            }
-            _ => core("Class"),
-        },
+        // class name only: `singleton(untyped)` and `singleton(Hash[K, V])`
+        // do not parse, and there the class object is a `Class`.
+        Ty::Class { id, args } if id.0.as_str() == "Class" && args.len() == 1 => {
+            let of = rbs(&args[0]);
+            if is_class_name(&of) { format!("singleton({of})") } else { core("Class") }
+        }
         // The source ENV protocol has no runtime class; Spinel passes its Hash snapshot.
         Ty::Class { id, args } if id.0.as_str() == "_RoundhouseEnvironment" && args.is_empty() => {
             "Hash[String, String]".into()
@@ -888,7 +895,9 @@ mod tests {
         assert_eq!(object_of(Ty::Untyped), "Class");
         assert_eq!(object_of(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }), "Class");
         assert_eq!(object_of(Ty::Array { elem: std::sync::Arc::new(Ty::Str) }), "Class");
+        assert_eq!(object_of(class("_RoundhouseEnvironment", vec![])), "Class");
         assert_eq!(object_of(Ty::Str), "singleton(String)");
+        assert_eq!(object_of(class("Admin::Story", vec![])), "singleton(Admin::Story)");
         assert_eq!(object_of(class("Story", vec![])), "singleton(Story)");
     }
 
@@ -902,6 +911,13 @@ mod tests {
             ty_to_rbs(&Ty::Record { row: crate::ty::Row { fields: fields.into(), rest: None } }),
             r#"{ class: String, ok?: String, :"aria-sort" => String, :"é" => String }"#,
         );
+    }
+
+    #[test]
+    fn a_quoted_record_key_escapes_only_what_rbs_reads_back() {
+        assert_eq!(record_key("a\01"), r#":"a\x001" =>"#);
+        assert_eq!(record_key("a\u{303}o"), ":\"a\u{303}o\" =>");
+        assert_eq!(record_key(r#"a"b\c"#), r#":"a\"b\\c" =>"#);
     }
 
     #[test]
