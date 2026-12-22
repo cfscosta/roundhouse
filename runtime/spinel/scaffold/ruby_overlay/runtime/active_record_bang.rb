@@ -232,6 +232,15 @@ module ActiveRecord
       @destroyed = false
     end
 
+    NO_ATTRIBUTE_API_NAMES = [].freeze
+
+    # The shared body (base.rb) builds this empty list at each ask, and a chain on an association asks
+    # `has_attribute?` of each row it loads. A model with `attribute` names answers its own, frozen by
+    # `emit::ruby::record_reads`.
+    def self.schema_attribute_api_names
+      NO_ATTRIBUTE_API_NAMES
+    end
+
     NO_ERROR_MESSAGES = [].freeze
 
     def errors

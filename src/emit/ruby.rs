@@ -33,6 +33,7 @@ pub(crate) use library::zoneless_in_time_zone;
 pub(crate) use library::is_time_zone_call;
 pub(crate) use library::{models_class_body_call, replayed_class_body_calls};
 mod rbs;
+mod record_reads;
 /// Host-only, like the `project` tree passes that run it and whose RBS
 /// declaration spans it shares; excluded from the wasm build.
 #[cfg(not(target_arch = "wasm32"))]
@@ -343,6 +344,9 @@ fn lowered_model_lcs_with_param_binds(
         relax_from_stmt_handle(lc);
     }
     apply_model_lowering(&mut lcs, app);
+    if cruby {
+        record_reads::apply(&mut lcs);
+    }
     (lcs, params_specs)
 }
 

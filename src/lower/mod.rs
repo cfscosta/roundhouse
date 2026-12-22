@@ -114,6 +114,7 @@ pub mod errors_index;
 pub mod job_class_side;
 pub mod transaction_after_commit;
 pub mod module_mattr_storage;
+pub mod counter_cache_target;
 pub mod job_payload;
 mod recurring_tasks;
 pub mod sidekiq_native;
