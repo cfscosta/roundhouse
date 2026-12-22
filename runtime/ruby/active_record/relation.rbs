@@ -239,7 +239,11 @@ module ActiveRecord
     def joins: (*(String | Symbol) specs) -> Relation
     def joins_specs!: (String method, Array[String | Symbol] specs) -> Relation
     def joins!: (String | Symbol spec) -> Relation
+    def joins_with_kind!: (String kind, String | Symbol spec) -> Relation
+    def normalize_join_kind: (String frag) -> String
+    def join_already_present?: (String frag) -> bool
     def join_fragment: (String | Symbol spec) -> String
+    def join_fragment_for: (String kind, String | Symbol spec) -> String
     def left_outer_joins: (*(String | Symbol) specs) -> Relation
     def left_joins: (*(String | Symbol) specs) -> Relation
     # Two methods sharing a name: field args PROJECT columns and keep
@@ -425,9 +429,15 @@ module ActiveRecord
     private def extreme: (String | Symbol expr, String function) -> untyped
     private def grouped_extreme: (String column, String function) -> Hash[untyped, untyped]
     private def schema_group_column: (String group) -> Symbol?
-    private def cast_schema_value: (untyped value, Symbol column) -> untyped
+    private def cast_schema_value: (untyped value, Symbol? column) -> untyped
     private def cast_schema_date: (untyped value) -> untyped
     def group_count: () -> Hash[untyped, Integer]
+    private def grouped_key: (Hash[String, untyped] row) -> untyped
+    def group_sum: (String | Symbol expr) -> Hash[untyped, Float]
+    def group_sum_integer: (String | Symbol expr) -> Hash[untyped, Integer]
+    def group_count_of: (String | Symbol column) -> Hash[untyped, Integer]
+    private def grouped_aggregate_sql: (String function, String | Symbol expr) -> String
+    private def grouped_alias: (String function, String | Symbol expr) -> String
     def async_count: (?(Symbol | String)? column) -> Promise
     def empty?: () -> bool
     def any?: () ?{ (Base) -> bool } -> bool

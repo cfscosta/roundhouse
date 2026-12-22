@@ -482,6 +482,15 @@ impl ModelBodyItem {
     }
 }
 
+/// What `belongs_to :x, counter_cache: …` updates on the parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CounterCache {
+    /// `counter_cache: true` — updates `<table_name>_count` on the parent.
+    Default,
+    /// `counter_cache: :custom_count` — updates the named counter column.
+    Column(Symbol),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Association {
@@ -524,6 +533,11 @@ pub enum Association {
         /// ([[feedback_self_describing_ir]]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         touch: Option<Touch>,
+        /// `belongs_to :board, counter_cache: true` / `:custom_count` — Rails
+        /// increments the parent's counter column on create, decrements on
+        /// destroy, and moves the count on foreign-key update.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counter_cache: Option<CounterCache>,
         /// `belongs_to`/`delegated_type` `foreign_type:` — column that
         /// stores the associated class name. `None` means `<name>_type`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -857,6 +871,11 @@ pub enum ValidationRule {
         gte: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lte: Option<f64>,
+        /// `equal_to:` / `other_than:`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eq: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        other_than: Option<f64>,
         /// `allow_nil:` / `allow_blank:`, from the validator's own hash
         /// or the call (the hash wins). `None` is unset: Rails then
         /// validates a nil or blank value like any other.
@@ -1400,6 +1419,16 @@ impl LibraryClass {
         }
     }
 
+    /// The subclass a generated base serves: `X` for the base of a
+    /// `class X < Struct.new(…)` or `class X < Data.define(…)`.
+    pub(crate) fn generated_base_owner(&self) -> Option<&Symbol> {
+        match &self.origin {
+            Some(LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner),
+            Some(LibraryClassOrigin::DataDefine { superclass_of, .. }) => superclass_of.as_ref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn data_class_constant(&self, index: usize) -> bool {
         matches!(&self.origin, Some(LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) if index >= *start)
     }
@@ -1549,6 +1578,10 @@ pub enum LibraryClassOrigin {
         span: Span,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class_constant_start: Option<usize>,
+        /// The full path of `X` when this is the generated base of a
+        /// `class X < Data.define(:a, :b)`, as `StructSuperclass`'s `owner`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        superclass_of: Option<Symbol>,
     },
     /// The `Oj` stand-in an app under `Oj.mimic_JSON` reaches (`ingest::oj`).
     Oj,
