@@ -4297,6 +4297,10 @@ pub(crate) fn indexed_pluck(method: &Symbol, elem: &Ty, args: &[crate::expr::Exp
     let value = match elem {
         Ty::Hash { value, .. } if **value == Ty::Untyped => Ty::Untyped,
         Ty::Hash { value, .. } => super::union_of((**value).clone(), Ty::Nil),
+        // A row of an Array of Arrays (`pairs.pluck(0)`): an Integer index, nil past its end.
+        Ty::Array { elem } if matches!(key.ty, Some(Ty::Int)) || matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Int { .. } }) => {
+            if **elem == Ty::Untyped { Ty::Untyped } else { super::union_of((**elem).clone(), Ty::Nil) }
+        }
         Ty::Untyped | Ty::Var { .. } => Ty::Untyped,
         Ty::Union { variants } => variants
             .iter()
