@@ -928,8 +928,13 @@ module ActiveRecord
         source = @_relation_source
         return source unless source.is_a?(Array)
         relation = ActiveRecord::Relation._association_relation(@_assoc_owner, @_assoc_name, source)
-        @_relation_source = relation unless frozen?
-        relation
+        @_relation_source = relation
+      end
+
+      # Built before the proxy is frozen: it could not be kept after, and a `reset` would be lost with it.
+      def freeze
+        _relation
+        super
       end
 
       # A copy shares the Relation, so a record written through one is seen by the other.
