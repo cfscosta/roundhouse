@@ -1,4 +1,4 @@
-// Not each target's Range: an Integer or Date range's Enumerable calls go through `to_a`, the Array every target already answers.
+// Not each target's Range: an Integer range's Enumerable calls go through `to_a`, the Array every target already answers.
 use crate::expr::{Expr, ExprNode};
 use crate::ident::Symbol;
 use crate::ty::Ty;
@@ -28,7 +28,10 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     if !THROUGH_ARRAY.contains(&method.as_str()) {
         return;
     }
-    let Some(elem) = iterated_elem(r.ty.as_ref()) else { return };
+    // Not a Date range or one of unknown bounds: only the Ruby family runs those, whose Range answers the call itself.
+    if !matches!(r.ty.as_ref(), Some(Ty::Class { id, args }) if id.0.as_str() == "Range" && matches!(args.as_slice(), [Ty::Int])) {
+        return;
+    }
     // Not an endless range: `(1..).find { … }` stops at its first hit, where `to_a` raises RangeError.
     if matches!(&*r.node, ExprNode::Range { end: None, .. }) {
         return;
@@ -39,6 +42,6 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         span,
         ExprNode::Send { recv: Some(range), method: Symbol::from("to_a"), args: vec![], block: None, parenthesized: false },
     );
-    to_a.ty = Some(Ty::Array { elem: std::sync::Arc::new(elem) });
+    to_a.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Int) });
     *r = to_a;
 }

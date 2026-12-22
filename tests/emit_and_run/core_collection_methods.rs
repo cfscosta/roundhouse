@@ -36,6 +36,19 @@ const REPORT: &str = r##"class Report
     (1..).find { |n| n * n > limit }
   end
 
+  def self.second_day(from)
+    days = (from..)
+    days.find { |d| d.day == 2 }
+  end
+
+  def self.busiest(hours)
+    hours.minmax_by { |pair| pair.fetch(1) }.map { |pair| pair ? pair[0] : "" }
+  end
+
+  def self.weekend(from, to)
+    [(from..to).find_all { |d| d.on_weekend? }.length, (from..to).group_by { |d| d.month }.keys, (from..to).any? { |d| d.day == 1 }]
+  end
+
   def self.week(date)
     [date.cweek, date.cwyear, date.cwday]
   end
@@ -80,6 +93,7 @@ to = Date.new(2026, 2, 1)
 got = [
   Report.columns([[1, 2], [3, 4]]), Report.hours, Report.totals([[1, 2], [3, 4]]),
   Report.days(from, to), Report.numbered(2024, 2025), Report.zeros(from, to), Report.first_over(20),
+  Report.second_day(from).to_s, Report.busiest({ "a" => 3, "b" => 1 }), Report.weekend(from, to),
   Report.week(Date.new(2027, 1, 1)), Report.real_date?(2026, 2, 30), Report.real_date?(2026, 2, 28),
   Report.extremes({ "a" => 3, "b" => 1, "c" => 2 }), Report.by_parity({ "a" => 3, "b" => 2 }),
   Report.odd_ones([1, 2, 3]), Report.shuffled([3, 1, 2]), Report.rate(4.0), Report.rate(0.0)
@@ -87,6 +101,7 @@ got = [
 want = [
   [[1, 3], [2, 4]], [["00", 0], ["01", 1], ["02", 2]], [8, 12],
   [30, 31, 1], ["0:2025", "1:2026"], { 30 => 0, 31 => 0, 1 => 0 }, 5,
+  "2026-02-02", ["b", "a"], [2, [1, 2], true],
   [53, 2026, 5], false, true,
   [["b", 1], ["a", 3]], { true => [["a", 3]], false => [["b", 2]] },
   [1, 3], [1, 2, 3], 2.5, 0.0
@@ -141,4 +156,13 @@ fn a_strict_target_reports_the_methods_it_lacks() {
     for construct in ["Array#transpose", "Array#shuffle", "Hash#group_by", "Range#each_with_index"] {
         assert!(errors.iter().any(|e| e.contains(construct)), "{construct}: {errors:#?}");
     }
+}
+
+/// Crystal's Array has `transpose` and `shuffle` of its own.
+#[test]
+fn crystal_keeps_its_own_transpose_and_shuffle() {
+    let (_, errors) = emit_and_run::real_blog()
+        .write("app/models/report.rb", "class Report\n  def self.columns\n    [[1, 2], [3, 4]].transpose\n  end\n\n  def self.mixed\n    [3, 1].shuffle\n  end\nend\n")
+        .emit(roundhouse::project::BuildTarget::Crystal);
+    assert!(errors.iter().all(|e| !e.contains("Array#")), "{errors:#?}");
 }
