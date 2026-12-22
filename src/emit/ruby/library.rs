@@ -5994,7 +5994,11 @@ pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
             }
             // A polymorphic writer reads the record's declared key, which
             // need not be its `id`: the autosave assigns through it again.
-            lc.methods.push(autosave_method(&lc.name, &name, &fk, keyed_switch || sequence));
+            // Rails inserts no autosaved target marked for destruction; without autosave the mark has no effect.
+            let skips_marked = [format!("__autosave_{}_save", name.as_str()), format!("__nested_{}_save", name.as_str())]
+                .iter()
+                .any(|hook| lc.methods.iter().any(|m| m.name.as_str() == hook));
+            lc.methods.push(autosave_method(&lc.name, &name, &fk, keyed_switch || sequence, skips_marked));
             fold_autosave_call_into_hook(&mut lc.methods, &lc.name, &name);
             guard_default_on_reader(&mut lc.methods, &name, &fk);
             route_init_through_writer(lc, &name, &fk);
@@ -6176,6 +6180,7 @@ fn autosave_method(
     name: &Symbol,
     fk: &Symbol,
     rekey_through_writer: bool,
+    skips_marked: bool,
 ) -> crate::dialect::MethodDef {
     let span = Span::synthetic();
     let syn = |n| Expr::new(span, n);
@@ -6217,6 +6222,7 @@ fn autosave_method(
         ),
         send(send(cache(), "nil?"), "!"),
     );
+    let cond = if skips_marked { and(cond, send(send(cache(), "marked_for_destruction?"), "!")) } else { cond };
     let body = syn(ExprNode::If {
         cond,
         then_branch: syn(ExprNode::Seq {

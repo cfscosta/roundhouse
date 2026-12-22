@@ -1633,6 +1633,10 @@ module ActiveRecord
       ok
     end
 
+    def invalid?
+      !valid?
+    end
+
     # Not ActiveModel's `ValidationError`: on a record Rails raises the `RecordInvalid` that `save!` does.
     def validate!
       raise RecordInvalid, self unless valid?

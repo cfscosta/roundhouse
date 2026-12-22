@@ -23766,6 +23766,8 @@ mod yjit_boot;
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]
 mod empty_base_list_override;
+#[path = "emit_and_run/record_instance_methods.rs"]
+mod record_instance_methods;
 #[path = "emit_and_run/subclass_redeclared_association.rs"]
 mod subclass_redeclared_association;
 #[path = "emit_and_run/relation_argument.rs"]
@@ -24066,6 +24068,8 @@ mod route_files_contract;
 mod route_files;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
+#[path = "emit_and_run/marked_for_destruction.rs"]
+mod marked_for_destruction;
 #[path = "emit_and_run/module_self_signature.rs"]
 mod module_self_signature;
 #[path = "emit_and_run/nested_record_form.rs"]

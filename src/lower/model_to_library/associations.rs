@@ -610,6 +610,7 @@ pub(super) fn push_association_methods(
                         foreign_key,
                         &owner_key,
                         as_interface.as_ref(),
+                        runtime_relation,
                     ));
                     let call = Expr::new(
                         Span::synthetic(),
@@ -1667,6 +1668,7 @@ fn synth_has_one_autosave(
     foreign_key: &Symbol,
     owner_key: &Symbol,
     as_interface: Option<&Symbol>,
+    runtime_relation: super::RuntimeRelation,
 ) -> MethodDef {
     let cache = || Expr::new(Span::synthetic(), ExprNode::Ivar { name: cache_ivar(name) });
     let loaded = Expr::new(Span::synthetic(), ExprNode::Ivar { name: loaded_ivar(name) });
@@ -1738,11 +1740,29 @@ fn synth_has_one_autosave(
             parenthesized: false,
         },
     ));
+    let mut saved = seq(stmts);
+    // Not on a strict target, whose runtime has no mark to read (its use is refused there).
+    if runtime_relation == super::RuntimeRelation::Present {
+        let on_child = |method: &str| {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(cache()), method: Symbol::from(method), args: vec![], block: None, parenthesized: false },
+            )
+        };
+        saved = Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond: on_child("marked_for_destruction?"),
+                then_branch: on_child("destroy"),
+                else_branch: saved,
+            },
+        );
+    }
     let body = Expr::new(
         Span::synthetic(),
         ExprNode::If {
             cond,
-            then_branch: seq(stmts),
+            then_branch: saved,
             else_branch: nil_lit(),
         },
     );
