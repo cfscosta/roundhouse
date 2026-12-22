@@ -1,0 +1,33 @@
+//! A class method that a module's own method hands its `self` (aasm's `StateMachineStore.fetch(self)` in
+//! `ClassMethods`): the sidecar leaves that parameter untyped, since Spinel compiles the module's method for the
+//! module as well, whose `self` is no class to it.
+
+use super::emit_and_run;
+
+fn app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .write("app/models/registry.rb", "class Registry\n  def self.label(klass)\n    klass.name.to_s\n  end\n\n  def self.plain(klass)\n    klass.name.to_s\n  end\nend\n")
+        .write("app/models/label_methods.rb", "module LabelMethods\n  def label\n    Registry.label(self)\n  end\nend\n")
+        .write("app/models/gadget.rb", "class Gadget\n  extend LabelMethods\n\n  def kind\n    Registry.plain(self.class)\n  end\nend\n")
+}
+
+const SCRIPT: &str = "raise Gadget.label unless Gadget.label == \"Gadget\"\nraise Gadget.new.kind unless Gadget.new.kind == \"Gadget\"\nputs \"module self passed\"\n";
+
+#[test]
+fn a_parameter_a_module_hands_its_self_is_declared_untyped() {
+    let (emitted, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let path = ["app/models/registry.rbs", "sig/app/models/registry.rbs"].map(|p| emitted.join(p)).into_iter().find(|p| p.exists()).expect("registry.rbs");
+    let sidecar = std::fs::read_to_string(path).unwrap();
+    assert!(sidecar.contains("def self.label: (untyped klass)"), "{sidecar}");
+    assert!(sidecar.contains("def self.plain: (singleton(Gadget) klass)"), "{sidecar}");
+    app().run_ruby(SCRIPT).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_modules_self_passed_to_a_class_method_runs_on_spinel() {
+    let run = app().run_spinel(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("module self passed"), "{}", run.stdout);
+}

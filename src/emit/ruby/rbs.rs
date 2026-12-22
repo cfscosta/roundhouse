@@ -102,6 +102,63 @@ pub(super) fn emit_library_class_rbs_with_factories(
     EmittedFile { path, content }
 }
 
+/// `lc` as its sidecar declares it. A parameter that takes a class (`singleton(Article)`) is left untyped where a
+/// module's own method passes its `self`: Spinel compiles that method for the module too, whose `self` it types as an
+/// instance, and refuses the call against the class the including class's copy passes.
+pub(super) fn with_module_self_params_untyped<'a>(
+    lc: &'a LibraryClass,
+    app: &crate::App,
+) -> std::borrow::Cow<'a, LibraryClass> {
+    let takes_class = |m: &MethodDef| {
+        m.receiver == MethodReceiver::Class
+            && matches!(&m.signature, Some(Ty::Fn(f)) if f.params.iter().any(|p| is_class_object(&p.ty)))
+    };
+    // Not a walk of the app for every class: few declare such a parameter.
+    if !lc.methods.iter().any(takes_class) {
+        return std::borrow::Cow::Borrowed(lc);
+    }
+    fn walk(e: &Expr, owner: &str, out: &mut Vec<(crate::ident::Symbol, usize)>) {
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+            && let ExprNode::Const { path } = &*recv.node
+            && path.last().is_some_and(|name| Some(name.as_str()) == owner.rsplit("::").next())
+        {
+            out.extend(args.iter().enumerate().filter(|(_, a)| matches!(&*a.node, ExprNode::SelfRef)).map(|(i, _)| (method.clone(), i)));
+        }
+        e.node.for_each_child(&mut |c| walk(c, owner, out));
+    }
+    let mut passed = Vec::new();
+    for module in app.library_classes.iter().filter(|m| m.is_module) {
+        for method in module.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance) {
+            walk(&method.body, lc.name.0.as_str(), &mut passed);
+        }
+    }
+    if passed.is_empty() {
+        return std::borrow::Cow::Borrowed(lc);
+    }
+    let mut out = lc.clone();
+    for method in out.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class) {
+        let Some(Ty::Fn(f)) = &method.signature else { continue };
+        let mut f = (**f).clone();
+        let mut params = f.params.to_vec();
+        for (i, param) in params.iter_mut().enumerate() {
+            if is_class_object(&param.ty) && passed.iter().any(|(name, at)| *name == method.name && *at == i) {
+                param.ty = Ty::Untyped.into();
+            }
+        }
+        f.params = params.into();
+        method.signature = Some(Ty::Fn(f.into()));
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn is_class_object(ty: &Ty) -> bool {
+    match ty {
+        Ty::Class { id, args } => id.0.as_str() == "Class" && args.len() == 1,
+        Ty::Union { variants } => variants.iter().any(is_class_object),
+        _ => false,
+    }
+}
+
 /// A file of constants alone declares no class: each constant at the top
 /// level, an alias of a class or module as RBS's alias of it
 /// (`class RemoteThing = Thing`), any other value with its type.
