@@ -185,7 +185,8 @@ module ActionView
 
     def self.turbo_frame_request?
       id = turbo_frame_request_id
-      !id.nil? && !id.strip.empty?
+      return false if id.nil?
+      !id.to_s.strip.empty?
     end
 
     def self.number_helper_for_template(method, value, options = {})

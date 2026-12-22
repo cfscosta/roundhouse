@@ -1442,7 +1442,8 @@ module ActionController
 
     def turbo_frame_request?
       id = turbo_frame_request_id
-      !id.nil? && !id.strip.empty?
+      return false if id.nil?
+      !id.to_s.strip.empty?
     end
 
     # A `<x>_url` route helper, which the controller lowerer rewrites to
