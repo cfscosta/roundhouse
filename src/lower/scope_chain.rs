@@ -129,6 +129,7 @@ pub fn build_unique_keys(app: &crate::App) -> UniqueKeys {
 pub fn build_scope_registry(models: &[Model]) -> ScopeRegistry {
     let mut reg: ScopeRegistry = HashMap::default();
     for m in models {
+        let own_unscoped = defines_own_unscoped(models, Some(&m.name));
         let map = reg.entry(m.name.clone()).or_default();
         for item in &m.body {
             match item {
@@ -140,7 +141,7 @@ pub fn build_scope_registry(models: &[Model]) -> ScopeRegistry {
                         // Relation threading cannot append a formal to `...`
                         // or treat its nameless packet as fixed arity.
                         && !method.params.iter().any(|p| p.forwarding)
-                        && mentions_bare_chain_start(&method.body) =>
+                        && mentions_bare_chain_start(&method.body, own_unscoped) =>
                 {
                     // Declared scopes win on a name collision.
                     map.entry(method.name.clone())
@@ -2274,8 +2275,12 @@ impl AssocRegistry {
                             (table, format!("{}_type", interface.as_str()), base.name.0.as_str().to_string()),
                         );
                     }
-                    Association::HasMany { through: Some(thr_name), scope, .. }
-                    | Association::HasOne { through: Some(thr_name), scope, .. } => {
+                    Association::HasOne { through: Some(_), .. } => {
+                        // `build_assoc_registry` builds a direct FK tail for `HasOne`
+                        // rather than multi-hop `through:` joins; exclude until supported.
+                        scoped_through.insert(key);
+                    }
+                    Association::HasMany { through: Some(thr_name), scope, .. } => {
                         let thr_assoc = m.associations().filter(|t| t.name() == thr_name).last();
                         let thr_has_scope = thr_assoc.is_some_and(|t| {
                             matches!(
@@ -2680,12 +2685,65 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
     reg
 }
 
+/// Brackets a class name in a join tail: the ON clause goes on with that
+/// model's default scope, which only the running app can write
+/// ([`join_sql_node`]). NUL, which no SQL text holds.
+const RUNTIME_SCOPE: char = '\0';
+
+/// What stands for `model`'s default scope at the end of an ON clause until
+/// [`join_sql_node`] writes the join; nothing for one with no condition.
+fn runtime_scope_mark(model: &Model) -> String {
+    if super::default_scope::narrows_a_join(model) {
+        format!("{RUNTIME_SCOPE}{}{RUNTIME_SCOPE}", model.name.0.as_str())
+    } else {
+        String::new()
+    }
+}
+
+/// The argument a composed join becomes: its SQL, as a literal, or as an
+/// interpolation where a joined model's default scope is built at run time.
+///
+/// ```ruby
+/// joins("INNER JOIN gadgets ON gadgets.shelf_id = shelves.id#{Gadget._default_scope_join_sql}")
+/// ```
+fn join_sql_node(span: crate::span::Span, sql: String) -> ExprNode {
+    if !sql.contains(RUNTIME_SCOPE) {
+        return ExprNode::Lit { value: Literal::Str { value: sql } };
+    }
+    let parts = sql
+        .split(RUNTIME_SCOPE)
+        .enumerate()
+        .filter(|(_, piece)| !piece.is_empty())
+        .map(|(i, piece)| {
+            if i % 2 == 0 {
+                return crate::expr::InterpPart::Text { value: piece.to_string() };
+            }
+            let mut scope = syn(
+                span,
+                ExprNode::Send {
+                    recv: Some(const_expr(span, &ClassId(Symbol::from(piece)))),
+                    method: Symbol::from("_default_scope_join_sql"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            scope.ty = Some(crate::ty::Ty::Str);
+            crate::expr::InterpPart::Expr { expr: scope }
+        })
+        .collect();
+    ExprNode::StringInterp { parts }
+}
+
 /// A join into a model with a default scope carries the scope's
 /// predicate in its ON clause, as Rails' association join does
 /// (`Shelf.joins(:gadgets)` reads `… ON gadgets.shelf_id = shelves.id
-/// AND gadgets.archived = FALSE`). A `through:` join touching a scoped
-/// model, or a scope this cannot render (one read when the relation is
-/// built), keeps no tail: the join is not composed rather than composed
+/// AND gadgets.archived = FALSE`). A scope read when the relation is built
+/// is written there at run time ([`RUNTIME_SCOPE`]), against the table's
+/// own name: its SQL conditions name it, so the join has no aliased form.
+/// One that only orders has nothing to put there, and is no scope here.
+/// A `through:` join touching a scoped model, or a scope this cannot
+/// render, keeps no tail: the join is not composed rather than composed
 /// without the scope. A `belongs_to`'s own scope runs over the target's
 /// default scope there too (`default_scope::join_scope_conditions`), so
 /// `belongs_to :shelf, -> { unscope(where: :archived) }` joins archived
@@ -2696,15 +2754,16 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
 /// flagged ships); a `through:` association is composed two hops down
 /// and keeps no tail, scoped or not.
 fn scope_join_tails(reg: &mut AssocRegistry, models: &[Model]) {
-    use super::default_scope::{default_scope, join_scope_conditions, sql_predicate, DefaultScope};
+    use super::default_scope::{default_scope, join_scope_conditions, narrows_a_join, sql_predicate, DefaultScope};
     let scoped: HashMap<ClassId, Vec<(Symbol, Literal)>> = models
         .iter()
+        .filter(|m| narrows_a_join(m))
         .filter_map(|m| {
             default_scope(m).map(|s| match s {
                 DefaultScope::Static(pairs) => (m.name.clone(), pairs),
                 // No SQL here can read it: an empty list is the
                 // "cannot render" arm below.
-                DefaultScope::Dynamic(_) => (m.name.clone(), Vec::new()),
+                DefaultScope::Dynamic(_) | DefaultScope::Relation(_) => (m.name.clone(), Vec::new()),
             })
         })
         .collect();
@@ -2756,7 +2815,14 @@ fn scope_join_tails(reg: &mut AssocRegistry, models: &[Model]) {
             reg.aliased_join_tails.remove(&key);
             continue;
         }
-        // An empty default is one no SQL here can read (`Dynamic`).
+        // An empty default is one no SQL here can read (`Dynamic`, `Relation`).
+        if own_scope.is_none() && defaults.is_some_and(|d| d.is_empty()) {
+            reg.aliased_join_tails.remove(&key);
+            if let (Some(tail), Some(model)) = (reg.join_tails.get_mut(&key), models.iter().find(|m| m.name == target)) {
+                tail.push_str(&runtime_scope_mark(model));
+            }
+            continue;
+        }
         let preds = match (defaults, own_scope) {
             (Some(d), _) if d.is_empty() => None,
             (d, Some(scope)) => models
@@ -3364,7 +3430,7 @@ pub fn mentions_model_chain_start(expr: &Expr, models: &HashSet<ClassId>) -> boo
             // `Developer.first(2)` / `.last(2)`.
             if (is_relation_chain_method(method.as_str())
                 || method.as_str() == "all"
-                || (method.as_str() == "unscoped" && args.is_empty() && block.is_none())
+                || is_unscoped_root(method, args, block.as_ref())
                 || CLASS_ROOT_TERMINALS.contains(&method.as_str())
                 || counted_terminal(method, args, block.as_ref()).is_some())
                 && const_model(r, models).is_some()
@@ -3448,9 +3514,9 @@ pub fn mentions_model_insert_all(expr: &Expr, models: &HashSet<ClassId>) -> bool
 /// implicit-self query root a model's own class method uses
 /// (`self.where(key: key)` in `Keystore.value_for`). Only meaningful for
 /// bodies rewritten with `class_self` set.
-pub fn mentions_bare_chain_start(expr: &Expr) -> bool {
+pub fn mentions_bare_chain_start(expr: &Expr, own_unscoped: bool) -> bool {
     let mut found = false;
-    fn walk(e: &Expr, found: &mut bool) {
+    fn walk(e: &Expr, own_unscoped: bool, found: &mut bool) {
         if *found {
             return;
         }
@@ -3462,16 +3528,30 @@ pub fn mentions_bare_chain_start(expr: &Expr) -> bool {
             if self_rooted
                 && (is_relation_chain_method(method.as_str())
                     || method.as_str() == "all"
+                    || (!own_unscoped && is_unscoped_root(method, args, block.as_ref()))
                     || (recv.is_none() && counted_terminal(method, args, block.as_ref()).is_some()))
             {
                 *found = true;
                 return;
             }
         }
-        e.node.for_each_child(&mut |c| walk(c, found));
+        e.node.for_each_child(&mut |c| walk(c, own_unscoped, found));
     }
-    walk(expr, &mut found);
+    walk(expr, own_unscoped, &mut found);
     found
+}
+
+/// Whether this model answers `unscoped` with a class method of its own:
+/// the name then names what that body answers, as it does on main, and no
+/// bare call of it opens a relation chain.
+pub fn defines_own_unscoped(models: &[Model], model: Option<&ClassId>) -> bool {
+    model.is_some_and(|id| {
+        models.iter().any(|m| {
+            &m.name == id
+                && m.methods()
+                    .any(|meth| meth.receiver == crate::dialect::MethodReceiver::Class && meth.name.as_str() == "unscoped")
+        })
+    })
 }
 
 /// Relation methods that return a Relation — calls on them stay on the
@@ -4881,7 +4961,8 @@ fn lower_relation_args(
             let kind = if canonical == "joins" { "INNER JOIN" } else { "LEFT OUTER JOIN" };
             for a in args {
                 if let Some(sql) = join_spec_sql(model, a, kind, ctx) {
-                    *a.node = ExprNode::Lit { value: Literal::Str { value: sql } };
+                    *a.node = join_sql_node(a.span, sql);
+                    a.ty = Some(crate::ty::Ty::Str);
                 }
             }
         }
@@ -5589,6 +5670,12 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
     arg.ty = ty;
 }
 
+/// `unscoped` without a block: the model's bare relation. With one it
+/// answers the block's value instead.
+fn is_unscoped_root(method: &Symbol, args: &[Expr], block: Option<&Expr>) -> bool {
+    method.as_str() == "unscoped" && args.is_empty() && block.is_none()
+}
+
 fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
     let span = expr.span;
     let classes = &ctx.assocs.finder_classes;
@@ -5618,6 +5705,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                 Some(m)
                     if is_relation_chain_method(method.as_str())
                         || method.as_str() == "all"
+                        || is_unscoped_root(&method, &args, block.as_ref())
                         || ctx.scope_of(m, &method)
                         || (ctx.scope_body.is_some() && is_relation_terminal(method.as_str(), &args, block.as_ref())) =>
                 {
@@ -5689,6 +5777,16 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
     };
 
     match recv {
+        // `unscoped.joins(:shelf)`: a relation of the model with no scope,
+        // the threaded `__rel` included, that the chain after it starts at.
+        None if is_unscoped_root(&method, &args, block.as_ref())
+            && let Some(self_model) =
+                ctx.scope_body.as_ref().map(|(m, _)| m).or(ctx.class_self.as_ref()).cloned()
+            && ctx.user_returns.class_method_owner(&self_model, &method).is_none() =>
+        {
+            *expr = put(span, Some(const_expr(span, &self_model)), method, args, block, parenthesized);
+            Some(self_model)
+        }
         None => {
             if let Some((self_model, rel)) = &ctx.scope_body {
                 // Bare `all` inside a scope body IS the current relation —
@@ -5878,6 +5976,15 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         return None;
                     }
                 }
+                // Not a `def self.unscoped` of the app's own: that name
+                // then answers whatever its body does, and the chain after
+                // it reads that.
+                if is_unscoped_root(&method, &args, block.as_ref())
+                    && ctx.user_returns.class_method_owner(&m, &method).is_none()
+                {
+                    *expr = put(span, Some(r), method, args, block, parenthesized);
+                    return Some(m);
+                }
                 if ctx.scope_of(&m, &method) {
                     let keeps = ctx.scope_keeps_relation(&m, &method);
                     *expr = put(span, Some(r), method, args, block, parenthesized);
@@ -5887,10 +5994,6 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     let returns = ctx.user_returns.class.get(&(owner.clone(), method.clone())).cloned();
                     *expr = put(span, Some(r), method, args, block, parenthesized);
                     return returns;
-                }
-                if method.as_str() == "unscoped" && args.is_empty() && block.is_none() {
-                    *expr = put(span, Some(r), method, args, block, parenthesized);
-                    return Some(m);
                 }
                 if is_relation_chain_method(method.as_str())
                     || method.as_str() == "all"

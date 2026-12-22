@@ -75,6 +75,8 @@ end
   has_many :taggings
   has_many :tags, through: :taggings
   has_many :active_tags, -> { where(name: "active") }, through: :taggings, source: :tag
+  has_one :primary_tagging, class_name: "Tagging"
+  has_one :featured_tag, through: :primary_tagging, source: :tag
   has_many :notes, as: :notable
 end
 "#,
@@ -296,6 +298,12 @@ begin
   raise "scoped through join did not raise"
 rescue RuntimeError => e
   raise "unexpected scoped through error: #{e.message}" unless e.message.include?("active_tags")
+end
+begin
+  Board.all.joins(:featured_tag)
+  raise "has_one through join did not raise"
+rescue RuntimeError => e
+  raise "unexpected has_one through error: #{e.message}" unless e.message.include?("featured_tag")
 end
 
 puts "ALL OK"

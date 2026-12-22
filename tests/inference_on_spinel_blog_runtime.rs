@@ -829,11 +829,16 @@ fn untyped_subexpressions_baseline() {
     // in active_record/relation.rb); relation.rbs types them for the RBS-paired gate.
     // MEASURED 1687 on `merge!` asking whether a clause has any columns (1681): one without makes the relation one
     // that `unscope(where:)` refuses (+6, there too).
-    // MEASURED 1690 on `joins_with_kind!` / `join_fragment_for` / `join_already_present?` consulting
-    // `@model._join_tail(spec)` and deduplicating join kinds (1687): `joins_specs!` / `joins!` thread the
+    // MEASURED 1660 on a `default_scope` applied through its relation (1687): `apply_relation_scopes!` hands
+    // `copy_query_state_to` a Relation, which types that method's parameter and `take_query_scalars`', and reads the
+    // list of `Relation.unscoped_tables`, as `join_scope_sql` does `Relation.inline_sql`'s String, both unseeded here
+    // (-39 together, in active_record/relation.rb); `merge_through_scope`, which keeps the columns of each clause,
+    // reads both lists from its unseeded relation (+12, there too).
+    // MEASURED 1663 on `joins_with_kind!` / `join_fragment_for` / `join_already_present?` consulting
+    // `@model._join_tail(spec)` and deduplicating join kinds (1660): `joins_specs!` / `joins!` thread the
     // unseeded `spec` through the kind-aware helper (+3, in active_record/relation.rb); relation.rbs and
     // base.rbs type them for the RBS-paired gate.
-    const CEILING: usize = 1690;
+    const CEILING: usize = 1663;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
