@@ -75,9 +75,11 @@ fn a_module_two_siblings_include_stands_behind_both() {
 /// analysis reaches `Stock.export(company:)`, which Ruby would raise for).
 #[test]
 fn keys_a_method_does_not_name_are_not_its_first_keywords_hash() {
-    let app = emit_and_run::real_blog()
-        .write("app/models/stock_owner.rb", "class StockOwner\n  def label = \"owner\"\nend\n")
-        .write("app/models/stock.rb", "class Stock\n  class << self\n    def export(company:, id: nil)\n      company.label + id.to_s\n    end\n  end\n\n  def self.run(all)\n    return export(company: StockOwner.new, id: 1) unless all\n\n    export(current: StockOwner.new, option: { a: 1 })\n  end\nend\n");
-    let errors = app.check_errors();
-    assert!(!errors.iter().any(|e| e.contains("label")), "{errors:#?}");
+    let (emitted, errors) = emit_and_run::real_blog()
+        .write("app/models/stock.rb", "class Stock\n  class << self\n    def export(company:, id: nil)\n      company.label + id.to_s\n    end\n  end\n\n  def self.run\n    export(current: \"x\", option: { a: 1 })\n  end\nend\n")
+        .emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let stock = ["app/models", "sig/app/models"].map(|d| emitted.join(d).join("stock.rbs")).iter().find_map(|p| std::fs::read_to_string(p).ok()).expect("stock.rbs");
+    let export = stock.lines().find(|l| l.contains("def self.export:")).expect("export");
+    assert!(!export.contains("Hash["), "{export}");
 }
