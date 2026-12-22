@@ -673,6 +673,17 @@ impl Association {
         }
     }
 
+    /// The model its records are, which a polymorphic `belongs_to` does not name.
+    pub fn target(&self) -> Option<&ClassId> {
+        match self {
+            Association::BelongsTo { polymorphic: true, .. } => None,
+            Association::BelongsTo { target, .. }
+            | Association::HasMany { target, .. }
+            | Association::HasOne { target, .. }
+            | Association::HasAndBelongsToMany { target, .. } => Some(target),
+        }
+    }
+
     /// The declared `primary_key:` option, if any. For `has_one` /
     /// `has_many` it names the OWNER column the foreign key matches;
     /// for `belongs_to` it names the TARGET column the foreign key
@@ -2694,6 +2705,12 @@ pub struct TestModule {
     /// where raw `db/migrate/*.rb` files are carried beside the tests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_requires: Vec<String>,
+    /// Top-level bare gem/library `require "..."` statements written in this
+    /// test file (e.g. `require "puma"`, `require "puma/server"`), excluding
+    /// test-harness and Rails framework entries. Re-emitted on CRuby when the
+    /// gem is available in the app's bundle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gem_requires: Vec<String>,
 }
 
 impl TestModule {
