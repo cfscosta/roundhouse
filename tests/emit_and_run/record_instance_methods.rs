@@ -86,7 +86,7 @@ fn records_answer_rails_own_methods() {
 fn a_controller_and_a_view_may_be_the_only_ones_to_ask() {
     let overlay = || {
         emit_and_run::real_blog()
-            .edit("app/controllers/articles_controller.rb", "  def show\n  end", "  def show\n    @article.title = \"Another\"\n    @asked = [@article.title_changed?, @article.will_save_change_to_body?]\n  end")
+            .edit("app/controllers/articles_controller.rb", "  def show\n  end", "  def show\n    kept = @article.title\n    @article.title = \"Another\"\n    @asked = [@article.title_changed?, @article.will_save_change_to_body?]\n    @article.title = kept\n  end")
             .edit("app/views/articles/show.html.erb", "<h2", "<p id=\"asked\"><%= @asked.join(\",\") %>|<%= @article.title_was %></p>\n<h2")
             .edit(
                 "test/controllers/articles_controller_test.rb",

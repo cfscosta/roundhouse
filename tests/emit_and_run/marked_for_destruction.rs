@@ -30,7 +30,7 @@ const PROBE: &str = r##"module Probe
     built = k.parts.build(code: "new")
     built.mark_for_destruction
     check("save beside a built one", k.save, true)
-    check("the built one is not saved", [built.new_record?, Part.where(kit_id: k.id).count], [true, 2])
+    check("the built one is not saved", [built.new_record?, Part.where(kit_id: k.id).count, k.parts.size], [true, 2, 2])
 
     k = kit
     k.parts_attributes = [{ id: k.parts.first.id, _destroy: "1" }]
@@ -40,7 +40,8 @@ const PROBE: &str = r##"module Probe
 
     k = kit
     k.labels.each { |label| label.mark_for_destruction }
-    check("no autosave", [k.save, Label.where(kit_id: k.id).count], [true, 2])
+    k.labels.build(text: "built").mark_for_destruction
+    check("no autosave", [k.save, Label.where(kit_id: k.id).count], [true, 3])
 
     part = Part.first
     part.mark_for_destruction

@@ -4883,7 +4883,7 @@ fn drop_discarded_permits(body: &mut crate::expr::Expr) {
 }
 
 /// Each model's [`crate::dialect::Model::mixin_sends`]: the Dirty spellings the instance methods of the modules it
-/// includes send, through the modules those include, and the ones a library class, a controller or a view sends that
+/// includes send, through the modules those include, and the ones a library class, a controller, a view or a test sends that
 /// name one of its columns (a service object's `run.answered_at_will_change!`).
 fn record_mixin_sends(app: &mut App) {
     use crate::dialect::MethodReceiver;
@@ -4922,6 +4922,11 @@ fn record_mixin_sends(app: &mut App) {
     }
     for view in &app.views {
         walk(&view.body, &mut library_sends);
+    }
+    for module in &app.test_modules {
+        for body in module.setup.iter().chain(module.tests.iter().map(|t| &t.body)).chain(module.helpers.iter().map(|m| &m.body)) {
+            walk(body, &mut library_sends);
+        }
     }
     let mut found: Vec<Vec<crate::ident::Symbol>> = Vec::new();
     for model in &app.models {
