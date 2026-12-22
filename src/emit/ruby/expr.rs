@@ -724,7 +724,8 @@ fn emit_node(n: &ExprNode) -> String {
             let op = if *exclusive { "..." } else { ".." };
             let b = begin.as_ref().map(emit_expr).unwrap_or_default();
             let e = end.as_ref().map(emit_expr).unwrap_or_default();
-            format!("{b}{op}{e}")
+            // Not bare: `days = from..` takes the next line as its end.
+            if end.is_none() { format!("({b}{op})") } else { format!("{b}{op}{e}") }
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, implicit } => {
             let mut s = String::new();
@@ -1030,7 +1031,7 @@ fn emit_bool_op_operand(
         }
         // `..`/`...` bind looser than `&&`/`||`: `r || a..b` is
         // `(r || a)..b`.
-        ExprNode::Range { .. } => {
+        ExprNode::Range { end: Some(_), .. } => {
             return format!("({s})");
         }
         // A CONDITIONAL AS AN OPERAND, same argument one construct over.
@@ -1362,7 +1363,7 @@ fn recv_needs_parens(r: &Expr) -> bool {
     match &*r.node {
         ExprNode::Seq { exprs } if exprs.len() > 1 => true,
         ExprNode::Let { .. } => true,
-        ExprNode::BoolOp { .. } | ExprNode::Range { .. } | ExprNode::RescueModifier { .. } => true,
+        ExprNode::BoolOp { .. } | ExprNode::Range { end: Some(_), .. } | ExprNode::RescueModifier { .. } => true,
         // `raise E.new(m).f` raises `E.new(m).f`: the call would bind inside the raise's argument.
         ExprNode::Raise { .. } | ExprNode::Return { .. } => true,
         // An assignment as receiver (`(rd = session[:k]).present?`,
@@ -1718,7 +1719,7 @@ pub(super) fn emit_send_base(
     // `[]=`, not valid Ruby in those positions).
     if m == "[]" && !args_s.is_empty() {
         if let Some(r) = recv {
-            return format!("{}[{}]", emit_postfix_recv(r), args_s.join(", "));
+            return format!("{}[{}]", emit_postfix_recv(r), index_args(args, &args_s));
         }
     }
     if m == "[]=" && args_s.len() == 2 {
@@ -1794,7 +1795,7 @@ pub(super) fn emit_send_base(
         return format!("{method} {}", args_s.join(", "));
     }
     match (recv, m) {
-        (Some(r), "[]") => format!("{}[{}]", emit_postfix_recv(r), args_s.join(", ")),
+        (Some(r), "[]") => format!("{}[{}]", emit_postfix_recv(r), index_args(args, &args_s)),
         // Binary operator methods (`@x == 0`, `a + b`) round-trip as
         // infix syntax — Ruby parses them as `Send` with method names
         // like `==`, `+`, etc., but emitting `recv.== 0` is technically
@@ -2203,6 +2204,16 @@ pub(super) fn emit_literal(l: &Literal) -> String {
         Literal::Regex { pattern, flags } => {
             format!("/{}/{flags}", crate::emit::shared::regex_literal::escape_regex_delimiters(pattern))
         }
+    }
+}
+
+/// The brackets close an endless range, so `s[1..]` keeps its source spelling.
+fn index_args(args: &[Expr], rendered: &[String]) -> String {
+    match (args, rendered) {
+        ([arg], [text]) if matches!(&*arg.node, ExprNode::Range { end: None, .. }) => {
+            text.strip_prefix('(').and_then(|t| t.strip_suffix(')')).unwrap_or(text).to_string()
+        }
+        _ => rendered.join(", "),
     }
 }
 

@@ -22000,6 +22000,8 @@ mod engine_boot_branches;
 mod resource_dynamic_path;
 #[path = "support/enumerable_mixin.rs"]
 mod enumerable_mixin_contract;
+#[path = "emit_and_run/core_collection_methods.rs"]
+mod core_collection_methods;
 #[path = "emit_and_run/enumerable_mixin.rs"]
 mod enumerable_mixin;
 #[path = "support/enum_where_runtime_cast.rs"]
