@@ -4389,8 +4389,29 @@ fn reconcile_controller_helper_methods(app: &mut App) {
             .or_default()
             .extend(crate::lower::controller_to_library::controller_helper_method_names(controller));
     }
-    app.helper_method_index
-        .retain(|name, owner| still_pure.get(owner).is_none_or(|names| names.contains(name)));
+    // A controller `helper_method` overridden in another controller subclass
+    // (e.g. `ApplicationController#vloops_area?` returning false and subclass
+    // overrides returning true) is polymorphic per request and cannot collapse
+    // into a single static `<OwnerController>.<name>` class-side clone. Drop it
+    // from `helper_method_index` so views dispatch to the active controller.
+    let controller_names: HashSet<&crate::ident::ClassId> =
+        app.controllers.iter().map(|c| &c.name).collect();
+    let mut def_counts: HashMap<Symbol, usize> = HashMap::default();
+    for controller in &app.controllers {
+        let mut seen: HashSet<&Symbol> = HashSet::default();
+        for item in &controller.body {
+            let crate::dialect::ControllerBodyItem::Action { action, .. } = item else { continue };
+            if seen.insert(&action.name) {
+                *def_counts.entry(action.name.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    app.helper_method_index.retain(|name, owner| {
+        if controller_names.contains(owner) && def_counts.get(name).copied().unwrap_or(0) > 1 {
+            return false;
+        }
+        still_pure.get(owner).is_none_or(|names| names.contains(name))
+    });
 }
 
 /// Each test module's own classes, appended to the app's library classes
@@ -4885,8 +4906,8 @@ fn drop_discarded_permits(body: &mut crate::expr::Expr) {
 }
 
 /// Each model's [`crate::dialect::Model::mixin_sends`]: the Dirty spellings the instance methods of the modules it
-/// includes send, through the modules those include, and the ones a library class sends that name one of its
-/// columns (a service object's `run.answered_at_will_change!`).
+/// includes send, through the modules those include, and the ones a library class, a controller, a view or a test sends that
+/// name one of its columns (a service object's `run.answered_at_will_change!`).
 fn record_mixin_sends(app: &mut App) {
     use crate::dialect::MethodReceiver;
     use crate::expr::{Expr, ExprNode};
@@ -4908,11 +4929,38 @@ fn record_mixin_sends(app: &mut App) {
             by.entry(&c.name).or_default().push(c);
             by
         });
+    fn walk_method(method: &crate::dialect::MethodDef, out: &mut crate::det::HashSet<crate::ident::Symbol>) {
+        method.params.iter().filter_map(|p| p.default.as_ref()).chain([&method.body]).for_each(|e| walk(e, out));
+    }
     let mut library_sends = crate::det::HashSet::default();
-    for class in &app.library_classes {
-        for method in &class.methods {
-            walk(&method.body, &mut library_sends);
+    let inner = app.test_modules.iter().flat_map(|module| &module.inner_classes);
+    for method in app.library_classes.iter().chain(inner).flat_map(|class| &class.methods) {
+        walk_method(method, &mut library_sends);
+    }
+    for controller in &app.controllers {
+        for action in controller.actions() {
+            action.formal_params().iter().filter_map(|p| p.default.as_ref()).chain([&action.body]).for_each(|e| walk(e, &mut library_sends));
         }
+        for method in controller.class_methods() {
+            walk_method(method, &mut library_sends);
+        }
+        for item in &controller.body {
+            match item {
+                crate::dialect::ControllerBodyItem::Filter { filter, .. } => {
+                    [&filter.if_cond_expr, &filter.unless_cond_expr].into_iter().flatten().for_each(|e| walk(e, &mut library_sends));
+                }
+                // A filter given as a block or a lambda.
+                crate::dialect::ControllerBodyItem::Unknown { expr, .. } => walk(expr, &mut library_sends),
+                _ => {}
+            }
+        }
+    }
+    for view in &app.views {
+        walk(&view.body, &mut library_sends);
+    }
+    for module in &app.test_modules {
+        module.setup.iter().chain(module.tests.iter().map(|t| &t.body)).for_each(|e| walk(e, &mut library_sends));
+        module.helpers.iter().for_each(|m| walk_method(m, &mut library_sends));
     }
     let mut found: Vec<Vec<crate::ident::Symbol>> = Vec::new();
     for model in &app.models {
@@ -12956,7 +13004,7 @@ fn record_library_ingest_failure(app: &mut App, path: &str, err: &IngestError) {
 /// The classes of `classes` the file declares in `outer`'s body: named
 /// under it, or written inside it with a rooted name (`class ::Parser`
 /// in a model is top-level, though only this walk reaches it). The
-/// generated base of a kept `class X < Struct.new(...)` is kept with it,
+/// generated base of a kept `class X < Struct.new(...)` or `class X < Data.define(...)` is kept with it,
 /// whatever its name.
 fn nested_under(
     source: &[u8],
@@ -12967,13 +13015,9 @@ fn nested_under(
     let parsed = super::prism::parse_silent(source);
     let inside = super::util::declared_inside(&parsed.node(), outer.0.as_str());
     let declared = |name: &str| name.starts_with(&prefix) || inside.contains(name);
-    let struct_owner = |c: &crate::dialect::LibraryClass| match &c.origin {
-        Some(crate::dialect::LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner.as_str().to_string()),
-        _ => None,
-    };
     classes
         .into_iter()
-        .filter(|c| declared(c.name.0.as_str()) || struct_owner(c).is_some_and(|owner| declared(&owner)))
+        .filter(|c| declared(c.name.0.as_str()) || c.generated_base_owner().is_some_and(|owner| declared(owner.as_str())))
         .collect()
 }
 
@@ -12982,17 +13026,14 @@ fn nested_under(
 /// Struct.new(:tag)` beside `class Pair < Struct.new(:value)`, in this opening of the owner or another), the two
 /// would be one class and the later `initialize` would replace the earlier. Ruby's base is anonymous, so it takes
 /// the first of `XStruct2`, `XStruct3`, … that nothing names, and the classes that inherit it follow (#2562).
+/// The `XData` of a `class X < Data.define(…)` moves the same way.
 ///
 /// Every name is compared as the constant path Ruby resolves it to: what a reopened `Object` declares (`class Object;
 /// PairStruct2 = 5; end`, a class or module in its body, or a struct subclass whose base is `Object::PairStruct`) is
 /// recorded under `Object::` and is the top-level name, and a file of constants alone writes its constants at the
 /// top level.
 fn rename_colliding_struct_bases(app: &mut App, initializer_defined: &[crate::dialect::LibraryClass]) {
-    use crate::dialect::{LibraryClass, LibraryClassOrigin};
-    let owner_of = |lc: &LibraryClass| match &lc.origin {
-        Some(LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner.clone()),
-        _ => None,
-    };
+    let owner_of = |lc: &crate::dialect::LibraryClass| lc.generated_base_owner().cloned();
     let canonical = |name: &str| name.strip_prefix("Object::").unwrap_or(name).to_string();
     let mut taken: HashSet<String> = HashSet::default();
     // A class or module's own name (a generated base's is what may move) and its constants: the support files' and,

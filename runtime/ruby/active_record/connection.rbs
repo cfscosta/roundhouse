@@ -211,6 +211,12 @@ module ActiveRecord
     def _run_destroy_callbacks: () ?{ () -> untyped } -> untyped
     def _run_validation_callbacks: () ?{ () -> untyped } -> untyped
     def update_columns: (Hash[Symbol | String, untyped] attributes) -> bool
+    def mark_for_destruction: () -> bool
+    def marked_for_destruction?: () -> bool
+    def increment: (String | Symbol attribute, ?untyped by) -> Base
+    def decrement: (String | Symbol attribute, ?untyped by) -> Base
+    def increment!: (String | Symbol attribute, ?untyped by, ?touch: untyped) -> Base
+    def decrement!: (String | Symbol attribute, ?untyped by, ?touch: untyped) -> Base
     def delete: () -> Base
     def _as_json_only: (Array[Symbol] only) -> Hash[String, untyped]
     # Nil and uncastable request keys reject before the scalar adapter.
@@ -277,6 +283,7 @@ module ActiveRecord
     def self.without: (*untyped records) -> Relation
     def self.all: () -> Relation
     def self.unscoped: () ?{ () -> untyped } -> untyped
+    NO_DEFAULT_SCOPE_WHERE: Hash[Symbol, untyped]
     def self._default_scope_where: () -> Hash[Symbol, untyped]
     def self._default_scoped?: () -> bool
     def self._apply_default_scopes: (Relation relation) -> Relation
@@ -324,6 +331,7 @@ module ActiveRecord
     def touch_written: () -> bool
     def _note_touched: () -> nil
     @__touch_owner: Base?
+    @__marked_for_destruction: bool?
     def _adopt_touch_owner: (Base owner) -> nil
     def _touch_owner: () -> nil
     def touch_later: () -> bool

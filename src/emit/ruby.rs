@@ -33,6 +33,7 @@ pub(crate) use library::zoneless_in_time_zone;
 pub(crate) use library::is_time_zone_call;
 pub(crate) use library::{models_class_body_call, replayed_class_body_calls};
 mod rbs;
+mod record_reads;
 /// Host-only, like the `project` tree passes that run it and whose RBS
 /// declaration spans it shares; excluded from the wasm build.
 #[cfg(not(target_arch = "wasm32"))]
@@ -275,6 +276,7 @@ fn materialize_models_with_param_binds(
         )
         .0,
     );
+    let relation_arg_slots = crate::lower::arel::collect_relation_arg_callee_slots(app);
     let lcs = crate::lower::model_to_library::lower_models_inner_with_ruby_values(
         &app.models,
         &app.schema,
@@ -289,6 +291,7 @@ fn materialize_models_with_param_binds(
         crate::lower::model_to_library::RuntimeRelation::Present,
         &crate::lower::view_to_library::PartialStems::of(&app.views),
         &crate::lower::model_to_library::hydration_keeps_defaults(app),
+        &relation_arg_slots,
         cruby,
         cruby,
     ).0;
@@ -343,6 +346,9 @@ fn lowered_model_lcs_with_param_binds(
         relax_from_stmt_handle(lc);
     }
     apply_model_lowering(&mut lcs, app);
+    if cruby {
+        record_reads::apply(&mut lcs);
+    }
     (lcs, params_specs)
 }
 
@@ -433,6 +439,11 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut Vec<LibraryClass>, app: &App) {
     if !expr::spinel_app_emit_enabled() {
         library::apply_missing_join_lowering(&mut lcs, app);
     }
+    // Runtime association join resolution: per-model `self._join_tail(assoc)`
+    // from `scope_chain::build_assoc_registry`, so dynamic relations (e.g.
+    // `accessible_boards.joins(:cards)`) resolve the exact same join SQL as
+    // static chains.
+    library::apply_join_tail_lowering(&mut lcs, app);
     // A belongs_to reader memoizes, and writing the foreign key or the
     // association invalidates it (no-op for models with no belongs_to). AFTER the
     // preload pass, which is what puts the `return @<name>_cache if
@@ -750,7 +761,8 @@ fn lower_controllers_for_spinel_slice(
         routed.entry(r.controller).or_default().insert(r.action);
     }
     let route_ids = crate::lower::routes::ruby_family_helper_id_segments(app);
-    let mut lcs = crate::lower::lower_controllers_with_arel_views_assocs_and_routes(
+    let relation_arg_slots = crate::lower::arel::collect_relation_arg_callee_slots(app);
+    let mut lcs = crate::lower::controller_to_library::lower_controllers_with_arel_views_assocs_routes_and_relation_slots(
         controllers,
         model_extras,
         crate::lower::controller_to_library::LowerControllerOptions {
@@ -774,6 +786,7 @@ fn lower_controllers_for_spinel_slice(
                 lock.has("jbuilder") && !lock.gemfile_requires.get("jbuilder").is_some_and(|features| features.is_empty())
             }),
         },
+        Some(&relation_arg_slots),
     );
     crate::lower::forgery_strategy::state_forgery_strategies(&mut lcs, &app.controllers);
     lcs
