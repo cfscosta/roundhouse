@@ -285,6 +285,8 @@ mod source_gem_autoload;
 mod source_gem_load_order;
 #[path = "emit_and_run/gem_file_statements.rs"]
 mod gem_file_statements;
+#[path = "emit_and_run/untyped_block_argument.rs"]
+mod untyped_block_argument;
 #[path = "emit_and_run/uncalled_config_writers.rs"]
 mod uncalled_config_writers;
 #[path = "emit_and_run/gem_mailer_reach.rs"]
