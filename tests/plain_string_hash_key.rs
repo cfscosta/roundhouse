@@ -830,6 +830,28 @@ end
             "app/services/unpack_owner.rb",
             "class UnpackOwner\n  FROM_CASE = (proc { |x = SEED, y = 2| x }).===([])\n  FROM_YIELD = Proc.new { |x = SEED, y = 2| x }.yield([])\n  FROM_LAMBDA = (lambda { |x = 99, y = 2| x }).call([])\nend\n",
         )
+        // [9] Namespaced multi-opening constant reads (::Ns::Owner::SEED, Ns::Owner::SEED, Owner::SEED)
+        .write("app/services/ns/a_owner.rb", "module Ns\n  class Owner\n    SEED = 3\n  end\nend\n")
+        .write(
+            "app/services/ns/owner.rb",
+            "module Ns\n  class Owner\n    VALUE_ROOTED = ::Ns::Owner::SEED\n    VALUE_REL = Ns::Owner::SEED\n    VALUE_SHORT = Owner::SEED\n  end\nend\n",
+        )
+        // [10] Inherited class method and initialize walking superclass chain across openings
+        .write("app/services/a_inh_method_owner.rb", "class InhMethodOwner\n  SEED = 3\nend\n")
+        .write(
+            "app/services/inh_method_owner.rb",
+            "class InhMethodOwner\n  class Base\n    def self.read\n      SEED\n    end\n    def initialize\n      @v = SEED\n    end\n    def v = @v\n  end\n  class Child < Base\n  end\n  class GrandChild < Child\n  end\n  VALUE = Child.read\n  GRAND_VALUE = GrandChild.read\n  INST_VALUE = Child.new.v\nend\n",
+        )
+        // [11] Cross-unit inherited class method reading sibling-unit constant
+        .write(
+            "app/services/a_xinh_owner.rb",
+            "class XinhOwner\n  class Base\n    def self.read\n      SEED\n    end\n  end\nend\n",
+        )
+        .write("app/services/b_xinh_owner.rb", "class XinhOwner\n  SEED = 7\nend\n")
+        .write(
+            "app/services/xinh_owner.rb",
+            "class XinhOwner\n  class Child < Base\n  end\n  VALUE = Child.read\nend\n",
+        )
         .run_ruby(
             r#"
 # [1] & [2] Splat read, write, and compound assign on ParamValue / ParamValue? / Parameters
@@ -851,6 +873,13 @@ raise "cvar initializer order broken: #{CvarOwner::VALUE.inspect}" unless CvarOw
 raise "proc unpack === broken: #{UnpackOwner::FROM_CASE.inspect}" unless UnpackOwner::FROM_CASE == 3
 raise "proc unpack yield broken: #{UnpackOwner::FROM_YIELD.inspect}" unless UnpackOwner::FROM_YIELD == 3
 raise "lambda strict array arg broken: #{UnpackOwner::FROM_LAMBDA.inspect}" unless UnpackOwner::FROM_LAMBDA == []
+raise "ns rooted const read broken: #{Ns::Owner::VALUE_ROOTED.inspect}" unless Ns::Owner::VALUE_ROOTED == 3
+raise "ns rel const read broken: #{Ns::Owner::VALUE_REL.inspect}" unless Ns::Owner::VALUE_REL == 3
+raise "ns short const read broken: #{Ns::Owner::VALUE_SHORT.inspect}" unless Ns::Owner::VALUE_SHORT == 3
+raise "inherited class method broken: #{InhMethodOwner::VALUE.inspect}" unless InhMethodOwner::VALUE == 3
+raise "grandchild inherited class method broken: #{InhMethodOwner::GRAND_VALUE.inspect}" unless InhMethodOwner::GRAND_VALUE == 3
+raise "inherited initialize broken: #{InhMethodOwner::INST_VALUE.inspect}" unless InhMethodOwner::INST_VALUE == 3
+raise "cross-unit inherited class method broken: #{XinhOwner::VALUE.inspect}" unless XinhOwner::VALUE == 7
 
 puts "ALL_2645_PASS3_OK"
 "#,

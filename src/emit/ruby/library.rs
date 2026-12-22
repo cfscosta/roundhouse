@@ -663,6 +663,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
         }
         // Resolve every recorded constant read in its lexical scope (root or nested)
         // against both declarative constants and load-time `const_set` providers.
+        let owner_segs: Vec<&str> = name.split("::").collect();
         for (unit_idx, scoped_reads) in read_const_paths_by_unit.into_iter().enumerate() {
             let add_chain = |base_cls: &str, segs: &[&str], deps: &mut BTreeSet<usize>| {
                 let mut cur = base_cls.to_string();
@@ -681,8 +682,8 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                 let segs: Vec<&str> = path.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
                 let Some(&first_seg) = segs.first() else { continue };
                 if rooted {
-                    if first_seg == name && segs.len() > 1 {
-                        add_chain(name, &segs[1..], &mut deps_by_unit[unit_idx]);
+                    if segs.len() > owner_segs.len() && segs[..owner_segs.len()] == owner_segs[..] {
+                        add_chain(name, &segs[owner_segs.len()..], &mut deps_by_unit[unit_idx]);
                     }
                     continue;
                 }
@@ -706,8 +707,18 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                     };
                     cur_scope = outer;
                 }
-                if !matched_scope && first_seg == name && segs.len() > 1 {
-                    add_chain(name, &segs[1..], &mut deps_by_unit[unit_idx]);
+                if !matched_scope {
+                    if segs.len() > owner_segs.len() && segs[..owner_segs.len()] == owner_segs[..] {
+                        add_chain(name, &segs[owner_segs.len()..], &mut deps_by_unit[unit_idx]);
+                    } else {
+                        for prefix_len in (1..owner_segs.len()).rev() {
+                            let suffix = &owner_segs[prefix_len..];
+                            if segs.len() > suffix.len() && segs[..suffix.len()] == *suffix {
+                                add_chain(name, &segs[suffix.len()..], &mut deps_by_unit[unit_idx]);
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1127,6 +1138,7 @@ fn walk_include_hooks(
         if !defs.is_empty() {
             invoke_resolved_methods(
                 &mod_name,
+                &mod_name,
                 "included",
                 MethodReceiver::Class,
                 &defs,
@@ -1487,8 +1499,38 @@ fn guaranteed_block_yield_count(
     }
 }
 
+fn resolve_parent_class(
+    cls: &str,
+    unit_classes: &HashMap<String, Vec<&LibraryClass>>,
+    group_classes: &HashMap<String, Vec<&LibraryClass>>,
+) -> Option<String> {
+    let parent_raw = unit_classes
+        .get(cls)
+        .into_iter()
+        .flatten()
+        .chain(group_classes.get(cls).into_iter().flatten())
+        .find_map(|o| o.parent.as_ref().map(|p| p.0.as_str()))?;
+    let rooted = parent_raw.starts_with("::");
+    let clean = parent_raw.trim_start_matches("::");
+    if !rooted {
+        let mut scope = cls;
+        loop {
+            let cand = format!("{scope}::{clean}");
+            if group_classes.contains_key(&cand) {
+                return Some(cand);
+            }
+            let Some((outer, _)) = scope.rsplit_once("::") else {
+                break;
+            };
+            scope = outer;
+        }
+    }
+    group_classes.contains_key(clean).then(|| clean.to_string())
+}
+
 fn invoke_resolved_methods(
-    target_cls: &str,
+    defining_cls: &str,
+    receiver_cls: &str,
     called: &str,
     on: MethodReceiver,
     matching: &[&crate::dialect::MethodDef],
@@ -1496,13 +1538,13 @@ fn invoke_resolved_methods(
     guarded: &BTreeSet<ConstIdentity>,
     ctx: &mut OpeningWalkCtx<'_>,
 ) {
-    let prev_owner = std::mem::replace(&mut ctx.owner_name, target_cls.to_string());
+    let prev_owner = std::mem::replace(&mut ctx.owner_name, defining_cls.to_string());
     let mkey = format!(
-        "{target_cls}{}{called}",
+        "{defining_cls}{}{called}",
         if on == MethodReceiver::Class { "." } else { "#" }
     );
     let is_new_override = called == "new" && on == MethodReceiver::Class;
-    let new_ctx = is_new_override.then_some((target_cls, args));
+    let new_ctx = is_new_override.then_some((receiver_cls, args));
     for def in matching {
         walk_unsupplied_param_defaults(&def.params, args, on, guarded, new_ctx, ctx);
     }
@@ -1512,7 +1554,7 @@ fn invoke_resolved_methods(
                 walk_opening_load_time_paths(&def.body, on, guarded, new_ctx, ctx);
                 if body_calls_allocate(&def.body) && !body_reaches_initialize_explicitly(&def.body) {
                     invoke_class_or_instance_method(
-                        target_cls,
+                        receiver_cls,
                         "initialize",
                         MethodReceiver::Instance,
                         &[],
@@ -1549,20 +1591,35 @@ fn invoke_class_or_instance_method(
     guarded: &BTreeSet<ConstIdentity>,
     ctx: &mut OpeningWalkCtx<'_>,
 ) {
-    let local_defs: Vec<&LibraryClass> = ctx
-        .unit_classes
-        .get(target_cls)
-        .cloned()
-        .unwrap_or_default();
-    let matching: Vec<&crate::dialect::MethodDef> = local_defs
-        .iter()
-        .flat_map(|o| o.methods.iter())
-        .filter(|m| m.name.as_str() == called && m.receiver == on)
-        .collect();
-    if matching.is_empty() {
+    let mut cur_cls = target_cls.to_string();
+    let mut seen_cls: BTreeSet<String> = BTreeSet::new();
+    while seen_cls.insert(cur_cls.clone()) {
+        let local_defs: Vec<&LibraryClass> = ctx
+            .unit_classes
+            .get(&cur_cls)
+            .cloned()
+            .unwrap_or_default();
+        let matching: Vec<&crate::dialect::MethodDef> = local_defs
+            .iter()
+            .flat_map(|o| o.methods.iter())
+            .filter(|m| m.name.as_str() == called && m.receiver == on)
+            .collect();
+        if !matching.is_empty() {
+            invoke_resolved_methods(
+                &cur_cls,
+                target_cls,
+                called,
+                on,
+                &matching,
+                args,
+                guarded,
+                ctx,
+            );
+            return;
+        }
         if let Some(units_with) = ctx
             .method_owners
-            .get(&(target_cls.to_string(), called.to_string(), on))
+            .get(&(cur_cls.clone(), called.to_string(), on))
             && !units_with.contains(&ctx.unit_idx)
         {
             // Prefer the latest provider unit preceding this unit in original
@@ -1579,7 +1636,7 @@ fn invoke_class_or_instance_method(
                 let provider_matching: Vec<&crate::dialect::MethodDef> = ctx
                     .unit_classes_by_unit
                     .get(target_unit)
-                    .and_then(|m| m.get(target_cls))
+                    .and_then(|m| m.get(&cur_cls))
                     .into_iter()
                     .flat_map(|openings| openings.iter())
                     .flat_map(|o| o.methods.iter())
@@ -1587,6 +1644,7 @@ fn invoke_class_or_instance_method(
                     .collect();
                 if !provider_matching.is_empty() {
                     invoke_resolved_methods(
+                        &cur_cls,
                         target_cls,
                         called,
                         on,
@@ -1597,10 +1655,15 @@ fn invoke_class_or_instance_method(
                     );
                 }
             }
+            return;
         }
-        return;
+        let Some(parent_cls) =
+            resolve_parent_class(&cur_cls, ctx.unit_classes, ctx.group_classes)
+        else {
+            return;
+        };
+        cur_cls = parent_cls;
     }
-    invoke_resolved_methods(target_cls, called, on, &matching, args, guarded, ctx);
 }
 
 /// Load-time path walker for cross-file opening dependencies: suppresses only
@@ -1877,11 +1940,28 @@ fn walk_opening_load_time_paths(
             } else {
                 side
             };
-            let overridden_new = ctx.method_owners.contains_key(&(
-                target_cls.clone(),
-                "new".to_string(),
-                MethodReceiver::Class,
-            ));
+            let overridden_new = {
+                let mut cur = target_cls.clone();
+                let mut seen = BTreeSet::new();
+                let mut found = false;
+                while seen.insert(cur.clone()) {
+                    if ctx.method_owners.contains_key(&(
+                        cur.clone(),
+                        "new".to_string(),
+                        MethodReceiver::Class,
+                    )) {
+                        found = true;
+                        break;
+                    }
+                    let Some(parent_cls) =
+                        resolve_parent_class(&cur, ctx.unit_classes, ctx.group_classes)
+                    else {
+                        break;
+                    };
+                    cur = parent_cls;
+                }
+                found
+            };
             if method.as_str() == "new" && call_side == MethodReceiver::Class {
                 if !overridden_new {
                     invoke_class_or_instance_method(
