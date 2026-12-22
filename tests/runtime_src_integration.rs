@@ -1588,9 +1588,13 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1252 with `Relation#find` given a block (+1 in active_record/relation.rb: the block's answer is read
     // by truthiness, as `detect`'s is). The ceiling is the measure.
     // MEASURED 1253 merging the two above.
-    // MEASURED 1260 with `ActiveSupport::Digest` (1252): `hash_digest_class` / `hash_digest_class=` hold and call
-    // the configurable digest class (+8 in active_support_digest.rb).
-    const CEILING: usize = 1260;
+    // MEASURED 1253 with what was sent cast by its column (1251): `column_bound_value` asks one thing more of its value,
+    // which has no type before it is asked (+1 in active_record/relation.rb), and a bulk write tests what an enum stores
+    // for a label, an Integer or a String (+1 in active_record/connection.rb).
+    // MEASURED 1255 merging that with the two above.
+    // MEASURED 1263 with `ActiveSupport::Digest` (+8 in active_support_digest.rb: `hash_digest_class` /
+    // `hash_digest_class=` hold and call the configurable digest class).
+    const CEILING: usize = 1263;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
