@@ -60,6 +60,42 @@ const PROBE: &str = r##"module Probe
     seal.kit.mark_for_destruction
     seal.save!
     check("belongs_to", [seal.kit_id, Kit.exists?(kit_id)], [nil, false])
+
+    k = kit
+    k.parts.first.update!(code: "keep")
+    k = Kit.find(k.id)
+    k.parts.each { |part| part.mark_for_destruction }
+    refused = begin
+      k.save
+    rescue ActiveRecord::RecordNotDestroyed
+      :refused
+    end
+    check("a child that refuses rolls the save back", [refused, Part.where(kit_id: k.id).count], [:refused, 3])
+
+    bolt = Bolt.create!(kit: kit)
+    bolt = Bolt.find(bolt.id)
+    bolt.kit.mark_for_destruction
+    check("a required one marked is absent", [bolt.save, bolt.errors.full_messages, Kit.exists?(bolt.kit_id)], [false, ["Kit must exist"], true])
+
+    crate = Crate.create!(kit: kit)
+    Lid.create!(crate_id: crate.id)
+    crate = Crate.find(crate.id)
+    kit_id = crate.kit_id
+    crate.lid.mark_for_destruction
+    crate.kit.mark_for_destruction
+    crate.save!
+    check("nested attributes autosave a singular target", [Lid.where(crate_id: crate.id).count, crate.kit_id, Kit.exists?(kit_id)], [0, nil, false])
+
+    crate = Crate.new(kit: kit)
+    crate.tag = Tag.new(text: "")
+    check("an invalid target", [crate.valid?, crate.errors.full_messages], [false, ["Tag text can't be blank"]])
+    crate.tag.mark_for_destruction
+    check("one marked is not validated", crate.valid?, true)
+
+    old = Pass.create!(student_id: 42, uses: 1)
+    old.increment!(:uses, 2)
+    old.decrement!(:uses)
+    check("counted by the primary key", Pass.find(42).uses, 2)
   end
 end
 "##;
@@ -68,14 +104,19 @@ fn app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/models/kit.rb", "class Kit < ApplicationRecord\n  has_many :parts\n  has_many :labels\n  has_one :box, autosave: true\n  accepts_nested_attributes_for :parts, allow_destroy: true\nend\n")
-        .write("app/models/part.rb", "class Part < ApplicationRecord\n  GONE = []\n  belongs_to :kit\n  validates :code, presence: true\n  after_destroy { GONE << (code_was || code) }\n\n  def self.gone\n    GONE\n  end\nend\n")
+        .write("app/models/part.rb", "class Part < ApplicationRecord\n  GONE = []\n  belongs_to :kit\n  validates :code, presence: true\n  before_destroy { throw :abort if code == \"keep\" }\n  after_destroy { GONE << (code_was || code) }\n\n  def self.gone\n    GONE\n  end\nend\n")
         .write("app/models/label.rb", "class Label < ApplicationRecord\n  belongs_to :kit\nend\n")
         .write("app/models/box.rb", "class Box < ApplicationRecord\n  belongs_to :kit\nend\n")
         .write("app/models/seal.rb", "class Seal < ApplicationRecord\n  belongs_to :kit, autosave: true, optional: true\nend\n")
+        .write("app/models/crate.rb", "class Crate < ApplicationRecord\n  belongs_to :kit, optional: true\n  has_one :lid\n  has_one :tag, autosave: true, validate: true\n  accepts_nested_attributes_for :lid, :kit, allow_destroy: true\nend\n")
+        .write("app/models/lid.rb", "class Lid < ApplicationRecord\n  belongs_to :crate\nend\n")
+        .write("app/models/tag.rb", "class Tag < ApplicationRecord\n  belongs_to :crate\n  validates :text, presence: true\nend\n")
+        .write("app/models/bolt.rb", "class Bolt < ApplicationRecord\n  belongs_to :kit, autosave: true\nend\n")
+        .write("app/models/pass.rb", "class Pass < ApplicationRecord\n  self.primary_key = \"student_id\"\nend\n")
         .write("app/models/probe.rb", PROBE)
         .write(
             "db/schema.rb",
-            "ActiveRecord::Schema.define do\n  create_table \"kits\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"parts\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.string \"code\"\n  end\n  create_table \"labels\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.string \"text\"\n  end\n  create_table \"boxes\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.integer \"size\"\n  end\n  create_table \"seals\", force: :cascade do |t|\n    t.integer \"kit_id\"\n  end\nend\n",
+            "ActiveRecord::Schema.define do\n  create_table \"crates\", force: :cascade do |t|\n    t.integer \"kit_id\"\n  end\n  create_table \"lids\", force: :cascade do |t|\n    t.integer \"crate_id\"\n  end\n  create_table \"tags\", force: :cascade do |t|\n    t.integer \"crate_id\"\n    t.string \"text\"\n  end\n  create_table \"bolts\", force: :cascade do |t|\n    t.integer \"kit_id\"\n  end\n  create_table \"passes\", primary_key: \"student_id\", force: :cascade do |t|\n    t.integer \"uses\"\n  end\n  create_table \"kits\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"parts\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.string \"code\"\n  end\n  create_table \"labels\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.string \"text\"\n  end\n  create_table \"boxes\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.integer \"size\"\n  end\n  create_table \"seals\", force: :cascade do |t|\n    t.integer \"kit_id\"\n  end\nend\n",
         )
 }
 

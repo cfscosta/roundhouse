@@ -105,6 +105,31 @@ fn a_strict_target_reports_a_bare_increment() {
     assert!(errors.iter().any(|e| e.contains("ActiveRecord::Base#increment!")), "{errors:#?}");
 }
 
+/// A filter's condition may be the only one to ask (`if: -> { ... }`).
+#[test]
+fn a_filter_condition_may_be_the_only_one_to_ask() {
+    let overlay = || {
+        emit_and_run::real_blog()
+            .edit("app/controllers/articles_controller.rb", "  # GET /articles/1 or /articles/1.json\n", "  before_action :note_asked, only: :show, if: -> { @article.body_previous_change.nil? }\n\n  def note_asked\n    @asked = \"no change yet\"\n  end\n\n  # GET /articles/1 or /articles/1.json\n")
+            .edit("app/views/articles/show.html.erb", "<h2", "<p id=\"asked\"><%= @asked %></p>\n<h2")
+            .edit(
+                "test/controllers/articles_controller_test.rb",
+                "    assert_select \"h2\", \"Comments\"\n",
+                "    assert_select \"h2\", \"Comments\"\n    assert_select \"#asked\", \"no change yet\"\n",
+            )
+    };
+    overlay().run_test("test/controllers/articles_controller_test.rb").assert_passes();
+}
+
+/// The app's own `decrement!` is its method on every target; Rails' `increment!` beside it is still reported.
+#[test]
+fn a_strict_target_takes_the_apps_own_method_of_the_name() {
+    let (_, errors) = emit_and_run::real_blog()
+        .write("app/models/stock.rb", "class Stock\n  attr_reader :left\n\n  def initialize(left)\n    @left = left\n  end\n\n  def decrement!(by)\n    @left = @left - by\n    self\n  end\n\n  def self.sold\n    Stock.new(3).decrement!(1).left\n  end\nend\n")
+        .emit(roundhouse::project::BuildTarget::Rust);
+    assert!(!errors.iter().any(|e| e.contains("ActiveRecord::Base#increment!")), "{errors:#?}");
+}
+
 const SPINEL: &str = r##"article = Article.new
 article.title = "First one"
 article.body = "long enough body"

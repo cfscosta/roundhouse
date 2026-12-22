@@ -3337,9 +3337,9 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (None, "throw") if kernel.contains(&"throw") => Some("Kernel#throw"),
                 (None, "catch") if kernel.contains(&"catch") => Some("Kernel#catch"),
                 (_, "update_attribute") if kernel.contains(&"update_attribute") => Some("ActiveRecord::Base#update_attribute"),
-                (_, "mark_for_destruction" | "marked_for_destruction?") if kernel.contains(&"mark_for_destruction") => Some("ActiveRecord::Base#mark_for_destruction"),
+                (_, name @ ("mark_for_destruction" | "marked_for_destruction?")) if kernel.contains(&name) => Some("ActiveRecord::Base#mark_for_destruction"),
                 // The bare form: `touch: true` is written out where it is called (`lower::column_ops`).
-                (_, "increment!" | "decrement!") if kernel.contains(&"increment!") => Some("ActiveRecord::Base#increment!"),
+                (_, name @ ("increment!" | "decrement!")) if kernel.contains(&name) => Some("ActiveRecord::Base#increment!"),
                 (_, "attribute_in_database") if kernel.contains(&"attribute_in_database") => Some("ActiveRecord::Base#attribute_in_database"),
                 (_, "create_or_find_by") if kernel.contains(&"create_or_find_by") => Some("ActiveRecord::Relation#create_or_find_by"),
                 (_, "create_or_find_by!") if kernel.contains(&"create_or_find_by!") => Some("ActiveRecord::Relation#create_or_find_by!"),

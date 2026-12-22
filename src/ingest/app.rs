@@ -4919,6 +4919,11 @@ fn record_mixin_sends(app: &mut App) {
         for method in controller.class_methods() {
             walk(&method.body, &mut library_sends);
         }
+        for filter in controller.filters() {
+            for cond in [&filter.if_cond_expr, &filter.unless_cond_expr].into_iter().flatten() {
+                walk(cond, &mut library_sends);
+            }
+        }
     }
     for view in &app.views {
         walk(&view.body, &mut library_sends);

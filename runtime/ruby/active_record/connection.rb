@@ -1904,7 +1904,7 @@ module ActiveRecord
       _raise_readonly_record_error if readonly?
       name = self.class._resolve_attribute_alias(attribute.to_s)
       increment(name, by)
-      self.class.update_counters(id, { name.to_sym => self[name.to_sym] - (attribute_in_database(name) || 0) })
+      self.class.update_counters(_primary_key_value, { name.to_sym => self[name.to_sym] - (attribute_in_database(name) || 0) })
       clear_attribute_change(name)
       self
     end
