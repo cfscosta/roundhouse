@@ -2105,12 +2105,32 @@ module ActiveRecord
       {}
     end
 
+    # Whether the model has default scopes that build on a relation
+    # (`default_scope { where("…") }`), and what they make of one, each run
+    # on what the one before it answered. A scoped model's emit overrides
+    # both.
+    def self._default_scoped?
+      false
+    end
+
+    def self._apply_default_scopes(relation)
+      relation
+    end
+
+    # The default scope as the end of a join's ON clause (`" AND …"`, or
+    # nothing), for a scope whose values are read as the query is built:
+    # Rails' association join narrows by it too, and not by a current scope
+    # (`Song.where(…).scoping { … }`).
+    def self._default_scope_join_sql
+      ActiveRecord::Relation.new(self).drop_inherited_scope!.join_scope_sql
+    end
+
     # Whether a class-level read has to go through the Relation, the one
     # place that applies a default scope (or not, inside `unscoped { }`)
     # and a current scope (`rel.scoping { … }` of this model), as every
     # Rails class-level query starts from `all`.
     def self._read_through_relation?
-      !_default_scope_where.empty? || !ActiveRecord::Relation.current_scope_for(self).nil?
+      _default_scoped? || !_default_scope_where.empty? || !ActiveRecord::Relation.current_scope_for(self).nil?
     end
 
     # A scoped model is read only through its Relation: these class

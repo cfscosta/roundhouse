@@ -1585,9 +1585,12 @@ fn every_runtime_method_body_concretely_typed() {
     // their own). The ceiling is the measure.
     // MEASURED 1252 with a mail's own view state (1251): `__processing` clears what a helper kept for the mail
     // before it in `Thread.current`, whose slots have no type (+1 in action_mailer.rb).
-    // MEASURED 1255 on `create_or_find_by` / `create_or_find_by!` yielding to an optional block inside
+    // MEASURED 1252 with `Relation#find` given a block (+1 in active_record/relation.rb: the block's answer is read
+    // by truthiness, as `detect`'s is). The ceiling is the measure.
+    // MEASURED 1253 merging the two above.
+    // MEASURED 1256 on `create_or_find_by` / `create_or_find_by!` yielding to an optional block inside
     // `model.transaction(requires_new: true)` (+4 in active_record/connection.rb).
-    const CEILING: usize = 1255;
+    const CEILING: usize = 1256;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
