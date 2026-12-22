@@ -417,6 +417,29 @@ module ActionView
       to_query_pairs(params, "")
     end
 
+    # Route helper query+fragment suffix (`?a=1#anchor`): extracts `:anchor`
+    # into a `#fragment` instead of encoding it as `?anchor=…`. The ruby family
+    # reopens this in `hash_to_query.rb` to also handle String `"anchor"` keys
+    # and `escape_segment`.
+    def self.route_query_suffix(params)
+      query = to_query(params)
+      return "" if query.empty?
+      anchor = ""
+      kept = [""]
+      kept.pop
+      query.split("&").each do |part|
+        if part.start_with?("anchor=")
+          anchor = part[7, part.length - 7].to_s
+        elsif part == "anchor"
+          anchor = ""
+        else
+          kept << part
+        end
+      end
+      out = kept.empty? ? "" : "?" + kept.join("&")
+      anchor.empty? ? out : out + "#" + anchor
+    end
+
     # `NilClass#to_query` is the bare key, no `=`.
     def self.to_query_value(name, value)
       value.nil? ? url_encode(name) : "#{url_encode(name)}=#{url_encode(value.to_s)}"
@@ -1922,8 +1945,10 @@ module ActionView
         given.delete(:type)
       end
       attrs = render_attrs(given)
-      if !given.key?(:size) && given.key?(:maxlength) && !given[:maxlength].nil?
-        attrs = attrs + %( size="#{html_escape(given[:maxlength].to_s)}")
+      # Not `nil?` on the Hash's value: the strict targets type it as a JSON value, and nil's `to_s` is empty anyway.
+      maxlength = given.key?(:maxlength) ? given[:maxlength].to_s : ""
+      if !given.key?(:size) && !maxlength.empty?
+        attrs = attrs + %( size="#{html_escape(maxlength)}")
       end
       attrs = attrs + %( type="#{html_escape(ty)}") unless given.key?(:type)
       attrs = attrs + value_attr unless given.key?(:value)
@@ -1936,17 +1961,20 @@ module ActionView
     def self.form_text_area_tag(name, id, escaped_body, opts)
       given = opts.to_h
       body = escaped_body
+      # Not `delete` as a branch's last statement: the strict targets read that as the branch's value, with no else.
       if given.key?(:value)
-        body = given[:value].nil? ? "" : html_escape(given[:value].to_s)
+        value = given[:value].to_s
         given.delete(:value)
+        body = html_escape(value)
       end
       if given.key?(:size)
-        if !given[:size].nil?
-          parts = given[:size].to_s.split("x")
+        size = given[:size].to_s
+        given.delete(:size)
+        if !size.empty?
+          parts = size.split("x")
           given[:cols] = parts[0] unless given.key?(:cols)
           given[:rows] = parts[1] if parts.length > 1 && !given.key?(:rows)
         end
-        given.delete(:size)
       end
       attrs = render_attrs(given)
       attrs = attrs + %( name="#{html_escape(name)}") unless given.key?(:name) || name.empty?
