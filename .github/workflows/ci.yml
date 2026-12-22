@@ -776,6 +776,10 @@ jobs:
             echo "rustc_release=$(rustc -vV | awk '/^release:/{print $2}')"
             ./roundhouse-debug-bin/roundhouse --version | sed 's/^/version=/'
           } | tee roundhouse-debug-bin/identity.txt
+      # Not in unit-build, whose own profile compiled the library again for this while every unit shard waited.
+      # Not after the upload: rerunning a job that failed here would then upload the same artifact name again.
+      - name: Check documentation tests
+        run: cargo test --locked --doc --profile dev
       - name: Upload current-run debug roundhouse binary
         id: roundhouse-bin
         uses: actions/upload-artifact@v7
@@ -783,9 +787,6 @@ jobs:
           name: roundhouse-debug-bin
           path: roundhouse-debug-bin
           retention-days: 1
-      # Not in unit-build, whose own profile compiled the library again for this while every unit shard waited.
-      - name: Check documentation tests
-        run: cargo test --locked --doc --profile dev
 
   # -------------------------------------------------------------------
   # One job per target language. Each generates a project from the
