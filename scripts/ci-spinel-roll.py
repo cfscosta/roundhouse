@@ -7,8 +7,12 @@ import os
 import sys
 from pathlib import Path
 
-# Not every failure: six compiles of about eight minutes on four slots is what fits a revision's share of the shard's limit.
-MAX_SUSPECTS = 6
+# Not every failure: each one is a compile of minutes on both revisions, and a shard that fails more than this is a broken tree, not a regression to name.
+MAX_SUSPECTS = 8
+# Not one limit for every shard: a compile is five to fifteen minutes on a runner and aasm's is forty, so fifteen minutes stopped both revisions alike.
+MIN_LIMIT = 900
+MAX_LIMIT = 3000
+UNRECORDED_SECONDS = 600
 REVISIONS = ("candidate", "baseline")
 HEADINGS = {
     "regressions": "Fail on the candidate, pass on the pinned revision",
@@ -45,12 +49,45 @@ def outcomes(records):
     return seen
 
 
-def suspects(planned, records, limit=MAX_SUSPECTS):
+def plan(planned, records, recorded=None, limit=MAX_SUSPECTS):
     seen = outcomes(records)
-    # Not in the plan's order: a test with an answer is worth a slot before one the deadline kept from starting.
-    order = {"fail": 0, "timeout": 1, None: 2}
-    failing = sorted((t for t in planned if seen.get(t) != "pass"), key=lambda t: order[seen.get(t)])
-    return failing[:limit], failing[limit:]
+    failing = [t for t in planned if seen.get(t) != "pass"]
+    # Not in the plan's order: a test with an answer is worth a slot before one the deadline kept from finishing.
+    failing.sort(key=lambda t: {"fail": 0, "timeout": 1, None: 2}[seen.get(t)])
+    chosen, unchecked = failing[:limit], failing[limit:]
+    seconds = {r["name"]: r["seconds"] for r in records if isinstance(r.get("seconds"), (int, float))}
+    longest = max((seconds.get(t) or (recorded or {}).get(t) or UNRECORDED_SECONDS for t in chosen), default=0)
+    return {
+        "failed": [t for t in chosen if seen.get(t) == "fail"],
+        "unsettled": [t for t in chosen if seen.get(t) != "fail"],
+        "unchecked": unchecked,
+        "limit": min(max(2 * round(longest), MIN_LIMIT), MAX_LIMIT),
+    }
+
+
+def pass_names(summary, revision, baseline_records=()):
+    if revision == "baseline":
+        return summary["failed"] + summary["unsettled"]
+    on_baseline = outcomes(baseline_records)
+    # Not every failure again: one the pinned revision fails too is settled, and only a pass there leaves a flake to rule out.
+    return summary["unsettled"] + [t for t in summary["failed"] if on_baseline.get(t) == "pass"]
+
+
+def judge(failed_before, on_candidate, on_baseline):
+    if on_baseline is None:
+        return "undetermined", "not run on the pinned revision"
+    if failed_before and on_baseline == "fail":
+        return "shared", ""
+    if on_baseline == "timeout" and on_candidate != "pass":
+        # Not shared: a limit that stops the pinned revision says nothing about either.
+        return "undetermined", "stopped at the limit on the pinned revision"
+    if on_candidate is None:
+        return "undetermined", "not run on the candidate"
+    if on_candidate == "pass":
+        return "recovered", ""
+    if on_baseline == "pass":
+        return "regressions", "stopped at the limit" if on_candidate == "timeout" else "failed"
+    return "shared", ""
 
 
 def shard_verdict(directory, kind, shard):
@@ -64,18 +101,9 @@ def shard_verdict(directory, kind, shard):
     candidate, baseline = (
         outcomes(read_records(Path(directory) / f"{kind}-{shard}-{revision}.jsonl", kind)) for revision in REVISIONS
     )
-    for name in summary["suspects"]:
-        on_candidate, on_baseline = candidate.get(name), baseline.get(name)
-        if on_candidate == "pass":
-            found["recovered"].append(f"`{name}` ({label})")
-        elif on_candidate is None or on_baseline is None:
-            missing = "candidate" if on_candidate is None else "pinned revision"
-            found["undetermined"].append(f"`{name}` ({label}): not run on the {missing}")
-        elif on_baseline == "pass":
-            how = "stopped at the limit" if on_candidate == "timeout" else "failed"
-            found["regressions"].append(f"`{name}` ({label}): {how}")
-        else:
-            found["shared"].append(f"`{name}` ({label})")
+    for name in summary["failed"] + summary["unsettled"]:
+        key, note = judge(name in summary["failed"], candidate.get(name), baseline.get(name))
+        found[key].append(f"`{name}` ({label})" + (f": {note}" if note else ""))
     for name in summary["unchecked"]:
         found["undetermined"].append(f"`{name}` ({label}): not run again, more than {MAX_SUSPECTS} failed in this shard")
     return found
@@ -106,11 +134,17 @@ def verdict(directory, shards, lanes, candidate, baseline):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    sus = sub.add_parser("suspects")
-    sus.add_argument("--kind", required=True)
-    sus.add_argument("--shard", required=True)
-    sus.add_argument("--records", required=True)
-    sus.add_argument("--out", required=True)
+    pla = sub.add_parser("plan")
+    pla.add_argument("--kind", required=True)
+    pla.add_argument("--shard", required=True)
+    pla.add_argument("--records", required=True)
+    pla.add_argument("--out", required=True)
+    nam = sub.add_parser("names")
+    nam.add_argument("--summary", required=True)
+    nam.add_argument("--revision", choices=REVISIONS, required=True)
+    nam.add_argument("--baseline-records")
+    lim = sub.add_parser("limit")
+    lim.add_argument("--summary", required=True)
     ver = sub.add_parser("verdict")
     ver.add_argument("--dir", required=True)
     ver.add_argument("--toolchain-shards", type=int, required=True)
@@ -120,15 +154,26 @@ def main():
     ver.add_argument("--baseline", required=True)
     ver.add_argument("--out", required=True)
     args = parser.parse_args()
-    if args.command == "suspects":
+    if args.command == "plan":
         planned = [line.strip() for line in sys.stdin if line.strip()]
-        chosen, unchecked = suspects(planned, read_records(args.records, args.kind))
+        try:
+            recorded = json.loads(os.environ.get("CI_SPINEL_TIMINGS") or "{}").get(args.kind, {})
+        except ValueError:
+            recorded = {}
+        summary = plan(planned, read_records(args.records, args.kind), recorded)
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps({"kind": args.kind, "shard": args.shard, "planned": planned, "suspects": chosen, "unchecked": unchecked}))
-        # Not an empty line for none: the caller would read it as one suspect with no name.
-        if chosen:
-            print("\n".join(chosen))
+        out.write_text(json.dumps({"kind": args.kind, "shard": args.shard, "planned": planned, **summary}))
+        return 0
+    if args.command in ("names", "limit"):
+        summary = json.loads(Path(args.summary).read_text())
+        if args.command == "limit":
+            print(summary["limit"])
+            return 0
+        records = read_records(args.baseline_records, summary["kind"]) if args.baseline_records else []
+        # Not an empty line for none: the caller would read it as one test with no name.
+        if names := pass_names(summary, args.revision, records):
+            print("\n".join(names))
         return 0
     shards = [("toolchain", i) for i in range(args.toolchain_shards)]
     shards += [("framework", shard["shard"]) for shard in json.loads(args.framework_shards)]

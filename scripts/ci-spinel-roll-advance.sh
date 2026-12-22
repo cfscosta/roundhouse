@@ -29,21 +29,31 @@ if [ "${ADVANCE:-}" != true ]; then
   exit 1
 fi
 
+close_issue() {
+  [ -z "$issue" ] || gh issue close "$issue" --comment "The pin moved to \`$CANDIDATE\` ($RUN_URL)."
+}
+
 git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 for _ in 1 2 3; do
   git fetch -q origin main
   git checkout -q --detach origin/main
+  current=$(cat "$pin")
+  # Not skipped as a pin someone else moved: a rerun after the push went through still has the issue to close.
+  if [ "$current" = "$CANDIDATE" ]; then
+    close_issue
+    exit 0
+  fi
   # Not over a newer pin: a pull request that needed its own revision moved it while this roll ran.
-  if [ "$(cat "$pin")" != "$BASELINE" ]; then
-    echo "the pin moved to $(cat "$pin") during this roll: left as it is"
+  if [ "$current" != "$BASELINE" ]; then
+    echo "the pin moved to $current during this roll: left as it is"
     exit 0
   fi
   echo "$CANDIDATE" > "$pin"
   git commit -q -m "Roll Spinel to ${CANDIDATE:0:12}" \
     -m "matz/spinel ${BASELINE:0:12}...${CANDIDATE:0:12}: no test fails on it that passes on the pinned revision. $RUN_URL" "$pin"
   if git push -q origin HEAD:main; then
-    [ -z "$issue" ] || gh issue close "$issue" --comment "The pin moved to \`$CANDIDATE\` ($RUN_URL)."
+    close_issue
     exit 0
   fi
 done

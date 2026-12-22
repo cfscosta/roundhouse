@@ -1164,6 +1164,7 @@ jobs:
           SPINEL_PG_DIR: ${{ github.workspace }}/spinel-pg
           ROUNDHOUSE_PG_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
           ROUNDHOUSE_PG_TEST_REQUIRED: "1"
+          CI_SPINEL_TIMINGS: ${{ needs.plan.outputs.spinel-timings }}
           CI_SPINEL_ROLL_OUT: ${{ runner.temp }}/spinel-roll
           CI_SPINEL_ROLL_CANDIDATE: ${{ github.workspace }}/spinel-dist
           CI_SPINEL_ROLL_BASELINE: ${{ github.workspace }}/spinel-dist-baseline
@@ -2270,6 +2271,7 @@ jobs:
         if: ${{ !cancelled() && inputs.spinel_baseline != '' }}
         env:
           RUST_MIN_STACK: "33554432"
+          CI_SPINEL_TIMINGS: ${{ needs.plan.outputs.spinel-timings }}
           CI_SPINEL_ROLL_OUT: ${{ runner.temp }}/spinel-roll
           CI_SPINEL_ROLL_CANDIDATE: ${{ github.workspace }}/spinel-dist
           CI_SPINEL_ROLL_BASELINE: ${{ github.workspace }}/spinel-dist-baseline

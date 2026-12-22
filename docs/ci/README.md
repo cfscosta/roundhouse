@@ -199,14 +199,18 @@ what Spinel merged in the meantime.
 `Spinel roll` (`.github/workflows/spinel-roll.yml`) moves the pin. Every
 three hours, or started by hand (with a `revision`, or the head of
 Spinel's `master`), it runs the Spinel lanes of `ci:gems` on the candidate.
-Each `spinel-toolchain` and `spinel-framework` shard then runs its failures
-again on both revisions, up to six per shard. The pin moves, by a commit to
-`main`, when both hold:
+A roll's shards get twice their usual budget, so that few suites end
+without an answer. Each `spinel-toolchain` and `spinel-framework` shard then
+runs again, up to eight tests per shard: on the pinned revision what failed
+or was left unfinished, and on the candidate what was left unfinished or
+passed on the pin. The limit for each revision is twice the longest of those
+tests, between 15 and 50 minutes. The pin moves, by a commit to `main`, when
+both hold:
 
 - no test fails on the candidate that passes on the pinned revision;
-- nothing is left undecided: a shard that did not report, a seventh failure
-  in one shard, or a failed `spinel-build` or `spinel-compare` (those two
-  have no second run).
+- nothing is left undecided: a shard that did not report, a ninth failure in
+  one shard, a test the limit stopped on the pinned revision, or a failed
+  `spinel-build` or `spinel-compare` (those two have no second run).
 
 A test that fails on both revisions does not hold the pin: the failure is
 Roundhouse's, or one Spinel already had. Otherwise the pin stays, the run

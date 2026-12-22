@@ -2791,9 +2791,13 @@ class SpinelPin(unittest.TestCase):
         added = ci.math.ceil(2 * ci.SPINEL_ROLL_RECHECK_SECONDS / 60) + ci.SPINEL_ROLL_SETUP_MINUTES
         with patch.dict(os.environ, {"CI_SPINEL_BASELINE": ""}):
             self.assertEqual(ci.spinel_roll_minutes(), 0)
-            base = ci.spinel_budget(600, 600, 1)["timeout_minutes"]
+            plain_budget = ci.spinel_budget(600, 600, 1)
         with patch.dict(os.environ, {"CI_SPINEL_BASELINE": "b" * 40}):
-            self.assertEqual(ci.spinel_budget(600, 600, 1)["timeout_minutes"], base + added)
+            rolled = ci.spinel_budget(600, 600, 1)
+            capped = ci.spinel_budget(10**5, 600, 1)
+        self.assertEqual(rolled["budget"], plain_budget["budget"] * ci.SPINEL_ROLL_BUDGET_FACTOR)
+        self.assertEqual(rolled["timeout_minutes"], ci.math.ceil(rolled["budget"] / 60) + 1 + added)
+        self.assertEqual(capped["budget"], ci.SPINEL_BUDGET_CAP)
 
     def test_a_roll_baseline_must_be_a_commit(self):
         with self.assertRaises(subprocess.CalledProcessError):

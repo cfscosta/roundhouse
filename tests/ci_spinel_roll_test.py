@@ -31,22 +31,40 @@ def executable(path, text):
     return path
 
 
-class Suspects(unittest.TestCase):
-    def test_a_test_that_passed_alone_after_failing_beside_a_shared_build_is_not_a_suspect(self):
+class Plan(unittest.TestCase):
+    def test_a_test_that_passed_alone_after_failing_beside_a_shared_build_is_not_run_again(self):
         records = [record("a", False), record("a", True), record("b", True), record("c", False)]
-        self.assertEqual(roll.suspects(["a", "b", "c"], records), (["c"], []))
+        summary = roll.plan(["a", "b", "c"], records)
+        self.assertEqual((summary["failed"], summary["unsettled"], summary["unchecked"]), (["c"], [], []))
 
-    def test_a_planned_test_without_a_record_is_a_suspect_after_those_with_an_answer(self):
+    def test_a_stopped_test_and_one_without_a_record_are_unsettled(self):
         records = [record("stopped", False, timed_out=True), record("failed", False)]
-        chosen, unchecked = roll.suspects(["unstarted", "stopped", "failed"], records)
-        self.assertEqual(chosen, ["failed", "stopped", "unstarted"])
-        self.assertEqual(unchecked, [])
+        summary = roll.plan(["unstarted", "stopped", "failed"], records)
+        self.assertEqual(summary["failed"], ["failed"])
+        self.assertEqual(summary["unsettled"], ["stopped", "unstarted"])
 
-    def test_failures_past_the_limit_are_named_as_unchecked(self):
+    def test_failures_past_the_limit_are_named_as_unchecked_after_those_with_an_answer(self):
         planned = [f"t{i}" for i in range(roll.MAX_SUSPECTS + 2)]
-        chosen, unchecked = roll.suspects(planned, [])
-        self.assertEqual(chosen, planned[: roll.MAX_SUSPECTS])
-        self.assertEqual(unchecked, planned[roll.MAX_SUSPECTS :])
+        summary = roll.plan(planned, [record(planned[-1], False)])
+        self.assertEqual(summary["failed"], [planned[-1]])
+        self.assertEqual(summary["unsettled"], planned[: roll.MAX_SUSPECTS - 1])
+        self.assertEqual(summary["unchecked"], planned[roll.MAX_SUSPECTS - 1 : -1])
+
+    def test_the_limit_is_twice_the_longest_test_inside_its_bounds(self):
+        def limit(records, planned, recorded=None):
+            return roll.plan(planned, records, recorded)["limit"]
+
+        self.assertEqual(limit([record("a", False, seconds=100)], ["a"]), roll.MIN_LIMIT)
+        self.assertEqual(limit([record("a", False, seconds=700)], ["a"]), 1400)
+        self.assertEqual(limit([record("a", False, seconds=2402)], ["a"]), roll.MAX_LIMIT)
+        self.assertEqual(limit([], ["a"], {"a": 800}), 1600)
+        self.assertEqual(limit([], ["a"]), max(2 * roll.UNRECORDED_SECONDS, roll.MIN_LIMIT))
+
+    def test_the_candidate_runs_again_what_is_unsettled_and_what_the_pinned_revision_passes(self):
+        summary = {"failed": ["ours", "theirs"], "unsettled": ["stopped"]}
+        self.assertEqual(roll.pass_names(summary, "baseline"), ["ours", "theirs", "stopped"])
+        baseline = [record("ours", False), record("theirs", True), record("stopped", True)]
+        self.assertEqual(roll.pass_names(summary, "candidate", baseline), ["stopped", "theirs"])
 
     def test_another_kinds_record_does_not_answer_for_a_test(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -54,12 +72,44 @@ class Suspects(unittest.TestCase):
             write_records(path, [record("a", True, kind="framework")])
             self.assertEqual(roll.read_records(path, "toolchain"), [])
 
+    def test_the_longest_second_run_fits_the_minutes_the_plan_adds_to_a_shard(self):
+        spec = importlib.util.spec_from_file_location("ci_plan", ROOT / "scripts/ci-plan.py")
+        ci = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ci)
+        self.assertEqual(ci.SPINEL_ROLL_RECHECK_SECONDS, roll.MAX_LIMIT)
+
+
+class Judge(unittest.TestCase):
+    def test_every_pair_of_outcomes(self):
+        for failed_before, candidate, baseline, expected in [
+            (True, None, "fail", "shared"),
+            (True, None, "timeout", "undetermined"),
+            (True, None, None, "undetermined"),
+            (True, None, "pass", "undetermined"),
+            (True, "fail", "pass", "regressions"),
+            (True, "timeout", "pass", "regressions"),
+            (True, "pass", "pass", "recovered"),
+            (False, "pass", "pass", "recovered"),
+            (False, "pass", "timeout", "recovered"),
+            (False, "pass", "fail", "recovered"),
+            (False, "fail", "pass", "regressions"),
+            (False, "timeout", "pass", "regressions"),
+            (False, "fail", "fail", "shared"),
+            (False, "timeout", "fail", "shared"),
+            (False, "fail", "timeout", "undetermined"),
+            (False, "timeout", "timeout", "undetermined"),
+            (False, None, "pass", "undetermined"),
+            (False, "fail", None, "undetermined"),
+        ]:
+            with self.subTest(failed_before=failed_before, candidate=candidate, baseline=baseline):
+                self.assertEqual(roll.judge(failed_before, candidate, baseline)[0], expected)
+
 
 class Verdict(unittest.TestCase):
-    def shard(self, directory, kind, shard, suspects, candidate, baseline, unchecked=()):
+    def shard(self, directory, kind, shard, failed, unsettled, candidate, baseline, unchecked=()):
         directory = Path(directory)
         (directory / f"{kind}-{shard}.json").write_text(
-            json.dumps({"kind": kind, "shard": shard, "planned": [], "suspects": suspects, "unchecked": list(unchecked)})
+            json.dumps({"kind": kind, "shard": shard, "planned": [], "failed": failed, "unsettled": unsettled, "unchecked": list(unchecked), "limit": 900})
         )
         write_records(directory / f"{kind}-{shard}-candidate.jsonl", candidate)
         write_records(directory / f"{kind}-{shard}-baseline.jsonl", baseline)
@@ -69,7 +119,7 @@ class Verdict(unittest.TestCase):
 
     def test_a_shard_with_no_failures_lets_the_pin_move(self):
         with tempfile.TemporaryDirectory() as directory:
-            self.shard(directory, "toolchain", 0, [], [], [])
+            self.shard(directory, "toolchain", 0, [], [], [], [])
             result, report = self.verdict(directory)
             self.assertTrue(result["advance"])
             self.assertIn("Spinel roll: advance", report)
@@ -81,7 +131,8 @@ class Verdict(unittest.TestCase):
                 directory,
                 "toolchain",
                 0,
-                ["broke", "slow"],
+                ["broke"],
+                ["slow"],
                 [record("broke", False), record("slow", False, timed_out=True)],
                 [record("broke", True), record("slow", True)],
             )
@@ -99,18 +150,34 @@ class Verdict(unittest.TestCase):
                 directory,
                 "framework",
                 2,
-                ["ours", "flaky", "both_slow"],
-                [record("ours", False, "framework"), record("flaky", True, "framework"), record("both_slow", False, "framework", timed_out=True)],
-                [record("ours", False, "framework"), record("flaky", True, "framework"), record("both_slow", False, "framework", timed_out=True)],
+                ["ours"],
+                ["flaky"],
+                [record("flaky", True, "framework")],
+                [record("ours", False, "framework"), record("flaky", True, "framework")],
             )
             result, _ = self.verdict(directory, shards=[("framework", 2)])
             self.assertTrue(result["advance"])
-            self.assertEqual(result["shared"], ["`ours` (framework shard 2)", "`both_slow` (framework shard 2)"])
+            self.assertEqual(result["shared"], ["`ours` (framework shard 2)"])
             self.assertEqual(result["recovered"], ["`flaky` (framework shard 2)"])
+
+    def test_a_limit_that_stops_both_revisions_leaves_the_test_undecided(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.shard(
+                directory,
+                "framework",
+                4,
+                [],
+                ["long"],
+                [record("long", False, "framework", timed_out=True)],
+                [record("long", False, "framework", timed_out=True)],
+            )
+            result, _ = self.verdict(directory, shards=[("framework", 4)])
+            self.assertFalse(result["advance"])
+            self.assertEqual(result["undetermined"], ["`long` (framework shard 4): stopped at the limit on the pinned revision"])
 
     def test_what_was_not_run_on_both_revisions_holds_the_pin_as_undecided(self):
         with tempfile.TemporaryDirectory() as directory:
-            self.shard(directory, "toolchain", 0, ["no_baseline"], [record("no_baseline", False)], [], unchecked=["seventh"])
+            self.shard(directory, "toolchain", 0, ["no_baseline"], [], [], [], unchecked=["ninth"])
             result, _ = self.verdict(directory, shards=[("toolchain", 0), ("toolchain", 1)])
             self.assertFalse(result["advance"])
             self.assertEqual(result["regressions"], [])
@@ -121,7 +188,7 @@ class Verdict(unittest.TestCase):
 
     def test_a_lane_without_a_second_run_holds_the_pin_when_it_fails(self):
         with tempfile.TemporaryDirectory() as directory:
-            self.shard(directory, "toolchain", 0, [], [], [])
+            self.shard(directory, "toolchain", 0, [], [], [], [])
             result, _ = self.verdict(directory, lanes=[("spinel-build", "success"), ("spinel-compare", "failure"), ("spinel-build (pinned compiler)", "")])
             self.assertFalse(result["advance"])
             self.assertEqual(result["undetermined"], ["spinel-compare: failure", "spinel-build (pinned compiler): no result"])
@@ -132,8 +199,8 @@ class Verdict(unittest.TestCase):
             records = directory / "records"
             records.mkdir()
             for shard in range(2):
-                self.shard(records, "toolchain", shard, [], [], [])
-            self.shard(records, "framework", 0, [], [], [])
+                self.shard(records, "toolchain", shard, [], [], [], [])
+            self.shard(records, "framework", 0, [], [], [], [])
             output = directory / "output"
             subprocess.run(
                 [
@@ -214,7 +281,11 @@ class SecondRun(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             summary = json.loads((out / "toolchain-4.json").read_text())
-            self.assertEqual(summary["suspects"], ["regressed", "shared", "flaky", "tiny_api", "unstarted"])
+            self.assertEqual(summary["failed"], ["regressed", "shared", "flaky", "tiny_api"])
+            self.assertEqual(summary["unsettled"], ["unstarted"])
+            again = {r["name"] for r in roll.read_records(out / "toolchain-4-candidate.jsonl", "toolchain")}
+            self.assertEqual(again, {"regressed", "flaky", "tiny_api", "unstarted"}, "what the pinned revision fails too is settled")
+            self.assertIn(f"spinel is {tmp}/spinel-roll-work/shim-baseline/spinel, and compiles with {baseline}/spinel-real", result.stdout)
             verdict, _ = roll.verdict(out, [("toolchain", 4)], [], "c" * 40, "b" * 40)
             self.assertEqual(
                 verdict["regressions"],

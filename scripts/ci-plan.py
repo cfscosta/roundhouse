@@ -452,8 +452,10 @@ REPORTING = {"archive-results"}
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 # Not master's head at each run: a PR's red was then Spinel's change as often as its own.
 SPINEL_PIN = Path(__file__).resolve().parent.parent / ".github" / "spinel-revision"
-SPINEL_ROLL_RECHECK_SECONDS = 900
+SPINEL_ROLL_RECHECK_SECONDS = 3000
 SPINEL_ROLL_SETUP_MINUTES = 3
+# Not a pull request's budget: nobody waits on a roll, and a suite its shard stopped is one more to run again on both revisions.
+SPINEL_ROLL_BUDGET_FACTOR = 2
 
 
 def pinned_spinel(path=SPINEL_PIN):
@@ -463,8 +465,12 @@ def pinned_spinel(path=SPINEL_PIN):
     return revision
 
 
+def spinel_roll():
+    return bool(os.environ.get("CI_SPINEL_BASELINE"))
+
+
 def spinel_roll_minutes():
-    if not os.environ.get("CI_SPINEL_BASELINE"):
+    if not spinel_roll():
         return 0
     return math.ceil(2 * SPINEL_ROLL_RECHECK_SECONDS / 60) + SPINEL_ROLL_SETUP_MINUTES
 
@@ -1316,6 +1322,8 @@ def spinel_toolchain_cpu(test, timings=None):
 def spinel_budget(planned, floor, setup_minutes):
     """A shard's budget in seconds (see SPINEL_BUDGET_MARGIN) and its job's timeout-minutes, setup_minutes past it."""
     budget = min(max(math.ceil(planned * SPINEL_BUDGET_MARGIN), floor), SPINEL_BUDGET_CAP)
+    if spinel_roll():
+        budget = min(budget * SPINEL_ROLL_BUDGET_FACTOR, SPINEL_BUDGET_CAP)
     return {"budget": budget, "timeout_minutes": math.ceil(budget / 60) + setup_minutes + spinel_roll_minutes()}
 
 
