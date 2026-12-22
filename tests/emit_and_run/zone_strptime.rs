@@ -49,6 +49,12 @@ raise got unless got == "2024-03-10T07:30:00Z"
 puts "zone strptime passed"
 "##;
 
+// A wall time the fall-back night repeats reads in the daylight period (+11:00), the earlier instant.
+const SYDNEY: &str = r##"got = Stamp.at("2024-04-07 02:30", "%Y-%m-%d %H:%M").utc.iso8601
+raise got unless got == "2024-04-06T15:30:00Z"
+puts "zone strptime passed"
+"##;
+
 const TOKYO: &str = r##"got = Stamp.day("02 Jan, 2020").utc.iso8601
 raise got unless got == "2020-01-01T15:00:00Z"
 puts "zone strptime passed"
@@ -56,7 +62,7 @@ puts "zone strptime passed"
 
 #[test]
 fn zone_strptime_reads_in_the_apps_zone() {
-    for (zone, script) in [("UTC", UTC), ("Tokyo", TOKYO), ("Eastern Time (US & Canada)", EASTERN)] {
+    for (zone, script) in [("UTC", UTC), ("Tokyo", TOKYO), ("Eastern Time (US & Canada)", EASTERN), ("Sydney", SYDNEY)] {
         let run = app(zone).run_ruby(script);
         run.assert_passes();
         assert!(run.stdout.contains("zone strptime passed"), "{zone}: {}", run.stdout);
@@ -66,7 +72,7 @@ fn zone_strptime_reads_in_the_apps_zone() {
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn zone_strptime_reads_in_the_apps_zone_on_spinel() {
-    for (zone, script) in [("UTC", UTC), ("Tokyo", TOKYO), ("Eastern Time (US & Canada)", EASTERN)] {
+    for (zone, script) in [("UTC", UTC), ("Tokyo", TOKYO), ("Eastern Time (US & Canada)", EASTERN), ("Sydney", SYDNEY)] {
         let run = app(zone).run_spinel(script);
         run.assert_passes();
         assert!(run.stdout.contains("zone strptime passed"), "{zone}: {}", run.stdout);

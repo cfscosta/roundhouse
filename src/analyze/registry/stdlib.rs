@@ -2086,7 +2086,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         register_stdlib_class(classes, "Rational", &[], &[
             ("numerator", Ty::Int), ("denominator", Ty::Int),
             ("to_i", Ty::Int), ("to_f", Ty::Float), ("to_r", rational()), ("rationalize", rational()), ("to_s", Ty::Str), ("inspect", Ty::Str),
-            ("+", rational()), ("-", rational()), ("*", rational()), ("/", rational()), ("abs", rational()),
+            ("+", rational()), ("-", rational()), ("*", rational()), ("/", rational()), ("**", rational()), ("%", rational()),
+            ("-@", rational()), ("+@", rational()), ("abs", rational()),
             ("<", Ty::Bool), ("<=", Ty::Bool), (">", Ty::Bool), (">=", Ty::Bool), ("==", Ty::Bool),
             ("<=>", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
             ("zero?", Ty::Bool), ("negative?", Ty::Bool), ("positive?", Ty::Bool),

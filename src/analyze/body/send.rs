@@ -2700,7 +2700,8 @@ impl<'a> BodyTyper<'a> {
                     && call_args.first().is_some_and(|a| matches!(a.ty, Some(Ty::Float)))
                     && !self.classes().get(id).is_some_and(|c| c.source_instance_methods.contains(method))
                 {
-                    return Ty::Float;
+                    // Not Float for `**`: a negative base to a fractional power answers a Complex.
+                    return if method.as_str() == "**" { Ty::Untyped } else { Ty::Float };
                 }
                 if instance_receiver
                     && id.0.as_str() == "Rational"
