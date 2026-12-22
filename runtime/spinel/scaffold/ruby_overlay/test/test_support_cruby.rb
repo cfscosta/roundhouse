@@ -565,6 +565,21 @@ class TestBase
   remove_method :travel_to, :travel, :travel_back, :freeze_time
   include ActiveSupport::Testing::TimeHelpers
 
+  # Minitest's `Test#run` hook so test concerns that wrap a test via
+  # `def run; SomeService.stub(...) { super }; end` run around `setup`,
+  # the test method, and `teardown` just as Minitest executes them.
+  def run
+    @__rh_run_body ? @__rh_run_body.call : self
+  end
+
+  def __rh_run_with(&block)
+    prev = @__rh_run_body
+    @__rh_run_body = block
+    run
+  ensure
+    @__rh_run_body = prev
+  end
+
   # Preserve the exact `ActiveJob::ENQUEUE_ONLY` nesting depth across nested
   # `perform_enqueued_jobs` blocks (the shared helper pops unconditionally and
   # pushes in `ensure`, leaking an extra sentinel whenever a nested call pops

@@ -5943,29 +5943,68 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
             let slot = ColumnSlot::classify(c, model);
             // `self[:role] = "administrator"` — same label problem the
             // attrs-hash writers have, same answer. `self[:settings] =
-            // { … }` likewise routes through the has_json seam.
+            // { … }` likewise routes through the has_json seam. Normalized
+            // attributes run their `normalizes` callback before storage /
+            // enum cast / encryption, matching Rails' `write_attribute`.
+            let target_ty = if cruby_unset_defaults && !matches!(col_ty, Ty::Union { .. }) {
+                Ty::Union { variants: vec![col_ty.clone(), Ty::Nil].into() }
+            } else {
+                col_ty.clone()
+            };
+            let cast_arg = Expr::new(
+                Span::synthetic(),
+                ExprNode::Cast {
+                    value: var_ref(value.clone()),
+                    target_ty,
+                },
+            );
+            let mut pre_stmts: Vec<Expr> = Vec::new();
             let casted_value = crate::lower::has_json::column_assign(
                 model,
                 &c.name,
                 var_ref(value.clone()),
                 col_ty.clone(),
             )
-            .or_else(|| enum_label_cast(model, c, var_ref(value.clone())))
-            .or_else(|| slot.json_dump(var_ref(value.clone())))
-            .or_else(|| slot.encrypt_value(var_ref(value.clone())))
-            .unwrap_or_else(|| {
-                let target_ty = if cruby_unset_defaults && !matches!(col_ty, Ty::Union { .. }) {
-                    Ty::Union { variants: vec![col_ty, Ty::Nil].into() }
+            .map(|assigned| {
+                crate::lower::normalizes::normalized_write(model, &c.name, assigned.clone())
+                    .unwrap_or(assigned)
+            })
+            .or_else(|| {
+                if let Some(norm_expr) = crate::lower::normalizes::normalized_write(
+                    model,
+                    &c.name,
+                    var_ref(value.clone()),
+                ) {
+                    let norm_var = Symbol::from("__rh_norm_val");
+                    let cast = enum_label_cast(model, c, var_ref(norm_var.clone()))?;
+                    pre_stmts.push(Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Assign {
+                            target: LValue::Var {
+                                id: VarId(0),
+                                name: norm_var,
+                            },
+                            value: norm_expr,
+                        },
+                    ));
+                    Some(cast)
                 } else {
-                    col_ty
-                };
-                Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Cast {
-                        value: var_ref(value.clone()),
-                        target_ty,
-                    },
+                    enum_label_cast(model, c, var_ref(value.clone()))
+                }
+            })
+            .or_else(|| slot.json_dump(var_ref(value.clone())))
+            .or_else(|| {
+                let enc_input = crate::lower::normalizes::normalized_write(
+                    model,
+                    &c.name,
+                    cast_arg.clone(),
                 )
+                .unwrap_or_else(|| var_ref(value.clone()));
+                slot.encrypt_value(enc_input)
+            })
+            .unwrap_or_else(|| {
+                crate::lower::normalizes::normalized_write(model, &c.name, cast_arg.clone())
+                    .unwrap_or(cast_arg)
             });
             // A temporal column is written through its raw setter, as the
             // attrs-hash `update` writes it, with the value normalized to
@@ -5974,6 +6013,8 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
             // value, so `update_attribute(:discarded_at, nil)` on a record
             // that had been read came back still discarded; and a `Time`
             // was stored as its `to_s`, not the canonical storage form.
+            // Note: `<col>_raw=` itself applies any declared normalizer, so
+            // do not run `normalized_write` a second time here.
             let body = if slot.is_temporal() {
                 let normalized = slot.format_cast(var_ref(value.clone())).expect("temporal format");
                 // An attribute assignment, as `synth_temporal_writer` writes
@@ -5990,13 +6031,19 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
                     },
                 )
             } else {
-                Expr::new(
+                let assign = Expr::new(
                     Span::synthetic(),
                     ExprNode::Assign {
                         target: LValue::Ivar { name: col_storage_name(c) },
                         value: casted_value,
                     },
-                )
+                );
+                if pre_stmts.is_empty() {
+                    assign
+                } else {
+                    pre_stmts.push(assign);
+                    Expr::new(Span::synthetic(), ExprNode::Seq { exprs: pre_stmts })
+                }
             };
             crate::expr::Arm {
                 pattern: crate::expr::Pattern::Lit {
