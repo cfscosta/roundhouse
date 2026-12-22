@@ -12910,7 +12910,7 @@ pub(crate) fn extract_ivar_assignments_in(
     // (#617).
     let mut index_writes: std::collections::BTreeMap<Symbol, (Option<Ty>, Ty)> = std::collections::BTreeMap::new();
     for (name, key, value) in walk.index_writes {
-        let key = key.filter(|k| !matches!(k, Ty::Var { .. } | Ty::Bottom));
+        let key = key.filter(|k| !matches!(k, Ty::Var { .. } | Ty::Bottom) && (env.untyped_keys || !matches!(k, Ty::Untyped)));
         let joined = match index_writes.remove(&name) {
             Some((prev_key, prev)) => (
                 // Not dropped for one unknown key: `@h[:runs] = 1; @h[name] = 2` still writes the Symbol `:runs`.
