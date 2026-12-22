@@ -94,6 +94,8 @@ mod scheduled_jobs;
 mod recurring_tasks;
 #[path = "emit_and_run/inertia_runtime_props.rs"]
 mod inertia_runtime_props;
+#[path = "emit_and_run/grouped_aggregates.rs"]
+mod grouped_aggregates;
 #[path = "emit_and_run/form_builder_fields.rs"]
 mod form_builder_fields;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]
@@ -125,6 +127,8 @@ mod attribute_name_escape;
 mod multiparameter_params;
 #[path = "emit_and_run/fields_for_records.rs"]
 mod fields_for_records;
+#[path = "emit_and_run/form_record_lists.rs"]
+mod form_record_lists;
 #[path = "emit_and_run/time_select.rs"]
 mod time_select;
 #[path = "support/time_select_app.rs"]
@@ -229,6 +233,10 @@ mod job_argument_string_cruby;
 mod sanitize_to_id_cruby;
 #[path = "emit_and_run/attachment_preload_objects.rs"]
 mod attachment_preload_objects;
+#[path = "emit_and_run/has_many_lazy_relation.rs"]
+mod has_many_lazy_relation;
+#[path = "emit_and_run/record_reads_per_row.rs"]
+mod record_reads_per_row;
 #[path = "emit_and_run/sanitize_sql_cruby.rs"]
 mod sanitize_sql_cruby;
 #[path = "emit_and_run/errors_created_on_first_read.rs"]
@@ -365,6 +373,8 @@ mod gem_method_require_contract;
 mod gem_method_require;
 #[path = "support/block_arg_conditional.rs"]
 mod block_arg_conditional_contract;
+#[path = "emit_and_run/unnamed_block_rest.rs"]
+mod unnamed_block_rest;
 #[path = "emit_and_run/block_arg_conditional.rs"]
 mod block_arg_conditional;
 #[path = "emit_and_run/pay_exceptions.rs"]
@@ -405,6 +415,8 @@ mod array_excluding_runs;
 mod integer_query_find_by;
 #[path = "emit_and_run/interpolated_constantize.rs"]
 mod interpolated_constantize;
+#[path = "emit_and_run/multi_constant_calls.rs"]
+mod multi_constant_calls;
 #[path = "support/interpolated_constantize_app.rs"]
 mod interpolated_constantize_app;
 #[path = "support/built_predicate_send_app.rs"]
@@ -437,6 +449,8 @@ mod relation_fork_contract;
 mod relation_fork;
 #[path = "emit_and_run/controller_sibling_classes.rs"]
 mod controller_sibling_classes;
+#[path = "emit_and_run/concern_rescue_from.rs"]
+mod concern_rescue_from;
 #[path = "emit_and_run/i18n_locales.rs"]
 mod i18n_locales;
 #[path = "emit_and_run/i18n_runtime.rs"]
@@ -453,6 +467,10 @@ mod helper_translate;
 mod helper_escape;
 #[path = "emit_and_run/helper_escape_args.rs"]
 mod helper_escape_args;
+#[path = "emit_and_run/helper_name_on_ancestor.rs"]
+mod helper_name_on_ancestor;
+#[path = "emit_and_run/helper_memo_per_request.rs"]
+mod helper_memo_per_request;
 #[path = "emit_and_run/controller_view_assigns.rs"]
 mod controller_view_assigns;
 #[path = "emit_and_run/controller_test_case.rs"]
@@ -517,6 +535,8 @@ mod eager_load_filter_contract;
 mod data_paths;
 #[path = "emit_and_run/bare_permit.rs"]
 mod bare_permit;
+#[path = "emit_and_run/expect_a_value.rs"]
+mod expect_a_value;
 #[path = "emit_and_run/erb_template.rs"]
 mod erb_template;
 #[path = "support/representable_decorator.rs"]
@@ -688,6 +708,8 @@ mod request_optional_port;
 mod request_port;
 #[path = "emit_and_run/action_dispatch_request_put.rs"]
 mod action_dispatch_request_put;
+#[path = "emit_and_run/action_dispatch_request_remote_ip.rs"]
+mod action_dispatch_request_remote_ip;
 #[path = "emit_and_run/action_mailer_smtp.rs"]
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
@@ -820,14 +842,16 @@ mod validates_options;
 mod validates_uniqueness;
 #[path = "emit_and_run/validates_inclusion_constants.rs"]
 mod validates_inclusion_constants;
-#[path = "emit_and_run/own_presence_method.rs"]
-mod own_presence_method;
+#[path = "emit_and_run/redefined_private_method.rs"]
+mod redefined_private_method;
 #[path = "emit_and_run/uniqueness_default_scoped.rs"]
 mod uniqueness_default_scoped;
 #[path = "emit_and_run/uniqueness_association_attribute.rs"]
 mod uniqueness_association_attribute;
 #[path = "emit_and_run/default_scope_static.rs"]
 mod default_scope_static;
+#[path = "emit_and_run/default_scope_relation.rs"]
+mod default_scope_relation;
 #[path = "emit_and_run/default_scope_dynamic.rs"]
 mod default_scope_dynamic;
 #[path = "emit_and_run/acts_as_tenant.rs"]
@@ -876,6 +900,8 @@ mod attribute_api_boolean_cast;
 mod hash_fetch_one_arg;
 #[path = "emit_and_run/numericality_unknown_option.rs"]
 mod numericality_unknown_option;
+#[path = "emit_and_run/numericality_equal_to_other_than.rs"]
+mod numericality_equal_to_other_than;
 #[path = "emit_and_run/belongs_to_nil_writer.rs"]
 mod belongs_to_nil_writer;
 #[path = "emit_and_run/model_defined_guard.rs"]
@@ -888,6 +914,8 @@ mod validates_constant_splat;
 mod cross_class_constants;
 #[path = "emit_and_run/regex_literal_hash_guard.rs"]
 mod regex_literal_hash_guard;
+#[path = "emit_and_run/stdlib_values.rs"]
+mod stdlib_values;
 #[path = "emit_and_run/numericality_allow_nil_blank.rs"]
 mod numericality_allow_nil_blank;
 #[path = "emit_and_run/stdlib_email_regexp.rs"]
@@ -898,6 +926,14 @@ mod constant_arithmetic_bounds;
 mod validates_symbol_or_conditions;
 #[path = "emit_and_run/private_helper_escape.rs"]
 mod private_helper_escape;
+#[path = "emit_and_run/has_many_delete_all.rs"]
+mod has_many_delete_all;
+#[path = "emit_and_run/has_many_build_through_local.rs"]
+mod has_many_build_through_local;
+#[path = "emit_and_run/has_many_create_unsaved_owner.rs"]
+mod has_many_create_unsaved_owner;
+#[path = "emit_and_run/form_object_name_targets.rs"]
+mod form_object_name_targets;
 #[path = "emit_and_run/stdlib_uri_make_regexp.rs"]
 mod stdlib_uri_make_regexp;
 #[path = "emit_and_run/kernel_uri.rs"]
@@ -10703,7 +10739,7 @@ raise "tail in relation order: #{titles.inspect}" unless titles == ["tail-d", "t
 raise "last_n poisoned the chain: #{rel.to_sql}" unless rel.to_sql == prior
 sql = seen.find { |s| s.include?(%(FROM "articles")) && s.include?("LIMIT") }
 raise "last_n did not LIMIT in SQL: #{seen.inspect}" if sql.nil?
-raise "reversed order missing: #{sql}" unless sql.upcase.include?("TITLE DESC")
+raise "reversed order missing: #{sql}" unless sql.include?(%("articles"."title" DESC))
 raise "LIMIT 2 missing: #{sql}" unless sql.include?("LIMIT 2")
 raise "count poisoned" unless rel.count == 5
 
@@ -14067,6 +14103,15 @@ end
     [path.camelize, path.classify, path.dasherize, name.deconstantize, name.foreign_key].join("|")
   end
 
+  def self.first_letters
+    word = "gEAR box"
+    [word.upcase_first, word.capitalize, "GEAR".downcase_first, "".upcase_first, "élan".upcase_first, nullable_path(true).upcase_first].join("|")
+  end
+
+  def self.nil_upcase_first
+    nullable_path(false).upcase_first
+  end
+
   def self.nil_camelize
     nullable_path(false).camelize
   end
@@ -14101,6 +14146,8 @@ end
 const ISSUE_INFLECTIONS: &str = "GearBox GearBoxes gear_box Gear boxes gear-boxes";
 const NAMESPACED_INFLECTIONS: &str =
     "Admin::GearBoxes|Admin::GearBox|GearBox|Gear Boxes|admin/gear-boxes|Admin|gear_box_id|api_key_id";
+/// `upcase_first` leaves the rest of the word alone, where `capitalize` lowers it.
+const FIRST_LETTERS: &str = "GEAR box|Gear box|gEAR||Élan|Admin/gear_boxes";
 /// A `String | nil` receiver: the String arm answers, nil raises as in Rails.
 const NULLABLE_INFLECTIONS: &str = "Admin::GearBoxes|Admin::GearBox|admin/gear-boxes|Admin|gear_box_id";
 
@@ -14119,6 +14166,8 @@ class WidgetsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "{ISSUE_INFLECTIONS}", Article.issue_inflections
     assert_equal "{NAMESPACED_INFLECTIONS}", Article.namespaced_inflections
     assert_equal "{NULLABLE_INFLECTIONS}", Article.nullable_inflections
+    assert_equal "{FIRST_LETTERS}", Article.first_letters
+    assert_equal "undefined method 'upcase_first' for nil", assert_raises(NoMethodError) {{ Article.nil_upcase_first }}.message
     assert_equal "undefined method 'camelize' for nil", assert_raises(NoMethodError) {{ Article.nil_camelize }}.message
     assert_equal "undefined method 'classify' for nil", assert_raises(NoMethodError) {{ Article.nil_classify }}.message
     assert_equal "undefined method 'dasherize' for nil", assert_raises(NoMethodError) {{ Article.nil_dasherize }}.message
@@ -14141,6 +14190,7 @@ fn string_inflections_with_an_inflector_body_run_on_spinel() {
     let run = string_inflections_app().run_spinel(&format!(
         r#"raise "issue: " + Article.issue_inflections unless Article.issue_inflections == "{ISSUE_INFLECTIONS}"
 raise "namespaced: " + Article.namespaced_inflections unless Article.namespaced_inflections == "{NAMESPACED_INFLECTIONS}"
+raise "first letters: " + Article.first_letters unless Article.first_letters == "{FIRST_LETTERS}"
 raise "nullable: " + Article.nullable_inflections unless Article.nullable_inflections == "{NULLABLE_INFLECTIONS}"
 def nil_message
   yield
@@ -21669,6 +21719,10 @@ mod class_macros;
 mod class_macro_locals;
 #[path = "emit_and_run/accessor_override.rs"]
 mod accessor_override;
+#[path = "emit_and_run/counter_cache_updates.rs"]
+mod counter_cache_updates;
+#[path = "emit_and_run/own_presence_method.rs"]
+mod own_presence_method;
 #[path = "emit_and_run/reset_counters.rs"]
 mod reset_counters;
 #[path = "emit_and_run/console_only_definitions.rs"]
@@ -21819,6 +21873,15 @@ mod hash_ivar_symbol_keys;
 #[path = "emit_and_run/date_time_package.rs"]
 mod date_time_package;
 
+#[path = "emit_and_run/zone_strptime.rs"]
+mod zone_strptime;
+
+#[path = "emit_and_run/numeric_rationalize.rs"]
+mod numeric_rationalize;
+
+#[path = "emit_and_run/array_rows_pluck.rs"]
+mod array_rows_pluck;
+
 #[path = "emit_and_run/date_error.rs"]
 mod date_error;
 
@@ -21957,6 +22020,8 @@ mod engine_boot_branches;
 mod resource_dynamic_path;
 #[path = "support/enumerable_mixin.rs"]
 mod enumerable_mixin_contract;
+#[path = "emit_and_run/core_collection_methods.rs"]
+mod core_collection_methods;
 #[path = "emit_and_run/enumerable_mixin.rs"]
 mod enumerable_mixin;
 #[path = "support/enum_where_runtime_cast.rs"]
@@ -23137,6 +23202,8 @@ mod has_many_writer;
 mod association_scopes;
 #[path = "emit_and_run/association_relation_calls.rs"]
 mod association_relation_calls;
+#[path = "emit_and_run/has_many_cardinality.rs"]
+mod has_many_cardinality;
 #[path = "emit_and_run/concern_association_includers.rs"]
 mod concern_association_includers;
 #[path = "emit_and_run/concern_super_includers.rs"]
@@ -23362,6 +23429,8 @@ mod through_preload_readonly;
 mod held_has_many_default_scope_key;
 #[path = "emit_and_run/emitted_model_methods.rs"]
 mod emitted_model_methods;
+#[path = "emit_and_run/small_support_gaps.rs"]
+mod small_support_gaps;
 
 #[path = "emit_and_run/association_load_seats_inverse.rs"]
 mod association_load_seats_inverse;
@@ -23433,6 +23502,8 @@ mod pluck_enum_labels;
 mod pluck_sql_string;
 #[path = "emit_and_run/relation_rewhere.rs"]
 mod relation_rewhere;
+#[path = "emit_and_run/unscope_one_where_key.rs"]
+mod unscope_one_where_key;
 #[path = "emit_and_run/result_any_block.rs"]
 mod result_any_block;
 #[path = "emit_and_run/select_arel_attribute_array.rs"]
@@ -23669,6 +23740,8 @@ mod unreachable_partials;
 mod mixed_in_constants;
 #[path = "emit_and_run/struct_predicate_members.rs"]
 mod struct_predicate_members;
+#[path = "emit_and_run/data_superclass.rs"]
+mod data_superclass;
 #[path = "emit_and_run/data_class_shapes.rs"]
 mod data_class_shapes;
 #[path = "emit_and_run/params_compact_blank.rs"]
@@ -23687,12 +23760,18 @@ mod yjit_boot;
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]
 mod empty_base_list_override;
+#[path = "emit_and_run/subclass_redeclared_association.rs"]
+mod subclass_redeclared_association;
 #[path = "emit_and_run/relation_argument.rs"]
 mod relation_argument;
+#[path = "emit_and_run/relation_beside_a_join.rs"]
+mod relation_beside_a_join;
 #[path = "support/relation_block_select.rs"]
 mod relation_block_select_contract;
 #[path = "emit_and_run/relation_block_select.rs"]
 mod relation_block_select;
+#[path = "emit_and_run/relation_finds_in_a_block.rs"]
+mod relation_finds_in_a_block;
 #[path = "emit_and_run/params_permit_key_args.rs"]
 mod params_permit_key_args;
 #[path = "emit_and_run/params_permit_splat_keys.rs"]
@@ -23981,6 +24060,8 @@ mod route_files_contract;
 mod route_files;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
+#[path = "emit_and_run/module_self_signature.rs"]
+mod module_self_signature;
 #[path = "emit_and_run/nested_record_form.rs"]
 mod nested_record_form;
 #[path = "support/erb_util_json_escape.rs"]

@@ -201,11 +201,19 @@ fn rewrite_attach(e: &mut Expr) {
         return;
     }
     let Some(recv_expr) = recv.clone() else { return };
+    let many = recv_expr.ty.as_ref().is_some_and(ty_is_attached_many);
     // `uploads.attach([file, …])` — Rails' array form. Each element is
     // one attachable; ground them into sequential `attach_blob`
     // / `from_attachable` calls so the Many proxy's APPEND semantics
     // run once per element (has_one still replaces via attach_blob).
-    if let ExprNode::Array { elements, .. } = &*args[0].node {
+    // One that can be a list itself (`[*files]`, `[cover, extras]`) makes
+    // the whole one to flatten, below.
+    let one_each = |elements: &[Expr]| {
+        !many || !elements.iter().any(|e| matches!(&*e.node, ExprNode::Splat { .. }) || e.ty.as_ref().is_some_and(may_be_a_list))
+    };
+    if let ExprNode::Array { elements, .. } = &*args[0].node
+        && one_each(elements)
+    {
         let (bind, proxy) = bind_proxy(recv_expr);
         let mut exprs = vec![bind];
         exprs.extend(elements.iter().flat_map(|attachable| attach_one(proxy.clone(), attachable.clone())));
@@ -217,7 +225,7 @@ fn rewrite_attach(e: &mut Expr) {
     // `attach(*files)` and `attach(blobs)`, a list the source holds in a
     // value: Rails attaches each of them. `from_attachable` takes one and
     // answers nil to an Array, so the call attached nothing, silently.
-    if recv_expr.ty.as_ref().is_some_and(ty_is_attached_many)
+    if many
         && let Some(list) = attachable_list(&args[0])
     {
         e.set_diagnostic(None);
@@ -335,44 +343,50 @@ fn grounded_io_call(
 
 /// What a `has_many_attached` proxy's `attach` goes over when its argument
 /// can be a list: Rails takes `attach(*attachables)` and flattens them. An
-/// Array is gone over as it is; a splat of anything else as `[*files]`
-/// (nil is none, one file is one); a value that may be a list or not, a
-/// params read or an untyped parameter, as `[files].flatten`.
+/// Array of what cannot be lists is gone over as it is, any other Array
+/// flattened; a splat as `[*files].flatten` (nil is none, one file is one);
+/// a value that may be a list or not, a params read or an untyped
+/// parameter, as `[files].flatten`.
 fn attachable_list(arg: &Expr) -> Option<Expr> {
     let is_array = |e: &Expr| matches!(e.ty, Some(Ty::Array { .. }));
+    let is_flat = |e: &Expr| matches!(&e.ty, Some(Ty::Array { elem }) if !may_be_a_list(elem));
     let list_of = |arg: Expr| {
         let span = arg.span;
-        let mut list = Expr::new(span, ExprNode::Array { elements: vec![arg], style: Default::default() });
-        list.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) });
-        list
+        Expr::new(span, ExprNode::Array { elements: vec![arg], style: Default::default() })
+    };
+    let flattened = |mut list: Expr| {
+        let ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) });
+        list.ty = ty.clone();
+        let mut flat = Expr::new(
+            list.span,
+            ExprNode::Send {
+                recv: Some(list),
+                method: Symbol::from("flatten"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        flat.ty = ty;
+        flat
     };
     match &*arg.node {
-        ExprNode::Splat { value } if is_array(value) => Some(value.clone()),
-        ExprNode::Splat { .. } => Some(list_of(arg.clone())),
-        _ if is_array(arg) => Some(arg.clone()),
-        _ if arg.ty.as_ref().is_none_or(may_be_a_list) => {
-            let list = list_of(arg.clone());
-            let (span, ty) = (list.span, list.ty.clone());
-            let mut flat = Expr::new(
-                span,
-                ExprNode::Send {
-                    recv: Some(list),
-                    method: Symbol::from("flatten"),
-                    args: vec![],
-                    block: None,
-                    parenthesized: false,
-                },
-            );
-            flat.ty = ty;
-            Some(flat)
-        }
+        ExprNode::Splat { value } if is_flat(value) => Some(value.clone()),
+        ExprNode::Splat { .. } => Some(flattened(list_of(arg.clone()))),
+        ExprNode::Array { .. } => Some(flattened(arg.clone())),
+        _ if is_flat(arg) => Some(arg.clone()),
+        _ if is_array(arg) => Some(flattened(arg.clone())),
+        _ if arg.ty.as_ref().is_none_or(may_be_a_list) => Some(flattened(list_of(arg.clone()))),
         _ => None,
     }
 }
 
+/// A read below the top of `params` (`params[:doc][:photos]`) has a class
+/// of its own that says a scalar, a Hash or an Array.
 fn may_be_a_list(ty: &Ty) -> bool {
     match ty {
         Ty::Array { .. } | Ty::Untyped | Ty::Var { .. } => true,
+        Ty::Class { id, .. } => id.0.as_str() == crate::analyze::PARAM_VALUE,
         Ty::Union { variants } => variants.iter().any(may_be_a_list),
         _ => false,
     }
@@ -430,14 +444,16 @@ fn attach_blob_from_attachable(recv: Expr, attachable: Expr) -> ExprNode {
     ExprNode::Seq { exprs }
 }
 
-/// `_attach_recv = recv`, and a read of it. Underscored so a caller's
-/// locals are not shadowed. Bound ahead of the attachable: Ruby evaluates
+/// `_attach_recv_N = recv`, and a read of it. Underscored so a caller's
+/// locals are not shadowed, and numbered by its place, because a list's own
+/// block may attach something too: with one name for both, the list went to
+/// the block's record. Bound ahead of the attachable: Ruby evaluates
 /// `recv.attach(x)` left-to-right, and coercing before `recv` would upload
 /// an orphaned blob if `recv` then raised. Preserve One vs Many typing from
 /// the call site when present.
 fn bind_proxy(recv: Expr) -> (Expr, Expr) {
     let span = recv.span;
-    let name = Symbol::from("_attach_recv");
+    let name = Symbol::from(format!("_attach_recv_{}", span.start));
     let ty = recv.ty.clone().unwrap_or_else(|| Ty::Class {
         id: ClassId(Symbol::from("ActiveStorage::Attached")),
         args: vec![].into(),

@@ -482,6 +482,15 @@ impl ModelBodyItem {
     }
 }
 
+/// What `belongs_to :x, counter_cache: …` updates on the parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CounterCache {
+    /// `counter_cache: true` — updates `<table_name>_count` on the parent.
+    Default,
+    /// `counter_cache: :custom_count` — updates the named counter column.
+    Column(Symbol),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Association {
@@ -524,6 +533,11 @@ pub enum Association {
         /// ([[feedback_self_describing_ir]]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         touch: Option<Touch>,
+        /// `belongs_to :board, counter_cache: true` / `:custom_count` — Rails
+        /// increments the parent's counter column on create, decrements on
+        /// destroy, and moves the count on foreign-key update.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counter_cache: Option<CounterCache>,
         /// `belongs_to`/`delegated_type` `foreign_type:` — column that
         /// stores the associated class name. `None` means `<name>_type`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -670,6 +684,17 @@ impl Association {
             | Association::HasMany { name, .. }
             | Association::HasOne { name, .. }
             | Association::HasAndBelongsToMany { name, .. } => name,
+        }
+    }
+
+    /// The model its records are, which a polymorphic `belongs_to` does not name.
+    pub fn target(&self) -> Option<&ClassId> {
+        match self {
+            Association::BelongsTo { polymorphic: true, .. } => None,
+            Association::BelongsTo { target, .. }
+            | Association::HasMany { target, .. }
+            | Association::HasOne { target, .. }
+            | Association::HasAndBelongsToMany { target, .. } => Some(target),
         }
     }
 
@@ -846,6 +871,11 @@ pub enum ValidationRule {
         gte: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lte: Option<f64>,
+        /// `equal_to:` / `other_than:`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eq: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        other_than: Option<f64>,
         /// `allow_nil:` / `allow_blank:`, from the validator's own hash
         /// or the call (the hash wins). `None` is unset: Rails then
         /// validates a nil or blank value like any other.
@@ -1306,6 +1336,11 @@ pub struct LibraryClass {
     /// emitter to re-derive it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nullable_columns: Vec<Symbol>,
+    /// Segments of this class's own name that the source never opened as a lexical scope. A compact
+    /// `module Jquery::Rails` goes through `Jquery` and `Rails`, yet its body is inside only `Jquery::Rails`, so
+    /// a bare `Rails` there is the top-level one. Emitters that nest every segment need this to keep that reading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unopened_name_segments: Vec<Symbol>,
     /// Provenance tag for synthesized classes. `None` for source-derived
     /// classes; populated when the lowerer creates per-resource
     /// specializations (e.g. `<Model>Row`, `<Resource>Params`) so future
@@ -1380,6 +1415,16 @@ impl LibraryClass {
     pub fn data_define(&self) -> Option<(&[Symbol], Span)> {
         match &self.origin {
             Some(LibraryClassOrigin::DataDefine { members, span, .. }) => Some((members, *span)),
+            _ => None,
+        }
+    }
+
+    /// The subclass a generated base serves: `X` for the base of a
+    /// `class X < Struct.new(…)` or `class X < Data.define(…)`.
+    pub(crate) fn generated_base_owner(&self) -> Option<&Symbol> {
+        match &self.origin {
+            Some(LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner),
+            Some(LibraryClassOrigin::DataDefine { superclass_of, .. }) => superclass_of.as_ref(),
             _ => None,
         }
     }
@@ -1533,6 +1578,10 @@ pub enum LibraryClassOrigin {
         span: Span,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class_constant_start: Option<usize>,
+        /// The full path of `X` when this is the generated base of a
+        /// `class X < Data.define(:a, :b)`, as `StructSuperclass`'s `owner`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        superclass_of: Option<Symbol>,
     },
     /// The `Oj` stand-in an app under `Oj.mimic_JSON` reaches (`ingest::oj`).
     Oj,
@@ -2689,6 +2738,12 @@ pub struct TestModule {
     /// where raw `db/migrate/*.rb` files are carried beside the tests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_requires: Vec<String>,
+    /// Top-level bare gem/library `require "..."` statements written in this
+    /// test file (e.g. `require "puma"`, `require "puma/server"`), excluding
+    /// test-harness and Rails framework entries. Re-emitted on CRuby when the
+    /// gem is available in the app's bundle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gem_requires: Vec<String>,
 }
 
 impl TestModule {

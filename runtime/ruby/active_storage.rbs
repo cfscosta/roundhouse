@@ -353,6 +353,8 @@ module ActiveStorage
     def blobs: () -> Array[ActiveStorage::Blob]
     def _sync_blob_ids: (Array[Integer] blob_ids) -> nil
     def attach_blob: (ActiveStorage::Blob blob) -> nil
+    def _attached_already?: (ActiveStorage::Blob blob) -> bool
+    def _insert_attachment: (ActiveStorage::Blob blob) -> nil
     def attach: (String data, String filename, String content_type) -> nil
     def purge: () -> nil
     def purge_later: () -> nil
