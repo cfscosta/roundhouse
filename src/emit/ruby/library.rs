@@ -387,9 +387,14 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
         !lc.is_module && lc.parent.is_none() && spliced_factories.contains(lc.name.0.as_str())
     };
     let data_blocks: Vec<&LibraryClass> = lcs.iter().filter(|lc| is_spliced_factory(lc)).collect();
+    let model_names: crate::det::HashSet<&str> =
+        app.models.iter().map(|m| m.name.0.as_str()).collect();
+    let is_model_reopening = |lc: &LibraryClass| {
+        !lc.is_module && lc.parent.is_none() && model_names.contains(lc.name.0.as_str())
+    };
     let emitted_here: crate::det::HashSet<&str> = lcs
         .iter()
-        .filter(|lc| !is_spliced_factory(lc))
+        .filter(|lc| !is_spliced_factory(lc) && !is_model_reopening(lc))
         .map(|lc| lc.name.0.as_str())
         .collect();
     let owner_in_this_tree = |lc: &LibraryClass| -> Option<String> {
@@ -2977,7 +2982,7 @@ fn emit_library_class_with_nested(
         // were resolved inside the child's enclosing segments, which
         // are the parent's followed by the child's own — the position
         // it is spliced into.
-        let sidecar = super::rbs::emit_library_class_rbs(kid, &rb_path);
+        let sidecar = super::rbs::emit_library_class_rbs(&super::rbs::with_module_self_params_untyped(kid, app), &rb_path);
         let lines: Vec<&str> = sidecar.content.lines().collect();
         if let Some(block) = child_block(&lines, depth, kid.name.0.as_str()) {
             sidecar_blocks.push(within_namespaces(block, parent.name.0.as_str(), kid.name.0.as_str(), classes));
@@ -3011,7 +3016,7 @@ fn emit_library_class_with_nested(
     // Only once the `.rb` took the body: a sidecar must describe the
     // file beside it, and a child left out of the one stays out of the
     // other.
-    let mut rbs = super::rbs::emit_library_class_rbs(parent, &out_path);
+    let mut rbs = super::rbs::emit_library_class_rbs(&super::rbs::with_module_self_params_untyped(parent, app), &out_path);
     let (indent, sidecar_blocks) = if compact_form {
         (String::new(), compact(&raw_sidecar))
     } else {
@@ -4354,7 +4359,9 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         library_parent.entry(&other.name).or_insert(other.parent.as_ref());
     }
     for lc in lcs.iter_mut() {
-        if let Some(model) = model_named.get(&lc.name).copied() {
+        if lc.parent.is_some()
+            && let Some(model) = model_named.get(&lc.name).copied()
+        {
             crate::lower::rich_text::push_preload_scope_methods(&mut lc.methods, model);
             if crate::lower::plain_text_attr::record_table_present(&app.schema) {
                 crate::lower::plain_text_attr::push_preload_scope_methods(&mut lc.methods, model);
@@ -4456,7 +4463,8 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     drop(_span);
     let _span = crate::timings::begin("scope lowering: setup");
     let names = crate::lower::scope_chain::all_scope_names(&scopes);
-    let user_returns = crate::lower::scope_chain::build_user_method_returns(&app.models);
+    let user_returns = crate::lower::scope_chain::build_user_method_returns(&app.models)
+        .with_non_ar_classes(&app.library_classes);
     let unique_keys = crate::lower::scope_chain::build_unique_keys(app);
     let own_readers = crate::lower::scope_chain::OwnReaders::new(app);
     let regs = crate::lower::scope_chain::Registries {
@@ -4542,8 +4550,9 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                     .flatten()
                     .filter(|owner| model_named.contains_key(owner))
             });
-        if let Some(model) = model_named.get(&lc.name).copied()
+        if lc.parent.is_some()
             && !cardinality_alone
+            && let Some(model) = model_named.get(&lc.name).copied()
         {
             crate::lower::model_to_library::push_scope_methods(
                 &mut lc.methods,
@@ -13386,7 +13395,7 @@ fn emit_library_class_pair_in(
     out_path: PathBuf,
 ) -> Vec<EmittedFile> {
     let rb = emit_library_class_decl_in(lc, app, classes, factories, out_path.clone(), &[], &[]);
-    let rbs = super::rbs::emit_library_class_rbs_with_factories(lc, &out_path, classes, factories);
+    let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::with_module_self_params_untyped(lc, app), &out_path, classes, factories);
     vec![rb, rbs]
 }
 
@@ -13403,7 +13412,7 @@ pub(super) fn emit_library_class_pair_with_synthesized(
         out_path.clone(),
         synthesized_siblings,
     );
-    let rbs = super::rbs::emit_library_class_rbs_with_factories(lc, &out_path, &app.library_classes, &[]);
+    let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::with_module_self_params_untyped(lc, app), &out_path, &app.library_classes, &[]);
     vec![rb, rbs]
 }
 
@@ -14595,7 +14604,9 @@ fn emit_library_class_decl_inner(
                 ))
             })
             .collect();
-        format!("Data.define({})", members.join(", "))
+        // A generated base stands in its subclass's namespace, which can have a `Data` of its own.
+        let root = if lc.generated_base_owner().is_some() { "::" } else { "" };
+        format!("{root}Data.define({})", members.join(", "))
     });
     // A split reopens the class later in the file, without the factory.
     let open_header = |s: &mut String, factory: Option<&str>| {
@@ -16457,6 +16468,9 @@ pub(super) fn file_owner(name: &str, app: &App, classes: &[LibraryClass]) -> Str
 /// the MODEL `Account` — whose file then referenced a constant nothing
 /// had loaded. Both sides ask this now.
 fn owns_a_file(name: &str, app: &App, classes: &[LibraryClass]) -> bool {
+    if is_model_named(name, app) {
+        return false;
+    }
     library_classes_named(name, app, classes).iter().any(|c| !c.is_module)
 }
 

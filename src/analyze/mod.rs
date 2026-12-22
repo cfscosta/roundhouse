@@ -7983,6 +7983,26 @@ impl Analyzer {
         shapes
     }
 
+    /// `def last(*words, klass)`: Ruby fills a required parameter after the rest from the end of the call's
+    /// arguments, and the rest takes what is between, so each is read there rather than at its own index.
+    fn place_after_rest(shape: &ParamShape, arg_tys: Vec<Ty>) -> Vec<Ty> {
+        let Some(rest) = shape.slots.iter().position(|(_, kind)| matches!(kind, ParamKind::Rest)) else { return arg_tys };
+        let after = shape.slots[rest + 1..].iter().take_while(|(_, kind)| matches!(kind, ParamKind::Required)).count();
+        if after == 0 || arg_tys.len() < rest + after {
+            return arg_tys;
+        }
+        let between = &arg_tys[rest..arg_tys.len() - after];
+        let gathered = match between {
+            [] => Ty::Var { var: crate::ident::TyVar(0) },
+            [first, others @ ..] if others.iter().all(|t| t == first) => first.clone(),
+            _ => Ty::Untyped,
+        };
+        let mut placed = arg_tys[..rest].to_vec();
+        placed.push(gathered);
+        placed.extend_from_slice(&arg_tys[arg_tys.len() - after..]);
+        placed
+    }
+
     /// Place a call's trailing keyword arguments on the parameter slots
     /// they bind to, replacing the single slot the kwargs hash occupies.
     ///
@@ -8017,6 +8037,9 @@ impl Analyzer {
                     return placed;
                 }
             }
+        }
+        if !kw.group && let Some(shape) = shape {
+            arg_tys = Self::place_after_rest(shape, arg_tys);
         }
         let kw_tys = kw.keys;
         if kw_tys.is_empty() {

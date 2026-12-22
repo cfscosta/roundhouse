@@ -710,6 +710,8 @@ mod request_optional_port;
 mod request_port;
 #[path = "emit_and_run/action_dispatch_request_put.rs"]
 mod action_dispatch_request_put;
+#[path = "emit_and_run/action_dispatch_request_remote_ip.rs"]
+mod action_dispatch_request_remote_ip;
 #[path = "emit_and_run/action_mailer_smtp.rs"]
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
@@ -23758,6 +23760,8 @@ mod yjit_boot;
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]
 mod empty_base_list_override;
+#[path = "emit_and_run/subclass_redeclared_association.rs"]
+mod subclass_redeclared_association;
 #[path = "emit_and_run/relation_argument.rs"]
 mod relation_argument;
 #[path = "emit_and_run/relation_beside_a_join.rs"]
@@ -24056,6 +24060,8 @@ mod route_files_contract;
 mod route_files;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
+#[path = "emit_and_run/module_self_signature.rs"]
+mod module_self_signature;
 #[path = "emit_and_run/nested_record_form.rs"]
 mod nested_record_form;
 #[path = "support/erb_util_json_escape.rs"]

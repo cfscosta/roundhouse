@@ -268,6 +268,7 @@ pub fn lower_models_with_registry_params_and_views(
         FinderInputs::Scalar, false, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent,
         &crate::lower::view_to_library::PartialStems::of(views),
         &Default::default(),
+        &Default::default(),
         false,
         false,
     )
@@ -469,6 +470,7 @@ pub(crate) fn lower_models_inner(
         finder_inputs, false, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent,
         &Default::default(),
         &Default::default(),
+        &Default::default(),
         false,
         false,
     )
@@ -488,6 +490,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     runtime_relation: RuntimeRelation,
     partial_stems: &crate::lower::view_to_library::PartialStems,
     keeps_defaults: &HashSet<ClassId>,
+    relation_arg_slots: &crate::lower::arel::RelationArgCalleeSlots,
     has_many_relation: bool,
     cruby_unset_defaults: bool,
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
@@ -771,9 +774,11 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                 || (method.receiver == crate::dialect::MethodReceiver::Class
                     && (unfolded.contains(&key) || relation_returns.contains_key(&key)));
             if !unfold {
-                crate::lower::arel::rewrite_arel_in_expr_with_ruby_values(
+                crate::lower::arel::rewrite_arel_in_expr_with_ruby_values_and_arg_slots(
                     &mut method.body, schema, &classes, &[], ruby_read_values.then_some(&string_enums),
                     &relation_class_methods,
+                    relation_arg_slots,
+                    Some((&model.name, method.receiver)),
                     crate::lower::arel::SqliteVisitor { param_binds },
                 );
             }

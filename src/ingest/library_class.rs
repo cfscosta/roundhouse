@@ -2587,7 +2587,7 @@ fn struct_superclass_members(node: &ruby_prism::Node<'_>) -> Option<(Vec<Symbol>
 /// stay reported.
 fn data_superclass(owner: &ClassId, node: &ruby_prism::Node<'_>, file: &str) -> Option<LibraryClass> {
     let call = node.as_call_node()?;
-    if call.name().as_slice() != b"define" || call.block().is_some() || constant_path_of(&call.receiver()?)? != ["Data"] {
+    if call.name().as_slice() != b"define" || call.block().is_some() || static_constant_path(&call.receiver()?)? != ["Data"] {
         return None;
     }
     let origin = crate::dialect::LibraryClassOrigin::DataDefine {

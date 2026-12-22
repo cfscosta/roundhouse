@@ -3247,14 +3247,7 @@ fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
             ty,
         )
     };
-    let query_var = with_ty(
-        Expr::new(
-            Span::synthetic(),
-            ExprNode::Var { id: VarId(0), name: Symbol::from("query") },
-        ),
-        Ty::Str,
-    );
-    let rendered = call(
+    let body = call(
         Some(Expr::new(
             Span::synthetic(),
             ExprNode::Const {
@@ -3264,32 +3257,8 @@ fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
                 ],
             },
         )),
-        "to_query",
+        "route_query_suffix",
         vec![params_ref],
-        Ty::Str,
-    );
-    let assign = Expr::new(
-        Span::synthetic(),
-        ExprNode::Assign {
-            target: crate::expr::LValue::Var { id: VarId(0), name: Symbol::from("query") },
-            value: rendered,
-        },
-    );
-    let with_question = call(
-        Some(lit_str("?".to_string())),
-        "+",
-        vec![query_var.clone()],
-        Ty::Str,
-    );
-    let tail = with_ty(
-        Expr::new(
-            Span::synthetic(),
-            ExprNode::If {
-                cond: call(Some(query_var), "empty?", vec![], Ty::Bool),
-                then_branch: lit_str(String::new()),
-                else_branch: with_question,
-            },
-        ),
         Ty::Str,
     );
     LibraryFunction {
@@ -3306,7 +3275,7 @@ fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
             from_keyword: false,
             from_kwrest: false,
         }],
-        body: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![assign, tail] }),
+        body,
         signature: Some(fn_sig(
             vec![(
                 Symbol::from("params"),
