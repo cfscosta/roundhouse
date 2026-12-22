@@ -1327,8 +1327,8 @@ class TestBase
   # and `__t.test_X`; we run the DB reset first so user `setup`
   # methods see fresh state. (Subclasses that override `setup`
   # invoke `super` — same Minitest before_setup → setup ordering.)
+  # setup skips the reset inside the test's transaction: the shim reloaded the fixtures before it, and a TRUNCATE there hangs on PostgreSQL.
   def setup
-    # Not inside the test's transaction: the shim reloaded the fixtures before it, and a TRUNCATE there hangs on PostgreSQL.
     SchemaSetup.reset! if defined?(SchemaSetup) && !Db.transaction_open?
     # Each test's integration session starts on Rails' default origin;
     # a test body's `_url` reads it (`RequestDispatch#sync_url_origin`).
