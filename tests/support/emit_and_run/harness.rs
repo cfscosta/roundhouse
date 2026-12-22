@@ -957,7 +957,7 @@ pub mod objects {
     pub fn compile_in(store: Option<&Path>, toolchain: &str, emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<Output> {
         let run = || Command::new(compiler).args(flags).args(["contract.rb", "-o", "contract"]).current_dir(emitted).output();
         let Some(store) = store else { return run() };
-        let key = key(toolchain, emitted, flags)?;
+        let (key, listing) = key_and_listing(toolchain, emitted, flags)?;
         let entry = store.join(&key);
         mark(store, "used", &key);
         if let Some(output) = restore(&entry, emitted) {
@@ -966,19 +966,27 @@ pub mod objects {
         }
         let output = run()?;
         // Not a failed compile: a compiler the runner killed for memory exits as a refusal does, and would be kept as one.
-        if output.status.success() && save(store, &entry, emitted, &output).is_ok() {
+        if output.status.success() && save(store, &entry, emitted, &output, &listing).is_ok() {
             mark(store, "new", &key);
         }
         Ok(output)
     }
 
     pub fn key(toolchain: &str, emitted: &Path, flags: &[&str]) -> std::io::Result<String> {
+        key_and_listing(toolchain, emitted, flags).map(|(key, _)| key)
+    }
+
+    // Not the key alone: when a tree that should not have changed compiles again, the listing kept beside each binary says which file did.
+    fn key_and_listing(toolchain: &str, emitted: &Path, flags: &[&str]) -> std::io::Result<(String, String)> {
+        fn hex(digest: &[u8]) -> String {
+            digest.iter().map(|b| format!("{b:02x}")).collect()
+        }
         fn field(h: &mut Sha256, bytes: &[u8]) {
             // Not the bytes alone: without its length a field's end could move into the next one.
             h.update((bytes.len() as u64).to_le_bytes());
             h.update(bytes);
         }
-        fn walk(root: &Path, at: &Path, h: &mut Sha256) -> std::io::Result<()> {
+        fn walk(root: &Path, at: &Path, h: &mut Sha256, listing: &mut String) -> std::io::Result<()> {
             let mut entries = std::fs::read_dir(at)?.collect::<Result<Vec<_>, _>>()?;
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
@@ -987,22 +995,26 @@ pub mod objects {
                     continue;
                 }
                 if path.is_dir() {
-                    walk(root, &path, h)?;
+                    walk(root, &path, h, listing)?;
                 } else {
-                    field(h, path.strip_prefix(root).unwrap_or(&path).to_string_lossy().as_bytes());
-                    field(h, &std::fs::read(&path)?);
+                    let name = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+                    let bytes = std::fs::read(&path)?;
+                    field(h, name.as_bytes());
+                    field(h, &bytes);
+                    listing.push_str(&format!("{}  {name}\n", hex(&Sha256::digest(&bytes))));
                 }
             }
             Ok(())
         }
         let mut h = Sha256::new();
+        let mut listing = format!("toolchain  {toolchain}\nflags  {}\n", flags.join(" "));
         field(&mut h, toolchain.as_bytes());
         field(&mut h, &(flags.len() as u64).to_le_bytes());
         for flag in flags {
             field(&mut h, flag.as_bytes());
         }
-        walk(emitted, emitted, &mut h)?;
-        Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+        walk(emitted, emitted, &mut h, &mut listing)?;
+        Ok((hex(&h.finalize()), listing))
     }
 
     fn restore(entry: &Path, emitted: &Path) -> Option<Output> {
@@ -1017,13 +1029,14 @@ pub mod objects {
         Some(Output { status: std::process::ExitStatus::from_raw(0), stdout, stderr })
     }
 
-    fn save(store: &Path, entry: &Path, emitted: &Path, output: &Output) -> std::io::Result<()> {
+    fn save(store: &Path, entry: &Path, emitted: &Path, output: &Output, listing: &str) -> std::io::Result<()> {
         // Not written in place: another test compiling the same tree would read a binary half copied.
         let partial = store.join(format!(".partial-{}-{}", std::process::id(), entry.file_name().unwrap_or_default().to_string_lossy()));
         std::fs::create_dir_all(&partial)?;
         let written = std::fs::copy(emitted.join("contract"), partial.join("contract"))
             .and_then(|_| std::fs::write(partial.join("compile.stdout"), &output.stdout))
             .and_then(|_| std::fs::write(partial.join("compile.stderr"), &output.stderr))
+            .and_then(|_| std::fs::write(partial.join("listing.txt"), listing))
             .and_then(|_| std::fs::rename(&partial, entry));
         if written.is_err() {
             let _ = std::fs::remove_dir_all(&partial);
@@ -1744,7 +1757,7 @@ pub mod bundle {
     }
 
     /// The cases that may share one build, at most `GROUP` each.
-    fn chunks(cases: &[Case]) -> Vec<Vec<&Case>> {
+    fn chunks<'a>(cases: impl IntoIterator<Item = &'a Case>) -> Vec<Vec<&'a Case>> {
         // Not apart on their edits to the app's files: a test that fails beside a shared build runs again alone
         // (`scripts/ci-plan.py run-tests`), and `merged_edits` refuses what does not compose.
         let mut groups: BTreeMap<(PathBuf, Vec<String>), Vec<&Case>> = BTreeMap::new();
@@ -1782,6 +1795,33 @@ pub mod bundle {
             .map(|chunk| chunk.iter().filter_map(|c| c.test.clone()).collect())
             .collect();
         std::fs::write(out, serde_json::to_string(&units).unwrap()).expect("write bundle plan");
+        let groups: Vec<Vec<&str>> =
+            chunks(&cases).into_iter().filter(|chunk| chunk.len() > 1).map(|chunk| chunk.iter().map(|c| c.key.as_str()).collect()).collect();
+        std::fs::write(groups_path(out), serde_json::to_string(&groups).unwrap()).expect("write bundle groups");
+    }
+
+    pub fn groups_path(plan: &Path) -> PathBuf {
+        plan.with_file_name("bundle-groups.json")
+    }
+
+    // Not `chunks` over a shard's own cases: which cases share a shard moves with their recorded seconds, and the same
+    // code then built other groups, other trees, and nothing an earlier run compiled (`objects`).
+    fn planned_chunks<'a>(cases: &'a [Case], groups: &[Vec<String>]) -> Vec<Vec<&'a Case>> {
+        let by_key: BTreeMap<&str, &Case> = cases.iter().map(|c| (c.key.as_str(), c)).collect();
+        let mut out = Vec::new();
+        let mut taken = std::collections::HashSet::new();
+        for group in groups {
+            // Not a group with a case of another shard's: its tree would be neither the plan's nor this shard's own.
+            let Some(chunk) = group.iter().map(|key| by_key.get(key.as_str()).copied()).collect::<Option<Vec<_>>>() else { continue };
+            taken.extend(chunk.iter().map(|c| c.key.as_str()));
+            out.push(chunk);
+        }
+        out.extend(chunks(cases.iter().filter(|c| !taken.contains(c.key.as_str()))));
+        out
+    }
+
+    pub fn planned_keys(collected: &Path, groups: &[Vec<String>]) -> Vec<Vec<String>> {
+        planned_chunks(&read_cases(collected), groups).into_iter().map(|chunk| chunk.iter().map(|c| c.key.clone()).collect()).collect()
     }
 
     pub fn build_all(collected: &Path, out: &Path) {
@@ -1789,7 +1829,11 @@ pub mod bundle {
         std::fs::create_dir_all(out).expect("bundle out dir");
         let manifest = std::sync::Mutex::new(BTreeMap::new());
         let seconds = std::sync::Mutex::new(BTreeMap::new());
-        let chunks = chunks(&cases);
+        let groups: Vec<Vec<String>> = std::env::var_os("RH_SPINEL_BUNDLE_GROUPS")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        let chunks = planned_chunks(&cases, &groups);
         std::fs::create_dir_all(out.join("done")).expect("bundle done dir");
         let pending: Vec<&str> = chunks.iter().filter(|c| c.len() > 1).flatten().map(|c| c.key.as_str()).collect();
         write_atomic(&out.join("pending.json"), serde_json::to_string(&pending).unwrap().as_bytes());

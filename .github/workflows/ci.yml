@@ -2188,6 +2188,8 @@ jobs:
       - name: Name what a compile depends on outside its tree
         run: |
           echo "RH_SPINEL_OBJECTS=$RUNNER_TEMP/spinel-objects" >> "$GITHUB_ENV"
+          # Not the restored marks: they name what earlier runs used, and this shard would report all of it as its own.
+          rm -rf "$RUNNER_TEMP/spinel-objects/.used" "$RUNNER_TEMP/spinel-objects/.new"
           # Not the revision alone: the runner image's C compiler and libraries and the -O0 the shim adds are in the binary too.
           echo "RH_SPINEL_OBJECTS_KEY=$(cat spinel-dist/revision.txt) ${ImageOS:-} ${ImageVersion:-} ${SPINEL_SLOTS_FLAGS:-}" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v8
@@ -2258,7 +2260,9 @@ jobs:
           alone=$!
           left=$(( CI_SPINEL_DEADLINE - $(date +%s) ))
           # Not run bare: the tests it builds for are charged a share of its CPU seconds, which the plan balances on.
+          # Not groups this shard makes of its own cases: the plan's are the same whichever tests share the shard, and so are their trees.
           [ "$left" -le 0 ] || RH_SPINEL_BUNDLE_COLLECT="$RUNNER_TEMP/bundle-cases" RH_SPINEL_BUNDLE_OUT="$RUNNER_TEMP/spinel-bundles" \
+            RH_SPINEL_BUNDLE_GROUPS="$RUNNER_TEMP/bundle-plan/bundle-groups.json" \
             python3 scripts/ci-plan.py cpu-of --out "$RUNNER_TEMP/spinel-bundles/cpu.json" -- \
             timeout "$left" "$SPINEL_TOOLCHAIN_BIN" --ignored --exact spinel_bundle_build --nocapture || true
           echo "bundled in $(( $(date +%s) - start ))s"

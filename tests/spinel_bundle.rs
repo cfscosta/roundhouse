@@ -186,6 +186,36 @@ fn a_refusal_names_the_case_whose_file_or_test_it_reports() {
     assert!(!refusal_names(&lines, &[], "test/controllers/backs_controller_test.rb"));
 }
 
+#[test]
+fn a_shard_builds_the_groups_the_plan_made_not_ones_of_its_own_cases() {
+    let dir = std::env::temp_dir().join(format!("rh-bundle-groups-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (base, collected) = (dir.join("base"), dir.join("collected"));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&collected).unwrap();
+    for key in ["a", "b", "c"] {
+        let v = serde_json::json!({
+            "key": key, "test": key, "base": base.to_str().unwrap(), "flags": [], "script": "",
+            "edits": [{"write": format!("app/models/{key}.rb"), "content": "class Probe\nend\n"}],
+        });
+        std::fs::write(collected.join(format!("{key}.json")), v.to_string()).unwrap();
+    }
+    let keys = |groups: &[&[&str]]| {
+        let groups: Vec<Vec<String>> = groups.iter().map(|g| g.iter().map(|k| k.to_string()).collect()).collect();
+        emit_and_run::bundle::planned_keys(&collected, &groups)
+    };
+    assert_eq!(keys(&[]), vec![vec!["a", "b", "c"]], "without a plan the shard groups its own cases");
+    assert_eq!(keys(&[&["a", "c"]]), vec![vec!["a", "c"], vec!["b"]], "the plan's group is built as planned");
+    // Not half a group: `z` is another shard's case, so this shard's own grouping stands.
+    assert_eq!(keys(&[&["a", "z"]]), vec![vec!["a", "b", "c"]]);
+    let out = dir.join("bundle-plan.json");
+    emit_and_run::bundle::plan(&collected, &out);
+    let groups: Vec<Vec<String>> =
+        serde_json::from_str(&std::fs::read_to_string(emit_and_run::bundle::groups_path(&out)).unwrap()).unwrap();
+    assert_eq!(groups, vec![vec!["a", "b", "c"]]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[cfg(unix)]
 mod objects {
     use super::emit_and_run::objects::{compile_in, key};
@@ -260,6 +290,10 @@ mod objects {
         assert_eq!(std::fs::read_to_string(f.tree().join("contract")).unwrap(), "puts 1\n");
         assert_ne!(std::fs::metadata(f.tree().join("contract")).unwrap().permissions().mode() & 0o111, 0);
         assert_eq!((f.marked("used"), f.marked("new")), (1, 1));
+        let kept = std::fs::read_dir(&store).unwrap().flatten().find(|e| e.path().join("contract").is_file()).unwrap().path();
+        let listing = std::fs::read_to_string(kept.join("listing.txt")).unwrap();
+        assert!(listing.starts_with("toolchain  rev-a\nflags  --rbs sig\n"), "{listing}");
+        assert!(listing.lines().any(|line| line.ends_with("  runtime/base.rb") && line.len() == 64 + 2 + "runtime/base.rb".len()), "{listing}");
     }
 
     #[test]
