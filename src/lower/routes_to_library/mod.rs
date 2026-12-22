@@ -663,7 +663,11 @@ fn lower_route_helpers(app: &App, hash_query: bool, id_models: IdModels, cruby: 
     // parameter is a `Hash[Symbol, untyped]` — the one shape
     // `feedback_types_are_performance` says to keep out of a tree that
     // does not need it.
-    if app_splats_into_a_route_helper(app) || app_merges_into_url_options(app) || (hash_query && !app.generated_route_helpers.is_empty()) {
+    if app_splats_into_a_route_helper(app)
+        || app_merges_into_url_options(app)
+        || view_splits_optional_route_query_hash(app, &funcs)
+        || (hash_query && !app.generated_route_helpers.is_empty())
+    {
         funcs.push(build_query_suffix_helper(&module_path));
     }
     for m in app.generated_route_helpers.iter().filter(|_| hash_query) {
@@ -3115,6 +3119,61 @@ fn app_merges_into_url_options(app: &App) -> bool {
         found
     }
     app.views.iter().any(|v| walk(&v.body))
+}
+
+/// A view calling an optional-segment route helper (`top(/:length)`) with a
+/// trailing non-keyword Hash or keyword splat in the optional slot —
+/// `view_to_library::helpers::split_route_helper_query_arg` splits it into
+/// `+ RouteHelpers.query_suffix(...)`.
+fn view_splits_optional_route_query_hash(app: &App, funcs: &[LibraryFunction]) -> bool {
+    let arities: crate::det::HashMap<&str, (usize, usize)> = funcs
+        .iter()
+        .filter(|f| f.name.as_str().ends_with("_path"))
+        .map(|f| {
+            let req = f.params.iter().filter(|p| !p.keyword && p.default.is_none() && !p.rest).count();
+            let max = f.params.iter().filter(|p| !p.keyword && !p.rest).count();
+            (f.name.as_str(), (req, max))
+        })
+        .filter(|(_, (req, max))| max > req)
+        .collect();
+    if arities.is_empty() {
+        return false;
+    }
+    fn walk(e: &Expr, arities: &crate::det::HashMap<&str, (usize, usize)>) -> bool {
+        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node {
+            let m = method.as_str();
+            let path_name = if let Some(stem) = m.strip_suffix("_url") {
+                format!("{stem}_path")
+            } else {
+                m.to_string()
+            };
+            if let Some(&(req, max)) = arities.get(path_name.as_str())
+                && args.len() > req
+                && args.len() <= max
+                && let Some(last) = args.last()
+            {
+                let is_splat = matches!(&*last.node, ExprNode::KeywordSplat { .. });
+                let is_hash_value = !matches!(&*last.node, ExprNode::Hash { kwargs: true, .. })
+                    && (matches!(&*last.node, ExprNode::Hash { kwargs: false, .. })
+                        || last
+                            .ty
+                            .as_ref()
+                            .map(Ty::peel_nilable)
+                            .is_some_and(|ty| matches!(ty, Ty::Hash { .. } | Ty::Record { .. })));
+                if is_splat || is_hash_value {
+                    return true;
+                }
+            }
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| {
+            if !found {
+                found = walk(c, arities);
+            }
+        });
+        found
+    }
+    app.views.iter().any(|v| walk(&v.body, &arities))
 }
 
 fn expr_splats_into_a_route_helper(

@@ -50,6 +50,10 @@ fn view_input_tags_safe_if_route_query_hash_ivar_str_and_joins() {
     t.string "notable_type"
     t.string "body"
   end
+  create_table "scoped_items", force: :cascade do |t|
+    t.integer "board_id"
+    t.boolean "active", default: true, null: false
+  end
 end
 "#,
         )
@@ -78,6 +82,22 @@ end
   has_one :primary_tagging, class_name: "Tagging"
   has_one :featured_tag, through: :primary_tagging, source: :tag
   has_many :notes, as: :notable
+  has_many :scoped_items
+end
+"#,
+        )
+        .write(
+            "app/models/current.rb",
+            r#"class Current < ActiveSupport::CurrentAttributes
+  attribute :only_active #: bool
+end
+"#,
+        )
+        .write(
+            "app/models/scoped_item.rb",
+            r#"class ScopedItem < ApplicationRecord
+  belongs_to :board
+  default_scope { where(active: true) if Current.only_active }
 end
 "#,
         )
@@ -128,6 +148,16 @@ end
   def echo(&block)
     block.call
   end
+
+  def label_from(options)
+    options[:label]
+  end
+
+  def message_tag(msg, &block)
+    tag.div(id: "msg_#{msg}") { yield }
+  rescue StandardError
+    ""
+  end
 end
 "#,
         )
@@ -165,6 +195,10 @@ end
     rel.joins(:notes).distinct.order(:id).to_a
   end
 
+  def self.boards_joined_scoped_items(rel)
+    rel.joins(:scoped_items).distinct.order(:id).to_a
+  end
+
   private
 
   def back_params
@@ -182,10 +216,13 @@ end
   <%= file_field_tag :avatar, accept: "image/png" %>
   <div id="badge"><%= @live ? live_badge("Live") : state_badge("none", "Offline") %></div>
   <div id="opt-badge"><%= state_badge("ok", "Ready") if @live %></div>
-  <div id="echo-block"><%= echo { "<script>x</script>" } %></div>
+  <div id="echo-cond"><%= @live ? echo { "<script>x</script>" } : "" %></div>
+  <div id="label-cond"><%= @live ? label_from({ label: "<script>y</script>" }) : "" %></div>
+  <div id="msg-wrap"><%= message_tag("1") do %><b>hi</b><% end %></div>
   <%= link_to "Back", settings_tags_path(@back) %>
   <span id="bare-path"><%= settings_tags_path(@back) %></span>
   <span id="opt-seg"><%= top_path(@length) %></span>
+  <span id="opt-anchor"><%= top_path(anchor: "list") %></span>
   <%= form_with url: settings_tags_path(back_params), method: :get do %>
     <button type="submit">Go</button>
   <% end %>
@@ -241,10 +278,11 @@ raise "missing date input: #{body1}" unless body1.include?('<input type="date" n
 raise "missing file input: #{body1}" unless body1.include?('<input type="file" name="avatar" id="avatar" accept="image/png" />')
 raise "escaped badge leak: #{body1}" if body1.include?("&lt;span")
 raise "missing offline badge: #{body1}" unless body1.include?('<div id="badge"><span class="badge is-none"><span class="dot"></span><span>Offline</span></span></div>')
-raise "unproven app-helper block was not escaped: #{body1}" unless body1.include?('<div id="echo-block">&lt;script&gt;x&lt;/script&gt;</div>')
+raise "rescued block helper escaped: #{body1}" unless body1.include?('<div id="msg-wrap"><div id="msg_1"><b>hi</b></div></div>')
 raise "missing back link query: #{body1}" unless body1.include?('href="/settings_tags?q=rust"')
 raise "missing bare path query: #{body1}" unless body1.include?('<span id="bare-path">/settings_tags?q=rust</span>')
 raise "missing optional seg path: #{body1}" unless body1.include?('<span id="opt-seg">/top/7</span>')
+raise "optional route anchor broken: #{body1}" unless body1.include?('<span id="opt-anchor">/top#list</span>')
 raise "missing form back_params query: #{body1}" unless body1.include?('action="/settings_tags?q=ruby"')
 raise "missing properties form query: #{body1}" unless body1.include?('action="/settings_tags/roundhouse/properties?q=rust"')
 
@@ -256,6 +294,8 @@ body2 = +""
 res2[2].each { |c| body2 << c.to_s }
 raise "missing live badge: #{body2}" unless body2.include?('<div id="badge"><span class="badge is-online"><span class="dot"></span><span>Live</span></span></div>')
 raise "missing opt badge: #{body2}" unless body2.include?('<div id="opt-badge"><span class="badge is-ok"><span class="dot"></span><span>Ready</span></span></div>')
+raise "unproven block conditional not escaped: #{body2}" unless body2.include?('<div id="echo-cond">&lt;script&gt;x&lt;/script&gt;</div>')
+raise "unclassified helper conditional not escaped: #{body2}" unless body2.include?('<div id="label-cond">&lt;script&gt;y&lt;/script&gt;</div>')
 
 # 4: @tag String ivar not projected to .id despite model Tag existing,
 # while a block param `|tag|` shadowing `@tag` still projects its Tag record.
@@ -287,6 +327,15 @@ Note.create!(notable_id: b2.id, notable_type: "Card", body: "wrong type")
 Note.create!(notable_id: b1.id, notable_type: "Board", body: "right type")
 poly = DemosController.boards_joined_notes(Board.all)
 raise "polymorphic joins(:notes) leaked wrong type: #{poly.map(&:name).inspect}" unless poly.map(&:name) == ["With Card"]
+ScopedItem.create!(board: b1, active: true)
+ScopedItem.create!(board: b2, active: false)
+Current.only_active = false
+all_scoped = DemosController.boards_joined_scoped_items(Board.all)
+raise "runtime default_scope off got #{all_scoped.map(&:name).inspect}" unless all_scoped.map(&:name) == ["With Card", "Empty"]
+Current.only_active = true
+only_active_scoped = DemosController.boards_joined_scoped_items(Board.all)
+raise "runtime default_scope on got #{only_active_scoped.map(&:name).inspect}" unless only_active_scoped.map(&:name) == ["With Card"]
+Current.reset
 begin
   Board.all.joins(:nonexistent)
   raise "unknown join did not raise"

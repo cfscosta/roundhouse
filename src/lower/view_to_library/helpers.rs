@@ -1730,12 +1730,13 @@ pub(super) fn split_route_helper_query_arg<'a>(
             if let ExprNode::KeywordSplat { value } = &*last.node {
                 return (&args[..args.len() - 1], Some(value));
             }
-            let is_hash_value = matches!(&*last.node, ExprNode::Hash { kwargs: false, .. })
-                || last
-                    .ty
-                    .as_ref()
-                    .map(Ty::peel_nilable)
-                    .is_some_and(|ty| matches!(ty, Ty::Hash { .. } | Ty::Record { .. }));
+            let is_hash_value = !matches!(&*last.node, ExprNode::Hash { kwargs: true, .. })
+                && (matches!(&*last.node, ExprNode::Hash { kwargs: false, .. })
+                    || last
+                        .ty
+                        .as_ref()
+                        .map(Ty::peel_nilable)
+                        .is_some_and(|ty| matches!(ty, Ty::Hash { .. } | Ty::Record { .. })));
             if is_hash_value {
                 return (&args[..args.len() - 1], Some(last));
             }

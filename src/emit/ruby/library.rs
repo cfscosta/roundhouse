@@ -6341,51 +6341,20 @@ fn plain_text_helpers(
 /// an app helper that returns a plain string); the corpus' helpers all
 /// return tag-helper compositions, and per-method safety inference can
 /// refine this when a counterexample shows up.
-fn is_html_safe_branch_or_empty(e: &Expr, index: &HashMap<Symbol, ClassId>, saw_safe: &mut bool) -> bool {
-    let e = strip_to_s(e);
-    match &*e.node {
-        ExprNode::Lit { value: Literal::Nil } => true,
-        ExprNode::Lit { value: Literal::Str { value } } if value.is_empty() => true,
-        ExprNode::If { then_branch, else_branch, .. } => {
-            is_html_safe_branch_or_empty(then_branch, index, saw_safe)
-                && is_html_safe_branch_or_empty(else_branch, index, saw_safe)
-        }
-        ExprNode::Case { arms, .. } if !arms.is_empty() => {
-            arms.iter().all(|a| is_html_safe_branch_or_empty(&a.body, index, saw_safe))
-        }
-        _ => {
-            if is_html_safe_call(e, index) {
-                *saw_safe = true;
-                true
-            } else {
-                false
-            }
-        }
-    }
-}
-
 fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
-    if matches!(&*e.node, ExprNode::If { .. } | ExprNode::Case { .. }) {
-        let mut saw_safe = false;
-        return is_html_safe_branch_or_empty(e, index, &mut saw_safe) && saw_safe;
-    }
-    let ExprNode::Send { recv: Some(r), method, args, block, .. } = &*e.node else {
+    let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node else {
         return false;
     };
     let ExprNode::Const { path } = &*r.node else {
         return false;
     };
-    let joined = path
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("::");
-    let joined = joined.trim_start_matches("::").to_string();
+    let joined =
+        path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
     if joined.ends_with("ViewHelpers") {
-        return !block_breaks(block) && is_view_helper_element(method.as_str());
+        return is_view_helper_element(method.as_str());
     }
-    if block_breaks(block) || !index.values().any(|cid| cid.0.as_str() == joined) {
+    // Not every app helper: one whose every return is plain text is a String Rails escapes.
+    if !index.values().any(|cid| cid.0.as_str() == joined) {
         return false;
     }
     // Not looked up as `send` / `public_send` (an unknown name counts as safe), unless the module defines that method itself.
@@ -6399,13 +6368,6 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
             _ => return false,
         };
         args = rest;
-    }
-    // An app helper given a block (e.g. `def echo(&block); block.call; end`)
-    // stays behind HTML escaping unless every return of that helper is proven
-    // to be an HTML element (`ELEMENT_HELPERS`, e.g. `tag.div(..., &)`).
-    if block.is_some() {
-        return ELEMENT_HELPERS
-            .with(|h| h.borrow().contains(&(joined.clone(), method.as_str().to_string())));
     }
     match PLAIN_HELPERS.with(|p| p.borrow().get(&(joined.clone(), method.as_str().to_string())).cloned()) {
         None => true,
@@ -6509,7 +6471,13 @@ fn is_html_safe_text(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
     };
     let module = match recv.as_ref().map(|r| &*r.node) {
         Some(ExprNode::Const { path }) => {
-            let joined = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+            let joined = path
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("::");
+            let joined = joined.trim_start_matches("::").to_string();
             if joined == "ActionView::ViewHelpers" {
                 return !block_breaks(block) && is_strict_view_element(method.as_str());
             }
@@ -16132,7 +16100,12 @@ pub(crate) fn apply_join_tail_lowering(lcs: &mut [LibraryClass], app: &App) {
         for (assoc, tail) in entries.iter() {
             match tail {
                 Some(tail) => {
-                    let _ = write!(src, "  when :{assoc}\n    {}\n", super::expr::ruby_str_literal(tail));
+                    let node = crate::lower::scope_chain::join_sql_node(Span::synthetic(), (*tail).to_string());
+                    let rendered = match &node {
+                        ExprNode::Lit { value: Literal::Str { value } } => super::expr::ruby_str_literal(value),
+                        _ => super::expr::emit_expr(&Expr::new(Span::synthetic(), node)),
+                    };
+                    let _ = write!(src, "  when :{assoc}\n    {rendered}\n");
                 }
                 None => {
                     let _ = write!(src, "  when :{assoc}\n    nil\n");

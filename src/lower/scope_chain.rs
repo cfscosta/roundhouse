@@ -2252,14 +2252,19 @@ impl AssocRegistry {
     /// for dynamic `rel.joins(:assoc)` / `rel.left_joins(:assoc)` calls.
     pub(crate) fn export_join_tails(&self, models: &[Model]) -> HashMap<(ClassId, Symbol), String> {
         let mut has_one_poly: HashMap<(ClassId, Symbol), (String, String, String)> = HashMap::default();
-        let mut scoped_through: crate::det::HashSet<(ClassId, Symbol)> = crate::det::HashSet::default();
+        let mut excluded: crate::det::HashSet<(ClassId, Symbol)> = crate::det::HashSet::default();
         for m in models {
+            let owner_table = self.table_for(&m.name);
             for a in m.associations() {
                 let key = (m.name.clone(), a.name().clone());
                 has_one_poly.remove(&key);
-                scoped_through.remove(&key);
+                excluded.remove(&key);
                 match a {
-                    Association::HasOne { name, target, as_interface: Some(interface), .. } => {
+                    Association::HasOne { name, target, as_interface: Some(interface), through: None, .. } => {
+                        if self.table_for(target) == owner_table {
+                            excluded.insert(key);
+                            continue;
+                        }
                         let mut base = m;
                         while let Some(parent) = base
                             .parent
@@ -2278,15 +2283,26 @@ impl AssocRegistry {
                     Association::HasOne { through: Some(_), .. } => {
                         // `build_assoc_registry` builds a direct FK tail for `HasOne`
                         // rather than multi-hop `through:` joins; exclude until supported.
-                        scoped_through.insert(key);
+                        excluded.insert(key);
+                    }
+                    Association::BelongsTo { target, polymorphic: false, .. }
+                    | Association::HasMany { target, through: None, .. }
+                    | Association::HasOne { target, through: None, .. } => {
+                        // Same-table self-associations need an aliased table name to
+                        // avoid `ambiguous column name`; keep them unresolved for now.
+                        if self.table_for(target) == owner_table {
+                            excluded.insert(key);
+                        }
                     }
                     Association::HasMany { through: Some(thr_name), scope, .. } => {
                         let thr_assoc = m.associations().filter(|t| t.name() == thr_name).last();
-                        let thr_has_scope = thr_assoc.is_some_and(|t| {
+                        let thr_unexported = thr_assoc.is_some_and(|t| {
                             matches!(
                                 t,
                                 Association::HasMany { scope: Some(_), .. }
+                                    | Association::HasMany { as_interface: Some(_), .. }
                                     | Association::HasOne { scope: Some(_), .. }
+                                    | Association::HasOne { as_interface: Some(_), .. }
                                     | Association::BelongsTo { scope: Some(_), .. }
                             )
                         });
@@ -2308,8 +2324,8 @@ impl AssocRegistry {
                                         | Association::HasOne { scope: Some(_), .. }
                                 )
                             });
-                        if scope.is_some() || thr_has_scope || src_has_scope {
-                            scoped_through.insert(key);
+                        if scope.is_some() || thr_unexported || src_has_scope {
+                            excluded.insert(key);
                         }
                     }
                     _ => {}
@@ -2318,7 +2334,7 @@ impl AssocRegistry {
         }
         let mut out = HashMap::default();
         for (key, tail) in &self.join_tails {
-            if self.polymorphic_belongs_to.contains_key(key) || scoped_through.contains(key) {
+            if self.polymorphic_belongs_to.contains_key(key) || excluded.contains(key) {
                 continue;
             }
             let mut full = tail.clone();
@@ -2706,7 +2722,7 @@ fn runtime_scope_mark(model: &Model) -> String {
 /// ```ruby
 /// joins("INNER JOIN gadgets ON gadgets.shelf_id = shelves.id#{Gadget._default_scope_join_sql}")
 /// ```
-fn join_sql_node(span: crate::span::Span, sql: String) -> ExprNode {
+pub(crate) fn join_sql_node(span: crate::span::Span, sql: String) -> ExprNode {
     if !sql.contains(RUNTIME_SCOPE) {
         return ExprNode::Lit { value: Literal::Str { value: sql } };
     }
