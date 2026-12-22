@@ -1550,6 +1550,8 @@ pub struct AssocRegistry {
     /// (model, has_many :through name) pairs whose model stages what is built on it (`ingest::has_many_hold`'s
     /// `__build_<name>`): `build` hands its record there, validated and saved with its join row after the owner.
     through_built: HashSet<(ClassId, Symbol)>,
+    /// `(model, has_many :through name)`: its reader answers a relation on every target that has one.
+    has_many_through: HashSet<(ClassId, Symbol)>,
     /// A staged through association's `where(key: literal)` scope: the attributes its `build` starts from.
     through_built_scope: HashMap<(ClassId, Symbol), Vec<(Expr, Expr)>>,
     /// `(model, association name)` -> what the controller's parent-ivar
@@ -1774,6 +1776,16 @@ impl AssocRegistry {
     /// [`Self::named_arm`]): `@room` typed `Membership | Room` is the
     /// Room, as campfire's `@membership, @room = RecordCache.fetch(…)`
     /// types it.
+    /// `current_firm.deals`, a has_many :through of every model its owner may be.
+    fn reads_through(&self, read: &Expr, instance_self: Option<&ClassId>) -> bool {
+        let ExprNode::Send { recv: Some(owner), method, args, block: None, .. } = &*read.node else { return false };
+        let owners = match &*owner.node {
+            ExprNode::SelfRef => instance_self.map(|m| vec![m]),
+            _ => self.owner_models(owner, method),
+        };
+        args.is_empty() && owners.is_some_and(|owners| owners.iter().all(|m| self.has_many_through.contains(&((*m).clone(), method.clone()))))
+    }
+
     fn owner_models<'t>(&self, owner: &'t Expr, assoc: &Symbol) -> Option<Vec<&'t ClassId>> {
         use crate::ty::Ty;
         let arms: Vec<&Ty> = match owner.ty.as_ref()? {
@@ -2045,6 +2057,7 @@ impl AssocRegistry {
             has_many_inverse,
             has_many_held,
             through_built,
+            has_many_through,
             through_built_scope,
             assoc_builds,
             model_parents: _,
@@ -2066,6 +2079,7 @@ impl AssocRegistry {
         has_many_owner_key.remove(&key);
         has_many_held.remove(&key);
         through_built.remove(&key);
+        has_many_through.remove(&key);
         through_built_scope.remove(&key);
         assoc_extension.remove(&key);
         has_many_inverse.remove(&key);
@@ -2740,6 +2754,7 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                 // (`Model::through_source`), supplies the source fk when
                 // it is a `belongs_to`.
                 Association::HasMany { name, target, through: Some(thr_name), scope, .. } => {
+                    reg.has_many_through.insert((m.name.clone(), name.clone()));
                     if m.methods().any(|d| d.name.as_str() == format!("__build_{name}")) {
                         reg.through_built.insert((m.name.clone(), name.clone()));
                         if let Some(entries) = scope.as_ref().and_then(crate::ingest::has_many_hold::create_scope_entries) {
@@ -5547,6 +5562,8 @@ pub(crate) struct Locals {
     /// q.not_deleted` resolves `not_deleted` against `q`'s Story
     /// relation.
     rel: HashMap<Symbol, ClassId>,
+    /// Variable OR IVAR last assigned a has_many :through read, whose reader answers a relation.
+    through: HashSet<Symbol>,
     /// Variable OR IVAR -> the association read it was assigned from,
     /// as the `(target, fk, owner-id)` triple the seed arm below wants.
     ///
@@ -5760,6 +5777,11 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
                 _ => None,
             } {
                 forget_owner(locals, &key);
+                if ctx.assocs.reads_through(&self_qualified_assoc_read(value.clone(), ctx), ctx.instance_self.as_ref()) {
+                    locals.through.insert(key.clone());
+                } else {
+                    locals.through.remove(&key);
+                }
                 match seedable_assoc_read(ctx, &value, expr.span) {
                     Some(model) => {
                         locals.assoc.insert(key, (model, value.clone()));
@@ -5786,6 +5808,7 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             for key in names {
                 locals.rel.remove(&key);
                 locals.assoc.remove(&key);
+                locals.through.remove(&key);
                 forget_owner(locals, &key);
             }
             None
@@ -5878,7 +5901,9 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
         _ => None,
     };
     let name = key(&read);
-    if name.as_ref().is_some_and(|k| locals.rel.contains_key(k)) {
+    if name.as_ref().is_some_and(|k| locals.rel.contains_key(k) || locals.through.contains(k))
+        || ctx.assocs.reads_through(&read, ctx.instance_self.as_ref())
+    {
         return;
     }
     let aliased = name.as_ref().is_some_and(|k| locals.assoc.contains_key(k));

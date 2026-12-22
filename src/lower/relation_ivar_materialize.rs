@@ -42,6 +42,7 @@
 
 use crate::det::HashMap;
 
+use crate::analyze::relation_params::RelationParams;
 use crate::app::App;
 use crate::dialect::ControllerBodyItem;
 use crate::expr::{Expr, ExprNode, LValue, Literal};
@@ -49,6 +50,7 @@ use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
 
 pub fn apply_relation_ivar_materialize(app: &mut App) {
+    let params = app.relation_params.clone();
     for controller in &mut app.controllers {
         let mut ivars: HashMap<Symbol, Ty> = HashMap::default();
         for item in &controller.body {
@@ -71,7 +73,7 @@ pub fn apply_relation_ivar_materialize(app: &mut App) {
         }
         for item in &mut controller.body {
             if let ControllerBodyItem::Action { action, .. } = item {
-                rewrite(&mut action.body, &mixed, &nilable);
+                rewrite(&mut action.body, &mixed, &nilable, &params);
             }
         }
     }
@@ -117,28 +119,28 @@ fn later_chains_ivar(expr: &Expr, name: &Symbol) -> bool {
     found
 }
 
-fn assigns_relation(expr: &Expr, name: &Symbol, found: &mut bool) {
-    if let ExprNode::Assign { target: LValue::Ivar { name: n }, value } = &*expr.node {
-        *found |= n == name && matches!(value.ty, Some(Ty::Relation { .. }));
-    }
-    expr.node.for_each_child(&mut |c| assigns_relation(c, name, found));
-}
-
-/// The model of `@name` where `expr` hands it to a method that queries that parameter (`ids(@deals)`).
-fn queried_as_argument(expr: &Expr, name: &Symbol) -> Option<ClassId> {
-    if let ExprNode::Ivar { name: n } = &*expr.node
+/// The model of a relation `expr` assigns to `@name`.
+fn assigned_relation(expr: &Expr, name: &Symbol) -> Option<ClassId> {
+    if let ExprNode::Assign { target: LValue::Ivar { name: n }, value } = &*expr.node
         && n == name
-        && expr.decisions & crate::expr::RELATION_ARGUMENT != 0
-        && let Some(Ty::Relation { of }) = &expr.ty
+        && let Some(Ty::Relation { of }) = &value.ty
     {
         return Some(of.clone());
     }
     let mut found = None;
-    expr.node.for_each_child(&mut |c| {
-        if found.is_none() {
-            found = queried_as_argument(c, name);
-        }
-    });
+    expr.node.for_each_child(&mut |c| found = found.take().or_else(|| assigned_relation(c, name)));
+    found
+}
+
+/// Whether `expr` hands `@name` to a method that queries that parameter (`ids(@deals)`).
+fn queried_as_argument(expr: &Expr, name: &Symbol, params: &RelationParams) -> bool {
+    if let ExprNode::Send { method, args, .. } = &*expr.node
+        && args.iter().enumerate().any(|(i, a)| matches!(&*a.node, ExprNode::Ivar { name: n } if n == name) && params.chains(method, i))
+    {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| found = found || queried_as_argument(c, name, params));
     found
 }
 
@@ -162,20 +164,15 @@ fn load_ivar(name: &Symbol, of: ClassId, nilable: bool, span: crate::span::Span)
     Expr::new(span, ExprNode::If { cond, then_branch: nil, else_branch: load })
 }
 
-fn rewrite(expr: &mut Expr, mixed: &[Symbol], nilable: &[Symbol]) {
+fn rewrite(expr: &mut Expr, mixed: &[Symbol], nilable: &[Symbol], params: &RelationParams) {
     if let ExprNode::Seq { exprs } = &mut *expr.node {
         // Loaded after its last use as a query argument instead of at the assignment. Not after the body's last
         // statement, whose value a helper answers.
         let mut loads: Vec<(usize, Expr)> = Vec::new();
         for name in mixed {
-            let last = exprs.iter().enumerate().rev().find_map(|(j, e)| queried_as_argument(e, name).map(|of| (j, of)));
-            let Some((j, of)) = last else { continue };
-            let assigned = |e: &Expr| {
-                let mut found = false;
-                assigns_relation(e, name, &mut found);
-                found
-            };
-            if j + 1 < exprs.len() && exprs[..j].iter().any(assigned) && !exprs[j..].iter().any(assigned) {
+            let Some(j) = exprs.iter().rposition(|e| queried_as_argument(e, name, params)) else { continue };
+            let Some(of) = exprs[..j].iter().find_map(|e| assigned_relation(e, name)) else { continue };
+            if j + 1 < exprs.len() && !exprs[j..].iter().any(|e| assigned_relation(e, name).is_some()) {
                 loads.push((j + 1, load_ivar(name, of, nilable.contains(name), exprs[j].span)));
             }
         }
@@ -186,16 +183,16 @@ fn rewrite(expr: &mut Expr, mixed: &[Symbol], nilable: &[Symbol]) {
             // Relation assignment into an Array.
             let skip: Vec<Symbol> = mixed
                 .iter()
-                .filter(|name| exprs[i + 1..].iter().any(|later| later_chains_ivar(later, name) || queried_as_argument(later, name).is_some()))
+                .filter(|name| exprs[i + 1..].iter().any(|later| later_chains_ivar(later, name) || queried_as_argument(later, name, params)))
                 .cloned()
                 .collect();
             if skip.is_empty() {
-                rewrite(&mut exprs[i], mixed, nilable);
+                rewrite(&mut exprs[i], mixed, nilable, params);
             } else {
                 let allowed: Vec<Symbol> =
                     mixed.iter().filter(|name| !skip.contains(name)).cloned().collect();
                 if !allowed.is_empty() {
-                    rewrite(&mut exprs[i], &allowed, nilable);
+                    rewrite(&mut exprs[i], &allowed, nilable, params);
                 }
             }
         }
@@ -205,7 +202,7 @@ fn rewrite(expr: &mut Expr, mixed: &[Symbol], nilable: &[Symbol]) {
         }
         return;
     }
-    expr.node.for_each_child_mut(&mut |child| rewrite(child, mixed, nilable));
+    expr.node.for_each_child_mut(&mut |child| rewrite(child, mixed, nilable, params));
     let span = expr.span;
     if let ExprNode::Assign { target: LValue::Ivar { name }, value } = &mut *expr.node {
         if !mixed.contains(name) {

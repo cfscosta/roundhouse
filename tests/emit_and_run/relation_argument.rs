@@ -193,3 +193,24 @@ fn an_association_scope_handed_to_a_helper_runs() {
     assert!(errors.is_empty(), "{errors:#?}");
     overlay().run_test("test/controllers/articles_controller_test.rb").assert_passes();
 }
+
+/// A has_many :through read is a relation already, inline or from a variable, on Spinel as on Ruby.
+#[test]
+fn a_through_association_is_handed_over_as_it_is() {
+    let overlay = || {
+        emit_and_run::empty_app()
+            .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
+            .write("app/models/firm.rb", "class Firm < ApplicationRecord\n  has_many :shops\n  has_many :deals, through: :shops\n\n  def ranked(rank)\n    found = deals\n    [DealFilter.ranked(deals, rank).order(:id).map(&:code), DealFilter.outer(found, rank).count, DealFilter.outer(Deal.all, rank).count]\n  end\nend\n")
+            .write("app/models/shop.rb", "class Shop < ApplicationRecord\n  belongs_to :firm\n  has_many :deals\nend\n")
+            .write("app/models/deal.rb", "class Deal < ApplicationRecord\n  belongs_to :shop\nend\n")
+            .write("app/models/deal_filter.rb", "class DealFilter\n  def self.outer(scope, rank)\n    return scope if rank.nil?\n\n    ranked(scope, rank)\n  end\n\n  def self.ranked(scope, rank)\n    scope.where(rank: rank)\n  end\nend\n")
+            .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"firms\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"shops\", force: :cascade do |t|\n    t.integer \"firm_id\"\n  end\n  create_table \"deals\", force: :cascade do |t|\n    t.integer \"shop_id\"\n    t.integer \"rank\"\n    t.string \"code\"\n  end\nend\n")
+    };
+    let (_, errors) = overlay().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let run = overlay().run_ruby(
+        "firm = Firm.create!(name: \"a\")\nshop = Shop.create!(firm: firm)\nother = Shop.create!(firm: Firm.create!(name: \"b\"))\n[[shop, 1, \"x\"], [shop, 2, \"y\"], [shop, 1, \"z\"], [other, 1, \"w\"]].each { |s, r, c| Deal.create!(shop: s, rank: r, code: c) }\ngot = Firm.find(firm.id).ranked(1)\nraise got.inspect unless got == [[\"x\", \"z\"], 2, 3]\nputs \"through passed\"\n",
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("through passed"), "{}", run.stdout);
+}
