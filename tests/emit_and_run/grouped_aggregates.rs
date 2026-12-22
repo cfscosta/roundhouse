@@ -1,5 +1,6 @@
 //! Rails' grouped calculations answer a Hash: `group(:x).sum(:n)`, `.count(:col)` and `.size`, where one scalar
-//! for the whole relation is what the ungrouped call answers.
+//! for the whole relation is what the ungrouped call answers. A group the call chain does not show is answered by
+//! CRuby's overlay, and raises on Spinel, whose `sum` keeps one return type.
 
 use super::emit_and_run;
 
@@ -61,10 +62,11 @@ class TallyTest < ActiveSupport::TestCase
     assert_equal ["ann/First one/#{one.id * 2}", "ann/Second one/#{two.id}", "bob/First one/#{one.id}"], Tally.by_pair
   end
 
-  # The lowering reads the group off the call chain, so a grouped relation held elsewhere raises rather than
-  # answering one sum for every group.
-  test "a sum over a grouped relation the chain does not show raises" do
-    assert_raises(NotImplementedError) { Tally.held(Comment.all).sum(:id) }
+  test "a grouped relation the chain does not show still answers a Hash" do
+    Comment.delete_all
+    one = Article.create!(title: "First one", body: "long enough body")
+    a = one.comments.create!(commenter: "ann", body: "x")
+    assert_equal({ "ann" => a.id }, Tally.held(Comment.all).sum(:id))
   end
 end
 "##;
@@ -100,7 +102,12 @@ raise Tally.over_one.inspect unless Tally.over_one == { "ann" => article.id * 2 
 raise Tally.articles_by_commenter.inspect unless Tally.articles_by_commenter["ann"] == 1
 raise Tally.halves.inspect unless Tally.halves["ann"] == 2.0
 raise Tally.ranked.inspect unless Tally.ranked == ["ann"]
-puts "grouped passed"
+begin
+  Tally.held(Comment.all).sum(:id)
+  raise "one sum for every group"
+rescue NotImplementedError
+  puts "grouped passed"
+end
 "##,
     );
     run.assert_passes();
