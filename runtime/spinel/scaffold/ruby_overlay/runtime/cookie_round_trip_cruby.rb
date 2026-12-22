@@ -275,7 +275,9 @@ module Turbo
         attr_str << " request-id=\"#{ActionView::ViewHelpers.html_escape(rid.to_s)}\"" if rid && !rid.to_s.empty?
         attrs.each do |k, v|
           next if v.nil?
-          attr_str << " #{k.to_s.tr('_', '-')}=\"#{ActionView::ViewHelpers.html_escape(v.to_s)}\""
+          attr_name = k.to_s.tr("_", "-")
+          next if attr_name.downcase == "action"
+          attr_str << ActionView::ViewHelpers.tag_attr(attr_name, v)
         end
         Broadcasts.record(
           action: :refresh,
