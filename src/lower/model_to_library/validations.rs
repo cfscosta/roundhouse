@@ -2132,13 +2132,14 @@ fn inline_inclusion_check(
 }
 
 /// What an enum column stores for each label in `values`. The reader Rails validates through answers a String label or
-/// nil, so any other element (a Symbol, a name the enum lacks) matches no record and is left out. A list naming no
-/// label at all is kept as written.
+/// nil, so any other element (a Symbol, a name the enum lacks) matches no record and is left out. So is a label whose
+/// stored value an unlisted label shares, which `enum_alias_gaps_for_target` reports. A list left empty is kept as
+/// written, and its labels match no stored value.
 fn stored_for_labels(values: &[Literal], mapping: &[(String, Literal)]) -> Vec<Literal> {
     let stored: Vec<Literal> = values
         .iter()
         .filter_map(|value| match value {
-            Literal::Str { value } => mapping.iter().find(|(label, _)| label == value).map(|(_, stored)| stored.clone()),
+            Literal::Str { value } if !crate::lower::validations::shares_value_with_unlisted(value, values, mapping) => mapping.iter().find(|(label, _)| label == value).map(|(_, stored)| stored.clone()),
             Literal::Nil => Some(Literal::Nil),
             _ => None,
         })

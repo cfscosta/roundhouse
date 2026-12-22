@@ -3270,6 +3270,9 @@ pub(super) struct ClassConsts {
     /// Where the body reads one of its own enums through its own name
     /// (`Product.statuses` in `class Product`), by the call's offsets.
     own_enum_reads: crate::det::HashSet<(usize, usize)>,
+    /// Where it reads `statuses` or `self.statuses` and a class method of
+    /// that name is defined over the enum's.
+    redefined_reads: crate::det::HashSet<(usize, usize)>,
     enum_key_lists: crate::det::HashMap<(usize, usize), Vec<Literal>>,
     enum_key_constants: crate::det::HashSet<String>,
 }
@@ -3533,8 +3536,9 @@ impl ClassConsts {
             // as Strings.
             if call.arguments().is_none()
                 && call.block().is_none()
-                && (call.receiver().is_none_or(|r| r.as_self_node().is_some())
-                    || self.own_enum_reads.contains(&(node.location().start_offset(), node.location().end_offset())))
+                && (self.own_enum_reads.contains(&(node.location().start_offset(), node.location().end_offset()))
+                    || call.receiver().is_none_or(|r| r.as_self_node().is_some())
+                        && !self.redefined_reads.contains(&(node.location().start_offset(), node.location().end_offset())))
             {
                 let labels = self.enum_labels.get(constant_id_str(&call.name()))?;
                 return Some(labels.iter().map(|l| Literal::Str { value: l.clone() }).collect());
@@ -3787,6 +3791,7 @@ impl ClassConsts {
             owners: &'a [String],
             lists: &'a mut crate::det::HashMap<(usize, usize), Vec<Literal>>,
             own: &'a mut crate::det::HashSet<(usize, usize)>,
+            redefined: &'a mut crate::det::HashSet<(usize, usize)>,
         }
         impl<'pr> ruby_prism::Visit<'pr> for Lists<'_> {
             fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
@@ -3796,10 +3801,13 @@ impl ClassConsts {
                 if self.constants.reads_own_enum(node, self.owners) {
                     self.own.insert((node.location().start_offset(), node.location().end_offset()));
                 }
+                if self.constants.redefines_own_read(node, self.owners) {
+                    self.redefined.insert((node.location().start_offset(), node.location().end_offset()));
+                }
                 ruby_prism::visit_call_node(self, node);
             }
         }
-        let mut lists = Lists { constants, owners, lists: &mut self.enum_key_lists, own: &mut self.own_enum_reads };
+        let mut lists = Lists { constants, owners, lists: &mut self.enum_key_lists, own: &mut self.own_enum_reads, redefined: &mut self.redefined_reads };
         for stmt in stmts {
             ruby_prism::Visit::visit(&mut lists, stmt);
         }

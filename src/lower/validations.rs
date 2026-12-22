@@ -342,6 +342,58 @@ pub fn presence_gaps_for_target(
     out
 }
 
+/// Whether `label` stores what a label missing from `listed` stores too
+/// (`{ early: 1, late: 1 }` and `["late"]`).
+pub(crate) fn shares_value_with_unlisted(label: &str, listed: &[Literal], mapping: &[(String, Literal)]) -> bool {
+    let Some((_, stored)) = mapping.iter().find(|(l, _)| l == label) else { return false };
+    mapping.iter().any(|(other, value)| {
+        value == stored && !listed.iter().any(|v| matches!(v, Literal::Str { value } if value == other))
+    })
+}
+
+/// `inclusion:` / `exclusion:` over some, not all, of an enum's labels that
+/// store one value. Rails validates the label assigned, and the slot holds
+/// only the value, so the check cannot tell them apart. Not where the model
+/// writes its own reader, which the check then reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn enum_alias_gaps_for_target(
+    app: &crate::App,
+    target: crate::build_target::BuildTarget,
+) -> Vec<crate::diagnostic::Diagnostic> {
+    let mut out = Vec::new();
+    for model in &app.models {
+        for item in &model.body {
+            let crate::dialect::ModelBodyItem::Validation { validation, .. } = item else { continue };
+            let Some(mapping) = model.enums.get(&validation.attribute) else { continue };
+            // The enum's own `validate: true` lists stored values.
+            if item.span().is_synthetic() && model.enum_validated.contains(&validation.attribute)
+                || model.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name == validation.attribute)
+            {
+                continue;
+            }
+            for rule in &validation.rules {
+                let (kind, values) = match rule {
+                    ValidationRule::Inclusion { values, range: None } => ("inclusion", values),
+                    ValidationRule::Exclusion { values, range: None } => ("exclusion", values),
+                    _ => continue,
+                };
+                if !values.iter().any(|v| matches!(v, Literal::Str { value } if shares_value_with_unlisted(value, values, mapping))) {
+                    continue;
+                }
+                let mut d = crate::diagnostic::Diagnostic::unsupported(
+                    item.span(),
+                    Some(Symbol::from(target.as_str())),
+                    format!("validates :{}, {kind}:", validation.attribute.as_str()),
+                    "a listed enum label stores the same value as one the list leaves out, and the record holds only that value, so the check cannot tell them apart; the listed one is treated as not in the list",
+                );
+                d.severity = crate::diagnostic::Severity::Warning;
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
 /// `validates :attr, acceptance:` on an `attribute :attr, :boolean` is
 /// lowered only on the targets whose writer keeps Rails' nil (the ruby
 /// family, `BuildTarget::has_runtime_relation`). A strict target's field

@@ -4536,6 +4536,10 @@ fn target_files_inner(
     for d in crate::lower::validations::presence_gaps_for_target(app, target) {
         emit::diagnostics::push(d);
     }
+    // `inclusion:`/`exclusion:` over one of two enum labels that store the same value.
+    for d in crate::lower::validations::enum_alias_gaps_for_target(app, target) {
+        emit::diagnostics::push(d);
+    }
     for d in crate::lower::relation_residue::default_scope_gaps_for_target(app, target) {
         emit::diagnostics::push(d);
     }

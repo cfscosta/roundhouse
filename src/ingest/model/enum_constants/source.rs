@@ -255,7 +255,7 @@ impl EnumConstants {
                         || !matches!(self.parents.as_slice(), [.., Node::ClassNode { .. }, Node::StatementsNode { .. }]))
                 {
                     constants
-                        .uncertain_singleton_methods
+                        .uncertain_enum_methods
                         .insert(crate::naming::pluralize_snake(&declaration.column));
                 }
             }
@@ -762,7 +762,7 @@ impl EnumConstants {
                 continue;
             };
             if !certain {
-                self.uncertain_singleton_methods.insert(crate::naming::pluralize_snake(&declaration.column));
+                self.uncertain_enum_methods.insert(crate::naming::pluralize_snake(&declaration.column));
                 continue;
             }
             // The forms the owner's own ingest folds, then the derived ones.

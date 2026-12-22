@@ -186,9 +186,11 @@ pub(in crate::ingest) struct EnumConstants {
     /// self; def m` in an owner's body.
     singleton_methods: crate::det::HashSet<(String, String)>,
     /// Singleton method names whose owner is not certain: `def Const.m`,
-    /// and an enum's class method declared in a body whose owner is not
-    /// certain.
+    /// `define_singleton_method(:m)`.
     uncertain_singleton_methods: crate::det::HashSet<String>,
+    /// The same for an enum's class method, declared in a body whose owner
+    /// is not certain (a concern's `included do`).
+    uncertain_enum_methods: crate::det::HashSet<String>,
     /// Owners (last segment) whose singleton class something opens:
     /// `singleton_class`, `define_singleton_method`, a non-`def` statement
     /// inside `class << self`.

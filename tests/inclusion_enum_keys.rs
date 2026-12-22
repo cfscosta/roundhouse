@@ -142,6 +142,7 @@ fn gaps_beside(column: &str, model: &str, initializer: &str) -> Vec<String> {
     out.extend(
         roundhouse::lower::validations::presence_gaps_for_target(&app, roundhouse::project::BuildTarget::Ruby)
             .into_iter()
+            .chain(roundhouse::lower::validations::enum_alias_gaps_for_target(&app, roundhouse::project::BuildTarget::Ruby))
             .map(|d| d.message),
     );
     out
@@ -174,6 +175,60 @@ fn a_redefined_enum_method_stays_a_gap() {
         "class Login < ApplicationRecord\n  enum :status, { draft: 1, live: 2 }\n  def self.statuses = { \"draft\" => 1 }\n  validates :status, inclusion: { in: Login.statuses.keys }\nend\n",
     );
     assert!(reported.iter().any(|m| m.contains("inclusion: in")), "{reported:?}");
+}
+
+/// So does it for the bare and `self.` reads, which name the same method.
+#[test]
+fn a_redefined_enum_method_read_bare_stays_a_gap() {
+    for redefinition in [
+        "def self.statuses = { \"draft\" => 1 }",
+        "class << self\n    def statuses = { \"draft\" => 1 }\n  end",
+        "define_singleton_method(:statuses) { { \"draft\" => 1 } }",
+    ] {
+        for read in ["statuses", "self.statuses"] {
+            let reported = gaps(
+                "t.integer \"status\"",
+                &format!("class Login < ApplicationRecord\n  enum :status, {{ draft: 1, live: 2 }}\n  {redefinition}\n  validates :status, inclusion: {{ in: {read}.keys }}\nend\n"),
+            );
+            assert!(reported.iter().any(|m| m.contains("inclusion: in")), "{redefinition} / {read}: {reported:?}");
+        }
+    }
+}
+
+/// Other class-level code, or a concern's enum of the same name, is no
+/// redefinition of the model's own.
+#[test]
+fn a_bare_read_beside_other_class_code_still_folds() {
+    let model = "class Login < ApplicationRecord\n  enum :status, { draft: 1, live: 2 }\n  class << self\n    attr_accessor :label\n    def other = 1\n  end\n  validates :status, inclusion: { in: statuses.keys }\nend\n";
+    let concern = "module Staged\n  extend ActiveSupport::Concern\n  included do\n    enum :status, { a: 1 }\n  end\nend\n";
+    let reported = gaps_beside("t.integer \"status\"", model, concern);
+    assert!(reported.is_empty(), "{reported:?}");
+}
+
+/// Two labels over one stored value: the slot no longer says which was
+/// assigned, so a list with only one of them is reported, and that label
+/// is not checked as the value they share.
+#[test]
+fn a_list_that_splits_labels_sharing_a_value_is_reported() {
+    let model = |rule: &str| format!("class Login < ApplicationRecord\n  enum :status, {{ early: 1, late: 1, other: 3 }}\n  validates :status, {rule}\nend\n");
+    for rule in ["inclusion: { in: %w[late other] }", "exclusion: { in: %w[late] }"] {
+        let reported = gaps("t.integer \"status\"", &model(rule));
+        assert!(reported.iter().any(|m| m.contains("same value")), "{rule}: {reported:?}");
+    }
+    for rule in ["inclusion: { in: statuses.keys }", "inclusion: { in: %w[early late] }", "exclusion: { in: %w[other] }"] {
+        let reported = gaps("t.integer \"status\"", &model(rule));
+        assert!(reported.is_empty(), "{rule}: {reported:?}");
+    }
+    // Rails validates through a reader the model writes, and so does the check.
+    let reader = model("inclusion: { in: %w[late] }").replace("\nend\n", "\n  def status = super\nend\n");
+    assert!(gaps("t.integer \"status\"", &reader).is_empty());
+}
+
+#[test]
+fn a_label_sharing_its_value_with_an_unlisted_one_does_not_let_that_one_pass() {
+    app("class Login < ApplicationRecord\n  enum :status, { early: 1, late: 1, other: 3 }\n  validates :status, inclusion: { in: %w[late other] }\nend\n")
+        .run_ruby("raise \"early passed\" if Login.new(status: \"early\").valid?\nraise \"other refused\" unless Login.new(status: \"other\").valid?\nputs \"PASS\"\n")
+        .assert_passes();
 }
 
 /// A singleton opened on some object the pass can't name (as gems do) says
