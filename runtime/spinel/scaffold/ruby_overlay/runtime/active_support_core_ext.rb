@@ -106,6 +106,18 @@ end
 # carries safety across the value boundaries it can't — a `raw()`
 # label threaded through an app helper's parameter into `link_to`, or
 # a model method that ends in `.html_safe` (lobsters' Hat#to_html_label).
+class Object
+  def html_safe?
+    false
+  end unless method_defined?(:html_safe?)
+end
+
+class Numeric
+  def html_safe?
+    true
+  end
+end
+
 class SafeString < String
   def initialize(value)
     super(value)
@@ -137,13 +149,102 @@ class SafeString < String
 
   # Rails' `SafeBuffer#safe_concat`: appended as it is, the buffer still safe.
   def safe_concat(value)
-    concat(value.to_s)
+    String.instance_method(:concat).bind_call(self, value.to_s)
+  end
+
+  # Rails' `SafeBuffer#<<` / `concat` / `replace` / `insert` / `prepend` / `[]=`:
+  # escape untrusted writes while the buffer is safe, matching `safe_string_spinel.rb`.
+  def <<(other)
+    return super unless html_safe?
+    super(ActionView::ViewHelpers.html_escape(other))
+  end
+
+  def concat(*others)
+    return super unless html_safe?
+    super(*others.map { |o| ActionView::ViewHelpers.html_escape(o) })
+  end
+
+  def replace(other)
+    return super unless html_safe?
+    super(ActionView::ViewHelpers.html_escape(other))
+  end
+
+  def insert(index, other)
+    return super unless html_safe?
+    super(index, ActionView::ViewHelpers.html_escape(other))
+  end
+
+  def prepend(*others)
+    return super unless html_safe?
+    super(*others.map { |o| ActionView::ViewHelpers.html_escape(o) })
+  end
+
+  def []=(*args)
+    return super unless html_safe?
+    val = args.pop
+    super(*args, ActionView::ViewHelpers.html_escape(val))
+  end
+
+  # Rails' SafeBuffer marks itself unsafe on in-place mutations (`UNSAFE_STRING_METHODS`
+  # and `bytesplice`) so untrusted replacements cannot bypass escaping.
+  UNSAFE_STRING_METHODS = %w[
+    capitalize chomp chop delete delete_prefix delete_suffix
+    downcase lstrip next reverse rstrip scrub squeeze strip
+    succ swapcase tr tr_s unicode_normalize upcase
+  ].freeze
+
+  UNSAFE_STRING_METHODS.each do |unsafe_method|
+    next unless String.method_defined?(:"#{unsafe_method}!")
+    define_method(:"#{unsafe_method}!") do |*args|
+      @html_safe = false
+      super(*args)
+    end
+  end
+
+  def bytesplice(*args)
+    @html_safe = false
+    super
+  end
+
+  # Rails' SafeBuffer marks itself unsafe on in-place pattern replacements
+  # while forwarding `$~` to replacement blocks so `$1` and `Regexp.last_match`
+  # match inherited String#sub! / #gsub!.
+  def sub!(*args, &block)
+    @html_safe = false
+    if block
+      super(*args) do |*params|
+        set_block_back_references(block, $~)
+        block.call(*params)
+      end
+    else
+      super
+    end
+  end
+
+  def gsub!(*args, &block)
+    @html_safe = false
+    if block
+      super(*args) do |*params|
+        set_block_back_references(block, $~)
+        block.call(*params)
+      end
+    else
+      super
+    end
   end
 
   # Rails' `SafeBuffer#+`: still safe, the other side escaped unless it is safe too (a builder's `label + text_field`).
   def +(other)
     return String.new(self) + other.to_s unless html_safe?
     SafeString.new(String.new(self) + ActionView::ViewHelpers.html_escape(other))
+  end
+
+  private
+
+  def set_block_back_references(block, match_data)
+    block.binding.eval("proc { |m| $~ = m }").call(match_data)
+  rescue ArgumentError
+    # C-level Proc has no Ruby binding.
   end
 end
 
