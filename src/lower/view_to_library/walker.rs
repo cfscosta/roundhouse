@@ -238,6 +238,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
+                        ctx.app_has_custom_any,
                     ),
                 },
             )]
@@ -259,6 +260,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 &ctx.nullable_locals,
                 &ctx.reference_reads,
                 &ctx.nilable_scalar_reads,
+                ctx.app_has_custom_any,
             );
             vec![
                 Expr::new(
@@ -353,6 +355,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
+                        ctx.app_has_custom_any,
                     ),
                 },
             )]
@@ -373,6 +376,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
+                        ctx.app_has_custom_any,
                     ),
                 },
             )]
@@ -403,7 +407,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             vec![Expr::new(
                 Span::synthetic(),
                 ExprNode::If {
-                    cond: rewrite_predicates(cond, &ctx.nullable_locals, &ctx.reference_reads, &ctx.nilable_scalar_reads),
+                    cond: rewrite_predicates(cond, &ctx.nullable_locals, &ctx.reference_reads, &ctx.nilable_scalar_reads, ctx.app_has_custom_any),
                     then_branch: then_body,
                     else_branch: else_body,
                 },
@@ -614,6 +618,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
+                        ctx.app_has_custom_any,
                     ),
                     body: inner_body,
                     until_form: *until_form,
@@ -1008,6 +1013,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
+                        ctx.app_has_custom_any,
                     ),
                     then_branch,
                     else_branch,
@@ -2131,6 +2137,15 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         ("simple_format", 2 | 3) if matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) => {
             Some(e.clone())
         }
+        // `ActionView::ViewHelpers.raw(x)` is how expression-position tag
+        // builders, `capture`, `yield`, and inline markup helpers mark their
+        // output html-safe; preserve it without double-escaping when nested
+        // inside another tag builder or helper label.
+        ("raw", 1) if matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) => {
+            let mut raw = e.clone();
+            raw.ty = Some(crate::ty::Ty::Str);
+            Some(raw)
+        }
         ("html_safe", 0) => Some((*r).clone()),
         ("+", 1) => {
             let left = safe_buffer_value(r, ctx)?;
@@ -2579,6 +2594,7 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                 &ctx.nullable_locals,
                 &ctx.reference_reads,
                 &ctx.nilable_scalar_reads,
+                ctx.app_has_custom_any,
             ),
             then_branch: rewrite_helpers_in_expr(then_branch, ctx),
             else_branch: rewrite_helpers_in_expr(else_branch, ctx),
@@ -3234,6 +3250,7 @@ mod tests {
             hidden_autocomplete: false,
             nested_attributes: Default::default(),
             form_with_entry: false,
+            app_has_custom_any: false,
             model_param_keys: Default::default(),
             stylesheets: Vec::new(),
             lexxy: false,
