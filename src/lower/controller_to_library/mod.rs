@@ -443,7 +443,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             if let Some(sig) = &m.signature {
                 match m.receiver {
                     MethodReceiver::Instance => {
-                        info.instance_methods.insert(m.name.clone(), sig.clone());
+                        info.instance_methods.insert(m.name.clone(), analyzed_record_return(controller, &m.name, sig));
                         info.instance_method_kinds.insert(m.name.clone(), m.kind);
                     }
                     MethodReceiver::Class => {
@@ -457,6 +457,11 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
         // surface in every action body, and the typer needs signatures
         // to dispatch through SelfRef.
         insert_baseline_controller_methods(&mut info);
+        // Not each controller alone: an action calls the helpers its parent controller defines (`current_company`), whose
+        // answers the retyping would otherwise lose.
+        if let Some(parent) = controller.parent.as_ref().filter(|p| controllers.iter().any(|c| &c.name == *p)) {
+            info.parent = Some(parent.clone());
+        }
         // Tag baseline entries that lacked an explicit kind as Method
         // (render/redirect_to/head/params are all real method calls).
         for name in info.instance_methods.keys().cloned().collect::<Vec<_>>() {
@@ -3914,6 +3919,52 @@ fn rails_env_guard(cond: &Expr) -> Option<Expr> {
 
 /// `framework`, plus each ivar the analyzer typed where `body` reads it (the union of its reads, unresolved ones left
 /// out); the framework's own entries stand.
+/// A private helper's declared answer is gradual (`Untyped`); the analyzer typed its body. Where that is a record or
+/// nil (`@current_company ||= …`), the retyping takes it, so a call's association reads resolve to their owner.
+// Not the emitted signature: a strict target's helper keeps the gradual answer it is declared with.
+fn analyzed_record_return(controller: &Controller, name: &Symbol, sig: &Ty) -> Ty {
+    let Ty::Fn(f) = sig else { return sig.clone() };
+    if !matches!(*f.ret, Ty::Untyped) {
+        return sig.clone();
+    }
+    let Some(action) = controller.actions().find(|a| &a.name == name) else { return sig.clone() };
+    // Not with an early `return`: the body's type is only its last value's, which leaves the returned ones out.
+    if has_return(&action.body) {
+        return sig.clone();
+    }
+    let Some(body_ty) = action.body.ty.clone() else { return sig.clone() };
+    let record = |t: &Ty| matches!(t, Ty::Class { .. });
+    let ok = match &body_ty {
+        Ty::Class { .. } => true,
+        Ty::Union { variants } => variants.iter().any(record) && variants.iter().all(|v| record(v) || matches!(v, Ty::Nil)),
+        _ => false,
+    };
+    if !ok {
+        return sig.clone();
+    }
+    let mut f = f.clone();
+    f.ret = std::sync::Arc::new(body_ty);
+    Ty::Fn(f)
+}
+
+fn has_return(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Return { .. } => return true,
+        ExprNode::Lambda { .. } => return false,
+        // Not skipped with the other lambdas: a `return` in a call's own block leaves the method.
+        ExprNode::Send { block: Some(b), method, .. } if !matches!(method.as_str(), "lambda" | "define_method") => {
+            if matches!(&*b.node, ExprNode::Lambda { body, .. } if has_return(body)) {
+                return true;
+            }
+        }
+        ExprNode::Apply { block: Some(b), .. } | ExprNode::Super { block: Some(b), .. } if matches!(&*b.node, ExprNode::Lambda { body, .. } if has_return(body)) => return true,
+        _ => {}
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || has_return(c));
+    found
+}
+
 fn with_analyzed_ivar_reads(
     framework: &crate::det::HashMap<Symbol, Ty>,
     body: &Expr,

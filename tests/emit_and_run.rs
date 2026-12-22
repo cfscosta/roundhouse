@@ -367,6 +367,8 @@ mod gem_method_require_contract;
 mod gem_method_require;
 #[path = "support/block_arg_conditional.rs"]
 mod block_arg_conditional_contract;
+#[path = "emit_and_run/unnamed_block_rest.rs"]
+mod unnamed_block_rest;
 #[path = "emit_and_run/block_arg_conditional.rs"]
 mod block_arg_conditional;
 #[path = "emit_and_run/pay_exceptions.rs"]
@@ -525,6 +527,8 @@ mod eager_load_filter_contract;
 mod data_paths;
 #[path = "emit_and_run/bare_permit.rs"]
 mod bare_permit;
+#[path = "emit_and_run/expect_a_value.rs"]
+mod expect_a_value;
 #[path = "emit_and_run/erb_template.rs"]
 mod erb_template;
 #[path = "support/representable_decorator.rs"]
@@ -834,6 +838,8 @@ mod uniqueness_default_scoped;
 mod uniqueness_association_attribute;
 #[path = "emit_and_run/default_scope_static.rs"]
 mod default_scope_static;
+#[path = "emit_and_run/default_scope_relation.rs"]
+mod default_scope_relation;
 #[path = "emit_and_run/default_scope_dynamic.rs"]
 mod default_scope_dynamic;
 #[path = "emit_and_run/acts_as_tenant.rs"]
@@ -21848,6 +21854,15 @@ mod hash_ivar_symbol_keys;
 #[path = "emit_and_run/date_time_package.rs"]
 mod date_time_package;
 
+#[path = "emit_and_run/zone_strptime.rs"]
+mod zone_strptime;
+
+#[path = "emit_and_run/numeric_rationalize.rs"]
+mod numeric_rationalize;
+
+#[path = "emit_and_run/array_rows_pluck.rs"]
+mod array_rows_pluck;
+
 #[path = "emit_and_run/date_error.rs"]
 mod date_error;
 
@@ -21986,6 +22001,8 @@ mod engine_boot_branches;
 mod resource_dynamic_path;
 #[path = "support/enumerable_mixin.rs"]
 mod enumerable_mixin_contract;
+#[path = "emit_and_run/core_collection_methods.rs"]
+mod core_collection_methods;
 #[path = "emit_and_run/enumerable_mixin.rs"]
 mod enumerable_mixin;
 #[path = "support/enum_where_runtime_cast.rs"]
@@ -23166,6 +23183,8 @@ mod has_many_writer;
 mod association_scopes;
 #[path = "emit_and_run/association_relation_calls.rs"]
 mod association_relation_calls;
+#[path = "emit_and_run/has_many_cardinality.rs"]
+mod has_many_cardinality;
 #[path = "emit_and_run/concern_association_includers.rs"]
 mod concern_association_includers;
 #[path = "emit_and_run/concern_super_includers.rs"]
@@ -23728,6 +23747,8 @@ mod relation_beside_a_join;
 mod relation_block_select_contract;
 #[path = "emit_and_run/relation_block_select.rs"]
 mod relation_block_select;
+#[path = "emit_and_run/relation_finds_in_a_block.rs"]
+mod relation_finds_in_a_block;
 #[path = "emit_and_run/params_permit_key_args.rs"]
 mod params_permit_key_args;
 #[path = "emit_and_run/params_permit_splat_keys.rs"]
