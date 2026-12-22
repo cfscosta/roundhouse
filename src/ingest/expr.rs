@@ -4026,7 +4026,7 @@ fn ingest_call_block(
                     if let Some(blk) = call.block() {
                         if let Some(b) = blk.as_block_node() {
                             let is_lambda = constant_id_str(&call.name()) == "lambda";
-                            let mut lambda = ingest_block_node_as_lambda(&b, file, true, is_lambda)?;
+                            let mut lambda = ingest_block_node_as_lambda(&b, file, true, false)?;
                             if is_lambda {
                                 lambda.set_hint(Some(crate::expr::IrHint::StrictLambdaBlock));
                             } else {
@@ -4046,7 +4046,7 @@ fn ingest_call_block(
                 refuse_block_capture(lam.parameters(), file)?;
                 let extra_params = block_extra_params(lam.parameters(), file)?;
                 let params = block_param_names(lam.parameters());
-                let mut rest_param = lambda_rest_param(lam.parameters());
+                let mut rest_param = block_rest_param(lam.parameters());
                 let body = unless_shadowed(lam.parameters(), || ingest_block_body(|| lam.parameters(), lam.body(), &mut rest_param, file))?;
                 let block_style = block_style_from_opening(lam.opening_loc().as_slice());
                 let mut lambda = Expr::new(
