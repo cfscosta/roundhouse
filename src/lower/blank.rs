@@ -19,6 +19,7 @@
 //!   A record      blank? → `r.nil?` on the Ruby family, or
 //!                 `ActiveSupport.blank?(r)` where the model, an ancestor of
 //!                 it or a module of the app answers `nil?` (a null object)
+//!                 and nothing of the app's answers the predicate itself
 //!   other Class / blank? → `false` (a non-nil value with no `empty?`
 //!   Int/Float/    is never blank — matches AS, where `0` and
 //!   Sym/Time      `Time.now` are present)
@@ -215,13 +216,29 @@ pub(crate) struct AppDefinitions {
     /// The models, on the Ruby family: there a value typed as a record is
     /// asked whether it is nil, where the others declare it as one.
     records: HashSet<ClassId>,
-    /// The models whose `nil?` the app answers itself: their own body's, one
-    /// they inherit from a class of the app, or one a module of the app
-    /// declares. A `blank?` or `present?` on a record of such a model is
-    /// grounded through the shared runtime predicate, which asks the app
-    /// nothing. Not a subset of `records`: the two are read for different
-    /// questions, and a model with its own `nil?` is only in this one.
+    /// The models whose `nil?` the app answers itself: a `nil?` of their
+    /// own body, one they inherit from a class of the app, or one a module
+    /// of the app declares. A `blank?` or `present?` on a record of such a
+    /// model is grounded through the shared runtime predicate — where the
+    /// app answers nothing else for it, which is what the two sets below
+    /// are for — and that is Rails' own answer.
+    /// Not a subset of `records`: the two are read for different questions,
+    /// and a model with its own `nil?` is only in this one.
     nil_overridden: HashSet<ClassId>,
+    /// The models the app answers `blank?` for above the model itself, and
+    /// those it answers `present?` for — an `empty?` up there counting for
+    /// both, since the shared predicate asks the value for one. An
+    /// INHERITED method is invisible to `own_predicate` and `own_empty`,
+    /// which hold the class that declares one under its own name, so these
+    /// are what the grounding arm asks before it answers over a record:
+    /// where the app answers for itself, nothing here may answer for it.
+    /// One predicate says nothing about the other — `ActiveRecord::Core`
+    /// declares both, and an app that overrides `blank?` leaves `present?`
+    /// as Rails has it — so they are two sets. `presence` needs none: the
+    /// arm does not take it. Both are empty where `nil_overridden` is,
+    /// which is the only thing read beside them.
+    blank_answered: HashSet<ClassId>,
+    present_answered: HashSet<ClassId>,
     /// `(Model, column)` pairs held nilable at `@<col>_raw` for a presence
     /// check (`validations::hold_unset_presence_columns`), whose public getter
     /// returns a non-nil fallback (`0`). `blank?` / `present?` / `presence`
@@ -237,23 +254,46 @@ pub(crate) struct AppDefinitions {
     runtime_strings: bool,
 }
 
+/// `nil?`, and the three predicates, asked of an ancestry: the two
+/// questions `nil_overridden` is made of.
+const NIL_Q: &[&str] = &["nil?"];
+/// Beside the predicate itself, every method the shared one can reach for
+/// a record: its last arm is `value.respond_to?(:empty?) ? !!value.empty?
+/// : false`, so an app's `empty?` would answer there — where Rails answers
+/// ActiveRecord's `false` and asks nothing — and its `respond_to?`,
+/// `respond_to_missing?` or `method_missing` could put an `empty?` there
+/// that the class does not declare. `own_empty` is blind to an inherited
+/// one for the same reason `own_predicate` is: both hold the class that
+/// declares the method, not the model under it. A model that declares any
+/// of them keeps the answer it has today.
+const BLANK_Q: &[&str] = &["blank?", "empty?", "respond_to?", "respond_to_missing?", "method_missing"];
+const PRESENT_Q: &[&str] =
+    &["present?", "empty?", "respond_to?", "respond_to_missing?", "method_missing"];
+
 /// The same walk over the analyzer's class registry, whose `ClassInfo`
 /// carries the parent it resolves inherited calls through. A class the
 /// registry does not hold ends the walk, so the framework's own classes
 /// above the app's abstract parent are not asked.
-fn registry_answers_nil(
+fn registry_chain_declares(
     classes: &crate::det::HashMap<ClassId, crate::analyze::ClassInfo>,
     model: &ClassId,
+    names: &[&str],
 ) -> bool {
-    let nil_q = Symbol::from("nil?");
+    let wanted: Vec<Symbol> = names.iter().map(|n| Symbol::from(*n)).collect();
     let mut at = Some(model.clone());
     let mut seen: HashSet<ClassId> = HashSet::default();
     while let Some(name) = at {
         if !seen.insert(name.clone()) {
             return false;
         }
-        let Some(info) = classes.get(&name) else { return false };
-        if info.instance_methods.contains_key(&nil_q) {
+        let bare = name.0.as_str().trim_start_matches("::");
+        let Some(info) = classes
+            .get(&name)
+            .or_else(|| classes.iter().find(|(id, _)| id.0.as_str().trim_start_matches("::") == bare).map(|(_, i)| i))
+        else {
+            return false;
+        };
+        if wanted.iter().any(|n| info.instance_methods.contains_key(n)) {
             return true;
         }
         at = info.parent.clone();
@@ -261,28 +301,32 @@ fn registry_answers_nil(
     false
 }
 
-/// Whether a model answers `nil?`: its own body's, or one it inherits from
-/// a class of the app, an abstract parent's (`ApplicationRecord`'s) above
-/// all. Ruby resolves the call through the ancestors, so a `nil?` declared
-/// up there answers for every model under it, and a record of one is a null
-/// object as much as one whose own body declares it. The walk stops at a
-/// class the app does not declare, and at a parent it has already seen, so
-/// however deep the chain is it is read to the end and a cycle in the
-/// ingested data cannot spin (`rooted_constants` walks parents the same
-/// way).
-fn answers_nil(app: &App, model: &ClassId) -> bool {
+/// Whether a model or a class of the app above it declares one of `names`:
+/// its own body's, or one it inherits from a class of the app, an abstract
+/// parent's (`ApplicationRecord`'s) above all. Ruby resolves the call
+/// through the ancestors, so a method declared up there answers for every
+/// model under it, and a record of a model whose parent declares `nil?` is
+/// a null object as much as one whose own body declares it. The walk stops
+/// at a class the app does not declare, and at a parent it has already
+/// seen, so however deep the chain is it is read to the end and a cycle in
+/// the ingested data cannot spin. A parent is matched with its root off,
+/// since the ingest records one either way: both as `lower::rooted_constants`
+/// does it, whose parent walk this follows.
+fn chain_declares(app: &App, model: &ClassId, names: &[&str]) -> bool {
     let mut at = Some(model.clone());
     let mut seen: HashSet<ClassId> = HashSet::default();
     while let Some(name) = at {
         if !seen.insert(name.clone()) {
             return false;
         }
-        let as_model = app.models.iter().find(|m| m.name == name);
-        if as_model.is_some_and(|m| m.methods().any(|method| method.name.as_str() == "nil?")) {
+        let bare = name.0.as_str().trim_start_matches("::");
+        let same = |id: &ClassId| id.0.as_str().trim_start_matches("::") == bare;
+        let as_model = app.models.iter().find(|m| same(&m.name));
+        if as_model.is_some_and(|m| m.methods().any(|method| names.contains(&method.name.as_str()))) {
             return true;
         }
-        let as_class = app.library_classes.iter().find(|lc| lc.name == name);
-        if as_class.is_some_and(|lc| lc.methods.iter().any(|method| method.name.as_str() == "nil?")) {
+        let as_class = app.library_classes.iter().find(|lc| same(&lc.name));
+        if as_class.is_some_and(|lc| lc.methods.iter().any(|method| names.contains(&method.name.as_str()))) {
             return true;
         }
         at = as_model.and_then(|m| m.parent.clone()).or_else(|| as_class.and_then(|lc| lc.parent.clone()));
@@ -334,13 +378,33 @@ impl AppDefinitions {
             classes
                 .iter()
                 .filter(|(id, info)| {
-                    info.active_record_model && (a_module_answers_nil || registry_answers_nil(classes, id))
+                    info.active_record_model
+                        && (a_module_answers_nil || registry_chain_declares(classes, id, NIL_Q))
                 })
                 .map(|(id, _)| id.clone())
                 .collect()
         } else {
             HashSet::default()
         };
+        let a_module_declares = |names: &[&str]| {
+            classes
+                .values()
+                .any(|info| info.is_module && info.instance_methods.keys().any(|n| names.contains(&n.as_str())))
+        };
+        // Only over `nil_overridden`: nothing else is ever looked up here,
+        // and an app with no null object walks no chain at all.
+        let answered_above = |names: &[&str]| -> HashSet<ClassId> {
+            if a_module_declares(names) {
+                return nil_overridden.clone();
+            }
+            nil_overridden
+                .iter()
+                .filter(|id| registry_chain_declares(classes, id, names))
+                .cloned()
+                .collect()
+        };
+        let blank_answered = answered_above(BLANK_Q);
+        let present_answered = answered_above(PRESENT_Q);
         let current_attributes: HashSet<String> = classes
             .iter()
             .filter(|(_, info)| info.is_current_attributes)
@@ -351,6 +415,8 @@ impl AppDefinitions {
             own_empty,
             records,
             nil_overridden,
+            blank_answered,
+            present_answered,
             held_unset: HashSet::default(),
             current_attributes,
             runtime_strings: true,
@@ -409,18 +475,51 @@ impl AppDefinitions {
         let nil_overridden = if runtime_strings {
             app.models
                 .iter()
-                .filter(|m| a_module_answers_nil || answers_nil(app, &m.name))
+                .filter(|m| a_module_answers_nil || chain_declares(app, &m.name, NIL_Q))
                 .map(|m| m.name.clone())
                 .collect()
         } else {
             HashSet::default()
         };
+        // Which models have a predicate of the app's own above them. An
+        // inherited one is invisible to `own_predicate`, which holds the
+        // class that declares it under its own name, and the null-object
+        // idiom is to declare it beside the `nil?` (`def blank? = nil?`):
+        // there Rails answers through that `blank?`, and the nil test the
+        // record already gets answers with it. A module's predicate is the
+        // including model's too, and sits in a class of its own, so one
+        // anywhere in the app covers every record — as with `nil?`.
+        let a_module_declares = |names: &[&str]| {
+            app.library_classes
+                .iter()
+                .any(|lc| lc.is_module && lc.methods.iter().any(|m| names.contains(&m.name.as_str())))
+        };
+        // Only over `nil_overridden`: nothing else is ever looked up here,
+        // and an app with no null object walks no chain at all.
+        let answered_above = |names: &[&str]| -> HashSet<ClassId> {
+            if a_module_declares(names) {
+                return nil_overridden.clone();
+            }
+            nil_overridden.iter().filter(|id| chain_declares(app, id, names)).cloned().collect()
+        };
+        let blank_answered = answered_above(BLANK_Q);
+        let present_answered = answered_above(PRESENT_Q);
         let current_attributes: HashSet<String> = app
             .current_attribute_classes
             .iter()
             .map(|id| id.0.as_str().trim_start_matches("::").to_string())
             .collect();
-        Self { own_predicate, own_empty, records, nil_overridden, held_unset, current_attributes, runtime_strings }
+        Self {
+            own_predicate,
+            own_empty,
+            records,
+            nil_overridden,
+            blank_answered,
+            present_answered,
+            held_unset,
+            current_attributes,
+            runtime_strings,
+        }
     }
 }
 
@@ -825,18 +924,35 @@ fn try_rewrite(
             }
             (g, _) => g,
         };
-        // A model whose `nil?` the app answers cannot be asked it: Rails'
-        // `blank?` never does (`respond_to?(:empty?) ? !!empty? : false`), so
-        // the answer would be the null object's rather than whether the
-        // record is there. The shared runtime predicate is what the untyped
-        // receivers already use, it asks neither `nil?` nor an `equal?` the
-        // app could reopen as readily, and it answers for the nil a record's
-        // type does not rule out as well as for the record. A nilable
-        // receiver is `Article | Nil`, so the type is read with `Nil` out.
-        // `presence` is left alone: it is the value itself either way.
+        // A model whose `nil?` the app answers cannot be asked it: a record
+        // answers `present?` with `true` and `blank?` with `false` by
+        // ActiveRecord's own definition (`active_record/core.rb`), whatever
+        // it says about `nil?`, so a nil test answers for the null object
+        // rather than for whether the record is there. The shared runtime
+        // predicate is what the untyped receivers already use, it asks
+        // neither `nil?` nor an `equal?` the app could reopen as readily,
+        // and it answers for the nil a record's type does not rule out as
+        // well as for the record. A nilable receiver is `Article | Nil`, so
+        // the type is read with `Nil` out. `presence` is left alone: it is
+        // the value itself either way.
+        //
+        // Twice narrowed, because twice the app may answer for itself.
+        // Only where this file would otherwise answer: a NILABLE receiver,
+        // whose nil arm is written whatever its effects, or an effect-free
+        // one, which folds. An EFFECTFUL non-nilable receiver —
+        // `Article.create!(attrs).blank?` — falls through the purity gate
+        // below and keeps the call it came with, and on this family that
+        // call reaches the real method.
+        // And only where the app does not declare THIS predicate above the
+        // model: one it declares there overrides ActiveRecord's, and that
+        // is the answer Rails gives (`blank_answered`, `present_answered`).
+        let answered_above =
+            if matches!(pred, Pred::Blank) { &defs.blank_answered } else { &defs.present_answered };
         let grounding = match (grounding, pred) {
-            (Grounding::NeverBlank { .. }, Pred::Blank | Pred::Present)
-                if matches!(non_nil_ty(r), Ty::Class { ref id, .. } if defs.nil_overridden.contains(id)) =>
+            (Grounding::NeverBlank { nilable }, Pred::Blank | Pred::Present)
+                if (nilable || read)
+                    && matches!(non_nil_ty(r), Ty::Class { ref id, .. }
+                        if defs.nil_overridden.contains(id) && !answered_above.contains(id)) =>
             {
                 Grounding::Runtime
             }
