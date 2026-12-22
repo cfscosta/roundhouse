@@ -700,6 +700,21 @@ end
     }
 }
 
+/// A stub replaces the reader while its test runs: the app's own code still counts.
+#[test]
+fn a_stub_in_a_test_leaves_the_app_counting() {
+    for stubbed in ["author.stubs(:posts).returns([])", "author.stubs(posts: [])", "author.expects(:posts).returns([])", "Author.any_instance.stubs(:posts).returns([])", "author.stub(:posts, []) { author.posts }"] {
+        probed(READ_AS_AUTHOR)
+            .write("test/models/author_test.rb", &format!("require \"test_helper\"\nrequire \"minitest/mock\"\n\nclass AuthorTest < ActiveSupport::TestCase\n  test \"stubbed\" do\n    author = Author.create!(name: \"a\")\n    {stubbed}\n    assert_equal [], author.posts\n  end\nend\n"))
+            .run_ruby(
+                r##"asked = File.read("app/models/probe.rb")[/def self\.read_as_author.*?^  end/m]
+raise "the reader is not counted:\n#{asked}" unless asked.include?("posts_loaded?")
+"##,
+            )
+            .assert_passes();
+    }
+}
+
 /// So can the name of the reader a record gives itself, by a method of its class, of one above or below, or of a module.
 #[test]
 fn a_reader_a_record_gives_itself_is_the_one_counted() {
