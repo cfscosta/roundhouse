@@ -846,6 +846,7 @@ fn wrap_has_many_returns(
             Expr::new(Span::synthetic(), ExprNode::SelfRef),
             lit_sym(assoc_name.clone()),
             rows,
+            lit_sym(Symbol::from(format!("@{assoc_name}_cache"))),
         ];
         if as_interface.is_some() || unscope_fk {
             args.push(match as_interface {

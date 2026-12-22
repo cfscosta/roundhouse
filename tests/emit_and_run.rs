@@ -231,6 +231,10 @@ mod job_argument_string_cruby;
 mod sanitize_to_id_cruby;
 #[path = "emit_and_run/attachment_preload_objects.rs"]
 mod attachment_preload_objects;
+#[path = "emit_and_run/has_many_lazy_relation.rs"]
+mod has_many_lazy_relation;
+#[path = "emit_and_run/record_reads_per_row.rs"]
+mod record_reads_per_row;
 #[path = "emit_and_run/sanitize_sql_cruby.rs"]
 mod sanitize_sql_cruby;
 #[path = "emit_and_run/errors_created_on_first_read.rs"]
