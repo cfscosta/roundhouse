@@ -15,11 +15,12 @@ python3 scripts/ci-spinel-roll.py plan --kind "$kind" --shard "$shard" --records
 limit=${CI_SPINEL_ROLL_LIMIT:-$(python3 scripts/ci-spinel-roll.py limit --summary "$summary")}
 
 names_for() {
-  python3 scripts/ci-spinel-roll.py names --summary "$summary" --revision "$1" --baseline-records "$out/$kind-$shard-baseline.jsonl" > "$work/names-$1.txt"
-  [ -s "$work/names-$1.txt" ]
+  python3 scripts/ci-spinel-roll.py names --summary "$summary" --step "$1" \
+    --baseline-records "$out/$kind-$shard-baseline.jsonl" --candidate-records "$out/$kind-$shard-candidate.jsonl" > "$work/names.txt"
+  [ -s "$work/names.txt" ]
 }
 
-if ! names_for baseline; then
+if ! names_for failed-on-baseline && ! names_for candidate; then
   echo "every planned $kind test passed: nothing runs again"
   exit 0
 fi
@@ -42,7 +43,7 @@ run_on() {
     chmod +x "$work/shim-$revision/spinel"
     path="$work/shim-$revision:$path"
   fi
-  echo "::group::$kind on the $revision ($(cat "$dist/revision.txt" 2> /dev/null)), ${limit}s: $(tr '\n' ' ' < "$work/names-$revision.txt")"
+  echo "::group::$kind on the $revision ($(cat "$dist/revision.txt" 2> /dev/null)), ${limit}s: $(tr '\n' ' ' < "$work/names.txt")"
   (
     export PATH="$path" SPINEL_SLOTS_REAL="$dist/spinel-real" CI_SPINEL_TIMINGS_OUT="$out/$kind-$shard-$revision.jsonl"
     unset RH_SPINEL_BUNDLE RH_SPINEL_BUNDLE_COLLECT RH_SPINEL_BUNDLE_OUT
@@ -51,29 +52,28 @@ run_on() {
       export CI_SPINEL_DEADLINE=$(( $(date +%s) + limit ))
       tiny=
       # Not after the others: one long compile before it used up the limit, and tiny_api never started.
-      if grep -q -x tiny_api "$work/names-$revision.txt"; then
+      if grep -q -x tiny_api "$work/names.txt"; then
         # Not through the suite binary: tiny_api is another binary, and --exact with a name it lacks runs nothing and passes.
         python3 scripts/ci-plan.py timed --kind toolchain --name tiny_api -- \
           "$TINY_API_BIN" --ignored --nocapture spinel_gate_ &
         tiny=$!
       fi
-      grep -v -x tiny_api "$work/names-$revision.txt" > "$work/suite-$revision.txt"
-      if [ -s "$work/suite-$revision.txt" ]; then
+      grep -v -x tiny_api "$work/names.txt" > "$work/suite.txt"
+      if [ -s "$work/suite.txt" ]; then
         python3 scripts/ci-plan.py run-tests --kind toolchain --parallel "$(getconf _NPROCESSORS_ONLN)" -- \
-          "$SPINEL_TOOLCHAIN_BIN" --ignored --nocapture --exact < "$work/suite-$revision.txt"
+          "$SPINEL_TOOLCHAIN_BIN" --ignored --nocapture --exact < "$work/suite.txt"
       fi
       [ -z "$tiny" ] || wait "$tiny"
     else
       # Not the job's RUNNER_TEMP: the script keeps its shared builds there, and the other revision's would be reused.
-      mkdir -p "$work/tmp-$revision"
-      RUNNER_TEMP="$work/tmp-$revision" TESTS="$(tr '\n' ' ' < "$work/names-$revision.txt")" CI_SPINEL_FRAMEWORK_BUDGET="$limit" scripts/ci-spinel-framework.sh
+      tmp=$(mktemp -d "$work/tmp-$revision-XXXXXX")
+      RUNNER_TEMP="$tmp" TESTS="$(tr '\n' ' ' < "$work/names.txt")" CI_SPINEL_FRAMEWORK_BUDGET="$limit" scripts/ci-spinel-framework.sh
     fi
   ) || true
   echo "::endgroup::"
 }
 
-# Not the candidate first: which failures it runs again depends on what the pinned revision answered.
-run_on baseline "$baseline"
-if names_for candidate; then
-  run_on candidate "$candidate"
-fi
+# Not one pass per revision: what the candidate runs again depends on the pin's answer for what failed, and what the pin runs last on the candidate's.
+if names_for failed-on-baseline; then run_on baseline "$baseline"; fi
+if names_for candidate; then run_on candidate "$candidate"; fi
+if names_for unsettled-on-baseline; then run_on baseline "$baseline"; fi

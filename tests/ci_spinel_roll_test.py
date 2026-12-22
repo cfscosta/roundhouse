@@ -71,11 +71,13 @@ class Plan(unittest.TestCase):
         self.assertEqual(limit([], ["a"], {"a": 800}), 1600)
         self.assertEqual(limit([], ["a"]), max(2 * roll.UNRECORDED_SECONDS, roll.MIN_LIMIT))
 
-    def test_the_candidate_runs_again_what_is_unsettled_and_what_the_pinned_revision_passes(self):
-        summary = {"failed": ["ours", "theirs"], "unsettled": ["stopped"]}
-        self.assertEqual(roll.pass_names(summary, "baseline"), ["ours", "theirs", "stopped"])
-        baseline = [record("ours", False), record("theirs", True), record("stopped", True)]
-        self.assertEqual(roll.pass_names(summary, "candidate", baseline), ["stopped", "theirs"])
+    def test_each_step_runs_only_what_the_steps_before_it_left_open(self):
+        summary = {"failed": ["ours", "theirs"], "unsettled": ["stopped", "slow"]}
+        self.assertEqual(roll.step_names(summary, "failed-on-baseline"), ["ours", "theirs"])
+        baseline = [record("ours", False), record("theirs", True)]
+        self.assertEqual(roll.step_names(summary, "candidate", baseline), ["stopped", "slow", "theirs"])
+        candidate = [record("stopped", True), record("slow", False), record("theirs", False)]
+        self.assertEqual(roll.step_names(summary, "unsettled-on-baseline", baseline, candidate), ["slow"])
 
     def test_another_kinds_record_does_not_answer_for_a_test(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -100,6 +102,7 @@ class Judge(unittest.TestCase):
             (True, "fail", "pass", "regressions"),
             (True, "timeout", "pass", "regressions"),
             (True, "pass", "pass", "recovered"),
+            (False, "pass", None, "recovered"),
             (False, "pass", "pass", "recovered"),
             (False, "pass", "timeout", "recovered"),
             (False, "pass", "fail", "recovered"),
@@ -349,6 +352,8 @@ class SecondRun(unittest.TestCase):
             self.assertEqual(summary["unsettled"], ["unstarted"])
             again = {r["name"] for r in roll.read_records(out / "toolchain-4-candidate.jsonl", "toolchain")}
             self.assertEqual(again, {"regressed", "flaky", "tiny_api", "unstarted"}, "what the pinned revision fails too is settled")
+            on_pin = {r["name"] for r in roll.read_records(out / "toolchain-4-baseline.jsonl", "toolchain")}
+            self.assertEqual(on_pin, {"regressed", "shared", "flaky", "tiny_api"}, "what passed on the candidate needs no run on the pin")
             self.assertIn(f"spinel is {tmp}/spinel-roll-work/shim-baseline/spinel, and compiles with {baseline}/spinel-real", result.stdout)
             write_work(out)
             verdict, _ = roll.verdict(out, [("toolchain", 4)], [], "c" * 40, "b" * 40)
@@ -384,6 +389,55 @@ class SecondRun(unittest.TestCase):
             write_work(out)
             verdict, _ = roll.verdict(out, [("toolchain", 0)], [], "c" * 40, "b" * 40)
             self.assertTrue(verdict["advance"])
+
+
+class WorkCount(unittest.TestCase):
+    """ci-spinel-roll-work.sh with a git, make and setarch that only lay out files, and a counting compiler that prints a count."""
+
+    def run_count(self, candidate_status):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory).resolve()
+            bins = tmp / "bin"
+            bins.mkdir()
+            executable(bins / "roundhouse", '#!/bin/sh\nmkdir -p "$4"\n')
+            executable(
+                bins / "git",
+                "#!/bin/sh\n"
+                'case "$1" in\n'
+                '  clone) for last; do :; done; mkdir -p "$last" ;;\n'
+                '  -C) mkdir -p "$7" ;;\n'
+                "esac\n",
+            )
+            executable(
+                bins / "make",
+                "#!/bin/sh\n"
+                'dir=$2; for last; do :; done\n'
+                '[ "$last" = build/spinel-work ] || exit 0\n'
+                'mkdir -p "$dir/build"\n'
+                'case "$dir" in *candidate) units=110; status=%d ;; *) units=100; status=0 ;; esac\n'
+                'printf \'#!/bin/sh\\necho "spinel-work-step: an_x 3"\\necho "spinel-work: %%s"\\nexit %%s\\n\' "$units" "$status" > "$dir/build/spinel-work"\n'
+                'chmod +x "$dir/build/spinel-work"\n' % candidate_status,
+            )
+            executable(bins / "setarch", '#!/bin/sh\nshift 2\nexec "$@"\n')
+            out = tmp / "out"
+            result = subprocess.run(
+                ["bash", "scripts/ci-spinel-roll-work.sh", "c" * 40, "b" * 40, str(out)],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+                env={**os.environ, "PATH": f"{bins}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp), "ROUNDHOUSE_BIN": str(bins / "roundhouse")},
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return json.loads((out / "work.json").read_text())
+
+    def test_both_revisions_are_counted(self):
+        work = self.run_count(0)
+        self.assertEqual((work["candidate"]["units"], work["baseline"]["units"]), (110, 100))
+        self.assertEqual(work["candidate"]["steps"], {"an_x": 3})
+
+    def test_a_count_printed_by_a_compile_that_failed_is_not_taken(self):
+        work = self.run_count(1)
+        self.assertEqual((work["candidate"]["units"], work["baseline"]["units"]), (None, 100))
 
 
 if __name__ == "__main__":

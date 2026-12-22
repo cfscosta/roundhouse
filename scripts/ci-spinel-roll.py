@@ -16,6 +16,8 @@ UNRECORDED_SECONDS = 600
 # Not any growth: a tenth is what one Spinel change has cost before, and smaller steps are read from the pin's commit messages.
 WORK_GROWTH_LIMIT = 1.10
 REVISIONS = ("candidate", "baseline")
+# Not both revisions for every test: a failure the pin shares needs no second candidate run, and a test the deadline cut that passes on the candidate needs no run on the pin.
+STEPS = ("failed-on-baseline", "candidate", "unsettled-on-baseline")
 HEADINGS = {
     "regressions": "Fail on the candidate, pass on the pinned revision",
     "undetermined": "Not decided",
@@ -67,26 +69,28 @@ def plan(planned, records, recorded=None, limit=MAX_SUSPECTS):
     }
 
 
-def pass_names(summary, revision, baseline_records=()):
-    if revision == "baseline":
-        return summary["failed"] + summary["unsettled"]
-    on_baseline = outcomes(baseline_records)
-    # Not every failure again: one the pinned revision fails too is settled, and only a pass there leaves a flake to rule out.
-    return summary["unsettled"] + [t for t in summary["failed"] if on_baseline.get(t) == "pass"]
+def step_names(summary, step, baseline_records=(), candidate_records=()):
+    if step == "failed-on-baseline":
+        return summary["failed"]
+    if step == "candidate":
+        on_baseline = outcomes(baseline_records)
+        return summary["unsettled"] + [t for t in summary["failed"] if on_baseline.get(t) == "pass"]
+    on_candidate = outcomes(candidate_records)
+    return [t for t in summary["unsettled"] if on_candidate.get(t) != "pass"]
 
 
 def judge(failed_before, on_candidate, on_baseline):
+    if on_candidate == "pass":
+        return "recovered", ""
     if on_baseline is None:
         return "undetermined", "not run on the pinned revision"
     if failed_before and on_baseline == "fail":
         return "shared", ""
-    if on_baseline == "timeout" and on_candidate != "pass":
+    if on_baseline == "timeout":
         # Not shared: a limit that stops the pinned revision says nothing about either.
         return "undetermined", "stopped at the limit on the pinned revision"
     if on_candidate is None:
         return "undetermined", "not run on the candidate"
-    if on_candidate == "pass":
-        return "recovered", ""
     if on_baseline == "pass":
         return "regressions", "stopped at the limit" if on_candidate == "timeout" else "failed"
     return "shared", ""
@@ -182,8 +186,9 @@ def main():
     pla.add_argument("--out", required=True)
     nam = sub.add_parser("names")
     nam.add_argument("--summary", required=True)
-    nam.add_argument("--revision", choices=REVISIONS, required=True)
+    nam.add_argument("--step", choices=STEPS, required=True)
     nam.add_argument("--baseline-records")
+    nam.add_argument("--candidate-records")
     lim = sub.add_parser("limit")
     lim.add_argument("--summary", required=True)
     wor = sub.add_parser("work")
@@ -221,9 +226,11 @@ def main():
         if args.command == "limit":
             print(summary["limit"])
             return 0
-        records = read_records(args.baseline_records, summary["kind"]) if args.baseline_records else []
+        baseline, candidate = (
+            read_records(path, summary["kind"]) if path else [] for path in (args.baseline_records, args.candidate_records)
+        )
         # Not an empty line for none: the caller would read it as one test with no name.
-        if names := pass_names(summary, args.revision, records):
+        if names := step_names(summary, args.step, baseline, candidate):
             print("\n".join(names))
         return 0
     shards = [("toolchain", i) for i in range(args.toolchain_shards)]

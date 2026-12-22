@@ -201,10 +201,11 @@ three hours, or started by hand (with a `revision`, or the head of
 Spinel's `master`), it runs the Spinel lanes of `ci:gems` on the candidate.
 A roll's shards get twice their usual budget, so that few suites end
 without an answer. Each `spinel-toolchain` and `spinel-framework` shard then
-runs again, up to eight tests per shard: on the pinned revision what failed
-or was left unfinished, and on the candidate what was left unfinished or
-passed on the pin. The limit for each revision is twice the longest of those
-tests, between 15 and 50 minutes. The pin moves, by a commit to `main`, when
+runs again, up to eight tests per shard: on the pinned revision what failed,
+on the candidate what was left unfinished or passed on the pin, and on the
+pinned revision again what was left unfinished and did not pass on the
+candidate. The limit for each of these is twice the longest of the tests,
+between 15 and 50 minutes. The pin moves, by a commit to `main`, when
 both hold:
 
 - no test fails on the candidate that passes on the pinned revision;
@@ -212,8 +213,8 @@ both hold:
   in the units of Spinel's counting compiler (`build/spinel-work`), which do
   not depend on the runner;
 - nothing is left undecided: a shard that did not report, a ninth failure in
-  one shard, a test the limit stopped on the pinned revision, compile work
-  that was not counted, or a failed `spinel-build` or `spinel-compare` (those
+  one shard, a test the limit stopped on the pinned revision that did not
+  pass on the candidate either, compile work that was not counted, or a failed `spinel-build` or `spinel-compare` (those
   two have no second run).
 
 A test that fails on both revisions does not hold the pin: the failure is

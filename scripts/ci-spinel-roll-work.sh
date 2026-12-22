@@ -20,8 +20,10 @@ count() {
     make -C "$work/$name" deps && make -C "$work/$name" -j2 build/spinel-work
   } > "$work/$name.build.log" 2>&1 || { tail -20 "$work/$name.build.log"; return 1; }
   # Not without setarch -R: with address randomization the count moves between runs (Spinel's own SPINEL_WORK_RUN).
-  ( cd "$work/tree-$name" && setarch "$(uname -m)" -R "$work/$name/build/spinel-work" contract.rb -c -o "$work/$name.c" ) > "$out/$name.log" 2>&1 ||
-    { grep -v '^spinel-work' "$out/$name.log" | tail -20; return 1; }
+  ( cd "$work/tree-$name" && setarch "$(uname -m)" -R "$work/$name/build/spinel-work" contract.rb -c -o "$work/$name.c" ) > "$work/$name.log" 2>&1 ||
+    { grep -v '^spinel-work' "$work/$name.log" | tail -20; return 1; }
+  # Not written where the verdict reads until the compile passed: the counting compiler prints its count at exit from a failed compile too.
+  mv "$work/$name.log" "$out/$name.log"
 }
 
 count candidate &
