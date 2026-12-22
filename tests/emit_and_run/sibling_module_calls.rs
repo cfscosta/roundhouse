@@ -57,7 +57,7 @@ fn a_module_two_siblings_include_stands_behind_both() {
             .write("app/models/later_label.rb", "module LaterLabel\n  include SharedLabel\n\n  def hashed(name)\n    name[:name].to_s\n  end\nend\n")
             .write("app/models/tag_caller.rb", "module TagCaller\n  def tag_text = tagged(\"text\")\n\n  def tag_hash = hashed(name: 1)\nend\n")
             .write("app/models/tagged_host.rb", "class TaggedHost\n  include TagCaller\n  include EarlierLabel\n  include LaterLabel\nend\n")
-            .write("app/models/plain_host.rb", "class PlainHost\n  include SharedLabel\n\n  def one = tagged(1)\nend\n")
+            .write("app/models/plain_host.rb", "class PlainHost\n  include SharedLabel\n\n  def one = tagged(1)\n\n  def packed(*items, count: 1, **opts)\n    items.size + count + opts.size\n  end\n\n  def pack = packed(\"x\", other: 2)\nend\n")
     };
     let (emitted, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
@@ -65,5 +65,8 @@ fn a_module_two_siblings_include_stands_behind_both() {
     assert!(shared.contains("def tagged: (Integer value)"), "{shared}");
     let later = ["app/models", "sig/app/models"].map(|d| emitted.join(d).join("later_label.rbs")).iter().find_map(|p| std::fs::read_to_string(p).ok()).expect("later_label.rbs");
     assert!(!later.contains("def hashed: (Integer name)"), "{later}");
-    app().run_ruby("raise TaggedHost.new.tag_text unless TaggedHost.new.tag_text == \"earlier text\" && PlainHost.new.one == \"1\" && TaggedHost.new.tag_hash == \"1\"\n").assert_passes();
+    let plain = ["app/models", "sig/app/models"].map(|d| emitted.join(d).join("plain_host.rbs")).iter().find_map(|p| std::fs::read_to_string(p).ok()).expect("plain_host.rbs");
+    let packed = plain.lines().find(|l| l.contains("def packed:")).expect("packed");
+    assert!(!packed.contains("Hash["), "{packed}");
+    app().run_ruby("raise TaggedHost.new.tag_text unless TaggedHost.new.tag_text == \"earlier text\" && PlainHost.new.one == \"1\" && TaggedHost.new.tag_hash == \"1\" && PlainHost.new.pack == 3\n").assert_passes();
 }

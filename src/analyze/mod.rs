@@ -7480,6 +7480,8 @@ impl Analyzer {
                 // Not by name onto a parameter that is no keyword: `label(name: 1)` hands `def label(name)` the whole Hash.
                 let hash_bound = |shape: &&ParamShape| {
                     !shape.keywords_by_kind
+                        // Not where a `**opts` takes the keys no keyword names.
+                        && !shape.slots.iter().any(|(_, kind)| matches!(kind, ParamKind::KeywordRest))
                         && !kw_tys.keys.is_empty()
                         && params_by_method.keyword_named.get(&key).and_then(|named| named.as_ref())
                             .is_some_and(|named| !kw_tys.keys.iter().any(|(k, _)| named.contains(k)))
