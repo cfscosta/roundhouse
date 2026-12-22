@@ -124,26 +124,39 @@ pub fn apply_html_safe_lowering(app: &mut App) {
         }
     }
     let components = components(app);
+    // CRuby and JRuby (`app.native_object_extend`) ship `SafeString`
+    // (`String#html_safe` / `html_safe?` + SafeString-aware `html_escape`),
+    // so view helpers (`app/helpers/*.rb`) keep their runtime `.html_safe`
+    // marks across value boundaries the static view walker cannot see
+    // (e.g. wrapper blocks like `Timing.span { helper }` or helpers
+    // inspecting `html.html_safe?`), matching ViewComponents and source gems.
+    // Model methods and strict targets still erase the mark statically.
+    let preserve_helpers = app.native_object_extend;
     for lc in &mut app.library_classes {
         if components.contains(lc.name.0.as_str()) {
             continue;
         }
-        for m in lc.methods.iter_mut().filter(|m| !from_source_gem(&app.sources, m)) {
+        for m in lc.methods.iter_mut().filter(|m| {
+            !from_source_gem(&app.sources, m) && !(preserve_helpers && from_view_helper(&app.sources, m))
+        }) {
             rewrite(&mut m.body);
         }
     }
     // A TEST's mark builds an argument (campfire's
-    // `view.send(:auto_link_text, "<pre>…".html_safe)`); no view walker
-    // or `render html:` answers it there, so it is erased as a model's.
-    for tm in &mut app.test_modules {
-        if let Some(setup) = &mut tm.setup {
-            rewrite(setup);
-        }
-        for t in &mut tm.tests {
-            rewrite(&mut t.body);
-        }
-        for m in &mut tm.helpers {
-            rewrite(&mut m.body);
+    // `view.send(:auto_link_text, "<pre>…".html_safe)`): on CRuby/JRuby
+    // (`preserve_helpers`), `SafeString` is live so tests keep `.html_safe`;
+    // strict targets erase it as a model's.
+    if !preserve_helpers {
+        for tm in &mut app.test_modules {
+            if let Some(setup) = &mut tm.setup {
+                rewrite(setup);
+            }
+            for t in &mut tm.tests {
+                rewrite(&mut t.body);
+            }
+            for m in &mut tm.helpers {
+                rewrite(&mut m.body);
+            }
         }
     }
 }
@@ -165,6 +178,13 @@ fn from_source_gem(sources: &[crate::span::SourceFile], m: &crate::dialect::Meth
         .checked_sub(1)
         .and_then(|i| sources.get(i))
         .is_some_and(|f| crate::ingest::absence_guards::is_source_gem_path(&f.path))
+}
+
+fn from_view_helper(sources: &[crate::span::SourceFile], m: &crate::dialect::MethodDef) -> bool {
+    (m.name_span.file.0 as usize)
+        .checked_sub(1)
+        .and_then(|i| sources.get(i))
+        .is_some_and(|f| f.path.starts_with("app/helpers/") || f.path.contains("/app/helpers/"))
 }
 
 /// Every other target has no safe String (Spinel has one only where components render): a source gem's marks are
