@@ -1012,6 +1012,9 @@ def select(
     wasm = site = spinel = False
     reasons = []
     for path in paths:
+        # The module every suite names, not the file it presents: the owners below are keyed by the module.
+        if path == "tests/support/emit_and_run/harness.rs":
+            path = "tests/support/emit_and_run.rs"
         if path in {"src/ingest/public_file_server_config.rs", "src/ingest/json_response_config.rs"}:
             reasons.append(f"{path}: spinel-build and the native JSON response contract")
             spinel = True

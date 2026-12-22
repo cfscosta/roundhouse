@@ -1060,6 +1060,12 @@ class Routing(unittest.TestCase):
                 self.assertIn("spinel-framework", plan["jobs"])
                 self.assertIn("spinel_pg_db", plan["spinel_tests"])
 
+    def test_the_emit_and_run_harness_selects_what_its_module_does(self):
+        module, harness = (ci.select([path]) for path in (
+            "tests/support/emit_and_run.rs", "tests/support/emit_and_run/harness.rs"))
+        for key in ("jobs", "spinel_tests"):
+            self.assertEqual(harness[key], module[key])
+
     def test_param_binds_owns_lowering_drivers_and_database_runtime(self):
         for path in [
             "src/lower/arel/visitor.rs",
