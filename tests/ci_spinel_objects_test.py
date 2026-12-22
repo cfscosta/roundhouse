@@ -4,6 +4,7 @@ import importlib.util
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -66,7 +67,7 @@ class Merge(unittest.TestCase):
             self.shard(shards, "spinel-objects-toolchain-0", ["old", "a"], new=["a"])
             self.shard(shards, "spinel-objects-toolchain-1", ["b"], new=["b"])
             result = objects.merge(store, shards, now=200)
-            self.assertEqual(result, {"reused": 1, "added": 2, "kept": 3, "dropped": 0})
+            self.assertEqual(result, {"reused": 1, "added": 2, "kept": 3, "dropped": 0, "refreshed": False})
             self.assertEqual(names(store), ["a", "b", "old"])
             self.assertEqual((store / "a" / "contract").read_text(), "a")
             self.assertTrue(os.access(store / "a" / "contract", os.X_OK), "an artifact's upload drops the executable bit")
@@ -88,7 +89,7 @@ class Merge(unittest.TestCase):
     def test_a_run_that_compiled_nothing_and_dropped_nothing_leaves_the_store_unsaved(self):
         with tempfile.TemporaryDirectory() as directory:
             store, shards = Path(directory) / "store", Path(directory) / "shards"
-            entry(store, "old", used=100)
+            entry(store, "old", used=time.time() - 60)
             self.shard(shards, "spinel-objects-toolchain-0", ["old"])
             output = Path(directory) / "output"
             subprocess.run(
@@ -108,10 +109,19 @@ class Merge(unittest.TestCase):
             )
             self.assertEqual(output.read_text(), "changed=true\n")
 
+    def test_a_run_that_only_reused_saves_its_marks_once_they_are_a_day_old(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, shards = Path(directory) / "store", Path(directory) / "shards"
+            entry(store, "old", used=1000)
+            self.shard(shards, "spinel-objects-toolchain-0", ["old"])
+            self.assertFalse(objects.merge(store, shards, now=1000 + objects.REFRESH_SECONDS - 1)["refreshed"])
+            os.utime(store / ".used" / "old", (1000, 1000))
+            self.assertTrue(objects.merge(store, shards, now=1000 + objects.REFRESH_SECONDS + 1)["refreshed"])
+
     def test_without_shards_or_a_restored_store_there_is_nothing_to_keep(self):
         with tempfile.TemporaryDirectory() as directory:
             result = objects.merge(Path(directory) / "store", Path(directory) / "absent")
-            self.assertEqual(result, {"reused": 0, "added": 0, "kept": 0, "dropped": 0})
+            self.assertEqual(result, {"reused": 0, "added": 0, "kept": 0, "dropped": 0, "refreshed": False})
 
 
 if __name__ == "__main__":

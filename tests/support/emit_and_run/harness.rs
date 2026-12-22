@@ -460,8 +460,17 @@ fn compile_and_run_contract_env(emitted: PathBuf, errors: Vec<String>, flags: &[
         return Run::new(command, emitted, errors, compiled);
     }
     // As `run_ruby`'s script, the consumer runs as a test does.
-    let output = Command::new(emitted.join("contract")).current_dir(&emitted).env("RAILS_ENV", "test")
-        .envs(env.iter().copied()).output().expect("run native consumer");
+    // Not one spawn: a binary taken from the store was just copied, as `bundle::run_shared`'s is, and another test thread's fork can still hold it open for writing.
+    let output = (0..100)
+        .find_map(|_| match Command::new(emitted.join("contract")).current_dir(&emitted).env("RAILS_ENV", "test").envs(env.iter().copied()).output() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                None
+            }
+            result => Some(result),
+        })
+        .expect("native consumer stayed busy")
+        .expect("run native consumer");
     Run::new(format!("{command} && ./contract"), emitted, errors, output)
 }
 
@@ -1017,6 +1026,13 @@ pub mod objects {
         Ok((hex(&h.finalize()), listing))
     }
 
+    // Not on a host without Unix modes and exit statuses: there every compile runs, as without a store.
+    #[cfg(not(unix))]
+    fn restore(_entry: &Path, _emitted: &Path) -> Option<Output> {
+        None
+    }
+
+    #[cfg(unix)]
     fn restore(entry: &Path, emitted: &Path) -> Option<Output> {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::ExitStatusExt;

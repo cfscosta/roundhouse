@@ -10,6 +10,8 @@ from pathlib import Path
 
 # Not every entry ever made: a tree that changed leaves its binary behind for good, at about 13 MB each.
 KEEP = 300
+# Not a save for every run that only reused: each is a few hundred megabytes of the repository's cache. Past a day, the marks of what is still used are saved, so the store does not drop it as unused.
+REFRESH_SECONDS = 24 * 60 * 60
 
 
 def marked(store, what):
@@ -45,9 +47,11 @@ def merge(store, shards, keep=KEEP, now=None):
                 # Not left as the artifact gave it: its upload drops the executable bit.
                 (store / entry.name / "contract").chmod(0o755)
                 added += 1
+    refreshed = False
     for key in used:
         if (store / key).is_dir():
             marker = store / ".used" / key
+            refreshed = refreshed or (marker.is_file() and now - marker.stat().st_mtime > REFRESH_SECONDS)
             marker.write_text("")
             os.utime(marker, (now, now))
     shutil.rmtree(store / ".new", ignore_errors=True)
@@ -66,7 +70,7 @@ def merge(store, shards, keep=KEEP, now=None):
         if marker.name not in kept:
             marker.unlink()
     reused = sum(1 for key in used if key in kept) - added
-    return {"reused": max(reused, 0), "added": added, "kept": len(kept), "dropped": len(entries) - len(kept)}
+    return {"reused": max(reused, 0), "added": added, "kept": len(kept), "dropped": len(entries) - len(kept), "refreshed": refreshed}
 
 
 def main():
@@ -92,7 +96,7 @@ def main():
     if path := os.environ.get("GITHUB_OUTPUT"):
         with open(path, "a") as f:
             # Not saved again unchanged: each save is a few hundred megabytes of the repository's cache.
-            f.write(f"changed={'true' if result['added'] or result['dropped'] else 'false'}\n")
+            f.write(f"changed={'true' if result['added'] or result['dropped'] or result['refreshed'] else 'false'}\n")
     return 0
 
 
