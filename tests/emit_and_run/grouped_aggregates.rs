@@ -39,6 +39,10 @@ const TALLY: &str = r##"class Tally
     Comment.group(:commenter).order(commenter: :desc).limit(1).size
   end
 
+  def self.busiest
+    Comment.group(:commenter).order("count_all DESC").limit(1).size.keys
+  end
+
   def self.buckets
     Buckets.new.group(:a).sum(:b)
   end
@@ -80,6 +84,7 @@ class TallyTest < ActiveSupport::TestCase
     assert_equal ["ann"], Tally.ranked
     assert_equal({ "ann" => 3, "bob" => 1 }, Tally.sizes)
     assert_equal({ "bob" => 1 }, Tally.first_size)
+    assert_equal ["ann"], Tally.busiest
     assert_equal "a+b", Tally.buckets
     assert_equal ["ann/First one/#{one.id * 2}", "ann/Second one/#{two.id}", "bob/First one/#{one.id}"], Tally.by_pair
   end

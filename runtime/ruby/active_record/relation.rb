@@ -3289,11 +3289,12 @@ module ActiveRecord
     # distinct projection counts distinct values per group (#343).
     def group_count
       return {} if @null
-      if @distinct && !(@limit.nil? && @offset.nil?)
-        raise NotImplementedError, "a grouped count of a distinct select with a limit" unless @select_sql.nil?
-        # Not the subquery below: its outer rows hold no column the order names. Rails counts the distinct keys too.
-        return group_count_of(primary_key.to_sym)
+      windowed = !(@limit.nil? && @offset.nil?)
+      if @distinct && windowed && !@select_sql.nil?
+        raise NotImplementedError, "a grouped count of a distinct select with a limit"
       end
+      # Not the subquery below: its outer rows hold no column the order names. Rails counts the distinct keys too.
+      return group_count_of(primary_key.to_sym) if @distinct && @select_sql.nil? && (windowed || !@orders.empty?)
       key = @groups.join(", ")
       names = []
       selects = []
@@ -3331,12 +3332,13 @@ module ActiveRecord
             "#{inner} WHERE #{clause}"
           end
         end
-        "SELECT #{group_names}, COUNT(*) AS n FROM (#{inner}) AS __rh_gc GROUP BY #{group_names}"
+        "SELECT #{group_names}, COUNT(*) AS count_all FROM (#{inner}) AS __rh_gc GROUP BY #{group_names}"
       else
+        # Not `n`: Rails names it `count_all`, which an app's own `order("count_all DESC")` reads.
         proj = if @select_sql.nil?
-          "#{projection}, COUNT(*) AS n"
+          "#{projection}, COUNT(*) AS count_all"
         else
-          "#{@select_sql}, #{projection}, COUNT(*) AS n"
+          "#{@select_sql}, #{projection}, COUNT(*) AS count_all"
         end
         append_window(append_group_having(
           append_join_where("#{cte_prefix}SELECT #{proj} FROM #{from_source}")
@@ -3345,7 +3347,7 @@ module ActiveRecord
       h = {}
       rows = ActiveRecord.adapter.select_rows(sql)
       rows.each do |row|
-        h[grouped_key(row)] = row["n"].to_i
+        h[grouped_key(row)] = row["count_all"].to_i
       end
       h
     end
@@ -3417,7 +3419,7 @@ module ActiveRecord
 
     # Rails' `column_alias_for` (`sum_amount`), which an app's own `order("sum_amount DESC")` names.
     def grouped_alias(function, expr)
-      words = "#{function}_#{expr}".downcase.gsub("*", "all").gsub(/[^a-z0-9_]+/, "_")
+      words = "#{function} #{expr}".downcase.gsub("*", "all").gsub(/[^a-z0-9_]+/, "_")
       words.sub(/_+\z/, "")[0, 63].to_s
     end
     private :grouped_alias

@@ -754,6 +754,14 @@ class BaseTest < Minitest::Test
     assert_equal 2, rel.group_sum_integer(:"items.id")["T1"]
   end
 
+  def test_grouped_aggregates_answer_to_rails_aliases_in_an_order
+    3.times { |i| it = Item.new; it.title = "T#{i % 2}"; it.save() }
+    grouped = ActiveRecord::Relation.new(Item).group("title")
+    assert_equal ["T0", "T1"], grouped.order("count_all DESC").group_count.keys
+    assert_equal ["T1", "T0"], grouped.order("sum_id_1").group_sum("(id + 1)").keys
+    assert_equal ["T1", "T0"], grouped.distinct.order("title DESC").group_count.keys
+  end
+
   def test_group_count_of_counts_a_column_per_group
     3.times { |i| it = Item.new; it.title = "T#{i % 2}"; it.save() }
     rel = ActiveRecord::Relation.new(Item).group("title").having("COUNT(*) > 1")
