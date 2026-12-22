@@ -74,7 +74,66 @@ end
         )
         .write(
             "app/models/z_config.rb",
-            "class ZConfig\n  def label\n    \"zcfg\"\n  end\nend\n",
+            "class ZConfig\n  RECORD = AOwner::Record\n\n  def label\n    \"zcfg\"\n  end\nend\n",
+        )
+        .write(
+            "app/models/z_helper.rb",
+            "class ZHelper\n  def tag\n    \"zhelp\"\n  end\nend\n",
+        )
+        .write(
+            "app/models/a_owner.rb",
+            r##"class AOwner
+  Record = Data.define(:value) do
+    const_set(:BUILD, -> { ZConfig.new })
+    const_set(:EAGER, (-> { ZHelper.new }).call)
+
+    def value_copy
+      value
+    end
+  end
+end
+"##,
+        )
+        .write(
+            "app/models/deferred_owner.rb",
+            r##"class DeferredOwner
+  def self.seed_value
+    42
+  end
+
+  SEED = seed_value
+
+  Record = Data.define(:value) do
+    const_set(:BUILD, -> { DeferredTarget.new })
+    const_set(:EAGER, proc { ZHelper.new }.call)
+
+    def value_copy
+      value
+    end
+  end
+end
+"##,
+        )
+        .write(
+            "app/models/deferred_target.rb",
+            "class DeferredTarget\n  RECORD = DeferredOwner::Record\n\n  def tag\n    \"deferred-ok\"\n  end\nend\n",
+        )
+        .write(
+            "app/services/service_owner.rb",
+            r##"class ServiceOwner
+  Record = Data.define(:value) do
+    const_set(:BUILD, -> { ServiceTarget.new })
+
+    def value_copy
+      value
+    end
+  end
+end
+"##,
+        )
+        .write(
+            "app/services/service_target.rb",
+            "class ServiceTarget\n  RECORD = ServiceOwner::Record\n\n  def tag\n    \"svc-ok\"\n  end\nend\n",
         )
         .write(
             "app/controllers/concerns/measures_timing.rb",
@@ -157,6 +216,14 @@ raise "SEEDED=#{CardIndex::TaggedCard::SEEDED.inspect}" unless CardIndex::Tagged
 raise "GROUPED=#{CardIndex::TaggedCard::GROUPED.inspect}" unless CardIndex::TaggedCard::GROUPED == 2
 raise "CONFIG=#{CardIndex::TaggedCard::CONFIG.label.inspect}" unless CardIndex::TaggedCard::CONFIG.label == "zcfg"
 raise "tag_count=#{CardIndex::TaggedCard.new(id: 1, tags: ["a", "b"]).tag_count}" unless CardIndex::TaggedCard.new(id: 1, tags: ["a", "b"]).tag_count == 2
+raise "AOwner::Record::BUILD=#{AOwner::Record::BUILD.call.label.inspect}" unless AOwner::Record::BUILD.call.label == "zcfg"
+raise "AOwner::Record::EAGER=#{AOwner::Record::EAGER.tag.inspect}" unless AOwner::Record::EAGER.tag == "zhelp"
+raise "ZConfig::RECORD=#{ZConfig::RECORD.inspect}" unless ZConfig::RECORD == AOwner::Record
+raise "DeferredOwner::Record::BUILD=#{DeferredOwner::Record::BUILD.call.tag.inspect}" unless DeferredOwner::Record::BUILD.call.tag == "deferred-ok"
+raise "DeferredOwner::Record::EAGER=#{DeferredOwner::Record::EAGER.tag.inspect}" unless DeferredOwner::Record::EAGER.tag == "zhelp"
+raise "DeferredTarget::RECORD=#{DeferredTarget::RECORD.inspect}" unless DeferredTarget::RECORD == DeferredOwner::Record
+raise "ServiceOwner::Record::BUILD=#{ServiceOwner::Record::BUILD.call.tag.inspect}" unless ServiceOwner::Record::BUILD.call.tag == "svc-ok"
+raise "ServiceTarget::RECORD=#{ServiceTarget::RECORD.inspect}" unless ServiceTarget::RECORD == ServiceOwner::Record
 
 req = ->(path) {
   out = StringIO.new
@@ -294,4 +361,89 @@ end
     .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
     .collect();
     assert!(ingest_app_from_tree(tree).is_err());
+}
+
+#[test]
+fn stored_closure_in_data_const_set_does_not_emit_premature_header_require() {
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+        (
+            "app/models/a_owner.rb",
+            r#"class AOwner
+  Record = Data.define(:value) do
+    const_set(:BUILD, -> { ZConfig.new })
+    const_set(:EAGER, (-> { ZHelper.new }).call)
+
+    def value_copy
+      value
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/models/deferred_owner.rb",
+            r#"class DeferredOwner
+  def self.seed_value
+    42
+  end
+
+  SEED = seed_value
+
+  Record = Data.define(:value) do
+    const_set(:BUILD, -> { DeferredTarget.new })
+    const_set(:EAGER, proc { ZHelper.new }.call)
+
+    def value_copy
+      value
+    end
+  end
+end
+"#,
+        ),
+        ("app/models/z_config.rb", "class ZConfig\n  RECORD = AOwner::Record\nend\n"),
+        ("app/models/z_helper.rb", "class ZHelper\nend\n"),
+        ("app/models/deferred_target.rb", "class DeferredTarget\n  RECORD = DeferredOwner::Record\nend\n"),
+        ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 2026_01_01_000000) do\nend\n"),
+    ]
+    .iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
+    let files = roundhouse::emit::ruby::emit_library(&app);
+    let content_of = |name: &str| {
+        files
+            .iter()
+            .find(|f| f.path.to_string_lossy().ends_with(name))
+            .map(|f| f.content.as_str())
+            .unwrap_or_else(|| {
+                let paths: Vec<_> = files.iter().map(|f| f.path.display().to_string()).collect();
+                panic!("missing emitted {name}; emitted files: {paths:?}")
+            })
+    };
+
+    let a_owner = content_of("app/models/aowner.rb");
+    let a_header = a_owner.split("class AOwner").next().unwrap_or("");
+    assert!(
+        !a_header.contains("require_relative \"zconfig\""),
+        "stored closure must not promote zconfig to aowner header:\n{a_owner}"
+    );
+    assert!(
+        a_header.contains("require_relative \"zhelper\""),
+        "immediately invoked closure must stay in aowner header:\n{a_owner}"
+    );
+
+    let deferred_owner = content_of("app/models/deferred_owner.rb");
+    let d_header = deferred_owner.split("class DeferredOwner").next().unwrap_or("");
+    assert!(
+        !d_header.contains("require_relative \"deferred_target\""),
+        "stored closure must not promote deferred_target to deferred_owner header:\n{deferred_owner}"
+    );
+    assert!(
+        d_header.contains("require_relative \"zhelper\""),
+        "immediately invoked proc must stay in deferred_owner header:\n{deferred_owner}"
+    );
 }

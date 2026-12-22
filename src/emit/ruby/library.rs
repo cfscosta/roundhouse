@@ -1022,13 +1022,24 @@ fn invoked_lambda(expr: &Expr) -> Option<&Expr> {
     let ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node else {
         return None;
     };
-    if !matches!(method.as_str(), "call" | "[]") {
+    if !matches!(method.as_str(), "call" | "[]" | "yield" | "===") {
         return None;
     }
     match &*recv.node {
         ExprNode::Lambda { .. } => Some(recv),
         ExprNode::Send { recv: None, method, args, block: Some(block), .. }
             if args.is_empty() && matches!(method.as_str(), "lambda" | "proc") =>
+        {
+            Some(block)
+        }
+        ExprNode::Send { recv: Some(proc_recv), method, args, block: Some(block), .. }
+            if args.is_empty()
+                && method.as_str() == "new"
+                && matches!(
+                    &*proc_recv.node,
+                    ExprNode::Const { path }
+                        if path.iter().filter(|p| !p.as_str().is_empty()).map(|p| p.as_str()).eq(["Proc"])
+                ) =>
         {
             Some(block)
         }
@@ -1098,7 +1109,7 @@ fn walk_load_time_paths_on(expr: &Expr, owner: &LibraryClass, side: MethodReceiv
         }
         let stores_block = matches!(method.as_str(), "proc" | "lambda")
             || (method.as_str() == "new" && matches!(recv.as_ref().map(|recv| &*recv.node),
-                Some(ExprNode::Const { path }) if path.len() == 1 && path[0].as_str() == "Proc"));
+                Some(ExprNode::Const { path }) if path.iter().filter(|p| !p.as_str().is_empty()).map(|p| p.as_str()).eq(["Proc"])));
         if !stores_block {
             if let Some(block) = block {
                 let body = match &*block.node { ExprNode::Lambda { body, .. } => body, _ => block };
@@ -11844,6 +11855,33 @@ fn emit_library_class_decl_inner(
         }
         paths.iter().filter_map(|p| resolve(p, load_time)).collect()
     };
+    let resolve_factory_const = |fc_val: &Expr, factory: &LibraryClass| -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut load_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+        walk_load_time_paths(fc_val, factory, &mut BTreeSet::new(), &mut load_paths);
+        let mut reached: BTreeSet<Vec<String>> = BTreeSet::new();
+        walk_load_time_callee_paths(fc_val, Some((factory, MethodReceiver::Class)), classes, &mut BTreeSet::new(), &mut reached, 6);
+        let own = source_gem_dir(app, lc);
+        let gems: BTreeSet<String> = reached
+            .iter()
+            .filter_map(|path| classes.iter().find(|c| c.name.0.as_str() == path.join("::")))
+            .chain(load_time_callee_receivers(fc_val, classes))
+            .filter_map(|c| source_gem_dir(app, c))
+            .filter(|g| own.as_ref() != Some(g))
+            .collect();
+        for c in classes.iter().filter(|c| source_gem_dir(app, c).is_some_and(|g| gems.contains(&g))) {
+            reached.insert(c.name.0.as_str().split("::").map(str::to_string).collect());
+        }
+        load_paths.extend(reached);
+        let load_reqs: BTreeSet<String> = load_paths.iter().filter_map(|p| resolve(p, true)).collect();
+        let mut all_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+        walk_const_paths(fc_val, &mut all_paths);
+        let stored_reqs: BTreeSet<String> = all_paths
+            .iter()
+            .filter_map(|p| resolve(p, false))
+            .filter(|r| !load_reqs.contains(r))
+            .collect();
+        (load_reqs, stored_reqs)
+    };
     // Initializers and eager constants share the source's load-time order,
     // including when a dependency requires closing and reopening the class.
     enum BodyItem<'a> {
@@ -11952,6 +11990,7 @@ fn emit_library_class_decl_inner(
     // Every require the file needs at its TOP: the class-body calls and
     // deferred constants (both run at load), and the method bodies.
     let mut body_requires: BTreeSet<String> = BTreeSet::new();
+    let mut tail_requires: BTreeSet<String> = BTreeSet::new();
     // Not a call the body drops (a Concern's `included do` the splice could not
     // carry, reported as a residue): it never runs in this file, so what it names
     // is no load-time need of it. Requiring it anyway closes a cycle against the
@@ -11969,10 +12008,9 @@ fn emit_library_class_decl_inner(
         body_requires.extend(resolve_all(&lc.constants[i].1, true));
         if let Some(factory) = lifted_data_factory(lc, lc.constants[i].0.as_str(), classes, factories) {
             for (_, fc_val) in &factory.constants {
-                let mut paths = BTreeSet::new();
-                walk_load_time_paths(fc_val, factory, &mut BTreeSet::new(), &mut paths);
-                body_requires.extend(paths.iter().filter_map(|p| resolve(p, true)));
-                body_requires.extend(resolve_all(fc_val, true));
+                let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
+                body_requires.extend(load_reqs);
+                tail_requires.extend(stored_reqs);
             }
         }
     }
@@ -12018,7 +12056,6 @@ fn emit_library_class_decl_inner(
         .filter(|class| **class != name && descends(class))
         .filter_map(|class| resolve(&class.split("::").map(str::to_string).collect(), false))
         .collect();
-    let mut tail_requires: BTreeSet<String> = BTreeSet::new();
     let factory_methods: Vec<&MethodDef> = lc
         .constants
         .iter()
@@ -12177,16 +12214,16 @@ fn emit_library_class_decl_inner(
     // looks at this class's constants is churn (lobsters' `Markdowner`
     // requiring `user`), so the trigger is a required file whose own
     // load-time code reads one of the constants above it.
-    let per_body: Vec<BTreeSet<String>> =
-        body.iter().map(|(_, item)| match item {
+    let mut per_body: Vec<BTreeSet<String>> = Vec::with_capacity(body.len());
+    for (_, item) in &body {
+        let reqs = match item {
             BodyItem::Constant(i, expr) => {
                 let mut reqs = resolve_all(expr, true);
                 if let Some(factory) = lifted_data_factory(lc, lc.constants[*i].0.as_str(), classes, factories) {
                     for (_, fc_val) in &factory.constants {
-                        let mut paths = BTreeSet::new();
-                        walk_load_time_paths(fc_val, factory, &mut BTreeSet::new(), &mut paths);
-                        reqs.extend(paths.iter().filter_map(|p| resolve(p, true)));
-                        reqs.extend(resolve_all(fc_val, true));
+                        let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
+                        reqs.extend(load_reqs);
+                        tail_requires.extend(stored_reqs);
                     }
                 }
                 reqs
@@ -12196,7 +12233,9 @@ fn emit_library_class_decl_inner(
             }
             BodyItem::Include(inc) | BodyItem::Load(inc) => late_require(inc),
             BodyItem::Method(_) => BTreeSet::new(),
-        }).collect();
+        };
+        per_body.push(reqs);
+    }
     let mut splits = std::collections::BTreeMap::new();
     for p in 1..per_body.len() {
         let mut before: BTreeSet<String> = body_requires.clone();
@@ -12231,7 +12270,7 @@ fn emit_library_class_decl_inner(
     }
     body_requires.retain(|r| !requires.contains(r));
     requires.extend(body_requires);
-    tail_requires.retain(|r| !requires.contains(r));
+    tail_requires.retain(|r| !requires.contains(r) && !deferred_requires.contains(r));
     for r in &requires {
         writeln!(s, "require_relative {r:?}").unwrap();
     }
@@ -14928,6 +14967,60 @@ fn source_gem_dir(app: &App, c: &LibraryClass) -> Option<String> {
     let path = app.source_path(file)?;
     let (_, rest) = path.split_once("source_gems/")?;
     Some(rest.split('/').next()?.to_string())
+}
+
+/// The classes of `classes` a load-time call in `e` names as its receiver,
+/// skipping stored closure bodies while walking immediately invoked closures.
+fn load_time_callee_receivers<'c>(e: &Expr, classes: &'c [LibraryClass]) -> Vec<&'c LibraryClass> {
+    let mut out = Vec::new();
+    fn walk<'c>(e: &Expr, classes: &'c [LibraryClass], out: &mut Vec<&'c LibraryClass>) {
+        if let Some(closure) = invoked_lambda(e) {
+            if let ExprNode::Lambda { extra_params, body, .. } = &*closure.node {
+                for p in extra_params {
+                    if let Some(default) = &p.default {
+                        walk(default, classes, out);
+                    }
+                }
+                walk(body, classes, out);
+            } else {
+                walk(closure, classes, out);
+            }
+        }
+        if matches!(&*e.node, ExprNode::Lambda { .. }) {
+            return;
+        }
+        if let ExprNode::Send { recv, method, args, block, .. } = &*e.node {
+            if let Some(r) = recv
+                && let ExprNode::Const { path } = &*r.node
+            {
+                let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+                if let Some(c) = classes.iter().find(|c| c.name.0.as_str() == name) {
+                    out.push(c);
+                }
+            }
+            for child in recv.iter().chain(args.iter()) {
+                walk(child, classes, out);
+            }
+            let stores_block = matches!(method.as_str(), "proc" | "lambda")
+                || (method.as_str() == "new"
+                    && matches!(
+                        recv.as_ref().map(|r| &*r.node),
+                        Some(ExprNode::Const { path })
+                            if path.iter().filter(|p| !p.as_str().is_empty()).map(|p| p.as_str()).eq(["Proc"])
+                    ));
+            if !stores_block && let Some(block) = block {
+                let body = match &*block.node {
+                    ExprNode::Lambda { body, .. } => body,
+                    _ => block,
+                };
+                walk(body, classes, out);
+            }
+            return;
+        }
+        e.node.for_each_child(&mut |child| walk(child, classes, out));
+    }
+    walk(e, classes, &mut out);
+    out
 }
 
 /// The classes of `classes` a call in `e` names as its receiver (`TZInfo::Timezone.all`).
