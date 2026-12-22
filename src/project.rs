@@ -13576,6 +13576,7 @@ fn patch_stub_lifecycle(helper: &mut String, with_mocha: bool) {
         };
         helper.replace_range(at..at + SETUP.len(), &with_include);
     }
+    // Not left to the next setup's clears: the shim loads the fixtures before it, and their ERB would read this test's stubs.
     // The slots' own verifies run in teardown whether or not the gem is
     // there: a count filed by `expect_<m>(n)` and not met raises here,
     // which the autorun shim charges to the test that filed it — the
@@ -13584,10 +13585,10 @@ fn patch_stub_lifecycle(helper: &mut String, with_mocha: bool) {
     if let Some(at) = helper.find(TEARDOWN) {
         let verified = if with_mocha {
             format!(
-                "  def teardown\n{verifies}    mocha_verify if defined?(Mocha)\n  ensure\n    mocha_teardown if defined?(Mocha)\n  end"
+                "  def teardown\n{verifies}    mocha_verify if defined?(Mocha)\n  ensure\n{clears}    mocha_teardown if defined?(Mocha)\n  end"
             )
         } else {
-            format!("  def teardown\n{verifies}  end")
+            format!("  def teardown\n{verifies}  ensure\n{clears}  end")
         };
         helper.replace_range(at..at + TEARDOWN.len(), &verified);
     }
