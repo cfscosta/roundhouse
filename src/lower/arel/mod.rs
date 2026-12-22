@@ -466,8 +466,8 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
         (u_pos, u_kw)
     };
 
-    // Propagate forwarding helpers (`def outer(scope); inner(scope); end`) up to 4 hops.
-    for _ in 0..4 {
+    // Propagate forwarding helpers (`def outer(scope); inner(scope); end`), as far as `relation_params` follows them.
+    loop {
         let (u_pos, u_kw) = build_unambiguous(&refined_pos, &refined_kw, &counted_only_pos, &counted_only_kw);
         let snapshot = RelationArgCalleeSlots {
             positional: refined_pos.clone(),
@@ -1336,29 +1336,8 @@ fn rewrite_arel_inner(
         if let Some(r) = recv {
             changed |= rewrite_arel_inner(r, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         }
-        let recv_ref = recv.as_ref();
-        for (idx, a) in args.iter_mut().enumerate() {
-            if relation_arg_slots.keeps_positional(recv_ref, method, idx, caller_ctx)
-                && is_liftable_multi_row_select(a, schema, registry, assocs)
-            {
-                changed |= rewrite_arel_branch_keeping_relation(a, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
-            } else if let ExprNode::Hash { entries, .. } = &mut *a.node {
-                for (k, v) in entries {
-                    changed |= rewrite_arel_inner(k, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
-                    let keep_kw = matches!(
-                        &*k.node,
-                        ExprNode::Lit { value: crate::expr::Literal::Sym { value: kw } }
-                            if relation_arg_slots.keeps_keyword(recv_ref, method, kw, caller_ctx)
-                    );
-                    if keep_kw && is_liftable_multi_row_select(v, schema, registry, assocs) {
-                        changed |= rewrite_arel_branch_keeping_relation(v, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
-                    } else {
-                        changed |= rewrite_arel_inner(v, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
-                    }
-                }
-            } else {
-                changed |= rewrite_arel_inner(a, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
-            }
+        for idx in 0..args.len() {
+            changed |= rewrite_arel_argument(recv.as_ref(), method, args, idx, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         }
         if let Some(b) = block {
             changed |= rewrite_arel_inner(b, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
@@ -1480,6 +1459,43 @@ fn rewrite_arel_branch_keeping_relation(
     rewrite_arel_inner(expr, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor)
 }
 
+/// The `idx`th argument of a call: kept a relation where the callee refines that parameter as one
+/// (`relation_arg_slots`), a value otherwise.
+#[allow(clippy::too_many_arguments)]
+fn rewrite_arel_argument(
+    recv: Option<&Expr>,
+    method: &Symbol,
+    args: &mut [Expr],
+    idx: usize,
+    schema: &Schema,
+    registry: &HashMap<ClassId, ClassInfo>,
+    assocs: &[crate::lower::model_associations::AssociationEdge],
+    refined: &RefinedNames,
+    ruby_read_values: Option<&StringEnums>,
+    scopes: &crate::det::HashSet<crate::ident::Symbol>,
+    relation_arg_slots: &RelationArgCalleeSlots,
+    caller_ctx: Option<(&ClassId, crate::dialect::MethodReceiver)>,
+    visitor: SqliteVisitor,
+) -> bool {
+    let mut rewrite = |e: &mut Expr, keep: bool| {
+        let rewrite = if keep && is_liftable_multi_row_select(e, schema, registry, assocs) { rewrite_arel_branch_keeping_relation } else { rewrite_arel_inner };
+        rewrite(e, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor)
+    };
+    let keep = relation_arg_slots.keeps_positional(recv, method, idx, caller_ctx);
+    let a = &mut args[idx];
+    if let ExprNode::Hash { entries, .. } = &mut *a.node {
+        let mut changed = false;
+        for (k, v) in entries {
+            changed |= rewrite(k, false);
+            let keep = matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value: kw } }
+                if relation_arg_slots.keeps_keyword(recv, method, kw, caller_ctx));
+            changed |= rewrite(v, keep);
+        }
+        return changed;
+    }
+    rewrite(a, keep)
+}
+
 /// Rewrite value positions inside a chain-receiver spine WITHOUT
 /// claiming the spine itself: every Send along the receiver path feeds
 /// its value to an unlifted relation refiner, so materializing one
@@ -1503,13 +1519,18 @@ fn rewrite_arel_spine_args(
 ) -> bool {
     let mut changed = false;
     let reads_from = typed_from_source(expr, registry).is_some();
-    if let ExprNode::Send { recv, args, block, .. } = &mut *expr.node {
+    if let ExprNode::Send { recv, method, args, block, .. } = &mut *expr.node {
         if let Some(r) = recv {
             changed |= rewrite_arel_spine_args(r, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         }
-        for (i, a) in args.iter_mut().enumerate() {
-            let rewrite = if reads_from && i == 0 { rewrite_arel_branch_keeping_relation } else { rewrite_arel_inner };
-            changed |= rewrite(a, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
+        for i in 0..args.len() {
+            changed |= if reads_from && i == 0 {
+                rewrite_arel_branch_keeping_relation(&mut args[i], schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor)
+            } else if ruby_read_values.is_some() {
+                rewrite_arel_argument(recv.as_ref(), method, args, i, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor)
+            } else {
+                rewrite_arel_inner(&mut args[i], schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor)
+            };
         }
         if let Some(b) = block {
             changed |= rewrite_arel_inner(b, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);

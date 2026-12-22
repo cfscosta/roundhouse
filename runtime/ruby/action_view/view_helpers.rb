@@ -425,18 +425,19 @@ module ActionView
       query = to_query(params)
       return "" if query.empty?
       anchor = ""
-      kept = [""]
-      kept.pop
+      out = ""
+      # Not an Array of the parts joined at the end: Rust pushes a String where it typed the list `&str`, and Elixir has no `pop`.
       query.split("&").each do |part|
         if part.start_with?("anchor=")
           anchor = part[7, part.length - 7].to_s
         elsif part == "anchor"
           anchor = ""
+        elsif out.empty?
+          out = "?" + part
         else
-          kept << part
+          out = out + "&" + part
         end
       end
-      out = kept.empty? ? "" : "?" + kept.join("&")
       anchor.empty? ? out : out + "#" + anchor
     end
 

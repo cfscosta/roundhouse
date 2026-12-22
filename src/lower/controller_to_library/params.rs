@@ -2513,8 +2513,11 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
             });
         }
         methods.push(synth_to_h(spec));
-        methods.push(synth_to_hash(&spec.class_id));
-        methods.push(synth_slice(spec));
+        // Not on the strict targets: `slice(*keys)` tests a Symbol and a String against one list, which Swift does not compile.
+        if spec.ruby_values {
+            methods.push(synth_to_hash(&spec.class_id));
+            methods.push(synth_slice(spec));
+        }
         if spec.lookup_methods.contains(&Symbol::from("require")) {
             methods.push(super::params_values::require_method(spec));
         }

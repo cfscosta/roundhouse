@@ -3291,6 +3291,8 @@ fn pending_change_methods(col: &Column) -> Vec<(Symbol, &'static str, Ty)> {
         (Symbol::from(format!("{n}_change")), "attribute_change", Ty::Untyped),
         (Symbol::from(format!("{n}_in_database")), "attribute_in_database", Ty::Untyped),
         (Symbol::from(format!("saved_change_to_{n}")), "saved_change_to_attribute", Ty::Untyped),
+        // ActiveModel::Dirty's name for that same pair.
+        (Symbol::from(format!("{n}_previous_change")), "saved_change_to_attribute", Ty::Untyped),
         (Symbol::from(format!("{n}_before_last_save")), "attribute_before_last_save", Ty::Untyped),
     ]
 }
@@ -3362,9 +3364,7 @@ fn demanded_names(models: &[Model]) -> std::rc::Rc<crate::det::HashSet<Symbol>> 
 /// callers in practice are the models' own validations and callbacks
 /// (lobsters' User `username_changed?`, campfire's Room `type_was`),
 /// sometimes on another model's record. A library class's sends reach
-/// it through `mixin_sends`. A controller or view calling
-/// `<col>_changed?` is not seen; that is a runtime NoMethodError, the
-/// state every such call was in before this synthesis existed.
+/// it through `mixin_sends`, and so do a controller's and a view's.
 fn model_body_names(models: &[Model]) -> crate::det::HashSet<Symbol> {
     #[cfg(test)]
     lookup_test_support::BUILDS.with(|n| n.set(n.get() + 1));
@@ -4517,7 +4517,7 @@ fn synth_initialize(
             .collect();
         for field in virtual_writer_fields(model, table) {
             // Not a has_many with a writer: it is assigned below, once, after the association state is set up.
-            if handled.contains(&field) || has_many_assigned_by_writer(model, through_joins).contains(&field) {
+            if handled.contains(&field) || associations_assigned_by_writer(model, through_joins, runtime_relation).contains(&field) {
                 continue;
             }
             let lookup = Expr::new(
@@ -4568,12 +4568,16 @@ fn synth_initialize(
     // an empty shell until its columns land, and the factory fires the
     // hook itself once they have.
     let mut assoc_writes: Vec<Expr> = Vec::new();
-    // A has_many's writer, as Rails' `new(tags: [...])` assigns through it: a through association's collection writer,
+    // A has_many's or has_one's writer, as Rails' `new(tags: [...])` assigns through it: a through association's collection writer,
     // or one the model has, after the association state is set up and before `after_initialize`. Not skipped as an unknown key: the records were dropped silently (lobsters' /cabinet builds
     // `Story.new(tags: [Tag.last])` and rendered no tag).
-    let assigned = has_many_assigned_by_writer(model, through_joins);
+    let assigned = associations_assigned_by_writer(model, through_joins, runtime_relation);
     for assoc in model.associations() {
-        let Association::HasMany { name, target, .. } = assoc else { continue };
+        let (name, target, many) = match assoc {
+            Association::HasMany { name, target, .. } => (name, target, true),
+            Association::HasOne { name, target, .. } => (name, target, false),
+            _ => continue,
+        };
         let writer = Symbol::from(format!("{}=", name.as_str()));
         if !assigned.contains(name) {
             continue;
@@ -4586,7 +4590,10 @@ fn synth_initialize(
             Span::synthetic(),
             ExprNode::Cast {
                 value: lookup,
-                target_ty: Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: target.clone(), args: vec![].into() }) },
+                target_ty: {
+                    let record = Ty::Class { id: target.clone(), args: vec![].into() };
+                    if many { Ty::Array { elem: std::sync::Arc::new(record) } } else { record }
+                },
             },
         );
         let assign = Expr::new(
@@ -4598,7 +4605,13 @@ fn synth_initialize(
             Span::synthetic(),
             ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("[]"), args: vec![lit_sym(name.clone())], block: None, parenthesized: false },
         );
-        assoc_writes.push(guard_unless_nil(present, assign));
+        // Rails assigns a nil has_one too, which leaves the association loaded.
+        assoc_writes.push(if many {
+            guard_unless_nil(present, assign)
+        } else {
+            let given = bool_send(var_ref(attrs.clone()), "key?", lit_sym(name.clone()));
+            Expr::new(Span::synthetic(), ExprNode::If { cond: given, then_branch: assign, else_branch: nil_lit() })
+        });
     }
 
     stmts.extend(assoc_writes);
@@ -7093,15 +7106,35 @@ pub(super) fn permitted_assocs(
 /// synthesized one (lobsters' `def category_name=`; `permit_writer_filter`
 /// holds the pair together). A `belongs_to` name is in the set too; the
 /// callers that route it differently skip it themselves.
-/// The has_many names `new(attrs)` assigns through the association's writer: a through association's collection
-/// writer, or one the model defines.
-fn has_many_assigned_by_writer(model: &Model, through_joins: &super::associations::ThroughJoins) -> Vec<Symbol> {
+/// The has_many and has_one names `new(attrs)` assigns through the association's writer: a through association's
+/// collection writer, an autosaved has_one's, or one the model defines (`ingest::has_one_write` writes it there).
+fn associations_assigned_by_writer(
+    model: &Model,
+    through_joins: &super::associations::ThroughJoins,
+    runtime_relation: super::RuntimeRelation,
+) -> Vec<Symbol> {
+    let defined = |name: &Symbol| super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", name.as_str())));
     model
         .associations()
         .filter_map(|assoc| match assoc {
-            Association::HasMany { name, .. }
-                if through_joins.writer(name)
-                    || super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", name.as_str()))) =>
+            Association::HasMany { name, .. } if through_joins.writer(name) || defined(name) => Some(name.clone()),
+            Association::HasOne { name, through: None, .. } if runtime_relation == super::RuntimeRelation::Present && defined(name) => Some(name.clone()),
+            _ => None,
+        })
+        .chain(autosaved_has_ones(model, runtime_relation))
+        .collect()
+}
+
+/// A has_one whose writer the shared lowerer synthesizes. Not on a strict target, where the slot it is handed is untyped.
+fn autosaved_has_ones(model: &Model, runtime_relation: super::RuntimeRelation) -> Vec<Symbol> {
+    if runtime_relation != super::RuntimeRelation::Present {
+        return Vec::new();
+    }
+    model
+        .associations()
+        .filter_map(|assoc| match assoc {
+            Association::HasOne { name, autosave: true, through: None, .. }
+                if !super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", name.as_str()))) =>
             {
                 Some(name.clone())
             }
@@ -7239,6 +7272,10 @@ fn synth_mass_attribute_writer(model: &Model, table: &Table) -> MethodDef {
         if !private {
             writes.push((field, send(self_ref(), &setter, vec![raw()])));
         }
+    }
+    for name in autosaved_has_ones(model, super::RuntimeRelation::Present) {
+        let setter = format!("{}=", name.as_str());
+        writes.push((name, send(self_ref(), &setter, vec![raw()])));
     }
     let unknown = send(
         self_ref(),
@@ -7502,7 +7539,14 @@ fn synth_update_hash(
     let typed_store: std::collections::BTreeSet<Symbol> =
         crate::lower::typed_store::typed_store_decls(&model.body).into_iter().flat_map(|(_, attrs)| attrs.into_iter().map(|a| a.name)).collect();
     let mut typed_store_arms: Vec<crate::expr::Arm> = Vec::new();
-    for field in virtual_writer_fields(model, table) {
+    let has_ones: Vec<Symbol> = model
+        .associations()
+        .filter_map(|a| match a {
+            Association::HasOne { name, through: None, .. } if runtime_relation == super::RuntimeRelation::Present => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    for field in virtual_writer_fields(model, table).into_iter().chain(autosaved_has_ones(model, runtime_relation)) {
         if assoc_names.contains(&field) {
             continue;
         }
@@ -7539,7 +7583,8 @@ fn synth_update_hash(
             typed_store_arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: field.clone() } }, guard: None, body: assign });
             continue;
         }
-        stmts.push(if password_field {
+        // A nil has_one is assigned: it takes the old target off.
+        stmts.push(if password_field || has_ones.contains(&field) {
             when_present(&field, assign)
         } else {
             guard_unless_nil(lookup(&field), assign)
