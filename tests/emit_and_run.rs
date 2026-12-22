@@ -94,6 +94,8 @@ mod scheduled_jobs;
 mod recurring_tasks;
 #[path = "emit_and_run/inertia_runtime_props.rs"]
 mod inertia_runtime_props;
+#[path = "emit_and_run/grouped_aggregates.rs"]
+mod grouped_aggregates;
 #[path = "emit_and_run/form_builder_fields.rs"]
 mod form_builder_fields;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]

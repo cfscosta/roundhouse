@@ -1588,7 +1588,10 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1252 with `Relation#find` given a block (+1 in active_record/relation.rb: the block's answer is read
     // by truthiness, as `detect`'s is). The ceiling is the measure.
     // MEASURED 1253 merging the two above.
-    const CEILING: usize = 1253;
+    // MEASURED 1256 with the grouped aggregates' Hashes (`group_sum`, `group_sum_integer`, `group_count_of`): each
+    // files its rows under a group key, which is whatever the grouped column holds, as `group_count`'s is (+3 in
+    // active_record/relation.rb). The ceiling is the measure.
+    const CEILING: usize = 1256;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
