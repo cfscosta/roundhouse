@@ -97,7 +97,7 @@ pub(crate) fn expand(app: &mut App) {
                     });
                     let skip = inverse.map(|i| format!("        next if attribute == \"{i}\" && error.type.to_s == \"blank\"\n")).unwrap_or_default();
                     let copied = super::nested_attributes::copied_errors(n, &super::nested_attributes::humanize(n), &skip);
-                    (format!("{n}_loaded?"), n.to_string(), "    return if record.marked_for_destruction?\n", format!("    child = record\n    return if child.valid?\n    added = []\n{copied}"))
+                    (format!("{n}_loaded?"), format!("self.{n}"), "    return if record.marked_for_destruction?\n", format!("    child = record\n    return if child.valid?\n    added = []\n{copied}"))
                 } else {
                     (format!("@{n}_loaded"), format!("@{n}_cache"), "", format!("    errors.add(:{n}, :invalid) unless record.valid?\n"))
                 };
