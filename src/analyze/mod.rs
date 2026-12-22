@@ -7450,6 +7450,7 @@ impl Analyzer {
     ) -> Vec<(ParamKey, Vec<Ty>)> {
         let mut placed: HashMap<(&ClassId, &Symbol, SiteRecv, Option<&Symbol>), Vec<ParamKey>> = HashMap::default();
         let mut children: Option<HashMap<&ClassId, Vec<&ClassId>>> = None;
+        let mut lookups: Option<ModuleHosts<'_>> = None;
         let mut observations = Vec::new();
         for &(class_id, (_, method, arg_tys, kw_tys, recv, from)) in sites {
             let keys = placed
@@ -7458,7 +7459,12 @@ impl Analyzer {
                     let Some(key) = self.param_key(defined, class_id.clone(), method.clone(), *recv) else { return Vec::new() };
                     let children = children.get_or_insert_with(|| self.subclasses_by_parent());
                     let below = self.overrides_below(children, defined, class_id, &key, from.as_ref());
-                    std::iter::once(key).chain(below).collect()
+                    let beside = if *recv == SiteRecv::Instance && !defined.contains(&key) && self.classes.get(class_id).is_some_and(|c| c.is_module) {
+                        lookups.get_or_insert_with(|| self.module_hosts(defined)).answers(defined, class_id, method)
+                    } else {
+                        Vec::new()
+                    };
+                    std::iter::once(key).chain(below).chain(beside).collect()
                 })
                 .clone();
             for key in keys {
@@ -7539,6 +7545,35 @@ impl Analyzer {
             }
         }
         children
+    }
+
+    fn module_hosts<'a>(&'a self, defined: &'a BTreeSet<ParamKey>) -> ModuleHosts<'a> {
+        fn modules<'a>(classes: &'a HashMap<ClassId, ClassInfo>, of: &ClassId, out: &mut Vec<&'a ClassId>) {
+            let Some(info) = classes.get(of) else { return };
+            for module in info.includes.iter().rev() {
+                if !out.contains(&module) {
+                    out.push(module);
+                    modules(classes, module, out);
+                }
+            }
+        }
+        let mut hosts = ModuleHosts { lookups: Vec::new(), by_module: HashMap::default(), names: defined.iter().map(|key| &key.1).collect() };
+        for id in self.classes.keys() {
+            let mut lookup = Vec::new();
+            let mut cur = Some(id);
+            while let Some(class) = cur.filter(|c| !lookup.contains(c) && lookup.len() < 512) {
+                lookup.push(class);
+                modules(&self.classes, class, &mut lookup);
+                cur = self.classes.get(class).and_then(|c| c.parent.as_ref());
+            }
+            if lookup.len() > 1 {
+                for module in lookup.iter().filter(|c| self.classes.get(**c).is_some_and(|c| c.is_module)) {
+                    hosts.by_module.entry(*module).or_default().push(hosts.lookups.len());
+                }
+                hosts.lookups.push(lookup);
+            }
+        }
+        hosts
     }
 
     /// The `def`s of `key`'s method that subclasses of the receiver's class put in front of `key`'s: Ruby runs them when the receiver is one of those subclasses.
@@ -7824,15 +7859,6 @@ impl Analyzer {
         // any order-sensitive join) leaks into the emitted signature.
         let mut targets = targets;
         targets.sort_by(|a, b| a.0.cmp(&b.0));
-        // A module's calls on its own `self` of a method it does not define: the class that includes both answers, with
-        // its own `def` or another of its modules' (aasm's persistence module calls one its ORM module defines).
-        let mut adrift: HashMap<&ClassId, Vec<&ParamKey>> = HashMap::default();
-        for key in self.inferred_params.keys() {
-            if module_methods.get(&key.0).is_some_and(|names| !names.contains(&key.1)) {
-                adrift.entry(&key.0).or_default().push(key);
-            }
-        }
-        let mut answered: BTreeSet<(&ParamKey, ClassId)> = BTreeSet::new();
         let mut adds: Vec<(ParamKey, Vec<Ty>)> = Vec::new();
         let mut open_adds: Vec<(ParamKey, usize)> = Vec::new();
         let mut defaulted_adds: Vec<(ParamKey, usize)> = Vec::new();
@@ -7882,23 +7908,6 @@ impl Analyzer {
                             }
                         }
                     }
-                }
-            }
-            for key in queue.iter().filter_map(|m| adrift.get(m)).flatten() {
-                let answers: Vec<&ClassId> = if owned.contains(&(id.clone(), key.1.clone())) {
-                    vec![&id]
-                } else {
-                    queue.iter().filter(|m| module_methods.get(*m).is_some_and(|names| names.contains(&key.1))).collect()
-                };
-                for answer in answers {
-                    if !answered.insert((*key, answer.clone())) {
-                        continue;
-                    }
-                    let to: ParamKey = (answer.clone(), key.1.clone(), key.2);
-                    let Some(tys) = self.inferred_params.get(*key) else { continue };
-                    adds.push((to.clone(), tys.clone()));
-                    open_adds.extend((0..tys.len()).filter(|i| self.open_param_slots.contains(&((*key).clone(), *i))).map(|i| (to.clone(), i)));
-                    defaulted_adds.extend(defaulted.range(((*key).clone(), 0)..((*key).clone(), usize::MAX)).map(|(_, i)| (to.clone(), *i)));
                 }
             }
         }
@@ -11774,6 +11783,32 @@ enum SiteRecv {
     Class,
     // Not `Class`: `x.class` also reaches class methods a gem defines, which no `def` here owns.
     DotClass,
+}
+
+/// Where Ruby looks for a method of each class that includes a module, nearest first: its own `def`s, its modules' with
+/// the last included first, then its parent's.
+struct ModuleHosts<'a> {
+    lookups: Vec<Vec<&'a ClassId>>,
+    by_module: HashMap<&'a ClassId, Vec<usize>>,
+    /// Every method name the app defines: most calls a module leaves to its host are a library's.
+    names: crate::det::HashSet<&'a Symbol>,
+}
+
+impl ModuleHosts<'_> {
+    /// The `def`s a module's call on its own `self` reaches when it defines none itself: in each class that includes
+    /// it, the nearest one (aasm's persistence module calls a method its ORM module defines).
+    fn answers(&self, defined: &BTreeSet<ParamKey>, module: &ClassId, method: &Symbol) -> Vec<ParamKey> {
+        if !self.names.contains(method) {
+            return Vec::new();
+        }
+        let hosts = self.by_module.get(module).into_iter().flatten().map(|i| &self.lookups[*i]);
+        let found: BTreeSet<ParamKey> = hosts
+            .filter_map(|lookup| {
+                lookup.iter().map(|owner| ((*owner).clone(), method.clone(), MethodReceiver::Instance)).find(|key| defined.contains(key))
+            })
+            .collect();
+        found.into_iter().collect()
+    }
 }
 
 /// The last field names the enclosing `def` of a call on its own `self`: a subclass that redefines it never runs this call.
