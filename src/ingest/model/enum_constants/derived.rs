@@ -278,6 +278,22 @@ impl EnumConstants {
         }
     }
 
+    /// `Product.statuses` in the body of `Product`: a constant that is the
+    /// class being loaded, and an enum method nothing is known to redefine.
+    /// Not `singletons_unknown`: one `class << object` in any gem sets it,
+    /// and the bare `statuses`, the same call, does not ask it either.
+    pub(in crate::ingest) fn reads_own_enum(&self, call: &ruby_prism::CallNode<'_>, owners: &[String]) -> bool {
+        let Some(owner) = owners.first() else { return false };
+        call.arguments().is_none()
+            && call.block().is_none()
+            && call
+                .receiver()
+                .and_then(|recv| Self::path(&recv))
+                .and_then(|path| self.resolve_name(&path, owners))
+                .is_some_and(|name| name == *owner)
+            && self.no_known_redefinition(owner, &constant_id_str(&call.name()))
+    }
+
     fn has_enum_attributes(&self, owner: &str, visited: &mut crate::det::HashSet<String>) -> bool {
         if !visited.insert(owner.to_string()) { return false; }
         if self.enum_declarations.get(owner).is_some_and(|declarations| !declarations.is_empty()) {
@@ -443,9 +459,12 @@ impl EnumConstants {
     /// call on `Object` (`Object.const_get(name)`) only refuses the
     /// singleton definitions above, as the enum constant inputs do.
     fn singleton_answers_enum(&self, owner: &str, method: &str) -> bool {
+        !self.singletons_unknown && self.no_known_redefinition(owner, method)
+    }
+
+    fn no_known_redefinition(&self, owner: &str, method: &str) -> bool {
         let last = owner.rsplit("::").next().unwrap_or(owner);
         self.parents.contains_key(owner)
-            && !self.singletons_unknown
             && !self.uncertain_singleton_methods.contains(method)
             && !self.singleton_methods.contains(&(last.to_string(), method.to_string()))
             && !self.singleton_methods.contains(&(last.to_string(), "enum".to_string()))

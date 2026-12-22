@@ -31,6 +31,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::dialect::{Model, ValidationRule};
+use crate::expr::Literal;
 use crate::ident::Symbol;
 
 /// One attribute with all the checks its validations expand into. The
@@ -290,6 +291,8 @@ fn lit_to_inclusion_value(lit: &crate::expr::Literal) -> Option<InclusionValue> 
 /// so the check cannot fire and the record saves a 0 Rails would have
 /// refused. Those are reported once per validation, as
 /// `uniqueness_gaps_for_target` does, so the emit does not claim them.
+/// `inclusion:` in an enum's labels is the same where one of them stores
+/// 0: the unassigned column reads as that label.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn presence_gaps_for_target(
     app: &crate::App,
@@ -302,10 +305,24 @@ pub fn presence_gaps_for_target(
         let held_table = held.tables.get(&model.table.0);
         for item in &model.body {
             let crate::dialect::ModelBodyItem::Validation { validation, .. } = item else { continue };
-            if !validation.rules.iter().any(|r| matches!(r, ValidationRule::Presence)) {
+            let presence = validation.rules.iter().any(|r| matches!(r, ValidationRule::Presence));
+            if !presence && !includes_label_stored_as_zero(model, validation) {
                 continue;
             }
             let Some(column) = table.columns.iter().find(|c| c.name == validation.attribute) else { continue };
+            if !presence {
+                if starts_at_zero(column) {
+                    let mut d = crate::diagnostic::Diagnostic::unsupported(
+                        item.span(),
+                        Some(Symbol::from(target.as_str())),
+                        format!("validates :{}, inclusion:", validation.attribute.as_str()),
+                        "this target holds the NOT NULL enum column as a number that starts at 0, which one of the listed labels stores, so a record that never assigned it passes the check and saves that label where Rails rejects it",
+                    );
+                    d.severity = crate::diagnostic::Severity::Warning;
+                    out.push(d);
+                }
+                continue;
+            }
             let is_held = held_table
                 .and_then(|t| t.columns.iter().find(|c| c.name == column.name))
                 .is_some_and(|c| c.unset_until_assigned);
@@ -366,6 +383,25 @@ pub fn acceptance_gaps_for_target(
 /// so the check rejects a record that never set it, where a strict
 /// target's number field starts at 0.
 fn presence_reads_unset(model: &crate::dialect::Model, column: &crate::schema::Column) -> bool {
+    starts_at_zero(column)
+        && model.validations().any(|v| v.attribute == column.name && v.rules.iter().any(|r| matches!(r, ValidationRule::Presence)))
+}
+
+/// Whether `validation` lists, by its label, an enum value stored as 0. The
+/// enum's own `validate: true` lists stored values, not labels.
+#[cfg(not(target_arch = "wasm32"))]
+fn includes_label_stored_as_zero(model: &crate::dialect::Model, validation: &crate::dialect::Validation) -> bool {
+    let Some(mapping) = model.enums.get(&validation.attribute) else { return false };
+    validation.rules.iter().any(|rule| {
+        matches!(rule, ValidationRule::Inclusion { values, range: None } if mapping.iter().any(|(label, stored)| {
+            matches!(stored, Literal::Int { value: 0 }) && values.iter().any(|v| matches!(v, Literal::Str { value } if value == label))
+        }))
+    })
+}
+
+/// A NOT NULL number column with no default, which `new` starts at 0 where
+/// Rails reads nil.
+fn starts_at_zero(column: &crate::schema::Column) -> bool {
     use crate::schema::ColumnType;
     let numeric = matches!(
         column.col_type,
@@ -377,7 +413,6 @@ fn presence_reads_unset(model: &crate::dialect::Model, column: &crate::schema::C
         && column.default.is_none()
         && column.default_expression.is_none()
         && column.generated.is_none()
-        && model.validations().any(|v| v.attribute == column.name && v.rules.iter().any(|r| matches!(r, ValidationRule::Presence)))
 }
 
 /// The `presence_reads_unset` columns this model's lowering can hold
