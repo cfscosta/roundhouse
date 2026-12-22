@@ -250,6 +250,11 @@ that leaves a test's tree as it was takes the first push's binary. Only a
 compile that succeeded is kept. Full validation has a store of its own: its
 trees hold the whole blog's boot.
 
+The repository's caches share 10 GB, and what was read longest ago is dropped
+first, so a store is kept only while runs read it. `spinel-build` keeps its
+compiler cache once per Spinel revision for the same reason: one per run was
+4.5 GB of the 10, and every other cache was dropped within the hour.
+
 Not covered yet: `spinel-framework`, and the tests that build through `spin
 build` or `spin test`. A roll's second run on the pinned revision compiles
 without the store, which holds the candidate's binaries.

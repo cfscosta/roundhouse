@@ -434,12 +434,12 @@ jobs:
       - name: Restore Spinel compiler cache
         if: steps.sccache.outcome == 'success'
         # Persist only sccache's C compilation store, not build outputs.
-        # A new key saves refreshed entries as the pinned Spinel advances;
         # sccache validates compiler, flags, source and header contents.
+        # Not a key per run: each run saved 265 MB under a new name, 17 of them were 4.5 GB of the repository's 10 GB, and every other cache was dropped within the hour.
         uses: actions/cache@v6
         with:
           path: ${{ env.SCCACHE_DIR }}
-          key: spinel-sccache-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: spinel-sccache-${{ runner.os }}-${{ runner.arch }}-${{ env.SPINEL_REVISION }}
           restore-keys: spinel-sccache-${{ runner.os }}-${{ runner.arch }}-
       - name: Start sccache server
         if: steps.sccache.outcome == 'success'
