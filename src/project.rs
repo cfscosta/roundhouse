@@ -17306,6 +17306,13 @@ fn walk_dir_into_skipping(
 /// `DatabaseYml`), and anything named for credentials, secrets, passwords
 /// or keys. Encrypted material (`*.ejson`, `credentials.yml.enc`,
 /// `master.key`) has no data extension and is never copied.
+fn has_dot_ext(lower: &str, ext: &str) -> bool {
+    lower.match_indices(ext).any(|(idx, _)| {
+        let end = idx + ext.len();
+        end == lower.len() || lower.as_bytes()[end] == b'.'
+    })
+}
+
 fn is_secret_data_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let stem = lower.split('.').next().unwrap_or(lower.as_str());
@@ -17348,19 +17355,24 @@ fn is_secret_data_name(name: &str) -> bool {
             ".asc",
         ]
         .iter()
-        .any(|ext| lower.ends_with(ext))
+        .any(|ext| has_dot_ext(&lower, ext))
 }
 
 fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
+    fn is_yaml_name(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        has_dot_ext(&lower, ".yml") || has_dot_ext(&lower, ".yaml")
+    }
     fn data_file(rel: &str, name: &str) -> bool {
-        let stripped = name.strip_suffix(".erb").unwrap_or(name);
+        let lower = name.to_ascii_lowercase();
+        let stripped = lower.strip_suffix(".erb").unwrap_or(&lower);
         if [".yml", ".yaml", ".json"].iter().any(|ext| stripped.ends_with(ext)) {
             return true;
         }
         // Non-Ruby data, template, and helper script files under `config/` and
         // `script/` (e.g. `config/board_usage.md`, `script/docker-address-pools`)
         // read via `Rails.root.join(...)`.
-        (rel.starts_with("config/") || rel.starts_with("script/")) && !name.ends_with(".rb")
+        (rel.starts_with("config/") || rel.starts_with("script/")) && !lower.ends_with(".rb")
     }
     let canonical_root = fs::canonicalize(root).ok();
     let mut stack = vec![(root.to_path_buf(), String::new())];
@@ -17381,12 +17393,9 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
             // The target must pass the same exclusions as a file at its own
             // path would: a `config/data.yml` linking to `config/secrets.yml`
             // or `config/database.yml` is not carried.
-            let linked_file = ty.is_symlink()
-                && fs::metadata(entry.path()).is_ok_and(|m| m.is_file())
-                && fs::canonicalize(entry.path()).is_ok_and(|target| {
-                    let Some(inside) = canonical_root.as_ref().and_then(|r| target.strip_prefix(r).ok()) else {
-                        return false;
-                    };
+            let linked_target = if ty.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_file()) {
+                fs::canonicalize(entry.path()).ok().and_then(|target| {
+                    let inside = canonical_root.as_ref().and_then(|r| target.strip_prefix(r).ok())?;
                     let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
                     let excluded = parts.iter().enumerate().any(|(i, part)| {
                         part.starts_with('.')
@@ -17395,10 +17404,19 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
                             || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
                     });
                     let inside_rel = parts.join("/");
-                    !excluded
-                        && inside_rel != "config/database.yml"
-                        && parts.last().is_some_and(|last| data_file(&inside_rel, last))
-                });
+                    let last = parts.last()?;
+                    if !excluded
+                        && !inside_rel.eq_ignore_ascii_case("config/database.yml")
+                        && data_file(&inside_rel, last)
+                    {
+                        Some(last.clone())
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             if ty.is_dir() {
                 // `out/` is the CLI's default output root (`out/<target>`):
                 // walking it would carry the previous emit into the next one.
@@ -17406,9 +17424,17 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
                 if !SKIP_DIRS.contains(&name.as_str()) && !top_skip {
                     stack.push((entry.path(), format!("{rel}/")));
                 }
-            } else if (ty.is_file() || linked_file) && data_file(&rel, &name) && rel != "config/database.yml" {
+            } else if (ty.is_file() || linked_target.is_some())
+                && data_file(&rel, &name)
+                && !rel.eq_ignore_ascii_case("config/database.yml")
+            {
                 // Not UTF-8: `collect_binary_assets` carries what it can.
                 if let Ok(content) = fs::read_to_string(entry.path()) {
+                    let is_yaml = is_yaml_name(&name)
+                        || linked_target.as_deref().is_some_and(is_yaml_name);
+                    if is_yaml && yaml_contains_literal_credentials(&content) {
+                        continue;
+                    }
                     out.push((rel, content));
                 }
             }
@@ -18334,9 +18360,16 @@ mod tests {
         fs::write(root.join("config/api_token.txt"), "tok_123\n").unwrap();
         fs::write(root.join("config/deploy/id_rsa"), "PRIVATE KEY\n").unwrap();
         fs::write(root.join("config/deploy/id_ed25519"), "PRIVATE KEY\n").unwrap();
+        fs::write(root.join("config/server.pem.erb"), "PEM\n").unwrap();
+        fs::write(root.join("config/server.key.bak"), "KEY\n").unwrap();
+        fs::write(root.join("config/app.env.local"), "SECRET=1\n").unwrap();
+        fs::write(root.join("config/service.YML"), "password: example\n").unwrap();
+        fs::write(root.join("config/safe.YML"), "timeout: 5\n").unwrap();
+        fs::write(root.join("config/database.YML"), "test: {}\n").unwrap();
         std::os::unix::fs::symlink(root.join("config/real.yml"), root.join("config/alias.yml")).unwrap();
         std::os::unix::fs::symlink(root.join("config/secrets.yml"), root.join("config/data.yml")).unwrap();
         std::os::unix::fs::symlink(root.join("config/database.yml"), root.join("config/db.yml")).unwrap();
+        std::os::unix::fs::symlink(root.join("config/service.YML"), root.join("config/service_alias.md")).unwrap();
         std::os::unix::fs::symlink(root.join("config/api_token.txt"), root.join("config/token_alias.md")).unwrap();
         std::os::unix::fs::symlink(root.join("config/api_token.txt"), root.join("config/notes.md")).unwrap();
         std::os::unix::fs::symlink(root.join("config/deploy/id_rsa"), root.join("config/deploy/readme.md")).unwrap();
@@ -18351,6 +18384,7 @@ mod tests {
                 "config/alias.yml",
                 "config/board_usage.md",
                 "config/real.yml",
+                "config/safe.YML",
                 "script/docker-address-pools",
             ]
         );
