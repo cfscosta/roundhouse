@@ -5871,6 +5871,7 @@ fn splat_elements(ty: Ty) -> Option<Ty> {
             .into(),
         }),
         Ty::Union { variants } => variants.into_iter().filter_map(splat_elements).reduce(union_of),
+        Ty::Class { ref id, ref args } if id.0.as_str() == "Range" && !args.is_empty() => Some(args[0].clone()),
         other => Some(other.collection_elem().unwrap_or(other)),
     }
 }

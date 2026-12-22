@@ -192,12 +192,20 @@ pub(super) fn collect(
                 // Rails' `delegate_missing_to :target` (active_support/core_ext/module/delegation.rb): the two
                 // methods it defines. The target read through `self`, not bare: a target named `block` or `args`
                 // would read the method's own parameter.
+                let decl_span = node_span(&statement, file);
                 let source = format!(
                     "class {id}\n  def respond_to_missing?(name, include_private = false)\n    self.{target}.respond_to?(name, include_private) || super\n  end\n\n  def method_missing(method, *args, &block)\n    if self.{target}.respond_to?(method)\n      self.{target}.public_send(method, *args, &block)\n    else\n      super\n    end\n  end\nend\n",
                     id = id.0.as_str(),
                 );
                 let classes = super::library_class::ingest_library_classes(source.as_bytes(), file)?;
-                methods.extend(classes.into_iter().flat_map(|c| c.methods));
+                methods.extend(classes.into_iter().flat_map(|c| c.methods).map(|mut method| {
+                    method.name_span = crate::span::Span {
+                        file: decl_span.file,
+                        start: decl_span.start,
+                        end: decl_span.start,
+                    };
+                    method
+                }));
             } else if let Some((const_name, value_node)) = statement.as_call_node().and_then(|call| const_set_call(&call)) {
                 let mut value_expr = ingest_expr(&value_node, file)?;
                 if value_expr.span.is_synthetic() {

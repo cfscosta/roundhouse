@@ -673,6 +673,17 @@ impl Association {
         }
     }
 
+    /// The model its records are, which a polymorphic `belongs_to` does not name.
+    pub fn target(&self) -> Option<&ClassId> {
+        match self {
+            Association::BelongsTo { polymorphic: true, .. } => None,
+            Association::BelongsTo { target, .. }
+            | Association::HasMany { target, .. }
+            | Association::HasOne { target, .. }
+            | Association::HasAndBelongsToMany { target, .. } => Some(target),
+        }
+    }
+
     /// The declared `primary_key:` option, if any. For `has_one` /
     /// `has_many` it names the OWNER column the foreign key matches;
     /// for `belongs_to` it names the TARGET column the foreign key

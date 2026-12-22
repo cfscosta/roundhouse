@@ -523,3 +523,44 @@ end
         "factory singleton method seed referencing Helper must emit module Helper before Record:\n{a_owner}"
     );
 }
+
+#[test]
+fn data_factory_interleaves_delegated_and_missing_methods_with_const_set_in_source_order() {
+    let run = emit_and_run::real_blog()
+        .write(
+            "app/models/delegated_bag.rb",
+            r#"class DelegatedBag
+  Records = Data.define(:records) do
+    delegate :size, to: :records
+    const_set(:EMPTY_SIZE, new([]).size)
+
+    def total
+      records.sum
+    end
+  end
+
+  Proxy = Data.define(:records) do
+    delegate_missing_to :records
+    const_set(:EMPTY_COUNT, new([]).size)
+
+    def total
+      records.sum
+    end
+  end
+end
+"#,
+        )
+        .run_ruby(
+            r#"
+raise "EMPTY_SIZE=#{DelegatedBag::Records::EMPTY_SIZE.inspect}" unless DelegatedBag::Records::EMPTY_SIZE == 0
+raise "size=#{DelegatedBag::Records.new([1, 2, 3]).size}" unless DelegatedBag::Records.new([1, 2, 3]).size == 3
+raise "total=#{DelegatedBag::Records.new([1, 2, 3]).total}" unless DelegatedBag::Records.new([1, 2, 3]).total == 6
+raise "EMPTY_COUNT=#{DelegatedBag::Proxy::EMPTY_COUNT.inspect}" unless DelegatedBag::Proxy::EMPTY_COUNT == 0
+raise "proxy_size=#{DelegatedBag::Proxy.new([4, 5]).size}" unless DelegatedBag::Proxy.new([4, 5]).size == 2
+raise "proxy_total=#{DelegatedBag::Proxy.new([4, 5]).total}" unless DelegatedBag::Proxy.new([4, 5]).total == 9
+puts "delegate const order ok"
+"#,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("delegate const order ok"), "{}", run.stdout);
+}
