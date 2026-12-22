@@ -83,7 +83,8 @@ fn unclaimed<'a>(app: &App, lc: &LibraryClass, base: &crate::dialect::Model, cal
 
 /// `belongs_to :ticket, optional: true` under a model that has the same association: the reader and writer are the
 /// model's, and so is its validation, which Rails keeps whatever the subclass says. Not one without `optional: true`,
-/// which adds a check of its own, nor one naming another class or key.
+/// which adds a check of its own, nor one that
+/// names another class or key, or leaves out the model's scope or key.
 fn redeclares_optionally(base: &crate::dialect::Model, name: &str, args: &[Expr]) -> bool {
     use crate::dialect::Association;
     if name != "belongs_to" {
@@ -94,7 +95,7 @@ fn redeclares_optionally(base: &crate::dialect::Model, name: &str, args: &[Expr]
         return false;
     };
     let Some((target, foreign_key)) = base.associations().find_map(|a| match a {
-        Association::BelongsTo { name, target, foreign_key, polymorphic: false, .. } if name == assoc => Some((target, foreign_key)),
+        Association::BelongsTo { name, target, foreign_key, polymorphic: false, scope: None, primary_key: None, .. } if name == assoc => Some((target, foreign_key)),
         _ => None,
     }) else {
         return false;
