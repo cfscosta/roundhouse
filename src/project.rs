@@ -17265,6 +17265,51 @@ fn walk_dir_into_skipping(
 /// `DatabaseYml`), and anything named for credentials, secrets, passwords
 /// or keys. Encrypted material (`*.ejson`, `credentials.yml.enc`,
 /// `master.key`) has no data extension and is never copied.
+fn is_secret_data_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.split('.').next().unwrap_or(lower.as_str());
+    [
+        "credential",
+        "secret",
+        "password",
+        "token",
+        "master.key",
+        "private_key",
+        "private-key",
+        "privkey",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+        || matches!(
+            stem,
+            "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | "id_dsa"
+                | "id_xmss"
+                | "id_ed25519_sk"
+                | "id_ecdsa_sk"
+                | "netrc"
+        )
+        || [
+            ".key",
+            ".pem",
+            ".p12",
+            ".pfx",
+            ".jks",
+            ".keystore",
+            ".ejson",
+            ".enc",
+            ".der",
+            ".env",
+            ".ppk",
+            ".gpg",
+            ".asc",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
     fn data_file(rel: &str, name: &str) -> bool {
         let stripped = name.strip_suffix(".erb").unwrap_or(name);
@@ -17276,13 +17321,6 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         // read via `Rails.root.join(...)`.
         (rel.starts_with("config/") || rel.starts_with("script/")) && !name.ends_with(".rb")
     }
-    fn secret(name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
-        ["credential", "secret", "password", "master.key"].iter().any(|word| lower.contains(word))
-            || [".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".ejson", ".enc", ".der", ".env"]
-                .iter()
-                .any(|ext| lower.ends_with(ext))
-    }
     let canonical_root = fs::canonicalize(root).ok();
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
@@ -17291,7 +17329,7 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || secret(&name) {
+            if name.starts_with('.') || is_secret_data_name(&name) {
                 continue;
             }
             let Ok(ty) = entry.file_type() else { continue };
@@ -17311,7 +17349,7 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
                     let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
                     let excluded = parts.iter().enumerate().any(|(i, part)| {
                         part.starts_with('.')
-                            || secret(part)
+                            || is_secret_data_name(part)
                             || (i + 1 < parts.len() && SKIP_DIRS.contains(&part.as_str()))
                             || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
                     });
@@ -17404,16 +17442,22 @@ fn carry_source_file_path_targets(
         {
             continue;
         }
-        let lower = rel.to_ascii_lowercase();
-        if ["credential", "secret", "password", "token"]
-            .iter()
-            .any(|w| lower.contains(w))
+        if path
+            .components()
+            .any(|c| is_secret_data_name(&c.as_os_str().to_string_lossy()))
         {
             continue;
         }
         let full = fixture.join(path);
         let inside_root = canonical_root.as_ref().is_none_or(|root| {
-            fs::canonicalize(&full).is_ok_and(|target| target.starts_with(root))
+            fs::canonicalize(&full).is_ok_and(|target| {
+                target.strip_prefix(root).is_ok_and(|inside| {
+                    !inside.components().any(|c| {
+                        let part = c.as_os_str().to_string_lossy();
+                        part.starts_with('.') || is_secret_data_name(&part)
+                    })
+                })
+            })
         });
         if full.is_file()
             && inside_root
@@ -18228,18 +18272,36 @@ mod tests {
     fn a_symlinked_data_file_is_carried_only_when_its_target_would_be() {
         let root = std::env::temp_dir().join(format!("rh-data-links-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(root.join("config/deploy")).unwrap();
+        fs::create_dir_all(root.join("script")).unwrap();
         fs::write(root.join("config/real.yml"), "a: 1\n").unwrap();
+        fs::write(root.join("config/board_usage.md"), "# usage\n").unwrap();
+        fs::write(root.join("script/docker-address-pools"), "10.0.0.0/8\n").unwrap();
         fs::write(root.join("config/secrets.yml"), "secret_key_base: x\n").unwrap();
         fs::write(root.join("config/database.yml"), "test: {}\n").unwrap();
+        fs::write(root.join("config/api_token.txt"), "tok_123\n").unwrap();
+        fs::write(root.join("config/deploy/id_rsa"), "PRIVATE KEY\n").unwrap();
+        fs::write(root.join("config/deploy/id_ed25519"), "PRIVATE KEY\n").unwrap();
         std::os::unix::fs::symlink(root.join("config/real.yml"), root.join("config/alias.yml")).unwrap();
         std::os::unix::fs::symlink(root.join("config/secrets.yml"), root.join("config/data.yml")).unwrap();
         std::os::unix::fs::symlink(root.join("config/database.yml"), root.join("config/db.yml")).unwrap();
+        std::os::unix::fs::symlink(root.join("config/api_token.txt"), root.join("config/token_alias.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("config/api_token.txt"), root.join("config/notes.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("config/deploy/id_rsa"), root.join("config/deploy/readme.md")).unwrap();
         let mut out = Vec::new();
         walk_data_files_into(&root, &mut out).unwrap();
-        let carried: Vec<&str> = out.iter().map(|(path, _)| path.as_str()).collect();
+        let mut carried: Vec<&str> = out.iter().map(|(path, _)| path.as_str()).collect();
+        carried.sort_unstable();
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(carried, ["config/alias.yml", "config/real.yml"]);
+        assert_eq!(
+            carried,
+            [
+                "config/alias.yml",
+                "config/board_usage.md",
+                "config/real.yml",
+                "script/docker-address-pools",
+            ]
+        );
     }
 
     #[test]
