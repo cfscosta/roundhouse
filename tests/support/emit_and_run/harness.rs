@@ -1006,10 +1006,14 @@ pub mod objects {
     }
 
     fn restore(entry: &Path, emitted: &Path) -> Option<Output> {
+        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::ExitStatusExt;
         let stdout = std::fs::read(entry.join("compile.stdout")).ok()?;
         let stderr = std::fs::read(entry.join("compile.stderr")).ok()?;
-        std::fs::copy(entry.join("contract"), emitted.join("contract")).ok()?;
+        let binary = emitted.join("contract");
+        std::fs::copy(entry.join("contract"), &binary).ok()?;
+        // Not the kept file's mode: the shards' binaries reach the store through an artifact, whose upload drops the executable bit.
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).ok()?;
         Some(Output { status: std::process::ExitStatus::from_raw(0), stdout, stderr })
     }
 

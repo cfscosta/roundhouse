@@ -247,6 +247,10 @@ mod objects {
         let first = f.compile(Some(&store), "rev-a", &["--rbs", "sig"]);
         assert!(first.status.success());
         std::fs::remove_file(f.tree().join("contract")).unwrap();
+        // As an artifact's upload leaves the kept binary: without its executable bit.
+        for entry in std::fs::read_dir(&store).unwrap().flatten().filter(|e| e.path().join("contract").is_file()) {
+            std::fs::set_permissions(entry.path().join("contract"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         // Not part of the key: the harness writes these beside the program after each compile.
         std::fs::write(f.tree().join("compile.stdout"), "left by the first run").unwrap();
         let second = f.compile(Some(&store), "rev-a", &["--rbs", "sig"]);

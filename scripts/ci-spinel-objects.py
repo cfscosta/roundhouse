@@ -42,6 +42,8 @@ def merge(store, shards, keep=KEEP, now=None):
         for entry in sorted(p for p in shard.iterdir() if p.is_dir()):
             if not (store / entry.name / "contract").is_file() and (entry / "contract").is_file():
                 shutil.copytree(entry, store / entry.name, dirs_exist_ok=True)
+                # Not left as the artifact gave it: its upload drops the executable bit.
+                (store / entry.name / "contract").chmod(0o755)
                 added += 1
     for key in used:
         if (store / key).is_dir():

@@ -69,6 +69,7 @@ class Merge(unittest.TestCase):
             self.assertEqual(result, {"reused": 1, "added": 2, "kept": 3, "dropped": 0})
             self.assertEqual(names(store), ["a", "b", "old"])
             self.assertEqual((store / "a" / "contract").read_text(), "a")
+            self.assertTrue(os.access(store / "a" / "contract", os.X_OK), "an artifact's upload drops the executable bit")
             self.assertEqual((store / ".used" / "old").stat().st_mtime, 200)
             self.assertFalse((store / ".new").exists())
 
