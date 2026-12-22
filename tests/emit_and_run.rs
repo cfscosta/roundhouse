@@ -233,6 +233,8 @@ mod job_argument_string_cruby;
 mod sanitize_to_id_cruby;
 #[path = "emit_and_run/attachment_preload_objects.rs"]
 mod attachment_preload_objects;
+#[path = "emit_and_run/hash_ivar_untyped_key.rs"]
+mod hash_ivar_untyped_key;
 #[path = "emit_and_run/has_many_lazy_relation.rs"]
 mod has_many_lazy_relation;
 #[path = "emit_and_run/record_reads_per_row.rs"]
@@ -285,6 +287,8 @@ mod source_gem_autoload;
 mod source_gem_load_order;
 #[path = "emit_and_run/gem_file_statements.rs"]
 mod gem_file_statements;
+#[path = "emit_and_run/untyped_block_argument.rs"]
+mod untyped_block_argument;
 #[path = "emit_and_run/uncalled_config_writers.rs"]
 mod uncalled_config_writers;
 #[path = "emit_and_run/gem_mailer_reach.rs"]
