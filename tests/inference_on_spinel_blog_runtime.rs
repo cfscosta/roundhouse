@@ -829,11 +829,17 @@ fn untyped_subexpressions_baseline() {
     // in active_record/relation.rb); relation.rbs types them for the RBS-paired gate.
     // MEASURED 1687 on `merge!` asking whether a clause has any columns (1681): one without makes the relation one
     // that `unscope(where:)` refuses (+6, there too).
+    // MEASURED 1660 on a `default_scope` applied through its relation (1687): `apply_relation_scopes!` hands
+    // `copy_query_state_to` a Relation, which types that method's parameter and `take_query_scalars`', and reads the
+    // list of `Relation.unscoped_tables`, as `join_scope_sql` does `Relation.inline_sql`'s String, both unseeded here
+    // (-39 together, in active_record/relation.rb); `merge_through_scope`, which keeps the columns of each clause,
+    // reads both lists from its unseeded relation (+12, there too).
     // MEASURED 1697 on what was sent, cast by the column it goes to (1687): the bulk writes' `_written_text_sql` reads its
     // unseeded `column` and `text`, `where` asks `boolean_column?` with its unseeded `col`, and `column_predicate` hands
     // its value on to the model the condition is on (+10, in active_record/connection.rb and relation.rb);
     // connection.rbs and relation.rbs type them for the RBS-paired gate.
-    const CEILING: usize = 1697;
+    // MEASURED 1670 merging the two above.
+    const CEILING: usize = 1670;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

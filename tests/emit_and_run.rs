@@ -367,6 +367,8 @@ mod gem_method_require_contract;
 mod gem_method_require;
 #[path = "support/block_arg_conditional.rs"]
 mod block_arg_conditional_contract;
+#[path = "emit_and_run/unnamed_block_rest.rs"]
+mod unnamed_block_rest;
 #[path = "emit_and_run/block_arg_conditional.rs"]
 mod block_arg_conditional;
 #[path = "emit_and_run/pay_exceptions.rs"]
@@ -836,6 +838,8 @@ mod uniqueness_default_scoped;
 mod uniqueness_association_attribute;
 #[path = "emit_and_run/default_scope_static.rs"]
 mod default_scope_static;
+#[path = "emit_and_run/default_scope_relation.rs"]
+mod default_scope_relation;
 #[path = "emit_and_run/default_scope_dynamic.rs"]
 mod default_scope_dynamic;
 #[path = "emit_and_run/acts_as_tenant.rs"]
@@ -23729,6 +23733,8 @@ mod relation_beside_a_join;
 mod relation_block_select_contract;
 #[path = "emit_and_run/relation_block_select.rs"]
 mod relation_block_select;
+#[path = "emit_and_run/relation_finds_in_a_block.rs"]
+mod relation_finds_in_a_block;
 #[path = "emit_and_run/params_permit_key_args.rs"]
 mod params_permit_key_args;
 #[path = "emit_and_run/params_permit_splat_keys.rs"]

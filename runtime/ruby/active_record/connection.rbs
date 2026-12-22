@@ -278,6 +278,9 @@ module ActiveRecord
     def self.all: () -> Relation
     def self.unscoped: () ?{ () -> untyped } -> untyped
     def self._default_scope_where: () -> Hash[Symbol, untyped]
+    def self._default_scoped?: () -> bool
+    def self._apply_default_scopes: (Relation relation) -> Relation
+    def self._default_scope_join_sql: () -> String
     def self._read_through_relation?: () -> bool
     def self._find_in_scope: (Integer | Float | String | nil id) -> Base?
     def self.count: () -> Integer

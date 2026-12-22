@@ -2812,7 +2812,10 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                         &assoc_class_methods,
                     )
                     || (class_self.is_some()
-                        && crate::lower::scope_chain::mentions_bare_chain_start(e))
+                        && crate::lower::scope_chain::mentions_bare_chain_start(
+                            e,
+                            crate::lower::scope_chain::defines_own_unscoped(&app.models, class_self.as_ref()),
+                        ))
             };
             if !ivar_seeds.is_empty() {
                 crate::lower::scope_chain::rewrite_call_site_seeded(
@@ -2860,6 +2863,16 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // them. Placement here (not inside push_scope_methods) is
     // load-bearing for the same reason.
     for lc in lcs.iter_mut() {
+        let default_scopes =
+            model_named.get(&lc.name).copied().and_then(crate::lower::default_scope::relation_scope_methods_source);
+        if let Some(source) = default_scopes {
+            let methods = crate::runtime_src::parse_methods(&source)
+                .unwrap_or_else(|e| panic!("default scope methods: generated source failed to parse: {e}\n{source}"));
+            for mut method in methods {
+                method.enclosing_class = Some(lc.name.0.clone());
+                lc.methods.push(method);
+            }
+        }
         if let Some(per_model) = scopes.get(&lc.name) {
             if !per_model.is_empty() {
                 crate::lower::model_to_library::push_scope_variants(
@@ -16072,9 +16085,10 @@ enum PreloadKind {
     PlainText { attr: String, owner: String },
 }
 
-/// Would `assoc`'s joined `through:` batch load rows of a model whose
-/// `default_scope` the runtime Relation applies
-/// (`lower::default_scope`): its target, or its `through:` model?
+/// Would `assoc`'s raw-SQL batch (belongs_to, `through:`) load rows of a
+/// model whose `default_scope` the runtime Relation applies
+/// (`lower::default_scope`): its target, or its `through:` model? An order
+/// is nothing to a `belongs_to`, which loads one row; `readonly` is.
 fn touches_default_scoped(model: &crate::dialect::Model, assoc: &crate::dialect::Association, app: &App) -> bool {
     use crate::dialect::Association;
     let scoped = |id: &ClassId| {
@@ -16086,10 +16100,14 @@ fn touches_default_scoped(model: &crate::dialect::Model, assoc: &crate::dialect:
         }
         _ => return false,
     };
-    // A direct batch loads through `Relation.new(<target>)`, which applies
-    // the scope itself, when a default scope applies: `batch_load` for
-    // has_many / has_one, `default_scoped` for belongs_to.
-    let Some(thr) = through else { return false };
+    // A direct has_many / has_one batch writes its own SELECT only when
+    // `Relation.new(<target>)` would add no condition, and loads through
+    // that Relation, which applies the scope itself, when a default scope
+    // applies (`batch_load`).
+    let Some(thr) = through else {
+        return matches!(assoc, Association::BelongsTo { .. })
+            && app.models.iter().any(|m| &m.name == target && crate::lower::default_scope::shows_in_one_row(m));
+    };
     scoped(target) || {
         model.associations().any(|a| {
             a.name() == thr
@@ -16133,7 +16151,7 @@ fn direct_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialect::As
                 target: target.0.as_str().to_string(),
                 table: table_literal(app, target),
                 key_list: if string_key { "escape_string_list" } else { "escape_int_list" },
-                default_scoped: crate::lower::default_scope::default_scope(target_model).is_some(),
+                default_scoped: crate::lower::default_scope::shows_in_one_row(target_model),
             })
         }
         // This loader only applies the foreign-key predicate. A scope
@@ -17191,29 +17209,36 @@ end
     let own = model.table.0.as_str();
     let mut joins = String::new();
     for (name, kind) in &targets {
-        let (table, on) = match kind {
-            // The target's own table, bare: the batch's `table` is spelled
-            // for the string literal its SELECT is written in
-            // (`table_literal`), and this JOIN is written through `{:?}`.
-            // A default-scoped target's ON clause would need its scope.
+        // The target's own table, bare: the batch's `table` is spelled for
+        // the string literal its SELECT is written in (`table_literal`),
+        // and this JOIN is written through `{:?}`.
+        let (target, on) = match kind {
+            // A belongs_to with a default-scoped target is not joined: a
+            // condition on its table needs a `joins` of the app's own.
             PreloadKind::BelongsTo { default_scoped: true, .. } => continue,
-            PreloadKind::BelongsTo { fk, target, .. } => {
-                let Some(t) = app.models.iter().find(|m| m.name.0.as_str() == target) else { continue };
-                (t.table.0.as_str().to_string(), format!("{{t}}.id = {own}.{fk}"))
-            }
-            PreloadKind::HasOne { fk, owner_key, target, .. } => {
-                let Some(t) = app.models.iter().find(|m| m.name.0.as_str() == target) else { continue };
-                (t.table.0.as_str().to_string(), format!("{{t}}.{fk} = {own}.{owner_key}"))
-            }
+            PreloadKind::BelongsTo { fk, target, .. } => (target, format!("{{t}}.id = {own}.{fk}")),
+            PreloadKind::HasOne { fk, owner_key, target, .. } => (target, format!("{{t}}.{fk} = {own}.{owner_key}")),
             _ => continue,
         };
-        let aliased = format!("LEFT OUTER JOIN {table} {name} ON {}", on.replace("{t}", name));
-        let plain = format!("LEFT OUTER JOIN {table} ON {}", on.replace("{t}", &table));
+        let Some(t) = app.models.iter().find(|m| m.name.0.as_str() == target) else { continue };
+        let table = t.table.0.as_str().to_string();
+        let mut aliased = format!("{:?}", format!("LEFT OUTER JOIN {table} {name} ON {}", on.replace("{t}", name)));
+        let mut plain = format!("{:?}", format!("LEFT OUTER JOIN {table} ON {}", on.replace("{t}", &table)));
+        // The target's default scope ends the ON clause, as Rails writes it.
+        // It names the table itself, so under another name it chooses the
+        // rows from a table of its own.
+        if crate::lower::default_scope::narrows_a_join(t) {
+            let scope = format!("#{{{target}._default_scope_join_sql}}");
+            let key = app.schema.tables.get(&t.table.0).and_then(|t| t.columns.iter().find(|c| c.primary_key));
+            let key = key.map_or("id", |c| c.name.as_str());
+            aliased.insert_str(aliased.len() - 1, &format!(" AND {name}.{key} IN (SELECT {key} FROM {table} WHERE 1=1{scope})"));
+            plain.insert_str(plain.len() - 1, &scope);
+        }
         let names = |q: &str| format!("conditions.include?(\"\\\"{q}\\\".\")");
         let ref_marker = |q: &str| format!("conditions.include?(\"\\\"__ref_{q}\\\".\")");
         let _ = write!(
             joins,
-            "  when \"{name}\"\n    return nil if joined.include?(\"JOIN {table} \") || joined.include?(\"JOIN \\\"{table}\\\" \")\n    return {aliased:?} if {}\n    return {plain:?} if {} || {} || {}\n",
+            "  when \"{name}\"\n    return nil if joined.include?(\"JOIN {table} \") || joined.include?(\"JOIN \\\"{table}\\\" \")\n    return {aliased} if {}\n    return {plain} if {} || {} || {}\n",
             names(name),
             names(&table),
             ref_marker(name),
