@@ -3246,10 +3246,12 @@ module ActiveRecord
     # hydrated model fields; otherwise SQLite returns temporal values as text.
     def cast_schema_value(value, column)
       return nil if value.nil?
-      return ActiveSupport.cast_boolean(value) if @model.schema_boolean_columns.include?(column)
-      return ActiveSupport.parse_db_time(value) if @model.schema_time_columns.include?(column)
-      return cast_schema_date(value) if @model.schema_date_columns.include?(column)
-      return value.to_f if @model.schema_decimal_columns.include?(column)
+      unless column.nil?
+        return ActiveSupport.cast_boolean(value) if @model.schema_boolean_columns.include?(column)
+        return ActiveSupport.parse_db_time(value) if @model.schema_time_columns.include?(column)
+        return cast_schema_date(value) if @model.schema_date_columns.include?(column)
+        return value.to_f if @model.schema_decimal_columns.include?(column)
+      end
       value
     end
     private :cast_schema_value
@@ -3735,14 +3737,17 @@ module ActiveRecord
         @select_sql = prior
       end
       if columns.length == 1
+        col0 = columns[0]
+        cast0 = schema_group_column(col0.to_s)
         first_key = unambiguous ? plain_keys[0].to_s : "v0"
-        return rows.map { |row| @model.decode_plucked(columns[0], row[first_key]) }
+        return rows.map { |row| cast_schema_value(@model.decode_plucked(col0, row[first_key]), cast0) }
       end
+      casts = columns.map { |col| schema_group_column(col.to_s) }
       rows.map do |row|
         values = []
         columns.each_with_index do |col, index|
           row_key = unambiguous ? plain_keys[index].to_s : "v#{index}"
-          values << @model.decode_plucked(col, row[row_key])
+          values << cast_schema_value(@model.decode_plucked(col, row[row_key]), casts[index])
         end
         values
       end
@@ -3804,7 +3809,7 @@ module ActiveRecord
         values = []
         row.each do |name, value|
           column = plain.key?(name) ? plain[name] : name
-          values << @model.decode_plucked(column, value)
+          values << cast_schema_value(@model.decode_plucked(column, value), schema_group_column(column))
         end
         if values.length < expected
           raise ArgumentError, "pluck expected #{expected} columns but the row has #{values.length}: result columns share a name, give them distinct names with AS"
