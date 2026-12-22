@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 require "digest"
 require "securerandom"
+require "tempfile"
 
 require "json"
 
@@ -47,6 +48,26 @@ module ActiveStorage
       def self.analyze_later?
         false
       end
+    end
+  end
+
+  class Service
+    # Accept either an IO (matching Rails' `service.upload(key, io, checksum:)`)
+    # or a raw String, and instrument `service_upload.active_storage` so tests
+    # subscribing to ActiveStorage upload notifications see each stored key.
+    def upload(key, io, checksum: nil, **_options)
+      payload = { key: key, checksum: checksum, service: "Disk" }
+      write_bytes = lambda do
+        bytes = io.respond_to?(:read) ? io.read : io.to_s
+        ensure_dir(root + "/" + key[0, 2].to_s + "/" + key[2, 2].to_s)
+        File.binwrite(path_for(key), bytes)
+      end
+      if defined?(ActiveSupport::Notifications)
+        ActiveSupport::Notifications.instrument("service_upload.active_storage", payload) { write_bytes.call }
+      else
+        write_bytes.call
+      end
+      nil
     end
   end
 
@@ -242,6 +263,12 @@ module ActiveStorage
       alias_method :columns_uncached, :columns
       alias_method :_shared_create_and_upload!, :create_and_upload!
 
+      # Memoize the disk service instance on CRuby so `ActiveStorage::Blob.service.stub(...)`
+      # intercepts uploads through the same object returned to callers.
+      def service
+        @service ||= Service.new
+      end
+
       # The projection depends only on the alias (`"b"`, `"blob"`): built
       # once per alias, and frozen.
       def columns(alias_prefix)
@@ -276,23 +303,60 @@ module ActiveStorage
         ActiveRecord::Base.transaction(isolation: isolation, requires_new: requires_new, joinable: joinable, &block)
       end
 
+      # Pass a StringIO and `checksum:` to `service.upload` on CRuby so Rails
+      # service stubs (`service.stub(:upload, ->(key, io, **) { io.read })`)
+      # and `service_upload.active_storage` subscribers match Rails. Supports
+      # both positional `(data, filename, content_type)` and keyword/Hash
+      # (`io:`, `filename:`, `content_type:`) forms.
       def create_and_upload!(*args, **kwargs)
         if args.length == 3 && kwargs.empty?
-          _shared_create_and_upload!(args[0], args[1], args[2])
+          source = args[0]
+          fname = args[1].to_s
+          raw_type = args[2]
         else
           opts = args.first.is_a?(Hash) ? args.first.merge(kwargs) : kwargs
-          io = opts[:io] || opts["io"]
-          filename = (opts[:filename] || opts["filename"]).to_s
-          raw_type = opts[:content_type] || opts["content_type"]
-          content_type = raw_type.nil? ? ActiveStorage.content_type_for_filename(filename) : raw_type.to_s
-          data = if io.is_a?(String)
-            io
-          else
-            io.rewind if io.respond_to?(:rewind)
-            io.read.to_s
-          end
-          _shared_create_and_upload!(data, filename, content_type)
+          source = opts.key?(:io) || opts.key?("io") ? (opts[:io] || opts["io"]) : args[0]
+          fname = (opts[:filename] || opts["filename"] || args[1]).to_s
+          raw_type = opts.key?(:content_type) ? opts[:content_type] : (opts.key?("content_type") ? opts["content_type"] : args[2])
         end
+        ctype = raw_type.nil? ? ActiveStorage.content_type_for_filename(fname) : raw_type.to_s
+        bytes = if source.is_a?(String)
+          source
+        elsif source.respond_to?(:read)
+          source.rewind if source.respond_to?(:rewind)
+          source.read.to_s
+        else
+          source.to_s
+        end
+        key = generate_key(fname, bytes.bytesize)
+        key = SecureRandom.base36(28) if service.exist?(key)
+        dims = ImageAnalyzer.dimensions(bytes, ctype)
+        metadata = BlobMetadata.new(dims[0], dims[1])
+        checksum = Digest::MD5.base64digest(bytes)
+        existed_before = service.exist?(key)
+        service.upload(key, StringIO.new(bytes), checksum: checksum)
+        begin
+          id = ActiveRecord.adapter.insert("active_storage_blobs", {
+            "key" => key,
+            "filename" => fname,
+            "content_type" => ctype,
+            "metadata" => metadata.to_json,
+            "service_name" => "local",
+            "byte_size" => bytes.bytesize,
+            "checksum" => checksum,
+            "created_at" => ActiveSupport.db_now,
+          })
+        rescue StandardError
+          unless existed_before
+            begin
+              service.delete(key)
+            rescue StandardError
+              nil
+            end
+          end
+          raise
+        end
+        Blob.new(id, key, fname, ctype, bytes.bytesize, metadata, checksum)
       end
 
       def build_after_unfurling(io:, filename:, content_type: nil, identify: true, metadata: nil, record: nil)
@@ -360,8 +424,8 @@ module ActiveStorage
         rows.empty? ? nil : from_row(rows[0])
       end
     end
-    def update(attrs)
-      return true unless attrs.is_a?(Hash) && !attrs.empty?
+    def _assign_blob_update_attrs(attrs)
+      return [] unless attrs.is_a?(Hash) && !attrs.empty?
       adapter = ActiveRecord.adapter
       assignments = []
       attrs.each do |k, v|
@@ -395,12 +459,49 @@ module ActiveStorage
         when "checksum" then @checksum = db_val&.to_s
         end
       end
+      assignments
+    end
+    private :_assign_blob_update_attrs
+
+    def update(attrs = {})
+      assignments = _assign_blob_update_attrs(attrs)
+      return save unless persisted?
       return true if assignments.empty?
+      adapter = ActiveRecord.adapter
       sql = "UPDATE active_storage_blobs SET #{assignments.join(", ")} WHERE id = #{adapter.escape_value(@id)}"
       ActiveRecord::Base.connection.execute(sql)
       true
     end
-    alias_method :update!, :update
+
+    def update!(attrs = {})
+      assignments = _assign_blob_update_attrs(attrs)
+      return save! unless persisted?
+      return true if assignments.empty?
+      adapter = ActiveRecord.adapter
+      sql = "UPDATE active_storage_blobs SET #{assignments.join(", ")} WHERE id = #{adapter.escape_value(@id)}"
+      ActiveRecord::Base.connection.execute(sql)
+      true
+    end
+
+    # Rails' `ActiveStorage::Blob#open(tmpdir: nil, &block)`: streams the
+    # blob's bytes into a Tempfile, rewinds, yields it, and unlinks on exit.
+    def open(tmpdir: nil, &block)
+      ext = File.extname(filename.to_s)
+      base = ["ActiveStorage-#{id}-", ext]
+      tmp = tmpdir ? Tempfile.new(base, tmpdir) : Tempfile.new(base)
+      tmp.binmode
+      tmp.write(download)
+      tmp.rewind
+      if block_given?
+        begin
+          yield tmp
+        ensure
+          tmp.close!
+        end
+      else
+        tmp
+      end
+    end
 
     def metadata=(value)
       @metadata = value.is_a?(BlobMetadata) ? value : BlobMetadata.from_hash(value)
