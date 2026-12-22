@@ -17420,12 +17420,13 @@ fn walk_lib_files_into(
     lib_root: &Path,
     out: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
-    fn secret(name: &str) -> bool {
+    // Not `is_secret_data_name` for Ruby source or a directory: `lib/tokenizer.rb` and `lib/tokens/` hold code.
+    fn secret(name: &str, is_dir: bool) -> bool {
         let lower = name.to_ascii_lowercase();
-        ["credential", "secret", "password", "master.key"]
-            .iter()
-            .any(|word| lower.contains(word))
-            || lower.ends_with(".key")
+        if !is_dir && !lower.ends_with(".rb") {
+            return is_secret_data_name(name);
+        }
+        ["credential", "secret", "password", "master.key"].iter().any(|word| lower.contains(word)) || lower.ends_with(".key")
     }
     fn canonical_target_allowed(
         canonical_root: Option<&Path>,
@@ -17444,7 +17445,7 @@ fn walk_lib_files_into(
         }
         let excluded = parts.iter().enumerate().any(|(i, part)| {
             part.starts_with('.')
-                || secret(part)
+                || secret(part, i + 1 < parts.len() || is_dir)
                 || ((i + 1 < parts.len() || is_dir) && SKIP_DIRS.contains(&part.as_str()))
                 || (i == 0 && (parts.len() > 1 || is_dir) && (part == "sorbet" || part == "out"))
         });
@@ -17489,12 +17490,12 @@ fn walk_lib_files_into(
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || secret(&name) {
-                continue;
-            }
             let ty = entry
                 .file_type()
                 .map_err(|e| format!("failed to read file type for {}: {e}", entry.path().display()))?;
+            if name.starts_with('.') || secret(&name, ty.is_dir()) {
+                continue;
+            }
             let rel = format!("{prefix}{name}");
             if ty.is_dir() {
                 if !SKIP_DIRS.contains(&name.as_str()) {
@@ -17510,7 +17511,13 @@ fn walk_lib_files_into(
                     continue;
                 }
                 match fs::read_to_string(entry.path()) {
-                    Ok(content) => out.push((rel, content)),
+                    Ok(content) => {
+                        let linked = fs::canonicalize(entry.path()).ok().and_then(|t| Some(t.file_name()?.to_string_lossy().into_owned()));
+                        let is_yaml = is_yaml_name(&name) || linked.as_deref().is_some_and(is_yaml_name);
+                        if !(is_yaml && yaml_contains_literal_credentials(&content)) {
+                            out.push((rel, content));
+                        }
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
                     Err(e) => return Err(format!("failed to read {}: {e}", entry.path().display())),
                 }
@@ -17587,11 +17594,12 @@ fn is_secret_data_name(name: &str) -> bool {
         .any(|ext| has_dot_ext(&lower, ext))
 }
 
+fn is_yaml_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !lower.ends_with(".rb") && (has_dot_ext(&lower, ".yml") || has_dot_ext(&lower, ".yaml"))
+}
+
 fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
-    fn is_yaml_name(name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
-        has_dot_ext(&lower, ".yml") || has_dot_ext(&lower, ".yaml")
-    }
     fn data_file(rel: &str, name: &str) -> bool {
         let lower = name.to_ascii_lowercase();
         let stripped = lower.strip_suffix(".erb").unwrap_or(&lower);
@@ -17998,7 +18006,8 @@ pub(crate) fn yaml_contains_literal_credentials(content: &str) -> bool {
             out.push_str(&rest[..start]);
             let after = &rest[start + 2..];
             if let Some(end) = after.find("%>") {
-                out.push_str("\"__rh_erb__\"");
+                // Not quoted: the tag may already stand inside quotes (`url: "<%= ENV["URL"] %>"`), and a second pair ends the scalar.
+                out.push_str(SENTINEL);
                 rest = &after[end + 2..];
             } else {
                 out.push_str(rest);
@@ -18570,6 +18579,40 @@ mod tests {
         app.runs_after_initialize = true;
         let error = apply_app_initializers(&mut files, &app, RequireTarget::Spinel).unwrap_err();
         assert!(error.contains("main.rb has 0 lines `      SidekiqWorker.cli(argv)`"), "{error}");
+    }
+
+    #[test]
+    fn lib_files_are_carried_without_the_secrets_beside_them() {
+        let root = std::env::temp_dir().join(format!("rh-lib-secrets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("lib/tokens")).unwrap();
+        fs::create_dir_all(root.join("lib/master.key")).unwrap();
+        for (path, text) in [
+            ("lib/tokenizer.rb", "class Tokenizer; end\n"),
+            ("lib/tokens/list.rb", "LIST = []\n"),
+            ("lib/schema.yml.rb", "puts Foo.new(name: \"x\")\n"),
+            ("lib/endpoint.yml.erb", "url: \"<%= ENV[\"URL\"] %>\"\npassword: '<%= ENV[\"PW\"] %>'\n"),
+            ("lib/words.txt", "a\n"),
+            ("lib/limits.yml", "max: 3\n"),
+            ("lib/server.pem", "PEM\n"),
+            ("lib/id_rsa", "KEY\n"),
+            ("lib/api_token.txt", "T\n"),
+            ("lib/service.yml", "password: hunter2\n"),
+            ("lib/quoted.yml.erb", "url: \"<%= ENV[\"URL\"] %>\"\npassword: \"hunter2\"\n"),
+            ("lib/master.key/active", "KEY\n"),
+            ("lib/master.key.rb", "KEY\n"),
+        ] {
+            fs::write(root.join(path), text).unwrap();
+        }
+        let mut files = Vec::new();
+        super::walk_lib_files_into(&root, &root.join("lib"), &mut files).unwrap();
+        let mut paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            ["lib/endpoint.yml.erb", "lib/limits.yml", "lib/schema.yml.rb", "lib/tokenizer.rb", "lib/tokens/list.rb", "lib/words.txt"]
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// A symlinked data file is carried by its contents only when its
