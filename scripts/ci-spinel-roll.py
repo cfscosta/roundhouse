@@ -13,6 +13,8 @@ MAX_SUSPECTS = 8
 MIN_LIMIT = 900
 MAX_LIMIT = 3000
 UNRECORDED_SECONDS = 600
+# Not any growth: a tenth is what one Spinel change has cost before, and smaller steps are read from the pin's commit messages.
+WORK_GROWTH_LIMIT = 1.10
 REVISIONS = ("candidate", "baseline")
 HEADINGS = {
     "regressions": "Fail on the candidate, pass on the pinned revision",
@@ -109,8 +111,46 @@ def shard_verdict(directory, kind, shard):
     return found
 
 
+def read_work(log):
+    units, steps = None, {}
+    path = Path(log)
+    for line in path.read_text(errors="replace").splitlines() if path.is_file() else []:
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == "spinel-work:" and fields[1].isdigit():
+            units = int(fields[1])
+        elif len(fields) == 3 and fields[0] == "spinel-work-step:" and fields[2].isdigit():
+            steps[fields[1]] = steps.get(fields[1], 0) + int(fields[2])
+    return {"units": units, "steps": steps}
+
+
+def giga(units):
+    return f"{units / 1e9:.2f}G"
+
+
+def work_verdict(directory):
+    path = Path(directory) / "work.json"
+    work = json.loads(path.read_text()) if path.is_file() else {}
+    candidate, baseline = ((work.get(revision) or {}) for revision in REVISIONS)
+    if not candidate.get("units") or not baseline.get("units"):
+        missing = " and ".join(name for name, w in (("the candidate", candidate), ("the pinned revision", baseline)) if not w.get("units"))
+        return "undetermined", f"compile work on real-blog: not counted on {missing}", ""
+    ratio = candidate["units"] / baseline["units"]
+    line = f"Compile work on real-blog: {giga(baseline['units'])} to {giga(candidate['units'])} units ({(ratio - 1) * 100:+.1f}%)."
+    if ratio <= WORK_GROWTH_LIMIT:
+        return None, "", line
+    grown = sorted(
+        ((candidate["steps"].get(step, 0) - units, step) for step, units in baseline["steps"].items()),
+        reverse=True,
+    )[:3]
+    most = ", ".join(f"{step} +{giga(delta)}" for delta, step in grown if delta > 0)
+    return "regressions", f"compile work on real-blog grew {(ratio - 1) * 100:.1f}%" + (f" (most in {most})" if most else ""), line
+
+
 def verdict(directory, shards, lanes, candidate, baseline):
     found = {key: [] for key in HEADINGS}
+    key, note, work_line = work_verdict(directory)
+    if key:
+        found[key].append(note)
     for lane, result in lanes:
         if result != "success":
             # Not a regression: these lanes have no run on the pinned revision to be compared with.
@@ -124,11 +164,12 @@ def verdict(directory, shards, lanes, candidate, baseline):
         "",
         f"Candidate `{candidate}`, pinned `{baseline}` "
         f"([changes](https://github.com/matz/spinel/compare/{baseline}...{candidate})).",
+        *(["", work_line] if work_line else []),
     ]
     for key, heading in HEADINGS.items():
         if found[key]:
             lines += ["", f"### {heading}", "", *(f"- {item}" for item in found[key])]
-    return {"advance": advance, "candidate": candidate, "baseline": baseline, **found}, "\n".join(lines) + "\n"
+    return {"advance": advance, "candidate": candidate, "baseline": baseline, "work": work_line, **found}, "\n".join(lines) + "\n"
 
 
 def main():
@@ -145,6 +186,10 @@ def main():
     nam.add_argument("--baseline-records")
     lim = sub.add_parser("limit")
     lim.add_argument("--summary", required=True)
+    wor = sub.add_parser("work")
+    wor.add_argument("--candidate-log", required=True)
+    wor.add_argument("--baseline-log", required=True)
+    wor.add_argument("--out", required=True)
     ver = sub.add_parser("verdict")
     ver.add_argument("--dir", required=True)
     ver.add_argument("--toolchain-shards", type=int, required=True)
@@ -164,6 +209,12 @@ def main():
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps({"kind": args.kind, "shard": args.shard, "planned": planned, **summary}))
+        return 0
+    if args.command == "work":
+        counted = {"candidate": read_work(args.candidate_log), "baseline": read_work(args.baseline_log)}
+        Path(args.out).write_text(json.dumps(counted))
+        for revision in REVISIONS:
+            print(f"{revision}: {counted[revision]['units']} units")
         return 0
     if args.command in ("names", "limit"):
         summary = json.loads(Path(args.summary).read_text())

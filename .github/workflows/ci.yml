@@ -4511,10 +4511,46 @@ jobs:
   # Report actual per-archive outcomes, including failed/unavailable advisory
   # consumers. A report is not a passing validation or an execution receipt.
   # Only main saves: a PR's cache would not reach other PRs, and its failures are not main's.
+  # Not the shards' seconds: a runner's speed moves them by more than a tenth, and the counting compiler's units do not move.
+  spinel-roll-work:
+    name: spinel-roll (compile work)
+    needs: [plan, generate-fixture, build-roundhouse]
+    if: ${{ !cancelled() && inputs.spinel_baseline != '' && needs.plan.result == 'success' && needs.generate-fixture.result == 'success' && needs.build-roundhouse.outputs.roundhouse-bin-artifact-id != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: real-blog-fixture
+      - name: Extract fixture
+        run: tar -xzf real-blog.tar.gz
+      - uses: actions/download-artifact@v8
+        with:
+          name: roundhouse-debug-bin
+          path: roundhouse-debug-bin
+      - *stage-roundhouse-debug-bin
+      # Not the runner's system Ruby: Spinel's build generates headers with it.
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ env.MRI_RUBY }}
+      - name: Count each revision's compile work on real-blog
+        env:
+          CANDIDATE: ${{ needs.plan.outputs.spinel-revision }}
+          BASELINE: ${{ inputs.spinel_baseline }}
+        run: scripts/ci-spinel-roll-work.sh "$CANDIDATE" "$BASELINE" "$RUNNER_TEMP/spinel-roll-work"
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        with:
+          name: spinel-roll-work
+          path: ${{ runner.temp }}/spinel-roll-work
+          if-no-files-found: ignore
+          retention-days: 7
+
   # Not the lanes' own results: a test that fails on both revisions must not hold the pin.
   spinel-roll-verdict:
     name: spinel-roll (verdict)
-    needs: [plan, spinel-build, spinel-build-baseline, spinel-framework, spinel-toolchain, spinel-compare]
+    needs: [plan, spinel-build, spinel-build-baseline, spinel-framework, spinel-toolchain, spinel-compare, spinel-roll-work]
     if: ${{ !cancelled() && inputs.spinel_baseline != '' && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -4865,7 +4901,7 @@ jobs:
   # Informational validation summary; no branch-protection or merge policy.
   ci-summary:
     name: CI summary
-    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, compare-jruby, build-wasm, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site, spinel-build-baseline, spinel-roll-verdict]
+    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, compare-jruby, build-wasm, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site, spinel-build-baseline, spinel-roll-work, spinel-roll-verdict]
     # Report selected failures and expected skips; stop on workflow cancellation.
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest

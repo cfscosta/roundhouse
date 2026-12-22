@@ -24,6 +24,17 @@ def write_records(path, records):
     Path(path).write_text("".join(json.dumps(r) + "\n" for r in records))
 
 
+def write_work(directory, candidate=100, baseline=100, candidate_steps=None, baseline_steps=None):
+    (Path(directory) / "work.json").write_text(
+        json.dumps(
+            {
+                "candidate": {"units": candidate, "steps": candidate_steps or {}},
+                "baseline": {"units": baseline, "steps": baseline_steps or {}},
+            }
+        )
+    )
+
+
 def executable(path, text):
     path = Path(path)
     path.write_text(text)
@@ -114,8 +125,60 @@ class Verdict(unittest.TestCase):
         write_records(directory / f"{kind}-{shard}-candidate.jsonl", candidate)
         write_records(directory / f"{kind}-{shard}-baseline.jsonl", baseline)
 
-    def verdict(self, directory, shards=(("toolchain", 0),), lanes=(("spinel-build", "success"),)):
+    def verdict(self, directory, shards=(("toolchain", 0),), lanes=(("spinel-build", "success"),), work=True):
+        if work:
+            write_work(directory)
         return roll.verdict(directory, list(shards), list(lanes), "c" * 40, "b" * 40)
+
+    def test_compile_work_within_a_tenth_is_reported_and_does_not_hold_the_pin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.shard(directory, "toolchain", 0, [], [], [], [])
+            write_work(directory, candidate=17_883_618_224, baseline=16_903_972_759)
+            result, report = self.verdict(directory, work=False)
+            self.assertTrue(result["advance"])
+            self.assertEqual(result["work"], "Compile work on real-blog: 16.90G to 17.88G units (+5.8%).")
+            self.assertIn(result["work"], report)
+
+    def test_compile_work_that_grew_more_than_a_tenth_holds_the_pin_and_names_the_steps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.shard(directory, "toolchain", 0, [], [], [], [])
+            write_work(
+                directory,
+                candidate=24_000_000_000,
+                baseline=16_000_000_000,
+                candidate_steps={"an_fixpoint": 9_000_000_000, "cg_methods": 1_000_000_000, "an_cls_facts": 900_000_000},
+                baseline_steps={"an_fixpoint": 2_000_000_000, "cg_methods": 1_000_000_000, "an_cls_facts": 800_000_000},
+            )
+            result, _ = self.verdict(directory, work=False)
+            self.assertFalse(result["advance"])
+            self.assertEqual(
+                result["regressions"],
+                ["compile work on real-blog grew 50.0% (most in an_fixpoint +7.00G, an_cls_facts +0.10G)"],
+            )
+
+    def test_compile_work_that_was_not_counted_leaves_the_roll_undecided(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.shard(directory, "toolchain", 0, [], [], [], [])
+            result, _ = self.verdict(directory, work=False)
+            self.assertFalse(result["advance"])
+            self.assertEqual(result["undetermined"], ["compile work on real-blog: not counted on the candidate and the pinned revision"])
+            (Path(directory) / "work.json").write_text(json.dumps({"candidate": {"units": 5, "steps": {}}, "baseline": {"units": None, "steps": {}}}))
+            result, _ = self.verdict(directory, work=False)
+            self.assertEqual(result["undetermined"], ["compile work on real-blog: not counted on the pinned revision"])
+
+    def test_the_counting_compilers_log_is_read_for_its_total_and_its_steps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "candidate.log"
+            log.write_text("spinel: warning: x\nspinel-work-step: an_fixpoint 5\nspinel-work-step: an_fixpoint 7\nspinel-work-step: cg 3\nspinel-work: 15\n")
+            self.assertEqual(roll.read_work(log), {"units": 15, "steps": {"an_fixpoint": 12, "cg": 3}})
+            self.assertEqual(roll.read_work(Path(directory) / "absent.log"), {"units": None, "steps": {}})
+            out = Path(directory) / "work.json"
+            subprocess.run(
+                ["python3", "-B", roll.__file__, "work", "--candidate-log", str(log), "--baseline-log", str(Path(directory) / "absent.log"), "--out", str(out)],
+                check=True,
+                capture_output=True,
+            )
+            self.assertEqual(json.loads(out.read_text())["baseline"]["units"], None)
 
     def test_a_shard_with_no_failures_lets_the_pin_move(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -201,6 +264,7 @@ class Verdict(unittest.TestCase):
             for shard in range(2):
                 self.shard(records, "toolchain", shard, [], [], [], [])
             self.shard(records, "framework", 0, [], [], [], [])
+            write_work(records)
             output = directory / "output"
             subprocess.run(
                 [
@@ -286,6 +350,7 @@ class SecondRun(unittest.TestCase):
             again = {r["name"] for r in roll.read_records(out / "toolchain-4-candidate.jsonl", "toolchain")}
             self.assertEqual(again, {"regressed", "flaky", "tiny_api", "unstarted"}, "what the pinned revision fails too is settled")
             self.assertIn(f"spinel is {tmp}/spinel-roll-work/shim-baseline/spinel, and compiles with {baseline}/spinel-real", result.stdout)
+            write_work(out)
             verdict, _ = roll.verdict(out, [("toolchain", 4)], [], "c" * 40, "b" * 40)
             self.assertEqual(
                 verdict["regressions"],
@@ -316,6 +381,7 @@ class SecondRun(unittest.TestCase):
                 },
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            write_work(out)
             verdict, _ = roll.verdict(out, [("toolchain", 0)], [], "c" * 40, "b" * 40)
             self.assertTrue(verdict["advance"])
 

@@ -50,8 +50,11 @@ for _ in 1 2 3; do
     exit 0
   fi
   echo "$CANDIDATE" > "$pin"
+  # Not the report alone: the pin's log is then the record of how compile work moved, roll by roll.
+  work=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("work") or "")' spinel-roll-verdict/verdict.json 2> /dev/null || true)
   git commit -q -m "Roll Spinel to ${CANDIDATE:0:12}" \
-    -m "matz/spinel ${BASELINE:0:12}...${CANDIDATE:0:12}: no test fails on it that passes on the pinned revision. $RUN_URL" "$pin"
+    -m "matz/spinel ${BASELINE:0:12}...${CANDIDATE:0:12}: no test fails on it that passes on the pinned revision. $RUN_URL" \
+    ${work:+-m "$work"} "$pin"
   if git push -q origin HEAD:main; then
     close_issue
     exit 0

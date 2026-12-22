@@ -208,15 +208,19 @@ tests, between 15 and 50 minutes. The pin moves, by a commit to `main`, when
 both hold:
 
 - no test fails on the candidate that passes on the pinned revision;
+- compiling real-blog does not take over a tenth more work on the candidate,
+  in the units of Spinel's counting compiler (`build/spinel-work`), which do
+  not depend on the runner;
 - nothing is left undecided: a shard that did not report, a ninth failure in
-  one shard, a test the limit stopped on the pinned revision, or a failed
-  `spinel-build` or `spinel-compare` (those two have no second run).
+  one shard, a test the limit stopped on the pinned revision, compile work
+  that was not counted, or a failed `spinel-build` or `spinel-compare` (those
+  two have no second run).
 
 A test that fails on both revisions does not hold the pin: the failure is
 Roundhouse's, or one Spinel already had. Otherwise the pin stays, the run
 is red, and the issue "Spinel roll is blocked" is rewritten with the tests
 and a link to the Spinel commits in between. The roll that moves the pin
-closes it.
+closes it, and its commit message records the compile work on both revisions.
 
 The roll does not judge the Campfire Spinel lanes, `spinel-smoke` or
 `sidekiq-live`, so a roll can turn those red. It does not search the range
