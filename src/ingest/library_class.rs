@@ -1095,7 +1095,7 @@ fn data_method_statement(stmt: &Node<'_>) -> bool {
         .is_some_and(|call| call.arguments().is_none_or(|args| args.arguments().iter().all(|arg| super::util::symbol_or_string_value(&arg).is_some())))
 }
 
-fn data_literal(value: &Expr) -> bool {
+pub(super) fn data_literal(value: &Expr) -> bool {
     match &*value.node {
         ExprNode::Lit { value } => !matches!(value, Literal::Regex { .. }),
         ExprNode::Array { elements, .. } => elements.iter().all(data_literal),
@@ -10320,11 +10320,12 @@ fn mutates_constant(e: &Expr, name: &str) -> bool {
 
 /// The constants a `Data.define` block writes join its owner's, ahead of
 /// the factory constant: Ruby defines them while the block runs, before
-/// `X = Data.define(…)` assigns. A name the owner writes too is refused.
+/// `X = Data.define(…)` assigns. `data_factory::collect` refuses a name the
+/// owner writes too; one two blocks write is refused here.
 fn hoist_block_constants(lc: &mut LibraryClass, constants: Vec<super::data_factory::BlockConstant>, file: &str) -> IngestResult<()> {
     for (factory, name, value) in constants {
         if lc.constants.iter().any(|(n, _)| *n == name) {
-            return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{name}` written both in a Data.define block and its owner is not modeled") });
+            return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{name}` written in two Data.define blocks is not modeled") });
         }
         let at = lc.constants.iter().position(|(n, _)| *n == factory).unwrap_or(lc.constants.len());
         lc.constants.insert(at, (name, value));

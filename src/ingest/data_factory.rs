@@ -122,6 +122,12 @@ pub(super) fn collect(
     };
     let statements = flatten_statements(body);
     let data_names = statements.iter().filter_map(|stmt| stmt.as_constant_write_node()).filter(|write| write.value().as_call_node().is_some_and(|call| constant_id_str(&call.name()) == "define" && call.receiver().and_then(|recv| constant_path_of(&recv)).is_some_and(|path| path == ["Data"]))).map(|write| constant_id_str(&write.name()).to_string()).collect::<Vec<_>>();
+    // Read from the source: the owner's walk has already taken a Struct or `Class.new` constant out of its list.
+    let owner_names: Vec<String> = statements.iter().filter_map(|stmt| {
+        if let Some(write) = stmt.as_constant_write_node() { return Some(constant_id_str(&write.name()).to_string()); }
+        let path = stmt.as_class_node().map(|class| class.constant_path()).or_else(|| stmt.as_module_node().map(|module| module.constant_path()))?;
+        path.as_constant_read_node().map(|name| constant_id_str(&name.name()).to_string())
+    }).collect();
     for statement in statements {
         if let Some(class) = statement.as_class_node()
             && class.constant_path().as_constant_read_node().is_some_and(|name| data_names.iter().any(|data| data == constant_id_str(&name.name())))
@@ -208,11 +214,16 @@ pub(super) fn collect(
                 let classes = super::library_class::ingest_library_classes(source.as_bytes(), file)?;
                 methods.extend(classes.into_iter().flat_map(|c| c.methods));
             } else if let Some(write) = statement.as_constant_write_node() {
-                constants.push((
-                    Symbol::from(constant_id_str(&name)),
-                    Symbol::from(constant_id_str(&write.name())),
-                    ingest_expr(&write.value(), file)?,
-                ));
+                let constant = constant_id_str(&write.name()).to_string();
+                if owner_names.contains(&constant) {
+                    return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{constant}` written both in a Data.define block and its owner is not modeled") });
+                }
+                let value = ingest_expr(&write.value(), file)?;
+                // The value moves to the owner's body, where `self`, a bare call or an ivar is another object's.
+                if !super::library_class::data_literal(&value) && !matches!(&*value.node, ExprNode::Lit { .. }) {
+                    return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{constant}` in a Data.define block is not a literal") });
+                }
+                constants.push((Symbol::from(constant_id_str(&name)), Symbol::from(constant), value));
             } else if !statement.as_call_node().is_some_and(|call| {
                 visibility::marker(&call)
                     && call.receiver().is_none()

@@ -53,3 +53,20 @@ fn a_block_constant_the_owner_also_writes_is_reported() {
     let error = roundhouse::ingest::ingest_library_classes(source.as_bytes(), "kit.rb").unwrap_err();
     assert!(format!("{error:?}").contains("constant `LIMIT` written both in a Data.define block and its owner"), "{error:?}");
 }
+
+/// Shapes that would answer something else once moved to the owner.
+#[test]
+fn a_block_constant_that_cannot_move_is_reported() {
+    let block = |body: &str| format!("  Spec = Data.define(:a) do\n    {body}\n    def shown = a\n  end\n");
+    for (body, expected) in [
+        (block("WHO = self"), "`WHO` in a Data.define block is not a literal"),
+        (block("WHO = name"), "`WHO` in a Data.define block is not a literal"),
+        (format!("  LIMIT = Struct.new(:n)\n{}", block("LIMIT = 2")), "`LIMIT` written both in a Data.define block and its owner"),
+        (format!("  class LIMIT\n  end\n{}", block("LIMIT = 2")), "`LIMIT` written both in a Data.define block and its owner"),
+        (format!("{}{}", block("LIMIT = 1"), block("LIMIT = 2").replace("Spec", "Other")), "`LIMIT` written in two Data.define blocks"),
+    ] {
+        let source = format!("module Kit\n{body}end\n");
+        let error = roundhouse::ingest::ingest_library_classes(source.as_bytes(), "kit.rb").unwrap_err();
+        assert!(format!("{error:?}").contains(expected), "{source}\n{error:?}");
+    }
+}
