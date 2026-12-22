@@ -14997,10 +14997,18 @@ fn forwarded_from_uncalled(app: &App) -> BTreeSet<(ParamKey, Option<usize>)> {
                             if matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::Hash { kwargs: true, .. } | ExprNode::KeywordSplat { .. }) {
                                 break;
                             }
-                            let ExprNode::Var { name, .. } = &*a.node else { continue };
-                            let Some(j) = m.params.iter().position(|p| p.name == *name && !p.keyword) else { continue };
-                            let open = (uncalled && a.ty.as_ref().is_none_or(|t| matches!(t, Ty::Var { .. })))
-                                || out.contains(&(own_key.clone(), Some(j)));
+                            let param = match &*a.node {
+                                ExprNode::Var { name, .. } => m.params.iter().position(|p| p.name == *name && !p.keyword),
+                                _ => None,
+                            };
+                            let open = match param {
+                                Some(j) => {
+                                    (uncalled && a.ty.as_ref().is_none_or(|t| matches!(t, Ty::Var { .. })))
+                                        || out.contains(&(own_key.clone(), Some(j)))
+                                }
+                                // A value typed nowhere, whoever calls the method: a block's parameter (`names.each { |name| add(name) }`).
+                                None => matches!(a.ty, Some(Ty::Var { .. })),
+                            };
                             if let Some(i) = open.then(|| find(&callee).and_then(|d| slot_of(d, pos))).flatten() {
                                 found.push((callee.clone(), Some(i)));
                             }
