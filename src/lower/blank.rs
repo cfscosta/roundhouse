@@ -16,6 +16,8 @@
 //!   Class w/ own  left as-is when the app class defines the
 //!   definition    predicate itself; grounded via `empty?` when it
 //!                 defines that (`ActiveRecord::Relation` included)
+//!   A record      blank? → `r.nil?` on the Ruby family, unless the model
+//!                 or a module of the app answers `nil?` (a null object)
 //!   other Class / blank? → `false` (a non-nil value with no `empty?`
 //!   Int/Float/    is never blank — matches AS, where `0` and
 //!   Sym/Time      `Time.now` are present)
@@ -209,6 +211,9 @@ pub(crate) fn ground_jbuilder_values(body: &mut Expr, defs: &AppDefinitions) -> 
 pub(crate) struct AppDefinitions {
     own_predicate: HashSet<String>,
     own_empty: HashSet<String>,
+    /// The models, on the Ruby family: there a value typed as a record is
+    /// asked whether it is nil, where the others declare it as one.
+    records: HashSet<ClassId>,
     /// `(Model, column)` pairs held nilable at `@<col>_raw` for a presence
     /// check (`validations::hold_unset_presence_columns`), whose public getter
     /// returns a non-nil fallback (`0`). `blank?` / `present?` / `presence`
@@ -228,6 +233,7 @@ impl AppDefinitions {
     /// moment a test body HAS types (see `ground_body`).
     pub(crate) fn from_class_registry(
         classes: &crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo>,
+        ruby_family: bool,
     ) -> Self {
         let mut own_predicate = HashSet::default();
         let mut own_empty = HashSet::default();
@@ -245,7 +251,19 @@ impl AppDefinitions {
                 }
             }
         }
-        Self { own_predicate, own_empty, held_unset: HashSet::default(), runtime_strings: true }
+        let nil_q = crate::ident::Symbol::from("nil?");
+        let a_module_answers_nil =
+            classes.values().any(|info| info.is_module && info.instance_methods.contains_key(&nil_q));
+        let records = if ruby_family && !a_module_answers_nil {
+            classes
+                .iter()
+                .filter(|(_, info)| info.active_record_model && !info.instance_methods.contains_key(&nil_q))
+                .map(|(id, _)| id.clone())
+                .collect()
+        } else {
+            HashSet::default()
+        };
+        Self { own_predicate, own_empty, records, held_unset: HashSet::default(), runtime_strings: true }
     }
 
     pub(crate) fn collect(app: &App, runtime_strings: bool) -> Self {
@@ -277,7 +295,26 @@ impl AppDefinitions {
             super::validations::held_unset_columns(&app.models, &app.schema)
                 .into_iter()
                 .collect();
-        Self { own_predicate, own_empty, held_unset, runtime_strings }
+        // A model that answers `nil?` itself is a null object: Rails' own
+        // `blank?` never asks it, so asking would make a record that is
+        // there blank. A module's `nil?` is the including model's too and
+        // sits in a library class of its own, which the model's methods do
+        // not name, so one anywhere in the app leaves every record to the
+        // fold rather than ground it against a null object's answer.
+        let a_module_answers_nil = app
+            .library_classes
+            .iter()
+            .any(|lc| lc.is_module && lc.methods.iter().any(|method| method.name.as_str() == "nil?"));
+        let records = if runtime_strings && !a_module_answers_nil {
+            app.models
+                .iter()
+                .filter(|m| !m.methods().any(|method| method.name.as_str() == "nil?"))
+                .map(|m| m.name.clone())
+                .collect()
+        } else {
+            HashSet::default()
+        };
+        Self { own_predicate, own_empty, records, held_unset, runtime_strings }
     }
 }
 
@@ -611,7 +648,19 @@ fn try_rewrite(
             (Grounding::AlwaysNil, true) => Grounding::Runtime,
             (g, _) => g,
         };
-        (pred, grounding, r.ty.clone(), is_effect_free_reader(r))
+        // A record is asked, where the answer was folded to a constant. Its
+        // type is no proof: `relation.find { … }` is typed as `find(id)`,
+        // which raises where the block's answers nil, and of a parameter's
+        // callers one hands in a record and another what has no type. A model
+        // with a `nil?` of its own is not among them: see `AppDefinitions`.
+        let read = is_effect_free_reader(r);
+        let grounding = match (grounding, r.ty.as_ref()) {
+            (Grounding::NeverBlank { nilable: false }, Some(Ty::Class { id, .. })) if read && defs.records.contains(id) => {
+                Grounding::NeverBlank { nilable: true }
+            }
+            (g, _) => g,
+        };
+        (pred, grounding, r.ty.clone(), read)
     };
     // An ASSIGNMENT receiver — lobsters' login does
     // `if (rd = session[:redirect_to]).present?` — is not re-evaluable,
