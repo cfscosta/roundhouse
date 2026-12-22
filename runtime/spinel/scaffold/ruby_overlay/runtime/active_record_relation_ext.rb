@@ -946,6 +946,16 @@ module ActiveRecord
   end
 
   class Base
+    # A model may have a `method` column, so the question is Kernel's own.
+    KERNEL_METHOD = ::Kernel.instance_method(:method)
+    private_constant :KERNEL_METHOD
+
+    # `runtime/active_record/preloading.rb` answers false. Here a record can be given a reader (a stub, `extend`, a method
+    # of its singleton class), and so can its class, as the program runs.
+    def _reader_replaced?(declarer, reader)
+      KERNEL_METHOD.bind_call(self, reader).owner != declarer
+    end
+
     def self.find_each(start: nil, finish: nil, batch_size: 1000, error_on_ignore: nil, order: :asc, &block)
       all.find_each(start: start, finish: finish, batch_size: batch_size, error_on_ignore: error_on_ignore, order: order, &block)
     end
