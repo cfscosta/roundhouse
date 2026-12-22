@@ -130,6 +130,18 @@ module ActiveRecord
       rh_shared_integer_list_predicate(qcol, vals, limit)
     end
 
+    # Rails' FROZEN_EMPTY_ARRAY: what a relation answers for a list nothing was added to.
+    NO_LIST = [].freeze
+
+    # A page builds about ten relations, and most of a relation's twelve lists are never written. All start from
+    # one empty list, marked shared as `spawn` marks a fork's, so the first write to a list copies it (`own_wheres`,
+    # `own_orders`, …). `@annotations` and `@hash_columns` have no mark: a new list takes their place before each write.
+    def start_lists
+      @wheres = @where_cols = @where_null = @joins = @orders = @groups = NO_LIST
+      @havings = @ctes = @includes = @references = @annotations = @hash_columns = NO_LIST
+      share_lists
+    end
+
     # Rails' `QueryMethods#select`: with a block and no column specs, delegates
     # to `Enumerable#select` over the loaded records (`rel.select { |r| ... }`);
     # otherwise delegates to the SQL projection in the shared Relation.

@@ -71,6 +71,7 @@ module ActiveRecord
     # Rails' Relation#spawn — copy query state onto a fresh Relation so
     # a scope fork cannot mutate its caller's accumulators.
     def spawn: () -> Relation
+    def start_lists: () -> nil
     def share_lists: () -> nil
     def unloaded_spawn: () -> Relation
     def own_lists: () -> Relation
