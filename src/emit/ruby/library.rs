@@ -7060,6 +7060,11 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 .map(|m| (lc.name.clone(), m.name.clone()))
         })
         .collect();
+    // Every opening of each library class, by name: the ancestry walk below runs once per class in `lcs`.
+    let mut openings: HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>> = HashMap::default();
+    for c in &app.library_classes {
+        openings.entry(&c.name).or_default().push(c);
+    }
     for lc in lcs.iter_mut() {
         // CONTROLLERS in the index provide `helper_method`s to views:
         // only the call-site rewrite applies to them — their methods
@@ -7150,21 +7155,26 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 if class != &lc.name {
                     order.push(class);
                 }
-                let parts: Vec<&crate::dialect::LibraryClass> = app.library_classes.iter().filter(|c| &c.name == class).collect();
+                let parts: &[&crate::dialect::LibraryClass] = openings.get(class).map_or(&[], Vec::as_slice);
                 // Popped last-in first: the parent goes on before the modules, which come off last included first.
                 pending.extend(parts.iter().filter_map(|p| p.parent.as_ref()));
                 pending.extend(parts.iter().flat_map(|p| p.includes.iter()));
             }
-            for name in app.helper_method_index.keys() {
-                let first = order.iter().find(|class| {
-                    app.library_classes
-                        .iter()
-                        .filter(|c| &c.name == **class)
-                        .any(|c| c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == *name))
-                });
+            // Each helper name goes to the first class in `order` that defines it.
+            let mut answered = crate::det::HashSet::default();
+            for class in &order {
                 // The same test that turns a helper module's methods into its functions (`is_helper_module`).
-                if first.is_some_and(|class| !helper_modules.contains(*class) || controller_names.contains(*class)) {
-                    inherited_instance.insert(name.clone());
+                let keeps_call = !helper_modules.contains(*class) || controller_names.contains(*class);
+                for c in openings.get(*class).into_iter().flatten() {
+                    for m in &c.methods {
+                        if m.receiver == MethodReceiver::Instance
+                            && app.helper_method_index.contains_key(&m.name)
+                            && answered.insert(m.name.clone())
+                            && keeps_call
+                        {
+                            inherited_instance.insert(m.name.clone());
+                        }
+                    }
                 }
             }
             // A concern's bare call runs on the class that includes it, so

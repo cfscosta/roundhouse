@@ -467,6 +467,8 @@ mod helper_translate;
 mod helper_escape;
 #[path = "emit_and_run/helper_escape_args.rs"]
 mod helper_escape_args;
+#[path = "emit_and_run/helper_name_on_ancestor.rs"]
+mod helper_name_on_ancestor;
 #[path = "emit_and_run/helper_memo_per_request.rs"]
 mod helper_memo_per_request;
 #[path = "emit_and_run/controller_view_assigns.rs"]
