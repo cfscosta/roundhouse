@@ -117,19 +117,22 @@ pub(super) fn with_module_self_params_untyped<'a>(
     if !lc.methods.iter().any(takes_class) {
         return std::borrow::Cow::Borrowed(lc);
     }
-    fn walk(e: &Expr, owner: &str, out: &mut Vec<(crate::ident::Symbol, usize)>) {
+    // The position `self` takes, or none where a splat ahead of it moves it.
+    fn walk(e: &Expr, owner: &crate::ident::ClassId, out: &mut Vec<(crate::ident::Symbol, Option<usize>)>) {
         if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
-            && let ExprNode::Const { path } = &*recv.node
-            && path.last().is_some_and(|name| Some(name.as_str()) == owner.rsplit("::").next())
+            && matches!(&*recv.node, ExprNode::Const { .. })
+            && matches!(&recv.ty, Some(Ty::Class { id, .. }) if id == owner)
         {
-            out.extend(args.iter().enumerate().filter(|(_, a)| matches!(&*a.node, ExprNode::SelfRef)).map(|(i, _)| (method.clone(), i)));
+            let splat = args.iter().position(|a| matches!(&*a.node, ExprNode::Splat { .. })).unwrap_or(args.len());
+            let selves = args.iter().enumerate().filter(|(_, a)| matches!(&*a.node, ExprNode::SelfRef));
+            out.extend(selves.map(|(i, _)| (method.clone(), (i < splat).then_some(i))));
         }
         e.node.for_each_child(&mut |c| walk(c, owner, out));
     }
     let mut passed = Vec::new();
     for module in app.library_classes.iter().filter(|m| m.is_module) {
         for method in module.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance) {
-            walk(&method.body, lc.name.0.as_str(), &mut passed);
+            walk(&method.body, &lc.name, &mut passed);
         }
     }
     if passed.is_empty() {
@@ -140,8 +143,9 @@ pub(super) fn with_module_self_params_untyped<'a>(
         let Some(Ty::Fn(f)) = &method.signature else { continue };
         let mut f = (**f).clone();
         let mut params = f.params.to_vec();
+        let rest = params.iter().position(|p| matches!(p.kind, ParamKind::Rest)).unwrap_or(params.len());
         for (i, param) in params.iter_mut().enumerate() {
-            if is_class_object(&param.ty) && passed.iter().any(|(name, at)| *name == method.name && *at == i) {
+            if is_class_object(&param.ty) && passed.iter().any(|(name, at)| *name == method.name && at.is_none_or(|at| at >= rest || at == i)) {
                 param.ty = Ty::Untyped.into();
             }
         }

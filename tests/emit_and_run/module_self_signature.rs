@@ -6,12 +6,13 @@ use super::emit_and_run;
 
 fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
-        .write("app/models/registry.rb", "class Registry\n  def self.label(klass)\n    klass.name.to_s\n  end\n\n  def self.plain(klass)\n    klass.name.to_s\n  end\nend\n")
-        .write("app/models/label_methods.rb", "module LabelMethods\n  def label\n    Registry.label(self)\n  end\nend\n")
-        .write("app/models/gadget.rb", "class Gadget\n  extend LabelMethods\n\n  def kind\n    Registry.plain(self.class)\n  end\nend\n")
+        .write("app/models/registry.rb", "class Registry\n  def self.label(klass)\n    klass.name.to_s\n  end\n\n  def self.plain(klass)\n    klass.name.to_s\n  end\n\n  def self.last(*words, klass)\n    words.join(\"-\") + klass.name.to_s\n  end\nend\n")
+        .write("app/models/other/registry.rb", "module Other\n  class Registry\n    def self.label(klass)\n      klass.name.to_s\n    end\n  end\nend\n")
+        .write("app/models/label_methods.rb", "module LabelMethods\n  def label\n    Registry.label(self)\n  end\n\n  def tagged\n    Registry.last(\"a\", \"b\", self)\n  end\nend\n")
+        .write("app/models/gadget.rb", "class Gadget\n  extend LabelMethods\n\n  def kind\n    Registry.plain(self.class) + Other::Registry.label(self.class)\n  end\nend\n")
 }
 
-const SCRIPT: &str = "raise Gadget.label unless Gadget.label == \"Gadget\"\nraise Gadget.new.kind unless Gadget.new.kind == \"Gadget\"\nputs \"module self passed\"\n";
+const SCRIPT: &str = "raise Gadget.label unless Gadget.label == \"Gadget\"\nraise Gadget.new.kind unless Gadget.new.kind == \"GadgetGadget\"\nraise Gadget.tagged unless Gadget.tagged == \"a-bGadget\"\nputs \"module self passed\"\n";
 
 #[test]
 fn a_parameter_a_module_hands_its_self_is_declared_untyped() {
@@ -21,6 +22,11 @@ fn a_parameter_a_module_hands_its_self_is_declared_untyped() {
     let sidecar = std::fs::read_to_string(path).unwrap();
     assert!(sidecar.contains("def self.label: (untyped klass)"), "{sidecar}");
     assert!(sidecar.contains("def self.plain: (singleton(Gadget) klass)"), "{sidecar}");
+    let last = sidecar.lines().find(|l| l.contains("self.last")).expect("last");
+    assert!(!last.contains("singleton(Gadget)"), "{last}");
+    let other = ["app/models/other/registry.rbs", "sig/app/models/other/registry.rbs"].map(|p| emitted.join(p)).into_iter().find(|p| p.exists()).expect("other/registry.rbs");
+    let other = std::fs::read_to_string(other).unwrap();
+    assert!(other.contains("def self.label: (singleton(Gadget) klass)"), "{other}");
     app().run_ruby(SCRIPT).assert_passes();
 }
 
