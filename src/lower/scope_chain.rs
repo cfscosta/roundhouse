@@ -5612,16 +5612,38 @@ fn agreed(mut a: HashMap<Symbol, Bound>, b: &HashMap<Symbol, Bound>) -> HashMap<
     a
 }
 
-fn unsettle_written(expr: &Expr, locals: &mut Locals) {
-    if locals.settled.is_empty() {
-        return;
-    }
-    if let ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } = &*expr.node
-        && let Some(key) = lvalue_key(target)
-    {
+/// What a body that runs again wrote is what it starts with: no binding of a name it writes is settled, and one it
+/// fills with loaded records may hold them.
+fn unsettle_written(expr: &Expr, ctx: &Ctx, locals: &mut Locals) {
+    let mut wrote = |target: &crate::expr::LValue, value: Option<&Expr>| {
+        let Some(key) = lvalue_key(target) else { return };
         locals.settled.remove(&key);
+        if value.is_some_and(|v| loaded_records(v, ctx)) {
+            locals.loaded.insert(key);
+        }
+    };
+    match &*expr.node {
+        ExprNode::Assign { target, value } => wrote(target, Some(value)),
+        ExprNode::OpAssign { target, .. } => wrote(target, None),
+        ExprNode::MultiAssign { targets, value } => {
+            let values = match &*value.node {
+                ExprNode::Array { elements, .. } => &elements[..],
+                _ => &[],
+            };
+            for (i, target) in targets.iter().enumerate() {
+                wrote(target, values.get(i));
+            }
+        }
+        _ => {}
     }
-    expr.node.for_each_child(&mut |c| unsettle_written(c, locals));
+    expr.node.for_each_child(&mut |c| unsettle_written(c, ctx, locals));
+}
+
+/// An Array of a model's records, and not an association read, which is seeded.
+fn loaded_records(value: &Expr, ctx: &Ctx) -> bool {
+    matches!(&value.ty, Some(crate::ty::Ty::Array { elem })
+        if matches!(&**elem, crate::ty::Ty::Class { id, .. } if ctx.models.contains(id)))
+        && seedable_assoc_read(ctx, value, value.span).is_none()
 }
 
 /// Alias-map key for a name. Ivars and locals share one map, so the
@@ -5828,9 +5850,7 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
                         bound
                     }
                 };
-                let records = matches!(&value.ty, Some(crate::ty::Ty::Array { elem })
-                    if matches!(&**elem, crate::ty::Ty::Class { id, .. } if ctx.models.contains(id)));
-                if bound.is_none() && records {
+                if bound.is_none() && loaded_records(&value, ctx) {
                     locals.loaded.insert(key.clone());
                 } else {
                     locals.loaded.remove(&key);
@@ -5942,7 +5962,7 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             // Each child may run or not (a block, a loop, a `case` arm), so none settles a name for what follows, while a
             // binding one of them undoes is undone for the rest. A body that runs again starts with what it wrote.
             if matches!(&*expr.node, ExprNode::Lambda { .. } | ExprNode::While { .. }) {
-                unsettle_written(expr, locals);
+                unsettle_written(expr, ctx, locals);
             }
             let mut after = std::mem::take(&mut locals.settled);
             expr.node.for_each_child_mut(&mut |c| {

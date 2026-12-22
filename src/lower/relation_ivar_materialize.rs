@@ -181,8 +181,18 @@ fn kept_value(exprs: &mut [Expr]) -> Option<Expr> {
             read.ty = last.ty.clone();
             return Some(read);
         }
-        // No value to bind.
-        ExprNode::Assign { .. } | ExprNode::MultiAssign { .. } | ExprNode::OpAssign { .. } | ExprNode::While { .. } => return None,
+        ExprNode::OpAssign { target, .. } => {
+            let node = match target {
+                LValue::Ivar { name } => ExprNode::Ivar { name: name.clone() },
+                LValue::Var { id, name } => ExprNode::Var { id: *id, name: name.clone() },
+                _ => return None,
+            };
+            let mut read = Expr::new(span, node);
+            read.ty = last.ty.clone();
+            return Some(read);
+        }
+        ExprNode::While { .. } => return Some(Expr::new(span, ExprNode::Lit { value: Literal::Nil })),
+        ExprNode::MultiAssign { .. } => return None,
         _ => {}
     }
     // Not a fixed name: a callback may hold an app's local of it.
@@ -207,6 +217,23 @@ fn kept_value(exprs: &mut [Expr]) -> Option<Expr> {
         read.ty = ty;
     }
     Some(read)
+}
+
+/// The load put between a `return`'s value and its leaving the method. Not a block's, which may leave another one.
+fn load_before_returns(expr: &mut Expr, load: &Expr) {
+    match &mut *expr.node {
+        ExprNode::Lambda { .. } => {}
+        ExprNode::Return { .. } => {
+            let mut statements = vec![std::mem::replace(expr, Expr::new(load.span, ExprNode::Lit { value: Literal::Nil }))];
+            if let Some(leave) = kept_value(&mut statements) {
+                statements.push(load.clone());
+                statements.push(leave);
+            }
+            let span = statements[0].span;
+            *expr = Expr::new(span, ExprNode::Seq { exprs: statements });
+        }
+        _ => expr.node.for_each_child_mut(&mut |c| load_before_returns(c, load)),
+    }
 }
 
 /// `@name = @name.to_a`, for a variable that holds a relation or records already loaded.
@@ -234,14 +261,24 @@ fn rewrite(expr: &mut Expr, mixed: &[Symbol], nilable: &[Symbol], params: &Relat
     if let ExprNode::Seq { exprs } = &mut *expr.node {
         // Loaded after its last query instead of at the assignment.
         let mut loads: Vec<(usize, Expr)> = Vec::new();
+        let mut deferred: Vec<(&Symbol, usize)> = Vec::new();
         for name in mixed {
             if !exprs.iter().any(|e| queries(e, name, params)) {
                 continue;
             }
             let Some(j) = exprs.iter().rposition(|e| queries(e, name, params) || calls_on(e, name)) else { continue };
-            let Some(of) = exprs[..j].iter().find_map(|e| assigned_relation(e, name)) else { continue };
+            let Some((first, of)) = exprs[..j].iter().enumerate().find_map(|(i, e)| assigned_relation(e, name).map(|of| (i, of))) else { continue };
             if !exprs[j..].iter().any(|e| assigned_relation(e, name).is_some()) {
-                loads.push((j + 1, load_ivar(name, of, nilable.contains(name), exprs[j].span)));
+                let load = load_ivar(name, of, nilable.contains(name), exprs[j].span);
+                let last = exprs.len() - 1;
+                for (i, e) in exprs.iter_mut().enumerate().take(j + 1).skip(first + 1) {
+                    // The body's own last `return` is `kept_value`'s.
+                    if i != last || !matches!(&*e.node, ExprNode::Return { .. }) {
+                        load_before_returns(e, &load);
+                    }
+                }
+                loads.push((j + 1, load));
+                deferred.push((name, j));
             }
         }
         for i in 0..exprs.len() {
@@ -251,7 +288,8 @@ fn rewrite(expr: &mut Expr, mixed: &[Symbol], nilable: &[Symbol], params: &Relat
             // Relation assignment into an Array.
             let skip: Vec<Symbol> = mixed
                 .iter()
-                .filter(|name| exprs[i + 1..].iter().any(|later| later_chains_ivar(later, name) || queries(later, name, params)))
+                .filter(|name| exprs[i + 1..].iter().any(|later| later_chains_ivar(later, name) || queries(later, name, params))
+                    || deferred.iter().any(|(n, last)| n == name && i < *last))
                 .cloned()
                 .collect();
             if skip.is_empty() {
