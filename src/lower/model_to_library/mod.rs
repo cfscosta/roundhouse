@@ -1983,6 +1983,8 @@ fn build_methods_with_finder_inputs(
             Some(crate::lower::default_scope::DefaultScope::Dynamic(scope)) => {
                 methods.push(crate::lower::default_scope::synth_dynamic_default_scope_where(model, &scope));
             }
+            // Beside its scopes, once their bodies are rewritten (`emit::ruby::library`).
+            Some(crate::lower::default_scope::DefaultScope::Relation(_)) => {}
             None => {}
         }
         // `from_params(p: <Resource>Params)` — typed factory matching the
