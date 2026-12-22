@@ -492,8 +492,10 @@ fn fresh_reserved_local(loc: &ruby_prism::Location<'_>, stem: &str) -> Symbol {
 /// flags: a nested group coerces and does not produce the expression
 /// value; a top-level rest does the opposite.
 enum RestDesugar {
-    /// `a, *b = rhs`. The sequence's value is that RHS.
+    /// `a, *b = rhs` (array literal or no post-rest). The sequence's value is that RHS.
     TopLevel,
+    /// `a, *b, c = rhs` (non-array-literal RHS). Coerce via `Array.try_convert` and answer the original RHS.
+    TopLevelCoerced,
     /// `(a, *b)` as one target. Coerce the element; the caller owns
     /// the expression value.
     Nested,
@@ -519,8 +521,8 @@ fn desugar_rest_targets<'pr>(
     file: &str,
     mode: RestDesugar,
 ) -> IngestResult<Vec<Expr>> {
-    let coerce = matches!(mode, RestDesugar::Nested);
-    let yield_rhs = matches!(mode, RestDesugar::TopLevel);
+    let coerce = matches!(mode, RestDesugar::Nested | RestDesugar::TopLevelCoerced);
+    let yield_rhs = matches!(mode, RestDesugar::TopLevel | RestDesugar::TopLevelCoerced);
     if !rights.is_empty()
         && lefts.iter().chain(rest.iter()).chain(rights.iter()).any(|node| post_rest_target_reorders_lhs(node))
     {
@@ -734,16 +736,14 @@ fn ingest_multi_write(
         }
         return Ok(ExprNode::MultiAssign { targets, value });
     };
-    if !mw.rights().is_empty() && mw.value().as_array_node().is_none() {
-        // The desugar indexes the RHS directly. Ruby instead calls
-        // to_ary (or wraps a scalar); collection dispatch alone does not
-        // prove those coercion semantics. Only literal arrays are verified
-        // at the top level. A nested group coerces its own element.
-        return Err(IngestError::Unsupported {
-            file: file.into(),
-            message: "post-rest multi-write requires an array literal RHS; to_ary coercion is not modeled".into(),
-        });
-    }
+    let mode = if !mw.rights().is_empty() && mw.value().as_array_node().is_none() {
+        // Post-rest destructuring on a non-array-literal RHS (`a, *, last = expr`):
+        // Ruby calls `to_ary` (via `Array.try_convert`) or wraps a scalar before
+        // indexing head and tail, while still answering the original RHS.
+        RestDesugar::TopLevelCoerced
+    } else {
+        RestDesugar::TopLevel
+    };
     // `a, *rest = expr` — trailing splat. The Seq ends in the temp read
     // so the whole expression's value is the RHS array — matching Ruby,
     // where `(a, *b = arr)` evaluates to `arr`.
@@ -755,7 +755,7 @@ fn ingest_multi_write(
         span,
         &mw.location(),
         file,
-        RestDesugar::TopLevel,
+        mode,
     )?;
     Ok(ExprNode::Seq { exprs })
 }
@@ -2516,17 +2516,27 @@ fn ingest_expr_node(node: &Node<'_>, file: &str, tail: bool) -> IngestResult<Exp
             ExprNode::Return { value }
         }
         n if n.as_forwarding_super_node().is_some() => {
-            // `super` without parens forwards the current method's args.
-            ExprNode::Super { args: None }
+            // `super` without parens forwards the current method's args,
+            // optionally passing an explicit block (`super { ... }`).
+            let fs = n.as_forwarding_super_node().unwrap();
+            let block = match fs.block() {
+                Some(b) => ingest_call_block(&b.as_node(), file, "super")?,
+                None => None,
+            };
+            ExprNode::Super { args: None, block }
         }
         n if n.as_super_node().is_some() => {
-            // `super(args)` / `super()` — args = Some(vec).
+            // `super(args)` / `super()` / `super(*args, &block)` — args = Some(vec).
             let s = n.as_super_node().unwrap();
             let args = match s.arguments() {
                 Some(a) => ingest_forwardable_arguments(&a, file)?,
                 None => vec![],
             };
-            ExprNode::Super { args: Some(args) }
+            let block = match s.block() {
+                Some(b) => ingest_call_block(&b, file, "super")?,
+                None => None,
+            };
+            ExprNode::Super { args: Some(args), block }
         }
         n if n.as_begin_node().is_some() => {
             let b = n.as_begin_node().unwrap();
@@ -4018,6 +4028,8 @@ fn ingest_call_block(
                             let mut lambda = ingest_block_node_as_lambda(&b, file, true)?;
                             if constant_id_str(&call.name()) == "lambda" {
                                 lambda.set_hint(Some(crate::expr::IrHint::StrictLambdaBlock));
+                            } else {
+                                mark_block_that_takes_a_row_apart(&mut lambda, enclosing_method, &b);
                             }
                             return Ok(Some(lambda));
                         }
@@ -4094,7 +4106,26 @@ fn ingest_call_block(
         enclosing_method,
         "define_method" | "define_singleton_method" | "lambda" | "proc"
     );
-    Ok(Some(ingest_block_node_as_lambda(&b, file, keeps_block)?))
+    let mut block = ingest_block_node_as_lambda(&b, file, keeps_block)?;
+    mark_block_that_takes_a_row_apart(&mut block, enclosing_method, &b);
+    Ok(Some(block))
+}
+
+/// `rows.map { |id, *| … }` and `{ |id,| … }` bind the first of each row,
+/// `{ |id| … }` the row. The unnamed rest is not in the `Lambda`; beside a
+/// lone parameter it is what takes the row apart, so there a hint keeps it.
+/// Only for the methods that yield an element of a list: what another does
+/// with such a block may go by its arity.
+fn mark_block_that_takes_a_row_apart(block: &mut Expr, method: &str, source: &ruby_prism::BlockNode<'_>) {
+    let lone = matches!(&*block.node, ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, .. }
+        if params.len() == 1 && extra_params.is_empty());
+    let unnamed_rest = source
+        .parameters()
+        .and_then(|node| node.as_block_parameters_node()?.parameters())
+        .is_some_and(|pn| pn.rest().is_some() && pn.posts().iter().next().is_none() && pn.block().is_none());
+    if lone && unnamed_rest && crate::expr::ROW_YIELDING_METHODS.contains(&method) {
+        block.set_hint(Some(crate::expr::IrHint::TakesRowApart));
+    }
 }
 
 /// Ingest a literal block's params/body into a `Lambda` `Expr`. Shared

@@ -381,6 +381,9 @@ module Main
       return not_found_response(format_param, request_path, request, env)
     rescue ActionController::ParameterMissing, ActionController::BadRequest,
            ActionDispatch::Http::Parameters::ParseError => error
+      # Rails 8 `params.expect!` raises `ExpectedParameterMissing < ParameterMissing`,
+      # which is intentionally excluded from the default 400 rescue_responses mapping.
+      raise if Kernel.instance_method(:is_a?).bind_call(error, ActionController::ExpectedParameterMissing)
       # The app's handlers have already run. Rails' rescue_responses map
       # an unhandled ParseError to :bad_request by its exact class name;
       # an application subclass has no default mapping.
@@ -489,16 +492,17 @@ module Main
       # keeps that type: the default is only the default. Same rule
       # the spinel dispatcher applies.
       # Not read back from the controller: a controller may answer `request_format` itself (Devise's FailureApp), as the spinel twin takes the dispatch's.
+      res_body = controller.respond_to?(:__rh_response_body) ? controller.__rh_response_body : controller.body
       if request_format == :json ||
          request_format == :turbo_stream ||
          controller.content_type != "text/html; charset=utf-8"
-        [controller.status, controller.body,
+        [controller.status, res_body,
          controller.content_type, controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       elsif request_format == :rss
-        [controller.status, controller.body,
+        [controller.status, res_body,
          "application/rss+xml; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       else
-        [controller.status, controller.body,
+        [controller.status, res_body,
          "text/html; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       end
     end

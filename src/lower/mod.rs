@@ -142,7 +142,9 @@ pub mod primary_key_send;
 pub(crate) mod active_record_instance_methods;
 pub(crate) mod active_support_instance_methods;
 pub mod route_param_recall;
+pub mod expect_a_value;
 pub mod expect_string_key;
+pub(crate) mod forgery_strategy;
 pub mod defined_ivar_memo;
 pub mod defined_const_fold;
 mod diverging_args;
@@ -926,7 +928,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("params_residue");
     params_permit::apply_params_permit_lowering(app);
     ran!("params_permit");
-    controller_to_library::params::lower_value_reads(app);
+    controller_to_library::params::lower_value_reads(
+        app,
+        matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
+    );
     ran!("params_value_reads");
     diags.extend(indifferent_access::apply_indifferent_access_lowering(app));
     ran!("indifferent_access");
@@ -972,7 +977,12 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("active_model_name");
     route_param_recall::apply_route_param_recall(app);
     ran!("route_param_recall");
-    expect_string_key::apply_expect_string_keys(app);
+    // The other runtimes have no `ParameterMissing` to answer with.
+    if matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel) {
+        expect_a_value::apply_expected_values(app);
+    } else {
+        expect_string_key::apply_expect_string_keys(app);
+    }
     ran!("expect_string_key");
     diags.extend(crate::timings::phase("post-analyze: blank", || {
         blank::apply_blank_lowering_for(app, target)
@@ -1987,7 +1997,7 @@ pub use importmap_to_library::lower_importmap_to_library_functions;
 pub use library_extras::{extras_from_funcs, extras_from_lcs};
 pub use routes_to_library::{
     lower_routes_to_dispatch_functions, lower_routes_to_library_functions,
-    lower_routes_to_library_functions_without_hash_query, lower_ruby_family_route_helpers, url_options_helper_name,
+    lower_cruby_route_helpers, lower_routes_to_library_functions_without_hash_query, lower_ruby_family_route_helpers, url_options_helper_name,
 };
 pub use schema_to_library::{lower_schema_module_functions, lower_schema_to_library_functions};
 pub use migrations_to_library::lower_migrations_module_functions;
@@ -2084,6 +2094,7 @@ pub fn module_funcs_to_library_class(
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),

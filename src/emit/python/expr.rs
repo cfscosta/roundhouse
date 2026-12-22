@@ -196,7 +196,7 @@ pub(super) fn body_contains_yield(body: &Expr) -> bool {
             value.as_ref().is_some_and(body_contains_yield)
         }
         ExprNode::Splat { value } => body_contains_yield(value),
-        ExprNode::Super { args } => args
+        ExprNode::Super { args, .. } => args
             .as_ref()
             .is_some_and(|v| v.iter().any(body_contains_yield)),
         ExprNode::BoolOp { left, right, .. } => {
@@ -394,7 +394,7 @@ fn try_emit_raise_stmt(e: &Expr) -> Option<String> {
 fn try_string_builder_stmt(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
         IrHint::MutableStringLiteral => None, // emitted as the plain literal
-        IrHint::StrictLambdaBlock => None,
+        IrHint::StrictLambdaBlock | IrHint::TakesRowApart => None,
         IrHint::StringBuilderInit => {
             if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
                 return Some(format!("{} = []", super::shared::py_ident(name.as_str())));
@@ -1083,7 +1083,7 @@ pub(super) fn emit_expr(e: &Expr) -> String {
         // method's own args implicitly) can't be reconstructed here without
         // the param list, so it stays a degrade until a degrade-free target
         // needs it.
-        ExprNode::Super { args: Some(args) } => {
+        ExprNode::Super { args: Some(args), .. } => {
             let method = SUPER_METHOD
                 .with(|c| c.borrow().clone())
                 .unwrap_or_else(|| "__init__".to_string());

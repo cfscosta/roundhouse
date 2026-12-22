@@ -980,10 +980,17 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     if let Some(binding) = form_binding {
         let record_var = Symbol::from(binding.record_local.as_str());
         let form_method_var = Symbol::from("f_method");
+        let model_name = binding
+            .model_class
+            .as_ref()
+            .and_then(|class| ctx.model_param_keys.get(class))
+            .cloned()
+            .unwrap_or_else(|| binding.model_name.clone());
         rewritten = self::form_with::rewrite_form_object_reads(
             &rewritten,
             &binding.form_local,
             &record_var,
+            &model_name,
         );
         rewritten = self::form_with::rewrite_form_index_reads(
             &rewritten,
@@ -997,8 +1004,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         })).flatten();
         ctx.form_records.push(FormBuilderBinding {
             form_param: binding.form_local.clone(),
-            model_name: binding.model_class.as_ref().and_then(|class| ctx.model_param_keys.get(class)).cloned()
-                .unwrap_or_else(|| binding.model_name.clone()),
+            model_name,
             model_class: ctx.record_classes.get(&binding.record_local).cloned()
                 .or_else(|| ctx.i18n.model_class(&binding.model_name).map(str::to_owned)),
             record_var: record_var.clone(),
@@ -1095,6 +1101,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         include_statements: Vec::new(),
         methods: vec![method],
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
@@ -3528,7 +3535,8 @@ pub(crate) fn ivar_record_partials(
             let name = base.strip_prefix('_').filter(|_| !dir.is_empty())?;
             let record = effective_record_arg(v, &collection_locals, &[], &stems);
             let key = stems.key(&camelize_path(&snake_case(dir)), base);
-            let reads_record = partial_local_names(v, &record, &[]).contains(&record);
+            let reads_record = partial_local_names(v, &record, &[]).contains(&record)
+                || view_assigned_or_bound_locals(&v.body).iter().any(|n| n == &record);
             (name != record && !bound.contains(name) && !reads_record).then_some(key)
         })
         .collect()
@@ -5325,6 +5333,15 @@ fn view_ivar_locals(view: &View, closure: &[Symbol], apart: &[String]) -> IvarLo
     collect(&view.body, &mut names);
     let mut locals = ivar_local_names(names);
     let mut apart_owned: Vec<String> = apart.to_vec();
+    // An ivar `@account` must not share the local name of a local variable
+    // assigned (`account = @account.agent`) or bound as a block parameter
+    // (`|account|`) inside the template body, or the local clobbers `@account`
+    // for all subsequent `@account` reads in the same view.
+    for local_name in view_assigned_or_bound_locals(&view.body) {
+        if !apart_owned.iter().any(|n| n == &local_name) {
+            apart_owned.push(local_name);
+        }
+    }
     // An ivar `@tag` must not become a local named `tag` in a template that
     // invokes Rails' `tag` TagBuilder (`tag.meta(...)`, `tag.table(...)`,
     // `tag("div")`), or the local variable shadows the `tag` helper.
@@ -5344,6 +5361,51 @@ fn view_ivar_locals(view: &View, closure: &[Symbol], apart: &[String]) -> IvarLo
         }
     }
     locals
+}
+
+fn view_assigned_or_bound_locals(expr: &Expr) -> Vec<String> {
+    fn walk(e: &Expr, out: &mut Vec<String>) {
+        let mut push = |name: &str| {
+            if !out.iter().any(|n| n == name) {
+                out.push(name.to_string());
+            }
+        };
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+                push(name.as_str());
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let LValue::Var { name, .. } = t {
+                        push(name.as_str());
+                    }
+                }
+            }
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => {
+                for p in params {
+                    push(p.as_str());
+                }
+                if let Some(p) = rest_param {
+                    push(p.as_str());
+                }
+                for p in extra_params {
+                    push(p.name.as_str());
+                }
+                if let Some(p) = block_param {
+                    push(p.as_str());
+                }
+                for p in block_locals {
+                    push(p.as_str());
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = Vec::new();
+    walk(expr, &mut out);
+    out
 }
 
 fn view_uses_tag_builder(expr: &Expr) -> bool {
@@ -5881,7 +5943,7 @@ fn rewrite_defined_to_nil_check(expr: &mut Expr) {
             rewrite_defined_to_nil_check(fallback);
         }
         ExprNode::Return { value } => rewrite_defined_to_nil_check(value),
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, .. } => {
             if let Some(arglist) = args {
                 for a in arglist {
                     rewrite_defined_to_nil_check(a);
