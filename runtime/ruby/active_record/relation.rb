@@ -3752,9 +3752,45 @@ module ActiveRecord
       return [] if @null
       return pluck_sql(cols) if cols.any? { |col| col.is_a?(Arel::Nodes::SqlLiteral) }
       columns = cols.length == 0 ? @model.schema_columns : cols
+      # Plain distinct column names need no `AS v0` alias: SQLite/PG row keys
+      # are the column names themselves, matching Rails' `SELECT "t"."c1", "t"."c2"`.
+      raw_projections = columns.map { |col| pluck_column_sql(col) }
+      table_prefix = "#{quoted_table}."
+      plain_keys = raw_projections.map do |col_sql|
+        if col_sql.start_with?(table_prefix)
+          rest = col_sql[table_prefix.length, col_sql.length - table_prefix.length].to_s
+          if rest.start_with?("\"") && rest.end_with?("\"") && rest.length >= 2
+            rest[1, rest.length - 2].to_s.gsub("\"\"", "\"")
+          else
+            ""
+          end
+        else
+          ""
+        end
+      end
+      schema_col_names = @model.schema_columns.map { |s| s.to_s }
+      unambiguous = true
+      seen_idx = 0
+      while seen_idx < plain_keys.length
+        k = plain_keys[seen_idx].to_s
+        if k.empty? || !schema_col_names.include?(k)
+          unambiguous = false
+          break
+        end
+        j = 0
+        while j < seen_idx
+          if plain_keys[j].to_s == k
+            unambiguous = false
+            break
+          end
+          j += 1
+        end
+        break unless unambiguous
+        seen_idx += 1
+      end
       projections = []
-      columns.each_with_index do |col, index|
-        projections << "#{pluck_column_sql(col)} AS v#{index}"
+      raw_projections.each_with_index do |col_sql, index|
+        projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
       prior = @select_sql
       begin
@@ -3763,10 +3799,16 @@ module ActiveRecord
       ensure
         @select_sql = prior
       end
-      return rows.map { |row| @model.decode_plucked(columns[0], row["v0"]) } if columns.length == 1
+      if columns.length == 1
+        first_key = unambiguous ? plain_keys[0].to_s : "v0"
+        return rows.map { |row| @model.decode_plucked(columns[0], row[first_key]) }
+      end
       rows.map do |row|
         values = []
-        columns.each_with_index { |col, index| values << @model.decode_plucked(col, row["v#{index}"]) }
+        columns.each_with_index do |col, index|
+          row_key = unambiguous ? plain_keys[index].to_s : "v#{index}"
+          values << @model.decode_plucked(col, row[row_key])
+        end
         values
       end
     end
@@ -3782,15 +3824,14 @@ module ActiveRecord
         name = @model.primary_key.to_s
       end
       # `sql_ident` accepts a reserved word. Quote after substitution,
-      # each part of a qualified name on its own. `@table` is already
-      # `_table_sql`.
+      # each part of a qualified name on its own.
       if name.include?(".")
         table, column = name.split(".", 2)
         "#{ActiveRecord.adapter.quote_column_name(table)}.#{ActiveRecord.adapter.quote_column_name(column)}"
       else
         # Bare where the FROM source is not this table, as in `aggregate_column`.
         quoted = ActiveRecord.adapter.quote_column_name(name)
-        from_names_table? ? "#{@table}.#{quoted}" : quoted
+        from_names_table? ? "#{quoted_table}.#{quoted}" : quoted
       end
     end
 
@@ -4559,13 +4600,24 @@ module ActiveRecord
     # `hidden_stories.user_id`, not `user_id`, after `joins(:hidings)`.
     # Each part is quoted, as `pluck` does: a column named after an SQL
     # keyword (`index`, `order`) is a syntax error bare.
+    # A column of another table casts its values by the model the
+    # condition is on, as this relation's own does by `@model`.
     def column_predicate(col, val)
       col = sql_ident(col)
-      qcol = col.include?(".") ? quote_qualified_ident(col) : "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(col)}"
+      return value_predicate(col, "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(col)}", val) unless col.include?(".")
+      qcol = quote_qualified_ident(col)
+      table, name = col.split(".", 2)
+      other = @model._condition_model(table.to_s)
+      return value_predicate(col, qcol, val) if other.nil?
+      Relation.new(other, false).value_predicate(name.to_s, qcol, val)
+    end
+
+    # `qcol` compared with a value, cast as `@model`'s `col`.
+    def value_predicate(col, qcol, val)
       # A coded column's value, or each of an Array's (an `IN` list), is what the coder dumps, as Rails' serialized type
       # casts it for the database.
-      coded = own_column_name(col)
-      return coded_predicate(coded, qcol, val) if coded_column?(coded) && !val.is_a?(Relation)
+      own = own_column_name(col)
+      return coded_predicate(own, qcol, val) if coded_column?(own) && !val.is_a?(Relation)
       if val.is_a?(Relation)
         # A relation value is Rails' subquery form —
         # `where(story_id: Tagging.where(...).select(:story_id))` →
@@ -4576,7 +4628,7 @@ module ActiveRecord
         # its primary key here, not every column.
         "#{qcol} IN (#{val.to_subquery_sql})"
       elsif val.is_a?(Array)
-        enum_column?(col) ? enum_list_predicate(col, qcol, val) : list_predicate(col, qcol, val)
+        enum_column?(own) ? enum_list_predicate(own, qcol, val) : list_predicate(col, qcol, val)
       elsif val.is_a?(Range)
         range_predicate(qcol, val)
       elsif val.nil?
@@ -4594,17 +4646,17 @@ module ActiveRecord
           return key.nil? ? "#{qcol} IS NULL" : uuid_value_predicate(qcol, key)
         end
         "#{qcol} = #{bind_literal(val._primary_key_value)}"
-      elsif enum_column?(col)
+      elsif enum_column?(own)
         # An enum label held in a variable (the literal ones were cast
         # when the app was lowered): its stored value, and a label no
         # mapping names is nil, which Rails writes as `IS NULL`.
-        stored = @model._enum_where_value(col, val)
+        stored = @model._enum_where_value(own, val)
         stored.nil? ? "#{qcol} IS NULL" : "#{qcol} = #{bind_literal(stored)}"
       else
         return uuid_value_predicate(qcol, val) if uuid_query_column?(col)
         limit = integer_query_limit(col)
         return integer_value_predicate(qcol, val, limit) if limit > 0
-        "#{qcol} = #{bind_literal(column_bound_value(col, val))}"
+        "#{qcol} = #{bind_literal(column_bound_value(own, val))}"
       end
     end
 
@@ -4782,7 +4834,8 @@ module ActiveRecord
     # `mark_null!` from `none` / lasting positive `where` only.
     def list_predicate(col, qcol, val)
       uuid = uuid_query_column?(col)
-      ids = val.map { |x| x.is_a?(Base) ? (uuid ? uuid_record_key(x) : x._primary_key_value) : column_bound_value(col, x) }
+      own = own_column_name(col)
+      ids = val.map { |x| x.is_a?(Base) ? (uuid ? uuid_record_key(x) : x._primary_key_value) : column_bound_value(own, x) }
       limit = integer_query_limit(col)
       if ids.empty?
         "1=0"
@@ -4800,8 +4853,9 @@ module ActiveRecord
     # A hash condition's value as Rails casts it through the column's
     # type: a boolean against an integer column (`is_not_deleted
     # smallint`, `where(is_not_deleted: true)`) is 1 or 0, which
-    # PostgreSQL's integer compares with and its TRUE does not. Every
-    # other value, and a column of another table, binds as given. The
+    # PostgreSQL's integer compares with and its TRUE does not, and what
+    # was sent for a boolean column ("false") is that boolean. Every
+    # other value, and a column of a table no association names, binds as given. The
     # boolean test comes first: `schema_column_types` builds its hash on
     # each call, and every `where(id: ids)` element passes through here.
     # An Integer, the usual value, returns before it: it is never `true`
@@ -4811,6 +4865,7 @@ module ActiveRecord
       return val if val.is_a?(Integer)
       return 1 if val == true && integer_column?(col)
       return 0 if val == false && integer_column?(col)
+      return ActiveSupport.cast_boolean(val) if val.is_a?(String) && boolean_column?(col)
       val
     end
 
@@ -4887,6 +4942,10 @@ module ActiveRecord
       return list_predicate(col, qcol, cast + known) unless known.empty?
       return "#{qcol} IN (NULL)" if cast.empty?
       "(#{qcol} IN (NULL) OR #{list_predicate(col, qcol, cast)})"
+    end
+
+    def boolean_column?(col)
+      !col.include?(".") && @model.schema_column_types[col.to_sym] == :boolean
     end
 
     def integer_column?(col)

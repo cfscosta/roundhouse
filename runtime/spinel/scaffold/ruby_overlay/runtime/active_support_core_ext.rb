@@ -65,6 +65,18 @@ module Enumerable
     reject(&:blank?)
   end
 
+  def many?(&block)
+    cnt = 0
+    if block
+      any? do |*elements|
+        cnt += 1 if yield(*elements)
+        cnt > 1
+      end
+    else
+      any? { (cnt += 1) > 1 }
+    end
+  end
+
   def exclude?(object)
     !include?(object)
   end
@@ -84,6 +96,12 @@ class Hash
     keys.each { |k| delete(k) }
     self
   end unless method_defined?(:except!)
+
+  # Rails' `Hash#to_query(namespace = nil)` (core_ext/object/to_query.rb),
+  # delegating to the ruby family's nested/sorted query serializer.
+  def to_query(namespace = nil)
+    ActionView::ViewHelpers.to_query_pairs(self, namespace.nil? ? "" : namespace.to_s)
+  end
 end
 
 # A string an app has explicitly marked html-safe (`raw(...)`,
@@ -454,6 +472,12 @@ class String
     end
   end
 
+  unless method_defined?(:dasherize)
+    def dasherize
+      tr("_", "-")
+    end
+  end
+
   unless method_defined?(:demodulize)
     def demodulize
       (i = rindex("::")) ? self[(i + 2)..] : dup
@@ -520,6 +544,38 @@ class Array
     def extract_options!
       last.is_a?(Hash) && last.extractable_options? ? pop : {}
     end
+  end
+
+  # When an app helper or test passes an already-materialized Array into a
+  # method expecting a Relation that calls `find_each`, iterate cleanly.
+  unless method_defined?(:find_each)
+    def find_each(start: nil, finish: nil, batch_size: 1000, error_on_ignore: nil, order: :asc, &block)
+      return enum_for(:find_each, start: start, finish: finish, batch_size: batch_size, error_on_ignore: error_on_ignore, order: order) unless block_given?
+      each(&block)
+    end
+  end
+end
+
+# ActiveSupport's Numeric byte-size helpers (core_ext/numeric/bytes.rb):
+# `5.megabytes`, `1.megabyte`, `512.kilobytes`, etc.
+class Numeric
+  unless method_defined?(:bytes)
+    def bytes = self
+    alias_method :byte, :bytes
+    def kilobytes = self * 1024
+    alias_method :kilobyte, :kilobytes
+    def megabytes = self * 1024**2
+    alias_method :megabyte, :megabytes
+    def gigabytes = self * 1024**3
+    alias_method :gigabyte, :gigabytes
+    def terabytes = self * 1024**4
+    alias_method :terabyte, :terabytes
+    def petabytes = self * 1024**5
+    alias_method :petabyte, :petabytes
+    def exabytes = self * 1024**6
+    alias_method :exabyte, :exabytes
+    def zettabytes = self * 1024**7
+    alias_method :zettabyte, :zettabytes
   end
 end
 
@@ -815,8 +871,28 @@ end
 if defined?(ActiveSupport::Notifications)
   module ActiveSupport
     module Notifications
+      SqlBind = Struct.new(:name, :value) unless const_defined?(:SqlBind, false)
+
+      def self.sql_binds_for(sql)
+        return [] unless sql.is_a?(String)
+        return [] unless sql.include?("=") || sql.include?("(")
+        stripped = sql.include?("'") ? sql.gsub(/'(?:''|[^'])*'/, "''") : sql
+        binds = []
+        stripped.scan(/\bIN\s*\(\s*(-?\d+(?:\s*,\s*-?\d+)*)\s*\)|=\s*(-?\d+)\b/i) do |in_list, eq_val|
+          if in_list
+            in_list.split(",").each { |n| binds << SqlBind.new(nil, n.strip.to_i) }
+          elsif eq_val
+            binds << SqlBind.new(nil, eq_val.to_i)
+          end
+        end
+        binds
+      end
+
       class Subscriber
         def notify(name, start, finish, wall, payload)
+          if name == "sql.active_record" && payload.is_a?(Hash) && !payload.key?(:binds)
+            payload[:binds] = ActiveSupport::Notifications.sql_binds_for(payload[:sql])
+          end
           if @monotonic
             @listener.call(name, start, finish, nil, payload)
           elsif @listener.arity == 1

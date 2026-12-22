@@ -142,6 +142,7 @@ pub mod primary_key_send;
 pub(crate) mod active_record_instance_methods;
 pub(crate) mod active_support_instance_methods;
 pub mod route_param_recall;
+pub mod expect_a_value;
 pub mod expect_string_key;
 pub(crate) mod forgery_strategy;
 pub mod defined_ivar_memo;
@@ -976,7 +977,12 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("active_model_name");
     route_param_recall::apply_route_param_recall(app);
     ran!("route_param_recall");
-    expect_string_key::apply_expect_string_keys(app);
+    // The other runtimes have no `ParameterMissing` to answer with.
+    if matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel) {
+        expect_a_value::apply_expected_values(app);
+    } else {
+        expect_string_key::apply_expect_string_keys(app);
+    }
     ran!("expect_string_key");
     diags.extend(crate::timings::phase("post-analyze: blank", || {
         blank::apply_blank_lowering_for(app, target)
