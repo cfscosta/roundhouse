@@ -1875,6 +1875,16 @@ module ActiveRecord
       true
     end
 
+    # Rails' mark an autosaving association reads (`ingest::nested_attributes`): the owner's save destroys the record.
+    # Alone it changes nothing, as in Rails, and `reload` takes it off.
+    def mark_for_destruction
+      @__marked_for_destruction = true
+    end
+
+    def marked_for_destruction?
+      @__marked_for_destruction == true
+    end
+
     # Rails' `increment` / `decrement`: the attribute alone, a nil one counted from 0.
     def increment(attribute, by = 1)
       name = self.class._resolve_attribute_alias(attribute.to_s).to_sym
@@ -3233,6 +3243,7 @@ module ActiveRecord
     end
 
     def _note_reloaded
+      @__marked_for_destruction = false
       _note_hydrated
       @saved_changes = nil
       @id_previously_changed = false
