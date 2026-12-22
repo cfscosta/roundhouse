@@ -45,7 +45,7 @@ use crate::det::HashMap;
 use crate::app::App;
 use crate::dialect::ControllerBodyItem;
 use crate::expr::{Expr, ExprNode, LValue, Literal};
-use crate::ident::Symbol;
+use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
 
 pub fn apply_relation_ivar_materialize(app: &mut App) {
@@ -61,12 +61,17 @@ pub fn apply_relation_ivar_materialize(app: &mut App) {
             .filter(|(_, ty)| is_array_and_relation(ty))
             .map(|(name, _)| name.clone())
             .collect();
+        let nilable: Vec<Symbol> = ivars
+            .iter()
+            .filter(|(_, ty)| matches!(ty, Ty::Union { variants } if variants.iter().any(|v| matches!(v, Ty::Nil))))
+            .map(|(name, _)| name.clone())
+            .collect();
         if mixed.is_empty() {
             continue;
         }
         for item in &mut controller.body {
             if let ControllerBodyItem::Action { action, .. } = item {
-                rewrite(&mut action.body, &mixed);
+                rewrite(&mut action.body, &mixed, &nilable);
             }
         }
     }
@@ -112,8 +117,68 @@ fn later_chains_ivar(expr: &Expr, name: &Symbol) -> bool {
     found
 }
 
-fn rewrite(expr: &mut Expr, mixed: &[Symbol]) {
+fn assigns_relation(expr: &Expr, name: &Symbol, found: &mut bool) {
+    if let ExprNode::Assign { target: LValue::Ivar { name: n }, value } = &*expr.node {
+        *found |= n == name && matches!(value.ty, Some(Ty::Relation { .. }));
+    }
+    expr.node.for_each_child(&mut |c| assigns_relation(c, name, found));
+}
+
+/// The model of `@name` where `expr` hands it to a method that queries that parameter (`ids(@deals)`).
+fn queried_as_argument(expr: &Expr, name: &Symbol) -> Option<ClassId> {
+    if let ExprNode::Ivar { name: n } = &*expr.node
+        && n == name
+        && expr.decisions & crate::expr::RELATION_ARGUMENT != 0
+        && let Some(Ty::Relation { of }) = &expr.ty
+    {
+        return Some(of.clone());
+    }
+    let mut found = None;
+    expr.node.for_each_child(&mut |c| {
+        if found.is_none() {
+            found = queried_as_argument(c, name);
+        }
+    });
+    found
+}
+
+/// `@name = @name.to_a`, for a variable that holds a relation or records already loaded.
+fn load_ivar(name: &Symbol, of: ClassId, nilable: bool, span: crate::span::Span) -> Expr {
+    let send = |method: &str| {
+        let recv = Expr::new(span, ExprNode::Ivar { name: name.clone() });
+        Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args: vec![], block: None, parenthesized: false })
+    };
+    let array = Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: of, args: vec![].into() }) };
+    let mut value = send("to_a");
+    value.ty = Some(array.clone());
+    let mut load = Expr::new(span, ExprNode::Assign { target: LValue::Ivar { name: name.clone() }, value });
+    load.ty = Some(array);
+    if !nilable {
+        return load;
+    }
+    let mut cond = send("nil?");
+    cond.ty = Some(Ty::Bool);
+    let nil = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+    Expr::new(span, ExprNode::If { cond, then_branch: nil, else_branch: load })
+}
+
+fn rewrite(expr: &mut Expr, mixed: &[Symbol], nilable: &[Symbol]) {
     if let ExprNode::Seq { exprs } = &mut *expr.node {
+        // Loaded after its last use as a query argument instead of at the assignment. Not after the body's last
+        // statement, whose value a helper answers.
+        let mut loads: Vec<(usize, Expr)> = Vec::new();
+        for name in mixed {
+            let last = exprs.iter().enumerate().rev().find_map(|(j, e)| queried_as_argument(e, name).map(|of| (j, of)));
+            let Some((j, of)) = last else { continue };
+            let assigned = |e: &Expr| {
+                let mut found = false;
+                assigns_relation(e, name, &mut found);
+                found
+            };
+            if j + 1 < exprs.len() && exprs[..j].iter().any(assigned) && !exprs[j..].iter().any(assigned) {
+                loads.push((j + 1, load_ivar(name, of, nilable.contains(name), exprs[j].span)));
+            }
+        }
         for i in 0..exprs.len() {
             // If a later statement in this block chains off `@x` to reassign
             // `@x` (e.g. `@comments = @comments.where(...)` followed by
@@ -121,22 +186,26 @@ fn rewrite(expr: &mut Expr, mixed: &[Symbol]) {
             // Relation assignment into an Array.
             let skip: Vec<Symbol> = mixed
                 .iter()
-                .filter(|name| exprs[i + 1..].iter().any(|later| later_chains_ivar(later, name)))
+                .filter(|name| exprs[i + 1..].iter().any(|later| later_chains_ivar(later, name) || queried_as_argument(later, name).is_some()))
                 .cloned()
                 .collect();
             if skip.is_empty() {
-                rewrite(&mut exprs[i], mixed);
+                rewrite(&mut exprs[i], mixed, nilable);
             } else {
                 let allowed: Vec<Symbol> =
                     mixed.iter().filter(|name| !skip.contains(name)).cloned().collect();
                 if !allowed.is_empty() {
-                    rewrite(&mut exprs[i], &allowed);
+                    rewrite(&mut exprs[i], &allowed, nilable);
                 }
             }
         }
+        loads.sort_by_key(|(at, _)| *at);
+        for (at, load) in loads.into_iter().rev() {
+            exprs.insert(at, load);
+        }
         return;
     }
-    expr.node.for_each_child_mut(&mut |child| rewrite(child, mixed));
+    expr.node.for_each_child_mut(&mut |child| rewrite(child, mixed, nilable));
     let span = expr.span;
     if let ExprNode::Assign { target: LValue::Ivar { name }, value } = &mut *expr.node {
         if !mixed.contains(name) {

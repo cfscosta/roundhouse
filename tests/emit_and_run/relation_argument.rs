@@ -101,16 +101,53 @@ fn a_controller_helper_answers_the_relation_each_call_hands_it() {
     run.assert_passes();
 }
 
-/// A model's own query handed to the same helper (`scoped(Article.all)`) is loaded into records in argument
-/// position, so the helper's `where` would meet an Array: reported, not emitted to raise.
+/// A model's own query handed to the same helper is the relation Rails passes, inline (`scoped(Article.all)`) as
+/// from a local, and through a helper that only hands its parameter on.
 #[test]
-fn a_models_query_handed_to_a_relation_parameter_is_reported() {
-    let errors = scoped_app()
-        .edit("app/controllers/articles_controller.rb", "    @articles = Article.includes(:comments).newest_first", "    @articles = scoped(Article.all).newest_first")
-        .check_errors();
-    assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:#?}");
+fn a_models_query_handed_to_a_relation_parameter_is_its_relation() {
+    let overlay = || {
+        scoped_app()
+            .edit("app/controllers/concerns/scoped.rb", "  private\n", "  private\n\n  def visible(scope)\n    return scope if params[:everything]\n\n    scoped(scope)\n  end\n")
+            .edit(
+                "app/controllers/articles_controller.rb",
+                "    @articles = Article.includes(:comments).newest_first",
+                "    @articles = scoped(Article.all).newest_first\n    @counts = [scoped(Article.where(title: \"none\")).count, visible(Article.newest_first).count, visible(scoped(Article.all)).count, visible(Article.first.comments).order(:id).to_a.size]",
+            )
+            .edit("app/views/articles/index.html.erb", "<h1", "<p id=\"counts\"><%= @counts.join(\",\") %></p>\n<h1")
+            .edit(
+                "test/controllers/articles_controller_test.rb",
+                "    get articles_url\n    assert_response :success\n",
+                "    get articles_url\n    assert_response :success\n    all = Article.count\n    assert_select \"#counts\", \"0,#{all},#{all},#{Article.first.comments.count}\"\n    get articles_url(only: Article.last.id)\n    assert_select \"#counts\", \"0,1,1,#{Article.first.comments.where(id: Article.last.id).count}\"\n",
+            )
+    };
+    let errors = overlay().check_errors();
+    assert!(errors.is_empty(), "{errors:#?}");
+    overlay().run_test("test/controllers/articles_controller_test.rb").assert_passes();
 }
 
+/// An instance variable bound to an association and narrowed through the helper (`@found = scoped(@found)`), which
+/// passed the loaded Array with nothing reported.
+#[test]
+fn an_instance_variable_holding_an_association_is_its_relation() {
+    let overlay = |show: &str| {
+        scoped_app()
+            .edit("app/controllers/articles_controller.rb", "    @commenters = scoped(@article.comments)", &format!("{show}    @commenters = scoped(@article.comments)"))
+            .edit("app/views/articles/show.html.erb", "<p id=\"scoped\">", "<p id=\"found\"><%= @found.size %></p>\n<p id=\"scoped\">")
+            .edit("test/controllers/articles_controller_test.rb", "    names = @article.comments", "    assert_select \"#found\", @article.comments.count.to_s\n    names = @article.comments")
+    };
+    let narrowed = || overlay("    @found = @article.comments\n    @found = scoped(@found)\n    @found = scoped(@found, column: :article_id).order(:id)\n");
+    let errors = narrowed().check_errors();
+    assert!(errors.is_empty(), "{errors:#?}");
+    narrowed().run_test("test/controllers/articles_controller_test.rb").assert_passes();
+    // Loaded for the view only once the last helper has queried it.
+    let queried = overlay("    @found = @article.comments\n    @found = scoped(@found)\n    @first_id = ids(@found).first\n");
+    queried
+        .edit("app/controllers/concerns/scoped.rb", "  private\n", "  private\n\n  def ids(scope)\n    scope.reorder(nil).pluck(:id)\n  end\n")
+        .run_test("test/controllers/articles_controller_test.rb")
+        .assert_passes();
+    let (_, errors) = overlay("    @found = @article.comments.to_a\n    @found = scoped(@found)\n").emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:#?}");
+}
 
 /// The parent controller's memoized helper is typed when the controller is retyped for its library class, so its
 /// association is seeded even when another model declares an association of the same name.

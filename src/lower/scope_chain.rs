@@ -5861,14 +5861,30 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
     }
 }
 
+/// `Comment.where(…).recent`: a model's own query, no step of it an association read (`Article.first.comments`).
+fn model_query(expr: &Expr, ctx: &Ctx) -> Option<ClassId> {
+    let ExprNode::Send { recv: Some(r), method, block: None, .. } = &*expr.node else { return None };
+    let model = const_model(r, ctx.models).or_else(|| model_query(r, ctx))?;
+    (is_relation_chain_method(method.as_str()) || method.as_str() == "all" || ctx.scope_of(&model, method)).then_some(model)
+}
+
 /// A has_many read analyze typed as the relation a parameter takes (`analyze::relation_params`): `<read>.all`, which
 /// the seed arm lowers to the association's relation. A local analyze typed so that the pass did not see bound to such a read is refused.
 fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
     let read = self_qualified_assoc_read(arg.clone(), ctx);
-    let aliased = matches!(&*read.node, ExprNode::Var { name, .. } if locals.assoc.contains_key(&alias_key(name, false)));
-    let seeded = |e: &Expr| match &*e.node {
-        ExprNode::Var { name, .. } => locals.assoc.get(&alias_key(name, false)).map(|(_, r)| r.clone()),
-        _ => Some(e.clone()),
+    let key = |e: &Expr| match &*e.node {
+        ExprNode::Var { name, .. } => Some(alias_key(name, false)),
+        ExprNode::Ivar { name } => Some(alias_key(name, true)),
+        _ => None,
+    };
+    let name = key(&read);
+    if name.as_ref().is_some_and(|k| locals.rel.contains_key(k)) {
+        return;
+    }
+    let aliased = name.as_ref().is_some_and(|k| locals.assoc.contains_key(k));
+    let seeded = |e: &Expr| match key(e) {
+        Some(k) => locals.assoc.get(&k).map(|(_, r)| r.clone()),
+        None => Some(e.clone()),
     };
     // Not through `.all` when the association defines its own: that call is the extension's, not the relation.
     // The owner's association, when its model is known; any of the name's otherwise.
@@ -5885,7 +5901,7 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
         }
     });
     if own_all || (!aliased && seedable_assoc_read(ctx, &read, read.span).is_none()) {
-        if arg.decisions & crate::expr::RELATION_ARGUMENT == 0 {
+        if arg.decisions & crate::expr::RELATION_ARGUMENT == 0 || model_query(arg, ctx).is_some() {
             return;
         }
         crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(arg.span, None,
