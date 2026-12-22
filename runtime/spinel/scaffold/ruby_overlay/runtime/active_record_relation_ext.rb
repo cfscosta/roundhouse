@@ -153,9 +153,28 @@ module ActiveRecord
       return [] if @null
       return pluck_sql(cols) if cols.any? { |col| col.is_a?(Arel::Nodes::SqlLiteral) }
       columns = cols.length == 0 ? @model.schema_columns : cols
+      # Match shared Relation#pluck: plain distinct own-table columns need no
+      # `AS v0` alias, preserving Rails' `SELECT "t"."c1", "t"."c2"` SQL shape.
+      raw_projections = columns.map { |col| pluck_column_sql(col) }
+      table_prefix = "#{quoted_table}."
+      plain_keys = raw_projections.map do |col_sql|
+        if col_sql.start_with?(table_prefix)
+          rest = col_sql[table_prefix.length, col_sql.length - table_prefix.length].to_s
+          if rest.start_with?("\"") && rest.end_with?("\"") && rest.length >= 2
+            rest[1, rest.length - 2].to_s.gsub("\"\"", "\"")
+          else
+            ""
+          end
+        else
+          ""
+        end
+      end
+      schema_col_names = @model.schema_columns.map(&:to_s)
+      unambiguous = plain_keys.none? { |k| k.empty? || !schema_col_names.include?(k) } &&
+                    plain_keys.uniq.length == plain_keys.length
       projections = []
-      columns.each_with_index do |col, index|
-        projections << "#{pluck_column_sql(col)} AS v#{index}"
+      raw_projections.each_with_index do |col_sql, index|
+        projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
       prior = @select_sql
       begin
@@ -167,14 +186,16 @@ module ActiveRecord
       decoders = columns.map { |col| _cruby_pluck_decoder(col) }
       if columns.length == 1
         target_model, target_col = decoders[0]
-        return rows.map { |row| _cruby_decode_plucked_value(target_model, target_col, row["v0"]) }
+        first_key = unambiguous ? plain_keys[0] : "v0"
+        return rows.map { |row| _cruby_decode_plucked_value(target_model, target_col, row[first_key]) }
       end
       rows.map do |row|
         values = Array.new(columns.length)
         i = 0
         while i < columns.length
           target_model, target_col = decoders[i]
-          values[i] = _cruby_decode_plucked_value(target_model, target_col, row["v#{i}"])
+          row_key = unambiguous ? plain_keys[i] : "v#{i}"
+          values[i] = _cruby_decode_plucked_value(target_model, target_col, row[row_key])
           i += 1
         end
         values
