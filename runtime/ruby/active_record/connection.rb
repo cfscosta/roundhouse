@@ -902,6 +902,13 @@ module ActiveRecord
       {}
     end
 
+    # The model a condition under another name (`where(comments: { … })`)
+    # is on (Relation#column_predicate). Models with associations list
+    # theirs.
+    def self._condition_model(_name)
+      nil
+    end
+
     # The PostgreSQL uuid columns whose query values cast as Rails' uuid
     # type does (Relation#uuid_query_column?). Schema-generated models on
     # PostgreSQL list theirs.
@@ -1498,6 +1505,7 @@ module ActiveRecord
     # after the lock is held, so it reads what the holder committed.
     # SQLite keeps base.rb's behaviour (`_lock_row` does nothing there).
     def lock!(lock = nil)
+      return self unless persisted?
       _lock_row(lock)
       reload
     end
@@ -1556,7 +1564,7 @@ module ActiveRecord
         parts.push("#{col} = COALESCE(#{col}, 0) + #{delta.to_i}")
       end
       key = ActiveRecord.adapter.quote_column_name(primary_key.to_s)
-      sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{key} = #{ActiveRecord.adapter.escape_value(id)}"
+      sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{key} = #{ActiveRecord.adapter.escape_value(_cast_primary_key(id))}"
       ActiveRecord.adapter.execute_ddl(sql)
       ActiveRecord.adapter.changes
     end
@@ -2446,10 +2454,37 @@ module ActiveRecord
     end
 
     # One value of a bulk write as SQL: an Array through `encode_written`
-    # first, every value through the adapter's quoting.
+    # first, a String through the column's type, every value through the
+    # adapter's quoting.
     def self._written_sql(column, value)
       value = encode_written(column, value) if value.is_a?(Array)
+      return _written_text_sql(column.to_sym, value) if value.is_a?(String)
       ActiveRecord.adapter.escape_value(value)
+    end
+
+    # What was sent (`update_all(article_id: params[:to])`) as Rails casts
+    # it for an enum, a boolean or an integer column: "2-a-slug" is 2, "a"
+    # is 0 and a blank nil. One the column can't hold is left for the
+    # database to refuse. A text for an enum that stores text is written as
+    # given: it may be the stored one already, which `lower::enum_symbols`
+    # writes for a literal label.
+    def self._written_text_sql(column, text)
+      adapter = ActiveRecord.adapter
+      if schema_enum_columns.include?(column)
+        # A mapping that stores text writes the text as given: a literal
+        # label is already its stored value here (`lower::enum_symbols`
+        # writes that for a raw write), and reading it as a label again
+        # casts it twice — to nil, so `NULL`, where the stored text is
+        # another label's name.
+        return adapter.escape_value(text) unless schema_column_types[column] == :integer
+        return adapter.escape_value(_enum_where_value(column.to_s, text))
+      end
+      return adapter.escape_value(ActiveSupport.cast_boolean(text)) if schema_boolean_columns.include?(column)
+      return adapter.escape_value(text) unless schema_integer_query_limits.key?(column)
+      cast = IntegerKeyCast.parse(text)
+      return adapter.escape_value(cast.value) if cast.valid
+      return adapter.escape_value(nil) if ActiveSupport.blank?(text)
+      text.to_i == 0 ? adapter.escape_value(0) : adapter.escape_value(text)
     end
 
     # Not in base.rb: a block here would put one on every strict target's runtime.
