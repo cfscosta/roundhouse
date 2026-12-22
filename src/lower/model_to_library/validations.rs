@@ -449,11 +449,13 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
     let defines_initialize = model.body.iter().any(|item| matches!(
         item,
         crate::dialect::ModelBodyItem::Method { method, .. }
-            if method.name.as_str() == "initialize"
-    )) || methods.iter().any(|m| m.name.as_str() == "initialize");
-    if defines_initialize {
-        return;
-    }
+            if method.receiver == MethodReceiver::Instance && method.name.as_str() == "initialize"
+    )) || methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize");
+    let defines_assign_attributes = model.body.iter().any(|item| matches!(
+        item,
+        crate::dialect::ModelBodyItem::Method { method, .. }
+            if method.receiver == MethodReceiver::Instance && method.name.as_str() == "assign_attributes"
+    )) || methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "assign_attributes");
     let mut names = super::markers::declared_attr_names(model);
     // `attribute :name, :type` (ActiveModel::Attributes) names, assigned
     // through their casting writers.
@@ -464,23 +466,90 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
             names.push(name.clone());
         }
     }
-    if names.is_empty() {
-        return;
+    if !defines_initialize && !names.is_empty() {
+        // ONE definition of what the module's constructor is — the
+        // library-class twin (`lower::active_model_model`) covers the
+        // classes ingest cannot classify as tableless models (campfire's
+        // `ActionText::Attachment::OpengraphEmbed`, which lives in `lib/`),
+        // and the two must not drift into two constructors.
+        let defaulted: Vec<Symbol> =
+            super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
+        methods.push(crate::lower::active_model_model::attributes_initialize(
+            &model.name,
+            model.span,
+            &names,
+            &attribute_api,
+            &defaulted,
+        ));
     }
-    // ONE definition of what the module's constructor is — the
-    // library-class twin (`lower::active_model_model`) covers the
-    // classes ingest cannot classify as tableless models (campfire's
-    // `ActionText::Attachment::OpengraphEmbed`, which lives in `lib/`),
-    // and the two must not drift into two constructors.
-    let defaulted: Vec<Symbol> =
-        super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
-    methods.push(crate::lower::active_model_model::attributes_initialize(
-        &model.name,
-        model.span,
-        &names,
-        &attribute_api,
-        &defaulted,
-    ));
+    // `ActiveModel::AttributeAssignment#assign_attributes`: synthesize even
+    // when the class defines its own `initialize`, collecting only public
+    // writers (`attr_accessor`, `attr_writer`, `attribute`, and public 1-arg
+    // `def foo=`) — never `attr_reader`-only attributes or private setters.
+    if !defines_assign_attributes {
+        // Track effective (final) visibility per `foo=` setter: a later public
+        // definition overrides an earlier private one, and vice versa.
+        let mut effective_vis: crate::det::HashMap<Symbol, crate::dialect::MethodVisibility> =
+            crate::det::HashMap::default();
+        for m in methods.iter() {
+            if m.receiver == MethodReceiver::Instance
+                && let Some(stem) = m.name.as_str().strip_suffix('=')
+            {
+                effective_vis.insert(Symbol::from(stem), m.visibility);
+            }
+        }
+        for item in &model.body {
+            if let crate::dialect::ModelBodyItem::Method { method, .. } = item
+                && method.receiver == MethodReceiver::Instance
+                && let Some(stem) = method.name.as_str().strip_suffix('=')
+            {
+                effective_vis.insert(Symbol::from(stem), method.visibility);
+            }
+        }
+        let is_public_writer = |sym: &Symbol| -> bool {
+            effective_vis
+                .get(sym)
+                .is_none_or(|vis| *vis == crate::dialect::MethodVisibility::Public)
+        };
+        let mut assignable: Vec<Symbol> = Vec::new();
+        for name in super::markers::attr_declared(model, false) {
+            if is_public_writer(&name) && !assignable.contains(&name) {
+                assignable.push(name);
+            }
+        }
+        for name in &attribute_api {
+            if is_public_writer(name) && !assignable.contains(name) {
+                assignable.push(name.clone());
+            }
+        }
+        for item in &model.body {
+            let crate::dialect::ModelBodyItem::Method { method, .. } = item else { continue };
+            if method.receiver != MethodReceiver::Instance
+                || method.visibility != crate::dialect::MethodVisibility::Public
+                || method.params.len() != 1
+            {
+                continue;
+            }
+            let Some(stem) = method.name.as_str().strip_suffix('=') else { continue };
+            let mut chars = stem.chars();
+            if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            let sym = Symbol::from(stem);
+            if is_public_writer(&sym) && !assignable.contains(&sym) {
+                assignable.push(sym);
+            }
+        }
+        if !assignable.is_empty() || model.parent.is_none() {
+            methods.push(crate::lower::active_model_model::attributes_assign_attributes(
+                &model.name,
+                model.span,
+                &assignable,
+            ));
+        }
+    }
 }
 
 /// Bare `include ActiveModel::<leaf>` in the class body for any of `modules`.
