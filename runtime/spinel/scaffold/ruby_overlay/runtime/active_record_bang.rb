@@ -1237,6 +1237,10 @@ module GlobalID
         nil
       end
 
+      def find(_options = {})
+        model_class&.find(GlobalID::Locator.cast_id(@model_id))
+      end
+
       def to_s
         "gid://#{@app}/#{@model_name}/#{@model_id}"
       end
@@ -1330,7 +1334,8 @@ module GlobalID
           return custom.locate(gid, options)
         end
         if only.is_a?(Class)
-          return only.find(cast_id(gid.model_id))
+          # Not `only` for a gid that names its subclass: a subclass with a table of its own has other rows there.
+          return (gid.model_name == only.name ? only : gid.model_class || only).find(cast_id(gid.model_id))
         end
         BaseLocator.new.locate(gid, options)
       end
@@ -1345,7 +1350,8 @@ module GlobalID
           return custom.locate(gid, options)
         end
         if only.is_a?(Class)
-          return only.find(cast_id(gid.model_id))
+          # Not `only` for a gid that names its subclass: a subclass with a table of its own has other rows there.
+          return (gid.model_name == only.name ? only : gid.model_class || only).find(cast_id(gid.model_id))
         end
         BaseLocator.new.locate(gid, options)
       end
