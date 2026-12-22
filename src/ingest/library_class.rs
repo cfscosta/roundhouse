@@ -994,10 +994,48 @@ fn ingest_library_classes_impl(
     }
     if file_level {
         let made_here: Vec<&str> = factories.iter().map(|c| c.name.0.as_str()).collect();
-        let openings = super::top_level_mixins::openings(&root, file, &made_here);
+        let mut openings = super::top_level_mixins::openings(&root, file, &made_here);
+        mark_data_factory_constants(&mut openings, &out, &factories);
         out.extend(openings);
     }
     Ok(super::class_new_factory::order_with_file_classes(factories, out))
+}
+
+/// `Sel::LEVELS = %w[…].freeze` below the `Sel = Data.define(…) do … end`
+/// of the same file is the factory's own constant, not a second opening of
+/// it. Such an opening takes the factory's origin, and
+/// `top_level_mixins::settle`, which knows every class the path may name,
+/// hands the constant over. Literals only: any other value may run code
+/// between the two writes, so it stays an opening, which `analyze::data`
+/// reports. So does one below any code the file's class bodies run after
+/// the factory: the write moves up to the factory, and that code could tell
+/// (`Sel.const_defined?(:LEVELS)`).
+fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[LibraryClass], factories: &[LibraryClass]) {
+    let runs = |statement: &Expr| match &*statement.node {
+        ExprNode::Assign { value, .. } => !data_literal(value),
+        _ => !data_literal(statement),
+    };
+    let running: Vec<u32> = classes.iter().chain(factories).chain(openings.iter())
+        .flat_map(|class| {
+            class.constants.iter().map(|(_, value)| value)
+                .chain(&class.class_ivar_initializers)
+                .chain(&class.unknown_calls)
+                .filter(|statement| runs(statement))
+                .map(|statement| statement.span.start)
+                .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
+        })
+        .collect();
+    for opening in openings {
+        let [(_, value)] = opening.constants.as_slice() else { continue };
+        let Some(origin) = classes.iter().find(|class| class.name == opening.name).and_then(|class| class.origin.as_ref()) else { continue };
+        let crate::dialect::LibraryClassOrigin::DataFactory { declaration_span } = origin else { continue };
+        if data_literal(value)
+            && value.span.start >= declaration_span.end
+            && !running.iter().any(|at| (declaration_span.end..value.span.start).contains(at))
+        {
+            opening.origin = Some(origin.clone());
+        }
+    }
 }
 
 /// The block of `NAME = Data.define(:a, :b) do def … end end`, when that

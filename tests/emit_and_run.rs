@@ -904,6 +904,8 @@ mod respond_to_fold;
 mod attribute_api_boolean_cast;
 #[path = "emit_and_run/hash_fetch_one_arg.rs"]
 mod hash_fetch_one_arg;
+#[path = "emit_and_run/data_factory_qualified_constant.rs"]
+mod data_factory_qualified_constant;
 #[path = "emit_and_run/numericality_unknown_option.rs"]
 mod numericality_unknown_option;
 #[path = "emit_and_run/numericality_equal_to_other_than.rs"]

@@ -14895,6 +14895,10 @@ fn emit_library_class_decl_inner(
                     writeln!(s, "{body_pad}  include {}", names.join(", ")).unwrap();
                 }
                 writeln!(s, "{body_pad}end").unwrap();
+                // `X::NAME = …` below the factory: in its block, a bare write would be the owner's.
+                for (name, value) in &factory.constants {
+                    writeln!(s, "{body_pad}{}::{} = {}", cname.as_str(), name.as_str(), super::emit_expr(value).trim_end()).unwrap();
+                }
                 continue;
             }
             // One of the class's `class << self` is its singleton
