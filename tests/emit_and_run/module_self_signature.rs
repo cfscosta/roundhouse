@@ -49,3 +49,20 @@ fn a_parameter_after_a_rest_is_typed_from_the_end_of_the_call() {
     let sidecar = std::fs::read_to_string(path).unwrap();
     assert!(sidecar.contains("Integer times)"), "{sidecar}");
 }
+
+/// The same where one file holds the class and the class nested in it, which share its sidecar.
+#[test]
+fn a_nested_class_in_its_owners_file_is_declared_the_same_way() {
+    let app = || {
+        emit_and_run::real_blog()
+            .write("app/models/depot.rb", "class Depot\n  class Shelf\n    def self.label(klass)\n      klass.name.to_s\n    end\n  end\n\n  def self.tag(klass)\n    klass.name.to_s + Shelf.label(klass)\n  end\nend\n")
+            .write("app/models/stocked.rb", "module Stocked\n  def shelf\n    Depot::Shelf.label(self)\n  end\n\n  def depot\n    Depot.tag(self)\n  end\nend\n")
+            .write("app/models/crate.rb", "class Crate\n  extend Stocked\nend\n")
+    };
+    let (emitted, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let read = |name: &str| ["app/models", "sig/app/models"].map(|d| emitted.join(d).join(name)).iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect::<String>();
+    let sidecars = read("depot.rbs") + &read("depot/shelf.rbs");
+    assert!(sidecars.contains("def self.label: (untyped klass)") && sidecars.contains("def self.tag: (untyped klass)"), "{sidecars}");
+    app().run_ruby("raise Crate.shelf unless Crate.shelf == \"Crate\"\nraise Crate.depot unless Crate.depot == \"CrateCrate\"\n").assert_passes();
+}
