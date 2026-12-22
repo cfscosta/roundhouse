@@ -572,11 +572,6 @@ jobs:
             python3 scripts/ci-unit-tests.py build \
               --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
               --inventory "$RUNNER_TEMP/unit-tests/inventory.json" --shard-count 5
-      - name: Check documentation tests
-        run: |
-          python3 scripts/ci-resources.py --out "$RUNNER_TEMP/unit-build-resources/docs" -- \
-            cargo test --locked --doc \
-              --config 'profile.test.package.roundhouse.opt-level=0'
       - name: Upload current-run test bundle
         id: unit-tests
         uses: actions/upload-artifact@v7
@@ -781,6 +776,10 @@ jobs:
             echo "rustc_release=$(rustc -vV | awk '/^release:/{print $2}')"
             ./roundhouse-debug-bin/roundhouse --version | sed 's/^/version=/'
           } | tee roundhouse-debug-bin/identity.txt
+      # Not in unit-build, whose own profile compiled the library again for this while every unit shard waited.
+      # Not after the upload: rerunning a job that failed here would then upload the same artifact name again.
+      - name: Check documentation tests
+        run: cargo test --locked --doc --profile dev
       - name: Upload current-run debug roundhouse binary
         id: roundhouse-bin
         uses: actions/upload-artifact@v7
