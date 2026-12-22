@@ -5586,9 +5586,11 @@ fn walk_decl_body_hosted<'pr>(
     }
 
     // Not kept beside an earlier instance method of the name (an `attr_reader :value`): the module function replaces it, and only a later `def` wins.
+    // A copy appended here is older than the next copy of its name, which replaces it.
+    let appended = out.methods.len();
     for (at, copy) in module_function_copies {
         match out.methods.iter().position(|e| e.name == copy.name && e.receiver == MethodReceiver::Instance) {
-            Some(existing) if existing < at => out.methods[existing] = copy,
+            Some(existing) if existing < at || existing >= appended => out.methods[existing] = copy,
             Some(_) => {}
             None => out.methods.push(copy),
         }

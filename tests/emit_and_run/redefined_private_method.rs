@@ -46,3 +46,16 @@ fn a_redefinition_after_a_named_module_function_is_reported() {
     let error = roundhouse::ingest::ingest_library_classes(source.as_bytes(), "stamp.rb").unwrap_err();
     assert!(format!("{error:?}").contains("ambiguous visibility for redefined method `parse`"), "{error:?}");
 }
+
+/// Below a bare `module_function`, each `def` replaces both sides, so the
+/// module and an includer answer the later body.
+#[test]
+fn a_redefinition_below_module_function_replaces_both_copies() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/stamp.rb",
+            "module Stamp\n  private\n\n  module_function\n\n  def parse = \"first\"\n  def parse = \"second\"\nend\n\nclass Holder\n  include Stamp\n\n  def read = parse\nend\n",
+        )
+        .run_ruby("got = [Stamp.parse, Holder.new.read]\nraise got.inspect unless got == [\"second\", \"second\"]\n")
+        .assert_passes();
+}
