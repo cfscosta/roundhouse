@@ -2240,25 +2240,6 @@ module ActiveSupport
     return Time.at(Time.local(y, mo, d, h, mi, s).to_i, nsec, :nsec) if zone.nil?
     guess = Time.utc(y, mo, d, h, mi, s).to_i
     epoch = guess - zone.offset_at(guess - zone.offset_at(guess))
-    # A wall time a DST gap skips moves forward an hour at a time until it exists, as TimeWithZone does.
-    if epoch + zone.offset_at(epoch) != guess
-      later = guess
-      tries = 0
-      while epoch + zone.offset_at(epoch) != later && tries < 24
-        later += 3600
-        epoch = later - zone.offset_at(later - zone.offset_at(later))
-        tries += 1
-      end
-    else
-      # A wall time a fall-back night repeats reads in the daylight period, TimeWithZone's default: the earlier instant.
-      [3600, 1800].each do |step|
-        earlier = epoch - step
-        if earlier + zone.offset_at(earlier) == guess
-          epoch = earlier
-          break
-        end
-      end
-    end
     present_in_zone(Time.at(epoch, nsec, :nsec), zone)
   end
 

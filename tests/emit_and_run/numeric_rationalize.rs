@@ -18,7 +18,7 @@ const STOCK: &str = r##"class Stock
 
   def self.ops(a)
     r = a.to_r
-    "#{(-r).to_s} #{(r ** 2).to_s} #{(r % 1).to_s}"
+    "#{(-r).to_s} #{(r ** 2).to_s} #{(r % 1).to_s} #{(r % 0.75).round(2)}"
   end
 
   def self.again(a)
@@ -32,7 +32,7 @@ fn app() -> emit_and_run::Overlay {
 }
 
 const ASSERTIONS: &str = r##"got = [Stock.moved(0.1, 0.3), Stock.sum(1.5, 2), 0.1.rationalize.to_s, Stock.mixed(1), Stock.again(0.5), Stock.ops(2)]
-raise got.inspect unless got == [0.2, 3.5, "1/10", 1.5, "1/2", "-2/1 4/1 0/1"]
+raise got.inspect unless got == [0.2, 3.5, "1/10", 1.5, "1/2", "-2/1 4/1 0/1 0.5"]
 puts "rationalize passed"
 "##;
 
