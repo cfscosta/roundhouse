@@ -425,6 +425,13 @@ module ActiveStorage
       end
     end
 
+    # Rails' `has_many :attachments` on `ActiveStorage::Blob`: returns a
+    # queryable collection over `active_storage_attachments WHERE blob_id = id`
+    # so cleanup helpers (`blob.attachments.exists?`, `.count`, `.to_a`) work.
+    def attachments
+      BlobAttachmentsRelation.new(self)
+    end
+
     # Rails' `ActiveStorage::Blob#open(tmpdir: nil, &block)`: streams the
     # blob's bytes into a Tempfile, rewinds, yields it, and unlinks on exit.
     def open(tmpdir: nil, &block)
@@ -481,6 +488,63 @@ module ActiveStorage
 
     def hash
       !@id.nil? && @id != 0 ? [self.class, @id].hash : super
+    end
+  end
+
+  class BlobAttachmentsRelation
+    include Enumerable
+
+    def initialize(blob)
+      @blob = blob
+    end
+
+    def exists?
+      return false if @blob.id.nil? || @blob.id == 0
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT 1 AS one FROM active_storage_attachments WHERE blob_id = " +
+        ActiveRecord.adapter.escape_value(@blob.id) + " LIMIT 1"
+      )
+      !rows.empty?
+    end
+
+    def count(*args, &block)
+      return to_a.count(*args, &block) if block_given? || !args.empty?
+      return 0 if @blob.id.nil? || @blob.id == 0
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT COUNT(*) AS c FROM active_storage_attachments WHERE blob_id = " +
+        ActiveRecord.adapter.escape_value(@blob.id)
+      )
+      rows.empty? ? 0 : rows[0]["c"].to_i
+    end
+    alias size count
+    alias length count
+
+    def any?(*args, &block)
+      return to_a.any?(*args, &block) if block_given? || !args.empty?
+      exists?
+    end
+
+    def empty?
+      !exists?
+    end
+
+    def none?(*args, &block)
+      return to_a.none?(*args, &block) if block_given? || !args.empty?
+      !exists?
+    end
+
+    def to_a
+      return [] if @blob.id.nil? || @blob.id == 0
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT id FROM active_storage_attachments WHERE blob_id = " +
+        ActiveRecord.adapter.escape_value(@blob.id) + " ORDER BY id"
+      )
+      rows.map { |row| ManyAttachment.new(row["id"].to_i, @blob) }
+    end
+
+    def each(&block)
+      return to_a.each unless block_given?
+      to_a.each(&block)
     end
   end
 
@@ -582,6 +646,19 @@ module ActiveStorage
     include Enumerable
     # Not the shared runtime's loops on CRuby: Enumerable's keep the blockless Enumerator and `find`'s fallback.
     remove_method :select, :reject, :find, :filter_map
+
+    NO_ROWS = [].freeze
+
+    # The rows a proxy starts with are never handed out: `attachments` answers `@rows` only once
+    # `_preload_rows` replaced them. So every proxy starts with the same empty Array, and a page
+    # that preloads the attachments of its rows makes none it throws away.
+    def initialize(record_type, record_id, name)
+      @record_type = record_type
+      @record_id = record_id
+      @name = name
+      @rows = NO_ROWS
+      @rows_loaded = false
+    end
 
     def each(&block)
       return attachments.each unless block_given?

@@ -269,6 +269,7 @@ pub fn lower_models_with_registry_params_and_views(
         FinderInputs::Scalar, false, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent,
         &crate::lower::view_to_library::PartialStems::of(views),
         &Default::default(),
+        &Default::default(),
         false,
         false,
     )
@@ -470,6 +471,7 @@ pub(crate) fn lower_models_inner(
         finder_inputs, false, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent,
         &Default::default(),
         &Default::default(),
+        &Default::default(),
         false,
         false,
     )
@@ -489,6 +491,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     runtime_relation: RuntimeRelation,
     partial_stems: &crate::lower::view_to_library::PartialStems,
     keeps_defaults: &HashSet<ClassId>,
+    relation_arg_slots: &crate::lower::arel::RelationArgCalleeSlots,
     has_many_relation: bool,
     cruby_unset_defaults: bool,
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
@@ -778,9 +781,11 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                 || (method.receiver == crate::dialect::MethodReceiver::Class
                     && (unfolded.contains(&key) || relation_returns.contains_key(&key)));
             if !unfold {
-                crate::lower::arel::rewrite_arel_in_expr_with_ruby_values(
+                crate::lower::arel::rewrite_arel_in_expr_with_ruby_values_and_arg_slots(
                     &mut method.body, schema, &classes, &[], ruby_read_values.then_some(&string_enums),
                     &relation_class_methods,
+                    relation_arg_slots,
+                    Some((&model.name, method.receiver)),
                     crate::lower::arel::SqliteVisitor { param_binds },
                 );
             }
@@ -853,6 +858,7 @@ fn wrap_has_many_returns(
             Expr::new(Span::synthetic(), ExprNode::SelfRef),
             lit_sym(assoc_name.clone()),
             rows,
+            lit_sym(Symbol::from(format!("@{assoc_name}_cache"))),
         ];
         if as_interface.is_some() || unscope_fk {
             args.push(match as_interface {
@@ -2022,7 +2028,7 @@ fn build_methods_with_finder_inputs(
     self::validations::push_active_model_constructor(&mut methods, model);
     // `attribute :name, :type` (Rails Attributes API) — typed virtual
     // readers + cast writers; same before-user-methods ordering.
-    self::markers::push_attribute_api_methods(&mut methods, model, runtime_relation);
+    self::markers::push_attribute_api_methods(&mut methods, model, models, runtime_relation, schema.tables.get(&model.table.0));
     // typed_store virtual attributes — reader/predicate/writer per
     // declared attr, routing through the `TypedStore` runtime (the
     // YAML seam). Before `push_user_methods` so a custom method in the
@@ -2101,7 +2107,7 @@ fn build_methods_with_finder_inputs(
     // runtime. After the user methods, so a model's own
     // `generate_token_for` wins.
     crate::lower::generates_token_for::push_token_for_methods(&mut methods, model);
-    push_callback_methods(&mut methods, model, partial_stems);
+    push_callback_methods(&mut methods, model, partial_stems, runtime_relation);
 
     // File-grain catch-all (mirrors view_to_library's
     // build_library_class): whatever the synthesizers left span-less —
