@@ -309,6 +309,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             include_spans, include_statements,
             methods,
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants,
             conditional_definitions,
@@ -667,10 +668,9 @@ fn ingest_library_classes_impl(
             out.extend(model_value_classes(&ClassId(Symbol::from(nested_in.unwrap_or_default())), &class, file));
         }
     }
-    for (scope, class) in find_all_classes_with_nesting(&root)
+    for (scope, nesting, class) in find_all_classes_with_nesting(&root)
         .into_iter()
         .filter(|(scope, nesting, class)| walked(scope, nesting, class_name_path(class)))
-        .map(|(scope, _, class)| (scope, class))
     {
         let outer = is_outer(&scope, &class);
         let values = match outer {
@@ -687,8 +687,11 @@ fn ingest_library_classes_impl(
         let (mut lc, struct_base) = match outer {
             true => (None, None),
             false => {
-                let (lc, base) = library_class_and_struct_base(&class, &scope, file)
+                let (mut lc, base) = library_class_and_struct_base(&class, &scope, file)
                     .map_err(|err| super::error_site::at(err, &class.as_node()))?;
+                if let Some(path) = class_name_path(&class) {
+                    record_unopened_name_segments(&mut lc, &scope, &path, &nesting);
+                }
                 (Some(lc), base)
             }
         };
@@ -712,10 +715,9 @@ fn ingest_library_classes_impl(
         out.extend(made.into_iter().map(|(_, c)| c));
         out.extend(values);
     }
-    for (scope, module) in find_all_modules_with_nesting(&root)
+    for (scope, nesting, module) in find_all_modules_with_nesting(&root)
         .into_iter()
         .filter(|(scope, nesting, module)| walked(scope, nesting, module_name_path(module)))
-        .map(|(scope, _, module)| (scope, module))
     {
         // A nested `ClassMethods` is not a namespace of its own — it's
         // ActiveSupport::Concern's class-side carrier, already folded
@@ -728,6 +730,9 @@ fn ingest_library_classes_impl(
         }
         let mut lc = library_class_from_module_node_with_scope(&module, &scope, file)
             .map_err(|err| super::error_site::at(err, &module.as_node()))?;
+        if let Some(path) = module_name_path(&module) {
+            record_unopened_name_segments(&mut lc, &scope, &path, &nesting);
+        }
         let owner = lc.name.clone();
         let structs = struct_constant_classes(&owner, &module.body(), file)?;
         lc.constants.retain(|(name, _)| !structs.iter().any(|(s, _)| s == name));
@@ -1065,6 +1070,7 @@ fn data_block_classes(
             include_spans, include_statements,
             methods,
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants,
             conditional_definitions,
@@ -1198,6 +1204,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         include_spans, include_statements,
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: Some(crate::dialect::LibraryClassOrigin::DataDefine {
             members,
             span: super::util::node_span(&call.as_node(), file),
@@ -1771,6 +1778,7 @@ pub(super) fn library_class_and_struct_base(
             include_spans, include_statements,
             methods,
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants,
             conditional_definitions,
@@ -2732,6 +2740,7 @@ fn struct_library_class(base: ClassId, methods: Vec<MethodDef>, origin: crate::d
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: Some(origin),
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
@@ -3193,6 +3202,30 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
     Ok(base.into_iter().chain([class]).collect())
 }
 
+/// Records which segments of a compact declaration's own name the source never opened (`Jquery` and `Rails` in
+/// `module Jquery::Rails`, whose body is lexically inside `Jquery::Rails` alone). The Ruby emit nests every segment, and
+/// uses this to keep a bare `Rails.env` reading the top-level `Rails`. A namespace the source opened itself
+/// (`module Jquery; module Rails`) is not recorded.
+fn record_unopened_name_segments(lc: &mut LibraryClass, scope: &[String], path: &[String], nesting: &[String]) {
+    let full: Vec<&str> = scope.iter().chain(path).map(String::as_str).collect();
+    let mut opened: Vec<String> = nesting.to_vec();
+    opened.push(full.join("::"));
+    lc.unopened_name_segments = (1..full.len())
+        .filter(|&i| !opened.contains(&full[..i].join("::")))
+        // A name an opened scope owns is not the top-level one. In `module X; module Y::Y`, the bare `Y` of a
+        // method is `X::Y`, found through `X` (which the declaration's own path goes through, so it exists),
+        // not `::Y`: rooting it would be as wrong as the nest's `X::Y::Y`. It is left unrecorded, and rooted
+        // only where nothing the source opened owns the name.
+        .filter(|&i| {
+            !nesting.iter().any(|open| {
+                let owned = format!("{open}::{}", full[i]);
+                (1..=full.len()).any(|j| full[..j].join("::") == owned)
+            })
+        })
+        .map(|i| Symbol::from(full[i]))
+        .collect();
+}
+
 /// Same as `library_class_from_node` but for module-as-namespace
 /// declarations — modules whose body has at least one direct `def`,
 /// surfaced via `find_all_modules`. Lowered to a `LibraryClass` with
@@ -3234,6 +3267,7 @@ pub(super) fn library_class_from_module_node_with_scope(
         include_spans, include_statements,
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants,
         conditional_definitions,
@@ -4424,6 +4458,7 @@ fn walk_decl_body_hosted<'pr>(
                 })
         })
     });
+    let class_side = super::multi_constants::ClassSide::of(owner, &statements);
     let mut local_history: Vec<Expr> = Vec::new();
     for statement in statements {
         // Not dropped with the body's other locals: a constant built from them (fugit's `NHOURS = sixties[0, 13]…`) replays their writes ahead of its value.
@@ -4592,7 +4627,7 @@ fn walk_decl_body_hosted<'pr>(
         }
         // `APPROVED, DECLINED = 1, "declined"`: one constant per target, in
         // order, as the single writes above.
-        if let Some(writes) = constant_multi_write(&stmt) {
+        if let Some(writes) = class_side.constant_multi_write(&stmt) {
             for (name, value) in writes {
                 out.constants.push((name, ingest_expr(&value, file)?));
             }
@@ -10168,77 +10203,6 @@ fn computed_constant_multi_write(stmt: &ruby_prism::Node<'_>, file: &str) -> Ing
     Ok(Some(out))
 }
 
-/// `A, B = x, y` in a class or module body: each target a bare constant,
-/// the value a list of as many elements, each one that runs no code
-/// ([`inert_value`]) and reads no target. Ruby evaluates every element
-/// before it assigns any target; with nothing in the elements able to
-/// observe a target, the pairs written one by one, in order, are the
-/// same writes. Anything else (a splat, a nested target, a value array
-/// computed as a whole, an element that calls a method) is not this shape.
-///
-/// Ported from Shopify/roundhouse-1, by Tobi Lütke.
-fn constant_multi_write<'a>(stmt: &ruby_prism::Node<'a>) -> Option<Vec<(Symbol, ruby_prism::Node<'a>)>> {
-    let write = stmt.as_multi_write_node()?;
-    if write.rest().is_some() || !write.rights().is_empty() {
-        return None;
-    }
-    let names: Vec<String> = write
-        .lefts()
-        .iter()
-        .map(|left| left.as_constant_target_node().map(|target| constant_id_str(&target.name()).to_string()))
-        .collect::<Option<_>>()?;
-    let array = write.value().as_array_node()?;
-    let elements: Vec<ruby_prism::Node<'a>> = array.elements().iter().collect();
-    if elements.len() != names.len() || elements.iter().any(|element| element.as_splat_node().is_some()) {
-        return None;
-    }
-    if !elements.iter().all(|element| inert_value(element, &names)) {
-        return None;
-    }
-    Some(names.into_iter().map(Symbol::from).zip(elements).collect())
-}
-
-/// A value whose evaluation runs no method of the app's: a literal, an
-/// array or hash of them, `.freeze` of one, or a constant read naming
-/// none of `targets`. A method call could look at a target
-/// (`const_defined?(:A)`) before Ruby has assigned any.
-fn inert_value(node: &ruby_prism::Node<'_>, targets: &[String]) -> bool {
-    let names_target = |name: &ruby_prism::ConstantId<'_>| targets.iter().any(|t| t == constant_id_str(name));
-    if node.as_integer_node().is_some()
-        || node.as_float_node().is_some()
-        || node.as_rational_node().is_some()
-        || node.as_imaginary_node().is_some()
-        || node.as_string_node().is_some()
-        || node.as_symbol_node().is_some()
-        || node.as_nil_node().is_some()
-        || node.as_true_node().is_some()
-        || node.as_false_node().is_some()
-    {
-        return true;
-    }
-    if let Some(read) = node.as_constant_read_node() {
-        return !names_target(&read.name());
-    }
-    if let Some(path) = node.as_constant_path_node() {
-        return path.name().is_some_and(|name| !names_target(&name))
-            && path.parent().is_none_or(|parent| inert_value(&parent, targets));
-    }
-    if let Some(array) = node.as_array_node() {
-        return array.elements().iter().all(|e| inert_value(&e, targets));
-    }
-    if let Some(hash) = node.as_hash_node() {
-        return hash.elements().iter().all(|e| {
-            e.as_assoc_node().is_some_and(|pair| inert_value(&pair.key(), targets) && inert_value(&pair.value(), targets))
-        });
-    }
-    node.as_call_node().is_some_and(|call| {
-        constant_id_str(&call.name()) == "freeze"
-            && call.arguments().is_none()
-            && call.block().is_none()
-            && call.receiver().is_some_and(|r| inert_value(&r, targets))
-    })
-}
-
 /// The `LibraryClassOrigin::FileConstants` holder of `file`, named for
 /// the constant Rails' autoloader maps the file to (`Labels` in
 /// `labels.rb`), so the emitted file keeps that path, or else for its
@@ -10257,6 +10221,7 @@ fn file_constants_holder(file: &str, constants: &[(Symbol, Expr)]) -> LibraryCla
         include_statements: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: Some(crate::dialect::LibraryClassOrigin::FileConstants),
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
