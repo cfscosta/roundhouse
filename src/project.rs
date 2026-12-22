@@ -3368,6 +3368,17 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (Some(_), "rationalize" | "to_r")
                     if matches!(recv_ty, Some(Ty::Int | Ty::Float))
                         || matches!(recv_ty, Some(Ty::Union { variants }) if variants.iter().all(|v| matches!(v, Ty::Int | Ty::Float))) => Some("Numeric#rationalize"),
+                (Some(_), "transpose") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#transpose"),
+                (Some(_), "shuffle") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#shuffle"),
+                (Some(_), "minmax") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#minmax"),
+                (Some(_), "minmax_by") if matches!(recv_ty, Some(Ty::Array { .. } | Ty::Hash { .. })) => Some("Enumerable#minmax_by"),
+                (Some(_), "group_by") if matches!(recv_ty, Some(Ty::Hash { .. })) => Some("Hash#group_by"),
+                (Some(_), "nonzero?") if matches!(recv_ty, Some(Ty::Float)) => Some("Float#nonzero?"),
+                (Some(_), "each_with_index") if matches!(recv_ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Range") => Some("Range#each_with_index"),
+                // The bound's class is unknown, so no strict target can type the Array it builds.
+                (Some(_), "to_a") if matches!(recv_ty, Some(Ty::Class { id, args }) if id.0.as_str() == "Range" && matches!(args.as_slice(), [Ty::Untyped])) => {
+                    Some("Range#to_a on bounds of unknown type")
+                }
                 (Some(_), "grapheme_clusters") if matches!(recv_ty, Some(Ty::Str)) => Some("String#grapheme_clusters"),
                 (Some(_), "truncate_bytes") if matches!(recv_ty, Some(Ty::Str)) => Some("String#truncate_bytes"),
                 // Typed for the CSRF token's XOR (runtime/ruby/action_controller/authenticity_token.rb, which
