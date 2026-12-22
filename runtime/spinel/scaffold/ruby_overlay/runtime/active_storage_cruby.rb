@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 require "digest"
 require "securerandom"
+require "tempfile"
 
 require "json"
 
@@ -358,6 +359,26 @@ module ActiveStorage
         sql << " LIMIT 1"
         rows = adapter.select_rows(sql)
         rows.empty? ? nil : from_row(rows[0])
+      end
+    end
+
+    # Rails' `ActiveStorage::Blob#open(tmpdir: nil, &block)`: streams the
+    # blob's bytes into a Tempfile, rewinds, yields it, and unlinks on exit.
+    def open(tmpdir: nil, &block)
+      ext = File.extname(filename.to_s)
+      base = ["ActiveStorage-#{id}-", ext]
+      tmp = tmpdir ? Tempfile.new(base, tmpdir) : Tempfile.new(base)
+      tmp.binmode
+      tmp.write(download)
+      tmp.rewind
+      if block_given?
+        begin
+          yield tmp
+        ensure
+          tmp.close!
+        end
+      else
+        tmp
       end
     end
 
