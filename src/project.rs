@@ -11512,7 +11512,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         // Ruby's stdlib and spinel's packages carry these; no strict runtime does.
         if !matches!(target, "jruby" | "spinel")
             && let crate::expr::ExprNode::Const { path } = &*expr.node
-            && matches!(path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect::<Vec<_>>()[..],
+            && matches!(path.iter().map(|s| s.as_str()).skip_while(|s| matches!(*s, "" | "Object")).collect::<Vec<_>>()[..],
                 ["Digest", "SHA384" | "SHA512"] | ["File", "FNM_DOTMATCH"])
         {
             emit::diagnostics::report_unsupported(

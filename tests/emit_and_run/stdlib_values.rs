@@ -49,3 +49,13 @@ fn a_target_without_them_refuses_each() {
         assert!(errors.iter().any(|e| e.contains(name)), "{name}: {errors:#?}");
     }
 }
+
+/// `Object::File::FNM_DOTMATCH` is the same constant.
+#[test]
+fn a_target_without_them_refuses_the_object_spelling() {
+    let probe = "class StdlibProbe\n  def flag = Object::File::FNM_DOTMATCH\n  def long(text) = Object::Digest::SHA512.hexdigest(text)\nend\n";
+    let (_, errors) = emit_and_run::real_blog().write("app/models/stdlib_probe.rb", probe).emit(BuildTarget::Typescript);
+    for name in ["File::FNM_DOTMATCH", "Digest::SHA512"] {
+        assert!(errors.iter().any(|e| e.contains(name)), "{name}: {errors:#?}");
+    }
+}
