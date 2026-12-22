@@ -3153,6 +3153,7 @@ module ActiveRecord
     # Returns Float: lobsters' hotness math is float arithmetic. On an
     # integer column the lowering calls `sum_integer` instead.
     def sum(expr)
+      raise NotImplementedError, "sum(#{expr.inspect}) on a grouped relation" unless @groups.empty?
       return 0.0 if @null
       rows = ActiveRecord.adapter.select_rows(sum_sql(expr))
       rows.length == 0 ? 0.0 : rows[0]["n"].to_f
@@ -3160,6 +3161,7 @@ module ActiveRecord
 
     # `sum(:col)` on an integer column, which Rails answers as an Integer.
     def sum_integer(expr)
+      raise NotImplementedError, "sum(#{expr.inspect}) on a grouped relation" unless @groups.empty?
       return 0 if @null
       rows = ActiveRecord.adapter.select_rows(sum_sql(expr))
       rows.length == 0 ? 0 : rows[0]["n"].to_i
@@ -3315,6 +3317,12 @@ module ActiveRecord
     # distinct projection counts distinct values per group (#343).
     def group_count
       return {} if @null
+      windowed = !(@limit.nil? && @offset.nil?)
+      if @distinct && windowed && !@select_sql.nil?
+        raise NotImplementedError, "a grouped count of a distinct select with a limit"
+      end
+      # Not the subquery below: its outer rows hold no column the order names. Rails counts the distinct keys too.
+      return group_count_of(primary_key.to_sym) if @distinct && @select_sql.nil? && (windowed || !@orders.empty?)
       key = @groups.join(", ")
       names = []
       selects = []
@@ -3352,31 +3360,97 @@ module ActiveRecord
             "#{inner} WHERE #{clause}"
           end
         end
-        "SELECT #{group_names}, COUNT(*) AS n FROM (#{inner}) AS __rh_gc GROUP BY #{group_names}"
+        "SELECT #{group_names}, COUNT(*) AS count_all FROM (#{inner}) AS __rh_gc GROUP BY #{group_names}"
       else
+        # Not `n`: Rails names it `count_all`, which an app's own `order("count_all DESC")` reads.
         proj = if @select_sql.nil?
-          "#{projection}, COUNT(*) AS n"
+          "#{projection}, COUNT(*) AS count_all"
         else
-          "#{@select_sql}, #{projection}, COUNT(*) AS n"
+          "#{@select_sql}, #{projection}, COUNT(*) AS count_all"
         end
-        append_group_having(
+        append_window(append_group_having(
           append_join_where("#{cte_prefix}SELECT #{proj} FROM #{from_source}")
-        )
+        ))
       end
       h = {}
       rows = ActiveRecord.adapter.select_rows(sql)
       rows.each do |row|
-        key_values = []
-        names.each_with_index do |name, index|
-          value = row[name]
-          group_column = schema_group_column(@groups[index])
-          key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
-        end
-        group_key = names.length == 1 ? key_values[0] : key_values
-        h[group_key] = row["n"].to_i
+        h[grouped_key(row)] = row["count_all"].to_i
       end
       h
     end
+
+    # The key a grouped row answers: its one group's value, or an Array of them.
+    def grouped_key(row)
+      key_values = []
+      @groups.each_with_index do |group, index|
+        value = row["__rh_group_#{index}"]
+        group_column = schema_group_column(group)
+        key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
+      end
+      key_values.length == 1 ? key_values[0] : key_values
+    end
+    private :grouped_key
+
+    # `group(:col).sum(:n)` / `.count(:n)`: Rails' Hash of group-key => aggregate. Not `sum`'s and `count_of`'s own
+    # answer: the grouped terminal is renamed (`lower::group_count`), so each keeps one return type.
+    def group_sum(expr)
+      h = {}
+      return h if @null
+      ActiveRecord.adapter.select_rows(grouped_aggregate_sql("SUM", expr)).each do |row|
+        h[grouped_key(row)] = row[grouped_alias("SUM", expr)].to_f
+      end
+      h
+    end
+
+    def group_sum_integer(expr)
+      h = {}
+      return h if @null
+      ActiveRecord.adapter.select_rows(grouped_aggregate_sql("SUM", expr)).each do |row|
+        h[grouped_key(row)] = row[grouped_alias("SUM", expr)].to_i
+      end
+      h
+    end
+
+    def group_count_of(column)
+      return group_count if column.is_a?(Symbol) && column.to_s == "all"
+      h = {}
+      return h if @null
+      ActiveRecord.adapter.select_rows(grouped_aggregate_sql("COUNT", column)).each do |row|
+        h[grouped_key(row)] = row[grouped_alias("COUNT", column)].to_i
+      end
+      h
+    end
+
+    # Rails' `execute_grouped_calculation`: the order and window stay on the grouped query, a HAVING keeps the
+    # projection it may name, and DISTINCT moves into the aggregate.
+    def grouped_aggregate_sql(function, expr)
+      name = expr.to_s
+      # Not every Symbol: `:"items.id"` names its table already.
+      term = name.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) ? aggregate_column(name) : name
+      # Not twice: a String that says DISTINCT itself takes the relation's off (Rails' `distinct_select?`).
+      dist = @distinct && !(expr.is_a?(String) && name.match?(/\bdistinct[\s(]/i)) ? "DISTINCT " : ""
+      selects = []
+      projection = @select_sql
+      selects << projection if @havings.length > 0 && !projection.nil?
+      selects << "#{function}(#{dist}#{term}) AS #{grouped_alias(function, expr)}"
+      @groups.each_with_index { |group, index| selects << "#{group} AS __rh_group_#{index}" }
+      prior_distinct = @distinct
+      @select_sql = selects.join(", ")
+      @distinct = false
+      sql = select_sql_with("")
+      @select_sql = projection
+      @distinct = prior_distinct
+      sql
+    end
+    private :grouped_aggregate_sql
+
+    # Rails' `column_alias_for` (`sum_amount`), which an app's own `order("sum_amount DESC")` names.
+    def grouped_alias(function, expr)
+      words = "#{function} #{expr}".downcase.gsub("*", "all").gsub(/[^a-z0-9_]+/, "_")
+      words.sub(/_+\z/, "")[0, 63].to_s
+    end
+    private :grouped_alias
 
     # Loaded: cache length. Unloaded: exists? (SELECT 1 LIMIT 1).
     def empty?

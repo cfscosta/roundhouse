@@ -227,41 +227,10 @@ module ActiveRecord
     end
 
     def grouped_sum(expr, integer_only)
-      names = []
-      selects = []
-      @groups.each_with_index do |group, index|
-        name = "__rh_group_#{index}"
-        names << name
-        selects << "#{group} AS #{name}"
-      end
-      expr_name = expr.to_s
-      term = expr.is_a?(Symbol) ? aggregate_column(expr_name) : expr_name
-      dist = @distinct && !(expr.is_a?(String) && expr_name.match?(/\bdistinct[\s(]/i)) ? "DISTINCT " : ""
-      selects << "SUM(#{dist}#{term}) AS value"
-      selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
-      scoped = select(selects.join(", "))
-      scoped.clear_ordering
-      rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
       grouped = {}
-      rows.each do |row|
-        key_values = []
-        names.each_with_index do |name, index|
-          value = row[name]
-          group = @groups[index]
-          group_column = schema_group_column(group)
-          key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
-        end
-        key = names.length == 1 ? key_values[0] : key_values
-        raw_val = row["value"]
-        grouped[key] = if integer_only
-          raw_val.nil? ? 0 : raw_val.to_i
-        elsif raw_val.nil?
-          0
-        elsif raw_val.is_a?(Integer)
-          raw_val
-        else
-          raw_val.to_f
-        end
+      ActiveRecord.adapter.select_rows(grouped_aggregate_sql("SUM", expr)).each do |row|
+        raw = row[grouped_alias("SUM", expr)]
+        grouped[grouped_key(row)] = integer_only || raw.nil? ? raw.to_i : raw.is_a?(Integer) ? raw : raw.to_f
       end
       grouped
     end

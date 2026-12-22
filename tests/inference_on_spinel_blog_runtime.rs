@@ -842,7 +842,10 @@ fn untyped_subexpressions_baseline() {
     // MEASURED 1673 on `joins_with_kind!` / `join_fragment_for` / `join_already_present?` consulting
     // `@model._join_tail(spec)` and deduplicating join kinds (+3, in active_record/relation.rb); relation.rbs and
     // base.rbs type them for the RBS-paired gate.
-    const CEILING: usize = 1673;
+    // +15 for the grouped aggregates: `group_sum`, `group_sum_integer`, `group_count_of` and their shared SQL take a
+    // column or an SQL string, which this probe reads without its RBS, as `sum`'s `expr` is read.
+    // MEASURED 1688 merging the two above.
+    const CEILING: usize = 1688;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
