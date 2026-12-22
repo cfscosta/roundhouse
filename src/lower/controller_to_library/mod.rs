@@ -3957,7 +3957,7 @@ fn has_return(e: &Expr) -> bool {
                 return true;
             }
         }
-        ExprNode::Apply { block: Some(b), .. } if matches!(&*b.node, ExprNode::Lambda { body, .. } if has_return(body)) => return true,
+        ExprNode::Apply { block: Some(b), .. } | ExprNode::Super { block: Some(b), .. } if matches!(&*b.node, ExprNode::Lambda { body, .. } if has_return(body)) => return true,
         _ => {}
     }
     let mut found = false;
