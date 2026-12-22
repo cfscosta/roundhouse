@@ -244,7 +244,7 @@ module ActionView
         href = url_for(text_or_href).to_s
         given = href_or_opts.is_a?(Hash) ? href_or_opts : EMPTY_HTML_OPTS
         attrs = render_attrs(given)
-        attrs = "#{attrs} href=\"#{html_escape(href)}\"" unless given.key?(:href) || given.key?("href")
+        attrs = "#{attrs} href=\"#{attr_escape(href)}\"" unless given.key?(:href) || given.key?("href")
         body = yield.to_s
         "<a#{attrs}>#{html_escape(body)}</a>".html_safe
       else

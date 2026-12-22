@@ -123,6 +123,8 @@ raise "XSS not escaped: #{xss_html}" if xss_html.include?("<img")
 raise "escaped text missing: #{xss_html}" unless xss_html.include?("&lt;img")
 link_html = ActionView::ViewHelpers.link_to("/cards/1", class: "pill") { "Open & Go" }
 raise "block link_to failed: #{link_html}" unless link_html == '<a class="pill" href="/cards/1">Open &amp; Go</a>' && link_html.html_safe?
+quoted_href = ActionView::ViewHelpers.link_to('/x" onmouseover="alert(1)'.html_safe) { "Open" }
+raise "block link_to left a quote in href: #{quoted_href}" unless quoted_href == '<a href="/x&quot; onmouseover=&quot;alert(1)">Open</a>'
 
 # 5. Relation#unscope, grouped sum / sum_integer, first_or_create!, find_each(batch_size:)
 a1 = Article.create!(title: "grp-a", body: "body one longer")
@@ -171,6 +173,24 @@ conn.execute("CREATE TABLE fk_children (id INTEGER PRIMARY KEY)")
 conn.add_reference(:fk_children, :fk_parent, foreign_key: { to_table: :fk_parents, on_delete: :nullify })
 fks = conn.foreign_keys(:fk_children)
 raise "add_reference foreign_key not created: #{fks.inspect}" unless fks.size == 1 && fks.first.to_table == "fk_parents" && fks.first.column == "fk_parent_id" && fks.first.on_delete == :nullify
+conn.execute("CREATE TABLE ref_rows (id INTEGER PRIMARY KEY)")
+conn.add_reference(:ref_rows, :owner, default: 7, null: false, index: { unique: true })
+conn.add_reference(:ref_rows, :subject, polymorphic: true)
+conn.add_reference(:ref_rows, :plain, index: { name: "by_plain" })
+conn.execute("INSERT INTO ref_rows (id) VALUES (1)")
+owner_id = conn.select_value("SELECT owner_id FROM ref_rows")
+raise "add_reference dropped default: #{owner_id.inspect}" unless owner_id.to_i == 7
+ref_indexes = conn.select_rows("PRAGMA index_list('ref_rows')").map { |r| [r[1].to_s, r[2].to_i] }.sort
+expected = [["by_plain", 0], ["index_ref_rows_on_owner_id", 1], ["index_ref_rows_on_subject", 0]]
+raise "add_reference indexes: #{ref_indexes.inspect}" unless ref_indexes == expected
+conn.execute("INSERT INTO fk_parents (id) VALUES (7)")
+fk_setting = conn.select_value("PRAGMA foreign_keys").to_i
+conn.execute("PRAGMA foreign_keys = ON")
+conn.add_reference(:ref_rows, :fk_parent, default: 7, foreign_key: true)
+raise "add_reference left foreign keys off" unless conn.select_value("PRAGMA foreign_keys").to_i == 1
+raise "add_reference default with a foreign key" unless conn.select_value("SELECT fk_parent_id FROM ref_rows").to_i == 7
+raise "add_reference lost the foreign key" unless conn.foreign_keys(:ref_rows).size == 1
+conn.execute("PRAGMA foreign_keys = #{fk_setting}")
 called = false
 ActiveRecord::Migration.suppress_messages { called = true }
 raise "Migration.suppress_messages failed" unless called
