@@ -1060,20 +1060,13 @@ fn emit_select_reading(
     // An explicit `selected:` option overrides the record column, so scalar-column metadata must not disable array membership.
     let scalar = !explicit_selected
         && ctx.scalar_columns.get(binding.metadata_class(ctx).unwrap_or("")).is_some_and(|s| s.contains(field_str));
-    let mut norm_binds: Vec<Expr> = Vec::new();
-    let (option_value_read, option_multiple) = if explicit_selected {
-        normalize_explicit_selected(value_read.clone(), field_str, &mut norm_binds)
-    } else {
-        (Some(value_read.clone()), multiple)
-    };
     let (setup, options_expr) =
-        match emit_select_options(choices, option_value_read, &blank, option_multiple, scalar, field_str, ctx) {
+        match emit_select_options(choices, value_read.clone(), explicit_selected, &blank, multiple, scalar, field_str, ctx) {
             Some(pair) => pair,
             // Unclassified choices shape — keep the runtime seam (the
             // CRuby overlay's select_options_for). Honest residue: the
             // strict trees will refuse it, naming the site.
             None => {
-                norm_binds.clear();
                 let mut options = blank.clone();
                 options.push(InterpPart::Expr {
                     expr: view_helpers_call("select_options_for", vec![choices.clone(), value_read]),
@@ -1086,7 +1079,6 @@ fn emit_select_reading(
     // The companion is its own write, ahead of the select: Rails' error wrapper takes the select alone.
     // It follows the setup: the choices are evaluated before the options that decide it.
     let mut out = binds;
-    out.extend(norm_binds);
     out.extend(setup);
     out.extend(multiple_hidden);
     out.push(accumulator_append_call(string_interp(parts), ctx));
@@ -1181,6 +1173,24 @@ fn normalize_explicit_selected(
     match &*sel.node {
         ExprNode::Lit { value: Literal::Nil } => (None, false),
         ExprNode::Lit { .. } => (Some(sel), false),
+        ExprNode::Array { elements, .. } => {
+            let norm_name = Symbol::from(format!("rh_selected_vals_{field_str}"));
+            let mapped_arr = Expr::new(
+                Span::synthetic(),
+                ExprNode::Array {
+                    elements: elements.iter().map(|e| to_s(e.clone())).collect(),
+                    style: crate::expr::ArrayStyle::Brackets,
+                },
+            );
+            norm_binds.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: VarId(0), name: norm_name.clone() },
+                    value: mapped_arr,
+                },
+            ));
+            (Some(Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: norm_name })), true)
+        }
         _ => {
             let norm_name = Symbol::from(format!("rh_selected_vals_{field_str}"));
             let array_const = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Array")] });
@@ -1238,22 +1248,45 @@ fn normalize_explicit_selected(
     }
 }
 
+/// Derive `(selected_expr, membership_mode)` from a helper-owned selection
+/// argument (`options_for_select` / `options_from_collection_for_select`),
+/// keeping matching mode paired with the helper's own selection so an outer
+/// `selected:` option never alters pre-rendered option matching.
+fn helper_owned_selection(
+    sel: Option<Expr>,
+    select_multiple: bool,
+    field_str: &str,
+    norm_binds: &mut Vec<Expr>,
+) -> (Option<Expr>, bool) {
+    match sel {
+        None => (None, false),
+        Some(e) => match &*e.node {
+            ExprNode::Lit { value: Literal::Nil } => (None, false),
+            ExprNode::Lit { .. } => (Some(e), false),
+            ExprNode::Array { .. } => normalize_explicit_selected(e, field_str, norm_binds),
+            _ => (Some(e), select_multiple),
+        },
+    }
+}
+
 fn emit_select_options(
     choices: &Expr,
-    field_current: Option<Expr>,
+    field_current: Expr,
+    explicit_selected: bool,
     blank: &[InterpPart],
     multiple: bool,
     scalar_current: bool,
     field_str: &str,
     ctx: &ViewCtx,
 ) -> Option<(Vec<Expr>, Expr)> {
-    let mut multiple = multiple;
-    // Unwrap the options_* helpers to (container, selection).
-    let (container, selected): (Expr, Option<Expr>) = match &*choices.node {
+    let mut sel_setup: Vec<Expr> = Vec::new();
+    // Unwrap the options_* helpers to (container, selection, membership_mode).
+    let (container, selected, multiple): (Expr, Option<Expr>, bool) = match &*choices.node {
         ExprNode::Send { recv: None, method, args, block: None, .. }
             if method.as_str() == "options_for_select" && !args.is_empty() =>
         {
-            (args[0].clone(), args.get(1).cloned())
+            let (sel, mult) = helper_owned_selection(args.get(1).cloned(), multiple, field_str, &mut sel_setup);
+            (args[0].clone(), sel, mult)
         }
         ExprNode::Send { recv: None, method, args, block: None, .. }
             if method.as_str() == "options_from_collection_for_select" && args.len() >= 3 =>
@@ -1262,28 +1295,38 @@ fn emit_select_options(
             else {
                 return None;
             };
-            return collection_options(
+            let (sel, mult) = helper_owned_selection(args.get(3).cloned(), multiple, field_str, &mut sel_setup);
+            let (mut setup, expr) = collection_options(
                 &args[0],
                 &v,
                 &t,
-                args.get(3).cloned(),
+                sel,
                 blank,
-                multiple,
+                mult,
                 field_str,
                 ctx,
-            );
+            )?;
+            if !sel_setup.is_empty() {
+                sel_setup.extend(setup);
+                setup = sel_setup;
+            }
+            return Some((setup, expr));
         }
         // Bare container straight from `f.select :field, <container>` —
         // Rails selects against the record's current value (or normalized explicit `selected:`).
         _ => {
-            // Only the record's own value: a selection array given explicitly still selects by membership.
-            multiple &= !scalar_current;
-            (choices.clone(), field_current)
+            if explicit_selected {
+                let (sel, mult) = normalize_explicit_selected(field_current, field_str, &mut sel_setup);
+                (choices.clone(), sel, mult)
+            } else {
+                // Only the record's own value: a selection array given explicitly still selects by membership.
+                (choices.clone(), Some(field_current), multiple && !scalar_current)
+            }
         }
     };
 
     let blank = blank.to_vec();
-    match &*container.node {
+    let (mut setup, expr) = match &*container.node {
         // Fully literal array — static options.
         ExprNode::Array { elements, .. }
             if elements.iter().all(|e| literal_choice(e).is_some()) =>
@@ -1293,7 +1336,7 @@ fn emit_select_options(
                 let (text, value) = literal_choice(e).expect("checked literal");
                 push_static_option(&mut parts, &text, &value, selected.as_ref(), multiple);
             }
-            Some((Vec::new(), string_interp(parts)))
+            (Vec::new(), string_interp(parts))
         }
         // A literal array of `[text, value]` / `[text, value, {attrs}]` elements written as expressions: one option per
         // element, as Rails' `option_text_and_value` takes first and last and `option_html_attributes` the Hash.
@@ -1324,7 +1367,7 @@ fn emit_select_options(
             for (text, value, attrs) in read {
                 push_dynamic_option(&mut parts, to_s(text), to_s(value), &attrs, selected.as_ref(), multiple);
             }
-            Some((setup, string_interp(parts)))
+            (setup, string_interp(parts))
         }
         // `<literal array> + <coll>.map { |x| [...] }` — static prefix,
         // then a loop over the map source.
@@ -1340,15 +1383,11 @@ fn emit_select_options(
                 let (text, value) = literal_choice(e).expect("checked literal");
                 push_static_option(&mut parts, &text, &value, selected.as_ref(), multiple);
             }
-            let (setup, loop_var) =
-                map_loop_options(&args[0], selected.as_ref(), multiple, field_str, parts, ctx)?;
-            Some((setup, loop_var))
+            map_loop_options(&args[0], selected.as_ref(), multiple, field_str, parts, ctx)?
         }
         // Bare `<coll>.map { |x| [...] }`.
         ExprNode::Send { method, block: Some(_), .. } if method.as_str() == "map" => {
-            let (setup, loop_var) =
-                map_loop_options(&container, selected.as_ref(), multiple, field_str, blank, ctx)?;
-            Some((setup, loop_var))
+            map_loop_options(&container, selected.as_ref(), multiple, field_str, blank, ctx)?
         }
         // `collect`, its alias: the pairs as `map`'s. A block answering one
         // value per element runs as written under the scalar loop below,
@@ -1356,17 +1395,22 @@ fn emit_select_options(
         // the general fallback.
         ExprNode::Send { method, block: Some(block), .. } if method.as_str() == "collect" => {
             if let Some(found) = map_loop_options(&container, selected.as_ref(), multiple, field_str, blank.clone(), ctx) {
-                return Some(found);
-            }
-            if block_answers_array(block) {
+                found
+            } else if block_answers_array(block) {
                 return None;
+            } else {
+                scalar_select_loop(&container, selected.as_ref(), multiple, field_str, blank, ctx)
             }
-            Some(scalar_select_loop(&container, selected.as_ref(), multiple, field_str, blank, ctx))
         }
         // Any other container expr — flat scalar loop (the corpus:
         // `@moderators`, `Category.pluck(:category)` — plain strings).
-        _ => Some(scalar_select_loop(&container, selected.as_ref(), multiple, field_str, blank, ctx)),
+        _ => scalar_select_loop(&container, selected.as_ref(), multiple, field_str, blank, ctx),
+    };
+    if !sel_setup.is_empty() {
+        sel_setup.extend(setup);
+        setup = sel_setup;
     }
+    Some((setup, expr))
 }
 
 /// An array literal `[text, value]`, `[text, value, {attrs}]` or `[text, {attrs}, value]` with literal attribute names.

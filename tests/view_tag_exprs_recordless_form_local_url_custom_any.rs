@@ -51,6 +51,7 @@ const ITEMS_CONTROLLER: &str = r#"class ItemsController < ApplicationController
     @people_present = PeoplePair::Pair.new(requester: "alice@example.com", approver: nil)
     @people_empty = PeoplePair::Pair.new(requester: nil, approver: nil)
     @tag = Tag.new(name: "alpha")
+    @tag_choices = [Tag.new(id: 1, name: "One"), Tag.new(id: 2, name: "Two")]
   end
 end
 "#;
@@ -119,6 +120,9 @@ const INDEX_VIEW: &str = r#"<section class="page">
     <%= f.select :team_id, [["One", 1], ["Two", 2]], { selected: nil }, multiple: true, id: "nil_multi" %>
     <%= f.select :team_id, [["One", 1], ["Two", 2]], { selected: [1, 2] }, multiple: true, id: "int_multi" %>
     <%= f.select :team_id, [["One", 1], ["Two", 2]], { selected: [2] }, id: "arr_single" %>
+    <%= f.select :team_id, options_for_select([1, 2], 2), { selected: [1] }, id: "ofs_override" %>
+    <%= f.select :team_id, options_for_select([1, 2], [2]), { selected: 1 }, id: "ofs_arr" %>
+    <%= f.select :team_id, options_from_collection_for_select(@tag_choices, :id, :name, 2), { selected: [1] }, id: "ofc_override" %>
     <%= f.submit "Create" %>
   <% end %>
   <span class="picks-left"><%= @picks.join(",") %></span>
@@ -252,6 +256,18 @@ puts html
     assert!(
         html.contains(r#"id="arr_single"><option value="1">One</option><option selected="selected" value="2">Two</option></select>"#),
         "expected array selected: [2] on single select to select option 2, got:\n{html}"
+    );
+    assert!(
+        html.contains(r#"id="ofs_override"><option value="1">1</option><option selected="selected" value="2">2</option></select>"#),
+        "expected options_for_select scalar selection to ignore outer selected: [1], got:\n{html}"
+    );
+    assert!(
+        html.contains(r#"id="ofs_arr"><option value="1">1</option><option selected="selected" value="2">2</option></select>"#),
+        "expected options_for_select array selection [2] to ignore outer selected: 1, got:\n{html}"
+    );
+    assert!(
+        html.contains(r#"id="ofc_override"><option value="1">One</option><option selected="selected" value="2">Two</option></select>"#),
+        "expected options_from_collection_for_select scalar selection to ignore outer selected: [1], got:\n{html}"
     );
 }
 
