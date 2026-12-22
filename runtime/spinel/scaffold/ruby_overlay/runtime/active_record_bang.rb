@@ -366,10 +366,50 @@ module ActiveRecord
       {}
     end
 
+    # Bulk-insert / upsert SQL serialization: pass Arrays through `encode_written`
+    # first (for PG array columns), then JSON-encode remaining Hash/Array values
+    # (JSON / `serialize ..., coder: JSON` columns) so `insert_all` writes valid
+    # JSON instead of Ruby's `Hash#to_s` / `Array#to_s`.
+    def self._written_sql(column, value)
+      value = encode_written(column, value) if value.is_a?(Array)
+      value = JSON.generate(value) if value.is_a?(Hash) || value.is_a?(Array)
+      ActiveRecord.adapter.escape_value(value)
+    end
+
     # Rails' `ActiveModel::Naming#model_name`: instance delegator to the class's
     # `model_name`, used by form helpers, polymorphic routes, and presenters.
     def model_name
       self.class.model_name
+    end
+  end
+
+  class Connection
+    # Rails' `DatabaseStatements#exec_query(sql, name = "SQL", binds = [], ...)`:
+    # accept the optional log name and bind array, substituting binds through
+    # `ActiveRecord::Base.sanitize_sql` when present.
+    def exec_query(sql, _name = "SQL", binds = [], **_opts)
+      query_sql = if binds.nil? || (binds.respond_to?(:empty?) && binds.empty?)
+        sql
+      else
+        values = binds.map do |bind|
+          if bind.respond_to?(:value_for_database)
+            bind.value_for_database
+          elsif bind.respond_to?(:value)
+            bind.value
+          else
+            bind
+          end
+        end
+        sql_s = sql.to_s
+        unless values.length == 1 && values[0].is_a?(Hash)
+          placeholders = sql_s.gsub(/'(?:''|[^'])*'|"(?:""|[^"])*"/, "").count("?")
+          if placeholders != values.length
+            raise ActiveRecord::StatementInvalid, "wrong number of bind variables (#{values.length} for #{placeholders}) in: #{sql_s}"
+          end
+        end
+        ActiveRecord::Base.sanitize_sql([sql_s] + values)
+      end
+      execute(query_sql)
     end
   end
 

@@ -137,6 +137,62 @@ module ActionView
       value.is_a?(Proc) ? value.call.to_s : value.to_s
     end
 
+    # Rails' `tag_options` for a single dynamic attribute: expand nested Hash
+    # values (`data: { fact: "save" }`, `aria: { label: "x" }`, `class: { a: true }`)
+    # through `render_attrs`, honor boolean attributes (`disabled: true/false`),
+    # and coerce array/token values with `attr_value_text`.
+    def self.tag_attr(key, value)
+      return "" if value.nil?
+      return render_attrs({ key => value }) if value.is_a?(Hash)
+      name = attribute_name(key)
+      return "" if name.empty?
+      if boolean_attr?(name)
+        value == false ? "" : " #{name}=\"#{name}\""
+      else
+        " #{name}=\"#{html_escape(attr_value_text(name, value))}\""
+      end
+    end
+
+    # Rails' `text_area_tag`: omit default `:name`/`:id` when `opts` supplies
+    # an explicit override so rendered `<textarea>` elements never carry
+    # duplicate `id=` or `name=` attributes.
+    def self.text_area_tag(name, content = nil, opts = {})
+      name_s = name.to_s
+      head = {}
+      unless opts.is_a?(Hash) && (opts.key?(:name) || opts.key?("name"))
+        head[:name] = name_s
+      end
+      unless opts.is_a?(Hash) && (opts.key?(:id) || opts.key?("id"))
+        head[:id] = sanitize_to_id(name_s)
+      end
+      "<textarea#{render_attrs(head)}#{render_attrs(opts)}>\n#{html_escape(content.to_s)}</textarea>"
+    end
+
+    # Rails' `ActionView::Helpers::TextHelper#highlight`: highlight matching
+    # phrases inside `text` (sanitized by default unless `sanitize: false`).
+    def self.highlight(text, phrases, options = {}, &block)
+      raw_text = text.to_s
+      do_sanitize = options.is_a?(Hash) && options.key?(:sanitize) ? options[:sanitize] : true
+      highlighter = (options.is_a?(Hash) && options[:highlighter]) || '<mark>\1</mark>'
+      source = do_sanitize ? sanitize(raw_text).to_s : raw_text
+      list = Array(phrases).compact.reject { |p| p.respond_to?(:empty?) && p.empty? }
+      return SafeString.new(source) if source.empty? || list.empty?
+      union = Regexp.union(list.map { |p| p.is_a?(Regexp) ? p : /#{Regexp.escape(p.to_s)}/i })
+      re = /(#{union})/
+      # Walk HTML tags vs text segments so plain `>` in text is never mistaken
+      # for a tag boundary while markup tags remain untouched.
+      highlighted = source.gsub(/(<[^>]*>)|([^<]+)/) do |seg|
+        if Regexp.last_match(1)
+          seg
+        elsif block
+          seg.gsub(re) { |match| block.call(match).to_s }
+        else
+          seg.gsub(re, highlighter.to_s)
+        end
+      end
+      SafeString.new(highlighted)
+    end
+
     def self.form_input_tag(ty, name, id, value_attr, opts)
       out = {}
       if opts.is_a?(Hash)
