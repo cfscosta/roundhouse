@@ -1059,11 +1059,82 @@ fn walk_load_time_paths(expr: &Expr, owner: &LibraryClass, visited: &mut BTreeSe
     walk_load_time_paths_on(expr, owner, MethodReceiver::Class, visited, paths);
 }
 
+fn invoked_lambda_active_defaults<'a>(call: &'a Expr, closure: &'a Expr) -> Vec<&'a Expr> {
+    let (ExprNode::Lambda { params, extra_params, rest_param, .. }, ExprNode::Send { args, .. }) =
+        (&*closure.node, &*call.node)
+    else {
+        return Vec::new();
+    };
+    let given = args
+        .iter()
+        .filter(|a| !matches!(&*a.node, ExprNode::Hash { .. } | ExprNode::KeywordSplat { .. }))
+        .count();
+    // A splat or `...` passes a count not known here, and a rest parameter's trailing required ones take
+    // arguments ahead of an optional (and a 1-arg proc call unpacks an Array over several parameters):
+    // every default may run.
+    let proc_one = given == 1
+        && params.len() + extra_params.iter().filter(|p| !p.keyword).count() > 1
+        && matches!(
+            &*call.node,
+            ExprNode::Send { recv: Some(r), .. }
+                if matches!(&*r.node, ExprNode::Send { method, .. } if method.as_str() == "proc")
+                    || matches!(
+                        &*r.node,
+                        ExprNode::Send { recv: Some(pr), method, .. }
+                            if method.as_str() == "new"
+                                && matches!(
+                                    &*pr.node,
+                                    ExprNode::Const { path }
+                                        if path.iter().filter(|p| !p.as_str().is_empty()).map(|p| p.as_str()).eq(["Proc"])
+                                )
+                    )
+        );
+    let splat = rest_param.is_some()
+        || proc_one
+        || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs));
+    let named: Vec<&str> = match args.last().map(|a| &*a.node) {
+        Some(ExprNode::Hash { entries, kwargs: true })
+            if !entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::KeywordSplat { .. })) =>
+        {
+            entries
+                .iter()
+                .filter_map(|(k, _)| match &*k.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut optional = 0;
+    for p in extra_params {
+        let positional = !p.keyword && !p.rest && !p.forwarding && !p.from_keyword && !p.from_kwrest;
+        if positional {
+            optional += 1;
+        }
+        let Some(default) = p.default.as_ref() else { continue };
+        let runs = if p.keyword {
+            !named.contains(&p.name.as_str())
+        } else if positional {
+            splat || params.len() + optional > given
+        } else {
+            true
+        };
+        if runs {
+            out.push(default);
+        }
+    }
+    out
+}
+
 // Not by name alone: a class-body `configure` runs `def self.configure`, never an instance method of that name.
 fn walk_load_time_paths_on(expr: &Expr, owner: &LibraryClass, side: MethodReceiver, visited: &mut BTreeSet<String>, paths: &mut BTreeSet<Vec<String>>) {
     if let Some(lambda) = invoked_lambda(expr) {
-        if let ExprNode::Lambda { extra_params, body, .. } = &*lambda.node {
-            walk_param_defaults(extra_params, owner, side, visited, paths);
+        if let ExprNode::Lambda { body, .. } = &*lambda.node {
+            for default in invoked_lambda_active_defaults(expr, lambda) {
+                walk_load_time_paths_on(default, owner, side, visited, paths);
+            }
             walk_load_time_paths_on(body, owner, side, visited, paths);
         } else {
             walk_load_time_paths_on(lambda, owner, side, visited, paths);
@@ -1112,8 +1183,13 @@ fn walk_load_time_paths_on(expr: &Expr, owner: &LibraryClass, side: MethodReceiv
                 Some(ExprNode::Const { path }) if path.iter().filter(|p| !p.as_str().is_empty()).map(|p| p.as_str()).eq(["Proc"])));
         if !stores_block {
             if let Some(block) = block {
-                let body = match &*block.node { ExprNode::Lambda { body, .. } => body, _ => block };
-                walk_load_time_paths_on(body, owner, side, visited, paths);
+                match &*block.node {
+                    ExprNode::Lambda { extra_params, body, .. } => {
+                        walk_param_defaults(extra_params, owner, side, visited, paths);
+                        walk_load_time_paths_on(body, owner, side, visited, paths);
+                    }
+                    _ => walk_load_time_paths_on(block, owner, side, visited, paths),
+                }
             }
         }
         return;
@@ -12641,7 +12717,7 @@ fn emit_library_class_decl_inner(
                     nested.borrow_mut().write_include(s, depth, lc, include);
                 }
                 for (_, fc_val) in &factory.constants {
-                    nested.borrow_mut().write_expr(s, depth, lc, fc_val);
+                    nested.borrow_mut().write_expr(s, depth, factory, fc_val);
                 }
                 writeln!(s, "{body_pad}{} = {rendered} do", cname.as_str()).unwrap();
                 // Each `include A, B` and `const_set(:NAME, val)` interleaved among the methods in source
@@ -14948,40 +15024,8 @@ fn walk_load_time_callee_paths(
         walk_load_time_callee_paths(body, current, classes, visited, out, depth);
         // ...and the defaults the call leaves to run: an optional positional past what it passes (a closure fills
         // its required ones first), a keyword it does not name
-        if let (ExprNode::Lambda { params, extra_params, rest_param, .. }, ExprNode::Send { args, .. }) = (&*closure.node, &*e.node) {
-            let given = args.iter().filter(|a| !matches!(&*a.node, ExprNode::Hash { .. } | ExprNode::KeywordSplat { .. })).count();
-            // (a splat or a `...` passes a count not known here, and a rest parameter's trailing required ones take
-            // arguments ahead of an optional: every default may run)
-            // (nor does one argument to a proc, which unpacks an Array over several parameters)
-            let proc_one = given == 1
-                && params.len() + extra_params.iter().filter(|p| !p.keyword).count() > 1
-                && matches!(&*e.node, ExprNode::Send { recv: Some(r), .. } if matches!(&*r.node, ExprNode::Send { method, .. } if method.as_str() == "proc"));
-            let splat = rest_param.is_some()
-                || proc_one
-                || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs));
-            let named: Vec<&str> = match args.last().map(|a| &*a.node) {
-                Some(ExprNode::Hash { entries, kwargs: true }) if !entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::KeywordSplat { .. })) => entries
-                    .iter()
-                    .filter_map(|(k, _)| match &*k.node {
-                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let mut optional = 0;
-            for p in extra_params {
-                let Some(default) = p.default.as_ref() else { continue };
-                let runs = if p.keyword {
-                    !named.contains(&p.name.as_str())
-                } else {
-                    optional += 1;
-                    splat || params.len() + optional > given
-                };
-                if runs {
-                    walk_load_time_callee_paths(default, current, classes, visited, out, depth);
-                }
-            }
+        for default in invoked_lambda_active_defaults(e, closure) {
+            walk_load_time_callee_paths(default, current, classes, visited, out, depth);
         }
     }
     // Not into a closure otherwise: stored, it runs later.
@@ -15008,11 +15052,9 @@ fn load_time_callee_receivers<'c>(e: &Expr, classes: &'c [LibraryClass]) -> Vec<
     let mut out = Vec::new();
     fn walk<'c>(e: &Expr, classes: &'c [LibraryClass], out: &mut Vec<&'c LibraryClass>) {
         if let Some(closure) = invoked_lambda(e) {
-            if let ExprNode::Lambda { extra_params, body, .. } = &*closure.node {
-                for p in extra_params {
-                    if let Some(default) = &p.default {
-                        walk(default, classes, out);
-                    }
+            if let ExprNode::Lambda { body, .. } = &*closure.node {
+                for default in invoked_lambda_active_defaults(e, closure) {
+                    walk(default, classes, out);
                 }
                 walk(body, classes, out);
             } else {
@@ -15042,11 +15084,17 @@ fn load_time_callee_receivers<'c>(e: &Expr, classes: &'c [LibraryClass]) -> Vec<
                             if path.iter().filter(|p| !p.as_str().is_empty()).map(|p| p.as_str()).eq(["Proc"])
                     ));
             if !stores_block && let Some(block) = block {
-                let body = match &*block.node {
-                    ExprNode::Lambda { body, .. } => body,
-                    _ => block,
-                };
-                walk(body, classes, out);
+                match &*block.node {
+                    ExprNode::Lambda { extra_params, body, .. } => {
+                        for p in extra_params {
+                            if let Some(default) = &p.default {
+                                walk(default, classes, out);
+                            }
+                        }
+                        walk(body, classes, out);
+                    }
+                    _ => walk(block, classes, out),
+                }
             }
             return;
         }

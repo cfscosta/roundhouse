@@ -447,3 +447,79 @@ end
         "immediately invoked proc must stay in deferred_owner header:\n{deferred_owner}"
     );
 }
+
+#[test]
+fn data_const_set_closure_defaults_executed_blocks_and_factory_nested_helpers() {
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+        (
+            "app/models/a_owner.rb",
+            r#"class AOwner
+  Record = Data.define(:value) do
+    const_set(:SUPPLIED_ARG, (->(x = ZSupplied.new) { 7 }).call(0))
+    const_set(:OMITTED_ARG, (->(x = ZOmitted.new) { x }).call)
+    const_set(:BLOCK_DEFAULT, [1].map { |x, helper = ZBlockHelper.new| helper })
+    const_set(:STORED_DEFAULT, ->(x = ZStored.new) { x })
+
+    def self.seed
+      Helper.value
+    end
+
+    const_set(:FROM_SEED, seed)
+
+    def value_copy
+      value
+    end
+  end
+
+  module Helper
+    def self.value
+      99
+    end
+  end
+end
+"#,
+        ),
+        ("app/models/z_supplied.rb", "class ZSupplied\n  RECORD = AOwner::Record\nend\n"),
+        ("app/models/z_omitted.rb", "class ZOmitted\nend\n"),
+        ("app/models/z_block_helper.rb", "class ZBlockHelper\nend\n"),
+        ("app/models/z_stored.rb", "class ZStored\n  RECORD = AOwner::Record\nend\n"),
+        ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 2026_01_01_000000) do\nend\n"),
+    ]
+    .iter()
+    .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
+    let files = roundhouse::emit::ruby::emit_library(&app);
+    let a_owner = files
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("app/models/aowner.rb"))
+        .map(|f| f.content.as_str())
+        .expect("missing emitted aowner.rb");
+    let a_header = a_owner.split("class AOwner").next().unwrap_or("");
+    assert!(
+        !a_header.contains("require_relative \"zsupplied\""),
+        "default filled by call arg must not emit premature header require:\n{a_owner}"
+    );
+    assert!(
+        !a_header.contains("require_relative \"zstored\""),
+        "stored closure default must not emit premature header require:\n{a_owner}"
+    );
+    assert!(
+        a_header.contains("require_relative \"zomitted\""),
+        "omitted closure arg default must emit header require:\n{a_owner}"
+    );
+    assert!(
+        a_header.contains("require_relative \"zblock_helper\""),
+        "executed block parameter default must emit header require:\n{a_owner}"
+    );
+    let helper_pos = a_owner.find("module Helper").expect("nested Helper missing");
+    let record_pos = a_owner.find("Record = Data.define").expect("Record factory missing");
+    assert!(
+        helper_pos < record_pos,
+        "factory singleton method seed referencing Helper must emit module Helper before Record:\n{a_owner}"
+    );
+}
