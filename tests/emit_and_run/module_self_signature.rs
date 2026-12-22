@@ -23,7 +23,7 @@ fn a_parameter_a_module_hands_its_self_is_declared_untyped() {
     assert!(sidecar.contains("def self.label: (untyped klass)"), "{sidecar}");
     assert!(sidecar.contains("def self.plain: (singleton(Gadget) klass)"), "{sidecar}");
     let last = sidecar.lines().find(|l| l.contains("self.last")).expect("last");
-    assert!(!last.contains("singleton(Gadget)"), "{last}");
+    assert!(last.contains("untyped klass)"), "{last}");
     let other = ["app/models/other/registry.rbs", "sig/app/models/other/registry.rbs"].map(|p| emitted.join(p)).into_iter().find(|p| p.exists()).expect("other/registry.rbs");
     let other = std::fs::read_to_string(other).unwrap();
     assert!(other.contains("def self.label: (singleton(Gadget) klass)"), "{other}");
@@ -36,4 +36,16 @@ fn a_modules_self_passed_to_a_class_method_runs_on_spinel() {
     let run = app().run_spinel(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("module self passed"), "{}", run.stdout);
+}
+
+/// A parameter after a `*rest` takes the call's last argument, not the one at its own index.
+#[test]
+fn a_parameter_after_a_rest_is_typed_from_the_end_of_the_call() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .write("app/models/joiner.rb", "class Joiner\n  def self.join(*words, times)\n    words.join(\"-\") * times\n  end\n\n  def self.run\n    [join(2), join(\"a\", 1), join(\"a\", \"b\", \"c\", 2)]\n  end\nend\n")
+        .emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let path = ["app/models/joiner.rbs", "sig/app/models/joiner.rbs"].map(|p| emitted.join(p)).into_iter().find(|p| p.exists()).expect("joiner.rbs");
+    let sidecar = std::fs::read_to_string(path).unwrap();
+    assert!(sidecar.contains("Integer times)"), "{sidecar}");
 }

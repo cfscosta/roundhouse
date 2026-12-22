@@ -155,10 +155,13 @@ pub(super) fn with_module_self_params_untyped<'a>(
     std::borrow::Cow::Owned(out)
 }
 
+/// Nothing but a class at run time. Not a union with an instance (`singleton(A) | B`), which holds the module's self too.
 fn is_class_object(ty: &Ty) -> bool {
     match ty {
         Ty::Class { id, args } => id.0.as_str() == "Class" && args.len() == 1,
-        Ty::Union { variants } => variants.iter().any(is_class_object),
+        Ty::Union { variants } => {
+            variants.iter().any(is_class_object) && variants.iter().all(|v| matches!(v, Ty::Nil) || is_class_object(v))
+        }
         _ => false,
     }
 }
