@@ -930,6 +930,8 @@ mod constant_arithmetic_bounds;
 mod validates_symbol_or_conditions;
 #[path = "emit_and_run/private_helper_escape.rs"]
 mod private_helper_escape;
+#[path = "emit_and_run/data_block_constants.rs"]
+mod data_block_constants;
 #[path = "emit_and_run/has_many_delete_all.rs"]
 mod has_many_delete_all;
 #[path = "emit_and_run/has_many_build_through_local.rs"]
