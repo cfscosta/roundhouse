@@ -15,7 +15,8 @@
 //! with the owner's key after the owner saves (`save_has_one_association`).
 //!
 //! On the ruby family, each direct has_one that app code assigns, by
-//! name, gets this model source after its declaration:
+//! name or as an attribute (`Owner.new(profile: record)`), gets this
+//! model source after its declaration:
 //!
 //! ```ruby
 //! def profile=(record)            # Rails' replace
@@ -35,7 +36,7 @@ use std::collections::BTreeSet;
 
 use crate::app::App;
 use crate::dialect::{Association, Dependent, ModelBodyItem};
-use crate::expr::{Expr, ExprNode, LValue};
+use crate::expr::{Expr, ExprNode, LValue, Literal};
 
 /// The names app code (seeds included) assigns through a writer
 /// (`x.profile = v`).
@@ -76,8 +77,53 @@ pub(super) fn assigned_names(app: &App) -> BTreeSet<String> {
     out
 }
 
+/// The has_one names app code gives a value under in a Hash (`Kit.new(box: box)`, `attrs = { box: box }`), which Rails'
+/// mass assignment hands to the writer. Not a Symbol, Array or Hash literal's: that is `includes(box: :lid)`.
+fn attribute_names(app: &App) -> BTreeSet<String> {
+    fn walk(e: &Expr, names: &BTreeSet<&str>, out: &mut BTreeSet<String>) {
+        if let ExprNode::Hash { entries, .. } = &*e.node {
+            for (key, value) in entries {
+                if let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node
+                    && names.contains(key.as_str())
+                    && !matches!(&*value.node, ExprNode::Lit { .. } | ExprNode::Array { .. } | ExprNode::Hash { .. })
+                {
+                    out.insert(key.as_str().to_string());
+                }
+            }
+        }
+        e.node.for_each_child(&mut |c| walk(c, names, out));
+    }
+    let names: BTreeSet<&str> = app
+        .models
+        .iter()
+        .flat_map(|m| m.associations())
+        .filter_map(|a| match a {
+            Association::HasOne { name, through: None, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut out = BTreeSet::new();
+    if names.is_empty() {
+        return out;
+    }
+    let methods = app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| &lc.methods));
+    methods.for_each(|m| walk(&m.body, &names, &mut out));
+    for controller in &app.controllers {
+        controller.actions().for_each(|a| walk(&a.body, &names, &mut out));
+        controller.class_methods().for_each(|m| walk(&m.body, &names, &mut out));
+    }
+    app.views.iter().for_each(|v| walk(&v.body, &names, &mut out));
+    app.seeds.iter().for_each(|s| walk(s, &names, &mut out));
+    for module in &app.test_modules {
+        let bodies = module.setup.iter().chain(module.tests.iter().map(|t| &t.body)).chain(module.helpers.iter().map(|m| &m.body));
+        bodies.for_each(|b| walk(b, &names, &mut out));
+    }
+    out
+}
+
 pub(crate) fn expand(app: &mut App) {
-    let assigned = assigned_names(app);
+    let mut assigned = assigned_names(app);
+    assigned.extend(attribute_names(app));
     let snapshot = app.models.clone();
     for model in &mut app.models {
         let mut inserts: Vec<(usize, Vec<ModelBodyItem>)> = Vec::new();
