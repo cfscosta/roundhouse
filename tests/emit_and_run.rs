@@ -21707,6 +21707,8 @@ mod class_macros;
 mod class_macro_locals;
 #[path = "emit_and_run/accessor_override.rs"]
 mod accessor_override;
+#[path = "emit_and_run/counter_cache_updates.rs"]
+mod counter_cache_updates;
 #[path = "emit_and_run/reset_counters.rs"]
 mod reset_counters;
 #[path = "emit_and_run/console_only_definitions.rs"]

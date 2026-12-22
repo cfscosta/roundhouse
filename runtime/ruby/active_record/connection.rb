@@ -1561,7 +1561,8 @@ module ActiveRecord
     def self.update_counters(id, counters)
       parts = []
       counters.each do |col, delta|
-        parts.push("#{col} = COALESCE(#{col}, 0) + #{delta.to_i}")
+        name = ActiveRecord.adapter.quote_column_name(col.to_s)
+        parts.push("#{name} = COALESCE(#{name}, 0) + #{delta.to_i}")
       end
       key = ActiveRecord.adapter.quote_column_name(primary_key.to_s)
       sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{key} = #{ActiveRecord.adapter.escape_value(_cast_primary_key(id))}"
