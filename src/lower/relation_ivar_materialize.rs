@@ -147,10 +147,11 @@ fn queried_as_argument(expr: &Expr, name: &Symbol, params: &RelationParams) -> b
 /// `@name = @name.to_a`, for a variable that holds a relation or records already loaded.
 fn load_ivar(name: &Symbol, of: ClassId, nilable: bool, span: crate::span::Span) -> Expr {
     let send = |method: &str| {
-        let recv = Expr::new(span, ExprNode::Ivar { name: name.clone() });
+        let mut recv = Expr::new(span, ExprNode::Ivar { name: name.clone() });
+        recv.ty = Some(Ty::Relation { of: of.clone() });
         Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args: vec![], block: None, parenthesized: false })
     };
-    let array = Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: of, args: vec![].into() }) };
+    let array = Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: of.clone(), args: vec![].into() }) };
     let mut value = send("to_a");
     value.ty = Some(array.clone());
     let mut load = Expr::new(span, ExprNode::Assign { target: LValue::Ivar { name: name.clone() }, value });
