@@ -7475,7 +7475,15 @@ impl Analyzer {
             for key in keys {
                 // Not the placed row: keyword placement pads the slots a call leaves to their defaults with the same `Var`.
                 let positional = arg_tys.len().saturating_sub(usize::from(kw_tys.group));
-                let shape = params_by_method.get(&key).or_else(|| {
+                // Not by name onto a parameter that is no keyword: `label(name: 1)` hands `def label(name)` the whole Hash.
+                let hash_bound = |shape: &&ParamShape| {
+                    !shape.keywords_by_kind
+                        && !kw_tys.keys.is_empty()
+                        && params_by_method.keyword_named.get(&key).and_then(|named| named.as_ref())
+                            .is_some_and(|named| !kw_tys.keys.iter().any(|(k, _)| named.contains(k)))
+                };
+                let direct = params_by_method.get(&key);
+                let shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| {
                     // Not an includer whose own `def`s disagree: Ruby runs those, never the module's.
                     if params_by_method.poisoned.contains(&key) {
                         return None;
@@ -7498,7 +7506,7 @@ impl Analyzer {
                             kw_tys.keys.iter().all(|(k, _)| keyword_named.contains(k))
                         };
                     by_keyword.then_some(shape)
-                });
+                }) };
                 for (i, t) in arg_tys.iter().take(positional).enumerate() {
                     // Not skipped without a shape: a concern's method keys to the includer, which has none, and its row folds into the module's.
                     let plain = shape.is_none_or(|s| s.slots.get(i).is_some_and(|(_, kind)| matches!(kind, ParamKind::Required | ParamKind::Optional)));
@@ -7555,12 +7563,24 @@ impl Analyzer {
     fn module_hosts<'a>(&'a self, defined: &'a BTreeSet<ParamKey>) -> ModuleHosts<'a> {
         // Ruby's `include`: each module goes in right after the class, with its own ancestors behind it, and one that is
         // there already keeps its place, the rest going in behind it.
-        fn modules<'a>(classes: &'a HashMap<ClassId, ClassInfo>, of: &ClassId, inherited: &[&'a ClassId], depth: usize) -> Vec<&'a ClassId> {
+        fn modules<'a>(
+            classes: &'a HashMap<ClassId, ClassInfo>,
+            of: &'a ClassId,
+            inherited: &[&'a ClassId],
+            depth: usize,
+            expanded: &mut HashMap<&'a ClassId, Vec<&'a ClassId>>,
+        ) -> Vec<&'a ClassId> {
             let mut out: Vec<&'a ClassId> = Vec::new();
             let Some(info) = classes.get(of).filter(|_| depth < 32) else { return out };
             for module in &info.includes {
+                if !expanded.contains_key(module) {
+                    // Entered before its own modules: two that include each other end here.
+                    expanded.insert(module, Vec::new());
+                    let own = modules(classes, module, &[], depth + 1, expanded);
+                    expanded.insert(module, own);
+                }
                 let mut at = 0;
-                for m in std::iter::once(module).chain(modules(classes, module, &[], depth + 1)) {
+                for m in std::iter::once(module).chain(expanded[module].iter().copied()) {
                     if inherited.contains(&m) {
                         continue;
                     }
@@ -7575,6 +7595,7 @@ impl Analyzer {
             }
             out
         }
+        let mut expanded = HashMap::default();
         let mut hosts = ModuleHosts { lookups: Vec::new(), by_module: HashMap::default(), names: defined.iter().map(|key| &key.1).collect() };
         for (id, _) in self.classes.iter().filter(|(_, c)| !c.is_module) {
             let mut chain = vec![id];
@@ -7587,7 +7608,7 @@ impl Analyzer {
             // From the top down: Ruby adds no module a superclass has already.
             let mut lookup: Vec<&ClassId> = Vec::new();
             for class in chain.into_iter().rev() {
-                let added = modules(&self.classes, class, &lookup, 0);
+                let added = modules(&self.classes, class, &lookup, 0, &mut expanded);
                 lookup = std::iter::once(class).chain(added).chain(lookup).collect();
             }
             if lookup.len() > 1 {
