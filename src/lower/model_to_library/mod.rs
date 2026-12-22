@@ -2891,6 +2891,7 @@ pub(crate) fn push_scope_methods(
             models_set,
             assocs,
             unique_keys,
+            None,
         );
 
         // Rails relations are immutable, so every implicit-self root in

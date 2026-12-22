@@ -66,10 +66,10 @@ fn definitely_present(ty: &Ty) -> bool {
 /// Hash methods that yield one `[key, value]` pair (CRuby 4.0.5). The
 /// others `block_params_for` types for a Hash (`select`, `filter`,
 /// `reject`) yield two values, so a lone parameter gets the key.
-const HASH_PAIR_METHODS: [&str; 19] = [
+const HASH_PAIR_METHODS: [&str; 21] = [
     "each", "each_pair", "map", "collect", "flat_map", "collect_concat", "any?", "all?",
     "none?", "count", "find", "detect", "sort_by", "min_by", "max_by", "group_by",
-    "partition", "sum", "filter_map",
+    "partition", "sum", "filter_map", "minmax_by", "find_all",
 ];
 
 impl<'a> BodyTyper<'a> {
@@ -720,10 +720,11 @@ impl<'a> BodyTyper<'a> {
         class_object_receiver: bool,
         block: &Expr,
     ) -> Ctx {
-        if crate::lower::range_enumerable::THROUGH_ARRAY.contains(&method.as_str())
-            && crate::lower::range_enumerable::integer_range(recv_ty)
+        if (crate::lower::range_enumerable::THROUGH_ARRAY.contains(&method.as_str())
+            || crate::lower::range_enumerable::ANSWERS_RANGE.contains(&method.as_str()))
+            && let Some(elem) = crate::lower::range_enumerable::iterated_elem(recv_ty)
         {
-            let array = Ty::Array { elem: std::sync::Arc::new(Ty::Int) };
+            let array = Ty::Array { elem: std::sync::Arc::new(elem) };
             return self.block_ctx_for(outer, None, Some(&array), method, args, class_object_receiver, block);
         }
         if let Some(value) = recv_ty.and_then(crate::analyze::indifferent::value_of) {
@@ -1168,13 +1169,15 @@ impl<'a> BodyTyper<'a> {
             Ty::Str if method.as_str() == "bytes" => Some(vec![Ty::Int]),
             Ty::Array { elem } => match method.as_str() {
                 "each" | "map" | "collect" | "flat_map" | "collect_concat"
-                | "select" | "filter" | "reject"
-                | "find" | "detect" | "sort_by" | "group_by" | "min_by" | "max_by"
+                | "select" | "filter" | "find_all" | "reject" | "reverse_each"
+                | "find" | "detect" | "sort_by" | "group_by" | "min_by" | "max_by" | "minmax_by"
                 | "partition" | "sum" | "filter_map" | "map!" | "collect!"
                 | "index" | "find_index"
                 | "any?" | "all?" | "none?" | "one?"
                 | "to_h" => Some(vec![(**elem).clone()]),
                 "each_with_index" | "with_index" => Some(vec![(**elem).clone(), Ty::Int]),
+                // Not one element as `minmax_by`: its block compares two.
+                "minmax" => Some(vec![(**elem).clone(), (**elem).clone()]),
                 "each_slice" | "each_cons" => Some(vec![recv_ty.clone()]),
                 "with_object" => Some(vec![(**elem).clone(), Ty::Untyped]),
                 "sort_by!" | "select!" | "reject!" | "keep_if" | "delete_if" => Some(vec![(**elem).clone()]),
@@ -1206,7 +1209,7 @@ impl<'a> BodyTyper<'a> {
                 | "flat_map" | "collect_concat"
                 | "select" | "filter" | "reject"
                 | "any?" | "all?" | "none?"
-                | "count" | "find" | "detect" | "sort_by" | "min_by" | "max_by"
+                | "count" | "find" | "detect" | "sort_by" | "min_by" | "max_by" | "minmax_by" | "find_all"
                 | "group_by" | "partition" | "sum" | "filter_map" | "to_h" => {
                     Some(vec![(**key).clone(), (**value).clone()])
                 }
@@ -2496,11 +2499,17 @@ impl<'a> BodyTyper<'a> {
                     if let Some(ty) = range_method(method, args.first()) {
                         return ty;
                     }
+                    // Not without a block: the enumerator it answers has no type here.
+                    if method.as_str() == "each_with_index" && block_ret.is_some()
+                        && crate::lower::range_enumerable::iterated_elem(recv_ty).is_some()
+                    {
+                        return recv_ty.cloned().unwrap_or_else(unknown);
+                    }
                     // Not answered off the Range: `lower::range_enumerable` reads these through `to_a`.
                     if crate::lower::range_enumerable::THROUGH_ARRAY.contains(&method.as_str())
-                        && crate::lower::range_enumerable::integer_range(recv_ty)
+                        && let Some(elem) = crate::lower::range_enumerable::iterated_elem(recv_ty)
                     {
-                        let array = Ty::Array { elem: std::sync::Arc::new(Ty::Int) };
+                        let array = Ty::Array { elem: std::sync::Arc::new(elem) };
                         return self.dispatch(Some(&array), method, block_ret, call_args);
                     }
                 }
@@ -4090,6 +4099,10 @@ fn locator_only_class(args: &[crate::expr::Expr]) -> Option<ClassId> {
 }
 
 fn date_constructor(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
+    // Not held to numeric arguments as `new` is: a nil part answers false.
+    if matches!(method.as_str(), "valid_date?" | "valid_civil?") && args.len() == 3 {
+        return Some(Ty::Bool);
+    }
     // Every core Date argument is optional. Reject known wrong types
     // and excess arguments rather than declaring a crashing call clean.
     let numeric = Ty::Union { variants: vec![Ty::Int, Ty::Float].into() };
@@ -4205,7 +4218,7 @@ fn date_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
             id: ClassId(Symbol::from("Range")),
             args: vec![date()].into(),
         },
-        "year" | "month" | "mon" | "day" | "mday" | "wday" | "yday" if zero => Ty::Int,
+        "year" | "month" | "mon" | "day" | "mday" | "wday" | "yday" | "cweek" | "cwyear" | "cwday" if zero => Ty::Int,
         "<=>" if args.len() == 1 => Ty::Int,
         "iso8601" | "xmlschema" | "to_s" | "strftime" | "inspect" => Ty::Str,
         // `change` / `advance` / `between?` / `after?` / `before?` stay
@@ -4297,6 +4310,10 @@ pub(crate) fn indexed_pluck(method: &Symbol, elem: &Ty, args: &[crate::expr::Exp
     let value = match elem {
         Ty::Hash { value, .. } if **value == Ty::Untyped => Ty::Untyped,
         Ty::Hash { value, .. } => super::union_of((**value).clone(), Ty::Nil),
+        // A row of an Array of Arrays (`pairs.pluck(0)`): an Integer index, nil past its end.
+        Ty::Array { elem } if matches!(key.ty, Some(Ty::Int)) || matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Int { .. } }) => {
+            if **elem == Ty::Untyped { Ty::Untyped } else { super::union_of((**elem).clone(), Ty::Nil) }
+        }
         Ty::Untyped | Ty::Var { .. } => Ty::Untyped,
         Ty::Union { variants } => variants
             .iter()
@@ -4490,7 +4507,7 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         "grep" | "grep_v" => Ty::Array { elem: std::sync::Arc::new(block_ret.cloned().unwrap_or_else(|| elem.clone())) },
         // ActiveSupport's `extract_options!` (`lower::enumerable_ext`): the trailing Hash it removes, or a new one.
         "extract_options!" => Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) },
-        "each" | "reverse_each" | "select" | "filter" | "reject"
+        "each" | "reverse_each" | "select" | "filter" | "find_all" | "reject" | "shuffle"
         | "sort" | "sort_by" | "reverse" | "compact" | "uniq"
         // `drop`/`take` (and their block forms) return a same-element
         // sub-array — the tail of a splat destructuring (`a, *rest =`
@@ -4590,6 +4607,15 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
             key: std::sync::Arc::new(Ty::Untyped),
             value: std::sync::Arc::new(elem.clone()),
         },
+        // Not answered for an element that is no Array: Ruby raises TypeError on it.
+        "transpose" => match transposed_elem(elem) {
+            Some(cell) => {
+                let row = Ty::Array { elem: std::sync::Arc::new(cell) };
+                Ty::Array { elem: std::sync::Arc::new(row) }
+            }
+            None => unknown(),
+        },
+        "minmax" | "minmax_by" => Ty::Array { elem: std::sync::Arc::new(union_of(elem.clone(), Ty::Nil)) },
         "tally" => Ty::Hash { key: std::sync::Arc::new(elem.clone()), value: std::sync::Arc::new(Ty::Int) },
         // Fold/accumulate — result type depends on the block/seed (untracked).
         // `with_object` is the enumerator's `each_with_object` (`each_cons(2).with_object([])`).
@@ -4627,6 +4653,17 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         // mirroring the Hash `[]=` handling.
         "[]=" | "store" => Ty::Nil,
         _ => unknown(),
+    }
+}
+
+/// The element of the rows `transpose` answers, from the element of the rows it reads.
+fn transposed_elem(row: &Ty) -> Option<Ty> {
+    match row {
+        Ty::Array { elem } => Some((**elem).clone()),
+        Ty::Tuple { elems } => elems.iter().cloned().reduce(union_of),
+        Ty::Union { variants } => variants.iter().map(transposed_elem).collect::<Option<Vec<_>>>()?.into_iter().reduce(union_of),
+        Ty::Untyped | Ty::Var { .. } => Some(Ty::Untyped),
+        _ => None,
     }
 }
 
@@ -4935,6 +4972,20 @@ pub(super) fn hash_method(
                 Ty::Tuple { elems: vec![key.clone(), value.clone()].into() },
                 Ty::Nil,
             ].into(),
+        },
+        // Not without a block, as the two below: the Enumerator it answers has no type here.
+        "find_all" if block_ret.is_some() => Ty::Array {
+            elem: std::sync::Arc::new(Ty::Tuple { elems: vec![key.clone(), value.clone()].into() }),
+        },
+        "minmax_by" if block_ret.is_some() => {
+            let pair = Ty::Tuple { elems: vec![key.clone(), value.clone()].into() };
+            Ty::Array { elem: std::sync::Arc::new(union_of(pair, Ty::Nil)) }
+        }
+        "group_by" if block_ret.is_some() => Ty::Hash {
+            key: std::sync::Arc::new(Ty::Untyped),
+            value: std::sync::Arc::new(Ty::Array {
+                elem: std::sync::Arc::new(Ty::Tuple { elems: vec![key.clone(), value.clone()].into() }),
+            }),
         },
         // `invert` swaps keys and values.
         "invert" => Ty::Hash {
@@ -5341,6 +5392,7 @@ pub(super) fn float_method(method: &Symbol, args: &[crate::expr::Expr]) -> Ty {
         // Unary minus/plus: `-x` desugars to `x.-@`. Float stays Float.
         "-@" | "+@" => Ty::Float,
         "zero?" | "positive?" | "negative?" | "nan?" | "finite?" | "infinite?" => Ty::Bool,
+        "nonzero?" => union_of(Ty::Float, Ty::Nil),
         // Float arithmetic stays Float (Float op Int is also Float).
         "+" | "-" | "*" | "/" | "%" | "**" => Ty::Float,
         "==" | "!=" | "<" | ">" | "<=" | ">=" | "eql?" | "equal?" => Ty::Bool,
@@ -5766,7 +5818,7 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         | "all?" | "none?" | "nil?" | "is_a?" | "kind_of?" | "instance_of?" | "respond_to?" | "=="
         | "!=" | "===" | "equal?" | "eql?" => Ty::Bool,
         // Rails' `to_h` answers a Hash with indifferent access whatever the Parameters held.
-        "to_h" | "to_unsafe_h" if block_ret.is_none() => crate::analyze::indifferent::of(pv()),
+        "to_h" | "to_unsafe_h" | "to_unsafe_hash" if block_ret.is_none() => crate::analyze::indifferent::of(pv()),
         "each" | "each_pair" | "each_value" | "each_key" | "each_with_index" | "reverse_each"
         | "select" | "filter" | "reject" | "compact" | "uniq" | "sort" | "sort_by" | "reverse"
         | "merge" | "except" | "slice" | "permit" | "permit!" | "require"

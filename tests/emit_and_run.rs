@@ -527,6 +527,8 @@ mod eager_load_filter_contract;
 mod data_paths;
 #[path = "emit_and_run/bare_permit.rs"]
 mod bare_permit;
+#[path = "emit_and_run/expect_a_value.rs"]
+mod expect_a_value;
 #[path = "emit_and_run/erb_template.rs"]
 mod erb_template;
 #[path = "support/representable_decorator.rs"]
@@ -21857,6 +21859,9 @@ mod zone_strptime;
 #[path = "emit_and_run/numeric_rationalize.rs"]
 mod numeric_rationalize;
 
+#[path = "emit_and_run/array_rows_pluck.rs"]
+mod array_rows_pluck;
+
 #[path = "emit_and_run/date_error.rs"]
 mod date_error;
 
@@ -21995,6 +22000,8 @@ mod engine_boot_branches;
 mod resource_dynamic_path;
 #[path = "support/enumerable_mixin.rs"]
 mod enumerable_mixin_contract;
+#[path = "emit_and_run/core_collection_methods.rs"]
+mod core_collection_methods;
 #[path = "emit_and_run/enumerable_mixin.rs"]
 mod enumerable_mixin;
 #[path = "support/enum_where_runtime_cast.rs"]
@@ -23175,6 +23182,8 @@ mod has_many_writer;
 mod association_scopes;
 #[path = "emit_and_run/association_relation_calls.rs"]
 mod association_relation_calls;
+#[path = "emit_and_run/has_many_cardinality.rs"]
+mod has_many_cardinality;
 #[path = "emit_and_run/concern_association_includers.rs"]
 mod concern_association_includers;
 #[path = "emit_and_run/concern_super_includers.rs"]
