@@ -112,6 +112,8 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     ("File", "SYNC", || Ty::Int),
     ("File", "DSYNC", || Ty::Int),
     ("File", "BINARY", || Ty::Int),
+    // `Dir.glob("**/*", File::FNM_DOTMATCH)`; CRuby and spinel answer the same value.
+    ("File", "FNM_DOTMATCH", || Ty::Int),
     ("Encoding", "UTF_8", encoding_ty),
     ("Encoding", "BINARY", encoding_ty),
     ("Encoding", "ASCII_8BIT", encoding_ty),
@@ -142,6 +144,7 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     ("Zlib", "BEST_COMPRESSION", || Ty::Int),
     ("Zlib", "MAX_WBITS", || Ty::Int),
     ("Zlib", "FINISH", || Ty::Int),
+    ("Nokogiri", "VERSION", || Ty::Str),
     // `URI::RFC2396_PARSER.escape(url)` — lobsters' webmention job. The
     // uri library's on the ruby family, spinel's `packages/uri` on spinel;
     // DEFAULT_PARSER is RFC 3986's, as on Ruby 3.4.
@@ -169,7 +172,7 @@ fn uri_rfc3986_parser() -> Ty {
 }
 
 /// Owners of value Consts that Ruby defines as modules, not classes.
-const CORE_VALUE_MODULES: &[&str] = &["URI", "Math", "Zlib", "RbConfig"];
+const CORE_VALUE_MODULES: &[&str] = &["URI", "Math", "Zlib", "RbConfig", "Nokogiri"];
 
 /// Ruby's top-level value Consts: `STDERR.puts "…"` (discourse's
 /// warnings) reads the process's own stream, which `$stderr` is only
@@ -178,7 +181,7 @@ const CORE_TOP_CONSTS: &[&str] = &["STDIN", "STDOUT", "STDERR"];
 
 /// `if RUBY_VERSION >= "2.7.1"` (aasm, hashie): the running Ruby's own
 /// version, which a compile-time answer would freeze to the wrong one.
-const CORE_TOP_STR_CONSTS: &[&str] = &["RUBY_VERSION", "RUBY_PLATFORM", "RUBY_ENGINE"];
+const CORE_TOP_STR_CONSTS: &[&str] = &["RUBY_VERSION", "RUBY_PLATFORM", "RUBY_ENGINE", "RUBY_DESCRIPTION"];
 
 fn io_ty() -> Ty {
     Ty::Class { id: ClassId(Symbol::from("IO")), args: vec![].into() }
@@ -313,6 +316,34 @@ end\n";
 /// Whether `core_rbs()` declares `name` as a value constant (`Float::INFINITY`).
 pub(crate) fn is_core_value_constant(name: &str) -> bool {
     core_value_type(name).is_some()
+}
+
+/// Whether `name` is a built-in Ruby core class or module declared in `core_rbs()`.
+pub(crate) fn is_core_runtime_namespace(name: &str) -> bool {
+    matches!(
+        name,
+        "BasicObject"
+            | "Object"
+            | "Module"
+            | "Class"
+            | "Kernel"
+            | "Numeric"
+            | "Integer"
+            | "String"
+            | "Array"
+            | "Hash"
+            | "Symbol"
+            | "Data"
+            | "TrueClass"
+            | "FalseClass"
+            | "NilClass"
+            | "Regexp"
+            | "Exception"
+            | "StandardError"
+            | "LocalJumpError"
+            | "Enumerator"
+    ) || CORE_VALUE_CLASSES.iter().any(|(c, _)| *c == name)
+        || CORE_VALUE_MODULES.iter().any(|m| *m == name)
 }
 
 /// The type of a value constant `core_rbs()` declares (`Math::PI`), for a reference no source document answers.
@@ -1406,7 +1437,14 @@ fn multi_write_values(text: &str) -> HashMap<u32, u32> {
             {
                 for (target, value) in node.lefts().iter().zip(array.elements().iter()) {
                     if target.as_constant_target_node().is_some() || target.as_constant_path_target_node().is_some() {
-                        self.0.insert(value.location().start_offset() as u32, target.location().end_offset() as u32);
+                        let target = target.location().end_offset() as u32;
+                        self.0.insert(value.location().start_offset() as u32, target);
+                        // `A, B = (3..5), 6`: the value read out of its parentheses starts inside them.
+                        let mut value = value;
+                        while let Some(inner) = crate::ingest::model::single_parenthesized(&value) {
+                            self.0.insert(inner.location().start_offset() as u32, target);
+                            value = inner;
+                        }
                     }
                 }
             }

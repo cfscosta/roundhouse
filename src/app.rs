@@ -88,6 +88,19 @@ pub struct EachValidatorCall {
     pub kept: Vec<String>,
 }
 
+/// Original unspecialized body of a class-method `Class.new(self)` factory or
+/// specialized base instance method, saved during `ingest::class_new_factory`
+/// and restored on dynamic targets (Ruby/JRuby) during post-analyze lowering.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClassMethodFactoryFallback {
+    pub base: ClassId,
+    pub method: Symbol,
+    pub receiver: crate::dialect::MethodReceiver,
+    #[serde(default, skip_serializing_if = "crate::span::Span::is_synthetic")]
+    pub name_span: crate::span::Span,
+    pub original_body: crate::expr::Expr,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct App {
     pub schema_version: u32,
@@ -262,6 +275,13 @@ pub struct App {
     /// and every other reader use the ids.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub rbs_spellings: crate::rbs::MethodSpellings,
+    /// Which of the methods `rbs_signatures` holds were declared as INSTANCE methods. That table keys a class's
+    /// methods by name only, so a `def self.h` fills the same slot as a `def h`; this says which one the declaration
+    /// was. A reader trusted for what a `sig/` says about it reads this first.
+    /// Each is held with the source gem whose `sig/` declared it, `None` for the app's own: a gem speaks for the
+    /// methods its own code defines, the app for any.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub rbs_instance_methods: HashMap<ClassId, BTreeMap<Symbol, Option<String>>>,
     /// What a `sig/**/*.rbs` sidecar says a class INCLUDES, keyed by
     /// the declaring class and holding the module names as written.
     ///
@@ -798,6 +818,16 @@ pub struct App {
     /// synthesized methods at lowering.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphql_signatures: Vec<(ClassId, Symbol)>,
+    /// Original unspecialized bodies replaced by `NotImplementedError`
+    /// fallbacks during `ingest::class_new_factory`, restored during
+    /// post-analyze lowering on targets that execute them dynamically
+    /// (Ruby / JRuby).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_method_factory_fallbacks: Vec<ClassMethodFactoryFallback>,
+    /// Base `def self.<attr>; nil; end` stubs synthesized only on AOT targets
+    /// where `self.class.<attr>` needs a concrete base dispatch entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_method_factory_aot_attrs: Vec<(ClassId, Symbol, crate::span::Span)>,
     /// Provenance for concern METHODS spliced into a controller:
     /// controller → (method name → the module it was cut from).
     /// `splice_concerns_into_controllers` copies a concern's methods
@@ -1601,6 +1631,7 @@ impl App {
             stylesheets: Vec::new(),
             rbs_signatures: HashMap::default(),
             rbs_spellings: HashMap::default(),
+            rbs_instance_methods: HashMap::default(),
             rbs_includes: HashMap::default(),
             gem_lock: None,
             loaded_frameworks: None,
@@ -1673,6 +1704,8 @@ impl App {
             unguarded_included_hooks: Default::default(),
             graphql_types: Vec::new(),
             graphql_signatures: Vec::new(),
+            class_method_factory_fallbacks: Vec::new(),
+            class_method_factory_aot_attrs: Vec::new(),
             concern_spliced_actions: HashMap::default(),
             unreachable_views: BTreeSet::new(),
             pagy: PagyConfig::default(),
@@ -1766,6 +1799,7 @@ mod includers_of_modules_tests {
             include_statements: Vec::new(),
             methods: Vec::new(),
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants: Vec::new(),
             conditional_definitions: Vec::new(),

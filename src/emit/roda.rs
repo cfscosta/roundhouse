@@ -418,6 +418,9 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                                 ));
                             }
                         }
+                        // Left out, with the warning `relation_residue::uniqueness_gaps_for_target` gives: without its
+                        // condition the check would reject records Rails keeps.
+                        ValidationRule::Uniqueness { conditions: Some(_), .. } => {}
                         ValidationRule::Uniqueness { .. } => {
                             validate_lines.push(format!(
                                 "    validates_unique :{}{custom}",
@@ -462,7 +465,7 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                                 ));
                             }
                         }
-                        ValidationRule::Numericality { only_integer, gt, lt, gte, lte, allow_nil, allow_blank, .. } => {
+                        ValidationRule::Numericality { only_integer, gt, lt, gte, lte, eq, other_than, allow_nil, allow_blank, in_range } => {
                             let helper =
                                 if *only_integer { "validates_integer" } else { "validates_numeric" };
                             // Sequel's helpers skip nil under `allow_nil:` and
@@ -483,29 +486,24 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                             ));
                             // `validates_numeric` ignores `:greater_than`.
                             // `validates_operator` is the comparison Sequel runs.
-                            if let Some(n) = gt {
-                                validate_lines.push(format!(
-                                    "    validates_operator :>, {n}, :{}{opts}{custom}",
-                                    validation.attribute
-                                ));
+                            for (operator, bound) in
+                                [(">", gt), ("<", lt), (">=", gte), ("<=", lte), ("==", eq), ("!=", other_than)]
+                            {
+                                if let Some(n) = bound {
+                                    validate_lines.push(format!(
+                                        "    validates_operator :{operator}, {n}, :{}{opts}{custom}",
+                                        validation.attribute
+                                    ));
+                                }
                             }
-                            if let Some(n) = lt {
-                                validate_lines.push(format!(
-                                    "    validates_operator :<, {n}, :{}{opts}{custom}",
-                                    validation.attribute
-                                ));
-                            }
-                            if let Some(n) = gte {
-                                validate_lines.push(format!(
-                                    "    validates_operator :>=, {n}, :{}{opts}{custom}",
-                                    validation.attribute
-                                ));
-                            }
-                            if let Some(n) = lte {
-                                validate_lines.push(format!(
-                                    "    validates_operator :<=, {n}, :{}{opts}{custom}",
-                                    validation.attribute
-                                ));
+                            if let Some(range) = in_range {
+                                let last = if range.exclusive { "<" } else { "<=" };
+                                for (operator, n) in [(">=", &range.begin), (last, &range.end)] {
+                                    validate_lines.push(format!(
+                                        "    validates_operator :{operator}, {n}, :{}{opts}{custom}",
+                                        validation.attribute
+                                    ));
+                                }
                             }
                         }
                         ValidationRule::Inclusion { values, range } => {

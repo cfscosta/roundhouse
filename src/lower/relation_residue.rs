@@ -211,6 +211,10 @@ fn receiver_unknown(ty: Option<&Ty>) -> bool {
 /// so the emit says what it leaves out.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn uniqueness_gaps_for_target(app: &App, target: crate::build_target::BuildTarget) -> Vec<Diagnostic> {
+    // Roda has the runtime relation but emits Sequel's `validates_unique`, which takes no Rails `conditions:` lambda.
+    if target == crate::build_target::BuildTarget::Roda {
+        return roda_uniqueness_condition_gaps(app);
+    }
     if target.has_runtime_relation() {
         return Vec::new();
     }
@@ -313,4 +317,30 @@ pub fn elevate_dynamic_relation_for_target(
             target.as_str(),
         );
     }
+}
+
+/// A `uniqueness: { conditions: }` rule on Roda: the emitter leaves it out (`emit::roda`), as the strict targets do,
+/// rather than write an unconditional `validates_unique` that rejects records Rails keeps.
+fn roda_uniqueness_condition_gaps(app: &App) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for model in &app.models {
+        for item in &model.body {
+            let crate::dialect::ModelBodyItem::Validation { validation, .. } = item else { continue };
+            let conditioned = validation.rules.iter().any(|r| {
+                matches!(r, crate::dialect::ValidationRule::Uniqueness { conditions: Some(_), .. })
+            });
+            if !conditioned {
+                continue;
+            }
+            let mut d = Diagnostic::unsupported(
+                item.span(),
+                Some(crate::ident::Symbol::from(crate::build_target::BuildTarget::Roda.as_str())),
+                format!("validates :{}, uniqueness:", validation.attribute.as_str()),
+                "this target does not lower uniqueness `conditions:` lambdas; Rails scopes the uniqueness check to records matching the condition, whereas this build omits the check",
+            );
+            d.severity = crate::diagnostic::Severity::Warning;
+            out.push(d);
+        }
+    }
+    out
 }
