@@ -839,7 +839,10 @@ fn untyped_subexpressions_baseline() {
     // its value on to the model the condition is on (+10, in active_record/connection.rb and relation.rb);
     // connection.rbs and relation.rbs type them for the RBS-paired gate.
     // MEASURED 1670 merging the two above.
-    const CEILING: usize = 1670;
+    // MEASURED 1673 on `joins_with_kind!` / `join_fragment_for` / `join_already_present?` consulting
+    // `@model._join_tail(spec)` and deduplicating join kinds (+3, in active_record/relation.rb); relation.rbs and
+    // base.rbs type them for the RBS-paired gate.
+    const CEILING: usize = 1673;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

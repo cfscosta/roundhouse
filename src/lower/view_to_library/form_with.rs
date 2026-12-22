@@ -1217,15 +1217,49 @@ fn route_helperize(url: Expr, route_helpers: &impl Fn() -> Expr, ctx: &ViewCtx) 
         // CRuby interpolated its inspect into the action, spinel raised
         // `no implicit conversion of User into Integer` — campfire's
         // bot edit page.
-        let route_args = super::helpers::rewrite_path_args(m, args, ctx);
+        let (seg_args, trailing_query) =
+            super::helpers::split_route_helper_query_arg(m, args, ctx);
+        let route_args = super::helpers::rewrite_path_args(m, seg_args, ctx);
         if m.ends_with("_path") {
-            return send(Some(route_helpers()), m, route_args, None, true);
+            let base = send(Some(route_helpers()), m, route_args, None, true);
+            return match trailing_query {
+                Some(extra) => send(
+                    Some(base),
+                    "+",
+                    vec![send(
+                        Some(route_helpers()),
+                        "query_suffix",
+                        vec![super::helpers::route_query_suffix_arg(extra, ctx)],
+                        None,
+                        true,
+                    )],
+                    None,
+                    false,
+                ),
+                None => base,
+            };
         }
         // `_url` absolute variants: RouteHelpers only generates `_path`
         // functions — the shared absolute-interp grounding (lobsters'
         // keybase form posts to `keybase_proofs_url`).
         if let Some(stem) = m.strip_suffix("_url") {
-            return super::absolute_url_interp(stem, route_args);
+            let base = super::absolute_url_interp(stem, route_args);
+            return match trailing_query {
+                Some(extra) => send(
+                    Some(base),
+                    "+",
+                    vec![send(
+                        Some(route_helpers()),
+                        "query_suffix",
+                        vec![super::helpers::route_query_suffix_arg(extra, ctx)],
+                        None,
+                        true,
+                    )],
+                    None,
+                    false,
+                ),
+                None => base,
+            };
         }
     }
     // A bare local/ivar `url:` naming a KNOWN MODEL is Rails'
@@ -2488,6 +2522,7 @@ mod tests {
             direct_route_helpers: Default::default(),
             i18n: Default::default(),
             route_helper_arity: Default::default(),
+            route_helper_max_arity: Default::default(),
             form_wrappers: Default::default(),
             builder_overrides: Default::default(),
             hidden_autocomplete: false,
