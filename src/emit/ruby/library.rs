@@ -14585,7 +14585,9 @@ fn emit_library_class_decl_inner(
                 ))
             })
             .collect();
-        format!("Data.define({})", members.join(", "))
+        // A generated base stands in its subclass's namespace, which can have a `Data` of its own.
+        let root = if lc.generated_base_owner().is_some() { "::" } else { "" };
+        format!("{root}Data.define({})", members.join(", "))
     });
     // A split reopens the class later in the file, without the factory.
     let open_header = |s: &mut String, factory: Option<&str>| {
