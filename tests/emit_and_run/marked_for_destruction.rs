@@ -125,6 +125,32 @@ const PROBE: &str = r##"module Probe
     named.child.mark_for_destruction
     check("marked under those names", [named.save, Record.count, Lost.count, named.child_id], [true, 0, 0, nil])
 
+    hook = Hook.find(Hook.create!(kit: kit).id)
+    hook.kit_attributes = { id: hook.kit_id, name: "z" }
+    hook.kit.mark_for_destruction
+    check("changes waiting do not stand for a marked one", [hook.save, hook.errors.full_messages, Kit.exists?(hook.kit_id)], [false, ["Kit must exist"], true])
+
+    crate = Crate.create!(kit: kit)
+    lid = Lid.create!(crate_id: crate.id, size: 1)
+    crate = Crate.find(crate.id)
+    crate.lid_attributes = { id: lid.id, _destroy: "1" }
+    crate.lid.reload
+    check("reload keeps a has_one", [crate.save, Lid.exists?(lid.id)], [true, true])
+    crate.lid_attributes = { id: lid.id, _destroy: "1" }
+    crate.lid_attributes = { id: lid.id, size: 5 }
+    check("a later change does not take the mark off", [crate.save, Lid.exists?(lid.id)], [true, false])
+
+    k = kit
+    k.parts_attributes = [{ id: k.parts.first.id, _destroy: "1" }]
+    k.parts.to_a.first.reload
+    check("reload keeps one of a has_many", [k.save, Part.where(kit_id: k.id).count], [true, 3])
+
+    crate = Crate.create!(kit: kit)
+    lid = Lid.create!(crate_id: crate.id, size: 9)
+    crate = Crate.find(crate.id)
+    crate.lid_attributes = { id: lid.id, _destroy: "1" }
+    check("a has_one that refuses is asked once", [crate.save, Lid.refused, Lid.exists?(lid.id)], [true, 1, true])
+
     old = Pass.create!(student_id: 42, uses: 1)
     old.increment!(:uses, 2)
     old.decrement!(:uses)
@@ -142,17 +168,18 @@ fn app() -> emit_and_run::Overlay {
         .write("app/models/box.rb", "class Box < ApplicationRecord\n  belongs_to :kit\nend\n")
         .write("app/models/seal.rb", "class Seal < ApplicationRecord\n  belongs_to :kit, autosave: true, optional: true\nend\n")
         .write("app/models/crate.rb", "class Crate < ApplicationRecord\n  belongs_to :kit, optional: true\n  has_one :lid\n  has_one :tag, autosave: true, validate: true\n  accepts_nested_attributes_for :lid, :kit, allow_destroy: true\nend\n")
-        .write("app/models/lid.rb", "class Lid < ApplicationRecord\n  belongs_to :crate\nend\n")
+        .write("app/models/lid.rb", "class Lid < ApplicationRecord\n  REFUSED = []\n  belongs_to :crate\n  before_destroy :refuse, if: -> { size == 9 }\n\n  def refuse\n    REFUSED << id\n    throw :abort\n  end\n\n  def self.refused\n    REFUSED.size\n  end\nend\n")
         .write("app/models/tag.rb", "class Tag < ApplicationRecord\n  belongs_to :crate\n  validates :text, presence: true\n  validate { errors.add(:crate, \"is blocked\") if text == \"blocked\" }\nend\n")
         .write("app/models/bolt.rb", "class Bolt < ApplicationRecord\n  belongs_to :kit, autosave: true\nend\n")
         .write("app/models/pass.rb", "class Pass < ApplicationRecord\n  self.primary_key = \"student_id\"\nend\n")
         .write("app/models/named.rb", "class Named < ApplicationRecord\n  self.table_name = \"named\"\n  belongs_to :child, class_name: \"Kit\", autosave: true, optional: true\n  has_one :record, autosave: true, validate: true\n  has_many :gone, class_name: \"Lost\", autosave: true\nend\n")
         .write("app/models/record.rb", "class Record < ApplicationRecord\n  belongs_to :named\n  validates :text, presence: true\nend\n")
         .write("app/models/lost.rb", "class Lost < ApplicationRecord\n  self.table_name = \"lost\"\n  belongs_to :named\nend\n")
+        .write("app/models/hook.rb", "class Hook < ApplicationRecord\n  belongs_to :kit\n  accepts_nested_attributes_for :kit, allow_destroy: true\nend\n")
         .write("app/models/probe.rb", PROBE)
         .write(
             "db/schema.rb",
-            "ActiveRecord::Schema.define do\n  create_table \"named\", force: :cascade do |t|\n    t.integer \"child_id\"\n  end\n  create_table \"records\", force: :cascade do |t|\n    t.integer \"named_id\"\n    t.string \"text\"\n  end\n  create_table \"lost\", force: :cascade do |t|\n    t.integer \"named_id\"\n    t.string \"text\"\n  end\n  create_table \"crates\", force: :cascade do |t|\n    t.integer \"kit_id\"\n  end\n  create_table \"lids\", force: :cascade do |t|\n    t.integer \"crate_id\"\n  end\n  create_table \"tags\", force: :cascade do |t|\n    t.integer \"crate_id\"\n    t.string \"text\"\n  end\n  create_table \"bolts\", force: :cascade do |t|\n    t.integer \"kit_id\"\n  end\n  create_table \"passes\", primary_key: \"student_id\", force: :cascade do |t|\n    t.integer \"uses\"\n  end\n  create_table \"kits\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"parts\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.string \"code\"\n  end\n  create_table \"labels\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.string \"text\"\n  end\n  create_table \"boxes\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.integer \"size\"\n  end\n  create_table \"seals\", force: :cascade do |t|\n    t.integer \"kit_id\"\n  end\nend\n",
+            "ActiveRecord::Schema.define do\n  create_table \"named\", force: :cascade do |t|\n    t.integer \"child_id\"\n  end\n  create_table \"records\", force: :cascade do |t|\n    t.integer \"named_id\"\n    t.string \"text\"\n  end\n  create_table \"lost\", force: :cascade do |t|\n    t.integer \"named_id\"\n    t.string \"text\"\n  end\n  create_table \"crates\", force: :cascade do |t|\n    t.integer \"kit_id\"\n  end\n  create_table \"hooks\", force: :cascade do |t|\n    t.integer \"kit_id\"\n  end\n  create_table \"lids\", force: :cascade do |t|\n    t.integer \"size\"\n    t.integer \"crate_id\"\n  end\n  create_table \"tags\", force: :cascade do |t|\n    t.integer \"crate_id\"\n    t.string \"text\"\n  end\n  create_table \"bolts\", force: :cascade do |t|\n    t.integer \"kit_id\"\n  end\n  create_table \"passes\", primary_key: \"student_id\", force: :cascade do |t|\n    t.integer \"uses\"\n  end\n  create_table \"kits\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"parts\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.string \"code\"\n  end\n  create_table \"labels\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.string \"text\"\n  end\n  create_table \"boxes\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.integer \"size\"\n  end\n  create_table \"seals\", force: :cascade do |t|\n    t.integer \"kit_id\"\n  end\nend\n",
         )
 }
 
