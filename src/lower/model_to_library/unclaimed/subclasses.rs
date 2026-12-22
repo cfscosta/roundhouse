@@ -75,6 +75,44 @@ fn unclaimed<'a>(app: &App, lc: &LibraryClass, base: &crate::dialect::Model, cal
     {
         return None;
     }
+    if redeclares_optionally(base, name, args) {
+        return None;
+    }
     (!crate::lower::sti_subclass_callbacks::claims(app, lc, call)).then_some(name)
+}
+
+/// `belongs_to :ticket, optional: true` under a model that has the same association: the reader and writer are the
+/// model's, and so is its validation, which Rails keeps whatever the subclass says. Not one without `optional: true`,
+/// which adds a check of its own, nor one naming another class or key.
+fn redeclares_optionally(base: &crate::dialect::Model, name: &str, args: &[Expr]) -> bool {
+    use crate::dialect::Association;
+    if name != "belongs_to" {
+        return false;
+    }
+    let [assoc, options] = args else { return false };
+    let (ExprNode::Lit { value: Literal::Sym { value: assoc } }, ExprNode::Hash { entries, .. }) = (&*assoc.node, &*options.node) else {
+        return false;
+    };
+    let Some((target, foreign_key)) = base.associations().find_map(|a| match a {
+        Association::BelongsTo { name, target, foreign_key, polymorphic: false, .. } if name == assoc => Some((target, foreign_key)),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let mut optional = false;
+    let same = entries.iter().all(|(key, value)| {
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node else { return false };
+        match (key.as_str(), &*value.node) {
+            ("optional", ExprNode::Lit { value: Literal::Bool { value } }) => {
+                optional = *value;
+                true
+            }
+            ("class_name", ExprNode::Lit { value: Literal::Str { value } }) => value.trim_start_matches("::") == target.0.as_str(),
+            ("foreign_key", ExprNode::Lit { value: Literal::Str { value } }) => value.as_str() == foreign_key.as_str(),
+            ("foreign_key", ExprNode::Lit { value: Literal::Sym { value } }) => value == foreign_key,
+            _ => false,
+        }
+    });
+    same && optional
 }
 
