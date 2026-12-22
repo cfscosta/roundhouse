@@ -395,7 +395,7 @@ pub fn lower_test_modules_with_inner_opts(
     // The blank-predicate grounding this registry finally makes
     // possible — see `blank::ground_body`. Built once, outside the
     // per-method loop.
-    let blank_defs = crate::lower::blank::AppDefinitions::from_class_registry(&classes);
+    let blank_defs = crate::lower::blank::AppDefinitions::from_class_registry(&classes, ruby_family);
 
     let own_to_param = if ruby_family { crate::lower::routes::own_to_param_models(models) } else { Default::default() };
     for (idx, mut lc) in all_lcs.into_iter().enumerate() {
@@ -925,6 +925,7 @@ fn build_library_class(
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
