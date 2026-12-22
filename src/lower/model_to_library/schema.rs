@@ -1056,7 +1056,8 @@ pub(super) fn push_schema_methods(
     // Hash flowing through. Pattern (b) from the handoff: separate
     // class-method factories rather than overloaded initialize.
     let skips_defaults = hydration_skips_defaults(model, runtime_relation) && !keeps_defaults;
-    methods.push(synth_from_row(owner, table, model, skips_defaults));
+    let says_loading = skips_defaults || loads_without_its_scope(model, runtime_relation);
+    methods.push(synth_from_row(owner, table, model, says_loading));
 
     // def self.from_stmt(stmt); instance = new; instance.<col> = Db.column_*(stmt, i); ...; mark_persisted!; instance; end
     //
@@ -1069,7 +1070,7 @@ pub(super) fn push_schema_methods(
     // column in that order (`ColumnSpec::All`). The Arel visitor only
     // routes `All`-projection hydrate sites here; a future `Named`
     // (partial/reordered) projection stays on its own inline path.
-    methods.push(synth_from_stmt(owner, table, model, skips_defaults));
+    methods.push(synth_from_stmt(owner, table, model, says_loading));
 
     // (No per-model `assign_from_row`: `Base#reload` dispatches to the
     // synthesized `_adapter_reload`, which re-reads the row off a
@@ -2756,8 +2757,9 @@ fn hydrate_attrs_const() -> Expr {
 
 /// The hydration factories' `new` arguments: the sentinel when the
 /// model has a hook for it to suppress or, on the ruby family, column
-/// defaults for it to skip (`hydration_skips_defaults`), else none — a
-/// strict target's hook-free model keeps its bare `new()`.
+/// defaults or a scope's values for it to skip (`hydration_skips_defaults`,
+/// `loads_without_its_scope`), else none — a strict target's hook-free
+/// model keeps its bare `new()`.
 fn hydrate_new_args(fire_after_initialize: bool) -> Vec<Expr> {
     if fire_after_initialize { vec![hydrate_attrs_const()] } else { Vec::new() }
 }
@@ -2783,6 +2785,19 @@ fn hydration_skips_defaults(model: &Model, runtime_relation: super::RuntimeRelat
         )
 }
 
+/// Whether the synthesized `initialize` asks if a row is loading before it
+/// builds the model's default scope for its values: that scope may run
+/// queries, and one on this model would load rows in turn. The factories
+/// say so with `HYDRATE_ATTRS` also where the column defaults are kept.
+fn loads_without_its_scope(model: &Model, runtime_relation: super::RuntimeRelation) -> bool {
+    runtime_relation == super::RuntimeRelation::Present
+        && !super::associations::model_defines_instance_method(model, &Symbol::from("initialize"))
+        && matches!(
+            crate::lower::default_scope::default_scope(model),
+            Some(crate::lower::default_scope::DefaultScope::Relation(_))
+        )
+}
+
 /// A column whose constructor default is a write through the same storage
 /// setter the hydration factories call with the row's value: a plain or
 /// temporal column. An enum, coded, JSON, `has_json`, array or app-written
@@ -2799,7 +2814,7 @@ fn default_rewritten_on_load(model: &Model, col: &Column) -> bool {
         && hydration_setter(model, col) == col_storage_setter(col)
 }
 
-fn synth_from_row(owner: &ClassId, table: &Table, model: &Model, skips_defaults: bool) -> MethodDef {
+fn synth_from_row(owner: &ClassId, table: &Table, model: &Model, says_loading: bool) -> MethodDef {
     let row = Symbol::from("row");
     let instance = Symbol::from("instance");
     let row_class = row_class_id(owner);
@@ -2809,7 +2824,7 @@ fn synth_from_row(owner: &ClassId, table: &Table, model: &Model, skips_defaults:
         ExprNode::Send {
             recv: Some(class_const(owner)),
             method: Symbol::from("new"),
-            args: hydrate_new_args(model_declares_after_initialize(model) || skips_defaults),
+            args: hydrate_new_args(model_declares_after_initialize(model) || says_loading),
             block: None,
             parenthesized: true,
         },
@@ -2930,7 +2945,7 @@ fn synth_from_row(owner: &ClassId, table: &Table, model: &Model, skips_defaults:
 /// No `Cast` wrapping (unlike `from_row`): `column_*` returns the exact
 /// non-nilable scalar each setter expects, so the types line up
 /// directly. Marks the instance persisted before returning it.
-fn synth_from_stmt(owner: &ClassId, table: &Table, model: &Model, skips_defaults: bool) -> MethodDef {
+fn synth_from_stmt(owner: &ClassId, table: &Table, model: &Model, says_loading: bool) -> MethodDef {
     let fire_after_initialize = model_declares_after_initialize(model);
     let stmt = Symbol::from("stmt");
     let instance = Symbol::from("instance");
@@ -2941,7 +2956,7 @@ fn synth_from_stmt(owner: &ClassId, table: &Table, model: &Model, skips_defaults
         ExprNode::Send {
             recv: Some(class_const(owner)),
             method: Symbol::from("new"),
-            args: hydrate_new_args(fire_after_initialize || skips_defaults),
+            args: hydrate_new_args(fire_after_initialize || says_loading),
             block: None,
             parenthesized: true,
         },
@@ -4142,11 +4157,27 @@ fn synth_initialize(
         }
     }
 
+    let belongs_to: Vec<&Association> = model.associations().chain(inherited.iter()).collect();
     // Only where the runtime Relation ships: `scope_attributes` lives there.
     if let (Some(crate::lower::default_scope::DefaultScope::Dynamic(scope)), super::RuntimeRelation::Present) =
         (crate::lower::default_scope::default_scope(model), runtime_relation)
     {
-        stmts.push(seed_dynamic_scope(owner, table, &scope.columns, &attrs));
+        stmts.push(seed_dynamic_scope(owner, table, model, &scope.columns, &attrs, &belongs_to));
+    }
+
+    // A scope whose columns are not known here seeds whichever its relation
+    // holds an equality value for. A row being loaded takes none, and does
+    // not build the scope to ask (`loads_without_its_scope`): it is the
+    // scope that is being read.
+    if let (Some(crate::lower::default_scope::DefaultScope::Relation(_)), super::RuntimeRelation::Present) =
+        (crate::lower::default_scope::default_scope(model), runtime_relation)
+    {
+        let columns: Vec<Symbol> = table.columns.iter().map(|c| c.name.clone()).collect();
+        let loading = bool_send(var_ref(attrs.clone()), "equal?", hydrate_attrs_const());
+        stmts.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::If { cond: loading, then_branch: nil_lit(), else_branch: seed_dynamic_scope(owner, table, model, &columns, &attrs, &belongs_to) },
+        ));
     }
 
     // has_secure_password virtual attrs: `User.new(password: "...",
@@ -5893,6 +5924,10 @@ fn enum_int_call_as(model: &Model, col: &Column, text: Expr, nullable: bool) -> 
 fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_relation: super::RuntimeRelation, cruby_unset_defaults: bool) -> MethodDef {
     let name = Symbol::from("name");
     let value = Symbol::from("value");
+    let ruby_family = runtime_relation == super::RuntimeRelation::Present;
+    let send = |recv, method, args| Expr::new(Span::synthetic(), ExprNode::Send {
+        recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true,
+    });
 
     // Each branch assigns the untyped `value` param to a typed @ivar.
     // Wrap the RHS in a Cast IR node carrying the column's declared
@@ -5965,7 +6000,11 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
             };
             crate::expr::Arm {
                 pattern: crate::expr::Pattern::Lit {
-                    value: Literal::Sym { value: c.name.clone() },
+                    value: if ruby_family {
+                        Literal::Str { value: c.name.as_str().to_string() }
+                    } else {
+                        Literal::Sym { value: c.name.clone() }
+                    },
                 },
                 guard: None,
                 body,
@@ -6032,7 +6071,17 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
                 },
             )
         };
-        arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: attribute } }, guard: None, body });
+        arms.push(crate::expr::Arm {
+            pattern: crate::expr::Pattern::Lit {
+                value: if ruby_family {
+                    Literal::Str { value: attribute.as_str().to_string() }
+                } else {
+                    Literal::Sym { value: attribute }
+                },
+            },
+            guard: None,
+            body,
+        });
     }
     let body = if arms.is_empty() {
         nil_lit()
@@ -6040,7 +6089,11 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
         Expr::new(
             Span::synthetic(),
             ExprNode::Case {
-                scrutinee: var_ref(name.clone()),
+                scrutinee: if ruby_family {
+                    send(var_ref(name.clone()), "to_s", vec![])
+                } else {
+                    var_ref(name.clone())
+                },
                 arms,
             },
         )
@@ -6113,9 +6166,22 @@ fn overrides_default(model: &Model, col: &Column, has_default: bool) -> bool {
             || matches!(super::ty_of_column_slot(col), Ty::Union { .. }))
 }
 
+/// Whether giving `new` this `belongs_to` writes the column: its foreign
+/// key, or a polymorphic one's type.
+fn belongs_to_writes(assoc: &Association, column: &Symbol) -> bool {
+    let Association::BelongsTo { name, foreign_key, polymorphic, foreign_type, .. } = assoc else { return false };
+    foreign_key == column
+        || (*polymorphic
+            && match foreign_type {
+                Some(written) => written == column,
+                None => column.as_str().strip_suffix("_type") == Some(name.as_str()),
+            })
+}
+
 /// A default scope read when the relation is built seeds `new` the same
 /// way, as Rails' scope attributes do (`all.scope_for_create`): the
-/// scope's values now, and a given attribute (nil included) still wins.
+/// scope's values now, and a given attribute (nil included) still wins,
+/// a foreign key given as its association too.
 /// Reading them off a fresh relation reuses the runtime Relation's own
 /// rules: inside `unscoped { }` it carries no scope, and only equality
 /// values seed (`merge_seedable_scope`), so an array, range or nested
@@ -6123,9 +6189,16 @@ fn overrides_default(model: &Model, col: &Column, has_default: bool) -> bool {
 ///
 /// ```ruby
 /// __rh_scope = Project.all.scope_attributes
-/// self.account_id = __rh_scope[:account_id] if __rh_scope.key?(:account_id) && !attrs.key?(:account_id)
+/// self.account_id = __rh_scope[:account_id] if __rh_scope.key?(:account_id) && !attrs.key?(:account_id) && !attrs.key?(:account)
 /// ```
-fn seed_dynamic_scope(owner: &ClassId, table: &Table, columns: &[Symbol], attrs: &Symbol) -> Expr {
+fn seed_dynamic_scope(
+    owner: &ClassId,
+    table: &Table,
+    model: &Model,
+    columns: &[Symbol],
+    attrs: &Symbol,
+    belongs_to: &[&Association],
+) -> Expr {
     let scope_var = Symbol::from("__rh_scope");
     let send = |recv: Expr, method: &str, args: Vec<Expr>| {
         Expr::new(
@@ -6145,21 +6218,24 @@ fn seed_dynamic_scope(owner: &ClassId, table: &Table, columns: &[Symbol], attrs:
             continue;
         }
         let has = send(var_ref(scope_var.clone()), "key?", vec![lit_sym(col.name.clone())]);
-        let given = send(var_ref(attrs.clone()), "key?", vec![lit_sym(col.name.clone())]);
-        let not_given = with_ty(
-            Expr::new(
-                Span::synthetic(),
-                ExprNode::Send { recv: Some(given), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false },
-            ),
-            Ty::Bool,
-        );
-        let cond = with_ty(
-            Expr::new(
-                Span::synthetic(),
-                ExprNode::BoolOp { op: BoolOpKind::And, surface: BoolOpSurface::default(), left: has, right: not_given },
-            ),
-            Ty::Bool,
-        );
+        let through = belongs_to.iter().filter(|a| belongs_to_writes(a, &col.name)).map(|a| a.name());
+        let cond = std::iter::once(&col.name).chain(through).fold(has, |cond, key| {
+            let given = send(var_ref(attrs.clone()), "key?", vec![lit_sym(key.clone())]);
+            let not_given = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send { recv: Some(given), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false },
+                ),
+                Ty::Bool,
+            );
+            with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::BoolOp { op: BoolOpKind::And, surface: BoolOpSurface::default(), left: cond, right: not_given },
+                ),
+                Ty::Bool,
+            )
+        });
         let value = Expr::new(
             Span::synthetic(),
             ExprNode::Send {
@@ -6170,11 +6246,20 @@ fn seed_dynamic_scope(owner: &ClassId, table: &Table, columns: &[Symbol], attrs:
                 parenthesized: false,
             },
         );
+        // A temporal column's storage slot holds the DB text, and the
+        // scope's value is a Time, so it goes through the public writer,
+        // which formats it — as Rails' own `scope_for_create` assignment
+        // does. Written raw, the reader parsed a Time as text.
+        let setter = if ColumnSlot::classify(col, model).is_temporal() {
+            Symbol::from(format!("{}=", col.name.as_str()))
+        } else {
+            col_storage_setter(col)
+        };
         let assign = Expr::new(
             Span::synthetic(),
             ExprNode::Send {
                 recv: Some(self_ref()),
-                method: col_storage_setter(col),
+                method: setter,
                 args: vec![value],
                 block: None,
                 parenthesized: false,

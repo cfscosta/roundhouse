@@ -355,7 +355,34 @@ module ActiveRecord
       return if Relation.unscoped_tables.include?(@table)
       conditions = @model._default_scope_where
       where!(conditions) unless conditions.empty?
+      apply_relation_scopes! if @model._default_scoped?
       nil
+    end
+
+    # The model's own scopes for its default ones, run on this relation.
+    # Rails evaluates them with the model's default scope off
+    # (`evaluate_default_scope`), so a query on the model inside one is not
+    # scoped again; another model's is.
+    def apply_relation_scopes!
+      tables = Relation.unscoped_tables
+      tables << @table
+      scoped = self
+      begin
+        scoped = @model._apply_default_scopes(self)
+      ensure
+        tables.pop
+      end
+      scoped.copy_query_state_to(self)
+      nil
+    end
+
+    # This relation's conditions as the rest of an ON clause. One that
+    # joins would need its own joins ahead of them, so it is refused
+    # rather than narrowed by less than it says.
+    def join_scope_sql
+      raise("a default scope that joins cannot be joined into (#{@table})") if @joins.length > 0
+      return "" if @wheres.length == 0
+      Relation.inline_sql(" AND #{@wheres.join(" AND ")}")
     end
 
     # The tables whose model is inside `Model.unscoped { … }`, innermost
@@ -2705,7 +2732,7 @@ module ActiveRecord
     end
 
     # `detect { |r| … }` — Enumerable's first match, nil when none.
-    # (`find` is NOT this: on a Relation that is Rails' find-by-id.)
+    # (`find` answers this too, when it is given a block.)
     def detect
       to_a.detect { |x| yield x }
     end
@@ -3918,7 +3945,11 @@ module ActiveRecord
     # wheres here are SQL text with the values already filled in, so
     # the suffix could not match. An unscoped relation's message is
     # exactly Rails'.
-    def find(id)
+    #
+    # With a block it is Enumerable's `find`, over the loaded records; a
+    # fallback given beside it is not called.
+    def find(id = nil)
+      return loaded_records.detect { |x| yield x } if block_given?
       return friendly_find(id) if @friendly
       find_primary_key(id)
     end

@@ -367,6 +367,8 @@ mod gem_method_require_contract;
 mod gem_method_require;
 #[path = "support/block_arg_conditional.rs"]
 mod block_arg_conditional_contract;
+#[path = "emit_and_run/unnamed_block_rest.rs"]
+mod unnamed_block_rest;
 #[path = "emit_and_run/block_arg_conditional.rs"]
 mod block_arg_conditional;
 #[path = "emit_and_run/pay_exceptions.rs"]
@@ -441,6 +443,8 @@ mod relation_fork_contract;
 mod relation_fork;
 #[path = "emit_and_run/controller_sibling_classes.rs"]
 mod controller_sibling_classes;
+#[path = "emit_and_run/concern_rescue_from.rs"]
+mod concern_rescue_from;
 #[path = "emit_and_run/i18n_locales.rs"]
 mod i18n_locales;
 #[path = "emit_and_run/i18n_runtime.rs"]
@@ -457,6 +461,8 @@ mod helper_translate;
 mod helper_escape;
 #[path = "emit_and_run/helper_escape_args.rs"]
 mod helper_escape_args;
+#[path = "emit_and_run/helper_memo_per_request.rs"]
+mod helper_memo_per_request;
 #[path = "emit_and_run/controller_view_assigns.rs"]
 mod controller_view_assigns;
 #[path = "emit_and_run/controller_test_case.rs"]
@@ -830,6 +836,8 @@ mod uniqueness_default_scoped;
 mod uniqueness_association_attribute;
 #[path = "emit_and_run/default_scope_static.rs"]
 mod default_scope_static;
+#[path = "emit_and_run/default_scope_relation.rs"]
+mod default_scope_relation;
 #[path = "emit_and_run/default_scope_dynamic.rs"]
 mod default_scope_dynamic;
 #[path = "emit_and_run/acts_as_tenant.rs"]
@@ -21843,6 +21851,12 @@ mod hash_ivar_symbol_keys;
 #[path = "emit_and_run/date_time_package.rs"]
 mod date_time_package;
 
+#[path = "emit_and_run/zone_strptime.rs"]
+mod zone_strptime;
+
+#[path = "emit_and_run/numeric_rationalize.rs"]
+mod numeric_rationalize;
+
 #[path = "emit_and_run/date_error.rs"]
 mod date_error;
 
@@ -23723,6 +23737,8 @@ mod relation_beside_a_join;
 mod relation_block_select_contract;
 #[path = "emit_and_run/relation_block_select.rs"]
 mod relation_block_select;
+#[path = "emit_and_run/relation_finds_in_a_block.rs"]
+mod relation_finds_in_a_block;
 #[path = "emit_and_run/params_permit_key_args.rs"]
 mod params_permit_key_args;
 #[path = "emit_and_run/params_permit_splat_keys.rs"]

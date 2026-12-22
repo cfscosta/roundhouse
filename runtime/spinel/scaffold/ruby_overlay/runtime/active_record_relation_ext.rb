@@ -704,7 +704,7 @@ module ActiveRecord
             end
           end
         when :has_many, :has_one
-          if model.respond_to?(:"_preload_batch_#{name}")
+          if model.respond_to?(:"_preload_batch_#{name}") && !model.respond_to?(:"_preload_scoped_#{name}?")
             out = preload_scoped_direct_children(group, refl, name, loaded_m, setter_m, target_m, scope)
           else
             # Scoped association without a raw batch loader (e.g. `has_many :active_cards, -> { ... }`):

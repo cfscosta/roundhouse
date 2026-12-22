@@ -517,6 +517,10 @@ class TestBase
       to_html
     end
 
+    def children
+      dom_node.children
+    end
+
     private
 
     def dom_node
@@ -561,10 +565,123 @@ class TestBase
   remove_method :travel_to, :travel, :travel_back, :freeze_time
   include ActiveSupport::Testing::TimeHelpers
 
+  # Preserve the exact `ActiveJob::ENQUEUE_ONLY` nesting depth across nested
+  # `perform_enqueued_jobs` blocks (the shared helper pops unconditionally and
+  # pushes in `ensure`, leaking an extra sentinel whenever a nested call pops
+  # from an already-empty stack).
+  def perform_enqueued_jobs(only: [], &block)
+    if block.nil?
+      ActiveJob.perform_held(only)
+      return nil
+    end
+    saved = ActiveJob::ENQUEUE_ONLY.length
+    ActiveJob::ENQUEUE_ONLY.clear
+    begin
+      block.call
+    ensure
+      ActiveJob::ENQUEUE_ONLY.clear
+      saved.times { ActiveJob.enqueue_without_running }
+    end
+  end
+
   def self.inherited(subclass)
     super
     subclass.prepend(RoundhouseAfterTeardown)
   end
+end
+
+# CRuby RequestDispatch parity:
+# 1. Serve static files under `public/` on GET/HEAD ahead of routing, matching
+#    ActionDispatch::Static (`config.ru` and `integration_session_cruby.rb`).
+# 2. Populate `response.headers["set-cookie"]` from pending cookies and
+#    CookieStore session/flash updates, matching Rack/Rails response headers.
+if defined?(RequestDispatch)
+  module RequestDispatchCrubyParity
+    PUBLIC_MIME_TYPES = {
+      ".html" => "text/html; charset=utf-8",
+      ".htm"  => "text/html; charset=utf-8",
+      ".js"   => "text/javascript; charset=utf-8",
+      ".mjs"  => "text/javascript; charset=utf-8",
+      ".css"  => "text/css; charset=utf-8",
+      ".json" => "application/json; charset=utf-8",
+      ".svg"  => "image/svg+xml",
+      ".png"  => "image/png",
+      ".jpg"  => "image/jpeg",
+      ".jpeg" => "image/jpeg",
+      ".gif"  => "image/gif",
+      ".webp" => "image/webp",
+      ".ico"  => "image/x-icon",
+      ".txt"  => "text/plain; charset=utf-8",
+      ".xml"  => "application/xml; charset=utf-8"
+    }.freeze
+
+    def dispatch_request(method, path, *rest, **kwargs)
+      if (method == "GET" || method == "HEAD") && defined?(ActionController::PublicFiles)
+        match_path = path.to_s.partition("?").first
+        file = ActionController::PublicFiles.lookup(match_path)
+        unless file.empty?
+          full_path = File.join(defined?(Rails) ? Rails.root.to_s : Dir.pwd, "public", file)
+          if File.file?(full_path)
+            ext = File.extname(full_path).downcase
+            ct = PUBLIC_MIME_TYPES.fetch(ext, "application/octet-stream")
+            body = method == "HEAD" ? "" : File.binread(full_path)
+            body = body.force_encoding(Encoding::UTF_8) if ct.include?("charset=utf-8") && body.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+            resp_headers = { "content-type" => ct }
+            @__response = ActionResponse.new(
+              status: 200,
+              body: body,
+              location: nil,
+              flash: ActionDispatch::Flash.new,
+              cookies: ActionController::CookieJar.new({}),
+              content_type: ct,
+              headers: resp_headers,
+            )
+            @response = @__response
+            @html_document = nil
+            return @__response
+          end
+        end
+      end
+      super
+    end
+
+    def run_controller(controller, *rest)
+      session_before = if defined?(ActionDispatch::CookieStore) && @__session
+        ActionDispatch::CookieStore.payload(@__session)
+      end
+      res = super
+      extra = @__response && @__response.instance_variable_get(:@extra_headers)
+      if extra.is_a?(Hash) && !extra.keys.any? { |k| k.to_s.downcase == "set-cookie" }
+        lines = []
+        pending = controller.cookies.pending
+        pending.each do |k, v|
+          if controller.cookies.deleted?(k)
+            lines << "#{k}=; path=/; max-age=0"
+          else
+            lines << "#{k}=#{v}; path=/"
+          end
+        end
+        if defined?(ActionDispatch::CookieStore) && controller.session
+          session_key = Rails.application.session_cookie_key
+          if !pending.key?(session_key)
+            has_flash = controller.flash && !controller.flash.to_persisted.empty?
+            session_after = ActionDispatch::CookieStore.payload(controller.session)
+            if session_after != session_before || has_flash
+              temp = ActionDispatch::Session.new
+              controller.session.to_hash.each { |sk, sv| temp[sk] = sv }
+              ActionDispatch::CookieStore.commit_flash(temp, controller.flash) if has_flash
+              encoded = ActionDispatch::CookieStore.cookie_value(temp, session_key)
+              lines << "#{session_key}=#{encoded}; path=/; httponly"
+            end
+          end
+        end
+        extra["set-cookie"] = lines.join("\n") unless lines.empty?
+      end
+      res
+    end
+  end
+
+  RequestDispatch.prepend(RequestDispatchCrubyParity)
 end
 
 # Populate `request.raw_post` / `RAW_POST_DATA` / `CONTENT_LENGTH` for
