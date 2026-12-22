@@ -183,6 +183,14 @@ raise "add_reference dropped default: #{owner_id.inspect}" unless owner_id.to_i 
 ref_indexes = conn.select_rows("PRAGMA index_list('ref_rows')").map { |r| [r[1].to_s, r[2].to_i] }.sort
 expected = [["by_plain", 0], ["index_ref_rows_on_owner_id", 1], ["index_ref_rows_on_subject", 0]]
 raise "add_reference indexes: #{ref_indexes.inspect}" unless ref_indexes == expected
+conn.execute("INSERT INTO fk_parents (id) VALUES (7)")
+fk_setting = conn.select_value("PRAGMA foreign_keys").to_i
+conn.execute("PRAGMA foreign_keys = ON")
+conn.add_reference(:ref_rows, :fk_parent, default: 7, foreign_key: true)
+raise "add_reference left foreign keys off" unless conn.select_value("PRAGMA foreign_keys").to_i == 1
+raise "add_reference default with a foreign key" unless conn.select_value("SELECT fk_parent_id FROM ref_rows").to_i == 7
+raise "add_reference lost the foreign key" unless conn.foreign_keys(:ref_rows).size == 1
+conn.execute("PRAGMA foreign_keys = #{fk_setting}")
 called = false
 ActiveRecord::Migration.suppress_messages { called = true }
 raise "Migration.suppress_messages failed" unless called
