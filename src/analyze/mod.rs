@@ -12903,11 +12903,12 @@ pub(crate) fn extract_ivar_assignments_in(
     // (#617).
     let mut index_writes: std::collections::BTreeMap<Symbol, (Option<Ty>, Ty)> = std::collections::BTreeMap::new();
     for (name, key, value) in walk.index_writes {
-        let key = key.filter(|k| !matches!(k, Ty::Var { .. } | Ty::Untyped | Ty::Bottom));
+        let key = key.filter(|k| !matches!(k, Ty::Var { .. } | Ty::Bottom));
         let joined = match index_writes.remove(&name) {
             Some((prev_key, prev)) => (
                 // Not dropped for one unknown key: `@h[:runs] = 1; @h[name] = 2` still writes the Symbol `:runs`.
                 match (prev_key, key) {
+                    (Some(Ty::Untyped), Some(k)) | (Some(k), Some(Ty::Untyped)) => Some(k),
                     (Some(a), Some(b)) => Some(crate::analyze::body::union_of(a, b)),
                     (Some(a), None) | (None, Some(a)) => Some(a),
                     (None, None) => None,
@@ -13146,7 +13147,8 @@ fn walk_ivar_assignments(
 /// | Nil`, a hash that is nil on some path), joins `Hash[K, incoming]`
 /// with [`body::join_ivar_slot`], the join the plain assignments use;
 /// a pending key collapses to `Str` since `[]=` writes use `key.to_s`
-/// strings in the runtime conventions here. A slot with no value yet
+/// strings in the runtime conventions here, and a key known to be untyped
+/// stays so (`@events[name] = e`, where `name` may be a Symbol). A slot with no value yet
 /// (absent, `nil` or a pending `Var`) gains `Hash[Str, incoming]`. A
 /// slot holding anything else, such as a class instance (`@hash =
 /// Foo.new`), is left alone: that class's own `[]=` runs, and the
@@ -13172,8 +13174,8 @@ fn widen_hash_ivar_value(out: &mut HashMap<Symbol, Ty>, name: &Symbol, written_k
     }
     let key = match arms.iter().find(|v| matches!(v, Ty::Hash { .. })) {
         Some(Ty::Hash { key, .. }) if !matches!(**key, Ty::Var { .. }) => match &written_key {
-            Some(w) => std::sync::Arc::new(crate::analyze::body::union_of((**key).clone(), w.clone())),
-            None => key.clone(),
+            Some(w) if !matches!(w, Ty::Untyped) => std::sync::Arc::new(crate::analyze::body::union_of((**key).clone(), w.clone())),
+            _ => key.clone(),
         },
         Some(_) => fallback(),
         None if arms.iter().all(|v| matches!(v, Ty::Nil | Ty::Var { .. })) => fallback(),
