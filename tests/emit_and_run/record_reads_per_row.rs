@@ -63,7 +63,13 @@ const MESSAGE: &str = r#"class Message < ApplicationRecord
 end
 "#;
 
-const PIN: &str = "class Pin < ApplicationRecord\n  belongs_to :room\n  default_scope { where(hidden: false) }\nend\n";
+/// A model may have a `Symbol` of its own.
+const PIN: &str = r#"class Pin < ApplicationRecord
+  Symbol = "pushpin"
+  belongs_to :room
+  default_scope { where(hidden: false) }
+end
+"#;
 
 /// The batch loaders are emitted for an app that has an `includes` in its own source.
 const CONTROLLER: &str = r#"class RoomsController < ApplicationController
@@ -172,6 +178,8 @@ open = Rooms::Open.create!(name: "hall")
 check("a model with its own reader", [open[:name], open["name"], open[:asked], open["asked"]], ["hall", "hall", :asked, "asked"])
 hall = Rooms::Hall.create!(name: "north")
 check("and one below it", [hall[:name], hall[:door], hall["door"], hall[:asked], hall["asked"]], ["north", "shut", "shut", :asked, "asked"])
+pin = Pin.first
+check("a model with a Symbol of its own", [pin[:title], pin["title"], Pin::Symbol], ["seen", "seen", "pushpin"])
 check("the owner a preload finds", Message.includes(:room).order(:id).map { |m| m.room.name }, %w[lobby lobby lobby])
 some = Message.select(:id, :title).order(:id).first
 check("a column the select left out", [error_of { some[:points] }, error_of { some["points"] }],

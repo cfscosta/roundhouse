@@ -38,7 +38,7 @@ fn freeze_name_list(method: &mut MethodDef) {
     method.body = Expr { node: Box::new(frozen), ..list };
 }
 
-/// `name = name.name if name.is_a?(Symbol)` before the `case name.to_s` of a model's `[]`: `Symbol#name` is the
+/// `name = name.name if name.is_a?(::Symbol)` before the `case name.to_s` of a model's `[]`: `Symbol#name` is the
 /// Symbol's own frozen String, where `to_s` copies it, and `to_s` of a String is that String. Only where nothing
 /// else in the method reads the name, as an app's own `[]` may.
 fn compare_a_symbol_by_its_name(method: &mut MethodDef) {
@@ -55,7 +55,7 @@ fn compare_a_symbol_by_its_name(method: &mut MethodDef) {
     if !compares_name || uses(&method.body, name) != 1 {
         return;
     }
-    let take_name = format!("def key({name})\n  {name} = {name}.name if {name}.is_a?(Symbol)\nend\n");
+    let take_name = format!("def key({name})\n  {name} = {name}.name if {name}.is_a?(::Symbol)\nend\n");
     let mut parsed = crate::runtime_src::parse_methods(&take_name).expect("record_reads: generated source parses");
     let case = method.body.clone();
     method.body = Expr::new(case.span, ExprNode::Seq { exprs: vec![parsed.remove(0).body, case] });
