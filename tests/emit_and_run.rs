@@ -88,6 +88,8 @@ mod test_helper_reopens;
 mod collection_select;
 #[path = "emit_and_run/collection_check_boxes.rs"]
 mod collection_check_boxes;
+#[path = "emit_and_run/sibling_module_calls.rs"]
+mod sibling_module_calls;
 #[path = "emit_and_run/scheduled_jobs.rs"]
 mod scheduled_jobs;
 #[path = "emit_and_run/recurring_tasks.rs"]

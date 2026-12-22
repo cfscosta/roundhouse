@@ -7819,6 +7819,15 @@ impl Analyzer {
         // any order-sensitive join) leaks into the emitted signature.
         let mut targets = targets;
         targets.sort_by(|a, b| a.0.cmp(&b.0));
+        // A module's calls on its own `self` of a method it does not define: the class that includes both answers, with
+        // its own `def` or another of its modules' (aasm's persistence module calls one its ORM module defines).
+        let mut adrift: HashMap<&ClassId, Vec<&ParamKey>> = HashMap::default();
+        for key in self.inferred_params.keys() {
+            if module_methods.get(&key.0).is_some_and(|names| !names.contains(&key.1)) {
+                adrift.entry(&key.0).or_default().push(key);
+            }
+        }
+        let mut answered: BTreeSet<(&ParamKey, ClassId)> = BTreeSet::new();
         let mut adds: Vec<(ParamKey, Vec<Ty>)> = Vec::new();
         let mut open_adds: Vec<(ParamKey, usize)> = Vec::new();
         let mut defaulted_adds: Vec<(ParamKey, usize)> = Vec::new();
@@ -7868,6 +7877,23 @@ impl Analyzer {
                             }
                         }
                     }
+                }
+            }
+            for key in queue.iter().filter_map(|m| adrift.get(m)).flatten() {
+                let answers: Vec<&ClassId> = if owned.contains(&(id.clone(), key.1.clone())) {
+                    vec![&id]
+                } else {
+                    queue.iter().filter(|m| module_methods.get(*m).is_some_and(|names| names.contains(&key.1))).collect()
+                };
+                for answer in answers {
+                    if !answered.insert((*key, answer.clone())) {
+                        continue;
+                    }
+                    let to: ParamKey = (answer.clone(), key.1.clone(), key.2);
+                    let Some(tys) = self.inferred_params.get(*key) else { continue };
+                    adds.push((to.clone(), tys.clone()));
+                    open_adds.extend((0..tys.len()).filter(|i| self.open_param_slots.contains(&((*key).clone(), *i))).map(|i| (to.clone(), i)));
+                    defaulted_adds.extend(defaulted.range(((*key).clone(), 0)..((*key).clone(), usize::MAX)).map(|(_, i)| (to.clone(), *i)));
                 }
             }
         }
