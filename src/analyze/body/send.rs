@@ -4305,6 +4305,10 @@ pub(crate) fn indexed_pluck(method: &Symbol, elem: &Ty, args: &[crate::expr::Exp
     let value = match elem {
         Ty::Hash { value, .. } if **value == Ty::Untyped => Ty::Untyped,
         Ty::Hash { value, .. } => super::union_of((**value).clone(), Ty::Nil),
+        // A row of an Array of Arrays (`pairs.pluck(0)`): an Integer index, nil past its end.
+        Ty::Array { elem } if matches!(key.ty, Some(Ty::Int)) || matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Int { .. } }) => {
+            if **elem == Ty::Untyped { Ty::Untyped } else { super::union_of((**elem).clone(), Ty::Nil) }
+        }
         Ty::Untyped | Ty::Var { .. } => Ty::Untyped,
         Ty::Union { variants } => variants
             .iter()
@@ -5774,7 +5778,7 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         | "all?" | "none?" | "nil?" | "is_a?" | "kind_of?" | "instance_of?" | "respond_to?" | "=="
         | "!=" | "===" | "equal?" | "eql?" => Ty::Bool,
         // Rails' `to_h` answers a Hash with indifferent access whatever the Parameters held.
-        "to_h" | "to_unsafe_h" if block_ret.is_none() => crate::analyze::indifferent::of(pv()),
+        "to_h" | "to_unsafe_h" | "to_unsafe_hash" if block_ret.is_none() => crate::analyze::indifferent::of(pv()),
         "each" | "each_pair" | "each_value" | "each_key" | "each_with_index" | "reverse_each"
         | "select" | "filter" | "reject" | "compact" | "uniq" | "sort" | "sort_by" | "reverse"
         | "merge" | "except" | "slice" | "permit" | "permit!" | "require"
