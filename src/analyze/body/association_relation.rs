@@ -46,6 +46,16 @@ impl<'a> BodyTyper<'a> {
     /// one, is lowered to its relation. Other records of a model there are ones Rails' `where` would not answer either.
     pub(super) fn relation_argument(&self, arg: &Expr, ctx: &Ctx) -> Option<Result<Ty, ()>> {
         let is_model = |id: &ClassId| self.classes().get(id).is_some_and(|c| c.table.is_some() || c.active_record_model);
+        // A model's own query (`Comment.where(…)`, `Comment.all`): the lowering loads it into records in argument position.
+        let mut cur = arg;
+        while let ExprNode::Send { recv: Some(r), .. } = &*cur.node {
+            if let ExprNode::Const { path } = &*r.node
+                && is_model(&ClassId(Symbol::from(path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::"))))
+            {
+                return Some(Err(()));
+            }
+            cur = r;
+        }
         let Some(Ty::Array { elem }) = arg.ty.as_ref() else {
             // A union holding records may be them at run time, and they answer no `where`.
             let records = matches!(arg.ty.as_ref(), Some(Ty::Union { variants }) if variants.iter().any(|v| matches!(v,

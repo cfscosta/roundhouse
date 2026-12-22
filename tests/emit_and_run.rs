@@ -21857,6 +21857,9 @@ mod zone_strptime;
 #[path = "emit_and_run/numeric_rationalize.rs"]
 mod numeric_rationalize;
 
+#[path = "emit_and_run/array_rows_pluck.rs"]
+mod array_rows_pluck;
+
 #[path = "emit_and_run/date_error.rs"]
 mod date_error;
 

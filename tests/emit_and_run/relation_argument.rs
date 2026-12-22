@@ -70,3 +70,36 @@ fn another_owners_all_extension_leaves_this_association_seeded() {
     run.assert_passes();
     assert!(run.stdout.contains("relation argument passed"), "{}", run.stdout);
 }
+
+/// A concern's controller helper (`scoped(scope)`), spliced into the controller, takes the relation each call hands
+/// it: `scoped(@article.comments)` answers the association's own relation rather than a union over every call, so
+/// the chain reaches that model's scope.
+fn scoped_app() -> emit_and_run::Overlay {
+    app()
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  scope :newest_first, -> { order(created_at: :desc) }\n")
+        .write(
+            "app/controllers/concerns/scoped.rb",
+            "module Scoped\n  extend ActiveSupport::Concern\n\n  private\n\n  def scoped(scope, column: :id)\n    return scope unless params[:only]\n\n    scope.where(column => params[:only])\n  end\nend\n",
+        )
+        .edit("app/controllers/articles_controller.rb", "class ArticlesController < ApplicationController\n", "class ArticlesController < ApplicationController\n  include Scoped\n")
+        .edit("app/controllers/articles_controller.rb", "    @articles = Article.includes(:comments).order(created_at: :desc)", "    @articles = Article.includes(:comments).newest_first")
+        .edit("app/controllers/articles_controller.rb", "  def show\n  end", "  def show\n    @commenters = scoped(@article.comments).by_commenter.map(&:commenter)\n    @first = scoped(@article.comments, column: :article_id).by_commenter.first\n  end")
+}
+
+#[test]
+fn a_controller_helper_answers_the_relation_each_call_hands_it() {
+    let errors = scoped_app().check_errors();
+    assert!(errors.is_empty(), "{errors:#?}");
+    let run = scoped_app().run_test("test/controllers/articles_controller_test.rb");
+    run.assert_passes();
+}
+
+/// A model's own query handed to the same helper (`scoped(Article.all)`) is loaded into records in argument
+/// position, so the helper's `where` would meet an Array: reported, not emitted to raise.
+#[test]
+fn a_models_query_handed_to_a_relation_parameter_is_reported() {
+    let errors = scoped_app()
+        .edit("app/controllers/articles_controller.rb", "    @articles = Article.includes(:comments).newest_first", "    @articles = scoped(Article.all).newest_first")
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("records passed as a relation")), "{errors:#?}");
+}
