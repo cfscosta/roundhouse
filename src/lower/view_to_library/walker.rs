@@ -665,7 +665,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             } else {
                 seq(inner_stmts)
             };
-            let block_lambda = Expr::new(
+            let mut block_lambda = Expr::new(
                 Span::synthetic(),
                 ExprNode::Lambda { rest_param: rest_param.clone(), extra_params: extra_params.clone(),
                     params: params.clone(),
@@ -675,6 +675,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                     block_style: *block_style,
                 },
             );
+            block_lambda.set_hint(*block.hint());
             vec![Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
@@ -2349,6 +2350,21 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
             call.decisions |= e.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
             return call;
         }
+    }
+    // Expression-position block-less `tag.<element>(...)` (e.g.
+    // `cond ? link_to(...) : tag.span("...", **badge)`): lower to an inline
+    // html-safe string via `ActionView::ViewHelpers.raw(...)`.
+    if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node
+        && matches!(
+            &*r.node,
+            ExprNode::Send { recv: None, method: m, args: tag_args, block: None, .. }
+                if m.as_str() == "tag" && tag_args.is_empty()
+        )
+        && !ctx.is_local("tag")
+    {
+        let mut built = super::form_with::emit_tag_builder_void_or_content_expr(method.as_str(), args, ctx);
+        built.inherit_span(e.span);
+        return built;
     }
     // `turbo_frame_tag(...) [do ... end]` in expression / assignment RHS
     // position (e.g. `<% filter_fields = turbo_frame_tag(...) do %>...<% end %>`).

@@ -362,7 +362,8 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     // Each unique resource yields one `<Resource>Params` synthesized
     // class plus the (resource, fields, class_id) record we need to
     // rewrite controller bodies + register the class with the typer.
-    let mut params_specs = self::params::collect_specs(controllers);
+    let mut params_specs =
+        self::params::collect_specs_with_strict_expect(controllers, format_breadth.json_any);
     params_specs.mark_file_fields(models);
     params_specs.carry_nested(carry_nested_params, true);
     self::typed_update::mark_model_resources(&mut params_specs, models, schema);
@@ -991,6 +992,16 @@ pub(crate) fn alias_methods(controller: &Controller) -> impl Iterator<Item = (Sy
     })
 }
 
+/// The method `name` is in the controller itself: an alias is followed to
+/// what `apply_alias_methods` copies for it.
+fn own_method<'a>(controller: &'a Controller, name: &Symbol) -> Option<&'a Action> {
+    let copied = alias_method_pairs(controller)
+        .into_iter()
+        .rev()
+        .fold(name.clone(), |name, (new_name, old_name)| if new_name == name { old_name } else { name });
+    [&copied, name].into_iter().find_map(|name| controller.actions().find(|a| &a.name == name))
+}
+
 fn apply_alias_methods(controller: &Controller, methods: &mut Vec<MethodDef>) {
     for (new_name, old_name) in alias_method_pairs(controller) {
         let Some(old) = methods.iter().find(|m| m.name == old_name).cloned() else {
@@ -1309,7 +1320,7 @@ fn build_methods(
         // so no ancestor can speak for it.
         let settled: crate::det::HashSet<Symbol> = privs
             .iter()
-            .filter(|a| self::params::first_permit_in(&a.body).is_some())
+            .filter(|a| self::params::first_permit_in_with(&a.body, params_specs.strict_dynamic_expect).is_some())
             .map(|a| a.name.clone())
             .collect();
         let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
@@ -1422,13 +1433,22 @@ fn build_methods(
     // Every own method counts, routed or not, and so do its parameter
     // defaults. A dynamic send whose name is not a literal
     // (`send(params[:step])`) may reach any of them, so it keeps every
-    // target.
+    // target. A handler of `rescue_from`, here or above, calls the method it
+    // names or those its block does, and an alias needs the method it copies.
     let mut called_by_bodies: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     let mut sends_dynamically = false;
     for a in publics.iter().chain(helper_publics.iter()).chain(privs.iter()) {
         collect_self_send_names(&a.body, &mut called_by_bodies, &mut sends_dynamically);
         for default in a.formal_params().iter().filter_map(|p| p.default.as_ref()) {
             collect_self_send_names(default, &mut called_by_bodies, &mut sends_dynamically);
+        }
+    }
+    for handler in collect_rescue_handlers(controller, all_controllers, format_breadth) {
+        collect_self_send_names(&handler.body, &mut called_by_bodies, &mut sends_dynamically);
+    }
+    for (new_name, old_name) in alias_method_pairs(controller).into_iter().rev() {
+        if called_by_bodies.contains(&new_name) {
+            called_by_bodies.insert(old_name);
         }
     }
     let filter_target_names: crate::det::HashSet<&Symbol> = before_filters
@@ -1627,6 +1647,7 @@ fn build_methods(
             &missing,
             controller.csp_header,
             /*emit_entry_guards=*/ !wrapped_pa,
+            format_breadth.json_any,
         );
         // Assembly adds expressions after action lowering. Route-helper
         // rewriting is idempotent and must still cover the final dispatcher;
@@ -2688,17 +2709,7 @@ fn build_filter_preamble(
         }
         Some(f)
     };
-    // Rails' `forgery_protection_strategy` is a class attribute: the last `protect_from_forgery` up the chain sets
-    // it for the one callback, wherever that callback sits; the implicit default is `:exception`.
-    let forgery_strategy = chain
-        .iter()
-        .copied()
-        .chain(std::iter::once(controller))
-        .flat_map(|c| c.filters())
-        .filter_map(|f| f.forgery_strategy.as_ref())
-        .last()
-        .map(|s| s.as_str().to_string())
-        .unwrap_or_default();
+    let forgery_strategy = forgery_strategy(controller, &chain);
     let push_call = |f: &Filter, preamble: &mut Vec<PreambleStmt>| {
         let Some(f) = narrow(f) else { return };
         let f = &f;
@@ -2708,7 +2719,7 @@ fn build_filter_preamble(
             // answers 422 on a forged request — so the chain halts
             // after it.
             if f.target.as_str() == VERIFY_AUTHENTICITY_TOKEN {
-                let handler = match forgery_strategy.as_str() {
+                let handler = match forgery_strategy {
                     "null_session" => Some("verify_authenticity_token_or_null_session"),
                     "reset_session" => Some("verify_authenticity_token_or_reset_session"),
                     _ => None,
@@ -3116,10 +3127,14 @@ fn resolve_formats_only_render(e: &mut Expr, template: &Symbol) {
 /// The ancestors' `<x>_params` helpers `controller` reaches and does not
 /// declare a permit list for itself, nearest ancestor first: the
 /// inherited half of the helper set its call sites are rewritten with.
-pub(super) fn inherited_params_helpers(controller: &Controller, all: &[Controller]) -> Vec<Action> {
+pub(super) fn inherited_params_helpers(
+    controller: &Controller,
+    all: &[Controller],
+    strict_dynamic_expect: bool,
+) -> Vec<Action> {
     let settled: crate::det::HashSet<Symbol> = controller
         .actions()
-        .filter(|a| self::params::first_permit_in(&a.body).is_some())
+        .filter(|a| self::params::first_permit_in_with(&a.body, strict_dynamic_expect).is_some())
         .map(|a| a.name.clone())
         .collect();
     let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
@@ -3264,11 +3279,12 @@ fn overlaid(controller: &Controller, all: &[Controller]) -> bool {
         .any(|c| c.actions().any(|a| a.name.as_str() == name))
 }
 
-fn ancestor_chain<'a>(controller: &Controller, all: &'a [Controller]) -> Vec<&'a Controller> {
+pub(crate) fn ancestor_chain<'a>(controller: &Controller, all: &'a [Controller]) -> Vec<&'a Controller> {
     let mut chain: Vec<&'a Controller> = Vec::new();
     let mut cur = controller.parent.as_ref();
     while let Some(pid) = cur {
-        if chain.len() >= 8 {
+        // As long as the whole list: it goes round.
+        if chain.len() >= all.len() {
             break;
         }
         let Some(p) = all.iter().find(|c| &c.name == pid) else { break };
@@ -3492,17 +3508,37 @@ fn answers_within(
     found
 }
 
+/// Rails' `forgery_protection_strategy` is a class attribute: the last
+/// `protect_from_forgery` up the chain sets it for the one callback, wherever
+/// that callback sits; the implicit default is `:exception`.
+pub(crate) fn forgery_strategy<'a>(controller: &'a Controller, ancestors: &[&'a Controller]) -> &'a str {
+    ancestors
+        .iter()
+        .copied()
+        .chain(std::iter::once(controller))
+        .flat_map(|c| c.filters())
+        .filter_map(|f| f.forgery_strategy.as_ref())
+        .last()
+        .map_or("exception", |s| s.as_str())
+}
+
 /// The body a receiverless call of `name` runs on this controller: its own
 /// method's, or its nearest ancestor's (`ancestors` is root first, as
 /// [`ancestor_chain`] gives them). One that calls `super` brings the next
-/// one with it.
+/// one with it. Above them all the runtime has a `verify_authenticity_token`,
+/// which answers 422 under most strategies: under the others it answers
+/// nothing, and a check for an answer finds none.
 fn visit_method(controller: &Controller, ancestors: &[&Controller], name: &Symbol, visit: &mut dyn FnMut(&Expr)) {
     for c in std::iter::once(controller).chain(ancestors.iter().rev().copied()) {
         let Some(m) = c.actions().find(|m| &m.name == name) else { continue };
         visit(&m.body);
         if !calls_super(&m.body) {
-            break;
+            return;
         }
+    }
+    if name.as_str() == VERIFY_AUTHENTICITY_TOKEN {
+        let head = ExprNode::Send { recv: None, method: Symbol::from("head"), args: vec![], block: None, parenthesized: true };
+        visit(&Expr::new(Span::synthetic(), head));
     }
 }
 
@@ -3684,7 +3720,7 @@ fn insert_baseline_controller_methods(info: &mut crate::analyze::ClassInfo) {
 /// and `with:` naming a handler method. A block PARAMETER binds the
 /// exception; a `with:` handler is called with it when the method takes
 /// one, and bare when it does not — Rails allows both arities and the
-/// method is on this controller, so the arity is known here.
+/// method is on this controller or above it, so the arity is known here.
 ///
 /// Anything else — a splat of classes, a String class name, a `with:`
 /// whose value is not a Symbol — is left alone rather than guessed at:
@@ -3700,10 +3736,30 @@ fn collect_rescue_handlers(
     // Inherited declarations precede subclass declarations; last wins.
     let mut chain = ancestor_chain(controller, all_controllers);
     chain.push(controller);
-    for c in chain {
-        let handler_arity = |name: &Symbol| -> Option<usize> {
-            c.actions().find(|a| &a.name == name).map(|a| a.params.fields.len())
+    // The method a `with:` names is called on this controller: its own, or
+    // the nearest ancestor's, whichever class declares the handler. Rails
+    // calls it bare where its arity is 0 and hands it the exception
+    // otherwise, so an optional parameter, a rest or `(...)` takes it.
+    let takes_exception = |name: &Symbol| {
+        let arity = |c: &&Controller| -> Option<(usize, bool)> {
+            if let Some(a) = own_method(c, name) {
+                let optional = !a.opt_params.is_empty()
+                    || a.rest_param.is_some()
+                    || a.anonymous_formal == Some(crate::dialect::AnonymousFormal::Forwarding);
+                return Some((a.params.fields.len(), optional));
+            }
+            // `attr_reader :handler` is a method of no parameters, and the
+            // nearest class's reader is what Rails calls.
+            collect_attr_accessor_methods(c).into_iter().find(|m| &m.name == name).map(|m| (m.params.len(), false))
         };
+        chain.iter().rev().find_map(|c| arity(&c)).is_some_and(|(required, optional)| match required {
+            0 => optional,
+            // Two required parameters raise in Rails, which hands the handler
+            // one exception; here the call stays bare, as on main.
+            required => required == 1,
+        })
+    };
+    for &c in &chain {
         // A declaration under a class-body `if`/`unless Rails.env.<env>?` is registered or not as the class loads; the
         // environment does not change after, so its handler re-raises where the condition says it was never declared.
         let mut guards: Vec<Expr> = Vec::new();
@@ -3772,8 +3828,7 @@ fn collect_rescue_handlers(
             }
             let body = match (&with, block) {
                 (Some(name), _) => {
-                    let takes_exception = handler_arity(name) == Some(1);
-                    let args = if takes_exception {
+                    let args = if takes_exception(name) {
                         vec![Expr::new(
                             span,
                             ExprNode::Var { id: crate::ident::VarId(0), name: exc.clone() },
@@ -4152,7 +4207,7 @@ fn action_to_method(
         // The request's path parameters, which its views take: the same Hash the runtime's `path_parameters` is.
         Ty::Hash { key: Ty::Str.into(), value: Ty::Str.into() }
     } else if !is_public && method_name.ends_with("_params") {
-        let spec = self::params::first_permit_in(&a.body)
+        let spec = self::params::first_permit_in_with(&a.body, params_specs.strict_dynamic_expect)
             .and_then(|(resource, fields, nested)| params_specs.find(&resource, &fields, &nested));
         if let Some(spec) = spec {
             Ty::Class { id: spec.class_id.clone(), args: vec![].into() }
@@ -4622,7 +4677,7 @@ fn lower_action_body(
     let with_nested_params = self::params::rewrite_nested_lookups(
         &with_response_location, params_privs, &json_privs, params_specs,
     );
-    let with_params = rewrite_params(&with_nested_params);
+    let with_params = rewrite_params(&with_nested_params, format_breadth.json_any);
     // After bare `params.expect(...)` / `params.require(:r).permit(...)`
     // canonicalize via `rewrite_params`, replace each permit chain with
     // the typed factory `<Resource>Params.from_raw(@params)`. The
