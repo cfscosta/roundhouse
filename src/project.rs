@@ -13244,6 +13244,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // anything the emit produces at the same path wins.
     let mut data = Vec::new();
     walk_data_files_into(fixture, &mut data)?;
+    carry_source_file_path_targets(app, fixture, &files, &mut data);
     files.splice(0..0, data);
 
     let mut files = dedupe_last_wins(files);
@@ -17306,14 +17307,73 @@ fn walk_dir_into_skipping(
 /// `DatabaseYml`), and anything named for credentials, secrets, passwords
 /// or keys. Encrypted material (`*.ejson`, `credentials.yml.enc`,
 /// `master.key`) has no data extension and is never copied.
+fn has_dot_ext(lower: &str, ext: &str) -> bool {
+    lower.match_indices(ext).any(|(idx, _)| {
+        let end = idx + ext.len();
+        end == lower.len() || lower.as_bytes()[end] == b'.'
+    })
+}
+
+fn is_secret_data_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.split('.').next().unwrap_or(lower.as_str());
+    [
+        "credential",
+        "secret",
+        "password",
+        "token",
+        "master.key",
+        "private_key",
+        "private-key",
+        "privkey",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+        || matches!(
+            stem,
+            "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | "id_dsa"
+                | "id_xmss"
+                | "id_ed25519_sk"
+                | "id_ecdsa_sk"
+                | "netrc"
+        )
+        || [
+            ".key",
+            ".pem",
+            ".p12",
+            ".pfx",
+            ".jks",
+            ".keystore",
+            ".ejson",
+            ".enc",
+            ".der",
+            ".env",
+            ".ppk",
+            ".gpg",
+            ".asc",
+        ]
+        .iter()
+        .any(|ext| has_dot_ext(&lower, ext))
+}
+
 fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
-    fn data_file(name: &str) -> bool {
-        let name = name.strip_suffix(".erb").unwrap_or(name);
-        [".yml", ".yaml", ".json"].iter().any(|ext| name.ends_with(ext))
-    }
-    fn secret(name: &str) -> bool {
+    fn is_yaml_name(name: &str) -> bool {
         let lower = name.to_ascii_lowercase();
-        ["credential", "secret", "password", "master.key"].iter().any(|word| lower.contains(word)) || lower.ends_with(".key")
+        has_dot_ext(&lower, ".yml") || has_dot_ext(&lower, ".yaml")
+    }
+    fn data_file(rel: &str, name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        let stripped = lower.strip_suffix(".erb").unwrap_or(&lower);
+        if [".yml", ".yaml", ".json"].iter().any(|ext| stripped.ends_with(ext)) {
+            return true;
+        }
+        // Non-Ruby data, template, and helper script files under `config/` and
+        // `script/` (e.g. `config/board_usage.md`, `script/docker-address-pools`)
+        // read via `Rails.root.join(...)`.
+        (rel.starts_with("config/") || rel.starts_with("script/")) && !lower.ends_with(".rb")
     }
     let canonical_root = fs::canonicalize(root).ok();
     let mut stack = vec![(root.to_path_buf(), String::new())];
@@ -17323,7 +17383,7 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || secret(&name) {
+            if name.starts_with('.') || is_secret_data_name(&name) {
                 continue;
             }
             let Ok(ty) = entry.file_type() else { continue };
@@ -17334,21 +17394,30 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
             // The target must pass the same exclusions as a file at its own
             // path would: a `config/data.yml` linking to `config/secrets.yml`
             // or `config/database.yml` is not carried.
-            let linked_file = ty.is_symlink()
-                && fs::metadata(entry.path()).is_ok_and(|m| m.is_file())
-                && fs::canonicalize(entry.path()).is_ok_and(|target| {
-                    let Some(inside) = canonical_root.as_ref().and_then(|r| target.strip_prefix(r).ok()) else {
-                        return false;
-                    };
+            let linked_target = if ty.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_file()) {
+                fs::canonicalize(entry.path()).ok().and_then(|target| {
+                    let inside = canonical_root.as_ref().and_then(|r| target.strip_prefix(r).ok())?;
                     let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
                     let excluded = parts.iter().enumerate().any(|(i, part)| {
                         part.starts_with('.')
-                            || secret(part)
+                            || is_secret_data_name(part)
                             || (i + 1 < parts.len() && SKIP_DIRS.contains(&part.as_str()))
                             || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
                     });
-                    !excluded && parts.join("/") != "config/database.yml" && parts.last().is_some_and(|last| data_file(last))
-                });
+                    let inside_rel = parts.join("/");
+                    let last = parts.last()?;
+                    if !excluded
+                        && !inside_rel.eq_ignore_ascii_case("config/database.yml")
+                        && data_file(&inside_rel, last)
+                    {
+                        Some(last.clone())
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             if ty.is_dir() {
                 // `out/` is the CLI's default output root (`out/<target>`):
                 // walking it would carry the previous emit into the next one.
@@ -17356,15 +17425,115 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
                 if !SKIP_DIRS.contains(&name.as_str()) && !top_skip {
                     stack.push((entry.path(), format!("{rel}/")));
                 }
-            } else if (ty.is_file() || linked_file) && data_file(&name) && rel != "config/database.yml" {
+            } else if (ty.is_file() || linked_target.is_some())
+                && data_file(&rel, &name)
+                && !rel.eq_ignore_ascii_case("config/database.yml")
+            {
                 // Not UTF-8: `collect_binary_assets` carries what it can.
                 if let Ok(content) = fs::read_to_string(entry.path()) {
+                    let is_yaml = is_yaml_name(&name)
+                        || linked_target.as_deref().is_some_and(is_yaml_name);
+                    if is_yaml && yaml_contains_literal_credentials(&content) {
+                        continue;
+                    }
                     out.push((rel, content));
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Carry the original source `.rb` file for any relocated app file that reads
+/// `__FILE__` (`SOURCE_FILE_PATH`) when the emitted tree puts its compiled code
+/// elsewhere (e.g. `app/helpers/application_helper.rb` emitted under
+/// `app/models/application_helper.rb`), so runtime reads like
+/// `Digest::SHA256.file(__FILE__)` resolve to the real file.
+///
+/// Files under `app/models/`, `app/controllers/`, and `app/views/` are skipped:
+/// those directories are swept by aggregators and never need raw un-lowered
+/// copies (e.g. spliced concern macros referencing `ActiveSupport::Concern`).
+fn carry_source_file_path_targets(
+    app: &App,
+    fixture: &Path,
+    emitted: &[(String, String)],
+    out: &mut Vec<(String, String)>,
+) {
+    use crate::expr::{Expr, ExprNode, Literal, SOURCE_FILE_PATH};
+    use std::collections::BTreeSet;
+
+    fn collect(expr: &Expr, paths: &mut BTreeSet<String>) {
+        if expr.decisions & SOURCE_FILE_PATH != 0
+            && let ExprNode::Lit { value: Literal::Str { value } } = &*expr.node
+            && value.ends_with(".rb")
+        {
+            paths.insert(value.clone());
+        }
+        expr.node.for_each_child(&mut |c| collect(c, paths));
+    }
+
+    let mut needed = BTreeSet::new();
+    crate::lower::for_each_emit_body_ref(app, &mut |e| collect(e, &mut needed));
+    for lc in &app.library_classes {
+        for (_, val) in &lc.constants {
+            collect(val, &mut needed);
+        }
+        for init in &lc.class_ivar_initializers {
+            collect(init, &mut needed);
+        }
+    }
+    for m in &app.models {
+        for item in &m.body {
+            if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item {
+                collect(expr, &mut needed);
+            }
+        }
+    }
+
+    let existing: std::collections::HashSet<String> = emitted
+        .iter()
+        .chain(out.iter())
+        .map(|(p, _)| p.clone())
+        .collect();
+    let canonical_root = fs::canonicalize(fixture).ok();
+    for rel in needed {
+        if existing.contains(&rel)
+            || rel.starts_with("app/models/")
+            || rel.starts_with("app/controllers/")
+            || rel.starts_with("app/views/")
+        {
+            continue;
+        }
+        let path = Path::new(&rel);
+        if path.is_absolute()
+            || path.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        if path
+            .components()
+            .any(|c| is_secret_data_name(&c.as_os_str().to_string_lossy()))
+        {
+            continue;
+        }
+        let full = fixture.join(path);
+        let inside_root = canonical_root.as_ref().is_none_or(|root| {
+            fs::canonicalize(&full).is_ok_and(|target| {
+                target.strip_prefix(root).is_ok_and(|inside| {
+                    !inside.components().any(|c| {
+                        let part = c.as_os_str().to_string_lossy();
+                        part.starts_with('.') || is_secret_data_name(&part)
+                    })
+                })
+            })
+        });
+        if full.is_file()
+            && inside_root
+            && let Ok(content) = fs::read_to_string(&full)
+        {
+            out.push((rel, content));
+        }
+    }
 }
 
 /// Carry literal `Rails.root.join(...)` files referenced by the app or its tests
@@ -18182,18 +18351,44 @@ mod tests {
     fn a_symlinked_data_file_is_carried_only_when_its_target_would_be() {
         let root = std::env::temp_dir().join(format!("rh-data-links-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(root.join("config/deploy")).unwrap();
+        fs::create_dir_all(root.join("script")).unwrap();
         fs::write(root.join("config/real.yml"), "a: 1\n").unwrap();
+        fs::write(root.join("config/board_usage.md"), "# usage\n").unwrap();
+        fs::write(root.join("script/docker-address-pools"), "10.0.0.0/8\n").unwrap();
         fs::write(root.join("config/secrets.yml"), "secret_key_base: x\n").unwrap();
         fs::write(root.join("config/database.yml"), "test: {}\n").unwrap();
+        fs::write(root.join("config/api_token.txt"), "tok_123\n").unwrap();
+        fs::write(root.join("config/deploy/id_rsa"), "PRIVATE KEY\n").unwrap();
+        fs::write(root.join("config/deploy/id_ed25519"), "PRIVATE KEY\n").unwrap();
+        fs::write(root.join("config/server.pem.erb"), "PEM\n").unwrap();
+        fs::write(root.join("config/server.key.bak"), "KEY\n").unwrap();
+        fs::write(root.join("config/app.env.local"), "SECRET=1\n").unwrap();
+        fs::write(root.join("config/service.YML"), "password: example\n").unwrap();
+        fs::write(root.join("config/safe.YML"), "timeout: 5\n").unwrap();
+        fs::write(root.join("config/database.YML"), "test: {}\n").unwrap();
         std::os::unix::fs::symlink(root.join("config/real.yml"), root.join("config/alias.yml")).unwrap();
         std::os::unix::fs::symlink(root.join("config/secrets.yml"), root.join("config/data.yml")).unwrap();
         std::os::unix::fs::symlink(root.join("config/database.yml"), root.join("config/db.yml")).unwrap();
+        std::os::unix::fs::symlink(root.join("config/service.YML"), root.join("config/service_alias.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("config/api_token.txt"), root.join("config/token_alias.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("config/api_token.txt"), root.join("config/notes.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("config/deploy/id_rsa"), root.join("config/deploy/readme.md")).unwrap();
         let mut out = Vec::new();
         walk_data_files_into(&root, &mut out).unwrap();
-        let carried: Vec<&str> = out.iter().map(|(path, _)| path.as_str()).collect();
+        let mut carried: Vec<&str> = out.iter().map(|(path, _)| path.as_str()).collect();
+        carried.sort_unstable();
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(carried, ["config/alias.yml", "config/real.yml"]);
+        assert_eq!(
+            carried,
+            [
+                "config/alias.yml",
+                "config/board_usage.md",
+                "config/real.yml",
+                "config/safe.YML",
+                "script/docker-address-pools",
+            ]
+        );
     }
 
     #[test]

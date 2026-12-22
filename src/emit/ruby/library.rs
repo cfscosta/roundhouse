@@ -12264,6 +12264,12 @@ fn emit_library_class_decl_inner(
         .filter(|class| **class != name && descends(class))
         .filter_map(|class| resolve(&class.split("::").map(str::to_string).collect(), false))
         .collect();
+    // A base class with subclasses (e.g. `ApplicationController`) that renders
+    // a view must require `app/views` AFTER the class body: a view can require
+    // one of its subclasses, and loading `app/views` at the top would reopen the
+    // subclass before `class ApplicationController` is defined.
+    let has_subclasses = !subclass_requires.is_empty() || parents.values().any(|p| *p == name);
+    let views_require = has_subclasses.then(|| relpath(&out_dir, "app/views"));
     let mut tail_requires: BTreeSet<String> = BTreeSet::new();
     let factory_methods: Vec<&MethodDef> = lc
         .constants
@@ -12284,7 +12290,7 @@ fn emit_library_class_decl_inner(
             body_requires.extend(paths.iter().filter_map(|p| resolve(p, true)));
         } else {
             for r in resolve_all(&m.body, false) {
-                if subclass_requires.contains(&r) {
+                if subclass_requires.contains(&r) || views_require.as_ref() == Some(&r) {
                     tail_requires.insert(r);
                 } else {
                     body_requires.insert(r);
