@@ -476,7 +476,7 @@ module ActiveRecord
     def sql_unquoted: (String name) -> String
     def pick: (*(String | Symbol) cols) -> untyped
     def ids: () -> Array[Integer]
-    def find: (Integer | Float | String | Array[Integer | Float | String] | nil id) -> untyped
+    def find: (?(Integer | Float | String | Array[Integer | Float | String] | nil) id) ?{ (Base) -> untyped } -> untyped
     def find_primary_key: (Integer | Float | String | Array[Integer | Float | String] | nil id) -> (Base | Array[Base])
     def friendly: () -> Relation
     def friendly!: () -> Relation
