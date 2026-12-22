@@ -49,16 +49,21 @@ impl<'a> BodyTyper<'a> {
         // A model's own query (`Comment.where(…)`, `Comment.all`): the lowering loads it into records in argument position.
         let self_ty = if ctx.class_side { None } else { ctx.self_ty.as_ref() };
         let mut cur = arg;
+        let mut steps: Vec<(&Symbol, bool)> = Vec::new();
         // Not a has_many read the seed takes (`Article.first.comments`): that one is handed over as its relation.
         while let ExprNode::Send { recv: Some(r), method, block, .. } = &*cur.node {
             if self.seeded_has_many_read(cur, self_ty) {
                 break;
             }
-            // Records an association read was loaded into (`comments.select { … }`) answer no `where` either.
-            if self.seeded_has_many_read(r, self_ty)
-                && (block.is_some() || !crate::lower::scope_chain::is_relation_chain_method(method.as_str()))
-            {
-                return Some(Err(()));
+            steps.push((method, block.is_some()));
+            // Records an association read was loaded into (`comments.where(…).select { … }`) answer no `where` either.
+            if self.seeded_has_many_read(r, self_ty) {
+                let Some(Ty::Array { elem }) = r.ty.as_ref() else { break };
+                let Ty::Class { id: target, .. } = &**elem else { break };
+                if steps.iter().any(|(step, with_block)| *with_block || !self.is_relation_step(target, step)) {
+                    return Some(Err(()));
+                }
+                break;
             }
             if let ExprNode::Const { path } = &*r.node
                 && is_model(&ClassId(Symbol::from(path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::"))))

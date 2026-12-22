@@ -3948,11 +3948,20 @@ fn analyzed_record_return(controller: &Controller, name: &Symbol, sig: &Ty) -> T
 }
 
 fn has_return(e: &Expr) -> bool {
-    if matches!(&*e.node, ExprNode::Return { .. }) {
-        return true;
+    match &*e.node {
+        ExprNode::Return { .. } => return true,
+        ExprNode::Lambda { .. } => return false,
+        // Not skipped with the other lambdas: a `return` in a call's own block leaves the method.
+        ExprNode::Send { block: Some(b), method, .. } if !matches!(method.as_str(), "lambda" | "define_method") => {
+            if matches!(&*b.node, ExprNode::Lambda { body, .. } if has_return(body)) {
+                return true;
+            }
+        }
+        ExprNode::Apply { block: Some(b), .. } if matches!(&*b.node, ExprNode::Lambda { body, .. } if has_return(body)) => return true,
+        _ => {}
     }
     let mut found = false;
-    e.node.for_each_child(&mut |c| found = found || (!matches!(&*c.node, ExprNode::Lambda { .. }) && has_return(c)));
+    e.node.for_each_child(&mut |c| found = found || has_return(c));
     found
 }
 
