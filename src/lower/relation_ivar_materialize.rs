@@ -132,6 +132,19 @@ fn assigned_relation(expr: &Expr, name: &Symbol) -> Option<ClassId> {
     found
 }
 
+/// Whether `expr` calls a method on `@name`, whichever: a relation answers what an Array does, and not the other way
+/// round (`@comments.exists?`, an app's scope).
+fn calls_on(expr: &Expr, name: &Symbol) -> bool {
+    if let ExprNode::Send { recv: Some(recv), .. } = &*expr.node
+        && matches!(&*recv.node, ExprNode::Ivar { name: n } if n == name)
+    {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| found = found || calls_on(c, name));
+    found
+}
+
 /// Whether `expr` queries `@name` as a relation: a query method on it, or a method that queries the parameter it is
 /// handed to (`ids(@deals)`).
 fn queries(expr: &Expr, name: &Symbol, params: &RelationParams) -> bool {
@@ -153,24 +166,46 @@ fn queries(expr: &Expr, name: &Symbol, params: &RelationParams) -> bool {
 }
 
 /// The value of the last statement, read again after what is put behind it: the statement is bound to a local where it
-/// is not an assignment already. `None` for one that has no value to bind (`return`, `if`).
+/// is not an assignment already. A `return` gives up its value the same way, and the read returns it.
 fn kept_value(exprs: &mut [Expr]) -> Option<Expr> {
     let last = exprs.last_mut()?;
-    let (span, ty) = (last.span, last.ty.clone());
-    let read = match &*last.node {
-        ExprNode::Assign { target: LValue::Ivar { name }, .. } => ExprNode::Ivar { name: name.clone() },
-        ExprNode::Assign { target: LValue::Var { id, name }, .. } => ExprNode::Var { id: *id, name: name.clone() },
-        ExprNode::Send { .. } => {
-            let name = Symbol::from("__rh_value");
-            let value = std::mem::replace(last, Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
-            *last = Expr::new(span, ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: name.clone() }, value });
-            last.ty = ty.clone();
-            ExprNode::Var { id: crate::ident::VarId(0), name }
+    let span = last.span;
+    match &*last.node {
+        ExprNode::Assign { target: LValue::Ivar { name }, .. } => {
+            let mut read = Expr::new(span, ExprNode::Ivar { name: name.clone() });
+            read.ty = last.ty.clone();
+            return Some(read);
         }
-        _ => return None,
+        ExprNode::Assign { target: LValue::Var { id, name }, .. } => {
+            let mut read = Expr::new(span, ExprNode::Var { id: *id, name: name.clone() });
+            read.ty = last.ty.clone();
+            return Some(read);
+        }
+        // No value to bind.
+        ExprNode::Assign { .. } | ExprNode::MultiAssign { .. } | ExprNode::OpAssign { .. } | ExprNode::While { .. } => return None,
+        _ => {}
+    }
+    // Not a fixed name: a callback may hold an app's local of it.
+    let name = Symbol::from(format!("__rh_value_{}_{}", span.file.0, span.start));
+    let statement = std::mem::replace(last, Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
+    let (value, returns) = match *statement.node {
+        ExprNode::Return { value } => (value, true),
+        node => {
+            let mut value = Expr::new(span, node);
+            value.ty = statement.ty;
+            value.decisions = statement.decisions;
+            (value, false)
+        }
     };
-    let mut read = Expr::new(span, read);
-    read.ty = ty;
+    let ty = value.ty.clone();
+    let mut read = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
+    read.ty = ty.clone();
+    *last = Expr::new(span, ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name }, value });
+    last.ty = ty.clone();
+    if returns {
+        read = Expr::new(span, ExprNode::Return { value: read });
+        read.ty = ty;
+    }
     Some(read)
 }
 
@@ -200,7 +235,10 @@ fn rewrite(expr: &mut Expr, mixed: &[Symbol], nilable: &[Symbol], params: &Relat
         // Loaded after its last query instead of at the assignment.
         let mut loads: Vec<(usize, Expr)> = Vec::new();
         for name in mixed {
-            let Some(j) = exprs.iter().rposition(|e| queries(e, name, params)) else { continue };
+            if !exprs.iter().any(|e| queries(e, name, params)) {
+                continue;
+            }
+            let Some(j) = exprs.iter().rposition(|e| queries(e, name, params) || calls_on(e, name)) else { continue };
             let Some(of) = exprs[..j].iter().find_map(|e| assigned_relation(e, name)) else { continue };
             if !exprs[j..].iter().any(|e| assigned_relation(e, name).is_some()) {
                 loads.push((j + 1, load_ivar(name, of, nilable.contains(name), exprs[j].span)));

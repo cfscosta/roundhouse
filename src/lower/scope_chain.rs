@@ -5591,6 +5591,9 @@ pub(crate) struct Locals {
     assoc: HashMap<Symbol, (ClassId, Expr)>,
     /// The names bound to one of the above on every path to here. The maps keep what the last branch written bound.
     settled: HashMap<Symbol, Bound>,
+    /// The names last assigned records already loaded. Analysis may still type a read of one as the relation it held
+    /// before (`[@found = found.to_a, scoped(@found)]`).
+    loaded: HashSet<Symbol>,
     /// Association reads bound so far, which tells one `Bound::Read` from another.
     reads: usize,
 }
@@ -5605,6 +5608,18 @@ enum Bound {
 fn agreed(mut a: HashMap<Symbol, Bound>, b: &HashMap<Symbol, Bound>) -> HashMap<Symbol, Bound> {
     a.retain(|name, bound| b.get(name) == Some(bound));
     a
+}
+
+fn unsettle_written(expr: &Expr, locals: &mut Locals) {
+    if locals.settled.is_empty() {
+        return;
+    }
+    if let ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } = &*expr.node
+        && let Some(key) = lvalue_key(target)
+    {
+        locals.settled.remove(&key);
+    }
+    expr.node.for_each_child(&mut |c| unsettle_written(c, locals));
 }
 
 /// Alias-map key for a name. Ivars and locals share one map, so the
@@ -5810,6 +5825,13 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
                         bound
                     }
                 };
+                let records = matches!(&value.ty, Some(crate::ty::Ty::Array { elem })
+                    if matches!(&**elem, crate::ty::Ty::Class { id, .. } if ctx.models.contains(id)));
+                if bound.is_none() && records {
+                    locals.loaded.insert(key.clone());
+                } else {
+                    locals.loaded.remove(&key);
+                }
                 match bound {
                     Some(bound) => locals.settled.insert(key, bound),
                     None => locals.settled.remove(&key),
@@ -5914,11 +5936,14 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             // Any other node (If/BoolOp/Case/…): recurse children, keeping
             // the same ctx + locals so the relation thread survives across
             // branches (a scope body's `if … q.preload … else q.not_deleted`).
-            // Each child may run or not (a block, a loop, a `case` arm), so none settles a name for what follows.
-            let before = locals.settled.clone();
-            let mut after = before.clone();
+            // Each child may run or not (a block, a loop, a `case` arm), so none settles a name for what follows, while a
+            // binding one of them undoes is undone for the rest. A body that runs again starts with what it wrote.
+            if matches!(&*expr.node, ExprNode::Lambda { .. } | ExprNode::While { .. }) {
+                unsettle_written(expr, locals);
+            }
+            let mut after = std::mem::take(&mut locals.settled);
             expr.node.for_each_child_mut(&mut |c| {
-                locals.settled.clone_from(&before);
+                locals.settled.clone_from(&after);
                 rewrite(c, ctx, locals);
                 after = agreed(std::mem::take(&mut after), &locals.settled);
             });
@@ -5972,7 +5997,7 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
     });
     if own_all || (!aliased && seedable_assoc_read(ctx, &read, read.span).is_none()) {
         // A name one path bound to an association and another did not: neither the read nor the value is right for both.
-        let unsettled = settled.is_none() && name.as_ref().is_some_and(|k| locals.assoc.contains_key(k));
+        let unsettled = settled.is_none() && name.as_ref().is_some_and(|k| locals.assoc.contains_key(k) || locals.loaded.contains(k));
         if (arg.decisions & crate::expr::RELATION_ARGUMENT == 0 && !unsettled) || model_query(arg, ctx).is_some() {
             return;
         }

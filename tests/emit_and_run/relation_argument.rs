@@ -229,17 +229,19 @@ fn a_variable_one_branch_binds_is_refused() {
     assert!(refused(&one), "{one:#?}");
     let both = errors("    if params[:all]\n      @found = Comment.where(article_id: 1)\n    else\n      @found = Comment.where(article_id: 2)\n    end\n");
     assert!(both.is_empty(), "{both:#?}");
+    let undone = errors("    @found = Comment.where(article_id: 1)\n    @pair = [@found = @article.comments.to_a, scoped(@found)]\n");
+    assert!(refused(&undone), "{undone:#?}");
 }
 
 /// A variable that is an Array elsewhere is loaded after its last query, the body's last statement keeping its value.
 #[test]
 fn a_mixed_variable_is_loaded_after_its_last_query() {
-    let helper = "class ArticlesController < ApplicationController\n  def ids(scope)\n    scope.reorder(nil).pluck(:id)\n  end\n  private :ids\n\n  def note_found\n    @found = @article.comments\n    @found = scoped(@found)\n    ids(@found)\n  end\n  private :note_found\n\n  def note_named\n    @named = @article.comments\n    @named = scoped(@named)\n    @named_ids = ids(@named)\n    @named = @named.where(commenter: \"nobody\").to_a\n    @named_ids.size\n  end\n  private :note_named\n";
+    let helper = "class ArticlesController < ApplicationController\n  def ids(scope)\n    scope.reorder(nil).pluck(:id)\n  end\n  private :ids\n\n  def note_found\n    @found = @article.comments\n    @found = scoped(@found)\n    ids(@found)\n  end\n  private :note_found\n\n  def note_pair\n    @paired = @article.comments\n    @paired = scoped(@paired)\n    first = ids(@paired)\n    return [first.size, @paired.exists?] if params[:none]\n\n    [ids(@paired).size, @paired.exists?]\n  end\n  private :note_pair\n\n  def note_returned\n    @kept = @article.comments\n    @kept = scoped(@kept)\n    return ids(@kept)\n  end\n  private :note_returned\n\n  def note_named\n    @named = @article.comments\n    @named = scoped(@named)\n    @named_ids = ids(@named)\n    @named = @named.where(commenter: \"nobody\").to_a\n    @named_ids.size\n  end\n  private :note_named\n";
     let run = scoped_app()
         .edit("app/controllers/articles_controller.rb", "class ArticlesController < ApplicationController\n", helper)
-        .edit("app/controllers/articles_controller.rb", "    @commenters = scoped(@article.comments)", "    @noted = [note_found.size, note_named, @named.size]\n    @commenters = scoped(@article.comments)")
-        .edit("app/views/articles/show.html.erb", "<p id=\"scoped\">", "<p id=\"noted\"><%= @noted.join(\",\") %>|<%= @found.size %></p>\n<p id=\"scoped\">")
-        .edit("test/controllers/articles_controller_test.rb", "    names = @article.comments", "    size = @article.comments.count\n    assert_select \"#noted\", \"#{size},#{size},0|#{size}\"\n    names = @article.comments")
+        .edit("app/controllers/articles_controller.rb", "    @commenters = scoped(@article.comments)", "    @noted = [note_found.size, note_named, @named.size, note_pair.join(\"/\"), note_returned.size]\n    @commenters = scoped(@article.comments)")
+        .edit("app/views/articles/show.html.erb", "<p id=\"scoped\">", "<p id=\"noted\"><%= @noted.join(\",\") %>|<%= @found.size + @paired.size + @kept.size %></p>\n<p id=\"scoped\">")
+        .edit("test/controllers/articles_controller_test.rb", "    names = @article.comments", "    size = @article.comments.count\n    assert_select \"#noted\", \"#{size},#{size},0,#{size}/#{size > 0},#{size}|#{size * 3}\"\n    names = @article.comments")
         .run_test("test/controllers/articles_controller_test.rb");
     run.assert_passes();
 }
