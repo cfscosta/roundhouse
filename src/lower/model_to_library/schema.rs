@@ -4605,7 +4605,13 @@ fn synth_initialize(
             Span::synthetic(),
             ExprNode::Send { recv: Some(var_ref(attrs.clone())), method: Symbol::from("[]"), args: vec![lit_sym(name.clone())], block: None, parenthesized: false },
         );
-        assoc_writes.push(guard_unless_nil(present, assign));
+        // Rails assigns a nil has_one too, which leaves the association loaded.
+        assoc_writes.push(if many {
+            guard_unless_nil(present, assign)
+        } else {
+            let given = bool_send(var_ref(attrs.clone()), "key?", lit_sym(name.clone()));
+            Expr::new(Span::synthetic(), ExprNode::If { cond: given, then_branch: assign, else_branch: nil_lit() })
+        });
     }
 
     stmts.extend(assoc_writes);
@@ -7533,6 +7539,13 @@ fn synth_update_hash(
     let typed_store: std::collections::BTreeSet<Symbol> =
         crate::lower::typed_store::typed_store_decls(&model.body).into_iter().flat_map(|(_, attrs)| attrs.into_iter().map(|a| a.name)).collect();
     let mut typed_store_arms: Vec<crate::expr::Arm> = Vec::new();
+    let has_ones: Vec<Symbol> = model
+        .associations()
+        .filter_map(|a| match a {
+            Association::HasOne { name, through: None, .. } if runtime_relation == super::RuntimeRelation::Present => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
     for field in virtual_writer_fields(model, table).into_iter().chain(autosaved_has_ones(model, runtime_relation)) {
         if assoc_names.contains(&field) {
             continue;
@@ -7570,7 +7583,8 @@ fn synth_update_hash(
             typed_store_arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: field.clone() } }, guard: None, body: assign });
             continue;
         }
-        stmts.push(if password_field {
+        // A nil has_one is assigned: it takes the old target off.
+        stmts.push(if password_field || has_ones.contains(&field) {
             when_present(&field, assign)
         } else {
             guard_unless_nil(lookup(&field), assign)

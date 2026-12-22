@@ -37,6 +37,22 @@ const PROBE: &str = r##"module Probe
 
     kit = Kit.create!(name: "g", box: Box.create!(size: 9))
     check("an existing record", [saved(kit), Box.where(size: 9).count], [[9, nil], 1])
+
+    kit = Kit.new(name: "h", box: nil)
+    check("a nil given is loaded", [kit.association(:box).loaded?, Kit.new(name: "i").association(:box).loaded?], [true, false])
+
+    kit = Kit.create!(name: "j", box: Box.new(size: 11), lid: Lid.new(size: 12))
+    kit = Kit.find(kit.id)
+    kit.update!(box: nil)
+    check("update! to nil takes it off", [saved(kit), Box.where(size: 11).pluck(:kit_id)], [[nil, 12], [nil]])
+
+    kit = Kit.create!(name: "k", cap: Cap.new(size: 13))
+    check("the child is validated with its owner", [Cap.last.kit_id == kit.id, Kit.new(cap: Cap.new(size: 1)).valid?], [true, true])
+    kit = Kit.find(kit.id)
+    kit.update!(cap: Cap.new(size: 14))
+    check("an autosaved one is replaced", [Kit.find(kit.id).cap.size, Cap.count], [14, 1])
+    kit.update!(cap: nil)
+    check("and taken off", [Kit.find(kit.id).cap, Cap.count], [nil, 0])
   end
 end
 "##;
@@ -44,11 +60,12 @@ end
 fn app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
-        .write("app/models/kit.rb", "class Kit < ApplicationRecord\n  has_one :box\n  has_one :lid, autosave: true\nend\n")
+        .write("app/models/kit.rb", "class Kit < ApplicationRecord\n  has_one :box\n  has_one :lid, autosave: true\n  has_one :cap, autosave: true, validate: true, dependent: :destroy\nend\n")
         .write("app/models/box.rb", "class Box < ApplicationRecord\n  belongs_to :kit, optional: true\nend\n")
         .write("app/models/lid.rb", "class Lid < ApplicationRecord\n  belongs_to :kit\nend\n")
+        .write("app/models/cap.rb", "class Cap < ApplicationRecord\n  belongs_to :kit\nend\n")
         .write("app/models/probe.rb", PROBE)
-        .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"kits\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"boxes\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.integer \"size\"\n  end\n  create_table \"lids\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.integer \"size\"\n  end\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"caps\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.integer \"size\"\n  end\n  create_table \"kits\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"boxes\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.integer \"size\"\n  end\n  create_table \"lids\", force: :cascade do |t|\n    t.integer \"kit_id\"\n    t.integer \"size\"\n  end\nend\n")
 }
 
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";

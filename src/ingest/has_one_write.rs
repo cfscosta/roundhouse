@@ -28,8 +28,8 @@
 //! app code assigns; the strict targets keep the option the warned gap
 //! (`refuse`).
 //!
-//! An `autosave: true` has_one keeps the writer and after_save the shared
-//! lowerer synthesizes (`model_to_library::associations`), and a model
+//! An `autosave: true` has_one gets the writer alone, its after_save being
+//! the shared lowerer's (`model_to_library::associations`), and a model
 //! that defines the writer itself keeps its own.
 
 use std::collections::BTreeSet;
@@ -161,7 +161,7 @@ pub(crate) fn expand(app: &mut App) {
                 dependent,
                 through: None,
                 as_interface,
-                autosave: false,
+                autosave,
                 primary_key: None,
                 ..
             } = assoc
@@ -229,8 +229,20 @@ pub(crate) fn expand(app: &mut App) {
                     n = name.as_str(),
                 ),
             };
+            // An autosaved one is saved with its owner by `_autosave_<name>` (`model_to_library::associations`).
+            let (hold, save_held) = if *autosave {
+                (String::new(), String::new())
+            } else {
+                (
+                    format!("        @__written_{n} = true\n"),
+                    format!(
+                        "\n  def __written_{n}_save\n    return unless @__written_{n}\n    @__written_{n} = false\n    record = @{n}_cache\n    return if record.nil?\n    record.{fk} = id\n{}    record.save\n  end\n\n  after_save :__written_{n}_save\n",
+                        set_type("          record", &format!("\"{owner}\""))
+                    ),
+                )
+            };
             let src = format!(
-                "class Generated\n  def {n}=(record)\n    old = {n}\n    unless old.equal?(record)\n      if persisted?\n        {owner}.transaction do\n        unless old.nil?\n{remove_old}        end\n        unless record.nil?\n{set_inverse}          record.{fk} = id\n{set_type_rec}          unless record.save\n            record.{fk} = nil\n{set_type_nil}{restore_old}            raise ActiveRecord::RecordNotSaved, \"Failed to save the new associated {n}.\"\n          end\n        end\n        end\n      else\n        unless record.nil?\n{set_inverse}{set_type_rec}        end\n        @__written_{n} = true\n      end\n    end\n    @{n}_cache = record\n    @{n}_loaded = true\n    record\n  end\n\n  def __written_{n}_save\n    return unless @__written_{n}\n    @__written_{n} = false\n    record = @{n}_cache\n    return if record.nil?\n    record.{fk} = id\n{set_type_rec}    record.save\n  end\n\n  after_save :__written_{n}_save\nend\n",
+                "class Generated\n  def {n}=(record)\n    old = self.{n}\n    unless old.equal?(record)\n      if persisted?\n        {owner}.transaction do\n        unless old.nil?\n{remove_old}        end\n        unless record.nil?\n{set_inverse}          record.{fk} = id\n{set_type_rec}          unless record.save\n            record.{fk} = nil\n{set_type_nil}{restore_old}            raise ActiveRecord::RecordNotSaved, \"Failed to save the new associated {n}.\"\n          end\n        end\n        end\n      else\n        unless record.nil?\n{set_inverse}{set_type_rec}        end\n{hold}      end\n    end\n    @{n}_cache = record\n    @{n}_loaded = true\n    record\n  end\n{save_held}end\n",
                 set_type_rec = set_type("          record", &format!("\"{owner}\"")),
                 set_type_nil = set_type("            record", "nil"),
             );
