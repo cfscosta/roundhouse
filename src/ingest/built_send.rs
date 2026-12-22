@@ -21,6 +21,8 @@ pub(super) const DIRTY_AFFIXES: &[(&str, &str)] = &[
     ("", "_changed?"),
     ("will_save_change_to_", "?"),
     ("", "_was"),
+    // Ahead of `_change`, which it ends with too.
+    ("", "_previous_change"),
     ("clear_", "_change"),
     ("restore_", "!"),
     ("", "_will_change!"),
