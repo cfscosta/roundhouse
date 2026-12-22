@@ -12,11 +12,15 @@ const FILE: &str = "test/controllers/renamings_controller_test.rb";
 
 fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
-        .edit("db/schema.rb", "    t.string \"commenter\"\n", "    t.string \"commenter\"\n    t.string \"mail_id\"\n")
+        .edit(
+            "db/schema.rb",
+            "    t.string \"commenter\"\n",
+            "    t.string \"commenter\"\n    t.string \"mail_id\"\n    t.integer \"note_id\"\n",
+        )
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  patch \"/renaming\", to: \"renamings#update\"\n  get \"/renaming\", to: \"renamings#show\"\n  get \"/renaming/by_title\", to: \"renamings#by_title\"\n  post \"/renaming\", to: \"renamings#move\"\n  post \"/renaming/all\", to: \"renamings#move_all\"\n",
+            "  root \"articles#index\"\n  patch \"/renaming\", to: \"renamings#update\"\n  get \"/renaming\", to: \"renamings#show\"\n  get \"/renaming/by_title\", to: \"renamings#by_title\"\n  post \"/renaming\", to: \"renamings#move\"\n  post \"/renaming/all\", to: \"renamings#move_all\"\n  post \"/renaming/by_id\", to: \"renamings#move_by_id\"\n",
         )
         .write(
             "app/controllers/renamings_controller.rb",
@@ -47,6 +51,11 @@ fn app() -> emit_and_run::Overlay {
     there = Article.joins(:comments).where(comments: { article_id: [ params.expect(:to) ], body: params.expect(:comment), mail_id: params.expect(:mail) })
     there = there.where("comments.article_id" => params.expect(:to))
     render plain: there.pluck(:title).join(", ")
+  end
+
+  def move_by_id
+    Comment.where(commenter: "Ann").update_all(note_id: params.expect(:note_id), article_id: params.expect(:article_id))
+    render plain: Comment.order(:id).pluck(:commenter, :article_id, :note_id).inspect
   end
 
   def move_all
@@ -132,6 +141,21 @@ class RenamingsControllerTest < ActionDispatch::IntegrationTest
     assert_response :bad_request
   end
 
+  test "a key that names an id is required where a bulk write would store it" do
+    from, to = Article.order(:id).first(2)
+    Comment.delete_all
+    kept = from.comments.create!(commenter: "Ann", body: "Nice", note_id: 7)
+    [ {}, { note_id: { a: "b" } }, { note_id: [ "9" ] } ].each do |sent|
+      post "/renaming/by_id", params: { article_id: to.id.to_s, **sent }
+      assert_response :bad_request
+      still = Comment.find(kept.id)
+      assert_equal [ from.id, 7 ], [ still.article_id, still.note_id ]
+    end
+    post "/renaming/by_id", params: { article_id: "#{to.id}-a-slug", note_id: "9" }
+    assert_response :success
+    assert_equal [ [ "Ann", to.id, 9 ] ], Comment.order(:id).pluck(:commenter, :article_id, :note_id)
+  end
+
   test "one that was not sent, or is no scalar, is a bad request" do
     article = Article.order(:id).last
     [ {}, { title: { a: "b" } }, { title: [ "a" ] } ].each do |sent|
@@ -163,7 +187,7 @@ fn searches() -> emit_and_run::Overlay {
         .edit(
             "db/schema.rb",
             "  add_foreign_key \"comments\", \"articles\"\n",
-            "  create_table \"passes\", primary_key: \"code\", id: :string, force: :cascade do |t|\n    t.string \"label\"\n  end\n\n  add_foreign_key \"comments\", \"articles\"\n",
+            "  create_table \"passes\", primary_key: \"code\", id: :string, force: :cascade do |t|\n    t.string \"label\"\n  end\n\n  create_table \"slugs\", primary_key: \"code\", id: :string, force: :cascade do |t|\n    t.string \"label\"\n  end\n\n  add_foreign_key \"comments\", \"articles\"\n",
         )
         .edit(
             "app/models/comment.rb",
@@ -180,6 +204,7 @@ fn searches() -> emit_and_run::Overlay {
             "class TitlesController < ApplicationController\n  def show = render(plain: asked)\n\n  private\n\n  def asked = params.expect(:title)\nend\n",
         )
         .write("app/models/pass.rb", "class Pass < ApplicationRecord\n  self.primary_key = \"code\"\nend\n")
+        .write("app/models/slug.rb", "class Slug < ApplicationRecord\nend\n")
         .write(
             "app/models/reply.rb",
             "class Reply < ApplicationRecord\n  self.table_name = \"comments\"\n  enum :commenter, { ann: \"a\", bob: \"b\" }\nend\n",
@@ -187,7 +212,7 @@ fn searches() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",
-            "  root \"articles#index\"\n  get \"/search\", to: \"searches#index\"\n  patch \"/search\", to: \"searches#update\"\n  get \"/search/pass\", to: \"searches#pass\"\n  get \"/search/title\", to: \"titles#show\"\n  get \"/search/articles\", to: \"searches#articles\"\n  get \"/search/ways\", to: \"searches#ways\"\n  get \"/search/held\", to: \"searches#held\"\n  get \"/search/elsewhere\", to: \"searches#elsewhere\"\n  get \"/search/session\", to: \"searches#session_text\"\n  get \"/search/qualified\", to: \"searches#qualified\"\n",
+            "  root \"articles#index\"\n  get \"/search\", to: \"searches#index\"\n  patch \"/search\", to: \"searches#update\"\n  get \"/search/pass\", to: \"searches#pass\"\n  get \"/search/slug\", to: \"searches#slug\"\n  get \"/search/title\", to: \"titles#show\"\n  get \"/search/articles\", to: \"searches#articles\"\n  get \"/search/ways\", to: \"searches#ways\"\n  get \"/search/held\", to: \"searches#held\"\n  get \"/search/elsewhere\", to: \"searches#elsewhere\"\n  get \"/search/session\", to: \"searches#session_text\"\n  get \"/search/qualified\", to: \"searches#qualified\"\n",
         )
         .edit(
             "app/controllers/application_controller.rb",
@@ -263,6 +288,12 @@ fn searches() -> emit_and_run::Overlay {
     changes = { mood: params.expect(:mood), pinned: params.expect(:pinned), article_id: wanted }
     Comment.where(commenter: "Ann").update_all(changes)
     render plain: Article.joins(:comments).where(comments: { article_id: wanted }).pluck(:title).join(", ")
+  end
+
+  def slug
+    found = ::Slug.find(params.expect(:id))
+    through = Slug.all.find(params.expect(:id))
+    render plain: "#{found.label} #{through.label}"
   end
 
   def pass
@@ -392,6 +423,17 @@ class SearchesControllerTest < ActionDispatch::IntegrationTest
     assert_equal "Monday", response.body
     get "/search/pass", params: { id: "7-mon", but: "Monday" }
     assert_response :no_content
+  end
+
+  test "a String key the schema declares is one too, rooted or through a relation" do
+    slug = Slug.new(label: "Tuesday")
+    slug.id = "8-tue"
+    slug.save!
+    get "/search/slug", params: { id: "8-tue" }
+    assert_response :success
+    assert_equal "Tuesday Tuesday", response.body
+    get "/search/slug"
+    assert_response :bad_request
   end
 end
 "##,

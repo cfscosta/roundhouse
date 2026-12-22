@@ -8,7 +8,13 @@
 //!
 //! A key that names an id (`:id`, an integer `…_id` column) stays the
 //! Integer it was, 0 where nothing was sent, but where a String belongs: a
-//! String column, a String primary key.
+//! String column, a String primary key (the model's `self.primary_key` or
+//! the schema's `create_table primary_key:`), and a bulk write, whose
+//! values the runtime casts by the column anyway. A bulk write is where the
+//! 0 would be stored on every matched row, so there the key is required and
+//! a request without it is the bad request Rails answers. Elsewhere, a
+//! `find` or a value the action holds first, the Integer is main's reading
+//! and stays.
 
 use crate::app::App;
 use crate::dialect::ControllerBodyItem;
@@ -90,7 +96,11 @@ impl Columns {
         let mut of_model = crate::det::HashMap::default();
         for model in &app.models {
             let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
-            let key = model.primary_key.as_ref().map_or("id", |key| key.as_str());
+            // The model's own `self.primary_key`, else the column the
+            // schema declares (`create_table "tags", primary_key: "slug"`),
+            // which a model that keys its records on a slug need not repeat.
+            let declared = table.columns.iter().find(|c| c.primary_key).map(|c| c.name.as_str());
+            let key = model.primary_key.as_ref().map(|key| key.as_str()).or(declared).unwrap_or("id");
             if table.columns.iter().any(|c| c.name.as_str() == key && !number(&c.col_type)) {
                 columns.text_keyed.insert(model.name.0.as_str().to_string());
             }
@@ -122,7 +132,12 @@ impl Columns {
                 for (key, value) in entries.iter_mut() {
                     self.rewrite(key, Place::Value);
                     match (place, column_name(key)) {
-                        (Place::Row, Some(name)) => self.column(self.all.get(name), value),
+                        // A bulk write's value is what was sent, whatever the
+                        // key: the runtime casts it by the column, so a key
+                        // that names an id is no exception there, and one that
+                        // was not sent is the bad request Rails answers
+                        // instead of a 0 written to every matched row.
+                        (Place::Row, Some(_)) => self.rewrite(value, Place::Sent),
                         (Place::Condition(table), Some(name)) => self.condition(table, name, value),
                         _ => self.rewrite(value, Place::Value),
                     }
@@ -166,7 +181,11 @@ impl Columns {
     /// association's collection over one.
     fn finds_by_text(&self, recv: &Expr) -> bool {
         match &*recv.node {
-            ExprNode::Const { path } => self.text_keyed.contains(&path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")),
+            // Without the root: `::Pass` is the `Pass` the models list, and
+            // the ingest writes the rooted form itself.
+            ExprNode::Const { path } => self.text_keyed.contains(
+                &crate::lower::rooted_constants::const_segments(path).iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"),
+            ),
             _ => recv.ty.as_ref().is_some_and(|ty| self.is_over_text_keyed(ty)),
         }
     }
