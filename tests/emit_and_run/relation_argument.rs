@@ -229,6 +229,8 @@ fn a_variable_one_branch_binds_is_refused() {
     assert!(refused(&one), "{one:#?}");
     let both = errors("    if params[:all]\n      @found = Comment.where(article_id: 1)\n    else\n      @found = Comment.where(article_id: 2)\n    end\n");
     assert!(both.is_empty(), "{both:#?}");
+    let returned = errors("    if params[:all]\n      @found = @article.comments\n    else\n      @found = Article.first.comments\n      return head(:ok)\n    end\n");
+    assert!(refused(&returned), "{returned:#?}");
     let undone = errors("    @found = Comment.where(article_id: 1)\n    @pair = [@found = @article.comments.to_a, scoped(@found)]\n");
     assert!(refused(&undone), "{undone:#?}");
 }

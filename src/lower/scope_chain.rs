@@ -5596,6 +5596,8 @@ pub(crate) struct Locals {
     loaded: HashSet<Symbol>,
     /// Association reads bound so far, which tells one `Bound::Read` from another.
     reads: usize,
+    /// Which of them `assoc` holds under a name: a branch that returned may have been the last to write there.
+    held: HashMap<Symbol, usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -5818,6 +5820,7 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
                     Some(model) => {
                         locals.assoc.insert(key.clone(), (model, value.clone()));
                         locals.reads += 1;
+                        locals.held.insert(key.clone(), locals.reads);
                         Some(Bound::Read(locals.reads))
                     }
                     None => {
@@ -5976,7 +5979,8 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
     {
         return;
     }
-    let aliased = settled.is_some() && name.as_ref().is_some_and(|k| locals.assoc.contains_key(k));
+    let held = name.as_ref().filter(|k| locals.assoc.contains_key(*k)).and_then(|k| locals.held.get(k));
+    let aliased = held.is_some_and(|read| settled == Some(&Bound::Read(*read)));
     let seeded = |e: &Expr| match key(e) {
         Some(k) => locals.assoc.get(&k).map(|(_, r)| r.clone()),
         None => Some(e.clone()),
@@ -5997,7 +6001,7 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
     });
     if own_all || (!aliased && seedable_assoc_read(ctx, &read, read.span).is_none()) {
         // A name one path bound to an association and another did not: neither the read nor the value is right for both.
-        let unsettled = settled.is_none() && name.as_ref().is_some_and(|k| locals.assoc.contains_key(k) || locals.loaded.contains(k));
+        let unsettled = !aliased && name.as_ref().is_some_and(|k| locals.assoc.contains_key(k) || locals.loaded.contains(k));
         if (arg.decisions & crate::expr::RELATION_ARGUMENT == 0 && !unsettled) || model_query(arg, ctx).is_some() {
             return;
         }
@@ -7587,6 +7591,7 @@ pub fn rewrite_call_site_seeded(
             locals.assoc.insert(alias_key(name, true), (model, value.clone()));
             locals.reads += 1;
             locals.settled.insert(alias_key(name, true), Bound::Read(locals.reads));
+            locals.held.insert(alias_key(name, true), locals.reads);
         }
     }
     rewrite(expr, &ctx, &mut locals);
