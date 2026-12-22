@@ -572,11 +572,6 @@ jobs:
             python3 scripts/ci-unit-tests.py build \
               --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
               --inventory "$RUNNER_TEMP/unit-tests/inventory.json" --shard-count 5
-      - name: Check documentation tests
-        run: |
-          python3 scripts/ci-resources.py --out "$RUNNER_TEMP/unit-build-resources/docs" -- \
-            cargo test --locked --doc \
-              --config 'profile.test.package.roundhouse.opt-level=0'
       - name: Upload current-run test bundle
         id: unit-tests
         uses: actions/upload-artifact@v7
@@ -788,6 +783,9 @@ jobs:
           name: roundhouse-debug-bin
           path: roundhouse-debug-bin
           retention-days: 1
+      # Not in unit-build, whose own profile compiled the library again for this while every unit shard waited.
+      - name: Check documentation tests
+        run: cargo test --locked --doc --profile dev
 
   # -------------------------------------------------------------------
   # One job per target language. Each generates a project from the
