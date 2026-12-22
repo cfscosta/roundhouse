@@ -293,6 +293,10 @@ pub(super) fn push_validate_method(
                     // and one marked for destruction fails.
                     if super::model_defines_instance_method(model, &Symbol::from(format!("__nested_{}_marked", name.as_str()))) {
                         check = skip_when_nested_pending(check, name);
+                    } else if let marked = Symbol::from(format!("__autosave_{}_marked", name.as_str()))
+                        && super::model_defines_instance_method(model, &marked)
+                    {
+                        check = fail_when_marked(check, marked);
                     }
                     check.inherit_span(span);
                     stmts.push(check);
@@ -1801,6 +1805,23 @@ fn inline_belongs_to_check(
     if_with_nil_else(cond, push_err)
 }
 
+fn self_call(method: Symbol) -> Expr {
+    Expr::new(Span::synthetic(), ExprNode::Send { recv: None, method, args: vec![], block: None, parenthesized: false })
+}
+
+/// The presence check, failing as well when an autosaved target is marked for destruction: Rails reads it as absent.
+fn fail_when_marked(check: Expr, marked: Symbol) -> Expr {
+    let ExprNode::If { cond, then_branch, else_branch } = &*check.node else { return check };
+    Expr::new(
+        check.span,
+        ExprNode::If {
+            cond: bool_op(BoolOpKind::Or, cond.clone(), self_call(marked)),
+            then_branch: then_branch.clone(),
+            else_branch: else_branch.clone(),
+        },
+    )
+}
+
 /// `if <cond> … end` from `inline_belongs_to_check`, with `&&
 /// (@__nested_<assoc>.nil? || @__nested_<assoc>.empty?)` added: no record
 /// built or updated by the association's nested-attributes writer is
@@ -1815,16 +1836,7 @@ fn skip_when_nested_pending(check: Expr, assoc_name: &Symbol) -> Expr {
         send(pending.clone(), "nil?", vec![]),
         send(pending, "empty?", vec![]),
     );
-    let marked = Expr::new(
-        Span::synthetic(),
-        ExprNode::Send {
-            recv: None,
-            method: Symbol::from(format!("__nested_{}_marked", assoc_name.as_str())),
-            args: vec![],
-            block: None,
-            parenthesized: false,
-        },
-    );
+    let marked = self_call(Symbol::from(format!("__nested_{}_marked", assoc_name.as_str())));
     let missing = bool_op(BoolOpKind::Or, cond.clone(), marked);
     Expr::new(
         check.span,

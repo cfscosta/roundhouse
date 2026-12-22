@@ -3291,6 +3291,8 @@ fn pending_change_methods(col: &Column) -> Vec<(Symbol, &'static str, Ty)> {
         (Symbol::from(format!("{n}_change")), "attribute_change", Ty::Untyped),
         (Symbol::from(format!("{n}_in_database")), "attribute_in_database", Ty::Untyped),
         (Symbol::from(format!("saved_change_to_{n}")), "saved_change_to_attribute", Ty::Untyped),
+        // ActiveModel::Dirty's name for that same pair.
+        (Symbol::from(format!("{n}_previous_change")), "saved_change_to_attribute", Ty::Untyped),
         (Symbol::from(format!("{n}_before_last_save")), "attribute_before_last_save", Ty::Untyped),
     ]
 }
@@ -3362,9 +3364,7 @@ fn demanded_names(models: &[Model]) -> std::rc::Rc<crate::det::HashSet<Symbol>> 
 /// callers in practice are the models' own validations and callbacks
 /// (lobsters' User `username_changed?`, campfire's Room `type_was`),
 /// sometimes on another model's record. A library class's sends reach
-/// it through `mixin_sends`. A controller or view calling
-/// `<col>_changed?` is not seen; that is a runtime NoMethodError, the
-/// state every such call was in before this synthesis existed.
+/// it through `mixin_sends`, and so do a controller's and a view's.
 fn model_body_names(models: &[Model]) -> crate::det::HashSet<Symbol> {
     #[cfg(test)]
     lookup_test_support::BUILDS.with(|n| n.set(n.get() + 1));

@@ -4904,8 +4904,8 @@ fn drop_discarded_permits(body: &mut crate::expr::Expr) {
 }
 
 /// Each model's [`crate::dialect::Model::mixin_sends`]: the Dirty spellings the instance methods of the modules it
-/// includes send, through the modules those include, and the ones a library class sends that name one of its
-/// columns (a service object's `run.answered_at_will_change!`).
+/// includes send, through the modules those include, and the ones a library class, a controller, a view or a test sends that
+/// name one of its columns (a service object's `run.answered_at_will_change!`).
 fn record_mixin_sends(app: &mut App) {
     use crate::dialect::MethodReceiver;
     use crate::expr::{Expr, ExprNode};
@@ -4927,11 +4927,38 @@ fn record_mixin_sends(app: &mut App) {
             by.entry(&c.name).or_default().push(c);
             by
         });
+    fn walk_method(method: &crate::dialect::MethodDef, out: &mut crate::det::HashSet<crate::ident::Symbol>) {
+        method.params.iter().filter_map(|p| p.default.as_ref()).chain([&method.body]).for_each(|e| walk(e, out));
+    }
     let mut library_sends = crate::det::HashSet::default();
-    for class in &app.library_classes {
-        for method in &class.methods {
-            walk(&method.body, &mut library_sends);
+    let inner = app.test_modules.iter().flat_map(|module| &module.inner_classes);
+    for method in app.library_classes.iter().chain(inner).flat_map(|class| &class.methods) {
+        walk_method(method, &mut library_sends);
+    }
+    for controller in &app.controllers {
+        for action in controller.actions() {
+            action.formal_params().iter().filter_map(|p| p.default.as_ref()).chain([&action.body]).for_each(|e| walk(e, &mut library_sends));
         }
+        for method in controller.class_methods() {
+            walk_method(method, &mut library_sends);
+        }
+        for item in &controller.body {
+            match item {
+                crate::dialect::ControllerBodyItem::Filter { filter, .. } => {
+                    [&filter.if_cond_expr, &filter.unless_cond_expr].into_iter().flatten().for_each(|e| walk(e, &mut library_sends));
+                }
+                // A filter given as a block or a lambda.
+                crate::dialect::ControllerBodyItem::Unknown { expr, .. } => walk(expr, &mut library_sends),
+                _ => {}
+            }
+        }
+    }
+    for view in &app.views {
+        walk(&view.body, &mut library_sends);
+    }
+    for module in &app.test_modules {
+        module.setup.iter().chain(module.tests.iter().map(|t| &t.body)).for_each(|e| walk(e, &mut library_sends));
+        module.helpers.iter().for_each(|m| walk_method(m, &mut library_sends));
     }
     let mut found: Vec<Vec<crate::ident::Symbol>> = Vec::new();
     for model in &app.models {

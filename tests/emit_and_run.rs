@@ -233,6 +233,8 @@ mod job_argument_string_cruby;
 mod sanitize_to_id_cruby;
 #[path = "emit_and_run/attachment_preload_objects.rs"]
 mod attachment_preload_objects;
+#[path = "emit_and_run/hash_ivar_untyped_key.rs"]
+mod hash_ivar_untyped_key;
 #[path = "emit_and_run/has_many_lazy_relation.rs"]
 mod has_many_lazy_relation;
 #[path = "emit_and_run/record_reads_per_row.rs"]
@@ -285,6 +287,8 @@ mod source_gem_autoload;
 mod source_gem_load_order;
 #[path = "emit_and_run/gem_file_statements.rs"]
 mod gem_file_statements;
+#[path = "emit_and_run/untyped_block_argument.rs"]
+mod untyped_block_argument;
 #[path = "emit_and_run/uncalled_config_writers.rs"]
 mod uncalled_config_writers;
 #[path = "emit_and_run/gem_mailer_reach.rs"]
@@ -23760,6 +23764,8 @@ mod yjit_boot;
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]
 mod empty_base_list_override;
+#[path = "emit_and_run/record_instance_methods.rs"]
+mod record_instance_methods;
 #[path = "emit_and_run/subclass_redeclared_association.rs"]
 mod subclass_redeclared_association;
 #[path = "emit_and_run/relation_argument.rs"]
@@ -24060,6 +24066,8 @@ mod route_files_contract;
 mod route_files;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
+#[path = "emit_and_run/marked_for_destruction.rs"]
+mod marked_for_destruction;
 #[path = "emit_and_run/module_self_signature.rs"]
 mod module_self_signature;
 #[path = "emit_and_run/nested_record_form.rs"]
