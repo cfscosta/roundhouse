@@ -466,8 +466,8 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
         (u_pos, u_kw)
     };
 
-    // Propagate forwarding helpers (`def outer(scope); inner(scope); end`) up to 4 hops.
-    for _ in 0..4 {
+    // Propagate forwarding helpers (`def outer(scope); inner(scope); end`), as far as `relation_params` follows them.
+    loop {
         let (u_pos, u_kw) = build_unambiguous(&refined_pos, &refined_kw, &counted_only_pos, &counted_only_kw);
         let snapshot = RelationArgCalleeSlots {
             positional: refined_pos.clone(),

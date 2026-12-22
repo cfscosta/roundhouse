@@ -132,16 +132,46 @@ fn assigned_relation(expr: &Expr, name: &Symbol) -> Option<ClassId> {
     found
 }
 
-/// Whether `expr` hands `@name` to a method that queries that parameter (`ids(@deals)`).
-fn queried_as_argument(expr: &Expr, name: &Symbol, params: &RelationParams) -> bool {
+/// Whether `expr` queries `@name` as a relation: a query method on it, or a method that queries the parameter it is
+/// handed to (`ids(@deals)`).
+fn queries(expr: &Expr, name: &Symbol, params: &RelationParams) -> bool {
+    let is_ivar = |e: &Expr| matches!(&*e.node, ExprNode::Ivar { name: n } if n == name);
+    if let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*expr.node
+        && is_ivar(recv)
+        && crate::catalog::is_relation_builder_name(method.as_str())
+    {
+        return true;
+    }
     if let ExprNode::Send { method, args, .. } = &*expr.node
-        && args.iter().enumerate().any(|(i, a)| matches!(&*a.node, ExprNode::Ivar { name: n } if n == name) && params.chains(method, i))
+        && args.iter().enumerate().any(|(i, a)| is_ivar(a) && params.chains(method, i))
     {
         return true;
     }
     let mut found = false;
-    expr.node.for_each_child(&mut |c| found = found || queried_as_argument(c, name, params));
+    expr.node.for_each_child(&mut |c| found = found || queries(c, name, params));
     found
+}
+
+/// The value of the last statement, read again after what is put behind it: the statement is bound to a local where it
+/// is not an assignment already. `None` for one that has no value to bind (`return`, `if`).
+fn kept_value(exprs: &mut [Expr]) -> Option<Expr> {
+    let last = exprs.last_mut()?;
+    let (span, ty) = (last.span, last.ty.clone());
+    let read = match &*last.node {
+        ExprNode::Assign { target: LValue::Ivar { name }, .. } => ExprNode::Ivar { name: name.clone() },
+        ExprNode::Assign { target: LValue::Var { id, name }, .. } => ExprNode::Var { id: *id, name: name.clone() },
+        ExprNode::Send { .. } => {
+            let name = Symbol::from("__rh_value");
+            let value = std::mem::replace(last, Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
+            *last = Expr::new(span, ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: name.clone() }, value });
+            last.ty = ty.clone();
+            ExprNode::Var { id: crate::ident::VarId(0), name }
+        }
+        _ => return None,
+    };
+    let mut read = Expr::new(span, read);
+    read.ty = ty;
+    Some(read)
 }
 
 /// `@name = @name.to_a`, for a variable that holds a relation or records already loaded.
@@ -167,13 +197,12 @@ fn load_ivar(name: &Symbol, of: ClassId, nilable: bool, span: crate::span::Span)
 
 fn rewrite(expr: &mut Expr, mixed: &[Symbol], nilable: &[Symbol], params: &RelationParams) {
     if let ExprNode::Seq { exprs } = &mut *expr.node {
-        // Loaded after its last use as a query argument instead of at the assignment. Not after the body's last
-        // statement, whose value a helper answers.
+        // Loaded after its last query instead of at the assignment.
         let mut loads: Vec<(usize, Expr)> = Vec::new();
         for name in mixed {
-            let Some(j) = exprs.iter().rposition(|e| queried_as_argument(e, name, params)) else { continue };
+            let Some(j) = exprs.iter().rposition(|e| queries(e, name, params)) else { continue };
             let Some(of) = exprs[..j].iter().find_map(|e| assigned_relation(e, name)) else { continue };
-            if j + 1 < exprs.len() && !exprs[j..].iter().any(|e| assigned_relation(e, name).is_some()) {
+            if !exprs[j..].iter().any(|e| assigned_relation(e, name).is_some()) {
                 loads.push((j + 1, load_ivar(name, of, nilable.contains(name), exprs[j].span)));
             }
         }
@@ -184,7 +213,7 @@ fn rewrite(expr: &mut Expr, mixed: &[Symbol], nilable: &[Symbol], params: &Relat
             // Relation assignment into an Array.
             let skip: Vec<Symbol> = mixed
                 .iter()
-                .filter(|name| exprs[i + 1..].iter().any(|later| later_chains_ivar(later, name) || queried_as_argument(later, name, params)))
+                .filter(|name| exprs[i + 1..].iter().any(|later| later_chains_ivar(later, name) || queries(later, name, params)))
                 .cloned()
                 .collect();
             if skip.is_empty() {
@@ -198,6 +227,13 @@ fn rewrite(expr: &mut Expr, mixed: &[Symbol], nilable: &[Symbol], params: &Relat
             }
         }
         loads.sort_by_key(|(at, _)| *at);
+        // Not simply after the last statement, whose value a helper answers.
+        if loads.last().is_some_and(|(at, _)| *at == exprs.len()) {
+            match kept_value(exprs) {
+                Some(value) => exprs.push(value),
+                None => loads.retain(|(at, _)| *at < exprs.len()),
+            }
+        }
         for (at, load) in loads.into_iter().rev() {
             exprs.insert(at, load);
         }

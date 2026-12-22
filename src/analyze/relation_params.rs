@@ -59,6 +59,8 @@ pub fn relation_params(app: &App) -> RelationParams {
     by_name.retain(|name, _| !actions.contains(name));
     let mut out = RelationParams::default();
     // Again while it grows: a parameter handed to one already found (`def sales(scope) = mine(scope)`) is one too.
+    // A slot that stops qualifying stays out, or two facts that undo each other would alternate for ever.
+    let mut dropped = RelationParams::default();
     loop {
         let mut next = RelationParams::default();
         for (name, defs) in &by_name {
@@ -86,7 +88,12 @@ pub fn relation_params(app: &App) -> RelationParams {
                 }
             }
         }
+        dropped.chained.extend(out.chained.difference(&next.chained).cloned());
+        dropped.returned.extend(out.returned.difference(&next.returned).cloned());
+        next.chained.retain(|slot| !dropped.chained.contains(slot));
+        next.returned.retain(|slot| next.chained.contains(slot) && !dropped.returned.contains(slot));
         if next.chained.is_empty() || next == out {
+            out = next;
             break;
         }
         out = next;
@@ -331,6 +338,12 @@ mod tests {
     fn a_return_from_a_block_is_not_the_scope() {
         let got = params_of("class S\n  def self.f(scope, q)\n    q.each { |x| return x }\n    scope.where(a: 1)\n  end\nend\n");
         assert!(got.chains(&Symbol::from("f"), 0) && !got.returns(&Symbol::from("f"), 0), "{got:?}");
+    }
+
+    #[test]
+    fn facts_that_undo_each_other_settle_without_the_slot() {
+        let got = params_of("class S\n  def self.f(scope, n)\n    scope.where(a: 1)\n    return scope if n == 0\n    query = f(scope, n - 1)\n    query = []\n    scope\n  end\n  def self.h(scope)\n    scope.where(a: 1)\n  end\nend\n");
+        assert!(got.chains(&Symbol::from("h"), 0) && !got.returns(&Symbol::from("f"), 0), "{got:?}");
     }
 
     #[test]
