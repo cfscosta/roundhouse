@@ -254,8 +254,9 @@ pub(crate) struct AppDefinitions {
     runtime_strings: bool,
 }
 
-/// `nil?`, and the three predicates, asked of an ancestry: the two
-/// questions `nil_overridden` is made of.
+/// The names an ancestry is asked for: `nil?` for the null-object
+/// question, and below it, for each predicate, the methods whose
+/// declaration above a model means the app answers that predicate there.
 const NIL_Q: &[&str] = &["nil?"];
 /// Beside the predicate itself, every method the shared one can reach for
 /// a record: its last arm is `value.respond_to?(:empty?) ? !!value.empty?
