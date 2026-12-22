@@ -6911,7 +6911,10 @@ pub(super) fn ingest_test_helper_method(
     owner: &ClassId,
     file: &str,
 ) -> IngestResult<crate::dialect::MethodDef> {
-    ingest_library_method_inner(def, owner, file, false, true)
+    let preserve_kw = def.parameters().is_some_and(|pn| {
+        !pn.keywords().is_empty() && pn.keyword_rest().is_some()
+    });
+    ingest_library_method_inner(def, owner, file, preserve_kw, true)
 }
 
 /// Ingest a library method, optionally retaining keyword parameters even where

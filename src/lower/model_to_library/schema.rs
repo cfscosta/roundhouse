@@ -5441,6 +5441,8 @@ fn push_enum_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: &
 fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: &Table) {
     let decls = crate::lower::serialize::coded_serialize_decls(model);
     let det_encrypts = crate::lower::encrypts::deterministic_encrypts_decls(model);
+    let json_serialized = crate::lower::serialize::json_serialize_columns(model);
+    let json_stored = crate::lower::serialize::json_store_columns(model);
     let coded = |c: &Column| {
         decls.iter().any(|d| d.column == c.name) || det_encrypts.iter().any(|d| d.column == c.name)
     };
@@ -5462,11 +5464,58 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
     };
     let mut body = empty_values();
     for decl in det_encrypts.iter().rev() {
-        let encrypted = column_slot::encrypt_query_values_call(
-            Span::synthetic(),
-            with_ty(var_ref(value.clone()), Ty::Untyped),
-            decl.opts,
-        );
+        let encrypted = if json_serialized.contains(&decl.column) || json_stored.contains(&decl.column) {
+            let dump_method = if json_stored.contains(&decl.column) { "dump_store" } else { "dump" };
+            let d_var = Symbol::from("d");
+            let dump = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] })),
+                        method: Symbol::from(dump_method),
+                        args: vec![with_ty(var_ref(value.clone()), Ty::Untyped)],
+                        block: None,
+                        parenthesized: true,
+                    },
+                ),
+                dumped_ty.clone(),
+            );
+            let assign_d = with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: d_var.clone() }, value: dump }),
+                dumped_ty.clone(),
+            );
+            let is_nil = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(with_ty(var_ref(d_var.clone()), dumped_ty.clone())),
+                        method: Symbol::from("nil?"),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                ),
+                Ty::Bool,
+            );
+            let enc_call = column_slot::encrypt_query_values_call(
+                Span::synthetic(),
+                with_ty(var_ref(d_var), Ty::Str),
+                decl.opts,
+            );
+            with_ty(
+                seq(vec![
+                    assign_d,
+                    with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: empty_values(), else_branch: enc_call }), values_ty.clone()),
+                ]),
+                values_ty.clone(),
+            )
+        } else {
+            column_slot::encrypt_query_values_call(
+                Span::synthetic(),
+                with_ty(var_ref(value.clone()), Ty::Untyped),
+                decl.opts,
+            )
+        };
         let is_col = with_ty(
             Expr::new(
                 Span::synthetic(),
@@ -5514,14 +5563,22 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
             ),
             Ty::Bool,
         );
-        let single = with_ty(
-            Expr::new(Span::synthetic(), ExprNode::Array { elements: vec![with_ty(var_ref(d_var), Ty::Str)], style: ArrayStyle::Brackets }),
-            values_ty.clone(),
-        );
+        let encoded = if let Some(enc) = det_encrypts.iter().find(|e| e.column == decl.column) {
+            column_slot::encrypt_query_values_call(
+                Span::synthetic(),
+                with_ty(var_ref(d_var), Ty::Str),
+                enc.opts,
+            )
+        } else {
+            with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Array { elements: vec![with_ty(var_ref(d_var), Ty::Str)], style: ArrayStyle::Brackets }),
+                values_ty.clone(),
+            )
+        };
         let wrapped = with_ty(
             seq(vec![
                 assign_d,
-                with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: empty_values(), else_branch: single }), values_ty.clone()),
+                with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: empty_values(), else_branch: encoded }), values_ty.clone()),
             ]),
             values_ty.clone(),
         );

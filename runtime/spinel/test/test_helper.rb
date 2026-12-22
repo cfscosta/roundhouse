@@ -2898,6 +2898,14 @@ module RequestDispatch
     type.split(";").first.to_s.strip.downcase == "application/x-www-form-urlencoded"
   end
 
+  # Does the request declare a JSON body (with or without a charset),
+  # matching `CgiIo.parse_request` (`application/json`).
+  def json_body?(headers)
+    type = +""
+    headers.each { |k, v| type = v.to_s if env_key(k.to_s) == "CONTENT_TYPE" }
+    type.start_with?("application/json")
+  end
+
   def dispatch_request(method, path, params, headers = {}, as = nil)
     path = integration_request_path(path)
     # turbo-rails' `as: :turbo_stream` encoder: the params travel as
@@ -2960,7 +2968,7 @@ module RequestDispatch
       last_segment.include?(".") ? last_segment.split(".").last.to_s : "",
       asked_env.fetch("HTTP_ACCEPT", "").to_s,
       asked_env.fetch("HTTP_X_REQUESTED_WITH", "").to_s,
-      as == :json ? "application/json" : ""
+      (as == :json || json_body?(headers)) ? "application/json" : ""
     )
     # Through the gem middleware's stack, as Rails' integration tests run the request: what a
     # middleware sets in the env (`env["warden"]`) is the request's, and one may answer it itself.
@@ -3060,13 +3068,30 @@ module RequestDispatch
     CgiIo.parse_form_into(query, from_query) unless query.empty?
     from_caller = stringify_keys({})
     request_body = +""
+    bad_json = false
     stringify_scalars = as != :json || wire_method == "GET"
     if params.is_a?(String)
       request_body = params.to_s
       # Rack parses a form-urlencoded String body into the params, as
       # it does a browser's form post: auction-rails' `submit_form`
       # posts `URI.encode_www_form(pairs)` under that content type.
-      CgiIo.parse_form_into(request_body, from_caller) if form_body?(headers)
+      if form_body?(headers)
+        CgiIo.parse_form_into(request_body, from_caller)
+      elsif (as == :json || json_body?(headers)) && !request_body.strip.empty?
+        # Rails parses a JSON String body (`params: payload.to_json,
+        # headers: { "Content-Type" => "application/json" }`) into params
+        # just like `as: :json` with a Hash.
+        begin
+          parsed = JSON.parse(request_body)
+          if parsed.is_a?(Hash)
+            parsed.each { |k, v| from_caller[k.to_s] = CgiIo.json_munge(v) }
+          else
+            from_caller["_json"] = CgiIo.json_munge(parsed)
+          end
+        rescue JSON::ParserError
+          bad_json = true
+        end
+      end
     elsif !params.nil?
       params.each do |k, v|
         key = k.to_s
@@ -3244,9 +3269,12 @@ module RequestDispatch
         end
       end
     end
-    # A form-encoded String body is the body's params too, as the
-    # production dispatcher records its parsed body (main.rb).
-    controller.request.request_parameters = from_caller if params.is_a?(String) && form_body?(headers)
+    # A form-encoded or JSON String body is the body's params too, as the
+    # production dispatcher records its parsed body (main.rb), so
+    # ParamsWrapper can wrap flat keys from raw JSON posts too.
+    if params.is_a?(String) && (form_body?(headers) || as == :json || json_body?(headers))
+      controller.request.request_parameters = from_caller
+    end
     # The query string's params alone (`request.query_parameters`), by the
     # parser the merge above already used.
     CgiIo.parse_form_into(request_query, controller.request.query_parameters) unless request_query.empty?
@@ -3294,6 +3322,7 @@ module RequestDispatch
     rescues = Rails.application.config_test_show_exceptions != "none"
     handled_error = false
     begin
+      raise ActionController::BadRequest.new("Invalid JSON body") if bad_json
       if Db.in_lease?
         cached = Db.query_cache_enabled?
         Db.query_cache_begin unless cached
