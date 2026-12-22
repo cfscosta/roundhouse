@@ -247,8 +247,11 @@ fn registry_answers_nil(
 ) -> bool {
     let nil_q = Symbol::from("nil?");
     let mut at = Some(model.clone());
-    for _ in 0..16 {
-        let Some(name) = at else { return false };
+    let mut seen: HashSet<ClassId> = HashSet::default();
+    while let Some(name) = at {
+        if !seen.insert(name.clone()) {
+            return false;
+        }
         let Some(info) = classes.get(&name) else { return false };
         if info.instance_methods.contains_key(&nil_q) {
             return true;
@@ -260,15 +263,20 @@ fn registry_answers_nil(
 
 /// Whether a model answers `nil?`: its own body's, or one it inherits from
 /// a class of the app, an abstract parent's (`ApplicationRecord`'s) above
-/// all. Ruby resolves the call through the ancestors, so such a record is
-/// a null object to the fold as much as one that declares it itself, and
-/// Rails reads it as present either way (`blank?` asks `!self`, never
-/// `nil?`). The walk stops at a class the app does not declare, and after
-/// sixteen, which no chain of models reaches.
+/// all. Ruby resolves the call through the ancestors, so a `nil?` declared
+/// up there answers for every model under it, and a record of one is a null
+/// object as much as one whose own body declares it. The walk stops at a
+/// class the app does not declare, and at a parent it has already seen, so
+/// however deep the chain is it is read to the end and a cycle in the
+/// ingested data cannot spin (`rooted_constants` walks parents the same
+/// way).
 fn answers_nil(app: &App, model: &ClassId) -> bool {
     let mut at = Some(model.clone());
-    for _ in 0..16 {
-        let Some(name) = at else { return false };
+    let mut seen: HashSet<ClassId> = HashSet::default();
+    while let Some(name) = at {
+        if !seen.insert(name.clone()) {
+            return false;
+        }
         let as_model = app.models.iter().find(|m| m.name == name);
         if as_model.is_some_and(|m| m.methods().any(|method| method.name.as_str() == "nil?")) {
             return true;
