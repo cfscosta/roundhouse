@@ -5458,8 +5458,31 @@ fn parse_scope(
     // `all` or `none` itself. A longer chain can still be falsy
     // (`where(x).presence`, `find_by(x)`, a helper returning nil).
     super::sql_functions::next_to_return_with(&mut body, &scope_next_value);
+    scope_tail_to_relation(&mut body);
 
     Ok(Some(Scope { name, params, body }))
+}
+
+/// The same `|| self` for a body that ends in a branch with no value:
+/// `scope :sung_by, ->(name) { where(singer: name) if name }` answers the
+/// relation when no name is given, not nil. Only a tail that is written
+/// (or left out, as by a modifier `if`) as nil or false is replaced.
+pub(crate) fn scope_tail_to_relation(body: &mut Expr) {
+    let span = body.span;
+    match &mut *body.node {
+        ExprNode::Lit { value: crate::expr::Literal::Nil | crate::expr::Literal::Bool { value: false } } => {
+            *body = scope_next_value(None, span);
+        }
+        ExprNode::Seq { exprs } => match exprs.last_mut() {
+            Some(last) => scope_tail_to_relation(last),
+            None => *body = scope_next_value(None, span),
+        },
+        ExprNode::If { then_branch, else_branch, .. } => {
+            scope_tail_to_relation(then_branch);
+            scope_tail_to_relation(else_branch);
+        }
+        _ => {}
+    }
 }
 
 /// The value a scope body's `next` returns from the class method it

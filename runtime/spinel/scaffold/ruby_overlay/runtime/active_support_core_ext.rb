@@ -76,6 +76,10 @@ module Enumerable
       any? { (cnt += 1) > 1 }
     end
   end
+
+  def exclude?(object)
+    !include?(object)
+  end
 end
 
 class Hash

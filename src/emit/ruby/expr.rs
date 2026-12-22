@@ -1959,6 +1959,9 @@ pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
     if let Some(b) = block_param {
         ps.push(format!("&{b}"));
     }
+    if block.hint() == &Some(crate::expr::IrHint::TakesRowApart) && ps.len() == 1 {
+        ps[0].push(',');
+    }
     let params_str = if ps.is_empty() && block_locals.is_empty() {
         String::new()
     } else {
