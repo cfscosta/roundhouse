@@ -23720,6 +23720,8 @@ mod unreachable_partials;
 mod mixed_in_constants;
 #[path = "emit_and_run/struct_predicate_members.rs"]
 mod struct_predicate_members;
+#[path = "emit_and_run/data_superclass.rs"]
+mod data_superclass;
 #[path = "emit_and_run/data_class_shapes.rs"]
 mod data_class_shapes;
 #[path = "emit_and_run/params_compact_blank.rs"]
