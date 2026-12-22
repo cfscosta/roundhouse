@@ -1597,7 +1597,10 @@ fn every_runtime_method_body_concretely_typed() {
     // active_record/relation.rb). The ceiling is the measure.
     // MEASURED 1258 merging the two above.
     // MEASURED 1259 with a windowed distinct grouped count counting its keys through `group_count_of` (+1, there too).
-    const CEILING: usize = 1259;
+    // MEASURED 1276 with `increment` / `decrement` and their bang forms (+17, in active_record/connection.rb): a column
+    // named at run time holds an Integer, a Float or a decimal, and the amount added is any of them, so the sum, the
+    // difference handed to `update_counters` and what that writes stay untyped. The ceiling is the measure.
+    const CEILING: usize = 1276;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
