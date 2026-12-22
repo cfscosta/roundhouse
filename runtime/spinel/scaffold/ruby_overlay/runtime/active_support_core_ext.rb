@@ -145,6 +145,10 @@ module Enumerable
   def compact_blank
     reject(&:blank?)
   end
+
+  def exclude?(object)
+    !include?(object)
+  end
 end
 
 class Hash

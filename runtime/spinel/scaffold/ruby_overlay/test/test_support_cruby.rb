@@ -518,6 +518,10 @@ class TestBase
       to_html
     end
 
+    def children
+      dom_node.children
+    end
+
     private
 
     def dom_node
@@ -561,6 +565,25 @@ class TestBase
 
   remove_method :travel_to, :travel, :travel_back, :freeze_time
   include ActiveSupport::Testing::TimeHelpers
+
+  # Preserve the exact `ActiveJob::ENQUEUE_ONLY` nesting depth across nested
+  # `perform_enqueued_jobs` blocks (the shared helper pops unconditionally and
+  # pushes in `ensure`, leaking an extra sentinel whenever a nested call pops
+  # from an already-empty stack).
+  def perform_enqueued_jobs(only: [], &block)
+    if block.nil?
+      ActiveJob.perform_held(only)
+      return nil
+    end
+    saved = ActiveJob::ENQUEUE_ONLY.length
+    ActiveJob::ENQUEUE_ONLY.clear
+    begin
+      block.call
+    ensure
+      ActiveJob::ENQUEUE_ONLY.clear
+      saved.times { ActiveJob.enqueue_without_running }
+    end
+  end
 
   def self.inherited(subclass)
     super
