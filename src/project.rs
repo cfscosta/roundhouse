@@ -1830,6 +1830,27 @@ fn report_unsupported_keys(app: &App, target: BuildTarget) {
 /// True when the app schema or emitted roots mention a date-only value
 /// (or `DateTime`). Shared by the unsupported-target gate and Spinel's
 /// conditional load of its `date` package.
+/// The Ruby family's Date package also carries `ActiveSupport.zone_strptime`, which `Time.zone.strptime` grounds to.
+// Not part of `app_uses_date`: a strict target refuses an app wholesale on that, where this call is reported alone.
+fn app_needs_date_package(app: &App) -> bool {
+    fn calls_zone_strptime(e: &crate::expr::Expr) -> bool {
+        if matches!(&*e.node, crate::expr::ExprNode::Send { recv: Some(r), method, args, .. }
+            if method.as_str() == "strptime" && args.len() == 2 && crate::emit::ruby::is_time_zone_call(r))
+        {
+            return true;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |child| found |= calls_zone_strptime(child));
+        found
+    }
+    if app_uses_date(app) {
+        return true;
+    }
+    let mut found = false;
+    crate::lower::for_each_emit_body_ref(app, &mut |e| found |= calls_zone_strptime(e));
+    found
+}
+
 fn app_uses_date(app: &App) -> bool {
     fn expr_has_date(e: &crate::expr::Expr) -> bool {
         if e.ty.as_ref().is_some_and(crate::ty::Ty::contains_date)
@@ -3343,6 +3364,10 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                     _ => None,
                 },
                 (Some(_), "fetch") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#fetch"),
+                // The Rational these answer is CRuby's and Spinel's own; no strict runtime carries one.
+                (Some(_), "rationalize" | "to_r")
+                    if matches!(recv_ty, Some(Ty::Int | Ty::Float))
+                        || matches!(recv_ty, Some(Ty::Union { variants }) if variants.iter().all(|v| matches!(v, Ty::Int | Ty::Float))) => Some("Numeric#rationalize"),
                 (Some(_), "grapheme_clusters") if matches!(recv_ty, Some(Ty::Str)) => Some("String#grapheme_clusters"),
                 (Some(_), "truncate_bytes") if matches!(recv_ty, Some(Ty::Str)) => Some("String#truncate_bytes"),
                 // Typed for the CSRF token's XOR (runtime/ruby/action_controller/authenticity_token.rb, which
@@ -6640,7 +6665,7 @@ fn ruby_family_runtime_files(
     // `spinel_files`. Re-inject only the shared `date_*` helpers — not
     // Spinel's Date polyfill or date-JSON reopen (see
     // `inject_cruby_date_calendar_helpers`).
-    if app_uses_date(app) {
+    if app_needs_date_package(app) {
         inject_cruby_date_calendar_boot_requires(&mut files)?;
     }
     inject_array_column_require(&mut files, app)?;
@@ -11587,6 +11612,19 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("a `format.js` arm needs Rails' same-origin check of the request, which only the Ruby-family runtime makes; the {target} runtime ships none"),
             );
         }
+        if !matches!(target, "jruby" | "spinel" | "futamura")
+            && let crate::expr::ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
+            && method.as_str() == "strptime"
+            && args.len() == 2
+            && crate::emit::ruby::is_time_zone_call(r)
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "Time.zone.strptime",
+                format!("`Time.zone.strptime` reads the format's fields in the app's zone through the Ruby-family runtime's `Date._strptime`; the {target} runtime ships none"),
+            );
+        }
         // `String#in_time_zone` is the Ruby family's `ActiveSupport.zone_parse`; no strict runtime parses in the app's zone.
         if crate::emit::ruby::zoneless_in_time_zone(expr).is_some()
             && !matches!(target, "jruby" | "spinel" | "futamura")
@@ -12497,7 +12535,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         *main = main.replacen(CALL, "    unless RequestHooks.request_begin(req, res)\n      OutermostMiddleware.dispatch(req, res)\n", 1);
     }
 
-    let needs_date = app_uses_date(app);
+    let needs_date = app_needs_date_package(app);
 
     // Temporal-intrinsics sidecar — the flat walk above picks only .rb,
     // and spinel's strict unresolved-call gate needs `parse_db_time`'s
@@ -13513,9 +13551,12 @@ fn apply_spinel_sql_functions(files: &mut Vec<(String, String)>, app: &App) -> R
 /// include). The stub-slot clears — mocha's and webmock's — go in
 /// whichever of the two was demanded, because the slots they clear are
 /// defined by runtime files every helper requires, not by either gem.
+const STUB_LIFECYCLE_SETUP: &str = "  def setup\n    SchemaSetup.reset! if defined?(SchemaSetup)";
+const STUB_LIFECYCLE_TEARDOWN: &str = "  def teardown\n  end";
+
 fn patch_stub_lifecycle(helper: &mut String, with_mocha: bool) {
-    const SETUP: &str = "  def setup\n    SchemaSetup.reset! if defined?(SchemaSetup)";
-    const TEARDOWN: &str = "  def teardown\n  end";
+    const SETUP: &str = STUB_LIFECYCLE_SETUP;
+    const TEARDOWN: &str = STUB_LIFECYCLE_TEARDOWN;
 
     if helper.contains("Mocha::API") || helper.contains("HttpStub.clear") {
         return;
@@ -17631,6 +17672,17 @@ pub(crate) fn yaml_contains_literal_credentials(content: &str) -> bool {
     match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&scrubbed) {
         Ok(doc) => inspect_value(&doc),
         Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod stub_lifecycle_anchor_tests {
+    // patch_stub_lifecycle skips a splice it cannot find without a word, which took mocha and campfire down at once.
+    #[test]
+    fn the_shipped_test_helper_carries_both_splice_anchors() {
+        let helper = include_str!("../runtime/spinel/test/test_helper.rb");
+        assert!(helper.contains(super::STUB_LIFECYCLE_SETUP), "test_helper.rb lost the setup anchor patch_stub_lifecycle splices at");
+        assert!(helper.contains(super::STUB_LIFECYCLE_TEARDOWN), "test_helper.rb lost the teardown anchor patch_stub_lifecycle splices at");
     }
 }
 
