@@ -6,7 +6,7 @@ use super::emit_and_run;
 fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog().write(
         "app/models/event_table.rb",
-        "class EventTable\n  attr_reader :events, :counts\n\n  def initialize\n    @events = {}\n    @counts = {}\n  end\n\n  def add(name, event)\n    @events[name] = event\n    self\n  end\n\n  def count(word)\n    @counts[word.to_s] = word.to_s.length\n    self\n  end\nend\n",
+        "class EventTable\n  attr_reader :events, :counts, :tags\n\n  def initialize\n    @events = {}\n    @counts = {}\n    @tags = {}\n  end\n\n  def add(name, event)\n    @events[name] = event\n    self\n  end\n\n  def count(word)\n    @counts[word.to_s] = word.to_s.length\n    self\n  end\n\n  def tag(key, text)\n    @tags[key] = text\n    self\n  end\n\n  def self.tagged\n    EventTable.new.tag(:lines, \"three\")\n  end\nend\n",
     )
 }
 
@@ -20,6 +20,8 @@ fn a_hash_filled_under_an_unknown_key_is_not_declared_string_keyed() {
     let sidecar = std::fs::read_to_string(path).unwrap();
     assert!(sidecar.contains("attr_reader events: Hash[untyped, untyped]"), "{sidecar}");
     assert!(sidecar.contains("attr_reader counts: Hash[String, Integer]"), "{sidecar}");
+    // A key its caller types, which the first round of analysis does not see.
+    assert!(sidecar.contains("attr_reader tags: Hash[Symbol, String]"), "{sidecar}");
     app().run_ruby(SCRIPT).assert_passes();
 }
 

@@ -8922,6 +8922,7 @@ mod tests {
             lookup: None,
             models_by_ivar: None,
             hash_readers: Some(&readers),
+            untyped_keys: false,
         };
         let mut out = HashMap::default();
         let body = synth(ExprNode::Seq { exprs: vec![
