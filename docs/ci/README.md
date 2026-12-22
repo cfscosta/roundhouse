@@ -205,7 +205,8 @@ runs again, up to eight tests per shard: on the pinned revision what failed,
 on the candidate what was left unfinished or passed on the pin, and on the
 pinned revision again what was left unfinished and did not pass on the
 candidate. The limit for each of these is twice the longest of the tests,
-between 15 and 50 minutes. The pin moves, by a commit to `main`, when
+between 15 and 50 minutes; `spinel_pg_db`, which runs after the other suites
+and alone, gets a limit of its own; and the three together get 150 minutes. The pin moves, by a commit to `main`, when
 both hold:
 
 - no test fails on the candidate that passes on the pinned revision;

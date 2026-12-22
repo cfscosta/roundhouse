@@ -8,6 +8,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
@@ -90,6 +91,11 @@ class Plan(unittest.TestCase):
         ci = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(ci)
         self.assertEqual(ci.SPINEL_ROLL_RECHECK_SECONDS, roll.MAX_LIMIT)
+        self.assertEqual(ci.SPINEL_ROLL_RECHECK_STEPS, len(roll.STEPS))
+        total = subprocess.run(["python3", "-B", roll.__file__, "total"], check=True, capture_output=True, text=True).stdout
+        self.assertEqual(int(total), ci.SPINEL_ROLL_RECHECK_STEPS * ci.SPINEL_ROLL_RECHECK_SECONDS)
+        with unittest.mock.patch.dict(os.environ, {"CI_SPINEL_BASELINE": "b" * 40}):
+            self.assertEqual(ci.spinel_roll_minutes() * 60, int(total) + ci.SPINEL_ROLL_SETUP_MINUTES * 60)
 
 
 class Judge(unittest.TestCase):
@@ -389,6 +395,78 @@ class SecondRun(unittest.TestCase):
             write_work(out)
             verdict, _ = roll.verdict(out, [("toolchain", 0)], [], "c" * 40, "b" * 40)
             self.assertTrue(verdict["advance"])
+
+
+class FrameworkSecondRun(unittest.TestCase):
+    """ci-spinel-roll-recheck.sh on a framework shard, with a suite runner that records what it was asked for."""
+
+    def second_run(self, tmp, **env):
+        candidate = tmp / "spinel-dist"
+        baseline = tmp / "spinel-dist-baseline"
+        for dist, revision in ((candidate, "candidate"), (baseline, "baseline")):
+            dist.mkdir()
+            for name in ["spinel", "spin", "spinel_rbs_extract", "spinel-cext-build"]:
+                executable(dist / name, f"#!/bin/sh\necho {revision}\n")
+            (dist / "revision.txt").write_text(revision + "\n")
+        shutil.copy(candidate / "spinel", candidate / "spinel-real")
+        calls = tmp / "calls.txt"
+        # Every suite passes; `long_suite` fails on the candidate alone.
+        runner = executable(
+            tmp / "framework",
+            "#!/bin/sh\n"
+            f'revision=$("$SPINEL_SLOTS_REAL")\n'
+            f'echo "$revision budget=$CI_SPINEL_FRAMEWORK_BUDGET tests=$TESTS" >> "{calls}"\n'
+            "for t in $TESTS; do\n"
+            '  ok=true; [ "$revision:$t" = candidate:long_suite ] && ok=false\n'
+            '  printf \'{"kind": "framework", "name": "%s", "seconds": 5, "ok": %s}\\n\' "$t" "$ok" >> "$CI_SPINEL_TIMINGS_OUT"\n'
+            "done\n",
+        )
+        records = tmp / "framework-3.jsonl"
+        write_records(records, [record("long_suite", False, "framework", timed_out=True, seconds=1200), record("spinel_pg_db", False, "framework", timed_out=True, seconds=90)])
+        out = tmp / "spinel-roll"
+        result = subprocess.run(
+            ["bash", "scripts/ci-spinel-roll-recheck.sh", "framework", "3", str(records)],
+            cwd=ROOT,
+            input="long_suite\nspinel_pg_db\n",
+            text=True,
+            capture_output=True,
+            env={
+                **{k: v for k, v in os.environ.items() if not k.startswith(("CI_SPINEL_", "RH_SPINEL_", "GITHUB_"))},
+                "PATH": f"{candidate}:{os.environ['PATH']}",
+                "RUNNER_TEMP": str(tmp),
+                "CI_SPINEL_FRAMEWORK_SCRIPT": str(runner),
+                "CI_SPINEL_ROLL_OUT": str(out),
+                "CI_SPINEL_ROLL_CANDIDATE": str(candidate),
+                "CI_SPINEL_ROLL_BASELINE": str(baseline),
+                **env,
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        write_work(out)
+        verdict, _ = roll.verdict(out, [("framework", 3)], [], "c" * 40, "b" * 40)
+        return (calls.read_text().splitlines() if calls.is_file() else []), verdict
+
+    def test_the_suite_that_runs_alone_gets_a_limit_of_its_own(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls, verdict = self.second_run(Path(directory).resolve())
+            self.assertEqual(
+                calls,
+                [
+                    "candidate budget=2400 tests=long_suite ",
+                    "candidate budget=2400 tests=spinel_pg_db ",
+                    "baseline budget=2400 tests=long_suite ",
+                ],
+                "the candidate runs what the deadline cut, each group on a full limit; the pin only what did not pass there",
+            )
+            self.assertEqual(verdict["regressions"], ["`long_suite` (framework shard 3): failed"])
+            self.assertEqual(verdict["recovered"], ["`spinel_pg_db` (framework shard 3)"])
+
+    def test_no_run_starts_past_the_time_the_plan_added_to_the_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls, verdict = self.second_run(Path(directory).resolve(), CI_SPINEL_ROLL_TOTAL="0")
+            self.assertEqual(calls, [])
+            self.assertEqual(verdict["regressions"], [])
+            self.assertEqual(len(verdict["undetermined"]), 2)
 
 
 class WorkCount(unittest.TestCase):

@@ -191,6 +191,7 @@ def main():
     nam.add_argument("--candidate-records")
     lim = sub.add_parser("limit")
     lim.add_argument("--summary", required=True)
+    sub.add_parser("total")
     wor = sub.add_parser("work")
     wor.add_argument("--candidate-log", required=True)
     wor.add_argument("--baseline-log", required=True)
@@ -214,6 +215,9 @@ def main():
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps({"kind": args.kind, "shard": args.shard, "planned": planned, **summary}))
+        return 0
+    if args.command == "total":
+        print(len(STEPS) * MAX_LIMIT)
         return 0
     if args.command == "work":
         counted = {"candidate": read_work(args.candidate_log), "baseline": read_work(args.baseline_log)}

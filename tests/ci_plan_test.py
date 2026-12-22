@@ -2788,7 +2788,7 @@ class SpinelPin(unittest.TestCase):
                 self.assertIn(job, plan["advisory"])
                 self.assertNotIn(job, plan["required"])
         self.assertEqual(set(json.loads(roll["spinel-tests"])), set(ci.SPINEL_TESTS))
-        added = ci.math.ceil(2 * ci.SPINEL_ROLL_RECHECK_SECONDS / 60) + ci.SPINEL_ROLL_SETUP_MINUTES
+        added = ci.math.ceil(ci.SPINEL_ROLL_RECHECK_STEPS * ci.SPINEL_ROLL_RECHECK_SECONDS / 60) + ci.SPINEL_ROLL_SETUP_MINUTES
         with patch.dict(os.environ, {"CI_SPINEL_BASELINE": ""}):
             self.assertEqual(ci.spinel_roll_minutes(), 0)
             plain_budget = ci.spinel_budget(600, 600, 1)

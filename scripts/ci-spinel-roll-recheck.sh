@@ -13,6 +13,13 @@ python3 scripts/ci-spinel-roll.py plan --kind "$kind" --shard "$shard" --records
 # Not read as a shard with nothing to run again: without its summary the verdict counts this shard as undecided.
 [ -s "$summary" ] || exit 1
 limit=${CI_SPINEL_ROLL_LIMIT:-$(python3 scripts/ci-spinel-roll.py limit --summary "$summary")}
+# Not a limit per run alone: the plan adds the steps' limits to the job's, and a suite run apart from the others is one more run inside them.
+ends=$(( $(date +%s) + ${CI_SPINEL_ROLL_TOTAL:-$(python3 scripts/ci-spinel-roll.py total)} ))
+
+budget() {
+  local left=$(( ends - $(date +%s) ))
+  echo $(( left < limit ? left : limit ))
+}
 
 names_for() {
   python3 scripts/ci-spinel-roll.py names --summary "$summary" --step "$1" \
@@ -43,13 +50,17 @@ run_on() {
     chmod +x "$work/shim-$revision/spinel"
     path="$work/shim-$revision:$path"
   fi
-  echo "::group::$kind on the $revision ($(cat "$dist/revision.txt" 2> /dev/null)), ${limit}s: $(tr '\n' ' ' < "$work/names.txt")"
+  if [ "$(budget)" -le 0 ]; then
+    echo "::error::no time left for the $revision: $(tr '\n' ' ' < "$work/names.txt")"
+    return
+  fi
+  echo "::group::$kind on the $revision ($(cat "$dist/revision.txt" 2> /dev/null)), $(budget)s: $(tr '\n' ' ' < "$work/names.txt")"
   (
     export PATH="$path" SPINEL_SLOTS_REAL="$dist/spinel-real" CI_SPINEL_TIMINGS_OUT="$out/$kind-$shard-$revision.jsonl"
     unset RH_SPINEL_BUNDLE RH_SPINEL_BUNDLE_COLLECT RH_SPINEL_BUNDLE_OUT
     echo "spinel is $(command -v spinel), and compiles with $SPINEL_SLOTS_REAL"
     if [ "$kind" = toolchain ]; then
-      export CI_SPINEL_DEADLINE=$(( $(date +%s) + limit ))
+      export CI_SPINEL_DEADLINE=$(( $(date +%s) + $(budget) ))
       tiny=
       # Not after the others: one long compile before it used up the limit, and tiny_api never started.
       if grep -q -x tiny_api "$work/names.txt"; then
@@ -65,9 +76,16 @@ run_on() {
       fi
       [ -z "$tiny" ] || wait "$tiny"
     else
-      # Not the job's RUNNER_TEMP: the script keeps its shared builds there, and the other revision's would be reused.
-      tmp=$(mktemp -d "$work/tmp-$revision-XXXXXX")
-      RUNNER_TEMP="$tmp" TESTS="$(tr '\n' ' ' < "$work/names.txt")" CI_SPINEL_FRAMEWORK_BUDGET="$limit" scripts/ci-spinel-framework.sh
+      # Not one budget for all: the script runs spinel_pg_db alone after the others, and a 48-minute suite before it left it 90 seconds of the limit.
+      grep -v -x spinel_pg_db "$work/names.txt" > "$work/beside.txt"
+      grep -x spinel_pg_db "$work/names.txt" > "$work/alone.txt"
+      for group in beside alone; do
+        [ -s "$work/$group.txt" ] && [ "$(budget)" -gt 0 ] || continue
+        # Not the job's RUNNER_TEMP: the script keeps its shared builds there, and the other revision's would be reused.
+        tmp=$(mktemp -d "$work/tmp-$revision-XXXXXX")
+        RUNNER_TEMP="$tmp" TESTS="$(tr '\n' ' ' < "$work/$group.txt")" CI_SPINEL_FRAMEWORK_BUDGET="$(budget)" \
+          "${CI_SPINEL_FRAMEWORK_SCRIPT:-scripts/ci-spinel-framework.sh}"
+      done
     fi
   ) || true
   echo "::endgroup::"

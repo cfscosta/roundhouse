@@ -453,6 +453,7 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 # Not master's head at each run: a PR's red was then Spinel's change as often as its own.
 SPINEL_PIN = Path(__file__).resolve().parent.parent / ".github" / "spinel-revision"
 SPINEL_ROLL_RECHECK_SECONDS = 3000
+SPINEL_ROLL_RECHECK_STEPS = 3
 SPINEL_ROLL_SETUP_MINUTES = 3
 # Not a pull request's budget: nobody waits on a roll, and a suite its shard stopped is one more to run again on both revisions.
 SPINEL_ROLL_BUDGET_FACTOR = 2
@@ -472,7 +473,7 @@ def spinel_roll():
 def spinel_roll_minutes():
     if not spinel_roll():
         return 0
-    return math.ceil(2 * SPINEL_ROLL_RECHECK_SECONDS / 60) + SPINEL_ROLL_SETUP_MINUTES
+    return math.ceil(SPINEL_ROLL_RECHECK_STEPS * SPINEL_ROLL_RECHECK_SECONDS / 60) + SPINEL_ROLL_SETUP_MINUTES
 
 
 def roll_plan(plan):
