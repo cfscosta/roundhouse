@@ -140,6 +140,68 @@ module ActiveRecord
       rh_shared_select(*specs)
     end
 
+    # Rails' `Calculations#pluck`: decode table-qualified column specs such as
+    # `"columns.work"` or `"\"columns\".\"work\""` through the owning table's
+    # model (`Column.decode_plucked(:work, raw)`) so SQLite boolean/temporal/JSON
+    # columns from joined tables return typed Ruby values (`true`/`false`, etc.)
+    # rather than raw `1`/`0` integers.
+    QUALIFIED_COLUMN_RE = /\A[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*\z/.freeze
+
+    alias_method :rh_shared_pluck, :pluck
+
+    def pluck(*cols)
+      return [] if @null
+      return pluck_sql(cols) if cols.any? { |col| col.is_a?(Arel::Nodes::SqlLiteral) }
+      columns = cols.length == 0 ? @model.schema_columns : cols
+      # Match shared Relation#pluck: plain distinct own-table columns need no
+      # `AS v0` alias, preserving Rails' `SELECT "t"."c1", "t"."c2"` SQL shape.
+      raw_projections = columns.map { |col| pluck_column_sql(col) }
+      table_prefix = "#{quoted_table}."
+      plain_keys = raw_projections.map do |col_sql|
+        if col_sql.start_with?(table_prefix)
+          rest = col_sql[table_prefix.length, col_sql.length - table_prefix.length].to_s
+          if rest.start_with?("\"") && rest.end_with?("\"") && rest.length >= 2
+            rest[1, rest.length - 2].to_s.gsub("\"\"", "\"")
+          else
+            ""
+          end
+        else
+          ""
+        end
+      end
+      schema_col_names = @model.schema_columns.map(&:to_s)
+      unambiguous = plain_keys.none? { |k| k.empty? || !schema_col_names.include?(k) } &&
+                    plain_keys.uniq.length == plain_keys.length
+      projections = []
+      raw_projections.each_with_index do |col_sql, index|
+        projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
+      end
+      prior = @select_sql
+      begin
+        @select_sql = projections.join(", ")
+        rows = ActiveRecord.adapter.select_rows(bound_sql)
+      ensure
+        @select_sql = prior
+      end
+      decoders = columns.map { |col| _cruby_pluck_decoder(col) }
+      if columns.length == 1
+        target_model, target_col = decoders[0]
+        first_key = unambiguous ? plain_keys[0] : "v0"
+        return rows.map { |row| _cruby_decode_plucked_value(target_model, target_col, row[first_key]) }
+      end
+      rows.map do |row|
+        values = Array.new(columns.length)
+        i = 0
+        while i < columns.length
+          target_model, target_col = decoders[i]
+          row_key = unambiguous ? plain_keys[i] : "v#{i}"
+          values[i] = _cruby_decode_plucked_value(target_model, target_col, row[row_key])
+          i += 1
+        end
+        values
+      end
+    end
+
     # Rails' `unscope(*args)`: accepts positional part symbols (`:order`,
     # `:where`, `:limit`, `:offset`, `:group`, `:having`, `:select`, `:distinct`,
     # `:joins`, `:includes`, `:preload`, `:eager_load`, `:from`, `:lock`, `:readonly`)
@@ -651,6 +713,90 @@ module ActiveRecord
 
     private
 
+    def _cruby_pluck_decoder(col)
+      if col.is_a?(String) && col.include?(".")
+        cleaned = col.delete('"').delete("`").strip
+        if QUALIFIED_COLUMN_RE.match?(cleaned)
+          table, attr = cleaned.split(".", 2)
+          attr_sym = attr.to_sym
+          if table == @model.table_name.to_s
+            return [@model, attr_sym]
+          elsif ActiveRecord::Base.respond_to?(:_cruby_models_for_table)
+            candidates = ActiveRecord::Base._cruby_models_for_table(table)
+            target = candidates.find { |m| m.respond_to?(:schema_columns) && m.schema_columns.include?(attr_sym) } || candidates.first
+            return [target, attr_sym] if target
+          end
+        end
+      end
+      [@model, col.respond_to?(:to_sym) ? col.to_sym : col]
+    end
+
+    def _cruby_column_type(target_model, table_name, attr_sym)
+      has_generated_schema = target_model.respond_to?(:schema_boolean_columns) &&
+                             target_model.method(:schema_boolean_columns).owner != ActiveRecord::Base.singleton_class
+      if has_generated_schema
+        return :boolean if target_model.schema_boolean_columns.include?(attr_sym)
+        return :datetime if target_model.respond_to?(:schema_time_columns) && target_model.schema_time_columns.include?(attr_sym)
+        return :date if target_model.respond_to?(:schema_date_columns) && target_model.schema_date_columns.include?(attr_sym)
+        return :decimal if target_model.respond_to?(:schema_decimal_columns) && target_model.schema_decimal_columns.include?(attr_sym)
+        return nil
+      end
+      return nil unless defined?(ActiveRecord::Connection) && ActiveRecord::Connection.respond_to?(:shared)
+      t = table_name.to_s
+      return nil if t.empty?
+      cache = (Thread.current[:__rh_pluck_schema_types] ||= {})
+      slot = defined?(::Db) && ::Db.respond_to?(:connection_slot) ? ::Db.connection_slot(false) : nil
+      key = [slot, t]
+      cols = cache[key]
+      if cols.nil?
+        prev_suppressed = Thread.current[:active_support_publishing_sql]
+        Thread.current[:active_support_publishing_sql] = true
+        begin
+          raw_cols = ActiveRecord::Connection.shared.schema_cache.columns_hash(t)
+          cols = {}
+          raw_cols.each { |name, col_obj| cols[name.to_sym] = col_obj.type }
+          cache[key] = cols unless cols.empty?
+        rescue StandardError
+          cols = {}
+        ensure
+          Thread.current[:active_support_publishing_sql] = prev_suppressed
+        end
+      end
+      cols[attr_sym]
+    end
+
+    def _cruby_decode_plucked_value(target_model, attr_sym, raw)
+      val = target_model.decode_plucked(attr_sym, raw)
+      return nil if val.nil?
+      return val unless attr_sym.is_a?(Symbol)
+      table_name = target_model.respond_to?(:table_name) ? target_model.table_name : nil
+      col_type = _cruby_column_type(target_model, table_name, attr_sym)
+      case col_type
+      when :boolean
+        return val if val == true || val == false
+        return val != 0 if val.is_a?(Integer)
+        s = val.to_s.downcase
+        return false if s == "0" || s == "f" || s == "false" || s.empty?
+        true
+      when :datetime
+        val.is_a?(String) ? ActiveSupport.present_db(ActiveSupport.parse_db_time(val)) : val
+      when :date
+        if val.is_a?(String) && defined?(Date)
+          begin
+            Date.iso8601(val[0, 10])
+          rescue ArgumentError
+            val
+          end
+        else
+          val
+        end
+      when :decimal
+        defined?(BigDecimal) && !val.is_a?(BigDecimal) ? BigDecimal(val.to_s) : val
+      else
+        val
+      end
+    end
+
     def rh_resolve_join_spec(from_model, spec, kind)
       case spec
       when String
@@ -729,6 +875,31 @@ module ActiveRecord
       end
     end
   end
+
+  # Emit `instantiation.active_record` for explicit-`select` relations too
+  # (the default `@select_sql.nil?` path fires via `_hydrate_all`).
+  # Prepended so it composes cleanly with `RelationSqlLoadName` (also prepended)
+  # instead of `alias_method` creating a super-chain cycle.
+  module RelationInstantiationInstrumentation
+    def load_records
+      listening = !@select_sql.nil? &&
+                  defined?(ActiveSupport::Notifications) &&
+                  ActiveSupport::Notifications.respond_to?(:listening?) &&
+                  ActiveSupport::Notifications.listening?("instantiation.active_record")
+      start = listening ? ActiveSupport::Notifications.monotonic_now : nil
+      records = super
+      if listening && records.is_a?(Array) && !records.empty?
+        ActiveSupport::Notifications.publish(
+          "instantiation.active_record",
+          start,
+          ActiveSupport::Notifications.monotonic_now,
+          { record_count: records.length, class_name: @model.name }
+        )
+      end
+      records
+    end
+  end
+  Relation.prepend(RelationInstantiationInstrumentation)
 
   module Associations
     # Array-backed association proxy returned by CRuby direct `has_many`

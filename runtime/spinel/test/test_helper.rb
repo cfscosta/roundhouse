@@ -2941,7 +2941,7 @@ module RequestDispatch
     # `room_messages_url(@room, before: @messages.third)`, which is how
     # a query string reaches a test path at all: a route helper renders
     # its non-segment options into one.
-    match_path, _, query = path.partition("?")
+    match_path, _, query = path.partition("#")[0].partition("?")
     # A form's hidden `_method` carries the real verb (Rack's
     # MethodOverride), exactly as both production dispatchers apply it
     # after the body parse. campfire's fetch-metadata test posts
@@ -3194,7 +3194,7 @@ module RequestDispatch
     # applied OVER the defaults below (so a test can override
     # REMOTE_ADDR / HTTP_USER_AGENT) but under the four keys the
     # dispatch itself owns.
-    request_path, _, request_query = path.partition("?")
+    request_path, _, request_query = path.partition("#")[0].partition("?")
     if (wire_method == "GET" || wire_method == "HEAD") && params.is_a?(Hash) && !params.empty?
       extra_query = ActiveSupport.to_query(params)
       if !extra_query.empty?
