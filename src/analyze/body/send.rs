@@ -66,10 +66,10 @@ fn definitely_present(ty: &Ty) -> bool {
 /// Hash methods that yield one `[key, value]` pair (CRuby 4.0.5). The
 /// others `block_params_for` types for a Hash (`select`, `filter`,
 /// `reject`) yield two values, so a lone parameter gets the key.
-const HASH_PAIR_METHODS: [&str; 20] = [
+const HASH_PAIR_METHODS: [&str; 21] = [
     "each", "each_pair", "map", "collect", "flat_map", "collect_concat", "any?", "all?",
     "none?", "count", "find", "detect", "sort_by", "min_by", "max_by", "group_by",
-    "partition", "sum", "filter_map", "minmax_by",
+    "partition", "sum", "filter_map", "minmax_by", "find_all",
 ];
 
 impl<'a> BodyTyper<'a> {
@@ -1170,12 +1170,14 @@ impl<'a> BodyTyper<'a> {
             Ty::Array { elem } => match method.as_str() {
                 "each" | "map" | "collect" | "flat_map" | "collect_concat"
                 | "select" | "filter" | "find_all" | "reject" | "reverse_each"
-                | "find" | "detect" | "sort_by" | "group_by" | "min_by" | "max_by" | "minmax_by" | "minmax"
+                | "find" | "detect" | "sort_by" | "group_by" | "min_by" | "max_by" | "minmax_by"
                 | "partition" | "sum" | "filter_map" | "map!" | "collect!"
                 | "index" | "find_index"
                 | "any?" | "all?" | "none?" | "one?"
                 | "to_h" => Some(vec![(**elem).clone()]),
                 "each_with_index" | "with_index" => Some(vec![(**elem).clone(), Ty::Int]),
+                // Not one element as `minmax_by`: its block compares two.
+                "minmax" => Some(vec![(**elem).clone(), (**elem).clone()]),
                 "each_slice" | "each_cons" => Some(vec![recv_ty.clone()]),
                 "with_object" => Some(vec![(**elem).clone(), Ty::Untyped]),
                 "sort_by!" | "select!" | "reject!" | "keep_if" | "delete_if" => Some(vec![(**elem).clone()]),
@@ -1207,7 +1209,7 @@ impl<'a> BodyTyper<'a> {
                 | "flat_map" | "collect_concat"
                 | "select" | "filter" | "reject"
                 | "any?" | "all?" | "none?"
-                | "count" | "find" | "detect" | "sort_by" | "min_by" | "max_by" | "minmax_by"
+                | "count" | "find" | "detect" | "sort_by" | "min_by" | "max_by" | "minmax_by" | "find_all"
                 | "group_by" | "partition" | "sum" | "filter_map" | "to_h" => {
                     Some(vec![(**key).clone(), (**value).clone()])
                 }
@@ -4098,7 +4100,7 @@ fn locator_only_class(args: &[crate::expr::Expr]) -> Option<ClassId> {
 
 fn date_constructor(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
     // Not held to numeric arguments as `new` is: a nil part answers false.
-    if matches!(method.as_str(), "valid_date?" | "valid_civil?") && (3..=4).contains(&args.len()) {
+    if matches!(method.as_str(), "valid_date?" | "valid_civil?") && args.len() == 3 {
         return Some(Ty::Bool);
     }
     // Every core Date argument is optional. Reject known wrong types
@@ -4971,11 +4973,15 @@ pub(super) fn hash_method(
                 Ty::Nil,
             ].into(),
         },
-        "minmax_by" => {
+        // Not without a block, as the two below: the Enumerator it answers has no type here.
+        "find_all" if block_ret.is_some() => Ty::Array {
+            elem: std::sync::Arc::new(Ty::Tuple { elems: vec![key.clone(), value.clone()].into() }),
+        },
+        "minmax_by" if block_ret.is_some() => {
             let pair = Ty::Tuple { elems: vec![key.clone(), value.clone()].into() };
             Ty::Array { elem: std::sync::Arc::new(union_of(pair, Ty::Nil)) }
         }
-        "group_by" => Ty::Hash {
+        "group_by" if block_ret.is_some() => Ty::Hash {
             key: std::sync::Arc::new(Ty::Untyped),
             value: std::sync::Arc::new(Ty::Array {
                 elem: std::sync::Arc::new(Ty::Tuple { elems: vec![key.clone(), value.clone()].into() }),

@@ -78,6 +78,14 @@ const REPORT: &str = r##"class Report
     words.minmax { |a, b| a.length <=> b.length }
   end
 
+  def self.longest_row(rows)
+    rows.minmax { |a, b| a.length <=> b.length }
+  end
+
+  def self.over_one(counts)
+    counts.find_all { |_name, count| count > 1 }.map { |pair| pair[0] }
+  end
+
   def self.rate(total)
     total.nonzero? ? 10 / total : 0.0
   end
@@ -100,7 +108,8 @@ got = [
   Report.second_day(from).to_s, Report.busiest({ "a" => 3, "b" => 1 }), Report.weekend(from, to),
   Report.week(Date.new(2027, 1, 1)), Report.real_date?(2026, 2, 30), Report.real_date?(2026, 2, 28),
   Report.extremes({ "a" => 3, "b" => 1, "c" => 2 }), Report.by_parity({ "a" => 3, "b" => 2 }),
-  Report.odd_ones([1, 2, 3]), Report.shuffled([3, 1, 2]), Report.by_length(["bbb", "a", "cc"]), Report.rate(4.0), Report.rate(0.0)
+  Report.odd_ones([1, 2, 3]), Report.shuffled([3, 1, 2]), Report.by_length(["bbb", "a", "cc"]),
+  Report.longest_row([[1, 2, 3], [4]]), Report.over_one({ "a" => 3, "b" => 1 }), Report.rate(4.0), Report.rate(0.0)
 ]
 want = [
   [[1, 3], [2, 4]], [["00", 0], ["01", 1], ["02", 2]], [8, 12],
@@ -108,7 +117,8 @@ want = [
   "2026-02-02", ["b", "a"], [2, [1, 2], true],
   [53, 2026, 5], false, true,
   [["b", 1], ["a", 3]], { true => [["a", 3]], false => [["b", 2]] },
-  [1, 3], [1, 2, 3], ["a", "bbb"], 2.5, 0.0
+  [1, 3], [1, 2, 3], ["a", "bbb"],
+  [[4], [1, 2, 3]], ["a"], 2.5, 0.0
 ]
 raise got.inspect unless got == want
 puts "core collections passed"
