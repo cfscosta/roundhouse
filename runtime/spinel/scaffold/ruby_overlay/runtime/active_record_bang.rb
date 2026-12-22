@@ -315,11 +315,13 @@ module ActiveRecord
     end
 
     # Bulk-insert / upsert SQL serialization: pass Arrays through `encode_written`
-    # first (for PG array columns), then JSON-encode remaining Hash/Array values
-    # (JSON / `serialize ..., coder: JSON` columns) so `insert_all` writes valid
-    # JSON instead of Ruby's `Hash#to_s` / `Array#to_s`.
+    # first (for PG array columns), a String through the column's type as the
+    # shared body does, then JSON-encode remaining Hash/Array values (JSON /
+    # `serialize ..., coder: JSON` columns) so `insert_all` writes valid JSON
+    # instead of Ruby's `Hash#to_s` / `Array#to_s`.
     def self._written_sql(column, value)
       value = encode_written(column, value) if value.is_a?(Array)
+      return _written_text_sql(column.to_sym, value) if value.is_a?(String)
       value = JSON.generate(value) if value.is_a?(Hash) || value.is_a?(Array)
       ActiveRecord.adapter.escape_value(value)
     end
