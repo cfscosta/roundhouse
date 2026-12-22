@@ -11514,6 +11514,8 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
             && let crate::expr::ExprNode::Const { path } = &*expr.node
             && matches!(path.iter().map(|s| s.as_str()).skip_while(|s| matches!(*s, "" | "Object")).collect::<Vec<_>>()[..],
                 ["Digest", "SHA384" | "SHA512"] | ["File", "FNM_DOTMATCH"])
+            // An app's own `Digest::SHA512` is emitted with the app; its `Object::` spelling is not (`Object.Digest`).
+            && !app_defines_class(app, &crate::ident::ClassId(crate::ident::Symbol::from(path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::"))))
         {
             emit::diagnostics::report_unsupported(
                 expr.span,

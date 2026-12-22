@@ -59,3 +59,17 @@ fn a_target_without_them_refuses_the_object_spelling() {
         assert!(errors.iter().any(|e| e.contains(name)), "{name}: {errors:#?}");
     }
 }
+
+/// An app's own `Digest::SHA512` is its class, not the stdlib's. The
+/// `Object::` spelling is still refused: it emits `Object.Digest`, which
+/// TypeScript does not have.
+#[test]
+fn a_target_without_them_keeps_the_apps_own_class() {
+    let own = "module Digest\n  class SHA512\n    def self.label = \"mine\"\n  end\nend\n";
+    let probe = "class StdlibProbe\n  def own = Digest::SHA512.label\n  def rooted = Object::Digest::SHA512.label\n  def long(text) = Digest::SHA384.hexdigest(text)\nend\n";
+    let (_, errors) = emit_and_run::real_blog().write("app/models/digest/sha512.rb", own).write("app/models/stdlib_probe.rb", probe).emit(BuildTarget::Typescript);
+    assert!(!errors.iter().any(|e| e.contains("`Digest::SHA512`")), "{errors:#?}");
+    for name in ["`Object::Digest::SHA512`", "`Digest::SHA384`"] {
+        assert!(errors.iter().any(|e| e.contains(name)), "{name}: {errors:#?}");
+    }
+}
