@@ -17398,7 +17398,7 @@ fn walk_lib_files_into(
         if !is_dir && !lower.ends_with(".rb") {
             return is_secret_data_name(name);
         }
-        ["credential", "secret", "password"].iter().any(|word| lower.contains(word))
+        ["credential", "secret", "password", "master.key"].iter().any(|word| lower.contains(word)) || lower.ends_with(".key")
     }
     fn canonical_target_allowed(
         canonical_root: Option<&Path>,
@@ -17568,7 +17568,7 @@ fn is_secret_data_name(name: &str) -> bool {
 
 fn is_yaml_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    has_dot_ext(&lower, ".yml") || has_dot_ext(&lower, ".yaml")
+    !lower.ends_with(".rb") && (has_dot_ext(&lower, ".yml") || has_dot_ext(&lower, ".yaml"))
 }
 
 fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
@@ -17978,7 +17978,8 @@ pub(crate) fn yaml_contains_literal_credentials(content: &str) -> bool {
             out.push_str(&rest[..start]);
             let after = &rest[start + 2..];
             if let Some(end) = after.find("%>") {
-                out.push_str("\"__rh_erb__\"");
+                // Not quoted: the tag may already stand inside quotes (`url: "<%= ENV["URL"] %>"`), and a second pair ends the scalar.
+                out.push_str(SENTINEL);
                 rest = &after[end + 2..];
             } else {
                 out.push_str(rest);
@@ -18557,15 +18558,21 @@ mod tests {
         let root = std::env::temp_dir().join(format!("rh-lib-secrets-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("lib/tokens")).unwrap();
+        fs::create_dir_all(root.join("lib/master.key")).unwrap();
         for (path, text) in [
             ("lib/tokenizer.rb", "class Tokenizer; end\n"),
             ("lib/tokens/list.rb", "LIST = []\n"),
+            ("lib/schema.yml.rb", "puts Foo.new(name: \"x\")\n"),
+            ("lib/endpoint.yml.erb", "url: \"<%= ENV[\"URL\"] %>\"\npassword: '<%= ENV[\"PW\"] %>'\n"),
             ("lib/words.txt", "a\n"),
             ("lib/limits.yml", "max: 3\n"),
             ("lib/server.pem", "PEM\n"),
             ("lib/id_rsa", "KEY\n"),
             ("lib/api_token.txt", "T\n"),
             ("lib/service.yml", "password: hunter2\n"),
+            ("lib/quoted.yml.erb", "url: \"<%= ENV[\"URL\"] %>\"\npassword: \"hunter2\"\n"),
+            ("lib/master.key/active", "KEY\n"),
+            ("lib/master.key.rb", "KEY\n"),
         ] {
             fs::write(root.join(path), text).unwrap();
         }
@@ -18573,7 +18580,10 @@ mod tests {
         super::walk_lib_files_into(&root, &root.join("lib"), &mut files).unwrap();
         let mut paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
         paths.sort_unstable();
-        assert_eq!(paths, ["lib/limits.yml", "lib/tokenizer.rb", "lib/tokens/list.rb", "lib/words.txt"]);
+        assert_eq!(
+            paths,
+            ["lib/endpoint.yml.erb", "lib/limits.yml", "lib/schema.yml.rb", "lib/tokenizer.rb", "lib/tokens/list.rb", "lib/words.txt"]
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
