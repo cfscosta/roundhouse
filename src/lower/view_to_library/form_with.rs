@@ -288,10 +288,34 @@ fn emit_form_inline(
         ));
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     }
-    let form_param = params
-        .first()
-        .cloned()
-        .unwrap_or_else(|| Symbol::from("form"));
+    let form_param = params.first().cloned().unwrap_or_else(|| {
+        // Parameterless `form_with ... do ... end` must not shadow an existing
+        // template local or `@ivar` parameter (e.g. `@form` -> `form`). Use a
+        // non-underscore-prefixed name so targets like Elixir (--warnings-as-errors)
+        // never warn on reads of generated `<name>_method`/`<name>_action` locals.
+        let taken = |cand: &str| {
+            ctx.locals.iter().any(|l| l == cand)
+                || ctx.ivar_params.iter().any(|l| l == cand)
+                || ctx.assigned_locals.iter().any(|l| l == cand)
+        };
+        let collides = |cand: &str| {
+            taken(cand)
+                || taken(&format!("{cand}_method"))
+                || taken(&format!("{cand}_action"))
+                || taken(&format!("{cand}_record"))
+        };
+        if !collides("form") {
+            Symbol::from("form")
+        } else {
+            let mut name = "rh_form".to_string();
+            let mut n = 1usize;
+            while collides(&name) {
+                name = format!("rh_form_{n}");
+                n += 1;
+            }
+            Symbol::from(name)
+        }
+    });
 
     // A form_for record is often a helper (Devise's `resource`), which a local of its name would not call.
     let record_local = find_kwarg_local_name(args).filter(|name| form_for.is_none() || ctx.locals.iter().any(|l| l == name));
@@ -1003,8 +1027,7 @@ pub(super) fn emit_tag_builder_inline(
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     }
 
-    // The builder's attributes come from the (single) trailing opts hash
-    // or a keyword-splat hash (`**badge`).
+    // The builder's attributes come from trailing opts hashes and keyword splats (`**attrs`).
     let mut opts: Vec<(Expr, Expr)> = Vec::new();
     for arg in args {
         match &*arg.node {
@@ -1212,6 +1235,21 @@ fn emit_open_builder_tag(element: &str, opts: &[(Expr, Expr)], ctx: &ViewCtx) ->
 fn route_helperize(url: Expr, route_helpers: &impl Fn() -> Expr, ctx: &ViewCtx) -> Expr {
     if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*url.node {
         let m = method.as_str();
+        // A view local variable (`type_path`) or app helper (`memory_tab_path`)
+        // shadows `RouteHelpers` for `*_path`/`*_url`: leave it for normal
+        // local / helper resolution, while letting record locals (`url: comment`,
+        // `url: new_message`) fall through to the record-path resolver below.
+        let is_route_name = m.ends_with("_path") || m.ends_with("_url");
+        if is_route_name
+            && !ctx.model_singulars.contains(m)
+            && !ctx.ivar_models.contains_key(m)
+            && ((args.is_empty()
+                && (ctx.locals.iter().any(|l| l == m)
+                    || ctx.assigned_locals.iter().any(|l| l == m)))
+                || ctx.app_helper_names.contains(m))
+        {
+            return rewrite_helpers_in_expr(&url, ctx);
+        }
         // A record local in segment position projects to its id, the
         // same `rewrite_path_arg` every other url-position helper call
         // goes through. `form_with model: @bot, url: account_bot_path(@bot)`
