@@ -89,11 +89,17 @@ fn a_typed_parameter_is_not_asked_for_nil_in_rust() {
 }
 
 /// A model that answers `nil?` itself stands in for "no record", and
-/// Rails' `blank?` never asks it: such a record is present.
+/// Rails' `blank?` never asks it: such a record is present. A record the
+/// app did not find is absent all the same, which is what the script alone
+/// cannot show: a predicate in it is not lowered, so the `Shelf` asks them
+/// from a body that is.
 #[test]
 fn a_model_that_answers_nil_itself_is_present() {
     const SCRIPT: &str = r##"raise "a null record" unless Article.missing.present? && !Article.missing.blank? && Article.missing.presence
 raise "a record" unless Article.create!(title: "First", body: "A body long enough.").present?
+shelf = Shelf.new
+raise "a lowered null record" unless shelf.null_present? && !shelf.null_blank? && shelf.null_presence
+raise "nothing found" if shelf.nothing_present? || !shelf.nothing_blank?
 puts "a null record is present"
 "##;
     let run = emit_and_run::real_blog()
@@ -101,6 +107,20 @@ puts "a null record is present"
             "app/models/article.rb",
             "class Article < ApplicationRecord\n",
             "class Article < ApplicationRecord\n  def self.missing = new(title: \"Missing\")\n  def nil? = title == \"Missing\"\n",
+        )
+        .write(
+            "app/models/shelf.rb",
+            r##"class Shelf
+  def null_one = Article.missing
+  def null_present? = null_one.present?
+  def null_blank? = null_one.blank?
+  def null_presence = null_one.presence
+
+  def nothing = Article.all.find { |article| article.title == "Nowhere" }
+  def nothing_present? = nothing.present?
+  def nothing_blank? = nothing.blank?
+end
+"##,
         )
         .run_ruby(SCRIPT);
     run.assert_passes();
@@ -153,14 +173,17 @@ raise "nothing found" if shelf.missing_present? || !shelf.missing_blank?
 puts "a parent's null record is present"
 "##;
     let run = emit_and_run::real_blog()
-        .edit(
-            "app/models/application_record.rb",
-            "  primary_abstract_class\n",
-            "  primary_abstract_class\n\n  def nil? = @gone == true\n\n  def gone! = @gone = true\n",
-        )
-        .write(
-            "app/models/shelf.rb",
-            r##"class Shelf
+        .edit("app/models/application_record.rb", "  primary_abstract_class\n", PARENT_NIL)
+        .write("app/models/shelf.rb", PARENT_SHELF)
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("a parent's null record is present"), "{}", run.stdout);
+}
+
+const PARENT_NIL: &str =
+    "  primary_abstract_class\n\n  def nil? = @gone == true\n\n  def gone! = @gone = true\n";
+
+const PARENT_SHELF: &str = r##"class Shelf
   def initialize(id) = @id = id
 
   def one = Article.find(@id)
@@ -183,9 +206,24 @@ puts "a parent's null record is present"
   def missing_present? = missing.present?
   def missing_blank? = missing.blank?
 end
-"##,
-        )
-        .run_ruby(SCRIPT);
-    run.assert_passes();
-    assert!(run.stdout.contains("a parent's null record is present"), "{}", run.stdout);
+"##;
+
+/// The app is asked nothing. A model that answers `nil?` can declare an
+/// `equal?` or an `is_a?` as readily, so the predicate on its records is
+/// grounded through the shared runtime one, which the untyped receivers
+/// already use and which asks the value's class, not the value: Rails'
+/// `blank?` is `respond_to?(:empty?) ? !!empty? : false` and reaches
+/// neither method.
+#[test]
+fn a_null_objects_record_is_grounded_through_the_runtime_predicate() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .edit("app/models/application_record.rb", "  primary_abstract_class\n", PARENT_NIL)
+        .write("app/models/shelf.rb", PARENT_SHELF)
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:?}");
+    let shelf = std::fs::read_to_string(emitted.join("app/models/shelf.rb")).unwrap();
+    assert!(shelf.contains("ActiveSupport.present?("), "the predicate should be the runtime's:\n{shelf}");
+    assert!(shelf.contains("ActiveSupport.blank?("), "{shelf}");
+    assert!(!shelf.contains(".nil?"), "the app's own nil? must not be asked:\n{shelf}");
+    assert!(!shelf.contains(".equal?("), "{shelf}");
 }
