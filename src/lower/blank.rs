@@ -223,6 +223,51 @@ pub(crate) struct AppDefinitions {
     runtime_strings: bool,
 }
 
+/// The same walk over the analyzer's class registry, whose `ClassInfo`
+/// carries the parent it resolves inherited calls through. A class the
+/// registry does not hold ends the walk, so the framework's own classes
+/// above the app's abstract parent are not asked.
+fn registry_answers_nil(
+    classes: &crate::det::HashMap<ClassId, crate::analyze::ClassInfo>,
+    model: &ClassId,
+) -> bool {
+    let nil_q = Symbol::from("nil?");
+    let mut at = Some(model.clone());
+    for _ in 0..16 {
+        let Some(name) = at else { return false };
+        let Some(info) = classes.get(&name) else { return false };
+        if info.instance_methods.contains_key(&nil_q) {
+            return true;
+        }
+        at = info.parent.clone();
+    }
+    false
+}
+
+/// Whether a model answers `nil?`: its own body's, or one it inherits from
+/// a class of the app, an abstract parent's (`ApplicationRecord`'s) above
+/// all. Ruby resolves the call through the ancestors, so such a record is
+/// a null object to the fold as much as one that declares it itself, and
+/// Rails reads it as present either way (`blank?` asks `!self`, never
+/// `nil?`). The walk stops at a class the app does not declare, and after
+/// sixteen, which no chain of models reaches.
+fn answers_nil(app: &App, model: &ClassId) -> bool {
+    let mut at = Some(model.clone());
+    for _ in 0..16 {
+        let Some(name) = at else { return false };
+        let as_model = app.models.iter().find(|m| m.name == name);
+        if as_model.is_some_and(|m| m.methods().any(|method| method.name.as_str() == "nil?")) {
+            return true;
+        }
+        let as_class = app.library_classes.iter().find(|lc| lc.name == name);
+        if as_class.is_some_and(|lc| lc.methods.iter().any(|method| method.name.as_str() == "nil?")) {
+            return true;
+        }
+        at = as_model.and_then(|m| m.parent.clone()).or_else(|| as_class.and_then(|lc| lc.parent.clone()));
+    }
+    false
+}
+
 impl AppDefinitions {
     /// Same question asked of a class REGISTRY rather than an `App` —
     /// which class defines its own blank-predicate (leave the dispatch
@@ -257,7 +302,7 @@ impl AppDefinitions {
         let records = if ruby_family && !a_module_answers_nil {
             classes
                 .iter()
-                .filter(|(_, info)| info.active_record_model && !info.instance_methods.contains_key(&nil_q))
+                .filter(|(id, info)| info.active_record_model && !registry_answers_nil(classes, id))
                 .map(|(id, _)| id.clone())
                 .collect()
         } else {
@@ -306,11 +351,7 @@ impl AppDefinitions {
             .iter()
             .any(|lc| lc.is_module && lc.methods.iter().any(|method| method.name.as_str() == "nil?"));
         let records = if runtime_strings && !a_module_answers_nil {
-            app.models
-                .iter()
-                .filter(|m| !m.methods().any(|method| method.name.as_str() == "nil?"))
-                .map(|m| m.name.clone())
-                .collect()
+            app.models.iter().filter(|m| !answers_nil(app, &m.name)).map(|m| m.name.clone()).collect()
         } else {
             HashSet::default()
         };

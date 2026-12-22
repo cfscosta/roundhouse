@@ -133,3 +133,50 @@ puts "a concern's null record is present"
     run.assert_passes();
     assert!(run.stdout.contains("a concern's null record is present"), "{}", run.stdout);
 }
+
+/// The `nil?` an abstract parent of the app declares answers for its
+/// models too, since Ruby resolves the call through the ancestors. Rails
+/// reads such a record as present all the same (`blank?` asks `!self`,
+/// never `nil?`), so the fold leaves these records alone, and a lowered
+/// caller's `present?` answers what Rails answers.
+#[test]
+fn a_parents_nil_leaves_a_record_present() {
+    const SCRIPT: &str = r##"article = Article.create!(title: "First", body: "A body long enough.")
+shelf = Shelf.new(article.id)
+raise "a record" unless shelf.present_answer && !shelf.blank_answer
+raise "a null record" unless shelf.gone_present? && !shelf.gone_blank?
+puts "a parent's null record is present"
+"##;
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/application_record.rb",
+            "  primary_abstract_class\n",
+            "  primary_abstract_class\n\n  def nil? = @gone == true\n\n  def gone! = @gone = true\n",
+        )
+        .write(
+            "app/models/shelf.rb",
+            r##"class Shelf
+  def initialize(id) = @id = id
+
+  def one = Article.find(@id)
+  def present_answer = one.present?
+  def blank_answer = one.blank?
+
+  def gone_present?
+    article = Article.find(@id)
+    article.gone!
+    article.present?
+  end
+
+  def gone_blank?
+    article = Article.find(@id)
+    article.gone!
+    article.blank?
+  end
+end
+"##,
+        )
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("a parent's null record is present"), "{}", run.stdout);
+}
