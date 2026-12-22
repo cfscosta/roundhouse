@@ -1,4 +1,4 @@
-//! What a page asks of Active Record again and again while it reads its rows costs no object it throws away.
+//! What a page asks again and again while it reads and shows its rows costs no object it throws away.
 //! Campfire's room page shows 40 messages, and asked for each of these at least 40 times.
 //!
 //! Each test counts the objects of one such question, then holds the answers to what they were.
@@ -336,4 +336,18 @@ row.title = "uno"
 check("a change there too", [row.changed?, row.save, Message.find(row.id).title], [true, true, "uno"])
 "##;
     run_in(app, &format!("{KEPT}{before_itself}"));
+}
+
+/// `allow_browser` and a page's platform checks ask for the browser's name many times a request.
+#[test]
+fn a_gecko_browsers_name_is_looked_for_once() {
+    run(r##"
+require File.expand_path("runtime/user_agent")
+gecko = ->(products) { UserAgent.parse("Mozilla/5.0 (X11; Linux x86_64; rv:126.0) Gecko/20100101 #{products}".strip) }
+firefox, unnamed = gecko.("Firefox/126.0"), gecko.("")
+check("objects to ask for a browser", [objects { firefox.browser }, objects { unnamed.browser }], [0.0, 0.0])
+check("each browser", ["Firefox/126.0", "Firefox/68.0 PaleMoon/28.1", "Camino/2.0", "Iceweasel/38.0", "Firefox/2.0 SeaMonkey/2.0", "Epiphany/3.0"].map { |p| gecko.(p).browser },
+      ["Firefox", "PaleMoon", "Camino", "Iceweasel", "Firefox", "Mozilla"])
+check("one of another family", UserAgent.parse("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36").browser, "Chrome")
+"##);
 }
