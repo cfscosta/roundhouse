@@ -125,33 +125,115 @@ module ActiveRecord
         ActiveSupport.errors_messages(@record.error_details)
       end
 
-      def of_kind?(attribute, message = :invalid)
-        attr = attribute.to_s
-        if message.is_a?(Symbol)
-          kind = message.to_s
-          @record.error_details.any? { |d| d.attribute == attr && d.symbolic && d.kind == kind }
-        else
-          @record.error_messages_for(attr).include?(message.to_s)
-        end
-      end
-
-      def added?(attribute, message = :invalid)
-        attr = attribute.to_s
-        if message.is_a?(Symbol)
-          kind = message.to_s
-          @record.error_details.any? { |d| d.attribute == attr && d.symbolic && d.kind == kind && d.optionless }
-        else
-          @record.error_messages_for(attr).include?(message.to_s)
-        end
-      end
-
       def full_messages
         to_a
       end
 
-      def clear
-        @record.error_details.clear
-        super
+      def objects
+        @record.error_details
+      end
+
+      def where(attribute, type = nil, **_options)
+        attr = attribute.to_s
+        if type.nil?
+          @record.error_details.select { |e| e.attribute == attr }
+        elsif type.is_a?(Symbol)
+          kind = type.to_s
+          @record.error_details.select { |e| e.attribute == attr && e.symbolic && e.kind == kind }
+        else
+          kind = type.to_s
+          @record.error_details.select { |e| e.attribute == attr && !e.symbolic && e.kind == kind }
+        end
+      end
+
+      def of_kind?(attribute, type = :invalid)
+        if type.is_a?(Symbol)
+          where(attribute, type).any?
+        else
+          @record.error_messages_for(attribute.to_s).include?(type.to_s)
+        end
+      end
+
+      def added?(attribute, type = :invalid, **options)
+        if type.is_a?(Symbol)
+          matches = where(attribute, type, **options)
+          if options.empty?
+            matches.any? { |e| !e.respond_to?(:optionless) || e.optionless }
+          else
+            matches.any?
+          end
+        else
+          @record.error_messages_for(attribute.to_s).include?(type.to_s)
+        end
+      end
+
+      def delete(attribute, type = nil)
+        attr = attribute.to_s
+        removed = []
+        @record.error_details.reject! do |e|
+          match = e.attribute == attr && (type.nil? || (e.symbolic == type.is_a?(Symbol) && e.kind == type.to_s))
+          removed << e.message if match
+          match
+        end
+        if !removed.empty?
+          replace(@record.error_details.map(&:full_message))
+          removed
+        else
+          nil
+        end
+      end
+
+      def full_messages_for(attribute)
+        @record.error_full_messages_for(attribute.to_s)
+      end
+
+      def messages_for(attribute)
+        @record.error_messages_for(attribute.to_s)
+      end
+
+      def include?(attribute)
+        if attribute.is_a?(Symbol) || attribute.is_a?(String)
+          where(attribute).any? || super
+        else
+          super
+        end
+      end
+      alias_method :key?, :include?
+
+      def to_hash(full_messages = false)
+        out = {}
+        @record.error_details.each do |e|
+          (out[e.attribute.to_sym] ||= []) << (full_messages ? e.full_message : e.message)
+        end
+        out
+      end
+
+      def details
+        out = {}
+        @record.error_details.each do |e|
+          (out[e.attribute.to_sym] ||= []) << { error: _detail_type(e) }
+        end
+        out
+      end
+
+      def merge!(other)
+        return self if equal?(other)
+        if other.respond_to?(:objects)
+          other.objects.dup.each do |e|
+            optless = e.respond_to?(:optionless) ? e.optionless : true
+            _append_error_detail(e.attribute, _detail_type(e), e.message, optless)
+          end
+        elsif other.respond_to?(:each)
+          other.each { |m| add(:base, m.to_s) }
+        end
+        self
+      end
+
+      def import(error, override_options = {})
+        attr = (override_options[:attribute] || error.attribute).to_s
+        type = override_options.key?(:type) ? override_options[:type] : _detail_type(error)
+        optless = error.respond_to?(:optionless) ? error.optionless : true
+        _append_error_detail(attr, type, error.message, optless)
       end
 
       # Runtime fallback for `errors.add(attribute, type = :invalid, **options)`
@@ -184,6 +266,16 @@ module ActiveRecord
         else
           kind
         end
+        optionless = options.all? { |k, _| k == :message || k == :strict }
+        _append_error_detail(attr, type, msg, optionless)
+      end
+
+      private
+
+      def _append_error_detail(attribute, type, msg, optionless)
+        attr = attribute.to_s
+        symbolic = type.is_a?(Symbol)
+        kind = type.to_s
         full = if attr == "base"
           msg
         else
@@ -191,13 +283,20 @@ module ActiveRecord
           "#{human} #{msg}"
         end
         self << full
-        optionless = options.all? { |k, _| k == :message || k == :strict }
         detail = ActiveRecord::ErrorDetail.new(attr, kind, msg, full, symbolic, optionless)
         @record.error_details << detail
         detail
       end
 
-      private
+      def _detail_type(detail)
+        if detail.respond_to?(:type)
+          detail.type
+        elsif detail.respond_to?(:symbolic) && detail.symbolic
+          detail.kind.to_sym
+        else
+          detail.kind
+        end
+      end
 
       def _resolve_error_symbol(sym, options)
         if defined?(::I18n) && ::I18n.respond_to?(:t)
@@ -230,6 +329,15 @@ module ActiveRecord
       @id_previously_changed = false
       @persisted = false
       @destroyed = false
+    end
+
+    NO_ATTRIBUTE_API_NAMES = [].freeze
+
+    # The shared body (base.rb) builds this empty list at each ask, and a chain on an association asks
+    # `has_attribute?` of each row it loads. A model with `attribute` names answers its own, frozen by
+    # `emit::ruby::record_reads`.
+    def self.schema_attribute_api_names
+      NO_ATTRIBUTE_API_NAMES
     end
 
     NO_ERROR_MESSAGES = [].freeze
@@ -268,6 +376,115 @@ module ActiveRecord
       ivar = :"@#{key}"
       return instance_variable_get(ivar) if instance_variable_defined?(ivar)
       self[key]
+    end
+
+    # Rails / turbo-rails `Turbo::Broadcastable` instance methods delegating to
+    # `Turbo::StreamsChannel` (respecting `suppressing_turbo_broadcasts?`).
+    def _turbo_broadcast_suppressed?
+      self.class.respond_to?(:suppressing_turbo_broadcasts?) && self.class.suppressing_turbo_broadcasts?
+    end
+    private :_turbo_broadcast_suppressed?
+
+    def broadcast_replace_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_replace_to(*streamables, **rendering)
+    end
+
+    def broadcast_replace_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_replace_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_update_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_update_to(*streamables, **rendering)
+    end
+
+    def broadcast_update_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_update_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_append_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_append_to(*streamables, **rendering)
+    end
+
+    def broadcast_append_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_append_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_prepend_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_prepend_to(*streamables, **rendering)
+    end
+
+    def broadcast_prepend_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_prepend_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_remove_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_remove_to(*streamables, **rendering)
+    end
+
+    def broadcast_before_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_before_to(*streamables, **rendering)
+    end
+
+    def broadcast_after_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_after_to(*streamables, **rendering)
+    end
+
+    def broadcast_action_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_action_to(*streamables, **rendering)
+    end
+
+    def broadcast_action_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_action_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_render_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_render_to(*streamables, **rendering)
+    end
+
+    def broadcast_render_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_render_later_to(*streamables, **rendering)
+    end
+
+    def _default_broadcast_target_options(rendering)
+      return rendering if rendering.key?(:target) || rendering.key?(:targets)
+      target = defined?(::ActionView::ViewHelpers) ? ::ActionView::ViewHelpers.dom_id(self) : "#{self.class.name.downcase}_#{id}"
+      rendering.merge(target: target)
+    end
+    private :_default_broadcast_target_options
+
+    def broadcast_replace(**rendering)
+      broadcast_replace_to(self, **_default_broadcast_target_options(rendering))
+    end
+
+    def broadcast_replace_later(**rendering)
+      broadcast_replace_later_to(self, **_default_broadcast_target_options(rendering))
+    end
+
+    def broadcast_update(**rendering)
+      broadcast_update_to(self, **_default_broadcast_target_options(rendering))
+    end
+
+    def broadcast_update_later(**rendering)
+      broadcast_update_later_to(self, **_default_broadcast_target_options(rendering))
+    end
+
+    def broadcast_remove(**rendering)
+      broadcast_remove_to(self, **_default_broadcast_target_options(rendering))
     end
 
     # Rails' `ActiveRecord::AttributeMethods#values_at(*methods)`: returns an

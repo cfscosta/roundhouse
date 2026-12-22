@@ -277,6 +277,7 @@ module ActiveRecord
     def self.without: (*untyped records) -> Relation
     def self.all: () -> Relation
     def self.unscoped: () ?{ () -> untyped } -> untyped
+    NO_DEFAULT_SCOPE_WHERE: Hash[Symbol, untyped]
     def self._default_scope_where: () -> Hash[Symbol, untyped]
     def self._default_scoped?: () -> bool
     def self._apply_default_scopes: (Relation relation) -> Relation

@@ -327,6 +327,20 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     extras: Vec<(ClassId, crate::analyze::ClassInfo)>,
     opts: LowerControllerOptions,
 ) -> Vec<LibraryClass> {
+    lower_controllers_with_arel_views_assocs_routes_and_relation_slots(
+        controllers,
+        extras,
+        opts,
+        None,
+    )
+}
+
+pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots(
+    controllers: &[Controller],
+    extras: Vec<(ClassId, crate::analyze::ClassInfo)>,
+    opts: LowerControllerOptions,
+    relation_arg_slots: Option<&crate::lower::arel::RelationArgCalleeSlots>,
+) -> Vec<LibraryClass> {
     let LowerControllerOptions {
         ruby_read_values,
         carry_nested_params,
@@ -424,12 +438,6 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
 
     let mut classes: crate::det::HashMap<ClassId, crate::analyze::ClassInfo> =
         crate::det::HashMap::default();
-    // Register synthesized Params classes so dispatch on
-    // `<Resource>Params.from_raw(@params)` and the typed factory
-    // accessors resolves through the body-typer.
-    for params_lc in &params_lcs {
-        classes.insert(params_lc.name.clone(), self::params::params_class_info(params_lc));
-    }
     // Framework runtime stubs (ViewHelpers, RouteHelpers, Inflector,
     // String, Broadcasts, FormBuilder, ErrorCollection). Same set
     // the view lowerer registers — controller actions call into the
@@ -474,6 +482,12 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     }
     for (id, info) in extras {
         classes.insert(id, info);
+    }
+    // Register synthesized Params classes AFTER `extras` so the full
+    // synthesized surface (`from_raw`, `to_h`, `to_hash`, `slice`, …) wins
+    // over any minimal `<Resource>Params` stub carried from `model_registry`.
+    for params_lc in &params_lcs {
+        classes.insert(params_lc.name.clone(), self::params::params_class_info(params_lc));
     }
 
     // Jbuilder LCs (`Views::Articles.<action>_json`). The
@@ -638,9 +652,13 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             let refined_across_methods = refined_result_methods.contains(&method.name);
             if let Some(schema) = schema {
                 if !refined_across_methods {
-                    rewritten |= crate::lower::arel::rewrite_arel_in_expr_with_ruby_values(
+                    let default_slots = crate::lower::arel::RelationArgCalleeSlots::default();
+                    let arg_slots = relation_arg_slots.unwrap_or(&default_slots);
+                    rewritten |= crate::lower::arel::rewrite_arel_in_expr_with_ruby_values_and_arg_slots(
                         &mut method.body, schema, &classes, assocs, ruby_read_values.then_some(&string_enums),
                         &relation_scope_names,
+                        arg_slots,
+                        Some((&controller.name, method.receiver)),
                         crate::lower::arel::SqliteVisitor { param_binds },
                     );
                 }

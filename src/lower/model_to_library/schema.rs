@@ -548,9 +548,10 @@ pub(super) fn push_schema_methods(
     // format intrinsic; hydration writes stored text via `<col>_raw=`
     // directly. Date seams are native-Ruby-only for now.
     // `normalizes` — the class method the column writers below call.
-    // JSON / serialized columns carry arbitrary Ruby values (Array/Hash/etc.)
-    // rather than plain Strings, so pass `Ty::Untyped` so `normalizes` does not
-    // cast them with `.to_s` before running the lambda.
+    // JSON, serialized, store, has_json, and temporal columns store text/ints in
+    // the DB slot while exposing their decoded Ruby value (Array/Hash/Date/Time/Duration)
+    // to `normalizes`, so pass their logical type rather than the raw storage
+    // slot type to avoid coercing non-String values to String before normalizing.
     crate::lower::normalizes::push_normalize_methods(
         methods,
         model,
@@ -558,8 +559,15 @@ pub(super) fn push_schema_methods(
             .columns
             .iter()
             .map(|c| {
-                let ty = if ColumnSlot::classify(c, model).is_json() {
+                let slot = ColumnSlot::classify(c, model);
+                let ty = if slot.is_json()
+                    || slot.is_serialized()
+                    || slot.is_store()
+                    || crate::lower::has_json::declares(model, &c.name)
+                {
                     Ty::Untyped
+                } else if let Some((logical_ty, _, _)) = slot.temporal_seam() {
+                    logical_ty
                 } else {
                     super::ty_of_column_slot(c)
                 };
@@ -2222,10 +2230,13 @@ fn synth_attr_writer(owner: &ClassId, col: &Column, model: &Model, raw_inputs: b
     let col_ty = super::ty_of_column_slot(col);
     let slot = ColumnSlot::classify(col, model);
     let json_assignment = if raw_inputs {
+        let raw_val = with_ty(var_ref(value_param.clone()), Ty::Untyped);
+        let input = crate::lower::normalizes::normalized_write(model, &col.name, raw_val.clone())
+            .unwrap_or(raw_val);
         crate::lower::has_json::column_assign(
             model,
             &col.name,
-            with_ty(var_ref(value_param.clone()), Ty::Untyped),
+            input,
             col_ty.clone(),
         )
     } else {
@@ -2247,8 +2258,7 @@ fn synth_attr_writer(owner: &ClassId, col: &Column, model: &Model, raw_inputs: b
     let value = with_ty(var_ref(value_param.clone()), value_ty.clone());
     let mut normalized_bind = None;
     let rhs = if let Some(assigned) = json_assignment {
-        crate::lower::normalizes::normalized_write(model, &col.name, assigned.clone())
-            .unwrap_or(assigned)
+        assigned
     } else if slot.is_json() {
         let value = crate::lower::normalizes::normalized_write(model, &col.name, value.clone()).unwrap_or(value);
         slot.json_dump(value.clone()).unwrap_or(value)
@@ -3991,28 +4001,35 @@ fn synth_initialize(
                 })));
                 continue;
             }
-            let json_assign = crate::lower::has_json::column_assign(
-                model,
-                &col.name,
-                if nullable {
-                    lookup.clone()
-                } else {
-                    Expr::new(
-                        Span::synthetic(),
-                        ExprNode::BoolOp {
-                            op: crate::expr::BoolOpKind::Or,
-                            surface: crate::expr::BoolOpSurface::Symbol,
-                            left: lookup.clone(),
-                            right: default.clone(),
-                        },
-                    )
-                },
-                super::ty_of_column_slot(col),
-            );
-            let json_assign_is_none = json_assign.is_none();
+            let has_json_normalized = runtime_relation == super::RuntimeRelation::Present
+                && crate::lower::has_json::declares(model, &col.name)
+                && crate::lower::normalizes::normalizations(model).contains_key(&col.name);
+            let json_assign = if has_json_normalized {
+                None
+            } else {
+                crate::lower::has_json::column_assign(
+                    model,
+                    &col.name,
+                    if nullable {
+                        lookup.clone()
+                    } else {
+                        Expr::new(
+                            Span::synthetic(),
+                            ExprNode::BoolOp {
+                                op: crate::expr::BoolOpKind::Or,
+                                surface: crate::expr::BoolOpSurface::Symbol,
+                                left: lookup.clone(),
+                                right: default.clone(),
+                            },
+                        )
+                    },
+                    super::ty_of_column_slot(col),
+                )
+            };
+            let json_assign_is_none = json_assign.is_none() && !has_json_normalized;
             let value = if let Some(assign) = json_assign {
                 assign
-            } else if column.is_json() {
+            } else if column.is_json() || has_json_normalized {
                 if nullable {
                     lookup
                 } else {
@@ -5441,6 +5458,8 @@ fn push_enum_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: &
 fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: &Table) {
     let decls = crate::lower::serialize::coded_serialize_decls(model);
     let det_encrypts = crate::lower::encrypts::deterministic_encrypts_decls(model);
+    let json_serialized = crate::lower::serialize::json_serialize_columns(model);
+    let json_stored = crate::lower::serialize::json_store_columns(model);
     let coded = |c: &Column| {
         decls.iter().any(|d| d.column == c.name) || det_encrypts.iter().any(|d| d.column == c.name)
     };
@@ -5462,11 +5481,58 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
     };
     let mut body = empty_values();
     for decl in det_encrypts.iter().rev() {
-        let encrypted = column_slot::encrypt_query_values_call(
-            Span::synthetic(),
-            with_ty(var_ref(value.clone()), Ty::Untyped),
-            decl.opts,
-        );
+        let encrypted = if json_serialized.contains(&decl.column) || json_stored.contains(&decl.column) {
+            let dump_method = if json_stored.contains(&decl.column) { "dump_store" } else { "dump" };
+            let d_var = Symbol::from("d");
+            let dump = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] })),
+                        method: Symbol::from(dump_method),
+                        args: vec![with_ty(var_ref(value.clone()), Ty::Untyped)],
+                        block: None,
+                        parenthesized: true,
+                    },
+                ),
+                dumped_ty.clone(),
+            );
+            let assign_d = with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: d_var.clone() }, value: dump }),
+                dumped_ty.clone(),
+            );
+            let is_nil = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(with_ty(var_ref(d_var.clone()), dumped_ty.clone())),
+                        method: Symbol::from("nil?"),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                ),
+                Ty::Bool,
+            );
+            let enc_call = column_slot::encrypt_query_values_call(
+                Span::synthetic(),
+                with_ty(var_ref(d_var), Ty::Str),
+                decl.opts,
+            );
+            with_ty(
+                seq(vec![
+                    assign_d,
+                    with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: empty_values(), else_branch: enc_call }), values_ty.clone()),
+                ]),
+                values_ty.clone(),
+            )
+        } else {
+            column_slot::encrypt_query_values_call(
+                Span::synthetic(),
+                with_ty(var_ref(value.clone()), Ty::Untyped),
+                decl.opts,
+            )
+        };
         let is_col = with_ty(
             Expr::new(
                 Span::synthetic(),
@@ -5514,14 +5580,22 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
             ),
             Ty::Bool,
         );
-        let single = with_ty(
-            Expr::new(Span::synthetic(), ExprNode::Array { elements: vec![with_ty(var_ref(d_var), Ty::Str)], style: ArrayStyle::Brackets }),
-            values_ty.clone(),
-        );
+        let encoded = if let Some(enc) = det_encrypts.iter().find(|e| e.column == decl.column) {
+            column_slot::encrypt_query_values_call(
+                Span::synthetic(),
+                with_ty(var_ref(d_var), Ty::Str),
+                enc.opts,
+            )
+        } else {
+            with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Array { elements: vec![with_ty(var_ref(d_var), Ty::Str)], style: ArrayStyle::Brackets }),
+                values_ty.clone(),
+            )
+        };
         let wrapped = with_ty(
             seq(vec![
                 assign_d,
-                with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: empty_values(), else_branch: single }), values_ty.clone()),
+                with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: empty_values(), else_branch: encoded }), values_ty.clone()),
             ]),
             values_ty.clone(),
         );
@@ -7299,14 +7373,21 @@ fn synth_update_hash(
         // zero. See `enum_label_cast`.
         // A has_json column takes a whole Hash here (`update!(settings:
         // { … })`) — Rails' per-key cast-and-merge, through the seam.
-        let slot_value = crate::lower::has_json::column_assign(
-            model,
-            &col.name,
-            lookup(&col.name),
-            slot_ty.clone(),
-        )
+        let has_json_normalized = runtime_relation == super::RuntimeRelation::Present
+            && crate::lower::has_json::declares(model, &col.name)
+            && crate::lower::normalizes::normalizations(model).contains_key(&col.name);
+        let slot_value = if has_json_normalized {
+            None
+        } else {
+            crate::lower::has_json::column_assign(
+                model,
+                &col.name,
+                lookup(&col.name),
+                slot_ty.clone(),
+            )
+        }
         .or_else(|| enum_writer_input(model, col, lookup(&col.name), runtime_relation))
-        .or_else(|| column.is_json().then(|| lookup(&col.name)))
+        .or_else(|| (column.is_json() || has_json_normalized).then(|| lookup(&col.name)))
         .unwrap_or_else(|| {
             let target_ty = if cruby_unset_defaults && !matches!(slot_ty, Ty::Union { .. }) {
                 Ty::Union { variants: vec![slot_ty.clone(), Ty::Nil].into() }

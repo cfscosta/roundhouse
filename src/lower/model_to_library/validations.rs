@@ -449,11 +449,13 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
     let defines_initialize = model.body.iter().any(|item| matches!(
         item,
         crate::dialect::ModelBodyItem::Method { method, .. }
-            if method.name.as_str() == "initialize"
-    )) || methods.iter().any(|m| m.name.as_str() == "initialize");
-    if defines_initialize {
-        return;
-    }
+            if method.receiver == MethodReceiver::Instance && method.name.as_str() == "initialize"
+    )) || methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize");
+    let defines_assign_attributes = model.body.iter().any(|item| matches!(
+        item,
+        crate::dialect::ModelBodyItem::Method { method, .. }
+            if method.receiver == MethodReceiver::Instance && method.name.as_str() == "assign_attributes"
+    )) || methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "assign_attributes");
     let mut names = super::markers::declared_attr_names(model);
     // `attribute :name, :type` (ActiveModel::Attributes) names, assigned
     // through their casting writers.
@@ -464,23 +466,90 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
             names.push(name.clone());
         }
     }
-    if names.is_empty() {
-        return;
+    if !defines_initialize && !names.is_empty() {
+        // ONE definition of what the module's constructor is — the
+        // library-class twin (`lower::active_model_model`) covers the
+        // classes ingest cannot classify as tableless models (campfire's
+        // `ActionText::Attachment::OpengraphEmbed`, which lives in `lib/`),
+        // and the two must not drift into two constructors.
+        let defaulted: Vec<Symbol> =
+            super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
+        methods.push(crate::lower::active_model_model::attributes_initialize(
+            &model.name,
+            model.span,
+            &names,
+            &attribute_api,
+            &defaulted,
+        ));
     }
-    // ONE definition of what the module's constructor is — the
-    // library-class twin (`lower::active_model_model`) covers the
-    // classes ingest cannot classify as tableless models (campfire's
-    // `ActionText::Attachment::OpengraphEmbed`, which lives in `lib/`),
-    // and the two must not drift into two constructors.
-    let defaulted: Vec<Symbol> =
-        super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
-    methods.push(crate::lower::active_model_model::attributes_initialize(
-        &model.name,
-        model.span,
-        &names,
-        &attribute_api,
-        &defaulted,
-    ));
+    // `ActiveModel::AttributeAssignment#assign_attributes`: synthesize even
+    // when the class defines its own `initialize`, collecting only public
+    // writers (`attr_accessor`, `attr_writer`, `attribute`, and public 1-arg
+    // `def foo=`) — never `attr_reader`-only attributes or private setters.
+    if !defines_assign_attributes {
+        // Track effective (final) visibility per `foo=` setter: a later public
+        // definition overrides an earlier private one, and vice versa.
+        let mut effective_vis: crate::det::HashMap<Symbol, crate::dialect::MethodVisibility> =
+            crate::det::HashMap::default();
+        for m in methods.iter() {
+            if m.receiver == MethodReceiver::Instance
+                && let Some(stem) = m.name.as_str().strip_suffix('=')
+            {
+                effective_vis.insert(Symbol::from(stem), m.visibility);
+            }
+        }
+        for item in &model.body {
+            if let crate::dialect::ModelBodyItem::Method { method, .. } = item
+                && method.receiver == MethodReceiver::Instance
+                && let Some(stem) = method.name.as_str().strip_suffix('=')
+            {
+                effective_vis.insert(Symbol::from(stem), method.visibility);
+            }
+        }
+        let is_public_writer = |sym: &Symbol| -> bool {
+            effective_vis
+                .get(sym)
+                .is_none_or(|vis| *vis == crate::dialect::MethodVisibility::Public)
+        };
+        let mut assignable: Vec<Symbol> = Vec::new();
+        for name in super::markers::attr_declared(model, false) {
+            if is_public_writer(&name) && !assignable.contains(&name) {
+                assignable.push(name);
+            }
+        }
+        for name in &attribute_api {
+            if is_public_writer(name) && !assignable.contains(name) {
+                assignable.push(name.clone());
+            }
+        }
+        for item in &model.body {
+            let crate::dialect::ModelBodyItem::Method { method, .. } = item else { continue };
+            if method.receiver != MethodReceiver::Instance
+                || method.visibility != crate::dialect::MethodVisibility::Public
+                || method.params.len() != 1
+            {
+                continue;
+            }
+            let Some(stem) = method.name.as_str().strip_suffix('=') else { continue };
+            let mut chars = stem.chars();
+            if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            let sym = Symbol::from(stem);
+            if is_public_writer(&sym) && !assignable.contains(&sym) {
+                assignable.push(sym);
+            }
+        }
+        if !assignable.is_empty() || model.parent.is_none() {
+            methods.push(crate::lower::active_model_model::attributes_assign_attributes(
+                &model.name,
+                model.span,
+                &assignable,
+            ));
+        }
+    }
 }
 
 /// Bare `include ActiveModel::<leaf>` in the class body for any of `modules`.
@@ -854,8 +923,8 @@ fn validation_rule_to_calls(
             *allow_blank,
             runtime_relation,
         ),
-        ValidationRule::Numericality { only_integer, gt, lt, gte, lte, allow_nil, allow_blank, in_range } => skip_nil_or_blank(
-            inline_numericality_check(msgs, attr, *only_integer, *gt, *lt, *gte, *lte, in_range.as_ref()),
+        ValidationRule::Numericality { only_integer, gt, lt, gte, lte, eq, other_than, allow_nil, allow_blank, in_range } => skip_nil_or_blank(
+            inline_numericality_check(msgs, attr, *only_integer, *gt, *lt, *gte, *lte, *eq, *other_than, in_range.as_ref()),
             attr,
             attr_ty,
             *allow_nil,
@@ -2732,6 +2801,8 @@ fn length_error_push(msgs: &Messages, attr: &Symbol, kind: &str, n: usize, messa
 ///     errors << "attr must be less than L"    if @attr >= L      # if lt set
 ///     errors << "attr must be greater than or equal to G" if @attr < G  # if gte set
 ///     errors << "attr must be less than or equal to L"    if @attr > L  # if lte set
+///     errors << "attr must be equal to E"   if @attr != E     # if eq set
+///     errors << "attr must be other than O"  if @attr == O     # if other_than set
 ///     errors << "attr must be an integer"     if !@attr.is_a?(Integer)  # if only_integer
 ///   end
 /// The if/else form keeps subsequent rules on other attrs running:
@@ -2744,6 +2815,8 @@ fn inline_numericality_check(
     lt: Option<f64>,
     gte: Option<f64>,
     lte: Option<f64>,
+    eq: Option<f64>,
+    other_than: Option<f64>,
     in_range: Option<&crate::dialect::InclusionRange>,
 ) -> Vec<Expr> {
     let attr_ivar = ivar(attr);
@@ -2814,6 +2887,17 @@ fn inline_numericality_check(
             &ErrorOpts::count(format_float(n)),
         );
         else_stmts.push(if_with_nil_else(above, errors_push(attr.as_str(), msg)));
+    }
+    // `equal_to:` fails when `@attr != n`, `other_than:` when `@attr == n`.
+    for (bound, failing_op, key) in [(eq, "!=", "equal_to"), (other_than, "==", "other_than")] {
+        let Some(n) = bound else { continue };
+        let fails = send(
+            attr_ivar.clone(),
+            failing_op,
+            vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Float { value: n } })],
+        );
+        let msg = msgs.error(attr.as_str(), key, &ErrorOpts::count(format_float(n)));
+        else_stmts.push(if_with_nil_else(fails, errors_push(attr.as_str(), msg)));
     }
     // `in: a..b`: `@attr < a || @attr > b` (`>= b` for `a...b`), and
     // Rails' message names the range as `Range#inspect` prints it.
@@ -3326,14 +3410,14 @@ mod tests {
 
     #[test]
     fn numericality_bare_emits_nan_only() {
-        let exprs = inline_numericality_check(Messages::default(), &attr(), false, None, None, None, None, None);
+        let exprs = inline_numericality_check(Messages::default(), &attr(), false, None, None, None, None, None, None, None);
         let msgs: Vec<String> = exprs.iter().flat_map(collect_error_messages).collect();
         assert_eq!(msgs, vec!["Title is not a number"]);
     }
 
     #[test]
     fn numericality_with_gt_lt_and_only_integer_emits_all_messages() {
-        let exprs = inline_numericality_check(Messages::default(), &attr(), true, Some(0.0), Some(100.0), None, None, None);
+        let exprs = inline_numericality_check(Messages::default(), &attr(), true, Some(0.0), Some(100.0), None, None, None, None, None);
         let msgs: Vec<String> = exprs.iter().flat_map(collect_error_messages).collect();
         // Order matches the source order in inline_numericality_check:
         // nan-msg (then-branch), then gt → lt → only_integer in else.
@@ -3353,7 +3437,7 @@ mod tests {
         // `format_float` matches Ruby's default `to_s` shape for whole
         // numbers: 5.0 → "5", 0.5 → "0.5". Lock the contract so error
         // messages stay byte-stable across cruby and transpiled targets.
-        let exprs = inline_numericality_check(Messages::default(), &attr(), false, Some(0.5), None, None, None, None);
+        let exprs = inline_numericality_check(Messages::default(), &attr(), false, Some(0.5), None, None, None, None, None, None);
         let msgs: Vec<String> = exprs.iter().flat_map(collect_error_messages).collect();
         assert!(
             msgs.iter().any(|m| m == "Title must be greater than 0.5"),

@@ -698,6 +698,23 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
             e
         })
         .collect();
+    let counter_caches: Vec<Expr> = assocs
+        .iter()
+        .map(|a| {
+            let col = match a {
+                Association::BelongsTo { counter_cache: Some(crate::dialect::CounterCache::Default), .. } => {
+                    format!("{}_count", crate::naming::rails_table_name(model.name.0.as_str()))
+                }
+                Association::BelongsTo { counter_cache: Some(crate::dialect::CounterCache::Column(c)), .. } => {
+                    c.as_str().to_string()
+                }
+                _ => String::new(),
+            };
+            let mut e = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: col } });
+            e.ty = Some(Ty::Str);
+            e
+        })
+        .collect();
     let class_names: Vec<Expr> = assocs
         .iter()
         .map(|a| {
@@ -732,6 +749,7 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
         ("_association_macros", macros, Ty::Sym),
         ("_association_foreign_keys", foreign_keys, Ty::Str),
         ("_association_polymorphic", polymorphic, Ty::Bool),
+        ("_association_counter_caches", counter_caches, Ty::Str),
         ("_association_class_names", class_names, Ty::Str),
         ("_association_direct_joinable", direct_joinable, Ty::Bool),
     ] {

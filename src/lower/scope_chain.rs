@@ -341,11 +341,26 @@ pub struct UserMethodReturns {
     /// Scopes whose body answers something OTHER than a relation (see
     /// [`non_relation_scopes`]). A call to one ends the chain's model.
     pub non_relation_scopes: HashSet<(ClassId, Symbol)>,
+    /// Instance method names declared on non-AR library classes (`CardListColumns#shown`,
+    /// `EpicList#shown`). Used to prevent `sole_scope_owner` from mistaking an
+    /// untyped non-AR collection method for a uniquely-named model scope.
+    pub non_ar_instance_methods: HashSet<Symbol>,
 }
 
 impl UserMethodReturns {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_non_ar_classes(mut self, classes: &[crate::dialect::LibraryClass]) -> Self {
+        for lc in classes {
+            for m in &lc.methods {
+                if m.receiver == crate::dialect::MethodReceiver::Instance {
+                    self.non_ar_instance_methods.insert(m.name.clone());
+                }
+            }
+        }
+        self
     }
 
     /// The model whose source `def self.<method>` a call on `model`
@@ -2388,6 +2403,118 @@ fn factory_call_members(expr: &Expr) -> Vec<Symbol> {
 }
 
 impl AssocRegistry {
+    /// Every resolvable `(model, association_name) -> "<table> ON <cond>"` join
+    /// tail computed by `build_assoc_registry`, excluding polymorphic
+    /// `belongs_to` (which have no single target table) and preserving
+    /// polymorphic `as:` type predicates for `has_many` / `has_one`.
+    /// Used by the Ruby-family emit to synthesize `Model._join_tail(assoc)`
+    /// for dynamic `rel.joins(:assoc)` / `rel.left_joins(:assoc)` calls.
+    pub(crate) fn export_join_tails(&self, models: &[Model]) -> HashMap<(ClassId, Symbol), String> {
+        let mut has_one_poly: HashMap<(ClassId, Symbol), (String, String, String)> = HashMap::default();
+        let mut excluded: crate::det::HashSet<(ClassId, Symbol)> = crate::det::HashSet::default();
+        for m in models {
+            let owner_table = self.table_for(&m.name);
+            for a in m.associations() {
+                let key = (m.name.clone(), a.name().clone());
+                has_one_poly.remove(&key);
+                excluded.remove(&key);
+                match a {
+                    Association::HasOne { name, target, as_interface: Some(interface), through: None, .. } => {
+                        if self.table_for(target) == owner_table {
+                            excluded.insert(key);
+                            continue;
+                        }
+                        let mut base = m;
+                        while let Some(parent) = base
+                            .parent
+                            .as_ref()
+                            .and_then(|p| models.iter().find(|x| &x.name == p))
+                            .filter(|p| p.table == base.table)
+                        {
+                            base = parent;
+                        }
+                        let table = self.table_for(target);
+                        has_one_poly.insert(
+                            (m.name.clone(), name.clone()),
+                            (table, format!("{}_type", interface.as_str()), base.name.0.as_str().to_string()),
+                        );
+                    }
+                    Association::HasOne { through: Some(_), .. } => {
+                        // `build_assoc_registry` builds a direct FK tail for `HasOne`
+                        // rather than multi-hop `through:` joins; exclude until supported.
+                        excluded.insert(key);
+                    }
+                    Association::BelongsTo { target, polymorphic: false, .. }
+                    | Association::HasMany { target, through: None, .. }
+                    | Association::HasOne { target, through: None, .. } => {
+                        // Same-table self-associations need an aliased table name to
+                        // avoid `ambiguous column name`; keep them unresolved for now.
+                        if self.table_for(target) == owner_table {
+                            excluded.insert(key);
+                        }
+                    }
+                    Association::HasMany { through: Some(thr_name), scope, .. } => {
+                        let thr_assoc = m.associations().filter(|t| t.name() == thr_name).last();
+                        let thr_unexported = thr_assoc.is_some_and(|t| {
+                            matches!(
+                                t,
+                                Association::HasMany { scope: Some(_), .. }
+                                    | Association::HasMany { as_interface: Some(_), .. }
+                                    | Association::HasOne { scope: Some(_), .. }
+                                    | Association::HasOne { as_interface: Some(_), .. }
+                                    | Association::BelongsTo { scope: Some(_), .. }
+                            )
+                        });
+                        let src_has_scope = thr_assoc
+                            .and_then(|t| match t {
+                                Association::HasMany { target, .. }
+                                | Association::HasOne { target, .. }
+                                | Association::BelongsTo { target, .. } => {
+                                    models.iter().find(|tm| &tm.name == target)
+                                }
+                                _ => None,
+                            })
+                            .and_then(|tm| tm.through_source(a))
+                            .is_some_and(|src| {
+                                matches!(
+                                    src,
+                                    Association::BelongsTo { scope: Some(_), .. }
+                                        | Association::HasMany { scope: Some(_), .. }
+                                        | Association::HasOne { scope: Some(_), .. }
+                                )
+                            });
+                        if scope.is_some() || thr_unexported || src_has_scope {
+                            excluded.insert(key);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = HashMap::default();
+        for (key, tail) in &self.join_tails {
+            if self.polymorphic_belongs_to.contains_key(key) || excluded.contains(key) {
+                continue;
+            }
+            let mut full = tail.clone();
+            if let Some((type_col, base_name)) = self.has_many_poly.get(key) {
+                if let Some(table) = self.assoc_table.get(key) {
+                    let pred = format!(" AND {}.{type_col} = '{base_name}'", table.as_str());
+                    if !full.contains(&pred) {
+                        full.push_str(&pred);
+                    }
+                }
+            } else if let Some((table, type_col, base_name)) = has_one_poly.get(key) {
+                let pred = format!(" AND {table}.{type_col} = '{base_name}'");
+                if !full.contains(&pred) {
+                    full.push_str(&pred);
+                }
+            }
+            out.insert(key.clone(), full);
+        }
+        out
+    }
+
     /// Any non-helper `LibraryClass` (`Data.define`, `Struct`, PORO, concern)
     /// that defines an instance method, struct/data member, or nested
     /// `Data.define`/`Struct.new` constant with the same name as a `has_many`
@@ -2757,7 +2884,7 @@ fn runtime_scope_mark(model: &Model) -> String {
 /// ```ruby
 /// joins("INNER JOIN gadgets ON gadgets.shelf_id = shelves.id#{Gadget._default_scope_join_sql}")
 /// ```
-fn join_sql_node(span: crate::span::Span, sql: String) -> ExprNode {
+pub(crate) fn join_sql_node(span: crate::span::Span, sql: String) -> ExprNode {
     if !sql.contains(RUNTIME_SCOPE) {
         return ExprNode::Lit { value: Literal::Str { value: sql } };
     }
@@ -7083,9 +7210,37 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
             // which is the hazard `counted_terminal`'s own note names.
             if let Some(counted) = counted_terminal(&method, &args, block.as_ref()) {
                 // A scope proved to answer something else (a `Page`)
-                // names no relation, wherever it sits.
-                let names_a_scope = matches!(&*r.node, ExprNode::Send { method: rname, .. }
-                    if ctx.sole_scope_owner(rname).is_some_and(|owner| ctx.scope_keeps_relation(owner, rname)));
+                // names no relation, wherever it sits. Likewise, a method name
+                // also declared on a non-AR library class (e.g. `EpicList#shown`
+                // colliding with `LoopAlert.shown`) cannot assume an untyped
+                // receiver is a Relation.
+                let inner_is_relation_like = |inner: &Option<Expr>| -> bool {
+                    let Some(base) = inner else { return false };
+                    if let Some(crate::ty::Ty::Class { id, .. }) = base.ty.as_ref() {
+                        if id.0.as_str() == "ActiveRecord::Relation" || ctx.models.contains(id) {
+                            return true;
+                        }
+                    }
+                    match &*base.node {
+                        ExprNode::Const { path } => path.last().is_some_and(|c| ctx.models.contains(&ClassId(c.clone()))),
+                        ExprNode::Send { method: prev, .. } => {
+                            ctx.assocs.join_tails.keys().any(|(_, a)| a == prev)
+                                || ctx.assocs.assoc_table.keys().any(|(_, a)| a == prev)
+                                || ctx.sole_scope_owner(prev).is_some()
+                                || matches!(
+                                    prev.as_str(),
+                                    "all" | "where" | "order" | "reorder" | "rewhere" | "joins"
+                                        | "left_joins" | "left_outer_joins" | "includes" | "preload"
+                                        | "eager_load" | "distinct" | "limit" | "offset" | "group"
+                                        | "having" | "select" | "merge" | "unscoped" | "unscope" | "not"
+                                )
+                        }
+                        _ => false,
+                    }
+                };
+                let names_a_scope = matches!(&*r.node, ExprNode::Send { recv: inner, method: rname, .. }
+                    if (!ctx.user_returns.non_ar_instance_methods.contains(rname) || inner_is_relation_like(inner))
+                        && ctx.sole_scope_owner(rname).is_some_and(|owner| ctx.scope_keeps_relation(owner, rname)));
                 if names_a_scope {
                     *expr = put(span, Some(r), counted, args, block, parenthesized);
                     return None;
