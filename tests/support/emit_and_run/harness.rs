@@ -453,8 +453,7 @@ fn compile_and_run_contract_env(emitted: PathBuf, errors: Vec<String>, flags: &[
     let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
     let command = std::iter::once(compiler.as_str()).chain(flags.iter().copied())
         .chain(["contract.rb", "-o", "contract"]).collect::<Vec<_>>().join(" ");
-    let compiled = Command::new(&compiler).args(flags).args(["contract.rb", "-o", "contract"])
-        .current_dir(&emitted).output().expect("spawn spinel");
+    let compiled = objects::compile(&emitted, &compiler, flags).expect("spawn spinel");
     std::fs::write(emitted.join("compile.stdout"), &compiled.stdout).expect("write compile stdout");
     std::fs::write(emitted.join("compile.stderr"), &compiled.stderr).expect("write compile stderr");
     if !compiled.status.success() {
@@ -939,6 +938,102 @@ fn copy_tree(src: &Path, dst: &Path) {
     }
 }
 
+// Not a compile per run: on a pinned Spinel, an emitted tree that did not change compiles to the binary it did before.
+pub mod objects {
+    use sha2::{Digest, Sha256};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    const OUTPUTS: [&str; 3] = ["contract", "compile.stdout", "compile.stderr"];
+
+    pub fn compile(emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<Output> {
+        let store = std::env::var_os("RH_SPINEL_OBJECTS").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+        let toolchain = std::env::var("RH_SPINEL_OBJECTS_KEY").unwrap_or_default();
+        // Not a store without the toolchain's name: the tree alone would answer for any compiler.
+        assert!(store.is_none() || !toolchain.trim().is_empty(), "RH_SPINEL_OBJECTS needs RH_SPINEL_OBJECTS_KEY, what the build depends on outside the tree");
+        compile_in(store.as_deref(), &toolchain, emitted, compiler, flags)
+    }
+
+    pub fn compile_in(store: Option<&Path>, toolchain: &str, emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<Output> {
+        let run = || Command::new(compiler).args(flags).args(["contract.rb", "-o", "contract"]).current_dir(emitted).output();
+        let Some(store) = store else { return run() };
+        let key = key(toolchain, emitted, flags)?;
+        let entry = store.join(&key);
+        mark(store, "used", &key);
+        if let Some(output) = restore(&entry, emitted) {
+            eprintln!("spinel objects: reused {key}");
+            return Ok(output);
+        }
+        let output = run()?;
+        // Not a failed compile: a compiler the runner killed for memory exits as a refusal does, and would be kept as one.
+        if output.status.success() && save(store, &entry, emitted, &output).is_ok() {
+            mark(store, "new", &key);
+        }
+        Ok(output)
+    }
+
+    pub fn key(toolchain: &str, emitted: &Path, flags: &[&str]) -> std::io::Result<String> {
+        fn field(h: &mut Sha256, bytes: &[u8]) {
+            // Not the bytes alone: without its length a field's end could move into the next one.
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        }
+        fn walk(root: &Path, at: &Path, h: &mut Sha256) -> std::io::Result<()> {
+            let mut entries = std::fs::read_dir(at)?.collect::<Result<Vec<_>, _>>()?;
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                if at == root && OUTPUTS.iter().any(|name| entry.file_name() == *name) {
+                    continue;
+                }
+                if path.is_dir() {
+                    walk(root, &path, h)?;
+                } else {
+                    field(h, path.strip_prefix(root).unwrap_or(&path).to_string_lossy().as_bytes());
+                    field(h, &std::fs::read(&path)?);
+                }
+            }
+            Ok(())
+        }
+        let mut h = Sha256::new();
+        field(&mut h, toolchain.as_bytes());
+        field(&mut h, &(flags.len() as u64).to_le_bytes());
+        for flag in flags {
+            field(&mut h, flag.as_bytes());
+        }
+        walk(emitted, emitted, &mut h)?;
+        Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    fn restore(entry: &Path, emitted: &Path) -> Option<Output> {
+        use std::os::unix::process::ExitStatusExt;
+        let stdout = std::fs::read(entry.join("compile.stdout")).ok()?;
+        let stderr = std::fs::read(entry.join("compile.stderr")).ok()?;
+        std::fs::copy(entry.join("contract"), emitted.join("contract")).ok()?;
+        Some(Output { status: std::process::ExitStatus::from_raw(0), stdout, stderr })
+    }
+
+    fn save(store: &Path, entry: &Path, emitted: &Path, output: &Output) -> std::io::Result<()> {
+        // Not written in place: another test compiling the same tree would read a binary half copied.
+        let partial = store.join(format!(".partial-{}-{}", std::process::id(), entry.file_name().unwrap_or_default().to_string_lossy()));
+        std::fs::create_dir_all(&partial)?;
+        let written = std::fs::copy(emitted.join("contract"), partial.join("contract"))
+            .and_then(|_| std::fs::write(partial.join("compile.stdout"), &output.stdout))
+            .and_then(|_| std::fs::write(partial.join("compile.stderr"), &output.stderr))
+            .and_then(|_| std::fs::rename(&partial, entry));
+        if written.is_err() {
+            let _ = std::fs::remove_dir_all(&partial);
+        }
+        // Not an error when the entry is there: the other test's binary is this tree's too.
+        if entry.join("contract").is_file() { Ok(()) } else { written }
+    }
+
+    fn mark(store: &Path, what: &str, key: &str) {
+        let dir = store.join(format!(".{what}"));
+        let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(key), ""));
+    }
+}
+
 // Not a compile per contract: the shared runtime's analysis was most of the spinel-toolchain lane.
 pub mod bundle {
     use super::{copy_tree, remove_scratch, scratch_dir, BuildTarget, Edit, Overlay, Run};
@@ -1414,7 +1509,8 @@ pub mod bundle {
         }
         let compiled = std::fs::write(emitted.join("contract.rb"), contract).ok().and_then(|()| {
             let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
-            Command::new(&compiler).args(&cases[0].flags).args(["contract.rb", "-o", "contract"]).current_dir(&emitted).output().ok()
+            let flags: Vec<&str> = cases[0].flags.iter().map(String::as_str).collect();
+            super::objects::compile(&emitted, &compiler, &flags).ok()
         });
         let Some(compiled) = compiled else {
             remove_scratch(&emitted);
