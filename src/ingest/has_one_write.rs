@@ -95,7 +95,7 @@ pub(crate) fn expand(app: &mut App) {
                     let inverse = owner.zip(snapshot.iter().find(|m| &m.name == target)).and_then(|(owner, target)| {
                         super::nested_attributes::inverse_name(owner, name, foreign_key, as_interface.as_ref(), target, &sources)
                     });
-                    let skip = inverse.map(|i| format!("        next if attribute == \"{i}\"\n")).unwrap_or_default();
+                    let skip = inverse.map(|i| format!("        next if attribute == \"{i}\" && error.type.to_s == \"blank\"\n")).unwrap_or_default();
                     let copied = super::nested_attributes::copied_errors(n, &super::nested_attributes::humanize(n), &skip);
                     (format!("{n}_loaded?"), n.to_string(), "    return if record.marked_for_destruction?\n", format!("    child = record\n    return if child.valid?\n    added = []\n{copied}"))
                 } else {

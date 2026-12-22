@@ -4906,22 +4906,29 @@ fn record_mixin_sends(app: &mut App) {
             by.entry(&c.name).or_default().push(c);
             by
         });
+    fn walk_method(method: &crate::dialect::MethodDef, out: &mut crate::det::HashSet<crate::ident::Symbol>) {
+        method.params.iter().filter_map(|p| p.default.as_ref()).chain([&method.body]).for_each(|e| walk(e, out));
+    }
     let mut library_sends = crate::det::HashSet::default();
-    for class in &app.library_classes {
-        for method in &class.methods {
-            walk(&method.body, &mut library_sends);
-        }
+    let inner = app.test_modules.iter().flat_map(|module| &module.inner_classes);
+    for method in app.library_classes.iter().chain(inner).flat_map(|class| &class.methods) {
+        walk_method(method, &mut library_sends);
     }
     for controller in &app.controllers {
         for action in controller.actions() {
-            walk(&action.body, &mut library_sends);
+            action.formal_params().iter().filter_map(|p| p.default.as_ref()).chain([&action.body]).for_each(|e| walk(e, &mut library_sends));
         }
         for method in controller.class_methods() {
-            walk(&method.body, &mut library_sends);
+            walk_method(method, &mut library_sends);
         }
-        for filter in controller.filters() {
-            for cond in [&filter.if_cond_expr, &filter.unless_cond_expr].into_iter().flatten() {
-                walk(cond, &mut library_sends);
+        for item in &controller.body {
+            match item {
+                crate::dialect::ControllerBodyItem::Filter { filter, .. } => {
+                    [&filter.if_cond_expr, &filter.unless_cond_expr].into_iter().flatten().for_each(|e| walk(e, &mut library_sends));
+                }
+                // A filter given as a block or a lambda.
+                crate::dialect::ControllerBodyItem::Unknown { expr, .. } => walk(expr, &mut library_sends),
+                _ => {}
             }
         }
     }
@@ -4929,9 +4936,8 @@ fn record_mixin_sends(app: &mut App) {
         walk(&view.body, &mut library_sends);
     }
     for module in &app.test_modules {
-        for body in module.setup.iter().chain(module.tests.iter().map(|t| &t.body)).chain(module.helpers.iter().map(|m| &m.body)) {
-            walk(body, &mut library_sends);
-        }
+        module.setup.iter().chain(module.tests.iter().map(|t| &t.body)).for_each(|e| walk(e, &mut library_sends));
+        module.helpers.iter().for_each(|m| walk_method(m, &mut library_sends));
     }
     let mut found: Vec<Vec<crate::ident::Symbol>> = Vec::new();
     for model in &app.models {

@@ -92,6 +92,28 @@ const PROBE: &str = r##"module Probe
     crate.tag.mark_for_destruction
     check("one marked is not validated", crate.valid?, true)
 
+    seal = Seal.new(kit: Kit.new(name: "unsaved"))
+    seal.kit.mark_for_destruction
+    seal.save!
+    check("a new one marked is not inserted", [seal.kit_id, Kit.where(name: "unsaved").count], [nil, 0])
+
+    crate = Crate.create!(kit: kit)
+    crate = Crate.find(crate.id)
+    crate.kit_attributes = { id: crate.kit_id, name: "" }
+    kit_id = crate.kit_id
+    crate.kit.mark_for_destruction
+    check("staged changes of a marked one are not saved", [crate.save, crate.kit_id, Kit.exists?(kit_id)], [true, nil, false])
+
+    crate = Crate.create!(kit: Kit.create!(name: "keep"))
+    crate = Crate.find(crate.id)
+    kit_id = crate.kit_id
+    crate.kit_attributes = { id: kit_id, _destroy: "1" }
+    check("a belongs_to target that refuses stops the save", [crate.save, Kit.exists?(kit_id), Kit.refused], [false, true, 1])
+
+    crate = Crate.new
+    crate.tag = Tag.new(text: "blocked")
+    check("the child's own error on its owner", [crate.valid?, crate.errors.full_messages], [false, ["Tag crate is blocked"]])
+
     old = Pass.create!(student_id: 42, uses: 1)
     old.increment!(:uses, 2)
     old.decrement!(:uses)
@@ -103,14 +125,14 @@ end
 fn app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
-        .write("app/models/kit.rb", "class Kit < ApplicationRecord\n  has_many :parts\n  has_many :labels\n  has_one :box, autosave: true\n  accepts_nested_attributes_for :parts, allow_destroy: true\nend\n")
+        .write("app/models/kit.rb", "class Kit < ApplicationRecord\n  REFUSED = []\n  has_many :parts\n  has_many :labels\n  has_one :box, autosave: true\n  accepts_nested_attributes_for :parts, allow_destroy: true\n  validates :name, presence: true\n  before_destroy :refuse, if: -> { name == \"keep\" }\n\n  def refuse\n    REFUSED << id\n    throw :abort\n  end\n\n  def self.refused\n    REFUSED.size\n  end\nend\n")
         .write("app/models/part.rb", "class Part < ApplicationRecord\n  GONE = []\n  belongs_to :kit\n  validates :code, presence: true\n  before_destroy { throw :abort if code == \"keep\" }\n  after_destroy { GONE << (code_was || code) }\n\n  def self.gone\n    GONE\n  end\nend\n")
         .write("app/models/label.rb", "class Label < ApplicationRecord\n  belongs_to :kit\nend\n")
         .write("app/models/box.rb", "class Box < ApplicationRecord\n  belongs_to :kit\nend\n")
         .write("app/models/seal.rb", "class Seal < ApplicationRecord\n  belongs_to :kit, autosave: true, optional: true\nend\n")
         .write("app/models/crate.rb", "class Crate < ApplicationRecord\n  belongs_to :kit, optional: true\n  has_one :lid\n  has_one :tag, autosave: true, validate: true\n  accepts_nested_attributes_for :lid, :kit, allow_destroy: true\nend\n")
         .write("app/models/lid.rb", "class Lid < ApplicationRecord\n  belongs_to :crate\nend\n")
-        .write("app/models/tag.rb", "class Tag < ApplicationRecord\n  belongs_to :crate\n  validates :text, presence: true\nend\n")
+        .write("app/models/tag.rb", "class Tag < ApplicationRecord\n  belongs_to :crate\n  validates :text, presence: true\n  validate { errors.add(:crate, \"is blocked\") if text == \"blocked\" }\nend\n")
         .write("app/models/bolt.rb", "class Bolt < ApplicationRecord\n  belongs_to :kit, autosave: true\nend\n")
         .write("app/models/pass.rb", "class Pass < ApplicationRecord\n  self.primary_key = \"student_id\"\nend\n")
         .write("app/models/probe.rb", PROBE)

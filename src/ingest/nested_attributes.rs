@@ -462,7 +462,7 @@ fn source(target: &Target) -> String {
     };
     let skip_inverse = inverse
         .as_ref()
-        .map(|inverse| format!("        next if attribute == \"{inverse}\"\n"))
+        .map(|inverse| format!("        next if attribute == \"{inverse}\" && error.type.to_s == \"blank\"\n"))
         .unwrap_or_default();
     let copied = copied_errors(name, &human, &skip_inverse);
     let validate = format!(
@@ -476,16 +476,16 @@ fn source(target: &Target) -> String {
         "    unless {doomed}.nil?\n      gone = {doomed}\n      {doomed} = nil\n      gone.each {{ |record| record.{destroy_call} unless record.destroyed? }}\n    end\n"
     );
     // A singular target the app itself marked: nested attributes autosave it.
-    let destroy_marked = |clear: &str| format!(
-        "    if {name}_loaded?\n      target = {name}\n      if !target.nil? && target.marked_for_destruction? && target.persisted?\n{clear}        target.destroy\n      end\n    end\n"
+    let destroy_marked = |clear: &str, destroy: &str| format!(
+        "    if {name}_loaded?\n      target = {name}\n      if !target.nil? && target.marked_for_destruction?\n{clear}        {destroy}\n      end\n    end\n"
     );
     let save = match kind {
         Kind::BelongsTo => format!(
-            "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        child.save!\n        self.{foreign_key} = child.id\n      end\n    end\n{destroy_target}    self.{foreign_key} = nil unless {doomed}.nil? || {doomed}.empty?\n  end\n\n  before_save :__nested_{name}_save\n\n  def __nested_{name}_destroy\n{destroy_doomed}  end\n\n  after_save :__nested_{name}_destroy\n\n  def __nested_{name}_marked\n    return true if !{doomed}.nil? && !{doomed}.empty?\n    return false unless {name}_loaded?\n    target = {name}\n    !target.nil? && target.marked_for_destruction?\n  end\n\n",
-            destroy_target = destroy_marked(&format!("        self.{foreign_key} = nil\n"))
+            "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        next if child.marked_for_destruction?\n        child.save!\n        self.{foreign_key} = child.id\n      end\n    end\n{destroy_target}    self.{foreign_key} = nil unless {doomed}.nil? || {doomed}.empty?\n  end\n\n  before_save :__nested_{name}_save\n\n  def __nested_{name}_destroy\n{destroy_doomed}  end\n\n  after_save :__nested_{name}_destroy\n\n  def __nested_{name}_marked\n    return true if !{doomed}.nil? && !{doomed}.empty?\n    return false unless {name}_loaded?\n    target = {name}\n    !target.nil? && target.marked_for_destruction?\n  end\n\n",
+            destroy_target = destroy_marked(&format!("        self.{foreign_key} = nil\n"), "throw :abort if target.persisted? && !target.destroy")
         ),
         Kind::HasMany | Kind::HasOne => {
-            let reset = if *kind == Kind::HasMany { format!("    reload_{name}\n") } else { destroy_marked("") };
+            let reset = if *kind == Kind::HasMany { format!("    reload_{name}\n") } else { destroy_marked("", "target.destroy if target.persisted?") };
             let set_type = polymorphic_type
                 .as_ref()
                 .map(|(column, owner_type)| format!("        child.{column} = \"{owner_type}\"\n"))
@@ -697,7 +697,7 @@ fn belongs_to_autosave_source(name: &str, foreign_key: &str, assoc_pk: &str, hum
     };
     let save_call = if skip_validate { "save!(validate: false)" } else { "save!" };
     format!(
-        "{valid_block}  def __autosave_{name}_save\n    return unless {name}_loaded?\n    child = {name}\n    return if child.nil?\n    if child.marked_for_destruction?\n      self.{foreign_key} = nil\n      child.destroy if child.persisted?\n      return\n    end\n    return unless child.new_record? || child.changed?\n    child.{save_call}\n    self.{foreign_key} = child.{assoc_pk} if self.{foreign_key} != child.{assoc_pk}\n  end\n\n  before_save :__autosave_{name}_save\n\n  def __autosave_{name}_marked\n    return false unless {name}_loaded?\n    child = {name}\n    !child.nil? && child.marked_for_destruction?\n  end\n\n"
+        "{valid_block}  def __autosave_{name}_save\n    return unless {name}_loaded?\n    child = {name}\n    return if child.nil?\n    if child.marked_for_destruction?\n      self.{foreign_key} = nil\n      throw :abort if child.persisted? && !child.destroy\n      return\n    end\n    return unless child.new_record? || child.changed?\n    child.{save_call}\n    self.{foreign_key} = child.{assoc_pk} if self.{foreign_key} != child.{assoc_pk}\n  end\n\n  before_save :__autosave_{name}_save\n\n  def __autosave_{name}_marked\n    return false unless {name}_loaded?\n    child = {name}\n    !child.nil? && child.marked_for_destruction?\n  end\n\n"
     )
 }
 
