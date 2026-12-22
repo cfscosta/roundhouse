@@ -987,12 +987,7 @@ fn ingest_library_classes_impl(
     if file_level {
         let made_here: Vec<&str> = factories.iter().map(|c| c.name.0.as_str()).collect();
         let mut openings = super::top_level_mixins::openings(&root, file, &made_here);
-        // One write opens each class its path may name, innermost first; only the innermost is certain.
-        let mut writes = HashSet::default();
-        openings.retain_mut(|opening| {
-            let innermost = opening.constants.iter().all(|(_, value)| writes.insert(value.span));
-            !(innermost && join_data_factory(opening, &mut out))
-        });
+        mark_data_factory_constants(&mut openings, &out, &factories);
         out.extend(openings);
     }
     Ok(super::class_new_factory::order_with_file_classes(factories, out))
@@ -1000,31 +995,39 @@ fn ingest_library_classes_impl(
 
 /// `Sel::LEVELS = %w[…].freeze` below the `Sel = Data.define(…) do … end`
 /// of the same file is the factory's own constant, not a second opening of
-/// it. Literals only: any other value may run code between the two writes,
-/// so it stays an opening, which `analyze::data` reports. So does one below
-/// an owner's own computed constant or call: the write moves up to the
-/// factory, and that code could tell (`Sel.const_defined?(:LEVELS)`).
-fn join_data_factory(opening: &mut LibraryClass, classes: &mut [LibraryClass]) -> bool {
-    let owner = opening.name.0.as_str().rsplit_once("::").map(|(owner, _)| owner.to_string());
-    let running: Vec<u32> = classes.iter().filter(|class| Some(class.name.0.as_str()) == owner.as_deref())
-        .flat_map(|class| class.constants.iter().map(|(_, value)| value).filter(|value| !data_literal(value)).chain(&class.unknown_calls))
-        .map(|value| value.span.start)
+/// it. Such an opening takes the factory's origin, and
+/// `top_level_mixins::settle`, which knows every class the path may name,
+/// hands the constant over. Literals only: any other value may run code
+/// between the two writes, so it stays an opening, which `analyze::data`
+/// reports. So does one below any code the file's class bodies run after
+/// the factory: the write moves up to the factory, and that code could tell
+/// (`Sel.const_defined?(:LEVELS)`).
+fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[LibraryClass], factories: &[LibraryClass]) {
+    let runs = |statement: &Expr| match &*statement.node {
+        ExprNode::Assign { value, .. } => !data_literal(value),
+        _ => !data_literal(statement),
+    };
+    let running: Vec<u32> = classes.iter().chain(factories).chain(openings.iter())
+        .flat_map(|class| {
+            class.constants.iter().map(|(_, value)| value)
+                .chain(&class.class_ivar_initializers)
+                .chain(&class.unknown_calls)
+                .filter(|statement| runs(statement))
+                .map(|statement| statement.span.start)
+                .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
+        })
         .collect();
-    let Some(factory) = classes.iter_mut().find(|class| class.name == opening.name) else { return false };
-    let Some(crate::dialect::LibraryClassOrigin::DataFactory { declaration_span }) = factory.origin else { return false };
-    let joins = !opening.constants.is_empty()
-        && opening.includes.is_empty()
-        && opening.unknown_calls.is_empty()
-        && opening.constants.iter().all(|(name, value)| {
-            data_literal(value)
-                && value.span.start >= declaration_span.end
-                && !running.iter().any(|at| (declaration_span.end..value.span.start).contains(at))
-                && !factory.constants.iter().any(|(written, _)| written == name)
-        });
-    if joins {
-        factory.constants.append(&mut opening.constants);
+    for opening in openings {
+        let [(_, value)] = opening.constants.as_slice() else { continue };
+        let Some(origin) = classes.iter().find(|class| class.name == opening.name).and_then(|class| class.origin.as_ref()) else { continue };
+        let crate::dialect::LibraryClassOrigin::DataFactory { declaration_span } = origin else { continue };
+        if data_literal(value)
+            && value.span.start >= declaration_span.end
+            && !running.iter().any(|at| (declaration_span.end..value.span.start).contains(at))
+        {
+            opening.origin = Some(origin.clone());
+        }
     }
-    joins
 }
 
 /// The block of `NAME = Data.define(:a, :b) do def … end end`, when that
