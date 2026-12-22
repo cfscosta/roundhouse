@@ -1946,18 +1946,26 @@ fn push_belongs_to_counter_caches(
                 let rel = Expr::new(
                     span,
                     ExprNode::Send {
-                        recv: Some(target_const(cid)),
+                        // Not `Target.where`: its default scope would leave out the parent it hides, which Rails still counts.
+                        recv: Some(Expr::new(
+                            span,
+                            ExprNode::Send {
+                                recv: Some(target_const(cid)),
+                                method: Symbol::from("unscoped"),
+                                args: Vec::new(),
+                                block: None,
+                                parenthesized: false,
+                            },
+                        )),
                         method: Symbol::from("where"),
                         args: vec![where_hash],
                         block: None,
                         parenthesized: true,
                     },
                 );
-                let sql_expr = if delta >= 0 {
-                    format!("{} = COALESCE({}, 0) + {}", counter_col.as_str(), counter_col.as_str(), delta)
-                } else {
-                    format!("{} = COALESCE({}, 0) - {}", counter_col.as_str(), counter_col.as_str(), -delta)
-                };
+                let column = format!("\"{}\"", counter_col.as_str().replace('"', "\"\""));
+                let sign = if delta >= 0 { '+' } else { '-' };
+                let sql_expr = format!("{column} = COALESCE({column}, 0) {sign} {}", delta.abs());
                 Expr::new(
                     span,
                     ExprNode::Send {
