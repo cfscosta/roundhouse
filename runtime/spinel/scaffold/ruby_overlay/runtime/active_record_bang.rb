@@ -1672,6 +1672,20 @@ if defined?(ActiveSupport)
       Time.at(Time.utc(y, mo, d, h, mi, s).to_i - t.utc_offset, nsec, :nsec).getlocal(t.utc_offset)
     end
 
+    def self.civil_time(t, y, mo, d, h, mi, s, nsec)
+      time_in_zone_of(t, y, mo, d, h, mi, s, nsec)
+    end
+
+    def self.elapsed(t, seconds)
+      return t if seconds == 0
+      moved = t + seconds
+      zone = t.instance_variable_defined?(:@__rh_zone) ? t.instance_variable_get(:@__rh_zone) : nil
+      return present_in_zone(moved, zone) unless zone.nil?
+      zone = current_zone
+      return moved if t.utc? || zone.nil? || zone.offset_at(t.to_i) != t.utc_offset
+      present_in_zone(moved, zone)
+    end
+
     def self.days_since(t, n = 1)
       d = Date.new(t.year, t.month, t.day) + n
       time_in_zone_of(t, d.year, d.month, d.day, t.hour, t.min, t.sec, t.nsec)

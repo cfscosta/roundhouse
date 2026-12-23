@@ -375,9 +375,8 @@ module ActiveSupport
       s = string.to_s
       rep = replacement.to_s
       out = +""
-      i = 0
-      while i < s.length
-        ch = s[i, 1].to_s
+      # Not `s[i, 1]` in a loop: finding the i-th character of a UTF-8 String walks it from the start.
+      s.chars.each do |ch|
         if !ch.valid_encoding?
           out << rep
         elsif ch.ord < 128
@@ -386,7 +385,6 @@ module ActiveSupport
           mapped = TRANSLITERATE_MAP[ch]
           out << (mapped.nil? ? rep : mapped)
         end
-        i = i + 1
       end
       out
     end
