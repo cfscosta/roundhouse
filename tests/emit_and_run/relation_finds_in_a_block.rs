@@ -293,10 +293,9 @@ fn an_effectful_receiver_is_left_as_the_call_it_was() {
 /// definition, and a `blank?` the app declares below it overrides that one
 /// — while `present?`, which the app did not declare, stays ActiveRecord's
 /// `true`. So the two answers come apart, and the grounding has to ask
-/// about the predicate it is lowering: `blank?` here is the app's and is
-/// left as the record's nil test, which reads the same `nil?` that
-/// `blank?` does, and `present?` is grounded, because nothing of the app's
-/// answers it.
+/// about the predicate it is lowering: `blank?` here is the app's, so the
+/// call is left for Ruby to dispatch, and `present?` is grounded, because
+/// nothing of the app's answers it.
 #[test]
 fn a_parent_that_answers_the_predicate_too_keeps_its_answer() {
     const SCRIPT: &str = r##"article = Article.create!(title: "First", body: "A body long enough.")
@@ -381,4 +380,130 @@ end
         .run_ruby(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("an inherited empty? is the app's answer"), "{}", run.stdout);
+}
+
+/// The same parent, with the two methods answering APART: `nil?` reads one
+/// flag and `blank?` another. A record that calls itself nil is not blank
+/// here, so reading the `nil?` would answer the opposite of the app, and
+/// grounding through the shared predicate would answer ActiveRecord's
+/// `false` where the app says `true`. Only the call itself answers both,
+/// so that is what is left standing. `present?` still is not the app's, so
+/// it is ActiveRecord's, which the shared predicate also answers.
+#[test]
+fn a_parent_whose_predicates_answer_apart_is_dispatched_to() {
+    const SCRIPT: &str = r##"article = Article.create!(title: "First", body: "A body long enough.")
+shelf = Shelf.new(article.id)
+raise "a record that is there" if shelf.live_blank? || !shelf.live_present?
+raise "a nil? of the app's own is not its blank?" if shelf.gone_blank?
+raise "ActiveRecord's own present?" unless shelf.gone_present?
+raise "the app's own blank?" unless shelf.hidden_blank?
+puts "a parent's blank? answers apart from its nil?"
+"##;
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/application_record.rb",
+            "  primary_abstract_class\n",
+            "  primary_abstract_class\n\n  def nil? = @gone == true\n\n  def blank? = @hidden == true\n\n  def gone! = @gone = true\n\n  def hide! = @hidden = true\n",
+        )
+        .write(
+            "app/models/shelf.rb",
+            r##"class Shelf
+  def initialize(id) = @id = id
+
+  def one = Article.find(@id)
+  def live_blank? = one.blank?
+  def live_present? = one.present?
+
+  def gone_blank?
+    article = Article.find(@id)
+    article.gone!
+    article.blank?
+  end
+
+  def gone_present?
+    article = Article.find(@id)
+    article.gone!
+    article.present?
+  end
+
+  def hidden_blank?
+    article = Article.find(@id)
+    article.hide!
+    article.blank?
+  end
+end
+"##,
+        )
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("a parent's blank? answers apart from its nil?"), "{}", run.stdout);
+}
+
+const ASSIGNING_SHELF: &str = r##"class Shelf
+  def initialize(id) = @id = id
+
+  def pick
+    article = Article.find(@id)
+    (@selected = article).present?
+  end
+
+  def selected = @selected
+end
+"##;
+
+const ASSIGNING_SCRIPT: &str = r##"article = Article.create!(title: "First", body: "A body long enough.")
+shelf = Shelf.new(article.id)
+raise "the predicate" unless shelf.pick == true
+raise "the write" unless shelf.selected&.id == article.id
+puts "the assignment survives the predicate"
+"##;
+
+fn assigning_blog(parent: &str) -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit("app/models/application_record.rb", "  primary_abstract_class\n", parent)
+        .write("app/models/shelf.rb", ASSIGNING_SHELF)
+}
+
+/// An assignment in the receiver position is a WRITE, and the folds drop
+/// the receiver they answer over: `(@selected = article).present?` became a
+/// bare `true` and `@selected` was never written, with nothing reported.
+/// The handle an assignment receiver gets stands in for re-reading it, so
+/// it is no answer here; the assignment stays the receiver and the shared
+/// predicate takes it as an argument, which reads it once and keeps the
+/// write.
+#[test]
+fn an_assignment_receiver_of_a_null_objects_record_keeps_its_write() {
+    let run = assigning_blog(PARENT_NIL).run_ruby(ASSIGNING_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("the assignment survives the predicate"), "{}", run.stdout);
+}
+
+/// And with no `nil?` of the app's own anywhere — the plain app, where
+/// every line of the arm above is inert — the same thing happened, because
+/// the fold is this file's own and older than any of it.
+#[test]
+fn an_assignment_receiver_keeps_its_write_in_a_plain_app() {
+    let run = assigning_blog("  primary_abstract_class\n").run_ruby(ASSIGNING_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("the assignment survives the predicate"), "{}", run.stdout);
+}
+
+/// An EFFECTFUL receiver of such a record, where the app answers the
+/// predicate nowhere above the model, is still left as the call it was:
+/// it cannot be re-read, and the arm that grounds a null object's record
+/// asks for a receiver that can be. Rails and the shared predicate agree
+/// here — the emitted text is where the two part, and this is main's
+/// answer, kept.
+#[test]
+fn an_effectful_receiver_of_a_nil_only_model_is_left_as_the_call_it_was() {
+    let (emitted, _errors) = emit_and_run::real_blog()
+        .edit("app/models/application_record.rb", "  primary_abstract_class\n", PARENT_NIL)
+        .write(
+            "app/models/shelf.rb",
+            "class Shelf\n  def made_blank? = Article.create!(title: \"Made\", body: \"A body long enough.\").blank?\nend\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    let shelf = std::fs::read_to_string(emitted.join("app/models/shelf.rb")).unwrap();
+    assert!(shelf.contains(".blank?"), "the call should still be the app's:\n{shelf}");
+    assert!(!shelf.contains("ActiveSupport."), "{shelf}");
 }
