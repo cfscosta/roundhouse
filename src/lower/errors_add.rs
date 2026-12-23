@@ -574,6 +574,10 @@ fn dynamic_add(expr: &mut Expr, labels: &Labels) -> bool {
                 }
                 return false;
             }
+            // The name the attribute's own value goes under below.
+            if key.as_str() == "__value" {
+                return false;
+            }
             if key.as_str() == "message" {
                 // Not a Symbol, which names another text to look up, nor a lambda.
                 if kind.is_none() || !matches!(v.ty, Some(crate::ty::Ty::Str)) && !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } }) {

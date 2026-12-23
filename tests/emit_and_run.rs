@@ -946,6 +946,10 @@ mod validates_symbol_or_conditions;
 mod private_helper_escape;
 #[path = "emit_and_run/data_block_constants.rs"]
 mod data_block_constants;
+#[path = "support/bulk_write_row_selection_app.rs"]
+mod bulk_write_row_selection_app;
+#[path = "emit_and_run/bulk_write_row_selection.rs"]
+mod bulk_write_row_selection;
 #[path = "emit_and_run/has_many_delete_all.rs"]
 mod has_many_delete_all;
 #[path = "emit_and_run/has_many_build_through_local.rs"]
@@ -17148,6 +17152,10 @@ mod pagy9;
 mod paperclip_app;
 #[path = "emit_and_run/paperclip.rs"]
 mod paperclip;
+#[path = "support/paperclip_store_app.rs"]
+mod paperclip_store_app;
+#[path = "emit_and_run/paperclip_store.rs"]
+mod paperclip_store;
 #[path = "support/preload_scope_order_app.rs"]
 mod preload_scope_order_app;
 #[path = "emit_and_run/preload_scope_order.rs"]

@@ -23,18 +23,24 @@ module Paperclip
 
   # One entry of `styles:`, given as a geometry, a geometry and a format, or a Hash of them and more.
   class Style
-    attr_reader :name, :geometry, :format
+    attr_reader :name, :format
 
-    def initialize(name, given)
+    def initialize(name, given, record)
       @name = name
+      @record = record
       @given = given.is_a?(Hash) ? given : {}
       @geometry = given.is_a?(Hash) ? given[:geometry] : (given.is_a?(Array) ? given[0] : given)
       @format = given.is_a?(Hash) ? given[:format] : (given.is_a?(Array) ? given[1] : nil)
     end
 
+    # A lambda is asked with the record.
+    def geometry
+      @geometry.respond_to?(:call) ? @geometry.call(@record) : @geometry
+    end
+
     def [](key)
       return @name if key == :name
-      return @geometry if key == :geometry
+      return geometry if key == :geometry
       return @format if key == :format
       @given[key]
     end
@@ -75,7 +81,17 @@ module Paperclip
       @column = name.to_s
       @name = name.to_sym
       @instance = instance
-      @options = _with_storage(DEFAULT_OPTIONS.merge(Attachment.defaults).merge(options))
+      @options = _with_storage(_merged(DEFAULT_OPTIONS.merge(Attachment.defaults), options))
+    end
+
+    # A Hash under the same option adds to the default one, as in the gem.
+    def _merged(defaults, given)
+      out = defaults.dup
+      given.each do |key, value|
+        was = out[key]
+        out[key] = was.is_a?(Hash) && value.is_a?(Hash) ? _merged(was, value) : value
+      end
+      out
     end
 
     def url(style_name = nil, options = {})
@@ -123,7 +139,7 @@ module Paperclip
       given = @options[:styles]
       given = given.call(self) if given.respond_to?(:call)
       found = {}
-      given.each { |style, one| found[style.to_sym] = Style.new(style.to_sym, one) }
+      given.each { |style, one| found[style.to_sym] = Style.new(style.to_sym, one, @instance) }
       found
     end
 
@@ -131,8 +147,13 @@ module Paperclip
       _read("file_name")
     end
 
+    # A file not saved yet answers for a column the table lacks.
     def size
-      _read("file_size")
+      _read("file_size") || _waiting_size
+    end
+
+    def _waiting_size
+      nil
     end
 
     def content_type

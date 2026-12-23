@@ -49,6 +49,7 @@ end
 const ROUTES: &str = r#"
 Rails.application.routes.draw do
   get "boards/browser_check", to: "boards#browser_check"
+  get "boards/executor_check", to: "boards#executor_check"
 end
 "#;
 
@@ -76,6 +77,14 @@ class BoardsController < ApplicationController
   def browser_check
     render_unsupported_browser
     return
+  end
+
+  def executor_check
+    Current.actor = "in-request"
+    Rails.application.executor.wrap do
+      raise "executor must be active inside wrap" unless Rails.application.executor.active?
+    end
+    render plain: Current.actor.to_s
   end
 end
 "#;
@@ -143,6 +152,8 @@ begin
   raise "nil token should be blank" unless ActionView::ViewHelpers.csrf_token_hidden_input_with(nil) == ""
   custom_tok = ActionView::ViewHelpers.csrf_token_hidden_input_with("tok<1>")
   raise "custom token not escaped: #{custom_tok}" unless custom_tok.include?("tok&lt;1&gt;")
+  safe_tok = ActionView::ViewHelpers.csrf_token_hidden_input_with('tok"1'.html_safe)
+  raise "SafeString token quotes must be attr-escaped: #{safe_tok}" unless safe_tok.include?('value="tok&quot;1"')
 ensure
   ActionController::Base.allow_forgery_protection = prev_forgery
 end
@@ -165,6 +176,38 @@ exec.wrap do
 end
 raise "executor should not be active after outermost wrap" if exec.active?
 raise "Current should reset after outermost wrap" unless Current.actor.nil?
+
+# 6b. Regression: nested executor.wrap inside Rack (Main.run_rack), CGI (Main.run),
+#     and integration test dispatch (dispatch_controller_action) keeps Current alive
+#     until the request finishes, then resets Current on exit.
+st_rack, _hd, bd_rack = Main.run_rack({
+  "REQUEST_METHOD" => "GET",
+  "PATH_INFO" => "/boards/executor_check",
+  "QUERY_STRING" => "",
+  "rack.input" => StringIO.new(""),
+})
+rack_str = bd_rack.respond_to?(:each) ? bd_rack.each.to_a.join : bd_rack.to_s
+raise "Rack executor_check failed: #{st_rack} #{rack_str.inspect}" unless st_rack == 200 && rack_str == "in-request"
+raise "Current leaked after Main.run_rack" unless Current.actor.nil?
+
+cgi_out = StringIO.new
+Main.run({
+  "REQUEST_METHOD" => "GET",
+  "PATH_INFO" => "/boards/executor_check",
+  "QUERY_STRING" => "",
+}, StringIO.new(""), cgi_out)
+raise "CGI executor_check failed: #{cgi_out.string.inspect}" unless cgi_out.string.include?("in-request")
+raise "Current leaked after Main.run" unless Current.actor.nil?
+
+require_relative "app/controllers/boards_controller"
+class ExecutorDispatchProbe < ActionDispatch::IntegrationTest
+  def check_dispatch
+    get "/boards/executor_check"
+    raise "Integration dispatch executor_check failed: #{response.status} #{response.body.inspect}" unless response.status == 200 && response.body == "in-request"
+    raise "Current leaked after dispatch_controller_action" unless Current.actor.nil?
+  end
+end
+ExecutorDispatchProbe.new.check_dispatch
 
 # 7. Non-local `return` inside outer and nested `requires_new: true` transactions
 def commit_on_early_return_outer
@@ -230,6 +273,12 @@ raise "counter_cache any? mismatch" unless board.items.any?
 raise "counter_cache empty? mismatch" if board.items.empty?
 created_items[0].destroy
 raise "counter_cache after destroy mismatch: #{board.items_count}" unless board.items_count == 1
+# Regression: counter-cache adjustments must not mark parent counter column dirty;
+# saving an unrelated parent attribute must preserve a concurrent DB counter update.
+raise "counter_cache column should not be dirty after child create/destroy" if board.attribute_changed?("items_count")
+Board.where(id: board.id).update_all(items_count: 99)
+board.update!(name: "ScopedBoardRenamed")
+raise "concurrent counter_cache update was clobbered: #{Board.find(board.id).items_count}" unless Board.find(board.id).items_count == 99
 
 # 11. ActiveSupport.parameterize / String#parameterize empty separator
 raise "ActiveSupport.parameterize failed" unless ActiveSupport.parameterize("Cópia Ágil!") == "copia-agil"
