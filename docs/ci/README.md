@@ -104,9 +104,11 @@ The test jobs download its exact artifact ID, including on failed-job reruns.
 They retain the fixture, Ruby gems, system libraries, and Rust toolchain needed
 by test bodies, but do not rebuild the workspace.
 
-The unit producer uses `opt-level=0` for the `roundhouse` package.
-Dependencies stay optimized. Local test defaults and production profiles
-stay unchanged.
+The unit producer builds the library and the CLI at the test profile's
+`opt-level` and the test crates at `opt-level=0`
+(`scripts/ci-rustc-test-opt0`). Local test defaults and production profiles
+stay unchanged. Documentation tests, which Nextest does not run, are checked
+by `build-roundhouse` against the debug library it has already compiled.
 
 Each job checks the source SHA, archive digest, workspace paths, case identities,
 and ignored states before execution. The four hash partitions must be disjoint
@@ -187,8 +189,85 @@ Swift, Kotlin, C#, Elixir, Python, Rust, TypeScript, WASM, or the
 extra-language smoke matrix. Broad Spinel and extra-target red are
 follow-up work on the three-hour scheduled Full validation cycle, not a
 merge gate for later unrelated Ruby PRs. That schedule remains the
-extra-language ledger, broad Spinel poll (unpinned `matz/spinel`), and
-publication path.
+extra-language ledger, broad Spinel suite (on the pinned revision, below),
+and publication path.
+
+### The Spinel revision
+
+Every run builds the `matz/spinel` commit that `.github/spinel-revision`
+names. A red Spinel check is then about the change under test, not about
+what Spinel merged in the meantime.
+
+`Spinel roll` (`.github/workflows/spinel-roll.yml`) moves the pin. Every
+three hours, or started by hand (with a `revision`, or the head of
+Spinel's `master`), it runs the Spinel lanes of `ci:gems` on the candidate.
+A roll's shards get twice their usual budget, so that few suites end
+without an answer. Each `spinel-toolchain` and `spinel-framework` shard then
+runs again, up to eight tests per shard: on the pinned revision what failed,
+on the candidate what was left unfinished or passed on the pin, and on the
+pinned revision again what was left unfinished and did not pass on the
+candidate. The limit for each of these is twice the longest of the tests,
+between 15 and 50 minutes; `spinel_pg_db`, which runs after the other suites
+and alone, gets a limit of its own; and the three together get 150 minutes. The pin moves, by a commit to `main`, when
+both hold:
+
+- no test fails on the candidate that passes on the pinned revision;
+- compiling real-blog does not take over a tenth more work on the candidate,
+  in the units of Spinel's counting compiler (`build/spinel-work`), which do
+  not depend on the runner;
+- nothing is left undecided: a shard that did not report, a ninth failure in
+  one shard, a test the limit stopped on the pinned revision that did not
+  pass on the candidate either, compile work that was not counted, or a failed `spinel-build` or `spinel-compare` (those
+  two have no second run).
+
+A test that fails on both revisions does not hold the pin: the failure is
+Roundhouse's, or one Spinel already had. Otherwise the pin stays, the run
+is red, and the issue "Spinel roll is blocked" is rewritten with the tests
+and a link to the Spinel commits in between. The roll that moves the pin
+closes it, and its commit message records the compile work on both revisions.
+
+The roll does not judge the Campfire Spinel lanes, `spinel-smoke` or
+`sidekiq-live`, so a roll can turn those red. It does not search the range
+for the commit either: the issue names the range and the tests.
+
+A PR that needs a newer Spinel edits `.github/spinel-revision` itself and
+takes `ci:spinel` or `ci:gems`, so its own run is the check. A PR that
+changes the roll (`spinel-roll.yml`, `scripts/ci-spinel-roll*`) runs it as
+a dry run: nothing is pushed and no issue is touched.
+
+### Spinel binaries kept between runs
+
+On one Spinel revision, an emitted tree that did not change compiles to the
+binary it did before. The `spinel-toolchain` shards keep each binary under
+a name made of the Spinel revision, the runner image, the compiler flags and
+every file of the tree, and take it instead of compiling when that name is
+already there (`objects` in `tests/support/emit_and_run/harness.rs`). The
+test still runs each time: what is skipped is its compile, which is most of
+its seconds.
+
+`spinel-objects` gathers what the shards compiled into one store per Spinel
+revision, of at most 300 binaries, and drops those used longest ago. A pull
+request reads the store `main` saved and saves its own, so a second push
+that leaves a test's tree as it was takes the first push's binary. Only a
+compile that succeeded is kept. Full validation has a store of its own: its
+trees hold the whole blog's boot.
+
+What makes a tree change is then only the change under test. Two things
+that used to change it with every run are fixed: the real-blog fixture's
+migrations carry fixed versions instead of the second they were generated
+(`scripts/create-blog`), and each shard builds the shared groups the plan
+made instead of grouping its own cases. Beside each binary the store keeps
+`listing.txt`, the hash of every file of its tree, so a test that compiles
+again when it should not shows which file changed.
+
+The repository's caches share 10 GB, and what was read longest ago is dropped
+first, so a store is kept only while runs read it. `spinel-build` keeps its
+compiler cache once per Spinel revision for the same reason: one per run was
+4.5 GB of the 10, and every other cache was dropped within the hour.
+
+Not covered yet: `spinel-framework`, and the tests that build through `spin
+build` or `spin test`. A roll's second run on the pinned revision compiles
+without the store, which holds the candidate's binaries.
 
 ## Request full, Spinel, focus, or fresh validation
 

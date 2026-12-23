@@ -125,33 +125,115 @@ module ActiveRecord
         ActiveSupport.errors_messages(@record.error_details)
       end
 
-      def of_kind?(attribute, message = :invalid)
-        attr = attribute.to_s
-        if message.is_a?(Symbol)
-          kind = message.to_s
-          @record.error_details.any? { |d| d.attribute == attr && d.symbolic && d.kind == kind }
-        else
-          @record.error_messages_for(attr).include?(message.to_s)
-        end
-      end
-
-      def added?(attribute, message = :invalid)
-        attr = attribute.to_s
-        if message.is_a?(Symbol)
-          kind = message.to_s
-          @record.error_details.any? { |d| d.attribute == attr && d.symbolic && d.kind == kind && d.optionless }
-        else
-          @record.error_messages_for(attr).include?(message.to_s)
-        end
-      end
-
       def full_messages
         to_a
       end
 
-      def clear
-        @record.error_details.clear
-        super
+      def objects
+        @record.error_details
+      end
+
+      def where(attribute, type = nil, **_options)
+        attr = attribute.to_s
+        if type.nil?
+          @record.error_details.select { |e| e.attribute == attr }
+        elsif type.is_a?(Symbol)
+          kind = type.to_s
+          @record.error_details.select { |e| e.attribute == attr && e.symbolic && e.kind == kind }
+        else
+          kind = type.to_s
+          @record.error_details.select { |e| e.attribute == attr && !e.symbolic && e.kind == kind }
+        end
+      end
+
+      def of_kind?(attribute, type = :invalid)
+        if type.is_a?(Symbol)
+          where(attribute, type).any?
+        else
+          @record.error_messages_for(attribute.to_s).include?(type.to_s)
+        end
+      end
+
+      def added?(attribute, type = :invalid, **options)
+        if type.is_a?(Symbol)
+          matches = where(attribute, type, **options)
+          if options.empty?
+            matches.any? { |e| !e.respond_to?(:optionless) || e.optionless }
+          else
+            matches.any?
+          end
+        else
+          @record.error_messages_for(attribute.to_s).include?(type.to_s)
+        end
+      end
+
+      def delete(attribute, type = nil)
+        attr = attribute.to_s
+        removed = []
+        @record.error_details.reject! do |e|
+          match = e.attribute == attr && (type.nil? || (e.symbolic == type.is_a?(Symbol) && e.kind == type.to_s))
+          removed << e.message if match
+          match
+        end
+        if !removed.empty?
+          replace(@record.error_details.map(&:full_message))
+          removed
+        else
+          nil
+        end
+      end
+
+      def full_messages_for(attribute)
+        @record.error_full_messages_for(attribute.to_s)
+      end
+
+      def messages_for(attribute)
+        @record.error_messages_for(attribute.to_s)
+      end
+
+      def include?(attribute)
+        if attribute.is_a?(Symbol) || attribute.is_a?(String)
+          where(attribute).any? || super
+        else
+          super
+        end
+      end
+      alias_method :key?, :include?
+
+      def to_hash(full_messages = false)
+        out = {}
+        @record.error_details.each do |e|
+          (out[e.attribute.to_sym] ||= []) << (full_messages ? e.full_message : e.message)
+        end
+        out
+      end
+
+      def details
+        out = {}
+        @record.error_details.each do |e|
+          (out[e.attribute.to_sym] ||= []) << { error: _detail_type(e) }
+        end
+        out
+      end
+
+      def merge!(other)
+        return self if equal?(other)
+        if other.respond_to?(:objects)
+          other.objects.dup.each do |e|
+            optless = e.respond_to?(:optionless) ? e.optionless : true
+            _append_error_detail(e.attribute, _detail_type(e), e.message, optless)
+          end
+        elsif other.respond_to?(:each)
+          other.each { |m| add(:base, m.to_s) }
+        end
+        self
+      end
+
+      def import(error, override_options = {})
+        attr = (override_options[:attribute] || error.attribute).to_s
+        type = override_options.key?(:type) ? override_options[:type] : _detail_type(error)
+        optless = error.respond_to?(:optionless) ? error.optionless : true
+        _append_error_detail(attr, type, error.message, optless)
       end
 
       # Runtime fallback for `errors.add(attribute, type = :invalid, **options)`
@@ -184,6 +266,16 @@ module ActiveRecord
         else
           kind
         end
+        optionless = options.all? { |k, _| k == :message || k == :strict }
+        _append_error_detail(attr, type, msg, optionless)
+      end
+
+      private
+
+      def _append_error_detail(attribute, type, msg, optionless)
+        attr = attribute.to_s
+        symbolic = type.is_a?(Symbol)
+        kind = type.to_s
         full = if attr == "base"
           msg
         else
@@ -191,13 +283,20 @@ module ActiveRecord
           "#{human} #{msg}"
         end
         self << full
-        optionless = options.all? { |k, _| k == :message || k == :strict }
         detail = ActiveRecord::ErrorDetail.new(attr, kind, msg, full, symbolic, optionless)
         @record.error_details << detail
         detail
       end
 
-      private
+      def _detail_type(detail)
+        if detail.respond_to?(:type)
+          detail.type
+        elsif detail.respond_to?(:symbolic) && detail.symbolic
+          detail.kind.to_sym
+        else
+          detail.kind
+        end
+      end
 
       def _resolve_error_symbol(sym, options)
         if defined?(::I18n) && ::I18n.respond_to?(:t)
@@ -230,6 +329,15 @@ module ActiveRecord
       @id_previously_changed = false
       @persisted = false
       @destroyed = false
+    end
+
+    NO_ATTRIBUTE_API_NAMES = [].freeze
+
+    # The shared body (base.rb) builds this empty list at each ask, and a chain on an association asks
+    # `has_attribute?` of each row it loads. A model with `attribute` names answers its own, frozen by
+    # `emit::ruby::record_reads`.
+    def self.schema_attribute_api_names
+      NO_ATTRIBUTE_API_NAMES
     end
 
     NO_ERROR_MESSAGES = [].freeze
@@ -279,6 +387,115 @@ module ActiveRecord
       ivar = :"@#{key}"
       return instance_variable_get(ivar) if instance_variable_defined?(ivar)
       self[key]
+    end
+
+    # Rails / turbo-rails `Turbo::Broadcastable` instance methods delegating to
+    # `Turbo::StreamsChannel` (respecting `suppressing_turbo_broadcasts?`).
+    def _turbo_broadcast_suppressed?
+      self.class.respond_to?(:suppressing_turbo_broadcasts?) && self.class.suppressing_turbo_broadcasts?
+    end
+    private :_turbo_broadcast_suppressed?
+
+    def broadcast_replace_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_replace_to(*streamables, **rendering)
+    end
+
+    def broadcast_replace_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_replace_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_update_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_update_to(*streamables, **rendering)
+    end
+
+    def broadcast_update_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_update_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_append_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_append_to(*streamables, **rendering)
+    end
+
+    def broadcast_append_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_append_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_prepend_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_prepend_to(*streamables, **rendering)
+    end
+
+    def broadcast_prepend_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_prepend_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_remove_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_remove_to(*streamables, **rendering)
+    end
+
+    def broadcast_before_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_before_to(*streamables, **rendering)
+    end
+
+    def broadcast_after_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_after_to(*streamables, **rendering)
+    end
+
+    def broadcast_action_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_action_to(*streamables, **rendering)
+    end
+
+    def broadcast_action_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_action_later_to(*streamables, **rendering)
+    end
+
+    def broadcast_render_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_render_to(*streamables, **rendering)
+    end
+
+    def broadcast_render_later_to(*streamables, **rendering)
+      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_render_later_to(*streamables, **rendering)
+    end
+
+    def _default_broadcast_target_options(rendering)
+      return rendering if rendering.key?(:target) || rendering.key?(:targets)
+      target = defined?(::ActionView::ViewHelpers) ? ::ActionView::ViewHelpers.dom_id(self) : "#{self.class.name.downcase}_#{id}"
+      rendering.merge(target: target)
+    end
+    private :_default_broadcast_target_options
+
+    def broadcast_replace(**rendering)
+      broadcast_replace_to(self, **_default_broadcast_target_options(rendering))
+    end
+
+    def broadcast_replace_later(**rendering)
+      broadcast_replace_later_to(self, **_default_broadcast_target_options(rendering))
+    end
+
+    def broadcast_update(**rendering)
+      broadcast_update_to(self, **_default_broadcast_target_options(rendering))
+    end
+
+    def broadcast_update_later(**rendering)
+      broadcast_update_later_to(self, **_default_broadcast_target_options(rendering))
+    end
+
+    def broadcast_remove(**rendering)
+      broadcast_remove_to(self, **_default_broadcast_target_options(rendering))
     end
 
     # Rails' `ActiveRecord::AttributeMethods#values_at(*methods)`: returns an
@@ -352,6 +569,58 @@ module ActiveRecord
         return nil if pair.nil?
         [_cast_dirty_temporal(name, pair[0]), _cast_dirty_temporal(name, pair[1])]
       end
+    end
+
+    # Schema column defaults read via `PRAGMA table_info` directly on the raw
+    # DB handle (avoiding SQL notification pollution) so newly created records
+    # diff `saved_changes` against the table's defaults, matching Rails'
+    # ActiveRecord::Dirty.
+    def self._rh_column_defaults
+      return @__rh_column_defaults if instance_variable_defined?(:@__rh_column_defaults) && !@__rh_column_defaults.nil?
+      return {} unless respond_to?(:table_name) && table_name && !table_name.empty?
+      return {} unless defined?(Db) && Db.respond_to?(:current_dbh)
+      dbh = Db.current_dbh
+      return {} if dbh.nil?
+
+      quoted = ActiveRecord::Base.connection.quote(table_name.to_s)
+      rows = dbh.execute("PRAGMA table_info(#{quoted})")
+      col_types = respond_to?(:schema_column_types) ? schema_column_types : {}
+      json_cols = respond_to?(:schema_json_coder_columns) ? schema_json_coder_columns : []
+      defaults = {}
+      rows.each do |row|
+        col = row[1].to_s
+        raw = row[4]
+        next if raw.nil?
+        raw_s = raw.to_s.strip
+        next if raw_s.upcase == "NULL"
+        unquoted = if raw_s.length >= 2 && ((raw_s.start_with?("'") && raw_s.end_with?("'")) || (raw_s.start_with?('"') && raw_s.end_with?('"')))
+          raw_s[1..-2].gsub("''", "'")
+        else
+          raw_s
+        end
+        col_sym = col.to_sym
+        ctype = col_types[col_sym]
+        sql_type = row[2].to_s.downcase
+        val = if ctype == :boolean || sql_type.include?("bool")
+          !%w[0 false f off no].include?(unquoted.downcase)
+        elsif ctype == :integer || sql_type.include?("int")
+          unquoted.to_i
+        elsif ctype == :float || ctype == :decimal || sql_type.include?("real") || sql_type.include?("float") || sql_type.include?("dec")
+          unquoted.to_f
+        elsif ctype == :json || json_cols.include?(col_sym) || sql_type.include?("json")
+          begin
+            JSON.parse(unquoted)
+          rescue StandardError
+            unquoted
+          end
+        else
+          unquoted
+        end
+        defaults[col] = val
+      end
+      @__rh_column_defaults = defaults
+    rescue StandardError
+      {}
     end
 
     # Bulk-insert / upsert SQL serialization: pass Arrays through `encode_written`
@@ -856,6 +1125,359 @@ if defined?(Rails::AppPath)
 
       def relative_path_from(base_directory)
         to_pathname.relative_path_from(Pathname.new(base_directory.to_s))
+      end
+    end
+  end
+end
+
+module ActiveRecord
+  module DirtyCreateDefaultsBaseline
+    def __track_saved_changes(was_new)
+      if was_new && @__last_saved_attributes.nil?
+        defaults = self.class._rh_column_defaults
+        @__last_saved_attributes = defaults unless defaults.empty?
+      end
+      super
+    end
+  end
+  Base.prepend(DirtyCreateDefaultsBaseline)
+
+  # CRuby `instantiation.active_record` instrumentation for generated model
+  # hydration paths (`_hydrate_all` and direct `from_stmt` readers). Zero
+  # allocation when no listener is subscribed to `"instantiation.active_record"`.
+  module HydrateAllInstrumentation
+    def _hydrate_all(sql)
+      listening = defined?(ActiveSupport::Notifications) &&
+                  ActiveSupport::Notifications.respond_to?(:listening?) &&
+                  ActiveSupport::Notifications.listening?("instantiation.active_record")
+      start = listening ? ActiveSupport::Notifications.monotonic_now : nil
+      prev = Thread.current[:__rh_instantiation_batched]
+      Thread.current[:__rh_instantiation_batched] = true
+      begin
+        results = super
+      ensure
+        Thread.current[:__rh_instantiation_batched] = prev
+      end
+      if listening && results.is_a?(Array) && !results.empty?
+        ActiveSupport::Notifications.publish(
+          "instantiation.active_record",
+          start,
+          ActiveSupport::Notifications.monotonic_now,
+          { record_count: results.length, class_name: name }
+        )
+      end
+      results
+    end
+  end
+
+  module FromStmtInstrumentation
+    def from_stmt(stmt)
+      listening = !Thread.current[:__rh_instantiation_batched] &&
+                  defined?(ActiveSupport::Notifications) &&
+                  ActiveSupport::Notifications.respond_to?(:listening?) &&
+                  ActiveSupport::Notifications.listening?("instantiation.active_record")
+      start = listening ? ActiveSupport::Notifications.monotonic_now : nil
+      rec = super
+      if listening && !rec.nil?
+        ActiveSupport::Notifications.publish(
+          "instantiation.active_record",
+          start,
+          ActiveSupport::Notifications.monotonic_now,
+          { record_count: 1, class_name: name }
+        )
+      end
+      rec
+    end
+  end
+
+  class Base
+    @cruby_subclasses = []
+
+    class << self
+      def _cruby_subclasses
+        ActiveRecord::Base.instance_variable_get(:@cruby_subclasses)
+      end
+
+      def _cruby_models_for_table(table)
+        t = table.to_s
+        _cruby_subclasses.select do |klass|
+          next false unless klass.respond_to?(:table_name)
+          begin
+            klass.table_name.to_s == t
+          rescue NotImplementedError
+            false
+          end
+        end
+      end
+
+      def inherited(subclass)
+        super
+        subs = ActiveRecord::Base.instance_variable_get(:@cruby_subclasses)
+        subs << subclass unless subs.include?(subclass)
+      end
+
+      def singleton_method_added(method_name)
+        super
+        if method_name == :_hydrate_all && !@_cruby_hydrate_all_hooked
+          @_cruby_hydrate_all_hooked = true
+          singleton_class.prepend(ActiveRecord::HydrateAllInstrumentation)
+        elsif method_name == :from_stmt && !@_cruby_from_stmt_hooked
+          @_cruby_from_stmt_hooked = true
+          singleton_class.prepend(ActiveRecord::FromStmtInstrumentation)
+        end
+      end
+    end
+  end
+
+  class Connection
+    # Rails' `DatabaseStatements#select_rows(sql, name = nil, binds = [])`:
+    # return positional value Arrays in SQL projection order directly from the
+    # prepared statement rather than via `Hash#values`, so queries selecting two
+    # identically-named columns from joined tables (e.g. `a.wip, b.wip, c.count`)
+    # keep every projected column instead of collapsing colliding Hash keys.
+    def select_rows(sql, _name = nil, binds = [])
+      query_sql = if binds.nil? || (binds.respond_to?(:empty?) && binds.empty?)
+        sql.to_s
+      else
+        values = binds.map do |bind|
+          if bind.respond_to?(:value_for_database)
+            bind.value_for_database
+          elsif bind.respond_to?(:value)
+            bind.value
+          else
+            bind
+          end
+        end
+        ActiveRecord::Base.sanitize_sql([sql.to_s] + values)
+      end
+      Db.enter_slot(@slot, @base) if @slot != -1
+      begin
+        stmt = if defined?(SqliteAdapter::DML_QUERY) && query_sql.match?(SqliteAdapter::DML_QUERY)
+          Db.exec_returning(ActiveRecord::Relation.inline_sql(query_sql))
+        else
+          Db.prepare(query_sql)
+        end
+        rows = []
+        begin
+          ncols = Db.column_count(stmt)
+          while Db.step?(stmt)
+            row = Array.new(ncols)
+            i = 0
+            while i < ncols
+              row[i] = Db.column_value(stmt, i)
+              i += 1
+            end
+            rows << row
+          end
+        ensure
+          Db.finalize(stmt)
+        end
+        rows
+      ensure
+        Db.leave_slot if @slot != -1
+      end
+    end
+  end
+end
+
+# Rails' `GlobalID.app` and `GlobalID::Locator.use` custom locator registry on
+# CRuby, including `BaseLocator`, `UnscopedLocator`, and consultation from
+# `GlobalID::Locator.locate` / `locate_signed` / `ActionText::Attachable.locate`.
+module GlobalID
+  def self.app
+    @app || (defined?(Rails) && Rails.respond_to?(:application) ? Rails.application.global_id_app : "app")
+  end
+
+  def self.app=(name)
+    @app = name.nil? ? nil : name.to_s
+  end
+
+  module Locator
+    class ParsedGid
+      attr_reader :app, :model_name, :model_id
+
+      def initialize(app, model_name, model_id)
+        @app = app.to_s
+        @model_name = model_name.to_s
+        @model_id = model_id.to_s
+      end
+
+      def model_class
+        klass = Object.const_get(@model_name)
+        return klass if klass.is_a?(Class) && defined?(ActiveRecord::Base) && klass < ActiveRecord::Base
+        return klass if klass.is_a?(Class) && defined?(ActiveStorage::Blob) && klass <= ActiveStorage::Blob
+        nil
+      rescue NameError
+        nil
+      end
+
+      def find(_options = {})
+        model_class&.find(GlobalID::Locator.cast_id(@model_id))
+      end
+
+      def to_s
+        "gid://#{@app}/#{@model_name}/#{@model_id}"
+      end
+      alias_method :uri, :to_s
+
+      def ==(other)
+        other.respond_to?(:to_s) && to_s == other.to_s
+      end
+    end
+
+    class BaseLocator
+      def locate(gid, options = {})
+        klass = gid.model_class
+        return nil if klass.nil?
+        id = GlobalID::Locator.cast_id(gid.model_id.to_s)
+        if options.is_a?(Hash) && options[:includes] && klass.respond_to?(:includes)
+          klass.includes(options[:includes]).find(id)
+        else
+          klass.find(id)
+        end
+      end
+
+      def locate_many(gids, options = {})
+        gids.map { |gid| locate(gid, options) }
+      end
+    end
+
+    class UnscopedLocator < BaseLocator
+      def locate(gid, options = {})
+        klass = gid.model_class
+        return nil if klass.nil?
+        if klass.respond_to?(:unscoped)
+          klass.unscoped { super }
+        else
+          super
+        end
+      end
+    end
+
+    class BlockLocator
+      def initialize(block)
+        @block = block
+      end
+
+      def locate(gid, options = {})
+        @block.arity == 1 ? @block.call(gid) : @block.call(gid, options)
+      end
+    end
+
+    class << self
+      def locators
+        @locators ||= {}
+      end
+
+      def use(app, locator = nil, &locator_block)
+        raise ArgumentError, "No locator provided. Pass a locator or a block." unless locator || locator_block
+        locators[app.to_s.downcase] = locator || BlockLocator.new(locator_block)
+      end
+
+      def find_locator(app)
+        locators[app.to_s.downcase]
+      end
+
+      alias_method :_rh_shared_locate, :locate if method_defined?(:locate)
+      alias_method :_rh_shared_locate_signed, :locate_signed if method_defined?(:locate_signed)
+
+      def _rh_parse_gid_input(gid_param)
+        if gid_param.respond_to?(:app) && gid_param.respond_to?(:model_name) && gid_param.respond_to?(:model_id)
+          return ParsedGid.new(gid_param.app, gid_param.model_name, gid_param.model_id)
+        end
+        raw = gid_param.to_s
+        parts = raw.start_with?("gid://") ? parts_from_uri(raw) : parts_from(raw)
+        return nil if parts.nil?
+        ParsedGid.new(parts[0], parts[1], parts[2])
+      end
+
+      def _rh_only_allows?(gid, only)
+        return true if only.nil?
+        allowed = only.is_a?(Array) ? only : [only]
+        klass = gid.model_class
+        allowed.any? do |entry|
+          gid.model_name == entry.name || (klass && entry.is_a?(Module) && klass <= entry)
+        end
+      end
+
+      def locate(gid_param, only: nil, **options)
+        gid = _rh_parse_gid_input(gid_param)
+        return nil if gid.nil?
+        return nil unless _rh_only_allows?(gid, only)
+        if (custom = find_locator(gid.app))
+          return custom.locate(gid, options)
+        end
+        if only.is_a?(Class)
+          # Not `only` for a gid that names its subclass: a subclass with a table of its own has other rows there.
+          return (gid.model_name == only.name ? only : gid.model_class || only).find(cast_id(gid.model_id))
+        end
+        BaseLocator.new.locate(gid, options)
+      end
+
+      def locate_signed(sgid, only: nil, **options)
+        purpose = options[:for]
+        parts = parts_from_signed(sgid, purpose)
+        return nil if parts.nil?
+        gid = ParsedGid.new(parts[0], parts[1], parts[2])
+        return nil unless _rh_only_allows?(gid, only)
+        if (custom = find_locator(gid.app))
+          return custom.locate(gid, options)
+        end
+        if only.is_a?(Class)
+          # Not `only` for a gid that names its subclass: a subclass with a table of its own has other rows there.
+          return (gid.model_name == only.name ? only : gid.model_class || only).find(cast_id(gid.model_id))
+        end
+        BaseLocator.new.locate(gid, options)
+      end
+    end
+  end
+end
+
+if defined?(ActionText::Attachable)
+  module ActionText
+    module Attachable
+      class << self
+        alias_method :_rh_generated_locate, :locate if method_defined?(:locate)
+
+        def locate(model_name, id)
+          app = GlobalID.app
+          if (custom = GlobalID::Locator.find_locator(app))
+            gid = GlobalID::Locator::ParsedGid.new(app, model_name, id.to_s)
+            begin
+              return custom.locate(gid, {})
+            rescue ActiveRecord::RecordNotFound
+              return nil
+            end
+          end
+          respond_to?(:_rh_generated_locate) ? _rh_generated_locate(model_name, id) : nil
+        end
+      end
+    end
+  end
+end
+
+# Memoize `Rails.env` (keyed by environment name), `Rails.application`, and
+# `Rails::Application#config` on CRuby so stubs such as
+# `Rails.env.stub(:development?, true)` and
+# `Rails.application.config.stub(:enable_reloading, true)` target the live
+# object read by app code, matching Rails.
+if defined?(Rails)
+  module Rails
+    class << self
+      def env
+        name = self.env_name
+        key = name.nil? || name.empty? ? "development" : name
+        (@_cruby_envs ||= {})[key] ||= Env.new(key)
+      end
+
+      def application
+        @_cruby_application ||= Application.new
+      end
+    end
+
+    class Application
+      def config
+        @_cruby_config ||= FrameworkConfig.new
       end
     end
   end
