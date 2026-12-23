@@ -4426,6 +4426,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         library_parent.entry(&other.name).or_insert(other.parent.as_ref());
     }
     for lc in lcs.iter_mut() {
+        // A model that binds a content type, with a superclass or without one: a tableless form object
+        // (campfire's `OpengraphEmbed`) has none, and the partial still reads the Attachment's `caption` off it.
+        if by_content_type.contains(&lc.name) && model_named.contains_key(&lc.name) {
+            crate::lower::attachable::push_attachment_delegation(&mut lc.methods, &lc.name.clone());
+        }
         if lc.parent.is_some()
             && let Some(model) = model_named.get(&lc.name).copied()
         {
@@ -4435,9 +4440,6 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             }
             crate::lower::attached::push_preload_scope_methods(&mut lc.methods, model);
             crate::lower::attachable::push_attachable_sgid(&mut lc.methods, model, &attachable);
-            if by_content_type.contains(&model.name) {
-                crate::lower::attachable::push_attachment_delegation(&mut lc.methods, &model.name);
-            }
             crate::lower::broadcasts::push_to_gid_param(&mut lc.methods, model);
             crate::lower::job_payload::push_model_to_gid_uri(&mut lc.methods, model);
         }
