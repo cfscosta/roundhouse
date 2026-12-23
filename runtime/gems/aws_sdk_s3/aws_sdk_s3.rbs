@@ -103,6 +103,8 @@ module Aws
       def copy_object: (Hash[Symbol, untyped] options) -> Aws::S3::CopyOutput
       def list_objects_v2: (Hash[Symbol, untyped] options) -> Aws::S3::ListOutput
       NAMED: Hash[String, String]
+      def self.required: (Hash[Symbol, untyped] options, Array[Symbol] names) -> void
+      def self.named: (Symbol option, untyped value) -> String
       def self.of: (Hash[Symbol, untyped] options) -> Aws::S3::Client
       def self.unescape: (String text) -> String
       def self.tag: (String xml, String name) -> String

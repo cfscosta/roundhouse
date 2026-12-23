@@ -173,6 +173,21 @@ module Aws
       LIST = [:bucket, :prefix, :delimiter, :max_keys, :start_after, :continuation_token]
       SIGN = [:expires_in, :response_cache_control, :response_content_disposition, :response_content_encoding, :response_content_language, :response_content_type, :response_expires] + HEADERS.keys
 
+      # Before anything is sent: without its key, a request for an object is one for the whole bucket.
+      def self.required(options, names)
+        names.each do |name|
+          raise ArgumentError, "missing required parameter params[:#{name}]" if options[name].nil?
+        end
+        raise ArgumentError, ":key must not be blank" if names.include?(:key) && options[:key].to_s == ""
+        nil
+      end
+
+      def self.named(option, value)
+        raise ArgumentError, "missing required option :#{option}" if value.nil?
+        raise ArgumentError, "expected :#{option} to be a String, got #{value.class}" unless value.is_a?(String)
+        value
+      end
+
       # A wrapper's options are its client's, or that client.
       def self.of(options)
         check("new", options, SETTINGS + [:client])
@@ -198,7 +213,7 @@ module Aws
           token = ENV["AWS_SESSION_TOKEN"]
         end
         @region = (options[:region] || ENV["AWS_REGION"] || ENV["AWS_DEFAULT_REGION"]).to_s
-        raise Aws::Errors::MissingRegionError, "missing keyword :region" if @region == ""
+        raise Aws::Errors::MissingRegionError, "No region was provided. Configure the `:region` option or export the region name to ENV['AWS_REGION']" if @region == ""
         @endpoint = options[:endpoint].to_s
         @path_style = options[:force_path_style] ? true : false
         @known = id.to_s != "" && secret.to_s != ""
@@ -207,28 +222,33 @@ module Aws
 
       def put_object(options)
         Client.check("put_object", options, WRITE + [:body])
+        Client.required(options, PLACE)
         headers = { "content-type" => "application/octet-stream" }.merge(_headers(options))
         _call("PUT", options, "", headers, _bytes(options[:body]))
       end
 
       def get_object(options)
         Client.check("get_object", options, PLACE + [:range])
+        Client.required(options, PLACE)
         headers = options[:range].nil? ? {} : { "range" => options[:range].to_s }
         _call("GET", options, "", headers, "")
       end
 
       def head_object(options)
         Client.check("head_object", options, PLACE)
+        Client.required(options, PLACE)
         _call("HEAD", options, "", {}, "")
       end
 
       def delete_object(options)
         Client.check("delete_object", options, PLACE)
+        Client.required(options, PLACE)
         _call("DELETE", options, "", {}, "")
       end
 
       def copy_object(options)
         Client.check("copy_object", options, WRITE + [:copy_source])
+        Client.required(options, PLACE + [:copy_source])
         headers = _headers(options)
         headers["x-amz-copy-source"] = options[:copy_source].to_s
         CopyOutput.new(Client.tag(_call("PUT", options, "", headers, "").body.read.to_s, "ETag"))
@@ -236,6 +256,7 @@ module Aws
 
       def list_objects_v2(options)
         Client.check("list_objects_v2", options, LIST)
+        Client.required(options, [:bucket])
         asked = ["list-type=2"]
         { prefix: "prefix", delimiter: "delimiter", max_keys: "max-keys", start_after: "start-after", continuation_token: "continuation-token" }.each do |option, name|
           asked << "#{name}=#{Signer.escape(options[option])}" unless options[option].nil?
@@ -283,6 +304,7 @@ module Aws
 
       def presigned(http_method, bucket, key, options)
         Client.check("presigned_url", options, SIGN)
+        Client.required({ bucket: bucket, key: key }, PLACE)
         expires = options[:expires_in] || 900
         raise ArgumentError, "expires_in value of #{expires} exceeds one-week maximum." if expires > 604_800
         raise ArgumentError, "expires_in value of #{expires} cannot be 0 or less." if expires <= 0
@@ -405,7 +427,7 @@ module Aws
       attr_reader :name, :client
 
       def initialize(name, options = {})
-        @name = name
+        @name = Client.named(:name, name)
         @client = Client.of(options)
       end
 
@@ -437,8 +459,8 @@ module Aws
       attr_reader :bucket_name, :key, :client
 
       def initialize(bucket_name, key, options = {})
-        @bucket_name = bucket_name
-        @key = key
+        @bucket_name = Client.named(:bucket_name, bucket_name)
+        @key = Client.named(:key, key)
         @client = Client.of(options)
       end
 

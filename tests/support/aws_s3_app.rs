@@ -51,6 +51,13 @@ pub(crate) fn app() -> emit_and_run::Overlay {
     bucket.object(key).delete
   end
 
+  def refused(key)
+    drop(key)
+    "sent"
+  rescue ArgumentError => e
+    e.message
+  end
+
   def links(key)
     object = bucket.object(key)
     [object.public_url, object.presigned_url(:get, expires_in: 60)]
@@ -117,6 +124,7 @@ store.copy("c/1", "c/2")
 check "a copy", store.read("c/2"), "one"
 check "a list", store.keys("c/"), ["c/1", "c/2"]
 store.drop("c/1")
+check "no key, nothing sent", [store.refused(nil), store.refused("")], ["missing required option :key", ":key must not be blank"]
 check "a delete", store.there?("c/1"), false
 plain, signed = store.links("dir/a b.txt")
 check "its URL", plain, "http://127.0.0.1:#{port}/b/dir/a%20b.txt"
