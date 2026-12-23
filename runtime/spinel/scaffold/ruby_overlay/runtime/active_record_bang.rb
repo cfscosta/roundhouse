@@ -1873,6 +1873,32 @@ if defined?(Rails::AppPath)
   end
 end
 
+# Distinguish post-COMMIT SQL notification failures from SQLite COMMIT
+# failures: once COMMIT succeeds, run commit bookkeeping before raising any
+# SQL subscriber exception.
+module ActiveRecord
+  module TransactionCommitNotification
+    def transaction(*args, **kwargs, &block)
+      already = Fiber[:rh_capture_commit_notify_error]
+      return super if already
+      Fiber[:rh_capture_commit_notify_error] = true
+      Fiber[:rh_commit_notify_error] = nil
+      begin
+        result = super
+        err = Fiber[:rh_commit_notify_error]
+        Fiber[:rh_commit_notify_error] = nil
+        raise err if err
+        result
+      ensure
+        Fiber[:rh_capture_commit_notify_error] = false
+        Fiber[:rh_commit_notify_error] = nil
+      end
+    end
+  end
+
+  Base.singleton_class.prepend(TransactionCommitNotification) unless Base.singleton_class.ancestors.include?(TransactionCommitNotification)
+end
+
 # CRuby query-cache helpers on `ActiveRecord::Base.connection`, delegating to
 # the per-request query cache in `Db` / `ActiveRecord::Base.uncached`, plus
 # `select_one`.
