@@ -68,6 +68,17 @@ struct Part {
     part: Span,
 }
 
+/// The spans of `module`'s `included do` (or `prepended do`) blocks, over
+/// all its openings, in source order: what `App::included_blocks` records.
+pub(super) fn block_spans(classes: &[LibraryClass], module: &ClassId, hook: &str) -> Vec<Span> {
+    let calls = classes.iter().filter(|c| c.is_module && c.name == *module).flat_map(|c| &c.unknown_calls);
+    calls
+        .filter(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, args, block: Some(_), .. } if method.as_str() == hook && args.is_empty()))
+        .filter(|call| !call.span.is_synthetic())
+        .map(|call| call.span)
+        .collect()
+}
+
 /// The `included do` calls of `module`, over all its openings.
 fn included_calls<'a>(app: &'a App, module: &'a ClassId) -> impl Iterator<Item = &'a Expr> {
     app.library_classes.iter().filter(move |c| c.is_module && c.name == *module).flat_map(|c| &c.unknown_calls).filter(|call| block_body(call).is_some())

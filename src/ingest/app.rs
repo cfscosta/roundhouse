@@ -5318,6 +5318,7 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
 
     let dependencies = concern_dependencies(app, carriers);
     let facts = super::gem_hooks::Facts::of(app);
+    let mut model_blocks: Vec<(crate::ident::ClassId, crate::app::IncludedBlock)> = Vec::new();
 
     for model in &mut app.models {
         if !only.is_empty() && !only.iter().any(|n| n == &model.name.0) {
@@ -5417,10 +5418,11 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
             // prepends them instead; such a prepend was refused above, so
             // nothing reaching here has one left to expand.
             //
-            // Ruby runs a multi-argument `prepend A, B` from the last
-            // argument back (B's `prepend_features`, then A's), so their
-            // `prepended do` items run in that order; separate statements
-            // run in source order.
+            // `prepend A, B` and `include A, B` run from the last argument
+            // back (`mods.reverse_each`: B's `prepended do` or `included do`,
+            // then A's), so A ends up ahead. The splice inserts the blocks in
+            // that order (`seed_order` below); separate statements run in
+            // source order.
             let ordered: Vec<crate::ident::ClassId> = if prepended {
                 named.iter().rev().cloned().collect()
             } else {
@@ -5582,7 +5584,28 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
                     }
                 }
             }
-            let items: Vec<ModelBodyItem> = fresh
+            // An `include`'s blocks in the order they run, which `seed_order`
+            // already is; a `prepend`'s are `ordered` from the start.
+            let run_order: &[crate::ident::ClassId] = if prepended { &fresh } else { &seed_order };
+            // Where each block runs, for the emitter: its statements keep the
+            // Concern's spans (`App::block_position`). Only for an `include`
+            // the model's file writes: one a macro's body writes (devise's
+            // `devise :…`) stands where the macro call does, beside the
+            // macro's own statements, so its place among them is not read.
+            let written = |at: &crate::span::Span| {
+                let path = super::sources::path_of(at.file);
+                let text = path.and_then(|path| super::sources::with_text(&path, |text| text.get(at.start as usize..at.end as usize).map(str::to_string)));
+                text.flatten().is_some_and(|text| text.starts_with("include") || text.starts_with("prepend"))
+            };
+            if let Some(at) = seed_at.filter(|at| !at.is_synthetic() && at.file == model.span.file && written(at)) {
+                let hook = if prepended { "prepended" } else { "included" };
+                for id in run_order {
+                    for part in super::included_blocks::block_spans(&app.library_classes, id, hook) {
+                        model_blocks.push((model_name.clone(), crate::app::IncludedBlock { part, at }));
+                    }
+                }
+            }
+            let items: Vec<ModelBodyItem> = run_order
                 .iter()
                 .flat_map(|id| {
                     // The module's unconditional items with the guarded
@@ -5639,6 +5662,12 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
             }
             model.body.splice(i + 1..i + 1, items);
             i += 1;
+        }
+    }
+    for (model, block) in model_blocks {
+        let blocks = app.included_blocks.entry(model).or_default();
+        if !blocks.contains(&block) {
+            blocks.push(block);
         }
     }
 }

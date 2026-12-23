@@ -182,3 +182,31 @@ fn what_is_not_carried_is_an_error_naming_it() {
         assert!(errors.len() == 1 && errors[0].contains(name), "{statement}: {errors:#?}");
     }
 }
+
+/// `Steps::One` and `Steps::Two`, each adding its name to `steps` and a
+/// `before_validation` that appends it to the title.
+fn stepping(app: Overlay) -> Overlay {
+    let concern = |name: &str| {
+        let low = name.to_lowercase();
+        format!(
+            "module {name}\n  extend ActiveSupport::Concern\n\n  included do\n    before_validation :mark_{low}\n    self.steps = steps + [:{low}]\n  end\n\n  def mark_{low}\n    self.title = title.to_s + \"{low} \"\n  end\nend\n"
+        )
+    };
+    app.write("app/models/concerns/one.rb", &concern("One")).write("app/models/concerns/two.rb", &concern("Two"))
+}
+
+// A model runs `include One, Two` last argument first, as Ruby does, and
+// the blocks' writes after the model's own `class_attribute` above them.
+#[test]
+fn a_models_blocks_run_in_rubys_order_after_what_the_model_declares_above() {
+    stepping(emit_and_run::real_blog())
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  class_attribute :steps, default: []\n  include One, Two\n",
+        )
+        .run_ruby(
+            "a = Article.new\na.valid?\nraise Article.steps.inspect unless Article.steps == [:two, :one]\nraise a.title.inspect unless a.title.start_with?(\"two one \")\nputs \"ALL OK\"\n",
+        )
+        .assert_passes();
+}
