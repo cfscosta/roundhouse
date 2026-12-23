@@ -21,7 +21,7 @@
 //! explicitly; the rich `Model` dialect remains the input for emitters
 //! that haven't migrated.
 
-mod adapter_emit;
+pub(crate) mod adapter_emit;
 pub(crate) mod primary_key_guard;
 mod clone_share;
 pub(crate) mod accessor_surface;

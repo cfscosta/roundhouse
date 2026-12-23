@@ -2658,6 +2658,24 @@ fn emits_namespaced_controllers(target: BuildTarget) -> bool {
     matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel)
 }
 
+/// A model with a `lock_version` on a target whose runtime does not compare it: its saves would overwrite each other.
+fn report_optimistic_locking(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    for model in &app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        if let Some(column) = crate::lower::model_to_library::adapter_emit::locking::lock_column(model, table) {
+            emit::diagnostics::report_unsupported(
+                model.span,
+                target.as_str(),
+                "optimistic locking",
+                format!("`{}` locks on `{}`, which the {} runtime does not compare", model.name.0.as_str(), column.name.as_str(), target.as_str()),
+            );
+        }
+    }
+}
+
 /// Only the Ruby response layer normalizes the writer's charset and nil
 /// behavior. A source override is the app's method, not this runtime surface.
 fn report_controller_content_type_writers(app: &App, target: BuildTarget) {
@@ -4495,6 +4513,7 @@ fn target_files_inner(
     report_config_for(app, target);
     report_i18n_table_sites(app, target);
     report_controller_content_type_writers(app, target);
+    report_optimistic_locking(app, target);
     report_controller_layouts(app, target);
     // Snapshot the optional measurement override at the target boundary. The
     // lowerers receive a value; they never consult process-global environment.

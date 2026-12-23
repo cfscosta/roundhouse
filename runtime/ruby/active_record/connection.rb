@@ -1566,6 +1566,7 @@ module ActiveRecord
         amount = delta.is_a?(Integer) || delta.is_a?(String) ? delta.to_i : delta.to_f
         parts.push("#{name} = COALESCE(#{name}, 0) + #{amount}")
       end
+      parts.push(_lock_bump_sql) unless _lock_column == "" || counters.key?(_lock_column.to_sym)
       key = ActiveRecord.adapter.quote_column_name(primary_key.to_s)
       sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{key} = #{ActiveRecord.adapter.escape_value(_cast_primary_key(id))}"
       ActiveRecord.adapter.execute_ddl(sql)
@@ -1906,6 +1907,11 @@ module ActiveRecord
       increment(name, by)
       self.class.update_counters(_primary_key_value, { name.to_sym => self[name.to_sym] - (attribute_in_database(name) || 0) })
       clear_attribute_change(name)
+      lock = self.class._lock_column
+      unless lock == ""
+        self[lock.to_sym] = (self[lock.to_sym] || 0) + 1
+        clear_attribute_change(lock)
+      end
       self
     end
 
@@ -1986,7 +1992,9 @@ module ActiveRecord
     # `record.delete` — the row goes, with no callbacks (Rails'
     # `Persistence#delete`, beside `destroy`, which runs them).
     def delete
-      _adapter_delete if persisted?
+      if persisted?
+        self.class._lock_column == "" ? _adapter_delete : _delete_row_at_lock
+      end
       @persisted = false
       @destroyed = true
       self
@@ -3238,6 +3246,7 @@ module ActiveRecord
       @__rollback_saved = false
       @__rollback_baseline = nil
       @__rollback_unloaded_writes = nil
+      self[self.class._lock_column.to_sym] = 0 unless self.class._lock_column == ""
       _clear_for_dup
       nil
     end

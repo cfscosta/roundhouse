@@ -3712,6 +3712,11 @@ module ActiveRecord
           end
           parts.push("#{key} = #{written}")
         end
+        # Only for the Hash form, as in Rails: SQL text is written as given.
+        lock = @model._lock_column
+        unless lock == "" || updates.key?(lock.to_sym) || updates.key?(lock)
+          parts.push(@model._lock_bump_sql)
+        end
         parts.join(", ")
       else
         updates.to_s
@@ -3737,6 +3742,7 @@ module ActiveRecord
       parts.push("updated_at = #{now}") if @model.schema_columns.include?(:updated_at)
       parts.push("#{name} = #{now}") unless name.nil?
       return 0 if parts.empty?
+      parts.push(@model._lock_bump_sql) unless @model._lock_column == ""
       update_all(parts.join(", "))
     end
 
