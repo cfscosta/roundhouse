@@ -1,8 +1,8 @@
-use super::core_ext_calendar_app::{app, SCRIPT};
+use super::core_ext_calendar_app::{app, script};
 
 #[test]
 fn calendar_text_and_number_core_ext_answer_as_rails_does() {
-    let run = app().run_ruby(SCRIPT);
+    let run = app().run_ruby(&script(true));
     run.assert_passes();
     assert!(run.stdout.contains("core ext calendar passed"), "{}", run.stdout);
 }

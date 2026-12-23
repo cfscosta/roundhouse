@@ -1928,36 +1928,37 @@ module ActiveSupport
   end
 
   def self.beginning_of_minute(t)
-    local_time(t.year, t.month, t.day, t.hour, t.min, 0, 0)
+    civil_time(t, t.year, t.month, t.day, t.hour, t.min, 0, 0)
   end
 
   def self.end_of_minute(t)
-    local_time(t.year, t.month, t.day, t.hour, t.min, 59, 999_999_999)
+    civil_time(t, t.year, t.month, t.day, t.hour, t.min, 59, 999_999_999)
   end
 
   def self.beginning_of_hour(t)
-    local_time(t.year, t.month, t.day, t.hour, 0, 0, 0)
+    civil_time(t, t.year, t.month, t.day, t.hour, 0, 0, 0)
   end
 
   def self.end_of_hour(t)
-    local_time(t.year, t.month, t.day, t.hour, 59, 59, 999_999_999)
+    civil_time(t, t.year, t.month, t.day, t.hour, 59, 59, 999_999_999)
   end
 
   def self.beginning_of_day(t)
-    local_time(t.year, t.month, t.day, 0, 0, 0, 0)
+    civil_time(t, t.year, t.month, t.day, 0, 0, 0, 0)
   end
 
   def self.end_of_day(t)
-    local_time(t.year, t.month, t.day, 23, 59, 59, 999_999_999)
+    civil_time(t, t.year, t.month, t.day, 23, 59, 59, 999_999_999)
   end
 
   def self.noon(t)
-    local_time(t.year, t.month, t.day, 12, 0, 0, 0)
+    civil_time(t, t.year, t.month, t.day, 12, 0, 0, 0)
   end
 
   # Not Sunday: `Date.beginning_of_week` defaults to Monday.
   def self.beginning_of_week(t, start = 1)
-    local_on(civil_days(t.year, t.month, t.day) - (t.wday + 7 - start) % 7, 0, 0, 0, 0)
+    day = days_since(t, -((t.wday + 7 - start) % 7))
+    civil_time(t, day.year, day.month, day.day, 0, 0, 0, 0)
   end
 
   def self.end_of_week(t, start = 1)
@@ -1973,19 +1974,19 @@ module ActiveSupport
   end
 
   def self.beginning_of_month(t)
-    local_time(t.year, t.month, 1, 0, 0, 0, 0)
+    civil_time(t, t.year, t.month, 1, 0, 0, 0, 0)
   end
 
   def self.end_of_month(t)
-    local_time(t.year, t.month, days_in_month(t.year, t.month), 23, 59, 59, 999_999_999)
+    civil_time(t, t.year, t.month, days_in_month(t.year, t.month), 23, 59, 59, 999_999_999)
   end
 
   def self.beginning_of_year(t)
-    local_time(t.year, 1, 1, 0, 0, 0, 0)
+    civil_time(t, t.year, 1, 1, 0, 0, 0, 0)
   end
 
   def self.end_of_year(t)
-    local_time(t.year, 12, 31, 23, 59, 59, 999_999_999)
+    civil_time(t, t.year, 12, 31, 23, 59, 59, 999_999_999)
   end
 
   def self.beginning_of_quarter(t)
