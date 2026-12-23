@@ -946,6 +946,12 @@ module ActiveRecord
 
     def self.column_names
       ignored = ignored_columns
+      reset = @__cruby_column_names_reset ||
+        (respond_to?(:__cruby_table_reset?) && respond_to?(:table_name) && __cruby_table_reset?(table_name))
+      if !reset && respond_to?(:schema_columns) && !(cols = schema_columns).empty?
+        names = (@__cruby_schema_column_names ||= cols.map(&:to_s).freeze)
+        return ignored.empty? ? names : names.reject { |name| ignored.include?(name) }.freeze
+      end
       names = _shared_column_names
       ignored.empty? ? names : names.reject { |name| ignored.include?(name) }
     end
@@ -1013,11 +1019,42 @@ module ActiveRecord
           end
         else
           prev = previous[key]
+          prev = prev.decode if defined?(RoundhouseJsonColumn::RawBaseline) && prev.is_a?(RoundhouseJsonColumn::RawBaseline)
           prev = touched if key == "updated_at" && !touched.nil?
           changes[key] = [prev, value] if prev != value || (!forced.nil? && forced.include?(key))
         end
       end
       changes
+    end
+
+    def __track_saved_changes(was_new)
+      previous = @__last_saved_attributes
+      current = attributes
+      forced = @__forced_changes
+      changes = {}
+      has_raw_baseline = defined?(RoundhouseJsonColumn::RawBaseline)
+      current.each do |key, value|
+        prev = previous.nil? ? nil : previous[key]
+        prev = prev.decode if has_raw_baseline && prev.is_a?(RoundhouseJsonColumn::RawBaseline)
+        changes[key] = [prev, value] if prev != value || (!forced.nil? && forced.include?(key))
+      end
+      @__before_last_save = previous
+      @__last_saved_attributes = _attributes_snapshot
+      @__touched_updated_at = nil
+      @__unloaded_writes = nil
+      @__forced_changes = nil
+      @saved_changes = changes
+      @id_previously_changed = was_new
+      nil
+    end
+
+    def attribute_previously_was(name)
+      key = name.to_s
+      pair = saved_changes[key]
+      before = _before_last_save
+      value = pair.nil? ? (before.nil? ? nil : before[key]) : pair[0]
+      value = value.decode if defined?(RoundhouseJsonColumn::RawBaseline) && value.is_a?(RoundhouseJsonColumn::RawBaseline)
+      _cast_dirty_temporal(key, value.is_a?(Array) || value.is_a?(String) ? value.dup : value)
     end
 
     def attribute_was(name)
@@ -1244,11 +1281,36 @@ module ActiveRecord
   # for statically synthesized selected-alias readers (`RH_SELECTED_ALIAS_READERS`).
   module DynamicSelectedAliases
     def _note_unloaded(row)
-      super
+      klass = self.class
+      col_set = klass.instance_variable_get(:@__cruby_schema_col_set)
+      non_pk_pairs = klass.instance_variable_get(:@__cruby_schema_non_pk_pairs)
+      if col_set.nil? || non_pk_pairs.nil?
+        schema = klass.schema_columns
+        pk = klass.primary_key
+        col_set = {}
+        non_pk_pairs = []
+        schema.each do |c|
+          s = c.to_s.freeze
+          col_set[s] = true
+          non_pk_pairs << [c, s].freeze unless s == pk
+        end
+        col_set.freeze
+        non_pk_pairs.freeze
+        klass.instance_variable_set(:@__cruby_schema_col_set, col_set)
+        klass.instance_variable_set(:@__cruby_schema_non_pk_pairs, non_pk_pairs)
+      end
+
+      missing = nil
+      non_pk_pairs.each do |pair|
+        unless row.key?(pair[1])
+          (missing ||= []) << pair[0]
+        end
+      end
+      @__unloaded_columns = missing
+
       @__selected_aliases = nil
-      schema = self.class.schema_columns
       row.each_key do |k|
-        unless schema.include?(k.to_sym)
+        unless col_set.key?(k)
           @__selected_aliases = row
           break
         end
@@ -2090,5 +2152,48 @@ module ActiveRecord
     def select_one(sql, _name = nil)
       select_all(sql).to_a.first
     end
+  end
+end
+
+# Lazy dirty-tracking baseline for JSON / serialized columns on CRuby/JRuby:
+# kept in the CRuby overlay so `ruby_overlay/runtime/json_column.rb` preserves
+# exact method-surface parity with Spinel's `runtime/spinel/json_column.rb`.
+module RoundhouseJsonColumn
+  class RawBaseline
+    attr_reader :raw
+
+    def initialize(raw, mode, coder = nil)
+      @raw = raw.is_a?(String) ? raw.dup : raw
+      @mode = mode
+      @coder = coder
+    end
+
+    def decode
+      case @mode
+      when :load
+        RoundhouseJsonColumn.load(@raw)
+      when :load_store
+        RoundhouseJsonColumn.load_store(@raw)
+      when :load_coded
+        RoundhouseJsonColumn.load_coded(@coder, @raw)
+      end
+    end
+  end
+
+  def self.raw_baseline(raw)
+    return nil if raw.nil? || (raw.is_a?(String) && raw.empty?)
+    RawBaseline.new(raw, :load)
+  end
+
+  def self.raw_store_baseline(raw)
+    RawBaseline.new(raw, :load_store)
+  end
+
+  def self.raw_coded_baseline(coder, raw)
+    RawBaseline.new(raw, :load_coded, coder)
+  end
+
+  def self.snap_value(value)
+    value.is_a?(Array) ? value.dup : value
   end
 end
