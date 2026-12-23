@@ -668,7 +668,7 @@ fn lower_route_helpers(app: &App, hash_query: bool, id_models: IdModels, cruby: 
         || view_splits_optional_route_query_hash(app, &funcs)
         || (hash_query && !app.generated_route_helpers.is_empty())
     {
-        funcs.push(build_query_suffix_helper(&module_path));
+        funcs.push(build_query_suffix_helper(&module_path, hash_query));
     }
     for m in app.generated_route_helpers.iter().filter(|_| hash_query) {
         funcs.push(LibraryFunction {
@@ -3234,7 +3234,7 @@ fn expr_splats_into_a_route_helper(
 /// over untyped values is Ruby's to write, and this function is only
 /// the `?` in front of it. A splatted key and a named one still render
 /// identically, because Rails runs both through the same method.
-fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
+fn build_query_suffix_helper(module_path: &[Symbol], optional_default: bool) -> LibraryFunction {
     let params_ref = with_ty(
         Expr::new(
             Span::synthetic(),
@@ -3271,6 +3271,25 @@ fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
         vec![params_ref],
         Ty::Str,
     );
+    let default = optional_default.then(|| {
+        with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Hash { entries: Vec::new(), kwargs: false }),
+            Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) },
+        )
+    });
+    let mut sig = fn_sig(
+        vec![(
+            Symbol::from("params"),
+            Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) },
+        )],
+        Ty::Str,
+    );
+    if optional_default
+        && let Ty::Fn(ref mut f) = sig
+        && let Some(p) = f.params.first_mut()
+    {
+        p.kind = crate::ty::ParamKind::Optional;
+    }
     LibraryFunction {
         module_path: module_path.to_vec(),
         name: Symbol::from("query_suffix"),
@@ -3278,7 +3297,7 @@ fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
         has_anonymous_block: false,
         params: vec![Param {
             name: Symbol::from("params"),
-            default: None,
+            default,
             keyword: false,
             rest: false,
             forwarding: false,
@@ -3286,13 +3305,7 @@ fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
             from_kwrest: false,
         }],
         body,
-        signature: Some(fn_sig(
-            vec![(
-                Symbol::from("params"),
-                Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) },
-            )],
-            Ty::Str,
-        )),
+        signature: Some(sig),
         effects: EffectSet::default(),
         is_async: false,
     }
