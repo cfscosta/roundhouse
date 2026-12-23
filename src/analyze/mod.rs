@@ -1406,7 +1406,7 @@ impl Analyzer {
                 if matches!(
                     class.origin,
                     Some(
-                        crate::dialect::LibraryClassOrigin::StructSuperclass { .. }
+                        crate::dialect::LibraryClassOrigin::StructSuperclass { keyword_init: false, .. }
                             // Omitted `keyword_init`, Ruby binds keywords by member name; written
                             // `false`, it passes them as one Hash to the first member. Inference
                             // binds them by name either way, so both stay refused.

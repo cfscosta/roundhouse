@@ -2755,6 +2755,7 @@ fn struct_base_class(owner: &ClassId, members: &[Symbol], keyword_init: bool) ->
         crate::dialect::LibraryClassOrigin::StructSuperclass {
             owner: owner.0.clone(),
             members: members.to_vec(),
+            keyword_init,
         },
     )
 }
@@ -3324,7 +3325,11 @@ fn struct_constant_shell(id: &ClassId, spec: &StructConstant<'_>) -> (Option<Lib
     let base = struct_library_class(
         base_id,
         constructor,
-        crate::dialect::LibraryClassOrigin::StructSuperclass { owner: id.0.clone(), members: spec.members.clone() },
+        crate::dialect::LibraryClassOrigin::StructSuperclass {
+            owner: id.0.clone(),
+            members: spec.members.clone(),
+            keyword_init: spec.keyword_init,
+        },
     );
     class.origin = None;
     class.parent = Some(base.name.clone());

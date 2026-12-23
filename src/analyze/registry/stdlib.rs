@@ -48,6 +48,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     let app_path = class("Rails::AppPath");
     rails_cls.class_methods.insert(Symbol::from("root"), app_path.clone());
     rails_cls.class_methods.insert(Symbol::from("public_path"), app_path.clone());
+    rails_cls.class_methods.insert(Symbol::from("backtrace_cleaner"), class("Rails::BacktraceCleaner"));
     register_application_surface(&mut rails_cls, classes);
     classes.insert(ClassId(Symbol::from("Rails")), rails_cls);
     register_stdlib_class(classes, "Rails::AppPath", &[], &[
@@ -235,6 +236,12 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // do not duplicate unvalidated return declarations here. DateTime
     // keeps its existing timestamp representation.
     classes.insert(ClassId(Symbol::from("Date")), ClassInfo::default());
+    let date_inf = class("Date::Infinity");
+    register_stdlib_class(classes, "Date::Infinity", &[("new", date_inf.clone())], &[
+        ("<=>", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ("+@", date_inf.clone()),
+        ("-@", date_inf),
+    ]);
     for name in ["DateTime"] {
         let mut cls = ClassInfo::default();
         cls.class_methods.insert(Symbol::from("current"), Ty::Untyped);
@@ -1374,6 +1381,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActiveRecord::RecordNotDestroyed", Some(("record", Ty::Untyped))),
         ("ActiveRecord::StaleObjectError", Some(("record", Ty::Untyped))),
         ("ActiveRecord::ReadOnlyRecord", None),
+        ("ActiveRecord::IrreversibleMigration", None),
         ("ActiveRecord::ConnectionNotEstablished", None),
         ("ActiveRecord::ConnectionFailed", None),
         ("ActiveRecord::ConnectionTimeoutError", None),
@@ -1663,7 +1671,43 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
     // `res.is_a?(Net::HTTPSuccess)` — lobsters' Github; spinel's
     // `packages/net` defines the same response family.
-    for response in ["Net::HTTPInformation", "Net::HTTPRedirection", "Net::HTTPOK", "Net::HTTPSuccess", "Net::HTTPClientError", "Net::HTTPServerError"] {
+    for response in [
+        "Net::HTTPInformation",
+        "Net::HTTPSuccess",
+        "Net::HTTPOK",
+        "Net::HTTPCreated",
+        "Net::HTTPAccepted",
+        "Net::HTTPNoContent",
+        "Net::HTTPPartialContent",
+        "Net::HTTPRedirection",
+        "Net::HTTPMovedPermanently",
+        "Net::HTTPFound",
+        "Net::HTTPSeeOther",
+        "Net::HTTPNotModified",
+        "Net::HTTPTemporaryRedirect",
+        "Net::HTTPPermanentRedirect",
+        "Net::HTTPClientError",
+        "Net::HTTPBadRequest",
+        "Net::HTTPUnauthorized",
+        "Net::HTTPForbidden",
+        "Net::HTTPNotFound",
+        "Net::HTTPMethodNotAllowed",
+        "Net::HTTPNotAcceptable",
+        "Net::HTTPRequestTimeout",
+        "Net::HTTPConflict",
+        "Net::HTTPGone",
+        "Net::HTTPPreconditionFailed",
+        "Net::HTTPPayloadTooLarge",
+        "Net::HTTPUnprocessableEntity",
+        "Net::HTTPUnprocessableContent",
+        "Net::HTTPTooManyRequests",
+        "Net::HTTPServerError",
+        "Net::HTTPInternalServerError",
+        "Net::HTTPNotImplemented",
+        "Net::HTTPBadGateway",
+        "Net::HTTPServiceUnavailable",
+        "Net::HTTPGatewayTimeout",
+    ] {
         register_stdlib_class(classes, response, &[], &[]);
     }
     // The implementation is bundled on Ruby/Spinel. Other targets

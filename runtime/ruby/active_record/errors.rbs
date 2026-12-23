@@ -132,4 +132,8 @@ module ActiveRecord
     def record: () -> Base
     def initialize: (Base record) -> void
   end
+
+  class IrreversibleMigration < ActiveRecordError
+    def initialize: (?String message) -> void
+  end
 end

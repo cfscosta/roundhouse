@@ -234,4 +234,10 @@ module ActiveRecord
       super("Validation failed: #{record.errors.join(', ')}")
     end
   end
+
+  class IrreversibleMigration < ActiveRecordError
+    def initialize(message = "ActiveRecord::IrreversibleMigration")
+      super(message)
+    end
+  end
 end

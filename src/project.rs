@@ -11052,7 +11052,42 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // `Observable` is `require "observer"`, which `SPINEL_LACKS` keeps
         // out of the spinel boot.rb. `URI::MailTo` is omitted by spinel's
         // `packages/uri`.
-        return if matches!(name, "JSON::GeneratorError" | "Observable" | "URI::MailTo") {
+        return if matches!(
+            name,
+            "JSON::GeneratorError"
+                | "Observable"
+                | "URI::MailTo"
+                | "Date::Infinity"
+                | "Net::HTTPCreated"
+                | "Net::HTTPAccepted"
+                | "Net::HTTPNoContent"
+                | "Net::HTTPPartialContent"
+                | "Net::HTTPMovedPermanently"
+                | "Net::HTTPFound"
+                | "Net::HTTPSeeOther"
+                | "Net::HTTPNotModified"
+                | "Net::HTTPTemporaryRedirect"
+                | "Net::HTTPPermanentRedirect"
+                | "Net::HTTPBadRequest"
+                | "Net::HTTPUnauthorized"
+                | "Net::HTTPForbidden"
+                | "Net::HTTPNotFound"
+                | "Net::HTTPMethodNotAllowed"
+                | "Net::HTTPNotAcceptable"
+                | "Net::HTTPRequestTimeout"
+                | "Net::HTTPConflict"
+                | "Net::HTTPGone"
+                | "Net::HTTPPreconditionFailed"
+                | "Net::HTTPPayloadTooLarge"
+                | "Net::HTTPUnprocessableEntity"
+                | "Net::HTTPUnprocessableContent"
+                | "Net::HTTPTooManyRequests"
+                | "Net::HTTPInternalServerError"
+                | "Net::HTTPNotImplemented"
+                | "Net::HTTPBadGateway"
+                | "Net::HTTPServiceUnavailable"
+                | "Net::HTTPGatewayTimeout"
+        ) {
             Some("bundled_constant")
         } else {
             None
@@ -11076,6 +11111,16 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "Net::HTTPClientException" | "Net::HTTPFatalError" | "Net::ProtocolError"
         | "Net::ProtoFatalError" | "Net::ProtoServerError" | "Net::ProtoRetriableError"
         | "Net::WriteTimeout" | "Net::HTTPInformation" | "Net::HTTPClientError" | "Net::HTTPServerError"
+        | "Net::HTTPCreated" | "Net::HTTPAccepted" | "Net::HTTPNoContent" | "Net::HTTPPartialContent"
+        | "Net::HTTPMovedPermanently" | "Net::HTTPFound" | "Net::HTTPSeeOther" | "Net::HTTPNotModified"
+        | "Net::HTTPTemporaryRedirect" | "Net::HTTPPermanentRedirect"
+        | "Net::HTTPBadRequest" | "Net::HTTPUnauthorized" | "Net::HTTPForbidden" | "Net::HTTPNotFound"
+        | "Net::HTTPMethodNotAllowed" | "Net::HTTPNotAcceptable" | "Net::HTTPRequestTimeout"
+        | "Net::HTTPConflict" | "Net::HTTPGone" | "Net::HTTPPreconditionFailed" | "Net::HTTPPayloadTooLarge"
+        | "Net::HTTPUnprocessableEntity" | "Net::HTTPUnprocessableContent" | "Net::HTTPTooManyRequests"
+        | "Net::HTTPInternalServerError" | "Net::HTTPNotImplemented" | "Net::HTTPBadGateway"
+        | "Net::HTTPServiceUnavailable" | "Net::HTTPGatewayTimeout"
+        | "Date::Infinity"
         // `packages/strscan` and `packages/zlib` on spinel; no strict runtime carries either.
         | "StringScanner" | "Zlib::GzipWriter" | "Zlib::Deflate" | "Zlib::GzipReader" | "Zlib::Error"
         | "Zlib::BEST_COMPRESSION" | "Zlib::MAX_WBITS" | "Zlib::FINISH"
@@ -11880,6 +11925,23 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                         target,
                         "bundled_constant",
                         format!("Rails::HTML::Sanitizer::VERSION is a gem version constant, which the {target} runtime does not supply"),
+                    );
+                }
+                ["BigDecimal", mode @ (
+                    "ROUND_UP"
+                    | "ROUND_DOWN"
+                    | "ROUND_HALF_UP"
+                    | "ROUND_HALF_DOWN"
+                    | "ROUND_HALF_EVEN"
+                    | "ROUND_CEILING"
+                    | "ROUND_FLOOR"
+                    | "ROUND_MODE"
+                )] if target != "jruby" => {
+                    emit::diagnostics::report_unsupported(
+                        expr.span,
+                        target,
+                        "bundled_constant",
+                        format!("BigDecimal::{mode} is a bundled bigdecimal constant, which the {target} runtime does not supply"),
                     );
                 }
                 _ => {}

@@ -1553,6 +1553,8 @@ pub enum LibraryClassOrigin {
     StructSuperclass {
         owner: Symbol,
         members: Vec<Symbol>,
+        #[serde(default)]
+        keyword_init: bool,
     },
     /// The class a `X = Struct.new(:a, :b)` constant in a class or
     /// module body defines, named `<owner>::X`.

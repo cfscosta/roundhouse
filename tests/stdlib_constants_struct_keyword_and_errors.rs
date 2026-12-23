@@ -1,0 +1,150 @@
+//! Regressions for keyword-initialized Struct superclasses, Rails.backtrace_cleaner,
+//! ActiveRecord::IrreversibleMigration, rescuing RecordInvalid#record in errors.merge!,
+//! and bundled Ruby stdlib constants (`Date::Infinity`, `BigDecimal::ROUND_*`, `Net::HTTP*`).
+
+#[path = "support/prerequisite.rs"]
+#[allow(dead_code)]
+mod prerequisite;
+
+#[path = "support/emit_and_run.rs"]
+#[allow(dead_code)]
+mod emit_and_run;
+
+use roundhouse::project::BuildTarget;
+
+const SCHEMA: &str = r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table "items", force: :cascade do |t|
+    t.string "name", null: false
+  end
+end
+"#;
+
+const ITEM: &str = r#"class Item < ApplicationRecord
+  validates :name, presence: true
+end
+"#;
+
+const BOX_VIEW: &str = r##"class BoxView < Struct.new(:title, :tags, keyword_init: true)
+  def summary
+    "#{title}:#{tags.size}"
+  end
+end
+"##;
+
+const PROBE: &str = r#"require "bigdecimal"
+require "date"
+require "net/http"
+
+class Probe
+  def self.build_box
+    BoxView.new(title: "alpha", tags: ["a", "b"]).summary
+  end
+
+  def self.clean_trace
+    Rails.backtrace_cleaner.clean(["app/models/item.rb:1:in 'foo'", "/usr/lib/ruby/core.rb:1:in 'bar'"])
+  end
+
+  def self.round_half_up(val)
+    val.round(2, BigDecimal::ROUND_HALF_UP)
+  end
+
+  def self.compare_infinity(date)
+    [date <=> Date::Infinity.new, -Date::Infinity.new <=> Date::Infinity.new]
+  end
+
+  def self.http_status_kind(response)
+    return :unprocessable if response.is_a?(Net::HTTPUnprocessableEntity)
+    return :unauthorized if response.is_a?(Net::HTTPUnauthorized)
+    return :not_found if response.is_a?(Net::HTTPNotFound)
+    return :conflict if response.is_a?(Net::HTTPConflict)
+    return :too_many if response.is_a?(Net::HTTPTooManyRequests)
+    return :bad_gateway if response.is_a?(Net::HTTPBadGateway)
+    :other
+  end
+
+  def self.raise_irreversible
+    raise ActiveRecord::IrreversibleMigration, "cannot undo"
+  end
+
+  def self.merge_rescued_errors
+    target = Item.new
+    begin
+      Item.create!(name: "")
+    rescue ActiveRecord::RecordInvalid => invalid
+      target.errors.merge!(invalid.record.errors)
+    end
+    target.errors.full_messages
+  end
+end
+"#;
+
+fn app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write("db/schema.rb", SCHEMA)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write("app/models/item.rb", ITEM)
+        .write("app/models/box_view.rb", BOX_VIEW)
+        .write("app/models/probe.rb", PROBE)
+}
+
+#[test]
+fn struct_keyword_superclass_backtrace_cleaner_errors_merge_and_stdlib_constants_run() {
+    app()
+        .run_ruby(
+            r##"
+raise "BoxView keyword_init failed" unless Probe.build_box == "alpha:2"
+
+cleaned = Probe.clean_trace
+raise "backtrace_cleaner mismatch: #{cleaned.inspect}" unless cleaned == ["app/models/item.rb:1:in 'foo'"]
+
+rounded = Probe.round_half_up(BigDecimal("1.005"))
+raise "BigDecimal ROUND_HALF_UP mismatch: #{rounded.inspect}" unless rounded == BigDecimal("1.01")
+
+d1 = Date.new(2026, 1, 1)
+cmp = Probe.compare_infinity(d1)
+raise "Date::Infinity compare mismatch: #{cmp.inspect}" unless cmp == [-1, -1]
+
+raise "422" unless Probe.http_status_kind(Net::HTTPUnprocessableEntity.new("1.1", "422", "Unprocessable")) == :unprocessable
+raise "401" unless Probe.http_status_kind(Net::HTTPUnauthorized.new("1.1", "401", "Unauthorized")) == :unauthorized
+raise "404" unless Probe.http_status_kind(Net::HTTPNotFound.new("1.1", "404", "Not Found")) == :not_found
+raise "409" unless Probe.http_status_kind(Net::HTTPConflict.new("1.1", "409", "Conflict")) == :conflict
+raise "429" unless Probe.http_status_kind(Net::HTTPTooManyRequests.new("1.1", "429", "Too Many")) == :too_many
+raise "502" unless Probe.http_status_kind(Net::HTTPBadGateway.new("1.1", "502", "Bad Gateway")) == :bad_gateway
+
+raised = false
+begin
+  Probe.raise_irreversible
+rescue ActiveRecord::IrreversibleMigration => e
+  raised = e.message == "cannot undo" && e.is_a?(ActiveRecord::ActiveRecordError)
+end
+raise "IrreversibleMigration failed" unless raised
+
+msgs = Probe.merge_rescued_errors
+raise "errors.merge!(invalid.record.errors) failed: #{msgs.inspect}" unless msgs.any? { |m| m.include?("Name") }
+
+puts "ok"
+"##,
+        )
+        .assert_passes();
+}
+
+#[test]
+fn positional_struct_superclass_still_refuses_keyword_construction() {
+    let (_, errors) = emit_and_run::empty_app()
+        .write(
+            "app/models/pos_box.rb",
+            "class PosBox < Struct.new(:title, :count)\nend\n",
+        )
+        .write(
+            "app/models/caller.rb",
+            "class Caller\n  def self.go\n    PosBox.new(title: 'a', count: 1)\n  end\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        errors.iter().any(|e| e.contains("Struct keyword construction")),
+        "positional Struct superclass must still refuse keyword construction: {errors:#?}"
+    );
+}
