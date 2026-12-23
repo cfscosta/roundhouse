@@ -253,7 +253,7 @@ impl Overlay {
     /// Compile the unchanged Spinel output and run its native binary.
     /// The consumer boots libraries, not the HTTP server or a database.
     pub fn run_spinel(self, script: &str) -> Run {
-        self.run_spinel_with_flags(script, &[])
+        self.run_spinel_with_flags(script, &[], &[])
     }
 
     /// `run_spinel` with a database: before the script's first line,
@@ -268,7 +268,7 @@ impl Overlay {
         let script = format!(
             "Db.configure(\":memory:\")\nSchema.statements.each {{ |sql| Db.exec(sql) }}\nActiveRecord.adapter = SqliteAdapter\n{script}"
         );
-        self.run_spinel_with_flags(&script, &[])
+        self.run_spinel_with_flags(&script, &[], &[])
     }
 
     /// [`Overlay::run_spinel_with_db`] with more environment for the native consumer, as [`Overlay::run_spinel_env`].
@@ -286,19 +286,14 @@ impl Overlay {
         self.run_spinel(script)
     }
 
-    /// [`Overlay::run_spinel`] with more environment for the native consumer (`RAILS_ENV`, a port it reads): its own
-    /// build, not a bundle's, whose shared run takes no environment of its own.
+    /// [`Overlay::run_spinel`] with more environment for the native consumer (`RAILS_ENV`, a port it reads).
     #[allow(dead_code)]
     pub fn run_spinel_env(self, script: &str, env: &[(&str, &str)]) -> Run {
-        let script = &to_completion(script);
-        let flags = self.rbs_flags();
-        let (emitted, errors) = self.emit_tree(BuildTarget::Spinel);
-        std::fs::write(emitted.join("contract.rb"), format!("require_relative \"boot\"\n{script}"))
-            .expect("write native consumer");
-        compile_and_run_contract_env(emitted, errors, flags, env).expecting_completion()
+        self.run_spinel_with_flags(script, &[], env)
     }
 
-    fn run_spinel_with_flags(self, script: &str, extra: &[&str]) -> Run {
+    // `env` is not in the bundle's key: only the run reads it, so two runs that differ in it alone share one binary.
+    fn run_spinel_with_flags(self, script: &str, extra: &[&str], env: &[(&str, &str)]) -> Run {
         let flags: Vec<&str> = self.rbs_flags().iter().chain(extra).copied().collect();
         let flags = flags.as_slice();
         // Before the bundle's key: a recorded case and its lookup hash the same script.
@@ -309,7 +304,7 @@ impl Overlay {
             panic!("spinel bundle collect: recorded, not run");
         }
         // Not the bundled run's failure as the test's: another case's edits ride in that build, so it is judged again alone.
-        let shared = if self.observe_boot { None } else { bundle::run_shared(&self, script, flags).filter(|run| run.success) };
+        let shared = if self.observe_boot { None } else { bundle::run_shared(&self, script, flags, env).filter(|run| run.success) };
         // Nor the bundle's errors as the case's: the group is checked merged, where another case's
         // added method can answer a call this one leaves unresolved. A case with errors of its own
         // runs alone, so its `Run` carries them and the program is its own.
@@ -320,7 +315,7 @@ impl Overlay {
         }
         std::fs::write(emitted.join("contract.rb"), format!("require_relative \"boot\"\n{script}"))
             .expect("write native consumer");
-        compile_and_run_contract(emitted, errors, flags).expecting_completion()
+        compile_and_run_contract_env(emitted, errors, flags, env).expecting_completion()
     }
 
     /// `run_spinel` through the `roundhouse` binary, which boots the app's CRuby tree to observe what a gem does to
@@ -1268,15 +1263,10 @@ pub mod bundle {
         let mut added: BTreeMap<(String, String), String> = BTreeMap::new();
         let mut out = Vec::new();
         for case in cases {
-            let mut own: BTreeMap<&str, &[u8]> = BTreeMap::new();
             for edit in &case.edits {
                 match edit {
                     Edit::Write { path, content } => {
                         if removed.contains(path.as_str()) || files.contains_key(path.as_str()) {
-                            return None;
-                        }
-                        // Not merged with the case's own earlier write: in its own build the later one replaces it.
-                        if own.insert(path.as_str(), content.as_slice()).is_some_and(|before| before != content.as_slice()) {
                             return None;
                         }
                         match written.get_mut(path.as_str()) {
@@ -1492,14 +1482,14 @@ pub mod bundle {
     }
 
     // Not the group's tree itself: a contract may write into its tree, and tests run in parallel.
-    pub fn run_shared(overlay: &Overlay, script: &str, flags: &[&str]) -> Option<Run> {
+    pub fn run_shared(overlay: &Overlay, script: &str, flags: &[&str], env: &[(&str, &str)]) -> Option<Run> {
         let dir = PathBuf::from(std::env::var_os("RH_SPINEL_BUNDLE")?);
         let (group, case) = shared_case(&dir, &key(overlay, script, flags)?)?;
         let emitted = scratch_dir().join("emitted");
         copy_tree(&dir.join(&group), &emitted);
         // Not one spawn: another test thread's fork can still hold the copied binary open for writing, and Linux refuses to run it then.
         let output = (0..100)
-            .find_map(|_| match Command::new(emitted.join("contract")).arg(case.to_string()).current_dir(&emitted).env("RAILS_ENV", "test").output() {
+            .find_map(|_| match Command::new(emitted.join("contract")).arg(case.to_string()).current_dir(&emitted).env("RAILS_ENV", "test").envs(env.iter().copied()).output() {
                 Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     None
@@ -1542,8 +1532,31 @@ pub mod bundle {
             base: PathBuf::from(v["base"].as_str()?),
             flags: v["flags"].as_array()?.iter().filter_map(|f| f.as_str().map(String::from)).collect(),
             script: v["script"].as_str()?.into(),
-            edits,
+            edits: folded(edits),
         })
+    }
+
+    // Not left as an edit of the case's own file: `merged_edits` composes edits of the app's files only, so each such case compiled alone.
+    fn folded(edits: Vec<Edit>) -> Vec<Edit> {
+        let mut out: Vec<Edit> = Vec::new();
+        for edit in edits {
+            let (Edit::Write { path, .. } | Edit::Replace { path, .. } | Edit::Remove { path }) = &edit;
+            // Not the last write alone: a removal or an edit of the app's own file may stand between.
+            let own = out
+                .iter_mut()
+                .rev()
+                .find(|e| matches!(e, Edit::Write { path: p, .. } | Edit::Replace { path: p, .. } | Edit::Remove { path: p } if p == path))
+                .and_then(|e| if let Edit::Write { content, .. } = e { Some(content) } else { None });
+            match (&edit, own) {
+                (Edit::Write { content, .. }, Some(own)) => *own = content.clone(),
+                (Edit::Replace { find, replace, .. }, Some(own)) => match std::str::from_utf8(own) {
+                    Ok(text) if text.matches(find.as_str()).count() == 1 => *own = text.replacen(find.as_str(), replace, 1).into_bytes(),
+                    _ => out.push(edit),
+                },
+                _ => out.push(edit),
+            }
+        }
+        out
     }
 
     enum Built {
