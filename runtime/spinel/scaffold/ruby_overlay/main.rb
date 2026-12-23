@@ -514,13 +514,16 @@ module Main
   # byte-for-byte what the prior `run` produced (same `write_response`
   # call), so those tests are unaffected by the refactor.
   def self.run(env, stdin, stdout)
+    prev_executor_depth = Thread.current[:__rh_executor_depth] || 0
+    Thread.current[:__rh_executor_depth] = prev_executor_depth + 1
     status, body, content_type, location, set_cookies, extra_headers = dispatch_core(env, stdin)
     CgiIo.write_response(stdout, status, body,
       content_type: content_type, location: location, set_cookies: set_cookies,
       extra_headers: extra_headers)
     nil
   ensure
-    ActiveSupport.reset_current_attributes!
+    Thread.current[:__rh_executor_depth] = prev_executor_depth
+    ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
   end
 
   # Rack entry point — the Puma serving path (config.ru). Returns a

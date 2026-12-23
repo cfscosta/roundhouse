@@ -2210,7 +2210,12 @@ module ActiveRecord
               cc_iv = :"@#{cc}"
               if owner.instance_variable_defined?(cc_iv)
                 cur = owner.instance_variable_get(cc_iv).to_i
-                owner.instance_variable_set(cc_iv, [cur + delta, 0].max)
+                updated = [cur + delta, 0].max
+                owner.instance_variable_set(cc_iv, updated)
+                if owner.instance_variable_defined?(:@__last_saved_attributes) &&
+                   !owner.instance_variable_get(:@__last_saved_attributes).nil?
+                  owner.clear_attribute_change(cc.to_s)
+                end
               end
             end
           end
