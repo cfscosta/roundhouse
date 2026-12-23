@@ -44,3 +44,27 @@ fn an_instance_write_of_the_class_bodys_type_still_types_the_instance_reader() {
     let rbs = rbs("class Store\n  @value = 1\n\n  def initialize\n    @value = 2\n  end\n\n  def value\n    @value\n  end\nend\n");
     assert!(rbs.contains("def value: () -> Integer"), "{rbs}");
 }
+
+/// The class body runs before any class method can be called, so what it assigns is never nil to a class-side
+/// reader, `class << self; attr_reader` included (carrierwave's `AllowlistSafety.warned`).
+#[test]
+fn a_class_body_value_is_not_nilable_on_the_class_side() {
+    let rbs = rbs("class Store\n  @warned = {}\n\n  class << self\n    attr_reader :warned\n  end\n\n  def self.warn(hazard)\n    warned[hazard.to_s] = true\n  end\nend\n");
+    assert!(rbs.contains("def self.warned: () -> Hash[String, bool]"), "{rbs}");
+}
+
+/// An ivar only a class method writes may not have been written yet: nilable.
+#[test]
+fn a_class_methods_own_write_is_nilable() {
+    let rbs = rbs("class Store\n  def self.load\n    @value = 1\n  end\n\n  def self.value\n    @value\n  end\nend\n");
+    assert!(rbs.contains("def self.value: () -> Integer?"), "{rbs}");
+}
+
+/// An instance method's write is the instance's variable, not the class object's, and a class method's is not the
+/// instance's.
+#[test]
+fn neither_sides_writes_reach_the_other() {
+    let rbs = rbs("class Store\n  def self.load\n    @value = \"s\"\n  end\n\n  def self.value\n    @value\n  end\n\n  def fill\n    @value = 1\n  end\n\n  def value\n    @value\n  end\nend\n");
+    assert!(rbs.contains("def self.value: () -> String?"), "{rbs}");
+    assert!(rbs.contains("def value: () -> Integer?"), "{rbs}");
+}
