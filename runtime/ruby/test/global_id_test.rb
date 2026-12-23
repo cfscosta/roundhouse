@@ -58,10 +58,18 @@ class GlobalIdTest < Minitest::Test
   def test_signed_ids_are_the_tokens_rails_mints
     with_global_id do
       gid = "gid://bcx/GlobalIdPerson/5"
-      assert_equal RAILS_71_LOGIN, SignedGlobalID.new(gid, for: :login).to_s
+      assert_equal RAILS_71_LOGIN, SignedGlobalID.new(gid, for: :login, expires_in: nil).to_s
       assert_equal RAILS_71_EXPIRES_2100, SignedGlobalID.new(gid, expires_at: Time.utc(2100)).to_s
       ActiveSupport::Messages::Metadata.use_message_serializer_for_metadata = false
-      assert_equal RAILS_70_LOGIN, SignedGlobalID.new(gid, for: :login).to_s
+      assert_equal RAILS_70_LOGIN, SignedGlobalID.new(gid, for: :login, expires_in: nil).to_s
+    end
+  end
+
+  def test_an_sgid_expires_in_a_month_unless_told
+    with_global_id do
+      gid = "gid://bcx/GlobalIdPerson/5"
+      assert_includes 27..32, (SignedGlobalID.new(gid).expires_at.to_i - Time.now.to_i) / 86_400
+      assert_nil SignedGlobalID.new(gid, expires_in: nil).expires_at
     end
   end
 

@@ -8,8 +8,9 @@ mod prerequisite;
 use std::process::{Command, Output};
 
 /// Each suite with what its runner loads.
-const SUITES: [(&str, &str, &str); 2] = [
+const SUITES: [(&str, &str, &str); 3] = [
     ("activesupport", "require 'minitest'; require 'sqlite3'", "ruby with the minitest and sqlite3 gems"),
+    ("globalid", "require 'minitest'; require 'sqlite3'", "ruby with the minitest and sqlite3 gems"),
     (
         "kt-paperclip",
         "require 'rspec'; require 'active_record'; require 'sqlite3'; require 'marcel'; exit system('convert -version', out: File::NULL) && system('identify -version', out: File::NULL)",
@@ -56,5 +57,12 @@ fn active_supports_tests_match_their_ledger() {
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "{text}");
     assert!(text.contains("activesupport/test/number_helper_test.rb: 24/24 pass"), "{text}");
+}
+
+#[test]
+fn globalids_tests_match_their_ledger() {
+    let Some(output) = upstream_suite(&["globalid"]) else { return };
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
     assert!(text.contains("test/cases/signed_global_id_test.rb: 27/27 pass"), "{text}");
 }
