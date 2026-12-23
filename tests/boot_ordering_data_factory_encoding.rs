@@ -79,6 +79,77 @@ raise "name" unless Journal.conflict_class.name == "Journal::Writer::Conflict"
 }
 
 #[test]
+fn rooted_parent_does_not_trigger_nested_superclass_hoist() {
+    let run = emit_and_run::real_blog()
+        .write("app/models/top_error.rb", "class TopError < StandardError; end\n")
+        .write(
+            "app/models/vault.rb",
+            r#"class Vault
+  class TopError < StandardError; end
+  ENTRIES = [Writer::Entry].freeze
+end
+"#,
+        )
+        .write(
+            "app/models/vault/writer.rb",
+            r#"class Vault
+  class Writer
+    class Entry < ::TopError; end
+  end
+end
+"#,
+        )
+        .run_ruby(
+            r##"
+raise "parent" unless Vault::Writer::Entry.superclass == ::TopError
+raise "distinct" unless Vault::TopError != ::TopError
+"##,
+        );
+    run.assert_passes();
+}
+
+#[test]
+fn method_mediated_later_const_read_blocks_nested_superclass_hoist() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .write(
+            "app/models/ledger.rb",
+            r#"class Ledger
+  CODE = 42
+
+  class BaseError < StandardError
+    def self.default_code
+      CODE
+    end
+
+    DEFAULT = default_code
+  end
+
+  TYPES = [Writer::Entry].freeze
+end
+"#,
+        )
+        .write(
+            "app/models/ledger/writer.rb",
+            r#"class Ledger
+  class Writer
+    class Entry < Ledger::BaseError; end
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let ledger = std::fs::read_to_string(emitted.join("app/models/ledger.rb"))
+        .expect("ledger.rb");
+    let code_pos = ledger.find("CODE = 42").expect("CODE missing");
+    let base_pos = ledger.find("class BaseError").expect("BaseError missing");
+    assert!(
+        code_pos < base_pos,
+        "BaseError reading later-opening CODE via class method must not be hoisted before CODE:\n{ledger}"
+    );
+}
+
+#[test]
 fn two_level_controller_hierarchy_boots_without_views_cycle() {
     let (emitted, errors) = emit_and_run::real_blog()
         .write(

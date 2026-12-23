@@ -1009,11 +1009,12 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
             'search: for (earlier, &early_slot) in group.iter().enumerate() {
                 for kid in &roots[early_slot].1 {
                     let Some(parent) = kid.parent.as_ref() else { continue };
+                    let rooted = parent.0.as_str().starts_with("::");
                     let raw_parent = parent.0.as_str().trim_start_matches("::");
                     let mut target_name: Option<&str> = None;
                     if owners.contains_key(raw_parent) {
                         target_name = Some(raw_parent);
-                    } else {
+                    } else if !rooted {
                         let mut scope = kid.name.0.as_str();
                         while let Some((outer, _)) = scope.rsplit_once("::") {
                             let cand = format!("{outer}::{raw_parent}");
@@ -1080,7 +1081,7 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
                     }
                     let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
                     for (_, v) in &base.constants {
-                        walk_const_paths(v, &mut paths);
+                        walk_load_time_paths(v, base, &mut BTreeSet::new(), &mut paths);
                     }
                     for cls in base.parent.iter().chain(&base.includes) {
                         paths.insert(cls.0.as_str().split("::").map(str::to_string).collect());
