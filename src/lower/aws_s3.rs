@@ -11,6 +11,9 @@ use crate::ty::Ty;
 
 pub const GEM: &str = "aws-sdk-s3";
 
+/// The classes under `Aws::S3` the runtime defines, an app's own there aside.
+pub const CLASSES: &[&str] = &["Bucket", "Client", "CopyOutput", "CopyResult", "Listed", "ListOutput", "Object", "Output", "Presigner", "Resource"];
+
 const HEADERS: &[&str] = &[
     "acl", "cache_control", "content_disposition", "content_encoding", "content_language", "content_type", "metadata_directive", "server_side_encryption",
     "ssekms_key_id", "storage_class", "tagging",
@@ -43,6 +46,13 @@ pub fn uses(app: &App) -> Vec<crate::span::Span> {
             e.node.for_each_child(&mut |c| walk(c, out));
         }
         super::for_each_emit_body_ref(app, &mut |body| walk(body, &mut out));
+        // A superclass is in no body.
+        let parents = app.library_classes.iter().map(|c| (&c.parent, c.parent_span)).chain(app.models.iter().map(|m| (&m.parent, m.parent_span)));
+        for (parent, span) in parents {
+            if parent.as_ref().is_some_and(|p| names_it(&p.0.as_str().split("::").map(crate::ident::Symbol::from).collect::<Vec<_>>())) {
+                out.push(span);
+            }
+        }
     }
     out
 }
@@ -63,7 +73,8 @@ fn options(class: &str, method: &str) -> Option<Vec<&'static str>> {
         ("Object", "presigned_url") => &[SIGN, HEADERS],
         ("Presigner", "presigned_url") => &[PLACE, SIGN, HEADERS],
         ("Bucket", "objects") => &[LIST],
-        (_, "new") => &[SETTINGS, &["client"]],
+        ("Client", "new") => &[SETTINGS],
+        ("Resource" | "Bucket" | "Object" | "Presigner", "new") => &[SETTINGS, &["client"]],
         _ => return None,
     };
     Some(sets.concat())

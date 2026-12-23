@@ -67,7 +67,8 @@ pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
 /// variants never emits this call.
 pub(crate) const VARIATION_MARKER: &str = "ActiveStorage::Variation.new(";
 
-/// The gems every ruby-family tree guarded-requires, written once.
+/// The gems a ruby-family tree guarded-requires, written once. All but
+/// the runtime's own two wait for the app to have them (`DEMAND_REQUIRES`).
 ///
 /// Under Rails, Bundler auto-requires these; the transpiled tree loads
 /// them so app classes that reach gem constants at LOAD time (lobsters'
@@ -118,15 +119,45 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "onelogin/ruby-saml",
 ];
 
-/// Requires in `GEM_REQUIRES` a tree loads only when `app/` names the
-/// constant: (require, constant). Loading rest-client pulls in
-/// http-cookie, whose circular require warns under `-w` in every app
-/// that has the gem installed, used or not.
-pub(crate) const DEMAND_REQUIRES: &[(&str, &str)] = &[
-    ("faye/websocket", "Faye"), ("eventmachine", "EventMachine"),
-    ("rest-client", "RestClient"), ("elastic_apm", "ElasticAPM"),
-    // Not every tree: the gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
-    ("sitemap_generator", "SitemapGenerator"),
+/// Requires in `GEM_REQUIRES` a tree loads only when the app has the gem,
+/// as Bundler does: (require, constant, gem). The app has it when its
+/// Gemfile declares it or its own code names the constant.
+///
+/// Not every one that is installed: with all of them on the machine, the
+/// blog spent more of its boot loading gems it has no use for than on
+/// everything else. `nokogiri` and `rails-html-sanitizer` are not here,
+/// since the runtime names them itself.
+pub(crate) const DEMAND_REQUIRES: &[(&str, &str, &str)] = &[
+    ("bcrypt", "BCrypt", "bcrypt"),
+    ("htmlentities", "HTMLEntities", "htmlentities"),
+    ("rotp", "ROTP", "rotp"),
+    ("markly", "Markly", "markly"),
+    ("commonmarker", "Commonmarker", "commonmarker"),
+    ("parslet", "Parslet", "parslet"),
+    ("typeid", "TypeID", "typeid"),
+    ("rqrcode", "RQRCode", "rqrcode"),
+    ("rqrcode_core", "RQRCodeCore", "rqrcode_core"),
+    ("SVG/Graph/TimeSeries", "SVG", "svg-graph"),
+    ("sentry-ruby", "Sentry", "sentry-ruby"),
+    ("net/http/persistent", "Net::HTTP::Persistent", "net-http-persistent"),
+    ("web-push", "WebPush", "web-push"),
+    ("zip", "Zip", "rubyzip"),
+    ("faraday", "Faraday", "faraday"),
+    // Not their own constants: `request :retry` names none.
+    ("faraday/multipart", "Faraday", "faraday-multipart"),
+    ("faraday/retry", "Faraday", "faraday-retry"),
+    ("retryable", "Retryable", "retryable"),
+    ("jwt", "JWT", "jwt"),
+    ("webauthn", "WebAuthn", "webauthn"),
+    ("mini_profiler", "Rack::MiniProfiler", "rack-mini-profiler"),
+    ("onelogin/ruby-saml", "OneLogin", "ruby-saml"),
+    ("faye/websocket", "Faye", "faye-websocket"),
+    ("eventmachine", "EventMachine", "eventmachine"),
+    // http-cookie, which it loads, has a circular require that warns under `-w`.
+    ("rest-client", "RestClient", "rest-client"),
+    ("elastic_apm", "ElasticAPM", "elastic-apm"),
+    // The gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
+    ("sitemap_generator", "SitemapGenerator", "sitemap_generator"),
 ];
 
 /// Whether the compiler's own tables have a Ruby-family tree declare or
@@ -1136,7 +1167,8 @@ pub const BOOT_CONFIGURED: &[(&str, &str)] = &[
 /// A class of a gem whose whole surface is the runtime under `runtime/gems/`: a method it lacks is an error, not a call
 /// the gem might answer.
 pub fn is_runtime_class(name: &str) -> bool {
-    matches!(name, "Paperclip::Attachment" | "Paperclip::IoAdapters" | "Paperclip::Source") || name.strip_prefix("Aws::S3::").is_some_and(|class| !class.contains("::"))
+    matches!(name, "Paperclip::Attachment" | "Paperclip::IoAdapters" | "Paperclip::Source")
+        || name.strip_prefix("Aws::S3::").is_some_and(|class| crate::lower::aws_s3::CLASSES.contains(&class))
 }
 
 pub fn fate_of(name: &str) -> GemFate {

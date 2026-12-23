@@ -18,7 +18,18 @@ fn what_the_client_lacks_is_reported() {
     has("client.create_multipart_upload(bucket: \"b\", key: \"k\")", "create_multipart_upload lacks a shared runtime");
     has("client.put_object(bucket: \"b\", key: \"k\", body: \"\", sse_customer_key: \"s\")", "`put_object` with `sse_customer_key:` is not modeled");
     has("Aws::S3::Client.new(region: \"x\", profile: \"p\")", "`new` with `profile:` is not modeled");
+    has("Aws::S3::Client.new(region: \"x\", client: client)", "`new` with `client:` is not modeled");
     assert_eq!(refused("client.put_object(bucket: \"b\", key: \"k\", body: \"\", acl: \"private\")"), Vec::<String>::new());
+}
+
+/// A superclass alone brings the client along.
+#[test]
+fn a_subclass_of_the_client_runs() {
+    let keeper = "class FileKeeper < Aws::S3::Client\n  def place\n    url_of(\"b\", \"k\")\n  end\nend\n";
+    app()
+        .write("app/models/file_keeper.rb", keeper)
+        .run_ruby("raise \"no client\" unless FileKeeper.new(region: \"us-east-1\").place == \"https://b.s3.amazonaws.com/k\"\n")
+        .assert_passes();
 }
 
 #[test]

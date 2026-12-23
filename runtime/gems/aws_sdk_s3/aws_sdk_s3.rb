@@ -173,6 +173,12 @@ module Aws
       LIST = [:bucket, :prefix, :delimiter, :max_keys, :start_after, :continuation_token]
       SIGN = [:expires_in, :response_cache_control, :response_content_disposition, :response_content_encoding, :response_content_language, :response_content_type, :response_expires] + HEADERS.keys
 
+      # A wrapper's options are its client's, or that client.
+      def self.of(options)
+        check("new", options, SETTINGS + [:client])
+        options[:client] || Client.new(options)
+      end
+
       def self.check(operation, options, known)
         options.each_key do |option|
           raise NotImplementedError, "aws-sdk-s3's `#{operation}` with `#{option}:` is not modeled" unless known.include?(option)
@@ -251,7 +257,23 @@ module Aws
         from += name.length + 2
         to = xml.index("</#{name}>", from)
         return "" if to.nil?
-        xml[from, to - from].to_s.gsub("&lt;", "<").gsub("&gt;", ">").gsub("&quot;", "\"").gsub("&#39;", "'").gsub("&apos;", "'").gsub("&amp;", "&")
+        unescape(xml[from, to - from].to_s)
+      end
+
+      NAMED = { "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", "amp" => "&" }
+
+      # In one pass: what a reference stands for is not read again.
+      def self.unescape(text)
+        text.gsub(/&(#x?\h+|[a-z]+);/) do |reference|
+          name = reference[1, reference.length - 2].to_s
+          if name.start_with?("#x")
+            [name.delete_prefix("#x").to_i(16)].pack("U")
+          elsif name.start_with?("#")
+            [name.delete_prefix("#").to_i].pack("U")
+          else
+            NAMED.fetch(name, reference)
+          end
+        end
       end
 
       def url_of(bucket, key)
@@ -292,12 +314,16 @@ module Aws
         if @endpoint == ""
           host = @region == "us-east-1" ? "s3.amazonaws.com" : "s3.#{@region}.amazonaws.com"
           scheme = "https"
+          base = ""
         else
           uri = URI.parse(@endpoint)
           scheme = uri.scheme.to_s
           host = uri.port == uri.default_port ? uri.host.to_s : "#{uri.host}:#{uri.port}"
+          base = uri.path.to_s.chomp("/")
         end
-        return [scheme, host, "/#{name}#{rest}"] if @path_style || name.include?(".")
+        # Nor before an address, or an endpoint with a path of its own.
+        in_path = @path_style || name.include?(".") || base != "" || host.match?(/\A(\d+\.\d+\.\d+\.\d+|\[.*\])(:\d+)?\z/)
+        return [scheme, host, "#{base}/#{name}#{rest}"] if in_path
         [scheme, "#{name}.#{host}", rest]
       end
 
@@ -322,6 +348,8 @@ module Aws
         while true
           response = _send(http_method, options, query, headers, body)
           status = response.code.to_i
+          # A copy that fails once under way has answered 200 by then.
+          status = 500 if status == 200 && headers.key?("x-amz-copy-source") && response.body.to_s.include?("<Error>")
           break if status < 500 || attempt >= ATTEMPTS
           sleep(rand * (2**(attempt - 1)))
           attempt += 1
@@ -365,7 +393,7 @@ module Aws
       attr_reader :client
 
       def initialize(options = {})
-        @client = options[:client] || Client.new(options)
+        @client = Client.of(options)
       end
 
       def bucket(name)
@@ -378,7 +406,7 @@ module Aws
 
       def initialize(name, options = {})
         @name = name
-        @client = options[:client] || Client.new(options)
+        @client = Client.of(options)
       end
 
       def object(key)
@@ -390,10 +418,10 @@ module Aws
         found = []
         token = nil
         while true
-          asked = { bucket: @name }.merge(options)
+          asked = options.merge({ bucket: @name })
           asked[:continuation_token] = token unless token.nil?
           page = @client.list_objects_v2(asked)
-          page.contents.each { |one| found << Object.new(@name, one.key, client: @client, size: one.size) }
+          page.contents.each { |one| found << object(one.key)._listed(one.size) }
           token = page.next_continuation_token
           break if token.nil?
         end
@@ -411,8 +439,7 @@ module Aws
       def initialize(bucket_name, key, options = {})
         @bucket_name = bucket_name
         @key = key
-        @size = options[:size]
-        @client = options[:client] || Client.new(options)
+        @client = Client.of(options)
       end
 
       def put(options = {})
@@ -446,11 +473,18 @@ module Aws
       end
 
       def copy_from(source, options = {})
-        from = source.is_a?(Object) ? { bucket: source.bucket_name, key: source.key } : _named(source)
-        @client.copy_object(_here(options).merge({ copy_source: _source(from[:bucket], from[:key]) }))
+        # A String is the header as it goes out, escaped already.
+        return @client.copy_object(_here(options).merge({ copy_source: source })) if source.is_a?(String)
+        from = source.is_a?(Object) ? { bucket: source.bucket_name, key: source.key } : source
+        rest = from.reject { |name, _value| name == :bucket || name == :key }
+        @client.copy_object(_here(rest.merge(options)).merge({ copy_source: _source(from[:bucket], from[:key]) }))
       end
 
       def move_to(target, options = {})
+        to = target.is_a?(Object) ? { bucket: target.bucket_name, key: target.key } : _named(target)
+        if to[:bucket] == @bucket_name && to[:key] == @key
+          raise ArgumentError, "cannot move #{@bucket_name}/#{@key} onto itself; the target must be a different bucket or key"
+        end
         copy_to(target, options)
         delete
       end
@@ -487,6 +521,11 @@ module Aws
         _head.metadata
       end
 
+      def _listed(size)
+        @size = size
+        self
+      end
+
       # Asked once, as the gem loads an object.
       def _head
         @head ||= @client.head_object(_here({}))
@@ -512,7 +551,7 @@ module Aws
       METHODS = { get_object: "GET", put_object: "PUT", head_object: "HEAD", delete_object: "DELETE" }
 
       def initialize(options = {})
-        @client = options[:client] || Client.new(options)
+        @client = Client.of(options)
       end
 
       def presigned_url(operation, options = {})
