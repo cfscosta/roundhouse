@@ -1600,10 +1600,11 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1276 with `increment` / `decrement` and their bang forms (+17, in active_record/connection.rb): a column
     // named at run time holds an Integer, a Float or a decimal, and the amount added is any of them, so the sum, the
     // difference handed to `update_counters` and what that writes stay untyped. The ceiling is the measure.
-    // MEASURED 1342 with `lower::core_ext_calls`' helpers (+66, in active_support_ext.rb): `in_groups_of`, `split`,
+    // 1277 with `update_all` refusing an empty argument: it takes a Hash, an Array or SQL, and asks each `empty?`.
+    // 1343 with `lower::core_ext_calls`' helpers (+66, in active_support_ext.rb): `in_groups_of`, `split`,
     // `extract!` and the others hold elements of any class, as `index_by` and `excluding` beside them do. No strict
-    // target loads the file. The ceiling is the measure.
-    const CEILING: usize = 1342;
+    // target loads the file.
+    const CEILING: usize = 1343;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

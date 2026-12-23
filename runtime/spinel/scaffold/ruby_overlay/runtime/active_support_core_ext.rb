@@ -43,6 +43,87 @@ class Object
   def deep_dup
     ActiveSupport.deep_dup(self)
   end
+
+  # ActiveSupport's `Object#in?` (core_ext/object/inclusion.rb).
+  unless method_defined?(:in?)
+    def in?(another_object)
+      another_object.include?(self)
+    rescue NoMethodError
+      raise ArgumentError.new("The parameter passed to #in? must respond to #include?")
+    end
+  end
+end
+
+class Array
+  unless respond_to?(:wrap)
+    def self.wrap(object)
+      if object.nil?
+        []
+      elsif object.respond_to?(:to_ary)
+        object.to_ary || [object]
+      else
+        [object]
+      end
+    end
+  end
+end
+
+class Numeric
+  unless method_defined?(:to_fs)
+    def to_fs(format = :default, options = {})
+      case format
+      when :delimited
+        delimiter = options.fetch(:delimiter, ",")
+        separator = options.fetch(:separator, ".")
+        parts = to_s.split(".", 2)
+        parts[0] = parts[0].gsub(/(\d)(?=(\d{3})+(?!\d))/, "\\1#{delimiter}")
+        parts.join(separator)
+      when :rounded
+        precision = options.fetch(:precision, 3)
+        Kernel.format("%.#{precision}f", to_f)
+      when :percentage
+        precision = options.fetch(:precision, 3)
+        "#{Kernel.format("%.#{precision}f", to_f)}%"
+      else
+        to_s
+      end
+    end
+  end
+end
+
+module ActiveSupport
+  module Inflector
+    unless respond_to?(:transliterate)
+      def self.transliterate(string, replacement = "?")
+        s = string.to_s
+        return s.dup if s.ascii_only?
+        s.gsub(String::TRANSLITERATE_RE, String::TRANSLITERATE_MAP)
+         .gsub(/[^\x00-\x7F]/, replacement.to_s)
+      end
+    end
+  end
+end
+
+if defined?(Rails)
+  module Rails
+    unless respond_to?(:logger=)
+      def self.logger=(value)
+        @logger = value
+      end
+    end
+
+    if defined?(Rails::AppPath)
+      class AppPath
+        unless method_defined?(:each_filename)
+          def each_filename(&block)
+            return enum_for(:each_filename) unless block_given?
+            to_s.split("/").reject(&:empty?).each(&block)
+            nil
+          end
+        end
+      end
+    end
+  end
 end
 
 # `compact_blank` (core_ext/enumerable.rb + core_ext/hash.rb) — the
@@ -365,27 +446,112 @@ class String
     self[0].downcase + self[1..].to_s
   end
 
-  # AS `parameterize`: downcase, squash non-alphanumerics to the
-  # separator, collapse runs, trim edges. (No transliteration pass —
-  # the corpus titles are ASCII; non-ASCII chars drop like Rails'
-  # post-transliterate "?" placeholders do under gsub.)
-  def parameterize(separator: "-")
-    # Default-separator fast path: literal regexes are compiled once and
-    # cached per call-site, where the general path below rebuilds two
-    # regexes from `Regexp.escape(separator)` on every call. `separator`
-    # is "-" for essentially every caller (Story#title_as_url et al.),
-    # so this halves both the time and the allocations of the hottest
-    # parameterize sites while staying byte-identical.
+  # AS `parameterize`: transliterate accented Latin characters, downcase (unless
+  # `preserve_case: true`), squash non-alphanumerics to the separator, collapse
+  # runs, and trim edges. Keeps the zero-transliteration ASCII fast path.
+  TRANSLITERATE_MAP = {
+    "À" => "A", "Á" => "A", "Â" => "A", "Ã" => "A", "Ä" => "A", "Å" => "A", "Æ" => "AE",
+    "Ç" => "C", "È" => "E", "É" => "E", "Ê" => "E", "Ë" => "E",
+    "Ì" => "I", "Í" => "I", "Î" => "I", "Ï" => "I", "Ð" => "D", "Ñ" => "N",
+    "Ò" => "O", "Ó" => "O", "Ô" => "O", "Õ" => "O", "Ö" => "O", "Ø" => "O",
+    "Ù" => "U", "Ú" => "U", "Û" => "U", "Ü" => "U", "Ý" => "Y", "Þ" => "Th", "ß" => "ss",
+    "à" => "a", "á" => "a", "â" => "a", "ã" => "a", "ä" => "a", "å" => "a", "æ" => "ae",
+    "ç" => "c", "è" => "e", "é" => "e", "ê" => "e", "ë" => "e",
+    "ì" => "i", "í" => "i", "î" => "i", "ï" => "i", "ð" => "d", "ñ" => "n",
+    "ò" => "o", "ó" => "o", "ô" => "o", "õ" => "o", "ö" => "o", "ø" => "o",
+    "ù" => "u", "ú" => "u", "û" => "u", "ü" => "u", "ý" => "y", "þ" => "th", "ÿ" => "y",
+    "Œ" => "OE", "œ" => "oe", "Š" => "S", "š" => "s", "Ÿ" => "Y", "Ž" => "Z", "ž" => "z",
+    "Ł" => "L", "ł" => "l", "Ń" => "N", "ń" => "n", "Ś" => "S", "ś" => "s", "Ź" => "Z", "ź" => "z", "Ż" => "Z", "ż" => "z"
+  }.freeze
+  TRANSLITERATE_RE = /[#{Regexp.escape(TRANSLITERATE_MAP.keys.join)}]/
+
+  def parameterize(separator: "-", preserve_case: false)
+    base = ascii_only? ? self : gsub(TRANSLITERATE_RE, TRANSLITERATE_MAP)
+    base = base.downcase unless preserve_case
+    pattern = preserve_case ? /[^a-zA-Z0-9\-_]+/ : /[^a-z0-9\-_]+/
     if separator == "-"
-      return downcase
-        .gsub(/[^a-z0-9\-_]+/, "-")
+      return base
+        .gsub(pattern, "-")
         .gsub(/-{2,}/, "-")
         .gsub(/\A-|-\z/, "")
     end
-    downcase
-      .gsub(/[^a-z0-9\-_]+/, separator)
-      .gsub(/#{Regexp.escape(separator)}{2,}/, separator)
-      .gsub(/\A#{Regexp.escape(separator)}|#{Regexp.escape(separator)}\z/, "")
+    sep_re = Regexp.escape(separator)
+    base
+      .gsub(pattern, separator)
+      .gsub(/#{sep_re}{2,}/, separator)
+      .gsub(/\A#{sep_re}|#{sep_re}\z/, "")
+  end
+
+  # ActiveSupport's `String#first`, `last`, `from`, `to` (core_ext/string/access.rb).
+  unless method_defined?(:first)
+    def first(limit = 1)
+      if limit == 0
+        ""
+      elsif limit >= size
+        dup
+      elsif limit < 0
+        raise ArgumentError, "negative limit"
+      else
+        slice(0, limit)
+      end
+    end
+  end
+
+  unless method_defined?(:last)
+    def last(limit = 1)
+      if limit == 0
+        ""
+      elsif limit >= size
+        dup
+      elsif limit < 0
+        raise ArgumentError, "negative limit"
+      else
+        slice(-limit, limit)
+      end
+    end
+  end
+
+  unless method_defined?(:from)
+    def from(position)
+      self[position..-1]
+    end
+  end
+
+  unless method_defined?(:to)
+    def to(position)
+      self[0..position]
+    end
+  end
+end
+
+# ActiveSupport's `Enumerable#index_by` and `Enumerable#index_with`
+# (core_ext/enumerable.rb).
+module Enumerable
+  unless method_defined?(:index_by)
+    def index_by
+      return to_enum(:index_by) { size if respond_to?(:size) } unless block_given?
+      result = {}
+      each { |elem| result[yield(elem)] = elem }
+      result
+    end
+  end
+
+  unless method_defined?(:index_with)
+    INDEX_WITH_DEFAULT = Object.new.freeze
+
+    def index_with(default = INDEX_WITH_DEFAULT)
+      if block_given?
+        result = {}
+        each { |elem| result[elem] = yield(elem) }
+        result
+      elsif !INDEX_WITH_DEFAULT.equal?(default)
+        result = {}
+        each { |elem| result[elem] = default }
+        result
+      else
+        to_enum(:index_with) { size if respond_to?(:size) }
+      end
+    end
   end
 end
 
@@ -945,6 +1111,16 @@ unless ERB::Util.respond_to?(:json_escape)
   end
 end
 
+# I18n.transliterate backed by ActiveSupport::Inflector.transliterate
+# (accepting the I18n gem's keyword arguments such as `replacement:` and `locale:`).
+module I18n
+  unless respond_to?(:transliterate)
+    def self.transliterate(string, locale: nil, replacement: nil, **_options)
+      ActiveSupport::Inflector.transliterate(string.to_s, replacement.nil? ? "?" : replacement.to_s)
+    end
+  end
+end
+
 # Rails / i18n `I18n.exists?(key, locale = nil, **options)` (called by gems
 # like `json_schemer` and app code to check whether a translation key exists).
 module I18n
@@ -1158,7 +1334,8 @@ module ActionController
       end
 
       def merge(other)
-        other_h = other.is_a?(Parameters) ? other.to_unsafe_h : other.to_h
+        # Not `to_unsafe_h` for Parameters: the result keeps this side's permission, so an unpermitted operand has to raise here.
+        other_h = other.to_h
         sub = self.class.new(@parameters.merge(other_h.transform_keys(&:to_s)))
         sub.permit! if @permitted
         sub

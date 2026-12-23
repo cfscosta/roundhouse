@@ -364,6 +364,8 @@ module ActiveRecord
     def _merge_target: (Array[Base] rows, Array[Base]? held) -> Array[Base]
     def _take_unchanged_attributes: (Base row) -> Base
     def _columns_to_write: () -> Array[String]
+    def _writes_named_columns?: () -> bool
+    def _forget_forced_change: (String key) -> void
     def attribute_was: (String name) -> untyped
     def attribute_change: (Symbol | String name) -> untyped
     def attribute_before_last_save: (Symbol | String name) -> untyped

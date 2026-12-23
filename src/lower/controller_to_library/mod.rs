@@ -4702,12 +4702,15 @@ fn lower_action_body(
     let html_exists = view_ivars.contains_key(&(module_key.clone(), action_name.to_string()));
     let base = if !is_public {
         unwrapped
-    } else if defer_implicit_render || responds_via_helper {
+    } else if defer_implicit_render {
         // Always guarded — see `synthesize_deferred_implicit_render`.
-        // Two reasons to want that: the tail is about to move to the
-        // dispatcher because something else (a subclass past `super`) may
-        // respond, or a private helper in this body already has.
+        // The tail is about to move to the dispatcher because something else
+        // (a subclass past `super`) may respond.
         synthesize_deferred_implicit_render(
+            &unwrapped, action_name, variants, any_template_exists, html_exists, format_breadth.negotiates,
+        )
+    } else if responds_via_helper {
+        crate::lower::controller::body::synthesize_guarded_implicit_render(
             &unwrapped, action_name, variants, any_template_exists, html_exists, format_breadth.negotiates,
         )
     } else {

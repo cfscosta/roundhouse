@@ -347,7 +347,7 @@ fn lowered_model_lcs_with_param_binds(
     }
     apply_model_lowering(&mut lcs, app);
     if cruby {
-        record_reads::apply(&mut lcs);
+        record_reads::apply(&mut lcs, &app.library_classes);
     }
     (lcs, params_specs)
 }

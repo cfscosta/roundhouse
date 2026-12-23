@@ -1299,8 +1299,16 @@ mod has_many_push_answer;
 mod has_many_push_answer_app;
 #[path = "spinel_toolchain/has_many_new_attrs.rs"]
 mod has_many_new_attrs;
+#[path = "support/paperclip_app.rs"]
+mod paperclip_app;
+#[path = "spinel_toolchain/paperclip.rs"]
+mod paperclip;
 #[path = "spinel_toolchain/count_column.rs"]
 mod count_column;
+#[path = "support/optimistic_locking_app.rs"]
+mod optimistic_locking_app;
+#[path = "spinel_toolchain/optimistic_locking.rs"]
+mod optimistic_locking;
 #[path = "spinel_toolchain/attribute_api_attribute_names.rs"]
 mod attribute_api_attribute_names;
 #[path = "support/delegate_block_app.rs"]

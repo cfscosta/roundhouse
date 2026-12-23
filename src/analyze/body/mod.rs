@@ -660,9 +660,10 @@ pub struct BodyTyper<'a> {
     session_key_types: Option<&'a HashMap<String, Ty>>,
     /// [`crate::app::App::ractor_lowered`]: no `Ractor` call is read as written.
     ractor_lowered: bool,
-    /// True when any app model or library class defines an instance `as_json`
-    /// method, so dynamic `x.as_json` on an untyped receiver is not flagged as
-    /// an unsupported ActiveSupport `Object#as_json` extension.
+    /// True when any source class/module/model defines an explicit `def as_json`
+    /// instance method (distinct from ActiveRecord's synthesized `as_json`), so
+    /// dynamic `x.as_json` on an untyped receiver is not flagged as an
+    /// unsupported ActiveSupport `Object#as_json` extension.
     app_defines_as_json: bool,
     /// Methods whose value is an ActiveSupport inquirer (see
     /// [`crate::analyze::inquiry`]); empty for the bare constructor,
@@ -2187,6 +2188,45 @@ impl<'a> BodyTyper<'a> {
     /// A bare constant Rubydex leaves unanswered where the class mixes in more than one module (`LIMIT` from
     /// `include RateConcept` beside `include PriceConcept`; one alone resolves): Ruby's ancestor lookup, the class,
     /// its modules (the last included first), then its superclass and on, among the app's declarations. Removable once Shopify/rubydex#1106 is fixed.
+    /// Resolve a scoped value constant (`Owner::CONST`) that Rubydex did not
+    /// index (such as `const_set(:COLUMNS, ...)` inside a `Data.define` block)
+    /// against `typed_constants` using lexical nesting prefixes of `ctx`.
+    fn scoped_value_constant(&self, path: &mut Vec<Symbol>, ctx: &Ctx) -> Option<Ty> {
+        let values = self.typed_constants?;
+        let (leaf, owner) = path.split_last()?;
+        if owner.is_empty() {
+            return None;
+        }
+        let rooted = owner.first().is_some_and(|s| s.as_str().is_empty());
+        let owner_suffix = written_class_id(owner);
+        let mut candidates: Vec<ClassId> = Vec::new();
+        if !rooted
+            && let Some(Ty::Class { id, .. }) = ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref())
+        {
+            let mut prefix = id.0.as_str();
+            loop {
+                candidates.push(ClassId(Symbol::from(format!("{prefix}::{}", owner_suffix.0.as_str()))));
+                match prefix.rsplit_once("::") {
+                    Some((parent, _)) => prefix = parent,
+                    None => break,
+                }
+            }
+        }
+        candidates.push(owner_suffix);
+        let classes = self.classes();
+        for owner_id in candidates {
+            if !classes.contains_key(&owner_id) {
+                continue;
+            }
+            let full = format!("{}::{}", owner_id.0.as_str(), leaf.as_str());
+            if let Some(ty) = values.get(&declaration_id_from_lookup_name(&full)) {
+                qualify_resolved_path(path, &ClassId(Symbol::from(full)));
+                return Some(ty.clone());
+            }
+        }
+        None
+    }
+
     fn mixed_in_constant(&self, path: &mut Vec<Symbol>, ctx: &Ctx, decisions: u64) -> Option<Ty> {
         // Not from `class << self`: Ruby looks a bare name up through the singleton class there, a NameError the
         // caller keeps.
@@ -2526,8 +2566,13 @@ impl<'a> BodyTyper<'a> {
                         }
                     }
                     // An unresolved source reference may still name an
-                    // exact modeled external class (for example Time).
-                    Some(None) => self.mixed_in_constant(path, ctx, expr.decisions).unwrap_or_else(|| exact_modeled_class(path)),
+                    // exact modeled external class (for example Time), or a
+                    // constant defined via `const_set` on a class (e.g. inside
+                    // a `Data.define` block) that Rubydex did not index.
+                    Some(None) => self
+                        .mixed_in_constant(path, ctx, expr.decisions)
+                        .or_else(|| self.scoped_value_constant(path, ctx))
+                        .unwrap_or_else(|| exact_modeled_class(path)),
                     // A borrowed span is not evidence of a written constant
                     // only when the producer marked its generated origin.
                     None if indexed_source
@@ -3214,7 +3259,7 @@ impl<'a> BodyTyper<'a> {
                     return ty.clone();
                 }
                 if matches!(&crate::expr::ExprCold::diagnostic(&expr.cold), Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. })
-                    if matches!(construct.as_str(), "Module protocol" | "ActiveModel::Errors" | "ActiveModel::Error" | "Rails" | "ActiveRecord::Base" | "String extension" | "Hash extension" | "not_nil!" | "Object extension" | "Module callback argument" | RUNTIME_MIXIN))
+                    if matches!(construct.as_str(), "Module protocol" | "ActiveModel::Errors" | "ActiveModel::Error" | "Paperclip::Attachment" | "Rails" | "ActiveRecord::Base" | "String extension" | "Hash extension" | "not_nil!" | "Object extension" | "Module callback argument" | RUNTIME_MIXIN))
                     || matches!(&crate::expr::ExprCold::diagnostic(&expr.cold), Some(crate::diagnostic::DiagnosticKind::SendDispatchFailed { .. }))
                 { crate::expr::ExprCold::set_diagnostic(&mut expr.cold, None); }
                 if self.inquirers.is_some()
@@ -4610,7 +4655,7 @@ impl<'a> BodyTyper<'a> {
                 if matches!(dispatched, Ty::Var { .. } | Ty::Untyped) && self.inquirers.is_some()
                     && !self.owns_operator(recv_ty.as_ref(), method, class_object_receiver) {
                     let gap = match super::singleton_of(recv_ty.as_ref()).or(recv_ty.as_ref()) {
-                        Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "ActiveModel::Errors" | "ActiveModel::Error") => Some(id.0.as_str()),
+                        Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "ActiveModel::Errors" | "ActiveModel::Error" | "Paperclip::Attachment") => Some(id.0.as_str()),
                         Some(Ty::Class { id, .. })
                             if matches!(id.0.as_str(), "Rails" | "ActiveRecord::Base")
                                 && !ctx.claimed_macro_template =>
@@ -4646,6 +4691,12 @@ impl<'a> BodyTyper<'a> {
                             && crate::lower::presence_in::grounded_list(&args[0]) => None,
                         _ if method.as_str() == "to_query" && args.is_empty() && block.is_none()
                             && matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped | Ty::Hash { .. })) => None,
+                        // Do not stamp ActiveSupport's `Object#as_json` gap on an
+                        // untyped receiver when the app itself defines an explicit
+                        // `def as_json` (e.g. `Data.define(...) { def as_json(*); ...; end }`
+                        // mapped via `items.map(&:as_json)`). Known classes lacking
+                        // `as_json` and apps without any custom `def as_json` still
+                        // report `Object extension`.
                         _ if method.as_str() == "as_json"
                             && self.app_defines_as_json
                             && matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped)) => None,

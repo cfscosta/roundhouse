@@ -18,8 +18,8 @@ module Turbo
       end
 
       def _cruby_render_broadcast_body(html:, content:, partial: nil, template: nil, locals: nil, formats: nil, default_format: nil)
-        return html.to_s unless html.nil?
         return content.to_s unless content.nil?
+        return html.to_s unless html.nil?
         view_path = !partial.nil? ? partial : template
         return "" if view_path.nil?
 
@@ -91,8 +91,24 @@ module Turbo
           end
         end
 
-        result = kw_args.empty? ? m.call(*pos_args) : m.call(*pos_args, **kw_args)
-        result.to_s
+        prev_rendering = Thread.current[:view_broadcast_rendering]
+        prev_controller = defined?(ActionController::Current) ? ActionController::Current.controller : nil
+        prev_req_controller = Thread.current[:view_broadcast_request_controller]
+        begin
+          if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:begin_broadcast_render)
+            ActionView::ViewHelpers.begin_broadcast_render
+          else
+            Thread.current[:view_broadcast_rendering] = true
+          end
+          result = kw_args.empty? ? m.call(*pos_args) : m.call(*pos_args, **kw_args)
+          result.to_s
+        ensure
+          Thread.current[:view_broadcast_rendering] = prev_rendering
+          Thread.current[:view_broadcast_request_controller] = prev_req_controller
+          if defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller=)
+            ActionController::Current.controller = prev_controller
+          end
+        end
       end
 
       def _cruby_record_action(action, streamables, target:, targets:, html:, content:, attributes:, partial: nil, template: nil, locals: nil, formats: nil)
@@ -106,11 +122,15 @@ module Turbo
           locals: locals,
           formats: formats
         )
+        attr_str = _rh_turbo_attributes_html(attributes)
         if target.nil? && !targets.nil?
-          extra = %( targets="#{ActionView::ViewHelpers.html_escape(targets.to_s)}")
-          Broadcasts.record(action: action, stream: stream, target: "", html: body, attributes: "#{attributes}#{extra}")
+          raw_targets = _rh_turbo_target(targets, selector: true)
+          extra = %( targets="#{ActionView::ViewHelpers.html_escape(raw_targets)}")
+          Broadcasts.record(action: action, stream: stream, target: "", html: body, attributes: "#{attr_str}#{extra}")
         else
-          Broadcasts.record(action: action, stream: stream, target: target.to_s, html: body, attributes: attributes)
+          raw_target = _rh_turbo_target(target, selector: false)
+          escaped_target = ActionView::ViewHelpers.html_escape(raw_target)
+          Broadcasts.record(action: action, stream: stream, target: escaped_target, html: body, attributes: attr_str)
         end
       end
 
@@ -157,11 +177,15 @@ module Turbo
         end
         stream = _cruby_stream_name(streamables)
         return nil if stream.nil?
+        attr_str = _rh_turbo_attributes_html(attributes)
         if target.nil? && !targets.nil?
-          extra = %( targets="#{ActionView::ViewHelpers.html_escape(targets.to_s)}")
-          Broadcasts.record(action: :remove, stream: stream, target: "", html: "", attributes: "#{attributes}#{extra}")
+          raw_targets = _rh_turbo_target(targets, selector: true)
+          extra = %( targets="#{ActionView::ViewHelpers.html_escape(raw_targets)}")
+          Broadcasts.record(action: :remove, stream: stream, target: "", html: "", attributes: "#{attr_str}#{extra}")
         else
-          Broadcasts.record(action: :remove, stream: stream, target: target.to_s, html: "", attributes: attributes)
+          raw_target = _rh_turbo_target(target, selector: false)
+          escaped_target = ActionView::ViewHelpers.html_escape(raw_target)
+          Broadcasts.record(action: :remove, stream: stream, target: escaped_target, html: "", attributes: attr_str)
         end
       end
 
@@ -178,7 +202,15 @@ module Turbo
       end
 
       def broadcast_action_later_to(*streamables, action:, **rendering)
-        broadcast_action_to(*streamables, action: action, **rendering)
+        if defined?(ActiveJob) && ActiveJob.enqueue_only
+          ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
+          ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> {
+            broadcast_action_to(*streamables, action: action, **rendering)
+          })
+          nil
+        else
+          broadcast_action_to(*streamables, action: action, **rendering)
+        end
       end
 
       def broadcast_render_to(*streamables, html: nil, content: nil, partial: nil, template: nil, locals: nil, formats: nil, **_rendering)
@@ -199,7 +231,15 @@ module Turbo
       end
 
       def broadcast_render_later_to(*streamables, **rendering)
-        broadcast_render_to(*streamables, **rendering)
+        if defined?(ActiveJob) && ActiveJob.enqueue_only
+          ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
+          ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> {
+            broadcast_render_to(*streamables, **rendering)
+          })
+          nil
+        else
+          broadcast_render_to(*streamables, **rendering)
+        end
       end
     end
   end
