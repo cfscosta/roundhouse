@@ -178,7 +178,7 @@ module ActiveRecord
     def initialize(model, scoped = true)
       @model = model
       @table = model._table_sql
-      start_lists
+      _start_lists
       # Rails' `reordering_value`: set by `reorder`, so a merge of this
       # relation replaces the receiver's ordering instead of extending it.
       @reordering = false
@@ -225,7 +225,7 @@ module ActiveRecord
     # The empty lists a new relation starts from, each its own. The CRuby
     # and JRuby trees start every relation from one empty list instead
     # (active_record_relation_ext.rb).
-    def start_lists
+    def _start_lists
       @wheres = []
       @where_cols = []
       # Parallel to `@wheres`: true when that clause forced NullRelation

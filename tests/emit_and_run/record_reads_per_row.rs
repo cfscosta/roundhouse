@@ -338,6 +338,34 @@ check("a change there too", [row.changed?, row.save, Message.find(row.id).title]
     run_in(app, &format!("{KEPT}{before_itself}"));
 }
 
+/// A snapshot the app's base class answers is every model's, though each has an `attributes` of its own.
+#[test]
+fn a_parent_that_answers_the_snapshot_leaves_each_row_its_copy() {
+    let app = app().edit(
+        "app/models/application_record.rb",
+        "  primary_abstract_class\n",
+        "  primary_abstract_class\n\n  def _attributes_snapshot = super.merge(\"seen\" => \"by the app\")\n",
+    );
+    run_in(app, r##"
+row = Message.order(:id).first
+check("the baseline", row.instance_variable_get(:@__last_saved_attributes)["seen"], "by the app")
+"##);
+}
+
+/// A relation builds its lists before any scope is asked for, whatever the app names one.
+#[test]
+fn a_scope_named_as_the_list_setup_was_leaves_a_relation_whole() {
+    let app = app().edit(
+        "app/models/message.rb",
+        "  belongs_to :room\n",
+        "  belongs_to :room\n\n  scope :start_lists, -> { where(title: \"two\") }\n",
+    );
+    run_in(app, r##"
+check("every row", Message.order(:id).map(&:title), %w[one two three])
+check("the scope", Message.where(room_id: ROOM.id).start_lists.map(&:title), %w[two])
+"##);
+}
+
 /// `allow_browser` and a page's platform checks ask for the browser's name many times a request.
 #[test]
 fn a_gecko_browsers_name_is_looked_for_once() {
