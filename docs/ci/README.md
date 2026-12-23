@@ -183,9 +183,9 @@ this at the organization Actions policy). Workflow edits cannot remove that
 prompt.
 
 Pushes to canonical `main` run the Ruby floor plus any **path-owned**
-lanes (including Spinel when the diff owns it) and cancel a superseded SHA
-on the same ref. They do **not** force the full Spinel suite, Crystal, Go,
-Swift, Kotlin, C#, Elixir, Python, Rust, TypeScript, WASM, or the
+lanes (including Spinel when the diff owns it). A run that has started
+finishes; see below for a push that arrives meanwhile. They do **not** force
+the full Spinel suite, Crystal, Go, Swift, Kotlin, C#, Elixir, Python, Rust, TypeScript, WASM, or the
 extra-language smoke matrix. Broad Spinel and extra-target red are
 follow-up work on the three-hour scheduled Full validation cycle, not a
 merge gate for later unrelated Ruby PRs. That schedule remains the
@@ -309,14 +309,18 @@ without the store, which holds the candidate's binaries.
   `ci:full` and names the commit in the plan's reasons. Only a whole line
   counts, so prose that names the marker does not trigger it. Pull requests
   ignore the marker and keep the maintainer-applied label. A later push
-  still cancels the run, and plans from its own commits only.
+  replaces the run if it is still waiting to start, and plans from its own
+  commits only.
 - **Manual full validation:** Actions → **Full validation** → **Run workflow**.
   Leave `publish` unchecked. This executes freshly on the chosen ref; a
   branch-head dispatch is not a substitute for a PR merge-tree check.
 
-Superseded PR runs cancel. Push-to-main runs also cancel a superseded SHA;
-the scheduled full-ci lock does not. Neither dependency-cache hits nor
-restored fixture source are test results; check the job summary for any
+Superseded PR runs cancel. A push-to-main run finishes once it has started;
+a push that arrives meanwhile waits, and a later one replaces it. The replaced
+push gets no run of its own, and the later run plans from its own commits only,
+so the path-owned lanes of the replaced one rest on its PR's checks and on
+Full validation. The scheduled full-ci lock does not cancel either.
+Neither dependency-cache hits nor restored fixture source are test results; check the job summary for any
 explicitly reused execution evidence. The compact and summary gates run only
 when `plan` succeeded and the workflow has not been cancelled. Their explicit
 `!cancelled()` status check overrides GitHub's implicit `success()`, so skipped
