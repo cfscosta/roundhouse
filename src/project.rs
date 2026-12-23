@@ -19990,6 +19990,7 @@ mod tests {
         app.routes.entries.push(crate::dialect::RouteSpec::Root {
             target: "articles#index".to_string(),
             as_name: None,
+            constraints: Default::default(),
         });
 
         let mut files = vec![
@@ -20071,6 +20072,7 @@ mod tests {
         app.routes.entries.push(crate::dialect::RouteSpec::Root {
             target: "widgets#index".to_string(),
             as_name: None,
+            constraints: Default::default(),
         });
         let mut files = scaffold();
         apply_route_table_root(&mut files, &app);

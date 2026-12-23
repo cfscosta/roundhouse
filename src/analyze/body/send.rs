@@ -5250,8 +5250,9 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         // `String extension` gap.
         "pluralize" | "singularize" | "camelize" | "camelcase"
         | "underscore" | "dasherize" | "titleize" | "titlecase"
+        | "upcase_first" | "downcase_first"
         | "humanize" | "demodulize" | "deconstantize" | "classify"
-        | "foreign_key" | "upcase_first" | "downcase_first"
+        | "foreign_key"
         | "parameterize" | "truncate" | "truncate_words" | "truncate_bytes"
         | "squish" | "remove" | "indent" | "strip_heredoc"
         | "html_safe" | "to_query" | "to_param" | "to" => Ty::Str,

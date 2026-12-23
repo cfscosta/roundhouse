@@ -308,14 +308,14 @@ module ActiveSupport
     # Uppercase only the first character; preserve the remainder unchanged.
     def self.upcase_first(text)
       s = text.to_s
-      return s if s.empty?
+      return s.dup if s.empty?
       s[0].to_s.upcase + s[1, s.length - 1].to_s
     end
 
     # Lowercase only the first character; preserve the remainder unchanged.
     def self.downcase_first(text)
       s = text.to_s
-      return s if s.empty?
+      return s.dup if s.empty?
       s[0].to_s.downcase + s[1, s.length - 1].to_s
     end
 
