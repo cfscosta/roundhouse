@@ -132,10 +132,13 @@ module Main
       override = request[:params]["_method"].to_s.upcase
       if override == "PUT" || override == "PATCH" || override == "DELETE"
         request[:method] = override
-        # Not the parsed request alone: the controller's request reads the verb from the env, as after Rack::MethodOverride.
-        env["rack.methodoverride.original_method"] = "POST"
-        env["REQUEST_METHOD"] = override
       end
+    end
+    # Not the parsed request alone, whose verb parse_request may have overridden already: the controller's request reads
+    # the env's, as after Rack::MethodOverride.
+    if env["REQUEST_METHOD"] == "POST" && request[:method] != "POST"
+      env["rack.methodoverride.original_method"] = "POST"
+      env["REQUEST_METHOD"] = request[:method]
     end
     # Infer the response format while retaining the full request path.
     # Router.match owns suffix matching and the literal-path fallback;

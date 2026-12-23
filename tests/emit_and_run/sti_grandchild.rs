@@ -24,7 +24,7 @@ fn app() -> super::emit_and_run::Overlay {
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
         .write(
             "app/models/item.rb",
-            "class Item < ApplicationRecord\n  def self.named(value) = where(name: value).map(&:id)\nend\n",
+            "class Item < ApplicationRecord\n  def self.named(value) = where(name: value).map(&:id)\n\n  def self.counts = [Special.count, Premium.count]\nend\n",
         )
         .write("app/models/special.rb", "class Special < Item\nend\n")
         .write("app/models/premium.rb", "class Premium < Special\nend\n")
@@ -41,7 +41,7 @@ fn a_subclass_of_a_subclass_stamps_its_own_name() {
         r##"saved = Premium.create!(name: "p")
 got = [
   Premium.new.type, Special.new.type, Premium.new(type: "Special").type, Premium.new("type" => "Special").type,
-  saved.type, Item.find(saved.id).class.name, Special.create!(name: "s").type, Special.count, Premium.count
+  saved.type, Item.find(saved.id).class.name, Special.create!(name: "s").type, *Item.counts
 ]
 want = ["Premium", "Special", "Special", "Special", "Premium", "Premium", "Special", 2, 1]
 raise "got #{got.inspect}" unless got == want
