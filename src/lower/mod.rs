@@ -98,6 +98,7 @@ pub mod webmock;
 pub mod global_id_locate;
 pub mod record_snapshot;
 pub mod activerecord_import;
+pub mod aws_s3;
 pub mod record_clone;
 pub mod array_ordinal;
 pub mod each_with_index;
