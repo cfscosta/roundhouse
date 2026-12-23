@@ -153,27 +153,29 @@ fn without_method_bodies(text: &str) -> String {
         if code.starts_with('#') {
             continue;
         }
-        out.push_str(line);
-        out.push('\n');
-        let Some(signature) = code.strip_prefix("def ") else { continue };
-        if is_whole_def(signature) {
-            continue;
-        }
         let end = format!("{}end", &line[..line.len() - code.len()]);
         let mut rest = lines.clone();
-        if let Some(found) = rest.find(|l| l.strip_prefix(&end).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))) {
-            out.push_str(found);
-            out.push('\n');
+        if let Some(signature) = code.strip_prefix("def ")
+            && !is_whole_def(signature)
+            && let Some(end) = rest.find(|l| l.strip_prefix(&end).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')))
+        {
+            // Not with its parameters, which may go on over lines that are dropped here.
+            let name = &signature[..signature.find(['(', ' ', ';']).unwrap_or(signature.len())];
+            writeln!(out, "def {name}\n{end}").expect("format a method");
             lines = rest;
+            continue;
         }
+        out.push_str(line);
+        out.push('\n');
     }
     out
 }
 
-/// Whether the line of `def <signature>` holds all of it: `def a; 1; end`, `def a = 1`.
+/// Whether the line of `def <signature>` holds all of it: `def a; 1; end # b`, `def a = 1`.
 fn is_whole_def(signature: &str) -> bool {
     let code = signature.trim_end();
-    if code.ends_with(" end") || code.ends_with(";end") {
+    let ended = |code: &str| code.ends_with(" end") || code.ends_with(";end");
+    if ended(code) || code.match_indices(" #").any(|(at, _)| ended(code[..at].trim_end())) {
         return true;
     }
     let head = code.find(['(', ' ']).unwrap_or(code.len());

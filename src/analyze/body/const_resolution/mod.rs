@@ -2041,6 +2041,10 @@ mod tests {
 
     #[test]
     fn method_bodies_declare_no_constant() {
+        for (path, text) in crate::runtime_files::ruby_sources() {
+            let errors: Vec<_> = ruby_prism::parse(text.as_bytes()).errors().map(|e| String::from_utf8_lossy(e.message()).into_owned()).collect();
+            assert!(errors.is_empty(), "{path}: {errors:?}");
+        }
         let whole = runtime_declarations(crate::runtime_files::whole_ruby_sources());
         let kept = runtime_declarations(crate::runtime_files::ruby_sources());
         let differ: Vec<_> = whole.iter().filter(|d| !kept.contains(d)).chain(kept.iter().filter(|d| !whole.contains(d))).take(20).collect();
