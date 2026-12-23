@@ -171,6 +171,13 @@ class Hash
     reject { |_k, v| v.blank? }
   end
 
+  # ActiveSupport `Hash#except!` (core_ext/hash/except.rb): deletes the given
+  # keys in place and returns self.
+  def except!(*keys)
+    keys.each { |k| delete(k) }
+    self
+  end unless method_defined?(:except!)
+
   # Rails' `Hash#to_query(namespace = nil)` (core_ext/object/to_query.rb),
   # delegating to the ruby family's nested/sorted query serializer.
   def to_query(namespace = nil)
@@ -187,6 +194,18 @@ end
 # carries safety across the value boundaries it can't — a `raw()`
 # label threaded through an app helper's parameter into `link_to`, or
 # a model method that ends in `.html_safe` (lobsters' Hat#to_html_label).
+class Object
+  def html_safe?
+    false
+  end unless method_defined?(:html_safe?)
+end
+
+class Numeric
+  def html_safe?
+    true
+  end
+end
+
 class SafeString < String
   def initialize(value)
     super(value)
@@ -218,13 +237,102 @@ class SafeString < String
 
   # Rails' `SafeBuffer#safe_concat`: appended as it is, the buffer still safe.
   def safe_concat(value)
-    concat(value.to_s)
+    String.instance_method(:concat).bind_call(self, value.to_s)
+  end
+
+  # Rails' `SafeBuffer#<<` / `concat` / `replace` / `insert` / `prepend` / `[]=`:
+  # escape untrusted writes while the buffer is safe, matching `safe_string_spinel.rb`.
+  def <<(other)
+    return super unless html_safe?
+    super(ActionView::ViewHelpers.html_escape(other))
+  end
+
+  def concat(*others)
+    return super unless html_safe?
+    super(*others.map { |o| ActionView::ViewHelpers.html_escape(o) })
+  end
+
+  def replace(other)
+    return super unless html_safe?
+    super(ActionView::ViewHelpers.html_escape(other))
+  end
+
+  def insert(index, other)
+    return super unless html_safe?
+    super(index, ActionView::ViewHelpers.html_escape(other))
+  end
+
+  def prepend(*others)
+    return super unless html_safe?
+    super(*others.map { |o| ActionView::ViewHelpers.html_escape(o) })
+  end
+
+  def []=(*args)
+    return super unless html_safe?
+    val = args.pop
+    super(*args, ActionView::ViewHelpers.html_escape(val))
+  end
+
+  # Rails' SafeBuffer marks itself unsafe on in-place mutations (`UNSAFE_STRING_METHODS`
+  # and `bytesplice`) so untrusted replacements cannot bypass escaping.
+  UNSAFE_STRING_METHODS = %w[
+    capitalize chomp chop delete delete_prefix delete_suffix
+    downcase lstrip next reverse rstrip scrub squeeze strip
+    succ swapcase tr tr_s unicode_normalize upcase
+  ].freeze
+
+  UNSAFE_STRING_METHODS.each do |unsafe_method|
+    next unless String.method_defined?(:"#{unsafe_method}!")
+    define_method(:"#{unsafe_method}!") do |*args|
+      @html_safe = false
+      super(*args)
+    end
+  end
+
+  def bytesplice(*args)
+    @html_safe = false
+    super
+  end
+
+  # Rails' SafeBuffer marks itself unsafe on in-place pattern replacements
+  # while forwarding `$~` to replacement blocks so `$1` and `Regexp.last_match`
+  # match inherited String#sub! / #gsub!.
+  def sub!(*args, &block)
+    @html_safe = false
+    if block
+      super(*args) do |*params|
+        set_block_back_references(block, $~)
+        block.call(*params)
+      end
+    else
+      super
+    end
+  end
+
+  def gsub!(*args, &block)
+    @html_safe = false
+    if block
+      super(*args) do |*params|
+        set_block_back_references(block, $~)
+        block.call(*params)
+      end
+    else
+      super
+    end
   end
 
   # Rails' `SafeBuffer#+`: still safe, the other side escaped unless it is safe too (a builder's `label + text_field`).
   def +(other)
     return String.new(self) + other.to_s unless html_safe?
     SafeString.new(String.new(self) + ActionView::ViewHelpers.html_escape(other))
+  end
+
+  private
+
+  def set_block_back_references(block, match_data)
+    block.binding.eval("proc { |m| $~ = m }").call(match_data)
+  rescue ArgumentError
+    # C-level Proc has no Ruby binding.
   end
 end
 
@@ -236,6 +344,11 @@ class String
   # AS specializes String#blank? to treat whitespace-only as blank.
   def blank?
     empty? || match?(/\A[[:space:]]*\z/)
+  end
+
+  # Rails' non-destructive form returns a squished copy (and marks a SafeString unsafe).
+  def squish
+    dup.squish!
   end
 
   # Rails' destructive form returns the receiver even when unchanged.
@@ -926,6 +1039,434 @@ unless ERB::Util.respond_to?(:json_escape)
   end
 end
 
+# Rails / i18n `I18n.exists?(key, locale = nil, **options)` (called by gems
+# like `json_schemer` and app code to check whether a translation key exists).
+module I18n
+  unless respond_to?(:exists?)
+    def self.exists?(key, _locale = nil, locale: nil, scope: nil, **_options)
+      target_locale = locale.nil? ? _locale : locale
+      loc = target_locale.nil? ? self.locale.to_s : locale_name(target_locale)
+      scope_str = scope_text(scope)
+      full = normalize_key(scope_str.empty? ? key.to_s : "#{scope_str}.#{key}")
+      leaves = runtime_leaves
+      nodes = runtime_nodes
+      opaque = runtime_opaque
+      runtime_chain(loc).any? do |l|
+        k = "#{l}.#{full}"
+        leaves.key?(k) || nodes.key?(k) || opaque.key?(k)
+      end
+    rescue Errno::ENOENT
+      false
+    end
+  end
+end
+
+# ActiveSupport's `core_ext/object/json.rb`: `#as_json(options = nil)` on Ruby
+# core classes so tests and app code calling `.as_json` on Hashes, Arrays,
+# Times, Dates, or scalars behave as in Rails.
+require "time"
+require "date"
+
+class Object
+  unless method_defined?(:as_json)
+    def as_json(options = nil)
+      if respond_to?(:to_hash)
+        to_hash.as_json(options)
+      else
+        h = {}
+        instance_variables.each { |iv| h[iv.to_s.delete_prefix("@")] = instance_variable_get(iv) }
+        h.as_json(options)
+      end
+    end
+  end
+end
+
+[NilClass, TrueClass, FalseClass, Numeric, String].each do |klass|
+  klass.define_method(:as_json) { |_options = nil| self } unless klass.method_defined?(:as_json, false)
+end
+
+class Symbol
+  unless method_defined?(:as_json, false)
+    def as_json(_options = nil)
+      to_s
+    end
+  end
+end
+
+module Enumerable
+  unless method_defined?(:as_json, false)
+    def as_json(options = nil)
+      to_a.as_json(options)
+    end
+  end
+end
+
+class Array
+  unless method_defined?(:as_json, false)
+    def as_json(options = nil)
+      map { |v| options ? v.as_json(options.dup) : v.as_json }
+    end
+  end
+end
+
+class Hash
+  unless method_defined?(:as_json, false)
+    def as_json(options = nil)
+      subset = if options
+        if (attrs = options[:only])
+          slice(*Array(attrs))
+        elsif (attrs = options[:except])
+          except(*Array(attrs))
+        else
+          self
+        end
+      else
+        self
+      end
+      result = {}
+      subset.each do |k, v|
+        result[k.to_s] = options ? v.as_json(options.dup) : v.as_json
+      end
+      result
+    end
+  end
+end
+
+class Time
+  unless method_defined?(:as_json, false)
+    def as_json(_options = nil)
+      if defined?(ActiveSupport::JSON) && ActiveSupport::JSON.respond_to?(:time_json)
+        ActiveSupport::JSON.time_json(self)
+      else
+        iso8601(3)
+      end
+    end
+  end
+end
+
+class Date
+  unless method_defined?(:as_json, false)
+    def as_json(_options = nil)
+      iso8601
+    end
+  end
+end
+
+# Rails' `ActionController::Parameters` (distinct from `Hash`, as in Rails 5+):
+# tests and app helpers pass `ActionController::Parameters.new(...)` into model
+# sanitizers or strong-parameter boundaries.
+module ActionController
+  unless const_defined?(:Parameters, false)
+    class Parameters
+      def initialize(parameters = {})
+        @parameters = {}
+        (parameters || {}).each do |k, v|
+          @parameters[k.to_s] = convert_value(v)
+        end
+        @permitted = false
+      end
+
+      def permitted?
+        @permitted
+      end
+
+      def permit!
+        @permitted = true
+        @parameters.each_value do |v|
+          v.permit! if v.is_a?(Parameters)
+          v.each { |item| item.permit! if item.is_a?(Parameters) } if v.is_a?(Array)
+        end
+        self
+      end
+
+      def [](key)
+        @parameters[key.to_s]
+      end
+
+      def []=(key, value)
+        @parameters[key.to_s] = convert_value(value)
+      end
+
+      def fetch(key, *args, &block)
+        @parameters.fetch(key.to_s, *args, &block)
+      end
+
+      def dig(*keys)
+        return nil if keys.empty?
+        cur = self[keys.first]
+        keys[1..].each do |k|
+          return nil if cur.nil?
+          cur = cur.is_a?(Parameters) ? cur[k] : (cur.respond_to?(:[]) ? cur[k] : nil)
+        end
+        cur
+      end
+
+      def key?(key)
+        @parameters.key?(key.to_s)
+      end
+      alias has_key? key?
+      alias include? key?
+
+      def keys
+        @parameters.keys
+      end
+
+      def values
+        @parameters.values
+      end
+
+      def empty?
+        @parameters.empty?
+      end
+
+      def blank?
+        @parameters.empty?
+      end
+
+      def present?
+        !blank?
+      end
+
+      def each(&block)
+        return enum_for(:each) unless block
+        @parameters.each(&block)
+        self
+      end
+      alias each_pair each
+
+      def slice(*keys)
+        sub = self.class.new
+        keys.each do |k|
+          ks = k.to_s
+          sub[ks] = @parameters[ks] if @parameters.key?(ks)
+        end
+        sub.permit! if @permitted
+        sub
+      end
+
+      def except(*keys)
+        drop = keys.map(&:to_s)
+        sub = self.class.new(@parameters.reject { |k, _| drop.include?(k) })
+        sub.permit! if @permitted
+        sub
+      end
+
+      def merge(other)
+        # Not `to_unsafe_h` for Parameters: the result keeps this side's permission, so an unpermitted operand has to raise here.
+        other_h = other.to_h
+        sub = self.class.new(@parameters.merge(other_h.transform_keys(&:to_s)))
+        sub.permit! if @permitted
+        sub
+      end
+
+      def require(key)
+        val = self[key]
+        if val.nil? || (val.respond_to?(:empty?) && val.empty?)
+          raise ActionController::ParameterMissing, key if defined?(ActionController::ParameterMissing)
+          raise KeyError, "param is missing or the value is empty: #{key}"
+        end
+        val
+      end
+
+      def permit(*filters)
+        out = {}
+        filters.each do |f|
+          if f.is_a?(Hash)
+            f.each do |k, v|
+              ks = k.to_s
+              next unless @parameters.key?(ks)
+              val = @parameters[ks]
+              if v.is_a?(Array) && v.empty? && val.is_a?(Array)
+                out[ks] = val.select { |item| scalar?(item) }
+              elsif v.is_a?(Array) && val.is_a?(Array)
+                out[ks] = val.filter_map { |item| item.is_a?(Parameters) ? item.permit(*v) : nil }
+              elsif v.is_a?(Array) && val.is_a?(Parameters)
+                out[ks] = val.permit(*v)
+              elsif v.is_a?(Hash) && v.empty? && val.is_a?(Parameters)
+                sub = self.class.new(val.to_unsafe_h)
+                sub.permit!
+                out[ks] = sub
+              elsif v.is_a?(Hash) && val.is_a?(Array)
+                out[ks] = val.filter_map { |item| item.is_a?(Parameters) ? item.permit(v) : nil }
+              elsif v.is_a?(Hash) && val.is_a?(Parameters)
+                out[ks] = val.permit(v)
+              end
+            end
+          else
+            ks = f.to_s
+            out[ks] = @parameters[ks] if @parameters.key?(ks) && scalar?(@parameters[ks])
+          end
+        end
+        res = self.class.new(out)
+        res.permit!
+        res
+      end
+
+      def to_unsafe_h
+        @parameters.transform_values { |v| unwrap_value(v) }
+      end
+      alias to_unsafe_hash to_unsafe_h
+
+      def to_h
+        raise "unable to convert unpermitted parameters to hash" unless @permitted
+        to_unsafe_h
+      end
+      alias to_hash to_h
+
+      def stringify_keys
+        to_unsafe_h
+      end
+
+      def as_json(options = nil)
+        to_unsafe_h.as_json(options)
+      end
+
+      def ==(other)
+        other.is_a?(Parameters) && @permitted == other.permitted? && @parameters == other.instance_variable_get(:@parameters)
+      end
+
+      def inspect
+        "#<ActionController::Parameters #{@parameters.inspect} permitted: #{@permitted}>"
+      end
+
+      private
+
+      def scalar?(v)
+        return true if v.nil? || v.is_a?(String) || v.is_a?(Symbol) || v.is_a?(Numeric) || v == true || v == false
+        return true if v.is_a?(Time) || v.is_a?(IO)
+        return true if defined?(Date) && v.is_a?(Date)
+        return true if defined?(StringIO) && v.is_a?(StringIO)
+        return true if defined?(ActionDispatch::Http::UploadedFile) && v.is_a?(ActionDispatch::Http::UploadedFile)
+        return true if defined?(Rack::Test::UploadedFile) && v.is_a?(Rack::Test::UploadedFile)
+        false
+      end
+
+      def convert_value(v)
+        case v
+        when Hash then self.class.new(v)
+        when Array then v.map { |item| convert_value(item) }
+        else v
+        end
+      end
+
+      def unwrap_value(v)
+        case v
+        when Parameters then v.to_unsafe_h
+        when Array then v.map { |item| unwrap_value(item) }
+        else v
+        end
+      end
+    end
+  end
+end
+
+# Rails 7.1+ `ActiveSupport::BroadcastLogger` subset on `Rails::Logger`:
+# `broadcast_to(*loggers)` and `stop_broadcasting_to(logger)` forward log lines
+# to attached loggers (e.g. StringIO loggers captured in tests).
+if defined?(Rails::Logger)
+  module Rails
+    class Logger
+      def broadcasts
+        @broadcasts ||= []
+      end
+
+      def broadcast_to(*loggers)
+        loggers.flatten.each { |l| broadcasts << l unless l.nil? || broadcasts.include?(l) }
+        self
+      end
+
+      def stop_broadcasting_to(logger)
+        broadcasts.delete(logger)
+        self
+      end
+
+      { debug: 0, info: 1, warn: 2, error: 3, fatal: 4 }.each do |lvl, sev|
+        orig = :"_rh_orig_#{lvl}"
+        next if method_defined?(orig)
+        alias_method orig, lvl
+        define_method(lvl) do |message = nil, &block|
+          self_accepts = lvl != :debug && (@level || 0) <= sev
+          targets = broadcasts.select do |b|
+            b.respond_to?(lvl) && (!b.respond_to?(:level) || !b.level.is_a?(Integer) || b.level <= sev)
+          end
+          return nil unless self_accepts || !targets.empty?
+          msg = message.nil? && block ? block.call : message
+          __send__(orig, msg) if self_accepts
+          targets.each { |b| b.public_send(lvl, msg) }
+          nil
+        end
+      end
+    end
+  end
+end
+
+# On CRuby, JSON request bodies and multipart uploads carry native booleans,
+# numbers, and ActionDispatch::Http::UploadedFile objects alongside Strings.
+# Keep those permitted scalars intact through `provided`, `str`, `scalar`,
+# `permitted`, and `scalar_list` (converting non-file scalars to String where
+# typed *Params factories expect Strings, and preserving UploadedFile objects
+# without `.to_s`-ing them), while keeping multiparameter parts strictly String
+# so unsupported non-String parts stay rejected.
+module Params
+  class << self
+    if method_defined?(:multiparameter_cast)
+      alias_method :__rh_multiparameter_cast, :multiparameter_cast
+
+      def multiparameter_cast(sub, key)
+        names = Params.multiparameter_names(sub, key)
+        return "" if names.any? { |name| !sub.fetch(name, nil).is_a?(String) }
+        __rh_multiparameter_cast(sub, key)
+      end
+    end
+
+    def provided(sub, key)
+      return false unless sub.key?(key)
+      value = sub.fetch(key, nil)
+      !value.nil? && !value.is_a?(Hash) && !value.is_a?(Array)
+    end
+
+    def str(sub, key, fallback)
+      return fallback unless sub.key?(key)
+      value = sub.fetch(key, nil)
+      return fallback if value.nil? || value.is_a?(Hash) || value.is_a?(Array)
+      value.is_a?(String) ? value + "" : value.to_s
+    end
+
+    def scalar(sub, key)
+      cast = Params.multiparameter_cast(sub, key)
+      return cast if cast != ""
+      return "" unless sub.key?(key)
+      value = sub.fetch(key, nil)
+      return "" if value.nil? || value.is_a?(Hash) || value.is_a?(Array)
+      return value if value.respond_to?(:original_filename)
+      value.is_a?(String) ? value + "" : value.to_s
+    end
+
+    def permitted(acc, params, key, name)
+      acc[name] = Params.scalar(params, key) if Params.provided(params, key)
+      acc
+    end
+
+    def scalar_list(sub, key)
+      out = []
+      return out unless Params.scalar_list_provided(sub, key)
+      value = sub.fetch(key, nil)
+      if value.is_a?(Array)
+        value.each do |item|
+          if item.nil?
+            out.push("")
+          elsif item.respond_to?(:original_filename)
+            out.push(item)
+          else
+            out.push(item.to_s)
+          end
+        end
+      end
+      out
+    end
+  end
+end
+
 require "digest"
 module ActiveSupport
   unless defined?(ActiveSupport::Digest)
@@ -1146,6 +1687,21 @@ if defined?(ActiveSupport::Notifications)
           Thread.current[:active_support_event_gc_ms] = prev_gc
         end
       end
+    end
+  end
+end
+
+# ActiveSupport's `Hash#assert_valid_keys(*valid_keys)` (core_ext/hash/keys.rb).
+class Hash
+  unless method_defined?(:assert_valid_keys)
+    def assert_valid_keys(*valid_keys)
+      valid_keys.flatten!
+      each_key do |k|
+        unless valid_keys.include?(k)
+          raise ArgumentError, "Unknown key: #{k.inspect}. Valid keys are: #{valid_keys.map(&:inspect).join(', ')}"
+        end
+      end
+      self
     end
   end
 end

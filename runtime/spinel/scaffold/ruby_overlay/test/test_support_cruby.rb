@@ -424,6 +424,15 @@ module Rails
         ActiveSupport::Notifications.instrument("cache_write.active_support", { key: key.to_s })
         stored
       end
+
+      def read_multi(*names)
+        found = super
+        ActiveSupport::Notifications.instrument("cache_read_multi.active_support", {
+          key: names.map(&:to_s),
+          hits: found.keys.map(&:to_s)
+        })
+        found
+      end
     end
     prepend Instrumented
   end
@@ -566,6 +575,41 @@ class TestBase
   remove_method :travel_to, :travel, :travel_back, :freeze_time
   include ActiveSupport::Testing::TimeHelpers
 
+  # Rails' `assert_difference` / `assert_no_difference` supporting Hash
+  # (`{ -> { A.count } => 1, -> { B.count } => -1 }`), Array (`[-> { ... }]`),
+  # and single-callable forms.
+  def assert_difference(expression, *rest, &block)
+    if expression.is_a?(Hash)
+      message = rest.first
+      pairs = expression.map { |expr, diff| [expr, diff] }
+    elsif expression.is_a?(Array)
+      diff = rest.empty? ? 1 : rest[0]
+      message = rest[1]
+      pairs = expression.map { |expr| [expr, diff] }
+    else
+      diff = rest.empty? ? 1 : rest[0]
+      message = rest[1]
+      pairs = [[expression, diff]]
+    end
+    befores = pairs.map { |expr, _| expr.call }
+    result = block.call
+    pairs.each_with_index do |(expr, expected), idx|
+      actual = expr.call - befores[idx]
+      next if actual == expected
+      raise(message || "assert_difference failed: expected #{expected}, got #{actual}")
+    end
+    result
+  end
+
+  def assert_no_difference(expression, message = nil, &block)
+    if expression.is_a?(Hash)
+      pairs = expression.transform_values { 0 }
+      assert_difference(pairs, message, &block)
+    else
+      assert_difference(expression, 0, message, &block)
+    end
+  end
+
   # Minitest's `Test#run` hook so test concerns that wrap a test via
   # `def run; SomeService.stub(...) { super }; end` run around `setup`,
   # the test method, and `teardown` just as Minitest executes them.
@@ -647,6 +691,86 @@ class TestBase
   def self.inherited(subclass)
     super
     subclass.prepend(RoundhouseAfterTeardown)
+  end
+
+  # Rails' ActiveSupport::Testing::Assertions#assert_difference and
+  # #assert_no_difference: on CRuby, support String expressions (evaluated in
+  # the block's binding), Arrays of expressions, and Hashes of
+  # expression => delta alongside callables, and return the block's value.
+  def assert_difference(expression, *args, &block)
+    if expression.is_a?(Hash)
+      message = args[0]
+      expectations = expression.to_a
+    else
+      difference = args.empty? ? 1 : args[0]
+      message = args[1]
+      exprs = expression.is_a?(Array) ? expression : [expression]
+      expectations = exprs.map { |expr| [expr, difference] }
+    end
+
+    evaluate = ->(expr) {
+      expr.respond_to?(:call) ? expr.call : eval(expr.to_s, block.binding)
+    }
+
+    before = expectations.map { |expr, _| evaluate.call(expr) }
+    retval = block.call
+    expectations.each_with_index do |(expr, expected), idx|
+      actual = evaluate.call(expr) - before[idx]
+      next if actual == expected
+      label = expr.respond_to?(:call) ? "expression" : expr.inspect
+      raise(message || "assert_difference failed for #{label}: expected #{expected}, got #{actual}")
+    end
+    retval
+  end
+
+  def assert_no_difference(expression, message = nil, &block)
+    if expression.is_a?(Hash)
+      assert_difference(expression.transform_values { 0 }, message, &block)
+    else
+      assert_difference(expression, 0, message, &block)
+    end
+  end
+end
+
+# Share `ActiveJob.performed` and `Broadcasts` log across threads in CRuby
+# test mode behind Mutexes so integration tests that spawn an in-process
+# threaded HTTP server (e.g. `Puma::Server.new(Rails.application)`) observe
+# jobs enqueued and Turbo Streams broadcast by server worker threads.
+if defined?(ActiveJob)
+  module ActiveJob
+    TEST_PERFORMED_LOCK = Mutex.new unless const_defined?(:TEST_PERFORMED_LOCK, false)
+    TEST_PERFORMED = [] unless const_defined?(:TEST_PERFORMED, false)
+
+    def self.record_performed(job_name)
+      TEST_PERFORMED_LOCK.synchronize { TEST_PERFORMED << job_name }
+      nil
+    end
+
+    def self.performed
+      TEST_PERFORMED_LOCK.synchronize { TEST_PERFORMED.dup }
+    end
+  end
+end
+
+if defined?(Broadcasts)
+  module Broadcasts
+    TEST_LOG_LOCK = Mutex.new unless const_defined?(:TEST_LOG_LOCK, false)
+    TEST_LOG = [] unless const_defined?(:TEST_LOG, false)
+
+    def self.reset_log!
+      return nil unless Thread.current == Thread.main
+      TEST_LOG_LOCK.synchronize { TEST_LOG.clear }
+      nil
+    end
+
+    def self.log
+      TEST_LOG_LOCK.synchronize { TEST_LOG.dup }
+    end
+
+    def self.log_append(entry)
+      TEST_LOG_LOCK.synchronize { TEST_LOG << entry }
+      nil
+    end
   end
 end
 
