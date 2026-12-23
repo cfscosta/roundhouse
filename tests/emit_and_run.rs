@@ -21741,6 +21741,8 @@ mod own_presence_method;
 mod global_id_only;
 #[path = "emit_and_run/preloader_scope.rs"]
 mod preloader_scope;
+#[path = "emit_and_run/where_associated.rs"]
+mod where_associated;
 #[path = "emit_and_run/reset_counters.rs"]
 mod reset_counters;
 #[path = "emit_and_run/console_only_definitions.rs"]
