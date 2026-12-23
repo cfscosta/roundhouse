@@ -87,6 +87,17 @@ fn inflector_pluralize_lives_in_runtime_rust() {
 }
 
 #[test]
+fn a_regexp_is_the_regex_crates_type_in_rust() {
+    let ruby = "module Probe\n  def self.pattern\n    /\\A\\w+\\z/\n  end\n\n  def self.same(re)\n    re\n  end\nend\n";
+    let rbs = "module Probe\n  def self.pattern: () -> Regexp\n  def self.same: (Regexp re) -> Regexp\nend\n";
+    let methods = parse_methods_with_rbs(ruby, rbs).expect("parse");
+    let emitted: Vec<String> = methods.iter().map(roundhouse::emit::rust::emit_method).collect();
+    assert!(emitted[0].starts_with("pub fn pattern() -> regex::Regex {"), "{}", emitted[0]);
+    assert!(emitted[0].contains(r#"Regex::new("\\A\\w+\\z")"#), "{}", emitted[0]);
+    assert!(emitted[1].starts_with("pub fn same(re: &regex::Regex) -> regex::Regex"), "{}", emitted[1]);
+}
+
+#[test]
 fn active_support_squish_bang_emits_for_rust() {
     let methods = load_typed("active_support_ext");
     let method = methods
