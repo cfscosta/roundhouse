@@ -1384,13 +1384,20 @@ module ActionText
       true
     end
 
-    # `:not(a):not(abbr):not(…)` → the names, in order.
+    # `:not(a):not(abbr, b):not(…)` → the names, in order.
     def self.not_names(text)
       out = []
       parts = text.split(":not(")
       i = 1
       while i < parts.length
-        out << parts[i].to_s.split(")")[0].to_s
+        names = parts[i].to_s.split(")")[0].to_s.split(",")
+        j = 0
+        while j < names.length
+          name = names[j].to_s.strip
+          raise "ActionText::Fragment: unsupported selector #{text.inspect}" unless element_name?(name)
+          out << name
+          j = j + 1
+        end
         i = i + 1
       end
       raise "ActionText::Fragment: unsupported selector #{text.inspect}" if out.length == 0

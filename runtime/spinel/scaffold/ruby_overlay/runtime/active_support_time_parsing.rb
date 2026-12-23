@@ -338,7 +338,13 @@ class Time
       data = ActiveSupport.current_zone
       return nil if data.nil?
       pair = Thread.current[:rh_time_zone_name]
-      name = pair && pair[0].equal?(data) ? pair[1] : data.name
+      name = if pair && pair[0].equal?(data)
+        pair[1]
+      elsif data.equal?(ActiveSupport::DEFAULT_ZONE[0])
+        Rails.application.config_time_zone
+      else
+        data.name
+      end
       ActiveSupport::TimeZone.new(name, data)
     end
 
