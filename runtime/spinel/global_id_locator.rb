@@ -52,10 +52,10 @@ module GlobalID
     class UnscopedLocator < BaseLocator
     end
 
-    # `GlobalID::Locator.use(app, locator = nil, &block)` — inert registration
-    # hook so initializers installing custom locators boot cleanly.
-    def self.use(app, locator = nil)
-      nil
+    # Custom locators are not supported on Spinel (CRuby overrides `.use`
+    # with a real registry); raise instead of silently dropping them.
+    def self.use(_app, _locator = nil)
+      raise NotImplementedError, "GlobalID::Locator.use is not supported on this target"
     end
 
     # `gid_param` is the urlsafe-base64 form (what a stream name carries);

@@ -235,6 +235,40 @@ takes `ci:spinel` or `ci:gems`, so its own run is the check. A PR that
 changes the roll (`spinel-roll.yml`, `scripts/ci-spinel-roll*`) runs it as
 a dry run: nothing is pushed and no issue is touched.
 
+### Spinel binaries kept between runs
+
+On one Spinel revision, an emitted tree that did not change compiles to the
+binary it did before. The `spinel-toolchain` shards keep each binary under
+a name made of the Spinel revision, the runner image, the compiler flags and
+every file of the tree, and take it instead of compiling when that name is
+already there (`objects` in `tests/support/emit_and_run/harness.rs`). The
+test still runs each time: what is skipped is its compile, which is most of
+its seconds.
+
+`spinel-objects` gathers what the shards compiled into one store per Spinel
+revision, of at most 300 binaries, and drops those used longest ago. A pull
+request reads the store `main` saved and saves its own, so a second push
+that leaves a test's tree as it was takes the first push's binary. Only a
+compile that succeeded is kept. Full validation has a store of its own: its
+trees hold the whole blog's boot.
+
+What makes a tree change is then only the change under test. Two things
+that used to change it with every run are fixed: the real-blog fixture's
+migrations carry fixed versions instead of the second they were generated
+(`scripts/create-blog`), and each shard builds the shared groups the plan
+made instead of grouping its own cases. Beside each binary the store keeps
+`listing.txt`, the hash of every file of its tree, so a test that compiles
+again when it should not shows which file changed.
+
+The repository's caches share 10 GB, and what was read longest ago is dropped
+first, so a store is kept only while runs read it. `spinel-build` keeps its
+compiler cache once per Spinel revision for the same reason: one per run was
+4.5 GB of the 10, and every other cache was dropped within the hour.
+
+Not covered yet: `spinel-framework`, and the tests that build through `spin
+build` or `spin test`. A roll's second run on the pinned revision compiles
+without the store, which holds the candidate's binaries.
+
 ## Request full, Spinel, focus, or fresh validation
 
 - **Extra-language fix rounds:** apply one or more focus labels (`ci:swift`,
