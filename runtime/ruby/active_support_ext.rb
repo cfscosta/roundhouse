@@ -2442,12 +2442,16 @@ module ActiveSupport
     Time.at(n)
   end
 
-  # Not `Time.local`: under `use_zone` the civil value belongs to that zone, resolved twice to settle an offset change.
+  # Not `Time.local`: under `use_zone` the civil value belongs to that zone.
   def self.local_time(y, mo, d, h, mi, s, nsec)
     zone = current_zone
     return Time.at(Time.local(y, mo, d, h, mi, s).to_i, nsec, :nsec) if zone.nil?
     guess = Time.utc(y, mo, d, h, mi, s).to_i
-    epoch = guess - zone.offset_at(guess - zone.offset_at(guess))
+    # Not the offset at the guess: on a day the clock changes the time may come twice or not at all. Rails takes the
+    # first of two, and past a gap the one the old offset names, so the old offset is tried first.
+    old = guess - zone.offset_at(guess - 86_400)
+    new = guess - zone.offset_at(guess + 86_400)
+    epoch = old != new && old + zone.offset_at(old) != guess && new + zone.offset_at(new) == guess ? new : old
     present_in_zone(Time.at(epoch, nsec, :nsec), zone)
   end
 
