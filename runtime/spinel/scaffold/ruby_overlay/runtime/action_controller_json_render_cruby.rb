@@ -27,11 +27,11 @@ module ActionController
 
     def self.encode_raw_json(value)
       ::JSON.generate(value, STRICT_GENERATE)
-    rescue ::JSON::GeneratorError
+    rescue ::JSON::GeneratorError, ::JSON::NestingError
       jsonified = jsonify(value)
       begin
         ::JSON.generate(jsonified, STRICT_GENERATE)
-      rescue ::JSON::GeneratorError
+      rescue ::JSON::GeneratorError, ::JSON::NestingError
         emit_json(jsonified)
       end
     end

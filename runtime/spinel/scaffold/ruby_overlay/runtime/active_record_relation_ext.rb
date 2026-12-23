@@ -1404,9 +1404,13 @@ module ActiveRecord
               fk = refl.foreign_key.to_sym
               fk_str = fk.to_s
               where_cols = sample_rel.instance_variable_get(:@where_cols)
+              sel_includes_fk = lambda do |rel_sel|
+                rel_sel.nil? || rel_sel.include?("*") || rel_sel.match?(/\b#{Regexp.escape(fk_str)}\b/)
+              end
               can_batch = refl.macro == :has_many &&
                 refl.options[:through].nil? &&
                 refl.options[:as].nil? &&
+                refl.options[:primary_key].nil? &&
                 !sample_rel.instance_variable_get(:@opaque_wheres) &&
                 sample_rel.instance_variable_get(:@limit).nil? &&
                 sample_rel.instance_variable_get(:@offset).nil? &&
@@ -1416,6 +1420,8 @@ module ActiveRecord
                 scope.instance_variable_get(:@offset).nil? &&
                 scope.instance_variable_get(:@groups).empty? &&
                 scope.instance_variable_get(:@havings).empty? &&
+                sel_includes_fk.call(sample_rel.instance_variable_get(:@select_sql)) &&
+                sel_includes_fk.call(scope.instance_variable_get(:@select_sql)) &&
                 where_cols.is_a?(Array) &&
                 where_cols.count { |cols| cols.length == 1 && cols[0] == fk_str } == 1 &&
                 where_cols.none? { |cols| cols.length > 1 && cols.include?(fk_str) }

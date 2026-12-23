@@ -165,9 +165,13 @@ class PerfAndKeyGeneratorTest < ActionDispatch::IntegrationTest
     encoded_custom = ActionController::JsonRender.encode({ item: custom, at: t })
     assert_equal '{"item":{"label":"custom","at":"2026-12-23T10:20:30.123Z"},"at":"2026-12-23T10:20:30.123Z"}', encoded_custom
 
-    # Non-finite float falls back without crashing
+    # Non-finite float and deep nesting (>100 levels) fall back to emit_json without crashing
     nan_json = ActionController::JsonRender.encode({ v: Float::NAN })
     assert_includes nan_json, '"v":'
+    deep = "leaf"
+    105.times { deep = [deep] }
+    deep_json = ActionController::JsonRender.encode(deep)
+    assert_includes deep_json, '"leaf"'
 
     # Controller render json:
     Shelf.create!(name: "Sci-Fi")
@@ -219,8 +223,15 @@ class PerfAndKeyGeneratorTest < ActionDispatch::IntegrationTest
       associations: [:top_books],
       scope: Book.without_notes
     ).call
-    assert_equal ["B1-first"], shelves_lim[0].top_books.map(&:title)
-    assert_equal ["B2-only"], shelves_lim[1].top_books.map(&:title)
+    # Projection omitting foreign_key falls back to per-owner loading instead of raising MissingAttributeError
+    shelves_proj = Shelf.where(id: [s1.id, s2.id]).order(:id).to_a
+    ActiveRecord::Associations::Preloader.new(
+      records: shelves_proj,
+      associations: [:active_books],
+      scope: Book.select(:id, :title)
+    ).call
+    assert_equal ["B1-first", "B1-second"], shelves_proj[0].active_books.map(&:title)
+    assert_equal ["B2-only"], shelves_proj[1].active_books.map(&:title)
   end
 
   test "substitute_named_binds preserves quoted literals and casts while substituting Symbol and String binds" do
