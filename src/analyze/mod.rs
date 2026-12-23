@@ -334,6 +334,7 @@ impl Analyzer {
         // runtime's generator: a call it leaves as written must not type.
         let token_generators = crate::lower::secure_token::rails_generator_classes(app);
 
+        let activerecord_import = if crate::lower::activerecord_import::locked(app) { registry::ar::activerecord_import_methods() } else { Vec::new() };
         for model in &app.models {
             let self_ty = Ty::Class { id: model.name.clone(), args: vec![].into() };
             let array_of_self =
@@ -442,6 +443,9 @@ impl Analyzer {
             // Inherited from Base in a routed app (below); a view's call on the connection class resolves here.
             for (method, ty) in ROUTED_SCOPE_METHODS.iter().filter(|_| app.database_routes.is_some()) {
                 cls.class_methods.insert(Symbol::from(*method), ty.clone());
+            }
+            for (method, ty) in &activerecord_import {
+                cls.class_methods.insert(method.clone(), ty.clone());
             }
             cls.class_methods.insert(Symbol::from("current_transaction"), registry::ar::transaction_ty());
             cls.class_methods.insert(Symbol::from("connection"), registry::ar::connection_ty());
@@ -646,7 +650,13 @@ impl Analyzer {
                     t => Ty::Union { variants: vec![t.clone(), Ty::Nil].into() },
                 };
                 let read_ty = cls.instance_methods.get(name).cloned().unwrap_or_else(|| ty.clone());
-                for (affix, read) in [("_change", Ty::Untyped), ("_in_database", read_ty.clone()), ("_before_last_save", nilable(&read_ty))] {
+                for (affix, read) in [
+                    ("_change", Ty::Untyped),
+                    ("_change_to_be_saved", Ty::Untyped),
+                    ("_previous_change", Ty::Untyped),
+                    ("_in_database", read_ty.clone()),
+                    ("_before_last_save", nilable(&read_ty)),
+                ] {
                     cls.instance_methods.entry(Symbol::from(format!("{n}{affix}"))).or_insert(read);
                 }
                 cls.instance_methods.entry(Symbol::from(format!("saved_change_to_{n}"))).or_insert(Ty::Untyped);
@@ -1234,6 +1244,9 @@ impl Analyzer {
         }
         registry::ar::register_action_text(&mut classes);
         registry::ar::register_action_cable(&mut classes);
+        if crate::lower::activerecord_import::locked(app) {
+            registry::ar::register_activerecord_import(&mut classes);
+        }
         if app.gem_lock.as_ref().is_some_and(|lock| lock.has("sentry-ruby")) {
             registry::ar::register_sentry(&mut classes);
         }
@@ -6642,7 +6655,10 @@ impl Analyzer {
                 let folded = self.concern_folded.entry(id.clone()).or_default();
                 let cls = self.classes.entry(id.clone()).or_default();
                 for (name, ty) in inst {
-                    if cls.class_methods.contains_key(&name) && !folded.1.contains(&name) {
+                    // Not over an entry but the gem's `import`, which is `ActiveRecord::Base`'s: an extension is nearer.
+                    let gem_seed = !cls.source_class_methods.contains(&name)
+                        && cls.class_methods.get(&name).is_some_and(|ty| crate::lower::activerecord_import::is_seed(&name, ty));
+                    if cls.class_methods.contains_key(&name) && !folded.1.contains(&name) && !gem_seed {
                         continue;
                     }
                     cls.class_methods.insert(name.clone(), ty);

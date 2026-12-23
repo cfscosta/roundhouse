@@ -1316,6 +1316,7 @@ fn lowered_view_lcs_pre_helper(app: &App, cruby: bool) -> (Vec<&crate::dialect::
     // transpile blew its budget on it).
     let vctx = crate::lower::ViewLowerCtx::new(app)
         .observe_form_with_entry()
+        .ground_blank_calls()
         .with_dynamic_form_fields(cruby || app.native_object_extend);
     let html_views: Vec<&crate::dialect::View> = app
         .views
