@@ -119,7 +119,7 @@ pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     let mut declared = Declared::default();
     for model in &mut app.models {
         let mut replaced = Vec::new();
-        expand_model(model, &schema, unstored.first(), &mut declared, &mut replaced);
+        expand_model(model, &schema, &unstored, &mut declared, &mut replaced);
         if !replaced.is_empty() {
             app.paperclip_sources.push((model.name.clone(), replaced));
         }
@@ -144,10 +144,17 @@ struct Declared {
 
 /// Each option of one style's own Hash that the storing half does not carry, in a lambda that answers the styles too.
 fn style_options_beyond_storing(styles: &Expr, out: &mut Vec<String>) {
+    if let ExprNode::Const { path } = &*styles.node {
+        out.push(format!("styles held in `{}`", path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")));
+        return;
+    }
     let ExprNode::Hash { entries, .. } = &*styles.node else {
         return styles.node.for_each_child(&mut |child| style_options_beyond_storing(child, out));
     };
     for (_, style) in entries {
+        if matches!(&*style.node, ExprNode::Const { .. }) {
+            style_options_beyond_storing(style, out);
+        }
         let ExprNode::Hash { entries: options, .. } = &*style.node else { continue };
         for (key, _) in options {
             match &*key.node {
@@ -186,7 +193,57 @@ fn options_beyond_storing(expr: &Expr, out: &mut Vec<String>) {
     expr.node.for_each_child(&mut |child| options_beyond_storing(child, out));
 }
 
-fn expand_model(model: &mut Model, schema: &crate::schema::Schema, unstored: Option<&String>, declared: &mut Declared, replaced: &mut Vec<Replaced>) {
+/// A Hash written here, or such ones merged: anything else may hold an option no check sees.
+fn written_out(options: &Expr) -> bool {
+    match &*options.node {
+        ExprNode::Hash { .. } => true,
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } => {
+            matches!(method.as_str(), "merge" | "deep_merge" | "reverse_merge") && written_out(recv) && args.iter().all(written_out)
+        }
+        _ => false,
+    }
+}
+
+/// The value of one literal option.
+fn given<'a>(options: &'a Expr, name: &str) -> Option<&'a Expr> {
+    let ExprNode::Hash { entries, .. } = &*options.node else { return None };
+    entries.iter().find_map(|(key, value)| match &*key.node {
+        ExprNode::Lit { value: Literal::Sym { value: key } } if key.as_str() == name => Some(value),
+        _ => None,
+    })
+}
+
+/// `options` with each constant the model's own body assigns replaced by its value, for the checks alone: the method that
+/// holds the options reads the constant itself.
+fn with_constants_written_out(mut options: Expr, model: &Model) -> Expr {
+    fn replace(expr: &mut Expr, model: &Model, depth: usize) {
+        if depth < 8
+            && let ExprNode::Const { path } = &*expr.node
+            && let Some(value) = model.body.iter().find_map(|item| match item {
+                ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
+                    ExprNode::Assign { target: LValue::Const { path: assigned }, value } if assigned == path => Some(value.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+        {
+            *expr = value;
+            return replace(expr, model, depth + 1);
+        }
+        if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node
+            && method.as_str() == "freeze"
+            && args.is_empty()
+        {
+            *expr = recv.clone();
+            return replace(expr, model, depth);
+        }
+        expr.node.for_each_child_mut(&mut |child| replace(child, model, depth));
+    }
+    replace(&mut options, model, 0);
+    options
+}
+
+fn expand_model(model: &mut Model, schema: &crate::schema::Schema, unstored: &[String], declared: &mut Declared, replaced: &mut Vec<Replaced>) {
     let calls: Vec<(usize, String, Option<Expr>, crate::span::Span)> = model
         .body
         .iter()
@@ -212,8 +269,17 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, unstored: Opt
             None => Expr::new(span, ExprNode::Hash { entries: Vec::new(), kwargs: false }),
         };
         let mut beyond = Vec::new();
-        options_beyond_storing(&options, &mut beyond);
-        let beyond = beyond.into_iter().next().or_else(|| unstored.cloned());
+        let seen = with_constants_written_out(options.clone(), model);
+        if !written_out(&seen) {
+            beyond.push("options not written out in it".to_string());
+        }
+        options_beyond_storing(&seen, &mut beyond);
+        // A default the declaration gives again is not in force.
+        beyond.extend(unstored.iter().filter(|name| given(&seen, name.trim_matches('`').trim_end_matches(':')).is_none()).cloned());
+        if given(&seen, "storage").is_some_and(|value| matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "filesystem")) {
+            beyond.retain(|name| !name.starts_with("`s3_") && name != "`bucket:`");
+        }
+        let beyond = beyond.into_iter().next();
         // The gem's callbacks, where the declaration stands: the files go with the save, and with the commit of a destroy.
         let hooks = format!(
             "  validate :_validate_{name}_file\n  after_save :_save_{name}_file\n  before_destroy :_let_{name}_file_go\n  after_commit :_delete_{name}_file, on: :destroy\n\n",
