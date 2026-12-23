@@ -16481,7 +16481,24 @@ fn write_bundled_requires(files: &mut [(String, String)]) {
     for (i, require_line) in bundled_require_gaps(files) {
         insert_require_line(&mut files[i].1, &require_line);
     }
+    load_decimal_format(files);
     apply_bundled_gem_wiring(files);
+}
+
+/// Load `runtime/active_support_bigdecimal.rb` from the boot of a tree that uses BigDecimal. Not from every boot:
+/// the file would compile the bigdecimal package into an app that has no decimal.
+fn load_decimal_format(files: &mut [(String, String)]) {
+    const FORMAT: &str = "runtime/active_support_bigdecimal";
+    let decimal = files.iter().any(|(path, content)| {
+        path.ends_with(".rb") && *path != format!("{FORMAT}.rb") && content.lines().any(|line| line.trim() == "require \"bigdecimal\"")
+    });
+    let shipped = files.iter().any(|(path, _)| *path == format!("{FORMAT}.rb"));
+    let line = format!("require_relative \"{FORMAT}\"");
+    if let Some((_, boot)) = files.iter_mut().find(|(path, _)| path == "boot.rb").filter(|_| decimal && shipped)
+        && !boot.contains(&line)
+    {
+        insert_require_line(boot, &line);
+    }
 }
 
 /// Write `line` (a `require`) at the top of a Ruby file, after its
