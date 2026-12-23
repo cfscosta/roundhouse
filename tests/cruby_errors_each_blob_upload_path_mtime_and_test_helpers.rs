@@ -31,6 +31,17 @@ const ARTICLE_EXTRA: &str = r##"class Article < ApplicationRecord
       .order(:id)
       .to_a
   end
+
+  def self.ranked_with_eager_join
+    Comment.from("(SELECT id, article_id FROM comments) AS sub")
+      .includes(:article)
+      .references(:article)
+      .to_a
+  end
+
+  def trimmed_full_messages
+    errors.full_messages.map { |m| m.delete_suffix(".") }
+  end
 "##;
 
 const PING_JOB: &str = r##"class PingJob < ApplicationJob
@@ -112,7 +123,8 @@ rescue ActiveRecord::RecordInvalid => e
   raise "expected first.attribute" unless e.record.errors.first.attribute.is_a?(Symbol)
   raise "expected to_a strings: #{e.record.errors.to_a.inspect}" unless e.record.errors.to_a.all? { |s| s.is_a?(String) }
   raise "expected full_messages strings" unless e.record.errors.full_messages == e.record.errors.to_a
-  raise "expected dup.map strings" unless e.record.errors.dup.map { |m| m.delete_suffix(".") }.all? { |s| s.is_a?(String) }
+  raise "expected full_messages.map strings" unless e.record.errors.full_messages.map { |m| m.delete_suffix(".") }.all? { |s| s.is_a?(String) }
+  raise "expected lowered full_messages.map strings" unless e.record.trimmed_full_messages.all? { |s| s.is_a?(String) } && !e.record.trimmed_full_messages.empty?
   raise "expected any? with block" unless e.record.errors.any? { |err| err.attribute == :title }
   raise "expected count with block" unless e.record.errors.count { |err| err.attribute == :title } >= 1
 end
@@ -155,6 +167,18 @@ ranked = Article.ranked_titles
 raise "expected 2 ranked titles, got #{ranked.map(&:title).inspect}" unless ranked.map(&:title) == ["SubOne", "SubTwo"]
 sub_only = Article.ranked_alias_only
 raise "expected 2 alias-only rows, got #{sub_only.map(&:title).inspect}" unless sub_only.map(&:title) == ["SubOne", "SubTwo"]
+begin
+  Article.from("(SELECT id, title FROM articles) AS sub").joins(:comments).to_a
+  raise "expected wildcard FROM with joins to raise ArgumentError"
+rescue ArgumentError
+  # expected
+end
+begin
+  Article.ranked_with_eager_join
+  raise "expected wildcard FROM with eager-load joins to raise ArgumentError"
+rescue ArgumentError
+  # expected
+end
 
 # 6. ParamsSources across MultiAssign + OpAssign generates DraftsArticleParams#key?
 require_relative "app/controllers/drafts_controller"
