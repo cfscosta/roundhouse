@@ -21,7 +21,7 @@ pub(crate) fn app() -> emit_and_run::Overlay {
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write(
             "app/models/pic.rb",
-            "class Pic < ApplicationRecord\n  has_attached_file :photo, styles: { medium: \"300x300>\", thumb: [\"100x100>\", :png] }, default_url: \"/images/:style/missing.png\"\n  validates :photo, presence: true, if: -> { photo_file_size == 0 }\nend\n",
+            "class Pic < ApplicationRecord\n  has_attached_file :photo, styles: { medium: \"300x300>\", thumb: [\"100x100>\", :png] }, default_url: \"/images/:style/missing.png\"\n  validates :photo, presence: true, if: -> { photo_file_size == 0 }\n\n  def asks\n    [photo.blank?, photo.present?, photo.presence.nil?, photo.file?, photo.nil?, (photo.blank? ? \"none\" : \"one\"), photo.try(:url, :thumb), photo&.url(:thumb)]\n  end\n\n  def self.first_asks\n    pic = order(:id).first\n    [pic&.photo&.present?, pic.photo.presence&.original_filename]\n  end\nend\n",
         )
         .write(
             "app/models/scan.rb",
@@ -58,6 +58,10 @@ check "present", [pic.photo?, photo.present?, photo.blank?], [true, true, false]
 
 none = Pic.create!
 check "nothing attached", [none.photo.url(:thumb), none.photo.path, none.photo?, none.photo.blank?], ["/images/thumb/missing.png", nil, false, true]
+
+check "asked in the app's code", pic.asks, [false, true, false, true, false, "one", photo.url(:thumb), photo.url(:thumb)]
+check "with nothing there", none.asks, [true, false, true, false, false, "none", "/images/thumb/missing.png", "/images/thumb/missing.png"]
+check "off a class method", Pic.first_asks, [true, "my cat (1).JPG"]
 
 needed = Pic.new(photo_file_size: 0)
 check "presence asks for the file", [needed.valid?, needed.errors.to_a], [false, ["Photo can't be blank"]]
