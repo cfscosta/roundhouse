@@ -1425,7 +1425,7 @@ def spinel_toolchain_plan(tests, count=SPINEL_TOOLCHAIN_SHARDS, timings=None, un
     ]
 
 
-def record_timing(kind, name, seconds, ok, timed_out=False, cpu=None):
+def record_timing(kind, name, seconds, ok, timed_out=False, cpu=None, tests=()):
     if out := os.environ.get("CI_SPINEL_TIMINGS_OUT"):
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         record = {"kind": kind, "name": name, "seconds": max(round(seconds), 1), "ok": ok}
@@ -1433,8 +1433,19 @@ def record_timing(kind, name, seconds, ok, timed_out=False, cpu=None):
             record["timed_out"] = True
         if cpu is not None:
             record["cpu"] = round(cpu, 1)
+        # Not the name alone: a suite is recorded under its own, and the harness lists its tests.
+        if not reused_builds(out).isdisjoint({name, *tests}):
+            record["reused"] = True
         with open(out, "a") as f:
             f.write(json.dumps(record) + "\n")
+
+
+def reused_builds(out):
+    """The tests whose native build came from the store of kept binaries, as the harness lists them beside the records."""
+    try:
+        return set(Path(f"{out}.reused").read_text().splitlines())
+    except (OSError, UnicodeError):
+        return set()
 
 
 def deadline_left():
@@ -1461,7 +1472,7 @@ def reap(proc, left):
     return proc.returncode, reaped["usage"].ru_utime + reaped["usage"].ru_stime
 
 
-def run_timed(kind, name, command, charged=0, charged_cpu=0, env=None):
+def run_timed(kind, name, command, charged=0, charged_cpu=0, env=None, cases=None):
     start = time.monotonic()
     left = deadline_left()
     if left is not None and left <= 0:
@@ -1474,7 +1485,8 @@ def run_timed(kind, name, command, charged=0, charged_cpu=0, env=None):
         print(f"::error::{name} stopped at this shard's deadline")
     charged = charged() if callable(charged) else charged
     # 124 is timeout(1) stopping the command: its seconds are still worth recording.
-    record_timing(kind, name, time.monotonic() - start + charged, status == 0, status == 124, cpu + charged_cpu if cpu is not None else None)
+    record_timing(kind, name, time.monotonic() - start + charged, status == 0, status == 124, cpu + charged_cpu if cpu is not None else None,
+                  suite_tests(cases) if cases else ())
     return status
 
 
@@ -1503,19 +1515,24 @@ def bundle_seconds():
     return {name: seconds for name, seconds in data.items() if positive_seconds(seconds)}
 
 
-def suite_bundle_seconds(cases):
-    """The bundle seconds charged to the tests whose cases a suite left in `cases` (RH_SPINEL_BUNDLE_COLLECT).
-
-    Read once the suite has ended, not when it starts: it starts while the bundle still builds.
-    """
-    charged = bundle_seconds()
+def suite_tests(cases):
+    """The tests whose cases a suite left in `cases` (RH_SPINEL_BUNDLE_COLLECT)."""
     tests = set()
     for path in Path(cases).glob("*.json"):
         try:
             tests.add(json.loads(path.read_text()).get("test"))
         except (OSError, UnicodeError, ValueError, AttributeError):
             continue
-    return sum(charged.get(t, 0) for t in tests if isinstance(t, str))
+    return {t for t in tests if isinstance(t, str)}
+
+
+def suite_bundle_seconds(cases):
+    """The bundle seconds charged to the tests whose cases a suite left in `cases` (RH_SPINEL_BUNDLE_COLLECT).
+
+    Read once the suite has ended, not when it starts: it starts while the bundle still builds.
+    """
+    charged = bundle_seconds()
+    return sum(charged.get(t, 0) for t in suite_tests(cases))
 
 
 def bundle_cpu_shares():
@@ -1556,11 +1573,15 @@ def merge_timings(previous, records, weight=0.5):
     """Each passing test's seconds averaged into its last value; failures keep the last value.
 
     A stopped test's seconds are a floor: they can raise its value, never lower it, so the slowest runs still count.
+    So are a test's whose build was reused: the next change to its tree compiles it again.
     """
     merged = {kind: dict(previous.get(kind, {})) for kind in SPINEL_TIMING_STORED}
-    def average(kind, name, seconds, timed_out):
+    def average(kind, name, seconds, timed_out, reused):
         last = merged[kind].get(name)
-        if timed_out and last and seconds <= last:
+        if (timed_out or reused) and last and seconds <= last:
+            return
+        # Not a first value: with none recorded the plan has its own answer, and this would be no compile's seconds.
+        if reused and not last:
             return
         merged[kind][name] = round(last + (seconds - last) * weight) if last else round(seconds)
     for record in records:
@@ -1570,10 +1591,11 @@ def merge_timings(previous, records, weight=0.5):
         timed_out = record.get("timed_out") is True
         if (record.get("ok") is not True and not timed_out) or not positive_seconds(seconds):
             continue
-        average(kind, name, seconds, timed_out)
+        reused = record.get("reused") is True
+        average(kind, name, seconds, timed_out, reused)
         # (a stopped test has no CPU seconds: it was killed, not reaped)
         if kind == "toolchain" and record.get("ok") is True and positive_seconds(record.get("cpu")):
-            average(SPINEL_TOOLCHAIN_CPU, name, record["cpu"], False)
+            average(SPINEL_TOOLCHAIN_CPU, name, record["cpu"], False, reused)
     return {kind: seconds for kind, seconds in merged.items() if seconds or kind in SPINEL_TIMING_KINDS}
 
 
@@ -1880,7 +1902,7 @@ def main():
     if args.command == "timed":
         # The command's own status: the framework loop tells timeout(1)'s 124 from a failure.
         charged = (lambda: args.charged + suite_bundle_seconds(args.charge_cases)) if args.charge_cases else args.charged
-        return run_timed(args.kind, args.name, command, charged)
+        return run_timed(args.kind, args.name, command, charged, cases=args.charge_cases)
     if args.command == "cpu-of":
         return cpu_of(command, args.out)
     if args.command == "run-tests":
