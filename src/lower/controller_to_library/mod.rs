@@ -2319,25 +2319,23 @@ fn filter_is_guarded(f: &Filter) -> bool {
         || f.unless_cond_expr.is_some()
 }
 
-/// The condition under which a guarded skip skips: its `if:` and the
-/// negation of its `unless:`, in either spelling, and-ed. `None` for an
-/// unguarded skip.
+/// The condition under which a guarded skip skips: its `if:` or the
+/// negation of its `unless:`, in either spelling, since Rails appends each
+/// to the opposite option of the callback. `None` for an unguarded skip.
 fn skip_condition(skip: &Filter) -> Option<Expr> {
     let syn = |node: ExprNode| Expr::new(crate::span::Span::synthetic(), node);
     let predicate = |name: &Symbol| syn(ExprNode::Send { recv: None, method: name.clone(), args: vec![], block: None, parenthesized: false });
     let not = |e: Expr| syn(ExprNode::Send { recv: Some(e), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false });
     let parts: Vec<Expr> = [
         skip.if_cond.as_ref().map(predicate),
-        skip.unless_cond.as_ref().map(|c| not(predicate(c))),
         skip.if_cond_expr.clone(),
+        skip.unless_cond.as_ref().map(|c| not(predicate(c))),
         skip.unless_cond_expr.clone().map(not),
     ]
     .into_iter()
     .flatten()
     .collect();
-    parts.into_iter().reduce(|l, r| {
-        syn(ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: crate::expr::BoolOpSurface::Symbol, left: l, right: r })
-    })
+    parts.into_iter().reduce(or_expr)
 }
 
 fn or_expr(left: Expr, right: Expr) -> Expr {

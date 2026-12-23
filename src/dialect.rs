@@ -2064,10 +2064,10 @@ pub struct Filter {
     /// Lambda/proc-form `unless:` guard body, negated at the call site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unless_cond_expr: Option<Expr>,
-    /// An `if:`/`unless:` whose value ingest could not read (an Array, a
-    /// callable object): the filter may not run, but no predicate is
-    /// carried, so the dispatch chain still calls it unguarded. Analysis
-    /// that relies on a filter running treats it as guarded.
+    /// An `if:`/`unless:` whose value ingest could not read (a constant, a
+    /// callable object): an ingest gap, and under survey the dispatch
+    /// chain still calls the filter unguarded. Analysis that relies on a
+    /// filter running treats it as guarded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread_guard: bool,
     /// An options container ingest could not decode completely. It may

@@ -4156,6 +4156,7 @@ end
     dedup_repeated_filters(&mut app);
     // After everything that consumes a class-body call: what is still
     // an unrecognized macro is reported, not dropped in silence.
+    refuse_unread_filter_guards(&app)?;
     report_unrecognized_controller_macros(&app);
     // After every library class exists: the additions name constants
     // (campfire's `ContentFilters::EDITOR_FORMATTING_ATTRIBUTES`) that
@@ -8911,6 +8912,23 @@ pub(crate) fn csp_block_is_recognized(blk: &crate::expr::Expr) -> bool {
     }
 }
 
+fn refuse_unread_filter_guards(app: &App) -> super::IngestResult<()> {
+    let mut reported = crate::det::HashSet::default();
+    for controller in &app.controllers {
+        for item in &controller.body {
+            let crate::ControllerBodyItem::Filter { filter, .. } = item else { continue };
+            if !filter.unread_guard || !reported.insert(filter.target_span) {
+                continue;
+            }
+            let file = crate::ide::source(app, filter.target_span.file)
+                .map(|s| s.path.clone())
+                .unwrap_or_else(|| controller.name.0.as_str().to_string());
+            survey::continue_or_fail(super::controller::unread_filter_gap(&file, filter))?;
+        }
+    }
+    Ok(())
+}
+
 /// A receiverless, blockless call left in a controller's class body
 /// after every consumer has run is a macro roundhouse does not
 /// recognize — `rate_limit`, say. Its effect (a guard, a filter, a
@@ -11398,9 +11416,6 @@ fn block_filter_from_macro_stmt(stmt: &crate::expr::Expr) -> Option<crate::expr:
     //   * if/unless: a Symbol literal, or exactly the lambda shapes
     //     `ir_lambda_body` reads (`-> { … }` / `lambda { … }` /
     //     `proc { … }`).
-    // `lambda_filter_target` itself keeps its existing loose parsing —
-    // that's the pre-existing gap for a HAND-WRITTEN
-    // `before_action(if: 'cond') { … }`, a separate issue.
     for a in args {
         let unwrapped = match &*a.node {
             ExprNode::KeywordSplat { value } => value,
