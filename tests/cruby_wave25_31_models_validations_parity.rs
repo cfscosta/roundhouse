@@ -118,6 +118,15 @@ end
 "#,
         )
         .write(
+            "app/models/other_runner.rb",
+            r#"class OtherRunner
+  def run_step
+    "other"
+  end
+end
+"#,
+        )
+        .write(
             "test/models/models_validations_parity_test.rb",
             r#"require "test_helper"
 
@@ -196,9 +205,61 @@ class ModelsValidationsParityTest < ActiveSupport::TestCase
     assert_equal "custom:base", custom_class.new.run_step
   end
 end
+
+class SecondAnonHostTest < ActiveSupport::TestCase
+  class LocalBase
+    def tag
+      "local"
+    end
+  end
+
+  test "hoisting in a second test class avoids constant collision and inner superclass stays inline" do
+    other_sub = Class.new(OtherRunner) do
+      def run_step
+        "second:" + super
+      end
+    end
+    assert_equal "second:other", other_sub.new.run_step
+
+    inner_sub = Class.new(LocalBase) do
+      def tag
+        "wrapped:" + super
+      end
+    end
+    assert_equal "wrapped:local", inner_sub.new.tag
+  end
+end
 "#,
         );
 
     let run = app.run_test("test/models/models_validations_parity_test.rb");
     run.assert_passes();
+}
+
+#[test]
+fn validates_loop_with_return_in_lambda_is_declined_not_invalid_syntax() {
+    let (_emitted, errors) = emit_and_run::empty_app()
+        .write(
+            "db/schema.rb",
+            "ActiveRecord::Schema.define(version: 1) do\n  create_table :items do |t|\n    t.string :a\n    t.string :b\n  end\nend\n",
+        )
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write(
+            "app/models/item.rb",
+            r#"class Item < ApplicationRecord
+  %i[a b].each do |attr|
+    validates attr, presence: true, if: -> { return true }
+  end
+end
+"#,
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(
+        !errors.is_empty(),
+        "expected validates loop with `return` in lambda to be declined cleanly, not unrolled into invalid syntax"
+    );
 }
