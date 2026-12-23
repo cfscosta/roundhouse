@@ -318,6 +318,8 @@ pub struct ViewLowerCtx<'a> {
     /// opts in with [`ViewLowerCtx::observe_form_with_entry`].
     form_with_entry: bool,
     app_has_custom_any: bool,
+    app_has_own_blank: bool,
+    ground_blank_calls: bool,
     model_param_keys: std::rc::Rc<crate::det::HashMap<String, String>>,
 }
 
@@ -431,7 +433,17 @@ impl<'a> ViewLowerCtx<'a> {
             nested_attributes: std::rc::Rc::new(crate::lower::view::nested_attribute_associations(app)),
             form_with_entry: false,
             app_has_custom_any: app_has_custom_any(app),
+            app_has_own_blank: app_has_own_blank(app),
+            ground_blank_calls: false,
         }
+    }
+
+    /// Ground `presence` / `present?` / `blank?` in the arguments of the
+    /// helpers that write their markup inline as `ActiveSupport.presence(x)`.
+    /// The Ruby family's emitter asks for it: only its runtime ships the predicates.
+    pub fn ground_blank_calls(mut self) -> Self {
+        self.ground_blank_calls = true;
+        self
     }
 
     /// Open each template `form_with` site with the
@@ -967,6 +979,8 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         nested_attributes: lx.nested_attributes.clone(),
         form_with_entry: lx.form_with_entry,
         app_has_custom_any: lx.app_has_custom_any,
+        app_has_own_blank: lx.app_has_own_blank,
+        ground_blank_calls: lx.ground_blank_calls,
         model_param_keys: lx.model_param_keys.clone(),
         stylesheets: app.stylesheets.clone(),
         lexxy: app.gem_lock.as_ref().is_some_and(|lock| lock.has("lexxy")),
@@ -6419,6 +6433,10 @@ pub(super) struct ViewCtx {
     /// without defining `def empty?`; keeps untyped `x.any?` calls from
     /// being rewritten to `!x.empty?`.
     pub(super) app_has_custom_any: bool,
+    /// An app class answers `blank?` / `present?` / `presence` itself (`app_has_own_blank`).
+    pub(super) app_has_own_blank: bool,
+    /// See [`ViewLowerCtx::ground_blank_calls`].
+    pub(super) ground_blank_calls: bool,
     pub(super) model_param_keys: std::rc::Rc<crate::det::HashMap<String, String>>,
     /// Stylesheet logical names ingested from `app/assets/stylesheets/`
     /// + `app/assets/builds/`. Used by the `stylesheet_link_tag(:app,
@@ -7035,6 +7053,16 @@ fn app_has_custom_any(app: &App) -> bool {
             .collect();
         custom_any(&refs)
     })
+}
+
+/// Does a class of the app define `blank?`, `present?` or `presence`, for its instances or itself? Then only the receiver
+/// can answer the call, unless it is known to be a String (`predicates::ground_blank_calls`).
+fn app_has_own_blank(app: &App) -> bool {
+    let own = |m: &MethodDef| matches!(m.name.as_str(), "blank?" | "present?" | "presence");
+    app.library_classes.iter().any(|lc| lc.methods.iter().any(own))
+        || app.models.iter().any(|m| {
+            m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Method { method, .. } if own(method)))
+        })
 }
 
 /// Per-model bool-reader names (full class identity → reader set):

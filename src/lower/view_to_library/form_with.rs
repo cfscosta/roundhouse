@@ -463,6 +463,17 @@ fn emit_form_inline(
                 *mp_val = var_ref.clone();
             }
         }
+        if !entries.iter().any(|(k, _)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "allow_method_names_outside_object")
+        }) {
+            entries.push((
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from("allow_method_names_outside_object") } },
+                ),
+                Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),
+            ));
+        }
         let options = Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: false });
         Expr::new(
             Span::synthetic(),
@@ -2571,6 +2582,8 @@ mod tests {
             nested_attributes: Default::default(),
             form_with_entry: true,
             app_has_custom_any: false,
+            app_has_own_blank: false,
+            ground_blank_calls: false,
             model_param_keys: Default::default(),
             stylesheets: Vec::new(),
             lexxy: false,

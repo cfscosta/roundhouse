@@ -1233,6 +1233,8 @@ mod qualified_loop_constant;
 mod typeid_port;
 #[path = "spinel_toolchain/form_field_empty_value.rs"]
 mod form_field_empty_value;
+#[path = "spinel_toolchain/form_option_presence.rs"]
+mod form_option_presence;
 #[path = "support/form_field_reader_app.rs"]
 mod form_field_reader_app;
 #[path = "spinel_toolchain/form_field_reader.rs"]
@@ -1293,6 +1295,10 @@ mod has_many_push_answer;
 mod has_many_push_answer_app;
 #[path = "spinel_toolchain/has_many_new_attrs.rs"]
 mod has_many_new_attrs;
+#[path = "support/paperclip_app.rs"]
+mod paperclip_app;
+#[path = "spinel_toolchain/paperclip.rs"]
+mod paperclip;
 #[path = "spinel_toolchain/count_column.rs"]
 mod count_column;
 #[path = "support/optimistic_locking_app.rs"]

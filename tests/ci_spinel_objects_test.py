@@ -3,6 +3,7 @@
 import importlib.util
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -122,6 +123,45 @@ class Merge(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result = objects.merge(Path(directory) / "store", Path(directory) / "absent")
             self.assertEqual(result, {"reused": 0, "added": 0, "kept": 0, "dropped": 0, "refreshed": False})
+
+
+class Slots(unittest.TestCase):
+    """scripts/spinel-slots with a compiler that reports the memory it may take."""
+
+    def limit(self, **env):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            (tmp / "bin").mkdir()
+            flock = tmp / "bin" / "flock"
+            # Not the system's: macOS has none, and the wrapper only needs it to succeed here.
+            flock.write_text("#!/bin/sh\nexit 0\n")
+            flock.chmod(0o755)
+            real = tmp / "spinel-real"
+            real.write_text("#!/bin/sh\nulimit -v\n")
+            real.chmod(0o755)
+            result = subprocess.run(
+                ["sh", str(ROOT / "scripts/spinel-slots"), "contract.rb", "-o", "contract"],
+                env={
+                    # Not the caller's slots: an exported SPINEL_SLOTS_KB would be read as the default.
+                    **{k: v for k, v in os.environ.items() if not k.startswith("SPINEL_SLOTS")},
+                    "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}",
+                    "SPINEL_SLOTS_REAL": str(real),
+                    "SPINEL_SLOTS_DIR": str(tmp / "slots"),
+                    **env,
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the shell sets no address-space limit off Linux")
+    def test_one_compile_may_take_thirteen_gigabytes_not_the_runner(self):
+        self.assertEqual(self.limit(), str(13 * 1024 * 1024))
+        self.assertEqual(self.limit(SPINEL_SLOTS_KB="2097152"), "2097152")
+
+    def test_a_shell_that_cannot_set_the_limit_still_compiles(self):
+        self.assertIn(self.limit(), {str(13 * 1024 * 1024), "unlimited"})
 
 
 if __name__ == "__main__":

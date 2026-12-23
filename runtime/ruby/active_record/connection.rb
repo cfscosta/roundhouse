@@ -740,7 +740,8 @@ module ActiveRecord
       begin
         model.transaction(requires_new: true) do
           yield created if block_given?
-          created.save
+          # Not left to `save`'s own answer: a record that is not saved takes back what the block wrote.
+          raise ActiveRecord::Rollback unless created.save
         end
       rescue ActiveRecord::RecordNotUnique
         return find_by!(conditions)
