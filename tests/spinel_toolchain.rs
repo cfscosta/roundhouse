@@ -1295,6 +1295,10 @@ mod has_many_push_answer;
 mod has_many_push_answer_app;
 #[path = "spinel_toolchain/has_many_new_attrs.rs"]
 mod has_many_new_attrs;
+#[path = "support/errors_message_app.rs"]
+mod errors_message_app;
+#[path = "spinel_toolchain/errors_message.rs"]
+mod errors_message;
 #[path = "support/paperclip_app.rs"]
 mod paperclip_app;
 #[path = "spinel_toolchain/paperclip.rs"]
