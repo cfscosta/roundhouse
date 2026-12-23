@@ -6602,10 +6602,13 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    // paper_trail hooks deeply into ActiveRecord internals; ship Roundhouse's
+    // pure-Ruby `runtime/gems/paper_trail` package on Ruby/JRuby trees.
+    apply_ruby_gem_package(&mut files, app, "paper_trail")?;
     // rails_pulse is a Rails Engine gem (its entry file requires ActiveSupport::Concern
     // and Railties, which the standalone Ruby/JRuby tree does not load). Ship
     // Roundhouse's pure-Ruby `runtime/gems/rails_pulse` package instead.
-    apply_ruby_rails_pulse_package(&mut files, app)?;
+    apply_ruby_gem_package(&mut files, app, "rails_pulse")?;
     // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
     // tests (`require Rails.root.join("db/migrate/...")`) can load and
     // execute them against `ActiveRecord::Migration` at runtime.
@@ -10764,6 +10767,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "Arel::Nodes::Ascending",
     "Arel::Nodes::Descending",
     "Arel::Nodes::Predicate",
+    "Arel::Nodes::Grouping",
     "ActiveModel::UnknownAttributeError",
     // `runtime/ruby/active_record/connection_not_established.rb`,
     // `encryption_errors.rb` and `stale_object_error.rb`. A rescue of
@@ -10843,6 +10847,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
                 | "Arel::Nodes::Ascending"
                 | "Arel::Nodes::Descending"
                 | "Arel::Nodes::Predicate"
+                | "Arel::Nodes::Grouping"
         ) {
             return Some("ruby_family_runtime_constant");
         }
@@ -11583,16 +11588,38 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("Zlib::{flag} is a bundled zlib constant, which the {target} runtime does not supply"),
             );
         }
-        if !matches!(target, "jruby" | "spinel")
-            && let crate::expr::ExprNode::Const { path } = &*expr.node
-            && path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).eq(["Nokogiri", "VERSION"])
-        {
-            emit::diagnostics::report_unsupported(
-                expr.span,
-                target,
-                "bundled_constant",
-                format!("Nokogiri::VERSION is a nokogiri gem constant, which the {target} runtime does not supply"),
-            );
+        // Gem VERSION strings: `Nokogiri::VERSION` is present on Ruby, JRuby,
+        // and Spinel (`spinel-nokogiri`), while `Loofah::VERSION` and
+        // `Rails::HTML::Sanitizer::VERSION` exist only on Ruby/JRuby.
+        if let crate::expr::ExprNode::Const { path } = &*expr.node {
+            let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect();
+            match segs.as_slice() {
+                ["Nokogiri", "VERSION"] if !matches!(target, "jruby" | "spinel") => {
+                    emit::diagnostics::report_unsupported(
+                        expr.span,
+                        target,
+                        "bundled_constant",
+                        format!("Nokogiri::VERSION is a gem version constant, which the {target} runtime does not supply"),
+                    );
+                }
+                ["Loofah", "VERSION"] if target != "jruby" => {
+                    emit::diagnostics::report_unsupported(
+                        expr.span,
+                        target,
+                        "bundled_constant",
+                        format!("Loofah::VERSION is a gem version constant, which the {target} runtime does not supply"),
+                    );
+                }
+                ["Rails", "HTML", "Sanitizer", "VERSION"] if target != "jruby" => {
+                    emit::diagnostics::report_unsupported(
+                        expr.span,
+                        target,
+                        "bundled_constant",
+                        format!("Rails::HTML::Sanitizer::VERSION is a gem version constant, which the {target} runtime does not supply"),
+                    );
+                }
+                _ => {}
+            }
         }
         // A Hash value, so the class/module gate does not see it either.
         if !matches!(target, "jruby" | "spinel")
@@ -12230,13 +12257,13 @@ fn apply_gem_packages(files: &mut Vec<(String, String)>, app: &App) -> Result<()
     Ok(())
 }
 
-/// Ship Roundhouse's pure-Ruby `rails_pulse` remote-mode package on Ruby/JRuby
-/// trees when the app loads `rails_pulse`: the upstream gem is a Rails Engine
-/// requiring `ActiveSupport::Concern` and `Rails::Engine` at require time.
-fn apply_ruby_rails_pulse_package(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+/// Ship one of Roundhouse's pure-Ruby gem packages (`paper_trail`,
+/// `rails_pulse`) on Ruby/JRuby trees when the app loads that gem: these
+/// upstream gems require Rails internals the standalone runtime does not load.
+fn apply_ruby_gem_package(files: &mut Vec<(String, String)>, app: &App, gem_name: &str) -> Result<(), String> {
     const ANCHOR: &str = "require_relative \"runtime/gem_facades\"\n";
     let Some(lock) = app.gem_lock.as_ref() else { return Ok(()) };
-    let Some(package) = crate::gems::GEM_PACKAGES.iter().find(|p| p.gem == "rails_pulse") else {
+    let Some(package) = crate::gems::GEM_PACKAGES.iter().find(|p| p.gem == gem_name) else {
         return Ok(());
     };
     if !package_loads(lock, package) {
@@ -12262,10 +12289,10 @@ fn apply_ruby_rails_pulse_package(files: &mut Vec<(String, String)>, app: &App) 
         .iter_mut()
         .rev()
         .find(|(p, _)| p == "boot.rb")
-        .ok_or("apply_ruby_rails_pulse_package: no boot.rb")?;
+        .ok_or_else(|| format!("apply_ruby_gem_package({gem_name}): no boot.rb"))?;
     let at = boot
         .find(ANCHOR)
-        .ok_or("apply_ruby_rails_pulse_package: boot.rb lost its runtime/gem_facades require")?
+        .ok_or_else(|| format!("apply_ruby_gem_package({gem_name}): boot.rb lost its runtime/gem_facades require"))?
         + ANCHOR.len();
     boot.insert_str(at, &boot_lines);
     Ok(())

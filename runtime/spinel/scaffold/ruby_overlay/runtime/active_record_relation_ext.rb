@@ -393,6 +393,102 @@ module ActiveRecord
       rh_shared_select(*specs)
     end
 
+    # Quote-aware named-bind substitution for both Symbol and String keys,
+    # skipping single- and double-quoted SQL literals (with doubled-quote
+    # escapes) and `::` casts so `:name` inside SQL strings is never rewritten.
+    def substitute_named_binds(sql, binds)
+      out = +""
+      i = 0
+      n = sql.length
+      while i < n
+        ch = sql[i]
+        if ch == "'" || ch == "\""
+          quote = ch
+          out << ch
+          i += 1
+          while i < n
+            c = sql[i]
+            out << c
+            i += 1
+            if c == quote
+              if i < n && sql[i] == quote
+                out << sql[i]
+                i += 1
+              else
+                break
+              end
+            end
+          end
+        elsif ch == ":"
+          if i + 1 < n && sql[i + 1] == ":"
+            out << "::"
+            i += 2
+          elsif (i == 0 || sql[i - 1] != ":") && i + 1 < n && named_bind_start?(sql[i + 1])
+            j = i + 1
+            j += 1 while j < n && named_bind_char?(sql[j])
+            name = sql[i + 1, j - i - 1]
+            key_sym = name.to_sym
+            if binds.key?(key_sym)
+              out << ActiveRecord::Base._escape_sql_bind(binds[key_sym])
+              i = j
+            elsif binds.key?(name)
+              out << ActiveRecord::Base._escape_sql_bind(binds[name])
+              i = j
+            else
+              out << ch
+              i += 1
+            end
+          else
+            out << ch
+            i += 1
+          end
+        else
+          out << ch
+          i += 1
+        end
+      end
+      out
+    end
+
+    alias_method :rh_shared_find_by, :find_by
+
+    def find_by(conditions = nil, *args, **kwargs)
+      if conditions.is_a?(String) || conditions.is_a?(Array)
+        return where(conditions, *args).limit(1).first
+      end
+      if conditions.nil? && !kwargs.empty?
+        return where(kwargs).limit(1).first
+      end
+      if conditions.is_a?(Hash)
+        conds = kwargs.empty? ? conditions : conditions.merge(kwargs)
+        return where(conds).limit(1).first
+      end
+      rh_shared_find_by(conditions)
+    end
+
+    def find_by!(conditions = nil, *args, **kwargs)
+      result = find_by(conditions, *args, **kwargs)
+      raise RecordNotFound.new("Couldn't find #{@model.name}", @model.name, @model.primary_key) if result.nil?
+      result
+    end
+
+    def first_or_initialize(attrs = nil, &block)
+      found = first
+      return found unless found.nil?
+      merged = scope_attributes
+      merged = merged.merge(attrs) if attrs.is_a?(Hash)
+      rec = @model.new(merged)
+      yield(rec) if block_given?
+      rec
+    end
+
+    def extending(*modules, &block)
+      rel = spawn
+      modules.flatten.each { |m| rel.extend(m) }
+      rel.extend(Module.new(&block)) if block_given?
+      rel
+    end
+
     # Rails' `FinderMethods#first(limit = nil)` and `#last(limit = nil)`:
     # the shared runtime splits counted forms into `first_n` / `last_n` for
     # strict targets, while dynamic call sites and tests invoke `first(n)` /
@@ -420,7 +516,16 @@ module ActiveRecord
 
     def pluck(*cols)
       return [] if @null
-      return pluck_sql(cols) if cols.any? { |col| col.is_a?(Arel::Nodes::SqlLiteral) }
+      if cols.any? { |col| col.is_a?(Arel::Nodes::Node) }
+        mapped = cols.map do |c|
+          if c.is_a?(Arel::Nodes::Node) && !c.is_a?(Arel::Nodes::SqlLiteral)
+            Arel::Nodes::SqlLiteral.new(c.respond_to?(:to_sql) ? c.to_sql : c.to_s)
+          else
+            c
+          end
+        end
+        return pluck_sql(mapped)
+      end
       columns = cols.length == 0 ? @model.schema_columns : cols
       # Match shared Relation#pluck: plain distinct own-table columns need no
       # `AS v0` alias, preserving Rails' `SELECT "t"."c1", "t"."c2"` SQL shape.
@@ -646,41 +751,44 @@ module ActiveRecord
     end
 
     def resolve_belongs_to_conditions(condition)
-      return condition unless condition.is_a?(Hash) && @model.respond_to?(:reflect_on_association)
-      cols = @model.respond_to?(:schema_columns) ? @model.schema_columns : nil
-      rewritten = nil
-      condition.each do |k, v|
-        ks = k.to_s
-        if !v.is_a?(Hash) && !ks.include?(".") && !(cols && cols.include?(k.to_sym))
-          refl = @model.reflect_on_association(k)
-          if refl && refl.macro == :belongs_to
-            unless rewritten
-              rewritten = {}
-              condition.each do |pk, pv|
-                break if pk.equal?(k)
-                rewritten[pk] = pv
-              end
-            end
-            rewritten[refl.foreign_key.to_sym] = coerce_belongs_to_value(v)
-            if refl.polymorphic?
-              type_key = :"#{ks}_type"
-              unless condition.key?(type_key) || condition.key?(type_key.to_s)
-                if v.is_a?(ActiveRecord::Base)
-                  rewritten[type_key] = v.class.respond_to?(:polymorphic_name) ? v.class.polymorphic_name : v.class.name
-                elsif v.nil?
-                  rewritten[type_key] = nil
-                elsif v.is_a?(Array) && !v.empty? && v.all? { |x| x.is_a?(ActiveRecord::Base) }
-                  types = v.map { |x| x.class.respond_to?(:polymorphic_name) ? x.class.polymorphic_name : x.class.name }.uniq
-                  rewritten[type_key] = types.length == 1 ? types[0] : types
+      return condition unless condition.is_a?(Hash) && !condition.empty?
+      if @model.respond_to?(:reflect_on_association)
+        cols = @model.respond_to?(:schema_columns) ? @model.schema_columns : nil
+        rewritten = nil
+        condition.each do |k, v|
+          ks = k.to_s
+          if !v.is_a?(Hash) && !ks.include?(".") && !(cols && cols.include?(k.to_sym))
+            refl = @model.reflect_on_association(k)
+            if refl && refl.macro == :belongs_to
+              unless rewritten
+                rewritten = {}
+                condition.each do |pk, pv|
+                  break if pk.equal?(k)
+                  rewritten[pk] = pv
                 end
               end
+              rewritten[refl.foreign_key.to_sym] = coerce_belongs_to_value(v)
+              if refl.polymorphic?
+                type_key = :"#{ks}_type"
+                unless condition.key?(type_key) || condition.key?(type_key.to_s)
+                  if v.is_a?(ActiveRecord::Base)
+                    rewritten[type_key] = v.class.respond_to?(:polymorphic_name) ? v.class.polymorphic_name : v.class.name
+                  elsif v.nil?
+                    rewritten[type_key] = nil
+                  elsif v.is_a?(Array) && !v.empty? && v.all? { |x| x.is_a?(ActiveRecord::Base) }
+                    types = v.map { |x| x.class.respond_to?(:polymorphic_name) ? x.class.polymorphic_name : x.class.name }.uniq
+                    rewritten[type_key] = types.length == 1 ? types[0] : types
+                  end
+                end
+              end
+              next
             end
-            next
           end
+          rewritten[k] = v if rewritten
         end
-        rewritten[k] = v if rewritten
+        condition = rewritten if rewritten
       end
-      rewritten || condition
+      _expand_association_conditions(condition)
     end
 
     def coerce_belongs_to_value(val)
@@ -987,6 +1095,55 @@ module ActiveRecord
     end
 
     private
+
+    def _expand_association_conditions(hash)
+      cols = @model.schema_columns
+      changed = false
+      out = {}
+      hash.each do |k, v|
+        ksym = k.to_sym
+        if !cols.include?(ksym) && !v.is_a?(Hash)
+          type_col = :"#{ksym}_type"
+          id_col = :"#{ksym}_id"
+          if cols.include?(type_col) && cols.include?(id_col)
+            if v.is_a?(ActiveRecord::Base)
+              changed = true
+              out[type_col] = v.class.name
+              out[id_col] = v._primary_key_value
+            elsif v.nil?
+              changed = true
+              out[type_col] = nil
+              out[id_col] = nil
+            elsif v.is_a?(Array) && !v.empty? && v.all? { |item| item.is_a?(ActiveRecord::Base) }
+              types = v.map { |item| item.class.name }.uniq
+              if types.length == 1
+                changed = true
+                out[type_col] = types[0]
+                out[id_col] = v.map(&:_primary_key_value)
+              else
+                out[k] = v
+              end
+            else
+              out[k] = v
+            end
+          elsif cols.include?(id_col)
+            changed = true
+            if v.is_a?(ActiveRecord::Base)
+              out[id_col] = v._primary_key_value
+            elsif v.is_a?(Array)
+              out[id_col] = v.map { |item| item.is_a?(ActiveRecord::Base) ? item._primary_key_value : item }
+            else
+              out[id_col] = v
+            end
+          else
+            out[k] = v
+          end
+        else
+          out[k] = v
+        end
+      end
+      changed ? out : hash
+    end
 
     def _cruby_pluck_decoder(col)
       if col.is_a?(String) && col.include?(".")
