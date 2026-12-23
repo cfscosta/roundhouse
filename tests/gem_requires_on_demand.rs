@@ -28,3 +28,31 @@ fn a_tree_loads_the_gems_its_app_has_and_no_other_installed_one() {
         .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  faraday-retry\n");
     assert_eq!(facade_requires(declared), ["nokogiri", "rails-html-sanitizer", "faraday/retry"]);
 }
+
+#[test]
+fn a_gem_only_a_restored_app_file_names_is_loaded() {
+    // The scaffold's façade of this file names the gem in comments alone.
+    let app = emit_and_run::real_blog().write(
+        "app/models/html_encoder.rb",
+        "module HtmlEncoder\n  HTML_ENTITIES = HTMLEntities.new\n\n  class << self\n    def encode(string, type = :decimal)\n      HTML_ENTITIES.encode(string, type)\n    end\n  end\nend\n",
+    );
+    assert_eq!(facade_requires(app), ["htmlentities", "nokogiri", "rails-html-sanitizer"]);
+}
+
+#[test]
+fn a_gem_an_extension_requires_is_loaded_without_the_app_declaring_it() {
+    let app = emit_and_run::real_blog()
+        .write("roundhouse.yml", "extensions: [config/rh]\n")
+        .write("config/rh/gems.yml", "lock_gated_requires:\n  - {require: jwt, gem: jwt}\n")
+        .edit("Gemfile.lock", "    debug (1.11.1)\n", "    debug (1.11.1)\n    jwt (2.10.1)\n");
+    assert_eq!(facade_requires(app), ["nokogiri", "rails-html-sanitizer", "jwt"]);
+}
+
+#[test]
+fn a_gem_only_a_migration_names_is_loaded() {
+    let app = emit_and_run::real_blog().write(
+        "db/migrate/20991231000000_encode_titles.rb",
+        "class EncodeTitles < ActiveRecord::Migration[8.1]\n  def up\n    HTMLEntities.new.encode(\"a\")\n  end\nend\n",
+    );
+    assert_eq!(facade_requires(app), ["htmlentities", "nokogiri", "rails-html-sanitizer"]);
+}
