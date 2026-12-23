@@ -537,7 +537,7 @@ fn dynamic_add(expr: &mut Expr, labels: &Labels) -> bool {
         return false;
     }
     let span = expr.span;
-    let (kind, mut message, options) = match &args[1..] {
+    let (kind, message, options) = match &args[1..] {
         [] => (Some("invalid".to_string()), None, None),
         [Expr { node, .. }] if matches!(&**node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
             let ExprNode::Lit { value: Literal::Sym { value } } = &**node else { unreachable!() };
@@ -552,24 +552,46 @@ fn dynamic_add(expr: &mut Expr, labels: &Labels) -> bool {
         },
         _ => return false,
     };
-    // Options as a String-keyed Hash, but `message:`, whose String Rails puts in the text's place, the kind kept.
+    // Options as a String-keyed Hash. `message:` stays among them, not an argument of its own that would run before them.
     let mut entries = Vec::new();
+    let (mut shows_value, mut literal, mut told_value) = (false, false, false);
     if let Some(opts) = options {
         let ExprNode::Hash { entries: given, .. } = &*opts.node else { unreachable!() };
         for (k, v) in given {
             let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return false };
+            // It raises instead of adding.
+            if key.as_str() == "strict" {
+                return false;
+            }
             if key.as_str() == "message" {
                 // Not a Symbol, which names another text to look up, nor a lambda.
                 if kind.is_none() || !matches!(v.ty, Some(crate::ty::Ty::Str)) && !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } }) {
                     return false;
                 }
-                message = Some(v.clone());
-                continue;
+                // Of a computed one the text is not known here.
+                shows_value = !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { value: text } } if !text.contains("%{value}"));
+                literal = matches!(&*v.node, ExprNode::Lit { .. });
             }
+            told_value |= key.as_str() == "value";
             // Interpolated as text, as I18n does; `count:` also picks the plural form.
             let mut text = Expr::new(span, ExprNode::Send { recv: Some(v.clone()), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false });
             text.ty = Some(crate::ty::Ty::Str);
             entries.push((str_lit(span, key.as_str()), text));
+        }
+    }
+    // Rails fills in the attribute's own value, read after the options ran, under a name of its own: it is no option.
+    if shows_value && !told_value {
+        match &*args[0].node {
+            ExprNode::Lit { value: Literal::Sym { value: attribute } } if attribute.as_str() == "base" => entries.push((str_lit(span, "__value"), str_lit(span, ""))),
+            ExprNode::Lit { value: Literal::Sym { value: attribute } } => {
+                let record = owner.clone().unwrap_or_else(|| Expr::new(span, ExprNode::SelfRef));
+                let read = Expr::new(span, ExprNode::Send { recv: Some(record), method: attribute.clone(), args: vec![], block: None, parenthesized: false });
+                let mut shown = Expr::new(span, ExprNode::Send { recv: Some(read), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false });
+                shown.ty = Some(crate::ty::Ty::Str);
+                entries.push((str_lit(span, "__value"), shown));
+            }
+            _ if literal => return false,
+            _ => {}
         }
     }
     let Some((before, between, after)) = format_pieces(labels.model(reader).errors_format()) else { return false };

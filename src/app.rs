@@ -238,6 +238,9 @@ pub struct App {
     /// Some attachment's files are stored by the emitted app (`runtime/gems/paperclip/storing.rb`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paperclip_stores: bool,
+    /// Each such model's declarations and what was written for them, for a target that leaves them to a person (Roda).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paperclip_sources: Vec<(crate::ident::ClassId, Vec<crate::ingest::paperclip::Replaced>)>,
     /// `RouteHelpers` methods a gem's load generates from its route tables (Devise's `new_session_path(resource_or_scope)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generated_route_helpers: Vec<crate::dialect::MethodDef>,
@@ -1631,6 +1634,7 @@ impl App {
             sitemap_gaps: Vec::new(),
             paperclip_attachments: Vec::new(),
             paperclip_stores: false,
+            paperclip_sources: Vec::new(),
             generated_route_helpers: Vec::new(),
             importmap: None,
             engine_importmaps: Vec::new(),
