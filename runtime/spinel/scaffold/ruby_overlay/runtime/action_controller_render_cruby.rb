@@ -79,8 +79,9 @@ if defined?(Turbo::StreamsChannel)
       alias_method :__rh_orig_broadcast_render_to, :broadcast_render_to if method_defined?(:broadcast_render_to)
     end
 
-    def broadcast_render_to(stream, partial: nil, locals: {}, **opts)
+    def broadcast_render_to(*streamables, partial: nil, locals: {}, **opts)
         return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
+        stream = streamables.length == 1 ? streamables[0] : streamables
         stream_name = if defined?(Turbo::Streams::StreamName) && Turbo::Streams::StreamName.respond_to?(:stream_name_from)
           Turbo::Streams::StreamName.stream_name_from(stream)
         else
@@ -103,7 +104,7 @@ if defined?(Turbo::StreamsChannel)
             ActionController::Current.controller = prev_controller
           end
         end
-        return __rh_orig_broadcast_render_to(stream, partial: partial, locals: locals, **opts) if html.nil? && respond_to?(:__rh_orig_broadcast_render_to, true)
+        return __rh_orig_broadcast_render_to(*streamables, partial: partial, locals: locals, **opts) if html.nil? && respond_to?(:__rh_orig_broadcast_render_to, true)
         return nil if html.nil?
 
         matched = false
@@ -130,9 +131,9 @@ if defined?(Turbo::StreamsChannel)
         nil
       end
 
-      def broadcast_render_later_to(stream, partial: nil, locals: {}, **opts)
+      def broadcast_render_later_to(*streamables, partial: nil, locals: {}, **opts)
         return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
-        broadcast_render_to(stream, partial: partial, locals: locals, **opts)
+        broadcast_render_to(*streamables, partial: partial, locals: locals, **opts)
       end
 
       private
@@ -290,15 +291,9 @@ module GlobalID
     end
 
     module CustomLocatorDispatch
-      def use(app, locator = nil, &block)
-        @__rh_custom_locators ||= {}
-        key = app.to_s.downcase
-        @__rh_custom_locators[key] = locator || block
-      end
-
+      # Not a registry of its own: `ActionText::Attachable.locate` and `locators.delete` use `active_record_bang.rb`'s.
       def _rh_custom_locator_for(app_name)
-        return nil unless instance_variable_defined?(:@__rh_custom_locators) && @__rh_custom_locators
-        @__rh_custom_locators[app_name.to_s.downcase]
+        find_locator(app_name)
       end
 
       def _rh_dispatch_custom_locator(app_name, model_name, model_id, options = {})
@@ -345,7 +340,7 @@ module GlobalID
           return nil
         end
         parts = respond_to?(:parts_from) ? parts_from(gid_param) : nil
-        if parts && parts.length >= 3 && parts[1] == only.name
+        if parts && parts.length >= 3 && Array(only).any? { |c| c.name == parts[1] }
           res = _rh_dispatch_custom_locator(parts[0], parts[1], parts[2], options)
           return res unless res.equal?(:__rh_no_custom_locator)
         end

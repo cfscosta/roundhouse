@@ -50,6 +50,7 @@ use crate::ty::Ty;
 use super::{fn_sig, ty_of_column};
 
 mod exists;
+mod activerecord_import;
 use exists::{synth_adapter_any, synth_adapter_exists_by_id};
 pub(super) mod uniqueness;
 
@@ -80,6 +81,9 @@ pub(super) fn push_adapter_methods(
     }
     methods.push(synth_adapter_reload(model, table, param_binds));
     methods.push(synth_columns_sql(owner, table));
+    if model.imported_by_gem && writes_supplied_keys {
+        activerecord_import::push_import_methods(methods, model, table);
+    }
     methods.push(synth_hydrate_all(owner));
 }
 
@@ -1011,6 +1015,7 @@ fn synth_adapter_reload(model: &Model, table: &Table, param: bool) -> MethodDef 
     // the attachment proxies and unsaved attachment assignments.
     let mut clear_assoc = super::associations::clear_loaded_flag_assigns(model);
     clear_assoc.extend(crate::lower::attached::reload_resets(model));
+    clear_assoc.extend(crate::lower::rich_text::reload_resets(model));
 
     // SQL: "SELECT <cols> FROM <table> WHERE id = " + Db.escape_int(@id) + " LIMIT 1"
     let cols_csv: String = table

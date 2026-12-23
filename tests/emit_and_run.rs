@@ -88,12 +88,16 @@ mod test_helper_reopens;
 mod collection_select;
 #[path = "emit_and_run/collection_check_boxes.rs"]
 mod collection_check_boxes;
+#[path = "emit_and_run/sibling_module_calls.rs"]
+mod sibling_module_calls;
 #[path = "emit_and_run/scheduled_jobs.rs"]
 mod scheduled_jobs;
 #[path = "emit_and_run/recurring_tasks.rs"]
 mod recurring_tasks;
 #[path = "emit_and_run/inertia_runtime_props.rs"]
 mod inertia_runtime_props;
+#[path = "emit_and_run/grouped_aggregates.rs"]
+mod grouped_aggregates;
 #[path = "emit_and_run/form_builder_fields.rs"]
 mod form_builder_fields;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]
@@ -231,6 +235,12 @@ mod job_argument_string_cruby;
 mod sanitize_to_id_cruby;
 #[path = "emit_and_run/attachment_preload_objects.rs"]
 mod attachment_preload_objects;
+#[path = "emit_and_run/hash_ivar_untyped_key.rs"]
+mod hash_ivar_untyped_key;
+#[path = "emit_and_run/has_many_lazy_relation.rs"]
+mod has_many_lazy_relation;
+#[path = "emit_and_run/record_reads_per_row.rs"]
+mod record_reads_per_row;
 #[path = "emit_and_run/sanitize_sql_cruby.rs"]
 mod sanitize_sql_cruby;
 #[path = "emit_and_run/errors_created_on_first_read.rs"]
@@ -279,6 +289,8 @@ mod source_gem_autoload;
 mod source_gem_load_order;
 #[path = "emit_and_run/gem_file_statements.rs"]
 mod gem_file_statements;
+#[path = "emit_and_run/untyped_block_argument.rs"]
+mod untyped_block_argument;
 #[path = "emit_and_run/uncalled_config_writers.rs"]
 mod uncalled_config_writers;
 #[path = "emit_and_run/gem_mailer_reach.rs"]
@@ -419,6 +431,8 @@ mod built_predicate_send_app;
 mod built_predicate_send;
 #[path = "emit_and_run/time_zone_default.rs"]
 mod time_zone_default;
+#[path = "emit_and_run/form_option_presence.rs"]
+mod form_option_presence;
 #[path = "emit_and_run/view_presence_url_encode.rs"]
 mod view_presence_url_encode;
 #[path = "emit_and_run/controller_translate.rs"]
@@ -435,6 +449,10 @@ mod job_rest_params;
 mod regexp_constants;
 #[path = "emit_and_run/upsert.rs"]
 mod upsert;
+#[path = "support/activerecord_import_app.rs"]
+mod activerecord_import_app;
+#[path = "emit_and_run/activerecord_import.rs"]
+mod activerecord_import;
 #[path = "emit_and_run/relation_parts.rs"]
 mod relation_parts;
 #[path = "support/relation_fork.rs"]
@@ -461,6 +479,8 @@ mod helper_translate;
 mod helper_escape;
 #[path = "emit_and_run/helper_escape_args.rs"]
 mod helper_escape_args;
+#[path = "emit_and_run/helper_name_on_ancestor.rs"]
+mod helper_name_on_ancestor;
 #[path = "emit_and_run/helper_memo_per_request.rs"]
 mod helper_memo_per_request;
 #[path = "emit_and_run/controller_view_assigns.rs"]
@@ -700,6 +720,8 @@ mod request_optional_port;
 mod request_port;
 #[path = "emit_and_run/action_dispatch_request_put.rs"]
 mod action_dispatch_request_put;
+#[path = "emit_and_run/action_dispatch_request_remote_ip.rs"]
+mod action_dispatch_request_remote_ip;
 #[path = "emit_and_run/action_mailer_smtp.rs"]
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
@@ -832,6 +854,8 @@ mod validates_options;
 mod validates_uniqueness;
 #[path = "emit_and_run/validates_inclusion_constants.rs"]
 mod validates_inclusion_constants;
+#[path = "emit_and_run/redefined_private_method.rs"]
+mod redefined_private_method;
 #[path = "emit_and_run/uniqueness_default_scoped.rs"]
 mod uniqueness_default_scoped;
 #[path = "emit_and_run/uniqueness_association_attribute.rs"]
@@ -886,8 +910,12 @@ mod respond_to_fold;
 mod attribute_api_boolean_cast;
 #[path = "emit_and_run/hash_fetch_one_arg.rs"]
 mod hash_fetch_one_arg;
+#[path = "emit_and_run/data_factory_qualified_constant.rs"]
+mod data_factory_qualified_constant;
 #[path = "emit_and_run/numericality_unknown_option.rs"]
 mod numericality_unknown_option;
+#[path = "emit_and_run/numericality_equal_to_other_than.rs"]
+mod numericality_equal_to_other_than;
 #[path = "emit_and_run/belongs_to_nil_writer.rs"]
 mod belongs_to_nil_writer;
 #[path = "emit_and_run/model_defined_guard.rs"]
@@ -900,6 +928,8 @@ mod validates_constant_splat;
 mod cross_class_constants;
 #[path = "emit_and_run/regex_literal_hash_guard.rs"]
 mod regex_literal_hash_guard;
+#[path = "emit_and_run/stdlib_values.rs"]
+mod stdlib_values;
 #[path = "emit_and_run/numericality_allow_nil_blank.rs"]
 mod numericality_allow_nil_blank;
 #[path = "emit_and_run/stdlib_email_regexp.rs"]
@@ -910,6 +940,8 @@ mod constant_arithmetic_bounds;
 mod validates_symbol_or_conditions;
 #[path = "emit_and_run/private_helper_escape.rs"]
 mod private_helper_escape;
+#[path = "emit_and_run/data_block_constants.rs"]
+mod data_block_constants;
 #[path = "emit_and_run/has_many_delete_all.rs"]
 mod has_many_delete_all;
 #[path = "emit_and_run/has_many_build_through_local.rs"]
@@ -17108,6 +17140,10 @@ end
 mod pagy;
 #[path = "emit_and_run/pagy9.rs"]
 mod pagy9;
+#[path = "support/paperclip_app.rs"]
+mod paperclip_app;
+#[path = "emit_and_run/paperclip.rs"]
+mod paperclip;
 #[path = "support/preload_scope_order_app.rs"]
 mod preload_scope_order_app;
 #[path = "emit_and_run/preload_scope_order.rs"]
@@ -21703,6 +21739,18 @@ mod class_macros;
 mod class_macro_locals;
 #[path = "emit_and_run/accessor_override.rs"]
 mod accessor_override;
+#[path = "emit_and_run/counter_cache_updates.rs"]
+mod counter_cache_updates;
+#[path = "emit_and_run/own_presence_method.rs"]
+mod own_presence_method;
+#[path = "emit_and_run/global_id_only.rs"]
+mod global_id_only;
+#[path = "emit_and_run/preloader_scope.rs"]
+mod preloader_scope;
+#[path = "emit_and_run/where_associated.rs"]
+mod where_associated;
+#[path = "emit_and_run/broadcast_render_streamables.rs"]
+mod broadcast_render_streamables;
 #[path = "emit_and_run/reset_counters.rs"]
 mod reset_counters;
 #[path = "emit_and_run/console_only_definitions.rs"]
@@ -23172,6 +23220,8 @@ mod serializable_resource_as_json;
 mod belongs_to_target;
 #[path = "emit_and_run/has_one_writer.rs"]
 mod has_one_writer;
+#[path = "emit_and_run/has_one_attribute.rs"]
+mod has_one_attribute;
 #[path = "emit_and_run/has_one_validate.rs"]
 mod has_one_validate;
 #[path = "emit_and_run/has_many_target.rs"]
@@ -23720,6 +23770,8 @@ mod unreachable_partials;
 mod mixed_in_constants;
 #[path = "emit_and_run/struct_predicate_members.rs"]
 mod struct_predicate_members;
+#[path = "emit_and_run/data_superclass.rs"]
+mod data_superclass;
 #[path = "emit_and_run/data_class_shapes.rs"]
 mod data_class_shapes;
 #[path = "emit_and_run/params_compact_blank.rs"]
@@ -23738,6 +23790,10 @@ mod yjit_boot;
 mod record_as_json_in_literal;
 #[path = "emit_and_run/empty_base_list_override.rs"]
 mod empty_base_list_override;
+#[path = "emit_and_run/record_instance_methods.rs"]
+mod record_instance_methods;
+#[path = "emit_and_run/subclass_redeclared_association.rs"]
+mod subclass_redeclared_association;
 #[path = "emit_and_run/relation_argument.rs"]
 mod relation_argument;
 #[path = "emit_and_run/relation_beside_a_join.rs"]
@@ -24036,6 +24092,10 @@ mod route_files_contract;
 mod route_files;
 #[path = "support/nested_record_form_app.rs"]
 mod nested_record_form_app;
+#[path = "emit_and_run/marked_for_destruction.rs"]
+mod marked_for_destruction;
+#[path = "emit_and_run/module_self_signature.rs"]
+mod module_self_signature;
 #[path = "emit_and_run/nested_record_form.rs"]
 mod nested_record_form;
 #[path = "support/erb_util_json_escape.rs"]

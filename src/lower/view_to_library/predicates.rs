@@ -51,6 +51,7 @@ pub(super) fn rewrite_predicates_in(cond: &Expr, ctx: &super::ViewCtx) -> Expr {
         &ctx.reference_reads,
         &ctx.nilable_scalar_reads,
         &ctx.model_classes,
+        ctx.app_has_custom_any,
     )
 }
 
@@ -92,6 +93,7 @@ pub(super) fn rewrite_predicates_with_models(
     refs: &crate::det::HashSet<String>,
     nilable_reads: &crate::det::HashSet<String>,
     model_classes: &crate::det::HashSet<String>,
+    app_has_custom_any: bool,
 ) -> Expr {
     let new_node = match &*cond.node {
         ExprNode::Send {
@@ -101,8 +103,14 @@ pub(super) fn rewrite_predicates_with_models(
             block: None,
             ..
         } if args.is_empty() => {
-            let rewritten_recv =
-                rewrite_predicates_with_models(r, nullable, refs, nilable_reads, model_classes);
+            let rewritten_recv = rewrite_predicates_with_models(
+                r,
+                nullable,
+                refs,
+                nilable_reads,
+                model_classes,
+                app_has_custom_any,
+            );
             // Bareword references (Rails flash helpers like `notice`) are
             // parsed as `Send { recv: None, method: <name>, args: [] }`
             // until something binds them as Vars; accept either shape.
@@ -248,14 +256,35 @@ pub(super) fn rewrite_predicates_with_models(
                     return call;
                 }
                 "any?" => {
-                    let empty_call = send(
-                        Some(rewritten_recv.clone()),
-                        "empty?",
-                        Vec::new(),
-                        None,
-                        false,
+                    // When the app defines a class/Data with a custom `def any?`
+                    // and no `def empty?`, rewriting an untyped or nominal-class
+                    // `r.any?` to `!r.empty?` raises NoMethodError at runtime.
+                    let known_collection = matches!(
+                        r.ty.as_ref().map(crate::ty::Ty::peel_nilable),
+                        Some(
+                            crate::ty::Ty::Array { .. }
+                                | crate::ty::Ty::Hash { .. }
+                                | crate::ty::Ty::Relation { .. }
+                        )
                     );
-                    let not_empty = send(None, "!", vec![empty_call], None, false);
+                    let predicate = if app_has_custom_any && !known_collection {
+                        send(
+                            Some(rewritten_recv.clone()),
+                            "any?",
+                            Vec::new(),
+                            None,
+                            false,
+                        )
+                    } else {
+                        let empty_call = send(
+                            Some(rewritten_recv.clone()),
+                            "empty?",
+                            Vec::new(),
+                            None,
+                            false,
+                        );
+                        send(None, "!", vec![empty_call], None, false)
+                    };
                     if recv_is_nullable {
                         let nil_call = send(
                             Some(rewritten_recv),
@@ -271,11 +300,11 @@ pub(super) fn rewrite_predicates_with_models(
                                 op: crate::expr::BoolOpKind::And,
                                 surface: crate::expr::BoolOpSurface::Symbol,
                                 left: not_nil,
-                                right: not_empty,
+                                right: predicate,
                             },
                         );
                     }
-                    return not_empty;
+                    return predicate;
                 }
                 "empty?" | "none?" => {
                     let empty_call = send(
@@ -317,14 +346,14 @@ pub(super) fn rewrite_predicates_with_models(
         ExprNode::BoolOp { op, surface, left, right } => ExprNode::BoolOp {
             op: *op,
             surface: *surface,
-            left: rewrite_predicates_with_models(left, nullable, refs, nilable_reads, model_classes),
-            right: rewrite_predicates_with_models(right, nullable, refs, nilable_reads, model_classes),
+            left: rewrite_predicates_with_models(left, nullable, refs, nilable_reads, model_classes, app_has_custom_any),
+            right: rewrite_predicates_with_models(right, nullable, refs, nilable_reads, model_classes, app_has_custom_any),
         },
         ExprNode::Send { recv, method, args, block, parenthesized } => ExprNode::Send {
-            recv: recv.as_ref().map(|r| rewrite_predicates_with_models(r, nullable, refs, nilable_reads, model_classes)),
+            recv: recv.as_ref().map(|r| rewrite_predicates_with_models(r, nullable, refs, nilable_reads, model_classes, app_has_custom_any)),
             method: method.clone(),
-            args: args.iter().map(|a| rewrite_predicates_with_models(a, nullable, refs, nilable_reads, model_classes)).collect(),
-            block: block.as_ref().map(|b| rewrite_predicates_with_models(b, nullable, refs, nilable_reads, model_classes)),
+            args: args.iter().map(|a| rewrite_predicates_with_models(a, nullable, refs, nilable_reads, model_classes, app_has_custom_any)).collect(),
+            block: block.as_ref().map(|b| rewrite_predicates_with_models(b, nullable, refs, nilable_reads, model_classes, app_has_custom_any)),
             parenthesized: *parenthesized,
         },
         // `list.filter(&:present?)` — ingest expands the symbol-to-proc
@@ -374,4 +403,22 @@ pub(super) fn rewrite_predicates_with_models(
     out.ty = cond.ty.clone();
     out.set_hint(*cond.hint());
     out
+}
+
+/// `x.presence` / `x.present?` / `x.blank?` anywhere in a helper's argument, as the runtime's
+/// `ActiveSupport.presence(x)`. Only the CRuby overlay reopens Object with them; elsewhere the call raises on nil.
+/// The runtime predicate answers every kind of value as Rails does, which matters here: an argument, unlike a
+/// condition, is often a Boolean or a number, where `rewrite_predicates`'s `.empty?` form would raise.
+pub(super) fn ground_blank_calls(e: &mut Expr, app_has_own_blank: bool) {
+    e.node.for_each_child_mut(&mut |child| ground_blank_calls(child, app_has_own_blank));
+    let span = e.span;
+    let ExprNode::Send { recv, method, args, block: None, parenthesized } = &mut *e.node else { return };
+    if !args.is_empty() || !matches!(method.as_str(), "presence" | "present?" | "blank?") {
+        return;
+    }
+    let is_string = |r: &Expr| matches!(r.ty.as_ref().map(crate::ty::Ty::peel_nilable), Some(crate::ty::Ty::Str));
+    let Some(r) = recv.take_if(|r| !app_has_own_blank || is_string(r)) else { return };
+    args.push(r);
+    *recv = Some(Expr::new(span, ExprNode::Const { path: vec![crate::ident::Symbol::from("ActiveSupport")] }));
+    *parenthesized = true;
 }

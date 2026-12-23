@@ -67,6 +67,15 @@ module ActionView
       out.force_encoding(Encoding::UTF_8)
     end
 
+    # Rails' `ERB::Util.h` returns a SafeBuffer so appending `h(x)` to a
+    # `SafeString` buffer (`s = "".html_safe; s << h("<b>x</b>")`) escapes once,
+    # while `html_escape` keeps returning a plain String for static template
+    # concatenation.
+    def self.h(value)
+      out = html_escape(value)
+      out.is_a?(SafeString) ? out : SafeString.new(out)
+    end
+
     # `raw(x)` marks — it must return a SafeString (the shared default
     # returns a plain `to_s`) so the mark survives into helpers that
     # escape their text arguments.

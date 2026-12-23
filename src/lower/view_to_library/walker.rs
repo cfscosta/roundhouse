@@ -922,7 +922,19 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // wrapper. If the source wrote `<%= x.to_s %>` explicitly, we lose
     // the trailing `.to_s` — the round-trip is stable on the second
     // pass either way (matches the existing reconstruct_erb policy).
-    let inner = unwrap_to_s(arg);
+    let mut inner = unwrap_to_s(arg);
+    // The helpers below that write their markup inline (`form.text_field`, `link_to`, `submit_tag`) take their
+    // arguments as written, so the blank predicates in them are grounded here, for all of them.
+    let mut grounded;
+    if ctx.ground_blank_calls && matches!(&*inner.node, ExprNode::Send { args, .. } if !args.is_empty()) {
+        grounded = inner.clone();
+        if let ExprNode::Send { args, method, .. } = &mut *grounded.node {
+            // Not the condition of a `link_to_if`: it is written as an `if`, whose predicates are grounded as every other's.
+            let condition = usize::from(matches!(method.as_str(), "link_to_if" | "link_to_unless"));
+            args.iter_mut().skip(condition).for_each(|a| super::predicates::ground_blank_calls(a, ctx.app_has_own_blank));
+        }
+        inner = &grounded;
+    }
 
     // `<%= yield %>` and `<%= yield :slot %>` — appears in layouts
     // (and other capture-style templates that delegate body
@@ -1711,12 +1723,17 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                     .is_some_and(|name| ctx.form_records.iter().any(|b| b.form_param == name));
                 let mut cap_stmts = vec![assign_accumulator_string_new(cap)];
                 cap_stmts.extend(walk_body(body, &cap_ctx));
+                // Template capture blocks have already escaped dynamic interpolations
+                // inside `walk_body`; wrap `_cap` in `ActionView::ViewHelpers.raw`
+                // (SafeString on CRuby/Spinel where SafeString#<< escapes mutations,
+                // typed String on strict targets) so helpers composing captured markup
+                // with `safe_join` do not double-escape it.
                 cap_stmts.push(if on_view_context || on_form_builder {
                     Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(accumulator_result_ref(cap)), method: Symbol::from("html_safe"), args: Vec::new(), block: None, parenthesized: false })
                 } else if is_html_capturing_helper {
                     view_helpers_call("raw", vec![accumulator_result_ref(cap)])
                 } else {
-                    accumulator_result_ref(cap)
+                    view_helpers_call("raw", vec![accumulator_result_ref(cap)])
                 });
                 let new_block = Expr::new(
                     block.span,
@@ -2108,6 +2125,15 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         ("simple_format", 2 | 3) if matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) => {
             Some(e.clone())
         }
+        // `ActionView::ViewHelpers.raw(x)` is how expression-position tag
+        // builders, `capture`, `yield`, and inline markup helpers mark their
+        // output html-safe; preserve it without double-escaping when nested
+        // inside another tag builder or helper label.
+        ("raw", 1) if matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) => {
+            let mut raw = e.clone();
+            raw.ty = Some(crate::ty::Ty::Str);
+            Some(raw)
+        }
         ("html_safe", 0) => Some((*r).clone()),
         ("+", 1) => {
             let left = safe_buffer_value(r, ctx)?;
@@ -2442,8 +2468,22 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                 // reaches first (Rails mixes app helpers in above the url
                 // helpers), so it stays a call to that method.
                 if ctx.route_helper_names.contains(&path_helper) && !ctx.app_helper_names.contains(method.as_str()) {
-                    let args = route_args(method.as_str(), args, ctx);
-                    let mut call = super::absolute_url_interp(stem, args);
+                    let (seg_args, trailing_query) =
+                        super::helpers::split_route_helper_query_arg(method.as_str(), args, ctx);
+                    let route_args = route_args(method.as_str(), seg_args, ctx);
+                    let mut call = super::absolute_url_interp(stem, route_args);
+                    if let Some(extra) = trailing_query {
+                        call = send(
+                            Some(call),
+                            "+",
+                            vec![super::route_helpers_call(
+                                "query_suffix",
+                                vec![super::helpers::route_query_suffix_arg(extra, ctx)],
+                            )],
+                            None,
+                            false,
+                        );
+                    }
                     call.inherit_span(e.span);
                     return call;
                 }
@@ -2475,11 +2515,36 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                 call.inherit_span(e.span);
                 return call;
             }
-            let args = if ctx.route_helper_names.contains(method.as_str()) {
-                route_args(method.as_str(), args, ctx)
-            } else {
-                args.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect()
-            };
+            if ctx.route_helper_names.contains(method.as_str()) {
+                let (seg_args, trailing_query) =
+                    super::helpers::split_route_helper_query_arg(method.as_str(), args, ctx);
+                let route_args = route_args(method.as_str(), seg_args, ctx);
+                let mut call = Expr::new(
+                    e.span,
+                    ExprNode::Send {
+                        recv: None,
+                        method: method.clone(),
+                        args: route_args,
+                        block: None,
+                        parenthesized: *parenthesized,
+                    },
+                );
+                if let Some(extra) = trailing_query {
+                    call = send(
+                        Some(call),
+                        "+",
+                        vec![super::route_helpers_call(
+                            "query_suffix",
+                            vec![super::helpers::route_query_suffix_arg(extra, ctx)],
+                        )],
+                        None,
+                        false,
+                    );
+                }
+                call.inherit_span(e.span);
+                return call;
+            }
+            let args = args.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect();
             ExprNode::Send {
                 recv: None,
                 method: method.clone(),
@@ -3162,11 +3227,15 @@ mod tests {
             direct_route_helpers: Default::default(),
             i18n: Default::default(),
             route_helper_arity: Default::default(),
+            route_helper_max_arity: Default::default(),
             form_wrappers: Default::default(),
             builder_overrides: Default::default(),
             hidden_autocomplete: false,
             nested_attributes: Default::default(),
             form_with_entry: false,
+            app_has_custom_any: false,
+            app_has_own_blank: false,
+            ground_blank_calls: false,
             model_param_keys: Default::default(),
             stylesheets: Vec::new(),
             lexxy: false,

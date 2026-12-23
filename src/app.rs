@@ -232,6 +232,9 @@ pub struct App {
     /// What `config/sitemap.rb` asks of sitemap_generator that the compiled config does not carry (`ingest::sitemap_config`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sitemap_gaps: Vec<crate::diagnostic::Diagnostic>,
+    /// Each `has_attached_file` whose reader `ingest::paperclip` wrote, as the error that says what it does not do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paperclip_attachments: Vec<crate::diagnostic::Diagnostic>,
     /// `RouteHelpers` methods a gem's load generates from its route tables (Devise's `new_session_path(resource_or_scope)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generated_route_helpers: Vec<crate::dialect::MethodDef>,
@@ -1707,6 +1710,7 @@ impl App {
             current_attribute_refusals: Vec::new(),
             gem_route_gaps: Vec::new(),
             sitemap_gaps: Vec::new(),
+            paperclip_attachments: Vec::new(),
             generated_route_helpers: Vec::new(),
             importmap: None,
             engine_importmaps: Vec::new(),

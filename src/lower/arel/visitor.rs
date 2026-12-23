@@ -1340,7 +1340,7 @@ fn push_value_segment(segments: &mut Vec<Expr>, val: &Value, param: bool, binds:
 /// `Db.escape_<ty>(<expr>)` for a Runtime value; literals stringify
 /// inline. Callers that already split literal vs runtime can call
 /// `push_value_segment` instead.
-fn escape_value(db: &ClassId, val: &Value) -> Expr {
+pub(crate) fn escape_value(db: &ClassId, val: &Value) -> Expr {
     match val {
         Value::SqlDefault { expr, ty, sql } => Expr::new(Span::synthetic(), ExprNode::If {
             cond: send_to(expr.clone(), "nil?", vec![], true),
