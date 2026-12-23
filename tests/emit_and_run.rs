@@ -98,6 +98,10 @@ mod recurring_tasks;
 mod inertia_runtime_props;
 #[path = "emit_and_run/grouped_aggregates.rs"]
 mod grouped_aggregates;
+#[path = "support/form_choice_fields_app.rs"]
+mod form_choice_fields_app;
+#[path = "emit_and_run/form_choice_fields.rs"]
+mod form_choice_fields;
 #[path = "emit_and_run/form_builder_fields.rs"]
 mod form_builder_fields;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]

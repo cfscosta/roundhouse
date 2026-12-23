@@ -69,8 +69,8 @@ fn a_builder_method_with_no_lowering_is_refused() {
 #[test]
 fn an_option_rails_rewrites_at_render_is_refused() {
     for field in [
-        "<%= form.number_field :title, in: 1..9 %>",
-        "<%= form.range_field :title, within: 1..9 %>",
+        "<%= form.number_field :title, in: article.title %>",
+        "<%= form.range_field :title, within: (1..) %>",
         "<%= form.search_field :title, autosave: true %>",
     ] {
         let errors = app(&format!("    {field}\n")).check_errors();
