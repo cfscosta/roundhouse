@@ -93,10 +93,19 @@ fn a_form_fields_presence_options_are_grounded_on_spinel() {
 /// An app class that answers `blank?` itself is asked, as Rails asks it.
 #[test]
 fn a_class_s_own_blank_answers_in_a_field_option() {
+    assert_own_blank_answers("class Draft\n  def blank?\n    true\n  end\nend\n", "@draft.blank?");
+}
+
+#[test]
+fn a_class_side_blank_answers_in_a_field_option() {
+    assert_own_blank_answers("class Draft\n  def self.blank?\n    true\n  end\nend\n", "Draft.blank?");
+}
+
+fn assert_own_blank_answers(draft: &str, call: &str) {
     app()
-        .write("app/models/draft.rb", "class Draft\n  def blank?\n    true\n  end\nend\n")
+        .write("app/models/draft.rb", draft)
         .write("app/controllers/probes_controller.rb", "class ProbesController < ApplicationController\n  def show\n    @article = Article.new\n    @draft = Draft.new\n  end\nend\n")
-        .write("app/views/probes/show.html.erb", "<%= form_with model: @article do |form| %><%= form.text_field :title, value: (@draft.blank? ? \"own\" : \"other\") %><% end %>\n")
+        .write("app/views/probes/show.html.erb", &format!("<%= form_with model: @article do |form| %><%= form.text_field :title, value: ({call} ? \"own\" : \"other\") %><% end %>\n"))
         .write(
             "test/controllers/probes_controller_test.rb",
             "require \"test_helper\"\n\nclass ProbesControllerTest < ActionDispatch::IntegrationTest\n  test \"own blank\" do\n    get \"/probes\"\n    assert_includes response.body, \"value=\\\"own\\\"\"\n  end\nend\n",

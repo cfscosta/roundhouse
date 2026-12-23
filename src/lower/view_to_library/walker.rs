@@ -952,15 +952,17 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // wrapper. If the source wrote `<%= x.to_s %>` explicitly, we lose
     // the trailing `.to_s` — the round-trip is stable on the second
     // pass either way (matches the existing reconstruct_erb policy).
-    let mut inner = unwrap_to_s(arg).clone();
+    let mut inner = unwrap_to_s(arg);
     // The helpers below that write their markup inline (`form.text_field`, `link_to`, `submit_tag`) take their
     // arguments as written, so the blank predicates in them are grounded here, for all of them.
-    if ctx.ground_blank_calls
-        && let ExprNode::Send { args, .. } = &mut *inner.node
-    {
-        args.iter_mut().for_each(|a| super::predicates::ground_blank_calls(a, ctx.app_has_own_blank));
+    let mut grounded;
+    if ctx.ground_blank_calls && matches!(&*inner.node, ExprNode::Send { args, .. } if !args.is_empty()) {
+        grounded = inner.clone();
+        if let ExprNode::Send { args, .. } = &mut *grounded.node {
+            args.iter_mut().for_each(|a| super::predicates::ground_blank_calls(a, ctx.app_has_own_blank));
+        }
+        inner = &grounded;
     }
-    let inner = &inner;
 
     // `<%= yield %>` and `<%= yield :slot %>` — appears in layouts
     // (and other capture-style templates that delegate body

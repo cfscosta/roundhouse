@@ -7022,12 +7022,10 @@ fn app_has_custom_any(app: &App) -> bool {
     })
 }
 
-/// Does a class of the app define `blank?`, `present?` or `presence` for its instances? Then only the receiver
+/// Does a class of the app define `blank?`, `present?` or `presence`, for its instances or itself? Then only the receiver
 /// can answer the call, unless it is known to be a String (`predicates::ground_blank_calls`).
 fn app_has_own_blank(app: &App) -> bool {
-    let own = |m: &MethodDef| {
-        matches!(m.receiver, MethodReceiver::Instance) && matches!(m.name.as_str(), "blank?" | "present?" | "presence")
-    };
+    let own = |m: &MethodDef| matches!(m.name.as_str(), "blank?" | "present?" | "presence");
     app.library_classes.iter().any(|lc| lc.methods.iter().any(own))
         || app.models.iter().any(|m| {
             m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Method { method, .. } if own(method)))
