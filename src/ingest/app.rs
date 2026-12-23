@@ -4987,7 +4987,12 @@ fn record_mixin_sends(app: &mut App) {
         walk(&view.body, &mut library_sends);
     }
     for module in &app.test_modules {
-        module.setup.iter().chain(module.tests.iter().map(|t| &t.body)).for_each(|e| walk(e, &mut library_sends));
+        module
+            .setup
+            .iter()
+            .chain(module.constants.iter().map(|(_, v)| v))
+            .chain(module.tests.iter().map(|t| &t.body))
+            .for_each(|e| walk(e, &mut library_sends));
         module.helpers.iter().for_each(|m| walk_method(m, &mut library_sends));
     }
     let mut found: Vec<Vec<crate::ident::Symbol>> = Vec::new();
