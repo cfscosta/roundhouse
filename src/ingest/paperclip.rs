@@ -58,6 +58,21 @@ pub(crate) fn as_declared(app: &App, model: &Model) -> Option<Model> {
     Some(model)
 }
 
+/// Where each attachment read here is declared.
+pub(crate) fn attachments(app: &App) -> Vec<crate::span::Span> {
+    app.paperclip_sources
+        .iter()
+        .flat_map(|(_, replaced)| replaced)
+        .filter_map(|(declaration, _)| match declaration {
+            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
+                ExprNode::Send { method, .. } if method.as_str() == "has_attached_file" => Some(expr.span),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     if !locked(app) {
         return;

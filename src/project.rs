@@ -2658,6 +2658,21 @@ fn emits_namespaced_controllers(target: BuildTarget) -> bool {
     matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel)
 }
 
+/// An attachment on a target whose tree has no such runtime. Not Roda, whose tree keeps the declaration to convert.
+fn report_paperclip(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Roda) {
+        return;
+    }
+    for span in crate::ingest::paperclip::attachments(app) {
+        emit::diagnostics::report_unsupported(
+            span,
+            target.as_str(),
+            "has_attached_file",
+            format!("kt-paperclip's attachments are the Ruby-family runtime's; the {} runtime ships none", target.as_str()),
+        );
+    }
+}
+
 /// The gem's bulk insert on a target whose runtime has none.
 fn report_activerecord_import(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
@@ -4511,6 +4526,7 @@ fn target_files_inner(
     report_i18n_table_sites(app, target);
     report_controller_content_type_writers(app, target);
     report_activerecord_import(app, target);
+    report_paperclip(app, target);
     report_controller_layouts(app, target);
     // Snapshot the optional measurement override at the target boundary. The
     // lowerers receive a value; they never consult process-global environment.
