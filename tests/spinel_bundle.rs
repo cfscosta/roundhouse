@@ -187,6 +187,31 @@ fn a_refusal_names_the_case_whose_file_or_test_it_reports() {
 }
 
 #[test]
+fn a_case_that_edits_a_file_it_wrote_shares_a_build_as_if_it_wrote_the_result() {
+    let dir = std::env::temp_dir().join(format!("rh-bundle-own-edits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (base, collected) = (dir.join("base"), dir.join("collected"));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&collected).unwrap();
+    let case = |key: &str, edits: serde_json::Value| {
+        let v = serde_json::json!({"key": key, "test": key, "base": base.to_str().unwrap(), "flags": [], "script": "", "edits": edits});
+        std::fs::write(collected.join(format!("{key}.json")), v.to_string()).unwrap();
+    };
+    let write = |content: &str| serde_json::json!({"write": "lib/gem.rb", "content": content});
+    let edit = |find: &str, with: &str| serde_json::json!({"replace": "lib/gem.rb", "find": find, "with": with});
+    case("a_edited", serde_json::json!([write("one\n"), edit("one\n", "one\ntwo\n")]));
+    case("b_whole", serde_json::json!([write("one\ntwo\n")]));
+    case("c_rewritten", serde_json::json!([write("zero\n"), write("one\n"), edit("one\n", "one\ntwo\n")]));
+    case("d_unedited", serde_json::json!([write("one\n")]));
+    case("e_ambiguous", serde_json::json!([write("one\none\n"), edit("one\n", "two\n")]));
+    assert_eq!(
+        emit_and_run::bundle::planned_keys(&collected, &[]),
+        vec![vec!["a_edited", "b_whole", "c_rewritten"], vec!["d_unedited"], vec!["e_ambiguous"]]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_shard_builds_the_groups_the_plan_made_not_ones_of_its_own_cases() {
     let dir = std::env::temp_dir().join(format!("rh-bundle-groups-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -130,6 +130,247 @@ module ActiveRecord
       rh_shared_integer_list_predicate(qcol, vals, limit)
     end
 
+    # Rails' 2-argument `from(sql_string, subquery_name)`: delegate Relation
+    # sources and 1-arg calls to the shared `from!` so `@from_name` and
+    # `from_names_table?` stay intact, and wrap a String + subquery_name here.
+    alias_method :rh_shared_from!, :from!
+
+    def from!(source, subquery_name = nil)
+      if !source.is_a?(ActiveRecord::Relation) && !subquery_name.nil? && !source.nil?
+        unload_records
+        @from_name = subquery_name.to_s
+        quoted = ActiveRecord.adapter.quote_column_name(@from_name)
+        @from = "(#{source}) #{quoted}"
+        return self
+      end
+      rh_shared_from!(source, subquery_name)
+    end
+
+    # Rails' `where.missing(:assoc)` / `where.associated(:assoc)`. Zero-arg
+    # `where` returns a spawned Relation, so `.missing(...)` / `.associated(...)`
+    # land directly on the Relation and consult the per-model `_missing_join`
+    # table synthesized at Ruby emit time.
+    def missing(*assocs)
+      spawn.missing!(*assocs)
+    end
+
+    def missing!(*assocs)
+      unload_records
+      assocs.flatten.each { |assoc| _apply_missing_join!(assoc, "IS NULL") }
+      self
+    end
+
+    def associated(*assocs)
+      spawn.associated!(*assocs)
+    end
+
+    def associated!(*assocs)
+      unload_records
+      assocs.flatten.each { |assoc| _apply_missing_join!(assoc, "IS NOT NULL") }
+      self
+    end
+
+    def _joined_table_names
+      names = { @table.to_s.delete('"').downcase => true }
+      @joins.each do |frag|
+        text = frag.to_s
+        text.scan(/\bJOIN\s+(?:(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\.)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))(?:\s+(?:AS\s+)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*)))?/i) do |qt, ut, qa, ua|
+          table_name = (qt || ut).to_s.downcase
+          alias_name = (qa || ua).to_s.downcase
+          if !alias_name.empty? && alias_name != "on" && alias_name != "using"
+            names[alias_name] = true
+          elsif !table_name.empty?
+            names[table_name] = true
+          end
+        end
+        text.scan(/\)\s+(?:AS\s+)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))\s+(?:ON|USING)\b/i) do |qa, ua|
+          alias_name = (qa || ua).to_s.downcase
+          names[alias_name] = true unless alias_name.empty?
+        end
+      end
+      names
+    end
+
+    JOIN_BOUNDARY_RE = /\G(?:(?:LEFT|RIGHT|FULL)\s+(?:OUTER\s+)?|INNER\s+|CROSS\s+)?JOIN\b/i
+    JOIN_CLAUSE_HEAD_RE = /\A(?:(?:LEFT|RIGHT|FULL)\s+(?:OUTER\s+)?|INNER\s+|CROSS\s+)?JOIN\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))(?:\s+(?:AS\s+)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*)))?\s+ON\s+/i
+
+    def _parse_join_clauses(sql)
+      text = sql.to_s
+      starts = []
+      pos = 0
+      in_quote = false
+      while pos < text.length
+        ch = text[pos]
+        if ch == "'"
+          if in_quote && text[pos + 1] == "'"
+            pos += 2
+            next
+          end
+          in_quote = !in_quote
+          pos += 1
+          next
+        end
+        if !in_quote && (pos == 0 || text[pos - 1] !~ /[A-Za-z0-9_]/)
+          m = JOIN_BOUNDARY_RE.match(text, pos)
+          if m && m.begin(0) == pos
+            starts << pos
+            pos = m.end(0)
+            next
+          end
+        end
+        pos += 1
+      end
+      return [] if starts.empty?
+
+      clauses = []
+      starts.each_with_index do |st, i|
+        en = i + 1 < starts.length ? starts[i + 1] : text.length
+        seg = text[st...en].strip
+        hm = JOIN_CLAUSE_HEAD_RE.match(seg)
+        next unless hm
+
+        table_name = (hm[1] || hm[2]).to_s.downcase
+        raw_alias = (hm[3] || hm[4] || hm[1] || hm[2]).to_s
+        on_sql = seg[hm.end(0)..].to_s.strip
+        clauses << { table: table_name, alias: raw_alias.downcase, raw_alias: raw_alias, on: on_sql }
+      end
+      clauses
+    end
+
+    def _normalize_join_on(on_sql, alias_map)
+      parts = on_sql.to_s.split(/('[^']*(?:''[^']*)*')/)
+      ordered_aliases = alias_map.sort_by { |k, _| -k.length }
+      normalized = parts.each_with_index.map do |part, idx|
+        next part if idx.odd?
+
+        s = part.gsub(/"([A-Za-z_][A-Za-z0-9_]*)"/, '\1').downcase
+        ordered_aliases.each do |al, ph|
+          s = s.gsub(/\b#{Regexp.escape(al)}\./, "#{ph}.")
+        end
+        s.gsub(/\s+/, " ")
+      end.join.strip
+
+      # Canonicalize simple conjunctive `AND` predicates (no `OR` or parens
+      # outside string literals) so `a = b AND c = d` matches `d = c AND b = a`.
+      code_only = normalized.split(/('[^']*(?:''[^']*)*')/).each_with_index.select { |_, i| i.even? }.map(&:first).join(" ")
+      return normalized if code_only.include?("(") || code_only.include?(")") || code_only =~ /\bor\b/
+
+      conjuncts = []
+      cur = +""
+      normalized.split(/('[^']*(?:''[^']*)*')/).each_with_index do |part, idx|
+        if idx.odd?
+          cur << part
+        else
+          segs = part.split(/\band\b/)
+          cur << segs.first.to_s
+          segs[1..].to_a.each do |rest|
+            conjuncts << cur.strip
+            cur = +rest
+          end
+        end
+      end
+      conjuncts << cur.strip unless cur.strip.empty?
+
+      conjuncts.map do |c|
+        c_parts = c.split(/('[^']*(?:''[^']*)*')/)
+        eq_count = c_parts.each_with_index.sum { |p, i| i.even? ? p.scan(/(?<![<>!=])=(?!=)/).length : 0 }
+        if eq_count == 1
+          left = +""
+          right = nil
+          c_parts.each_with_index do |p, i|
+            if right
+              right << p
+            elsif i.odd?
+              left << p
+            elsif (m = p.match(/(?<![<>!=])=(?!=)/))
+              left << p[0...m.begin(0)]
+              right = +p[m.end(0)..]
+            else
+              left << p
+            end
+          end
+          "#{left.strip} = #{right.strip}"
+        else
+          c
+        end
+      end.sort.join(" and ")
+    end
+
+    def _find_matching_join_alias(join_sql)
+      target_hops = _parse_join_clauses(join_sql)
+      return nil if target_hops.empty?
+
+      existing_hops = @joins.flat_map { |frag| _parse_join_clauses(frag) }
+      return nil if existing_hops.empty?
+
+      match_step = lambda do |hop_idx, target_map, existing_map|
+        t_hop = target_hops[hop_idx]
+        t_map = target_map.merge(t_hop[:alias] => "__rh_hop_#{hop_idx}")
+        t_norm = _normalize_join_on(t_hop[:on], t_map)
+        existing_hops.each do |e_hop|
+          next if existing_map.key?(e_hop[:alias])
+          next unless e_hop[:table] == t_hop[:table]
+
+          e_map = existing_map.merge(e_hop[:alias] => "__rh_hop_#{hop_idx}")
+          next unless _normalize_join_on(e_hop[:on], e_map) == t_norm
+
+          if hop_idx == target_hops.length - 1
+            return e_hop[:raw_alias]
+          else
+            found = match_step.call(hop_idx + 1, t_map, e_map)
+            return found if found
+          end
+        end
+        nil
+      end
+
+      match_step.call(0, {}, {})
+    end
+
+    def _replace_sql_identifier(sql, old_ident, new_ident)
+      sql.split(/('[^']*(?:''[^']*)*')/).each_with_index.map do |part, idx|
+        idx.odd? ? part : part.gsub(old_ident, new_ident)
+      end.join
+    end
+
+    def _apply_missing_join!(assoc, null_predicate)
+      spec = @model.respond_to?(:_missing_join) ? @model._missing_join(assoc.to_sym) : nil
+      raise ArgumentError, "Association named '#{assoc}' was not found on #{@model.name}" if spec.nil?
+      join_sql = spec[0].dup
+      pk_col = spec[1].dup
+      assoc_name = assoc.to_s
+      if @joins.include?(join_sql)
+        # Exact join fragment already present.
+      elsif (existing_alias = _find_matching_join_alias(join_sql))
+        # Reuse an existing semantically matching association join (e.g.
+        # `Post.joins(:comments).where.associated(:comments)`) so we apply the
+        # null predicate to its identifier instead of appending a second join
+        # that multiplies child rows.
+        quoted_old = %("#{assoc_name}")
+        quoted_existing = %("#{existing_alias}")
+        pk_col = pk_col.gsub(quoted_old, quoted_existing)
+      else
+        used = _joined_table_names
+        # Disambiguate the target association alias when `@table` or an earlier
+        # join exposes the same table/alias name for a different relation.
+        if used[assoc_name.downcase]
+          idx = @joins.length
+          fresh = "__rh_#{assoc_name}_#{idx}"
+          while used[fresh.downcase]
+            idx += 1
+            fresh = "__rh_#{assoc_name}_#{idx}"
+          end
+          quoted_old = %("#{assoc_name}")
+          quoted_new = %("#{fresh}")
+          join_sql = _replace_sql_identifier(join_sql, quoted_old, quoted_new)
+          pk_col = pk_col.gsub(quoted_old, quoted_new)
+        end
+        joins!(join_sql)
+      end
+      where_args!("#{pk_col} #{null_predicate}", [])
+    end
+    private :_joined_table_names, :_parse_join_clauses, :_normalize_join_on, :_find_matching_join_alias, :_replace_sql_identifier, :_apply_missing_join!
+
     # Rails' `QueryMethods#select`: with a block and no column specs, delegates
     # to `Enumerable#select` over the loaded records (`rel.select { |r| ... }`);
     # otherwise delegates to the SQL projection in the shared Relation.
@@ -991,6 +1232,9 @@ module ActiveRecord
         when :has_many, :has_one
           if model.respond_to?(:"_preload_batch_#{name}") && !model.respond_to?(:"_preload_scoped_#{name}?")
             out = preload_scoped_direct_children(group, refl, name, loaded_m, setter_m, target_m, scope)
+          elsif refl.macro == :has_one
+            # Not read through its reader, which answers a record already found without `scope:`.
+            raise NotImplementedError, "Preloader scope: is not supported for has_one :#{name}, which has a scope, `as:` or `through:` of its own"
           else
             # Scoped association (e.g. `has_many :active_cards, -> { ... }`):
             # merge the preloader scope onto the association's relation (or

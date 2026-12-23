@@ -12406,9 +12406,10 @@ pub(crate) fn apply_rich_text_record_touch(lcs: &mut [LibraryClass], app: &App) 
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
         for (_, attr) in crate::lower::rich_text::rich_text_attrs(model) {
             let slot = Symbol::from(format!("__rich_text_{}", attr.as_str()));
+            let builder = format!("build_rich_text_{}", attr.as_str());
             let writers = [
                 format!("rich_text_{}", attr.as_str()),
-                format!("build_rich_text_{}", attr.as_str()),
+                builder.clone(),
                 format!("_preload_rich_text_{}", attr.as_str()),
             ];
             for m in lc.methods.iter_mut() {
@@ -12416,7 +12417,56 @@ pub(crate) fn apply_rich_text_record_touch(lcs: &mut [LibraryClass], app: &App) 
                     continue;
                 }
                 adopt_after_slot_writes(&mut m.body, &slot);
+                if m.name.as_str() == builder {
+                    clear_rich_text_body_change(&mut m.body);
+                }
             }
+        }
+    }
+}
+
+/// In `build_rich_text_<attr>`, insert `record.clear_attribute_change("body")`
+/// right after `record.body = ""` so lazily building an empty rich text on read
+/// (`record.content`) does not mark `body` as having a pending change
+/// (`will_save_change_to_body? == false`, matching Rails).
+fn clear_rich_text_body_change(e: &mut Expr) {
+    e.node.for_each_child_mut(&mut clear_rich_text_body_change);
+    let ExprNode::Seq { exprs } = &mut *e.node else { return };
+    let mut i = 0;
+    while i < exprs.len() {
+        let recv_var = match &*exprs[i].node {
+            ExprNode::Assign {
+                target: LValue::Attr { recv, name },
+                value,
+            } if name.as_str() == "body"
+                && matches!(&*value.node, ExprNode::Lit { value: Literal::Str { value } } if value.is_empty()) =>
+            {
+                Some(recv.clone())
+            }
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "body="
+                    && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value: Literal::Str { value } } if value.is_empty())) =>
+            {
+                Some(r.clone())
+            }
+            _ => None,
+        };
+        if let Some(recv) = recv_var {
+            let span = exprs[i].span;
+            let clear = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(recv),
+                    method: Symbol::from("clear_attribute_change"),
+                    args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Str { value: "body".to_string() } })],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            exprs.insert(i + 1, clear);
+            i += 2;
+        } else {
+            i += 1;
         }
     }
 }
@@ -18412,6 +18462,87 @@ fn boolean_cast_body(col: &Symbol) -> Expr {
 // benchmark's build-then-render flows are unaffected).
 /// Synthesize runtime batch loaders when includes hints occur, leaving
 /// associations whose restrictions cannot be preserved to their lazy readers.
+/// Synthesize `def self._missing_join(assoc)` on every model class with
+/// associations so CRuby's runtime `Relation#missing(:assoc)` and
+/// `Relation#associated(:assoc)` (`where.missing` / `where.associated`) can
+/// resolve association LEFT OUTER JOIN SQL + target primary key even on
+/// dynamic relation receivers.
+pub(crate) fn apply_missing_join_lowering(lcs: &mut [LibraryClass], app: &App) {
+    if app.models.is_empty() {
+        return;
+    }
+    let reg = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+    let specs = reg.missing_joins();
+    if specs.is_empty() {
+        return;
+    }
+    let parents = reg.model_parents();
+    let mut by_model: std::collections::BTreeMap<&ClassId, std::collections::BTreeMap<&str, (&str, &str)>> =
+        std::collections::BTreeMap::new();
+    for ((model, assoc), (join_sql, pk_col)) in specs {
+        by_model
+            .entry(model)
+            .or_default()
+            .insert(assoc.as_str(), (join_sql.as_str(), pk_col.as_str()));
+    }
+    let mut declared_by_model: std::collections::BTreeMap<&ClassId, std::collections::BTreeSet<&str>> =
+        std::collections::BTreeMap::new();
+    for m in &app.models {
+        let set = declared_by_model.entry(&m.name).or_default();
+        for a in m.associations() {
+            set.insert(a.name().as_str());
+        }
+    }
+    for lc in lcs.iter_mut() {
+        if lc.methods.iter().any(|m| m.name.as_str() == "_missing_join" && m.receiver == MethodReceiver::Class) {
+            continue;
+        }
+        let mut merged: std::collections::BTreeMap<&str, (&str, &str)> = std::collections::BTreeMap::new();
+        let mut had_declared_shadow = false;
+        let chain: Vec<&ClassId> = std::iter::successors(Some(&lc.name), |c| parents.get(*c))
+            .take(parents.len() + 1)
+            .collect();
+        for class in chain.into_iter().rev() {
+            // A subclass redeclaring an ancestor's association (even with an
+            // unrenderable scope or unsupported kind removed by `scope_join_tails`)
+            // shadows the parent's `_missing_join` spec rather than inheriting it.
+            if let Some(declared) = declared_by_model.get(class) {
+                for &assoc in declared {
+                    if merged.remove(assoc).is_some() {
+                        had_declared_shadow = true;
+                    }
+                }
+            }
+            if let Some(entries) = by_model.get(class) {
+                for (&assoc, &pair) in entries {
+                    merged.insert(assoc, pair);
+                }
+            }
+        }
+        if merged.is_empty() && !had_declared_shadow {
+            continue;
+        }
+        let src = if merged.is_empty() {
+            String::from("def self._missing_join(_assoc)\n  nil\nend\n")
+        } else {
+            let mut s = String::from("def self._missing_join(assoc)\n  case assoc\n");
+            for (assoc, (join_sql, pk_col)) in merged {
+                s.push_str(&format!(
+                    "  when :{assoc}\n    [{}, {}]\n",
+                    super::expr::ruby_str_literal(join_sql),
+                    super::expr::ruby_str_literal(pk_col),
+                ));
+            }
+            s.push_str("  else\n    nil\n  end\nend\n");
+            s
+        };
+        let parsed = crate::runtime_src::parse_methods(&src).unwrap_or_else(|e| {
+            panic!("apply_missing_join_lowering: generated source failed to parse: {e}\n{src}")
+        });
+        lc.methods.extend(parsed);
+    }
+}
+
 pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::Association;
 
@@ -19699,6 +19830,8 @@ end
             // owner's hop records, and an owner already holding its target
             // keeps it; when every owner does, nothing runs.
             PreloadKind::ThroughHop { target, hop, hop_many, hop_model, source, source_many, one, apart, distinct, readonly } => {
+                // Not read as direct children by `Preloader#preload_scoped_assoc`: the rows hold no key of the owner.
+                let _ = write!(src, "\ndef self._preload_scoped_{name}?\n  true\nend\n");
                 let for_hops = |body: &str| {
                     if *hop_many {
                         format!("    r.{hop}_target.each do |h|\n{body}\n    end")
