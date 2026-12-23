@@ -1248,7 +1248,7 @@ fn push_reader(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol) {
                     exprs: vec![
                         syn(ExprNode::Assign {
                             target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: pending_local.clone() },
-                            value: syn(ExprNode::Ivar { name: pending_ivar }),
+                            value: syn(ExprNode::Ivar { name: pending_ivar.clone() }),
                         }),
                         syn(ExprNode::If {
                             cond: syn(ExprNode::Send {
@@ -1264,12 +1264,20 @@ fn push_reader(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol) {
                                 block: None,
                                 parenthesized: false,
                             }),
-                            then_branch: syn(ExprNode::Send {
-                                recv: Some(var(&fresh)),
-                                method: Symbol::from("stage_blob"),
-                                args: vec![var(&pending_local)],
-                                block: None,
-                                parenthesized: true,
+                            then_branch: syn(ExprNode::Seq {
+                                exprs: vec![
+                                    syn(ExprNode::Send {
+                                        recv: Some(var(&fresh)),
+                                        method: Symbol::from("stage_blob"),
+                                        args: vec![var(&pending_local)],
+                                        block: None,
+                                        parenthesized: true,
+                                    }),
+                                    syn(ExprNode::Assign {
+                                        target: crate::expr::LValue::Ivar { name: pending_ivar },
+                                        value: syn(ExprNode::Lit { value: Literal::Nil }),
+                                    }),
+                                ],
                             }),
                             else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
                         }),

@@ -1653,6 +1653,7 @@ module ActiveStorage
       load_row
       current = @blob
       if !(current.nil?) && current.id == blob.id
+        @staged = nil
         @replaced = true
         return nil
       end
@@ -1664,6 +1665,7 @@ module ActiveStorage
         "blob_id" => blob.id,
         "created_at" => ActiveSupport.db_now,
       })
+      @staged = nil
       @row_loaded = false
       @replaced = true
       nil
