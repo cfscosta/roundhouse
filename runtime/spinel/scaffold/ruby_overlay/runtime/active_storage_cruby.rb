@@ -483,6 +483,21 @@ module ActiveStorage
       true
     end
 
+    # Rails' `ActiveStorage::Blob#upload_without_unfurling(io)`: writes raw
+    # bytes to the storage service for an already-built/saved blob without
+    # re-running metadata unfurling.
+    def upload_without_unfurling(io)
+      io.rewind if io.respond_to?(:rewind)
+      data = io.is_a?(String) ? io : io.read.to_s
+      if @key.nil? || @key.empty?
+        key = Blob.generate_key(@filename, data.bytesize)
+        key = SecureRandom.base36(28) if Blob.service.exist?(key)
+        @key = key
+      end
+      Blob.service.upload(@key, StringIO.new(data))
+      self
+    end
+
     # Rails' `has_many :attachments` on `ActiveStorage::Blob`: returns a
     # queryable collection over `active_storage_attachments WHERE blob_id = id`
     # so cleanup helpers (`blob.attachments.exists?`, `.count`, `.to_a`) work.

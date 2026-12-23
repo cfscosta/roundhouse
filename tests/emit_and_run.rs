@@ -946,6 +946,10 @@ mod validates_symbol_or_conditions;
 mod private_helper_escape;
 #[path = "emit_and_run/data_block_constants.rs"]
 mod data_block_constants;
+#[path = "support/bulk_write_row_selection_app.rs"]
+mod bulk_write_row_selection_app;
+#[path = "emit_and_run/bulk_write_row_selection.rs"]
+mod bulk_write_row_selection;
 #[path = "emit_and_run/has_many_delete_all.rs"]
 mod has_many_delete_all;
 #[path = "emit_and_run/has_many_build_through_local.rs"]
@@ -23206,6 +23210,10 @@ mod controller_append_callbacks;
 mod routing_method_boot_state;
 #[path = "emit_and_run/boot_base_mixins.rs"]
 mod boot_base_mixins;
+#[path = "support/core_ext_calls_app.rs"]
+mod core_ext_calls_app;
+#[path = "emit_and_run/core_ext_calls.rs"]
+mod core_ext_calls;
 #[path = "emit_and_run/array_grep_extract_options.rs"]
 mod array_grep_extract_options;
 #[path = "emit_and_run/load_time_string_definer.rs"]

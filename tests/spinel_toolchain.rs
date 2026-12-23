@@ -186,6 +186,10 @@ mod json_changed_in_place;
 mod webauthn_lib;
 #[path = "spinel_toolchain/webauthn_native.rs"]
 mod webauthn_native;
+#[path = "support/core_ext_calls_app.rs"]
+mod core_ext_calls_app;
+#[path = "spinel_toolchain/core_ext_calls.rs"]
+mod core_ext_calls;
 #[path = "support/view_component_gem.rs"]
 mod view_component_gem;
 #[path = "spinel_toolchain/view_component.rs"]
@@ -428,6 +432,10 @@ mod sqlite3_batch_transaction_contract;
 mod sqlite3_batch_transaction;
 #[path = "support/update_all_sql_literal.rs"]
 mod update_all_sql_literal_contract;
+#[path = "support/bulk_write_row_selection_app.rs"]
+mod bulk_write_row_selection_app;
+#[path = "spinel_toolchain/bulk_write_row_selection.rs"]
+mod bulk_write_row_selection;
 #[path = "spinel_toolchain/update_all_sql_literal.rs"]
 mod update_all_sql_literal;
 #[path = "support/campfire_caches.rs"]
