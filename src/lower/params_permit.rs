@@ -22,6 +22,11 @@ pub fn apply_params_permit_lowering(app: &mut App) {
         }
     }
     super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, owner.and_then(|o| lists.get(o)).unwrap_or(&none)));
+}
+
+/// [`keyed_calls_on_parameters`] over the bodies outside controllers. Not with the permits above: `params_merge` first
+/// takes a merge into a permitted params object, which it knows by its `merge` (campfire's `FirstRun`).
+pub fn apply_keyed_calls_on_parameters(app: &mut App) {
     // Not controllers: their lowering still reads `merge` / `except` on a permitted local as written.
     for model in &mut app.models {
         for item in &mut model.body {
@@ -55,7 +60,20 @@ fn keyed_calls_on_parameters(expr: &mut Expr) {
     let reverse = expr.decisions & crate::expr::REVERSE_MERGE != 0;
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else { return };
     let names_symbols = !args.is_empty() && args.iter().all(|a| sym_name(a).is_some());
+    let held = |e: &Expr| matches!(&*e.node, ExprNode::Send { .. }) && is_handed(e);
     let (via, args) = match (method.as_str(), args.as_slice()) {
+        // `options.merge(a: 1)[:scope]`, whose key the reads above took for a request's String.
+        ("[]" | "key?" | "has_key?" | "fetch", [key]) if held(r) && (sym_name(key).is_some() || str_name(key).is_some()) => {
+            let name = sym_name(key).or_else(|| str_name(key)).unwrap_or_default();
+            let mut sym = Expr::new(key.span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name.as_str()) } });
+            sym.ty = Some(Ty::Sym);
+            let via = match method.as_str() {
+                "[]" => "indifferent_read",
+                "fetch" => "indifferent_fetch",
+                _ => "indifferent_key?",
+            };
+            (via, vec![r.clone(), sym])
+        }
         ("merge", [defaulted]) if reverse && is_symbol_keyed_hash(r) && is_handed(defaulted) => {
             ("indifferent_defaults", vec![defaulted.clone(), r.clone()])
         }
@@ -1112,6 +1130,13 @@ fn allowed_scalars(span: crate::span::Span, recv: &Expr, names: Vec<String>) -> 
     list.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
     let params_const = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
     send(span, Some(params_const), "allowed_scalars", vec![recv.clone(), list])
+}
+
+fn str_name(e: &Expr) -> Option<String> {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+        _ => None,
+    }
 }
 
 fn sym_name(e: &Expr) -> Option<String> {
