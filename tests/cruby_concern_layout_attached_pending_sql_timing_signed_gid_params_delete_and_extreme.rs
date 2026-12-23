@@ -53,6 +53,10 @@ fn cruby_concern_layout_attached_pending_sql_timing_signed_gid_params_delete_and
     t.bigint :blob_id, null: false
     t.datetime :created_at, null: false
   end
+  create_table :active_storage_variant_records do |t|
+    t.bigint :blob_id, null: false
+    t.string :variation_digest, null: false
+  end
 end
 "#,
         )
@@ -225,6 +229,28 @@ class NewsControllerTest < ActionDispatch::IntegrationTest
     assert parsed
     assert_equal reloaded.binary.blob.id, parsed.find.id
     assert_nil SignedGlobalID.parse(sgid, for: "wrong-purpose")
+    # Regression: omitting `for:` defaults to "default" (does not accept attachable-purpose sgid).
+    assert_nil SignedGlobalID.parse(sgid)
+    default_sgid = GlobalID.signed("Board", Board.create!(name: "GidBoard", visibility: "public").id, "default")
+    default_parsed = SignedGlobalID.parse(default_sgid)
+    assert default_parsed
+    assert_equal "GidBoard", default_parsed.find.name
+
+    # Regression: registered custom GlobalID locator returning nil is terminal.
+    b_custom = Board.create!(name: "BlockedByLocator", visibility: "private")
+    GlobalID::Locator.use("blocked_app") { |_gid| nil }
+    custom_parsed = SignedGlobalID.new("Board", b_custom.id, "blocked_app")
+    assert_nil custom_parsed.find
+
+    # Regression: persisted record with staged pending blob clears pending on direct attach.
+    reloaded.stage_binary("STAGED-V2", "v2sha")
+    direct_blob = ActiveStorage::Blob.create_and_upload!(
+      io: StringIO.new("DIRECT-V3"),
+      filename: "v3.bin",
+      content_type: "application/octet-stream"
+    )
+    reloaded.binary.attach(direct_blob)
+    assert_equal "DIRECT-V3", reloaded.binary.download
   end
 
   test "SQL notifications carry positive durations and Rails.root matches caller_locations" do
