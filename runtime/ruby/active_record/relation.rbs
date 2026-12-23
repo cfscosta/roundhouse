@@ -149,6 +149,7 @@ module ActiveRecord
     def from_source: () -> String
     def aggregate_column: (String column) -> String
     def from_names_table?: () -> bool
+    def from_contains_join?: () -> bool
     def word_char?: (String char) -> bool
 
     # The association scope (`where_scope`) and what it presets on a

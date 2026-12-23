@@ -103,6 +103,7 @@ fn forwarded_block_may_be_nil(ty: &Ty) -> bool {
 
 mod class_side_miss;
 mod diagnostic;
+mod imported_errors;
 mod session_keys;
 pub(crate) use session_keys::app_session_key_types;
 pub(crate) use diagnostic::some_operands_take_it;
@@ -3379,6 +3380,17 @@ impl<'a> BodyTyper<'a> {
                 let recv_ty = match recv.as_mut() {
                     Some(r) => Some(self.analyze_receiver(r, ctx)),
                     None => ctx.self_ty.clone(),
+                };
+                // An untyped `object.errors` whose block imports what it yields (see `imported_errors`).
+                let recv_ty = match recv.as_mut() {
+                    Some(r) => match self.imported_errors_ty(r, recv_ty.as_ref(), method, block.as_ref(), ctx) {
+                        Some(errors) => {
+                            r.ty = Some(errors.clone());
+                            Some(errors)
+                        }
+                        None => recv_ty,
+                    },
+                    None => recv_ty,
                 };
                 // `Time.find_zone("UTC").iso8601(…)`: a lookup by a literal Rails zone name, called on
                 // directly with a method only a zone answers, dispatches on the zone. Where no zone
