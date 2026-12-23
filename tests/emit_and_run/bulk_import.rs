@@ -29,11 +29,14 @@ fn an_option_the_runtime_lacks_is_reported() {
 /// Without the gem, or with a method of its own, the name means nothing special and nothing ships.
 #[test]
 fn only_a_call_the_gem_answers_brings_the_runtime() {
-    let (_, errors) = app().write("Gemfile.lock", "GEM\n  specs:\n\nDEPENDENCIES\n").emit(roundhouse::project::BuildTarget::Ruby);
-    assert!(errors.iter().any(|e| e.contains("import")), "{errors:#?}");
+    let (emitted, _) = app().write("Gemfile.lock", "GEM\n  specs:\n\nDEPENDENCIES\n").emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(!emitted.join("runtime/active_record/import.rb").exists());
 
     let own = "class Tag < ApplicationRecord\n  belongs_to :team\n\n  def self.import(text)\n    text.length\n  end\nend\n";
-    let (emitted, errors) = app().write("app/models/tag.rb", own).emit(roundhouse::project::BuildTarget::Ruby);
+    let (emitted, errors) = app()
+        .write("app/models/tag.rb", own)
+        .write("app/models/loader.rb", "class Loader\nend\n")
+        .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.is_empty(), "{errors:#?}");
     assert!(!emitted.join("runtime/active_record/import.rb").exists());
     assert!(!std::fs::read_to_string(emitted.join("app/models/tag.rb")).unwrap().contains("_bulk_importing?"));

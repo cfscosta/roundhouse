@@ -136,10 +136,11 @@ module ActiveRecord
         missing = names.reject { |c| given.key?(c) }
         extra = extra_keys ? [] : given.keys.reject { |k| names.include?(k) }
         raise ArgumentError, _import_mismatch(names, extra, missing, extra_keys) unless missing.empty? && extra.empty?
-        names.each { |c| record[c] = given[c] }
+        # Not a String name: the models' sidecars declare a Symbol, which Spinel takes at its word.
+        names.each { |c| record[c.to_sym] = given[c] }
       else
         raise ArgumentError, "Number of values (#{row.length}) exceeds number of columns (#{names.length})" if row.length > names.length
-        names.each_with_index { |c, i| record[c] = row[i] }
+        names.each_with_index { |c, i| record[c.to_sym] = row[i] }
       end
       record
     end
@@ -261,7 +262,7 @@ module ActiveRecord
       if records.length == ids.length
         records.each_with_index do |record, i|
           record.id = ids[i]
-          stamps.each { |c| record[c] = now if record[c].nil? }
+          stamps.each { |c| record[c.to_sym] = now if record[c.to_sym].nil? }
         end
       end
       records.each do |record|

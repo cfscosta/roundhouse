@@ -125,6 +125,9 @@ fn refusal(call: &Expr) -> Option<String> {
         return Some(format!("`{}` given a splat or a block is not modeled", method.as_str()));
     }
     for arg in args {
+        if matches!(&*arg.node, ExprNode::KeywordSplat { .. }) {
+            return Some(format!("`{}` given options whose names are not written out is not modeled", method.as_str()));
+        }
         let ExprNode::Hash { entries, .. } = &*arg.node else {
             // An options Hash built elsewhere: the gem reads the last argument, whichever Hash it is.
             if positional(arg) && matches!(&arg.ty, Some(Ty::Hash { .. } | Ty::Record { .. })) {

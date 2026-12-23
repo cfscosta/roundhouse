@@ -147,9 +147,9 @@ pub(crate) const ROWS: &str = r##"def check(what, got, want)
   raise "#{what}: #{got.inspect}, want #{want.inspect}" unless got == want
 end
 team = Team.create!(name: "t")
-Tag.import([{ team_id: team.id, name: "h1", kind: "b", day: "2026-01-03" }, { team_id: team.id, name: nil, kind: "a", day: nil }])
+Tag.import([{ team_id: team.id, name: "h1", kind: "b", day: "2026-01-03", meta: { "b" => 1 } }, { team_id: team.id, name: nil, kind: "a", day: nil, meta: nil }])
 row = Tag.find_by(name: "h1")
-check "a hash is cast", [row.kind, row.day.to_s, row.n], ["b", "2026-01-03", 7]
+check "a hash is cast", [row.kind, row.day.to_s, row.n, row.meta], ["b", "2026-01-03", 7, { "b" => 1 }]
 check "an invalid hash is left out", Tag.count, 1
 Tag.import([:team_id, :name], [[team.id, "c1"], [team.id, "c2"]])
 check "rows", Tag.where(name: ["c1", "c2"]).count, 2
