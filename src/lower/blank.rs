@@ -208,26 +208,6 @@ pub(crate) fn ground_jbuilder_values(body: &mut Expr, defs: &AppDefinitions) -> 
     changed
 }
 
-/// What the app answers for a predicate above a model, where it answers
-/// anything: the two cases want opposite things of this pass.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Answered {
-    /// A class of the app declares the predicate itself, somewhere up the
-    /// model's chain. Ruby dispatches to it, so the call is left as it
-    /// stands and this pass answers nothing over it.
-    Dispatch,
-    /// Nothing up there declares the predicate, but something declares a
-    /// method the shared runtime predicate would reach for a record — an
-    /// `empty?`, or the `respond_to?` family that can put one there — or a
-    /// module of the app declares one of those or the predicate itself,
-    /// which says nothing about THIS model's chain. Then the grounding
-    /// this file already had stands: handing such a record to the shared
-    /// predicate would ask the app a question Rails never asks it, and
-    /// leaving a call the model may not answer would not compile where the
-    /// target needs a method to exist.
-    Keep,
-}
-
 /// Which classes define their own `blank?`/`present?`/`presence`
 /// (leave the dispatch alone) or an `empty?` (ground through it).
 /// Keyed by the class name's last segment — the same resolution
@@ -247,18 +227,19 @@ pub(crate) struct AppDefinitions {
     /// Not a subset of `records`: the two are read for different questions,
     /// and a model with its own `nil?` is only in this one.
     nil_overridden: HashSet<ClassId>,
-    /// What the app answers for `blank?` above a model, and for `present?`,
-    /// where it answers anything at all. An INHERITED method is invisible to
-    /// `own_predicate` and `own_empty`, which hold the class that declares one
+    /// The models a class of the app declares `blank?` for above the model
+    /// itself, and those it declares `present?` for. An INHERITED method is
+    /// invisible to `own_predicate`, which holds the class that declares one
     /// under its own name, so this is what the grounding arm asks before it
-    /// answers over a record: where the app answers for itself, nothing here
-    /// may answer for it. One predicate says nothing about the other —
-    /// `ActiveRecord::Core` declares both, and an app that overrides `blank?`
-    /// leaves `present?` as Rails has it — so they are asked apart.
-    /// `presence` needs neither: the arm does not take it. Both are empty
-    /// where `nil_overridden` is, which is the only thing read beside them.
-    blank_answered: crate::det::HashMap<ClassId, Answered>,
-    present_answered: crate::det::HashMap<ClassId, Answered>,
+    /// answers over a record: where the app declares the predicate, Ruby
+    /// dispatches to it and the call is left standing. One predicate says
+    /// nothing about the other — `ActiveRecord::Core` declares both, and an
+    /// app that overrides `blank?` leaves `present?` as Rails has it — so
+    /// they are two sets. `presence` needs neither: the arm does not take
+    /// it. Both are empty where `nil_overridden` is, which is the only thing
+    /// read beside them.
+    blank_dispatch: HashSet<ClassId>,
+    present_dispatch: HashSet<ClassId>,
     /// `(Model, column)` pairs held nilable at `@<col>_raw` for a presence
     /// check (`validations::hold_unset_presence_columns`), whose public getter
     /// returns a non-nil fallback (`0`). `blank?` / `present?` / `presence`
@@ -278,22 +259,12 @@ pub(crate) struct AppDefinitions {
 /// question, and below it, for each predicate, the methods whose
 /// declaration above a model means the app answers that predicate there.
 const NIL_Q: &[&str] = &["nil?"];
-/// Beside the predicate itself, every method the shared one can reach for
-/// a record: its last arm is `value.respond_to?(:empty?) ? !!value.empty?
-/// : false`, so an app's `empty?` would answer there — where Rails answers
-/// ActiveRecord's `false` and asks nothing — and its `respond_to?`,
-/// `respond_to_missing?` or `method_missing` could put an `empty?` there
-/// that the class does not declare. `own_empty` is blind to an inherited
-/// one for the same reason `own_predicate` is: both hold the class that
-/// declares the method, not the model under it. A model that declares any
-/// of them keeps the answer it has today.
-const BLANK_Q: &[&str] = &["blank?", "empty?", "respond_to?", "respond_to_missing?", "method_missing"];
-const PRESENT_Q: &[&str] =
-    &["present?", "empty?", "respond_to?", "respond_to_missing?", "method_missing"];
-/// The predicate alone, which is the only name whose answer Ruby would
-/// take from the app for this call. A class that declares it up the chain
-/// answers it, so the call is left where it is; the names above it are not
-/// that answer, only the chance of one.
+/// The predicate alone, which is the only name whose answer Ruby takes
+/// from the app for this call. A class that declares it up the chain
+/// answers it, so the call is left where it is. An `empty?` up there is
+/// NOT that answer: `ActiveRecord::Core` declares `blank?` and `present?`,
+/// so a record never reaches `Object#blank?` and its `empty?` is never
+/// asked — which is what the shared predicate's record arm now says too.
 const BLANK_OWN: &[&str] = &["blank?"];
 const PRESENT_OWN: &[&str] = &["present?"];
 
@@ -413,30 +384,17 @@ impl AppDefinitions {
         } else {
             HashSet::default()
         };
-        let a_module_declares = |names: &[&str]| {
-            classes
-                .values()
-                .any(|info| info.is_module && info.instance_methods.keys().any(|n| names.contains(&n.as_str())))
-        };
         // Only over `nil_overridden`: nothing else is ever looked up here,
         // and an app with no null object walks no chain at all.
-        let answered_above = |own: &[&str], all: &[&str]| -> crate::det::HashMap<ClassId, Answered> {
-            let a_module_answers = a_module_declares(all);
+        let declared_above = |own: &[&str]| -> HashSet<ClassId> {
             nil_overridden
                 .iter()
-                .filter_map(|id| {
-                    if registry_chain_declares(classes, id, own) {
-                        Some((id.clone(), Answered::Dispatch))
-                    } else if a_module_answers || registry_chain_declares(classes, id, all) {
-                        Some((id.clone(), Answered::Keep))
-                    } else {
-                        None
-                    }
-                })
+                .filter(|id| registry_chain_declares(classes, id, own))
+                .cloned()
                 .collect()
         };
-        let blank_answered = answered_above(BLANK_OWN, BLANK_Q);
-        let present_answered = answered_above(PRESENT_OWN, PRESENT_Q);
+        let blank_dispatch = declared_above(BLANK_OWN);
+        let present_dispatch = declared_above(PRESENT_OWN);
         let current_attributes: HashSet<String> = classes
             .iter()
             .filter(|(_, info)| info.is_current_attributes)
@@ -447,8 +405,8 @@ impl AppDefinitions {
             own_empty,
             records,
             nil_overridden,
-            blank_answered,
-            present_answered,
+            blank_dispatch,
+            present_dispatch,
             held_unset: HashSet::default(),
             current_attributes,
             runtime_strings: true,
@@ -513,38 +471,18 @@ impl AppDefinitions {
         } else {
             HashSet::default()
         };
-        // Which models have a predicate of the app's own above them. An
-        // inherited one is invisible to `own_predicate`, which holds the
-        // class that declares it under its own name, and the null-object
+        // Which models a class of the app declares the PREDICATE for above
+        // them. An inherited one is invisible to `own_predicate`, which holds
+        // the class that declares it under its own name, and the null-object
         // idiom is to declare it beside the `nil?` (`def blank? = nil?`):
-        // there Rails answers through that `blank?`, and the nil test the
-        // record already gets answers with it. A module's predicate is the
-        // including model's too, and sits in a class of its own, so one
-        // anywhere in the app covers every record — as with `nil?`.
-        let a_module_declares = |names: &[&str]| {
-            app.library_classes
-                .iter()
-                .any(|lc| lc.is_module && lc.methods.iter().any(|m| names.contains(&m.name.as_str())))
+        // there Rails answers through that `blank?`, so the call has to
+        // reach it. Only over `nil_overridden`: nothing else is looked up
+        // here, and an app with no null object walks no chain at all.
+        let declared_above = |own: &[&str]| -> HashSet<ClassId> {
+            nil_overridden.iter().filter(|id| chain_declares(app, id, own)).cloned().collect()
         };
-        // Only over `nil_overridden`: nothing else is ever looked up here,
-        // and an app with no null object walks no chain at all.
-        let answered_above = |own: &[&str], all: &[&str]| -> crate::det::HashMap<ClassId, Answered> {
-            let a_module_answers = a_module_declares(all);
-            nil_overridden
-                .iter()
-                .filter_map(|id| {
-                    if chain_declares(app, id, own) {
-                        Some((id.clone(), Answered::Dispatch))
-                    } else if a_module_answers || chain_declares(app, id, all) {
-                        Some((id.clone(), Answered::Keep))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
-        let blank_answered = answered_above(BLANK_OWN, BLANK_Q);
-        let present_answered = answered_above(PRESENT_OWN, PRESENT_Q);
+        let blank_dispatch = declared_above(BLANK_OWN);
+        let present_dispatch = declared_above(PRESENT_OWN);
         let current_attributes: HashSet<String> = app
             .current_attribute_classes
             .iter()
@@ -555,8 +493,8 @@ impl AppDefinitions {
             own_empty,
             records,
             nil_overridden,
-            blank_answered,
-            present_answered,
+            blank_dispatch,
+            present_dispatch,
             held_unset,
             current_attributes,
             runtime_strings,
@@ -990,14 +928,15 @@ fn try_rewrite(
         // `Article.create!(attrs).blank?` — falls through the purity gate
         // below and keeps the call it came with, and on this family that
         // call reaches the real method.
-        // And only where the app does not declare THIS predicate above the
-        // model: one it declares there overrides ActiveRecord's, and that
-        // is the answer Rails gives (`blank_answered`, `present_answered`).
-        let answered_above =
-            if matches!(pred, Pred::Blank) { &defs.blank_answered } else { &defs.present_answered };
+        // And where the app DECLARES this predicate above the model, the
+        // call is left for Ruby to dispatch: one declared there overrides
+        // ActiveRecord's, and that is the answer Rails gives
+        // (`blank_dispatch`, `present_dispatch`).
+        let declared_above =
+            if matches!(pred, Pred::Blank) { &defs.blank_dispatch } else { &defs.present_dispatch };
         let null_object = match non_nil_ty(r) {
             Ty::Class { ref id, .. } if defs.nil_overridden.contains(id) => {
-                Some(answered_above.get(id).copied())
+                Some(declared_above.contains(id))
             }
             _ => None,
         };
@@ -1007,15 +946,14 @@ fn try_rewrite(
             // That is what `OwnDispatch` is, and what this pass already
             // answers for a model that declares one in its own body: an
             // inherited one is the same answer, one class further up.
-            (_, Pred::Blank | Pred::Present, Some(Some(Answered::Dispatch))) => {
-                Grounding::OwnDispatch
-            }
+            (_, Pred::Blank | Pred::Present, Some(true)) => Grounding::OwnDispatch,
             // A null object's record otherwise: the app answers `nil?` for
             // it, so the nil test this pass would write reads THAT answer,
             // which Rails never consults for these two. The shared predicate
-            // answers ActiveRecord's own and asks the app nothing.
-            (Grounding::NeverBlank { nilable }, Pred::Blank | Pred::Present, Some(answered))
-                if (nilable || read) && answered != Some(Answered::Keep) =>
+            // answers ActiveRecord's own — `false` for a record, by the arm
+            // that asks whether the value is one — and asks the app nothing.
+            (Grounding::NeverBlank { nilable }, Pred::Blank | Pred::Present, Some(false))
+                if nilable || read =>
             {
                 Grounding::Runtime
             }
@@ -1057,17 +995,42 @@ fn try_rewrite(
     // handle does not make an assignment pure for those; the assignment
     // stays the receiver and the runtime predicate takes it as an argument,
     // which reads it exactly once and keeps the write.
+    //
+    // Only where an assignment is an EXPRESSION that carries the value it
+    // writes, which is the Ruby family and the family the runtime predicate
+    // is written for. Rust answers `()` for one and Swift answers nothing at
+    // all, so `ActiveSupport.present?(self.selected = found)` does not
+    // compile there, and Elixir's emitter renders an assignment in a value
+    // position as its value alone and drops the write. There the fold
+    // stands, as it did, and the dropped write is reported instead of
+    // silently taken.
     let folds_recv = matches!(
         (&grounding, pred),
         (NeverBlank { nilable: false }, Pred::Blank | Pred::Present) | (AlwaysNil, _)
     );
-    let assigned_recv = assign_handle.is_some() && folds_recv;
-    let pure_recv = pure_recv || (assign_handle.is_some() && !folds_recv);
+    let carries_the_write = defs.runtime_strings;
+    let assigned_recv = assign_handle.is_some() && folds_recv && carries_the_write;
+    let pure_recv = pure_recv || (assign_handle.is_some() && !assigned_recv);
     let method_name = match pred {
         Pred::Blank => "blank?",
         Pred::Present => "present?",
         Pred::Presence => "presence",
     };
+    if assign_handle.is_some() && folds_recv && !carries_the_write {
+        diags.push(crate::lower::residue_diagnostic(
+            "blank",
+            "assignment-receiver",
+            expr.span,
+            "the fold drops the receiver",
+            format!(
+                "`{method_name}` is answered from the receiver's type, which drops the receiver — \
+                 and the receiver is an assignment, so its write is not made. This target has no \
+                 expression that both writes and carries the value written, so the write cannot be \
+                 kept in the argument of the shared predicate as the Ruby family's is; assign on a \
+                 line of its own and ask the predicate of the name."
+            ),
+        ));
+    }
 
     match &grounding {
         OwnDispatch => return false,

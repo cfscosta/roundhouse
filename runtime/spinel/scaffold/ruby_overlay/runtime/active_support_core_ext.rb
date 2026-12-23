@@ -16,6 +16,12 @@ class Object
   # covers nil (!nil → true), false, numerics, and containers via
   # `empty?`. lobsters calls `present?` ~113 times.
   def blank?
+    # A record answers for itself: `ActiveRecord::Core` declares `blank?`
+    # and `present?`, so in Rails a record never arrives here and its
+    # `empty?` is never asked. The emitted record declares neither, so the
+    # question is asked here instead, before the generic form.
+    return false if defined?(::ActiveRecord::Base) && is_a?(::ActiveRecord::Base)
+
     respond_to?(:empty?) ? !!empty? : !self
   end
 

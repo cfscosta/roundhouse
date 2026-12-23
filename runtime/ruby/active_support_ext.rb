@@ -208,7 +208,17 @@ module ActiveSupport
         Regexp.new("\\A[[:space:]]*\\z".encode(value.encoding), Regexp::FIXEDENCODING).match?(value)
       end
     else
-      value.respond_to?(:empty?) ? !!value.empty? : false
+      # A record answers for itself. `ActiveRecord::Core` declares both
+      # predicates — `def blank? = false` and `def present? = true`, both
+      # `:nodoc:` — so a record never reaches `Object#blank?` in Rails and
+      # its `empty?` is never asked, whatever it would say. Asked here, an
+      # app that declares `empty?` on `ApplicationRecord` answered `blank?`
+      # for a record that is there.
+      if defined?(::ActiveRecord::Base) && value.is_a?(::ActiveRecord::Base)
+        false
+      else
+        value.respond_to?(:empty?) ? !!value.empty? : false
+      end
     end
   end
 
