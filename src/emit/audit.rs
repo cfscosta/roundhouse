@@ -9,6 +9,8 @@ use crate::ty::Ty;
 mod arguments;
 mod written;
 
+pub(crate) use written::opens_one_of;
+
 #[derive(PartialEq)]
 enum Lookup {
     Defined,
