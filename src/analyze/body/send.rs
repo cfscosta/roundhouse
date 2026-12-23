@@ -3703,6 +3703,12 @@ impl<'a> BodyTyper<'a> {
             Some(Ty::Time) if method.as_str() == "formatted_offset" => {
                 if args.is_empty() { Ty::Str } else { unknown() }
             }
+            Some(Ty::Time)
+                if matches!(method.as_str(), "next_occurring" | "prev_occurring")
+                    && !crate::lower::time_calendar::date_options_answered(method.as_str(), args) =>
+            {
+                unknown()
+            }
             Some(Ty::Time) => time_method(method).unwrap_or_else(unknown),
             Some(Ty::Date) => date_method(method, args).unwrap_or_else(unknown),
             // `Integer#in_time_zone` lowers only for ≤1 arg (invariant 6).

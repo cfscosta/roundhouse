@@ -16,15 +16,18 @@ fn calls_the_calendar_lowering_leaves_keep_their_errors() {
             "  validates :title, presence: true\n",
             "  validates :title, presence: true
 
-  def left_as_written(options)
+  def left_as_written(options, day)
     moved = Date.new(2020, 1, 1).advance(options)
     range = (1..3).to_fs(:db)
-    [moved, range]
+    friday = Time.utc(2020, 1, 1).next_occurring(day)
+    price = 5.to_fs(:currency) { |x| x }
+    days = Time.days_in_month(options.size, options.size)
+    [moved, range, friday, price, days]
   end
 ",
         )
         .emit(roundhouse::project::BuildTarget::Ruby);
-    for construct in ["`advance`", "`to_fs`"] {
+    for construct in ["`advance`", "`to_fs`", "`next_occurring`", "`days_in_month`"] {
         assert!(errors.iter().any(|e| e.contains(construct)), "{construct}: {errors:#?}");
     }
 }

@@ -67,6 +67,22 @@ const MODEL: &str = r##"
       1234.56.to_fs(:rounded, precision: 1),
     ]
   end
+
+  def self.zoned_calendar_got
+    [
+      Time.at(1581147000).in_time_zone("America/New_York").advance(months: 1, days: 1).utc.to_s,
+      Time.at(1581147000).in_time_zone("America/New_York").advance(months: 1).utc.to_s,
+      Time.at(1583600400).in_time_zone("America/New_York").advance(hours: 24).hour,
+      Time.at(1583600400).in_time_zone("America/New_York").advance(days: 1).hour,
+      Time.at(1583600400).in_time_zone("America/New_York").beginning_of_quarter.utc.to_s,
+      Time.at(1583600400).in_time_zone("America/New_York").end_of_quarter.utc.to_s,
+      Time.utc(2020, 5, 17).beginning_of_quarter.to_s,
+      Time.utc(2020, 5, 17).end_of_quarter.to_s,
+      Time.utc(2020, 1, 31, 20, 4, 5).next_month.to_s,
+      Time.utc(2020, 1, 31, 20, 4, 5).next_occurring(:monday).to_s,
+      Time.at(0, 123456789, :nsec).utc.seconds_since_midnight,
+    ]
+  end
 "##;
 
 pub const SCRIPT: &str = r##"want = [
@@ -133,6 +149,25 @@ pub const SCRIPT: &str = r##"want = [
 got = Article.core_ext_calendar_got
 want.each_with_index { |value, i| raise "#{i}: want #{value.inspect}, got #{got[i].inspect}" unless got[i] == value }
 raise "size" unless got.size == want.size
+zoned = [
+  "2020-03-09 06:30:00 UTC",
+  "2020-03-08 07:30:00 UTC",
+  13,
+  12,
+  "2020-01-01 05:00:00 UTC",
+  "2020-04-01 03:59:59 UTC",
+  "2020-04-01 00:00:00 UTC",
+  "2020-06-30 23:59:59 UTC",
+  "2020-02-29 20:04:05 UTC",
+  "2020-02-03 20:04:05 UTC",
+  0.123456,
+]
+["America/New_York", "Asia/Tokyo"].each do |zone|
+  ActiveSupport.set_default_zone(zone)
+  got = Article.zoned_calendar_got
+  zoned.each_with_index { |value, i| raise "#{zone} #{i}: want #{value.inspect}, got #{got[i].inspect}" unless got[i] == value }
+end
+raise "pick" unless ActiveSupport.pick([false], [:a]).nil?
 puts "core ext calendar passed"
 "##;
 

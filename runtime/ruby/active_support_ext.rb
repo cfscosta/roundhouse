@@ -855,9 +855,10 @@ module ActiveSupport
   end
 
   def self.pick(list, keys)
-    first = list.first
-    return nil if first.nil?
+    # Not `first.nil?`: Rails asks whether anything in the list is truthy, and a leading nil then raises.
+    return nil if list.none?
 
+    first = list.first
     keys.length > 1 ? keys.map { |key| first[key] } : first[keys[0]]
   end
 
@@ -1822,7 +1823,23 @@ module ActiveSupport
   end
 
   def self.days_since(t, n = 1)
-    local_on(civil_days(t.year, t.month, t.day) + n, t.hour, t.min, t.sec, t.nsec)
+    day = Time.at((civil_days(t.year, t.month, t.day) + n) * 86_400).utc
+    civil_time(t, day.year, day.month, day.day, t.hour, t.min, t.sec, t.nsec)
+  end
+
+  # Not `local_time` for every receiver: it reads the clock in the app's zone, and a UTC time's is not.
+  def self.civil_time(t, year, month, day, hour, min, sec, nsec)
+    return local_time(year, month, day, hour, min, sec, nsec) if current_zone.nil? && !t.utc?
+    change_time(t, year, month, day, hour, min, sec, nil, nsec)
+  end
+
+  # Not `t + seconds` alone: that keeps the offset `t` had, and the zone's may have changed since.
+  def self.elapsed(t, seconds)
+    return t if seconds == 0
+    moved = t + seconds
+    zone = current_zone
+    return moved if t.utc? || zone.nil? || zone.offset_at(t.to_i) != t.utc_offset
+    present_in_zone(moved, zone)
   end
 
   def self.days_ago(t, n = 1)
@@ -1851,7 +1868,7 @@ module ActiveSupport
     y = total / 12
     m = total % 12 + 1
     last = days_in_month(y, m)
-    local_time(y, m, t.day > last ? last : t.day, t.hour, t.min, t.sec, t.nsec)
+    civil_time(t, y, m, t.day > last ? last : t.day, t.hour, t.min, t.sec, t.nsec)
   end
 
   def self.months_ago(t, n = 1)
@@ -1972,11 +1989,12 @@ module ActiveSupport
   end
 
   def self.beginning_of_quarter(t)
-    local_time(t.year, t.month - (t.month - 1) % 3, 1, 0, 0, 0, 0)
+    civil_time(t, t.year, t.month - (t.month - 1) % 3, 1, 0, 0, 0, 0)
   end
 
   def self.end_of_quarter(t)
-    end_of_month(months_since(beginning_of_quarter(t), 2))
+    month = t.month - (t.month - 1) % 3 + 2
+    civil_time(t, t.year, month, days_in_month(t.year, month), 23, 59, 59, 999_999_999)
   end
 
   def self.quarter(t)
@@ -2008,7 +2026,7 @@ module ActiveSupport
   end
 
   def self.seconds_since_midnight(t)
-    t.to_i - beginning_of_day(t).to_i + t.nsec / 1_000_000_000.0
+    t.to_i - beginning_of_day(t).to_i + t.usec / 1_000_000.0
   end
 
   def self.seconds_until_end_of_day(t)
@@ -2017,12 +2035,16 @@ module ActiveSupport
 
   # Not one shift of months: Rails moves the years first, so Feb 29 + 1 year + 1 month is Mar 28.
   def self.advance_time(t, years, months, weeks, days, hours, minutes, seconds)
-    moved = t
-    moved = months_since(moved, 12 * years) unless years.nil?
-    moved = months_since(moved, months) unless months.nil?
-    moved = days_since(moved, 7 * weeks) unless weeks.nil?
-    moved = days_since(moved, days) unless days.nil?
-    moved + (hours || 0) * 3600 + (minutes || 0) * 60 + (seconds || 0)
+    year = t.year + (years || 0)
+    day = [t.day, days_in_month(year, t.month)].min
+    total = year * 12 + t.month - 1 + (months || 0)
+    year = total / 12
+    month = total % 12 + 1
+    day = [day, days_in_month(year, month)].min
+    # Resolved in the zone once, at the end: a clock change on a day passed over on the way must not move the hour.
+    date = Time.at((civil_days(year, month, day) + 7 * (weeks || 0) + (days || 0)) * 86_400).utc
+    moved = civil_time(t, date.year, date.month, date.day, t.hour, t.min, t.sec, t.nsec)
+    elapsed(moved, (hours || 0) * 3600 + (minutes || 0) * 60 + (seconds || 0))
   end
 
   def self.same_day?(a, b)

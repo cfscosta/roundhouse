@@ -86,6 +86,8 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         && let ("days_in_month", [month, rest @ ..]) = (method.as_str(), args.as_slice())
         && rest.len() <= 1
         && args.iter().all(|a| matches!(a.ty, Some(Ty::Int)))
+        // The runtime takes the year first, so two calls would run in the other order.
+        && (rest.is_empty() || args.iter().all(effect_free))
     {
         let year = rest.first().cloned().unwrap_or_else(|| {
             Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(now()), method: Symbol::from("year"), args: vec![], block: None, parenthesized: false })
@@ -602,6 +604,10 @@ fn occurring(method: &str, args: &[Expr]) -> Option<(&'static str, Expr)> {
     Some((target, wday))
 }
 
+fn effect_free(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. })
+}
+
 fn option_slots(args: &[Expr], keys: &[&str]) -> Option<Vec<Expr>> {
     let [options] = args else { return None };
     let ExprNode::Hash { entries, .. } = &*options.node else { return None };
@@ -624,7 +630,6 @@ fn option_slots(args: &[Expr], keys: &[&str]) -> Option<Vec<Expr>> {
         last_slot = slot;
         out[slot] = Some(value.clone());
     }
-    let effect_free = |e: &Expr| matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. });
     if !in_order && !entries.iter().all(|(_, value)| effect_free(value)) {
         return None;
     }

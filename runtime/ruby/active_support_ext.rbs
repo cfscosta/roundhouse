@@ -196,6 +196,8 @@ module ActiveSupport
   def self.tomorrow: (Time t) -> Time
   def self.weeks_since: (Time t, ?Integer n) -> Time
   def self.weeks_ago: (Time t, ?Integer n) -> Time
+  def self.civil_time: (Time t, Integer year, Integer month, Integer day, Integer hour, Integer min, Integer sec, Integer nsec) -> Time
+  def self.elapsed: (Time t, (Integer | Float) seconds) -> Time
   def self.months_since: (Time t, ?Integer n) -> Time
   def self.months_ago: (Time t, ?Integer n) -> Time
   def self.years_since: (Time t, ?Integer n) -> Time
