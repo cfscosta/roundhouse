@@ -3700,6 +3700,7 @@ module ActiveRecord
     # `sanitize_sql_for_assignment` writes it: `?` (an Array as its list)
     # or `:name` from a Hash. Returns the affected-row count.
     def update_all(updates)
+      raise ArgumentError, "Empty list of attributes to change" if updates.respond_to?(:empty?) && updates.empty?
       return 0 if @null
       set_sql = if updates.is_a?(Array)
         # The binds `where` substitutes: positional `?` (an Array bind as
@@ -3719,6 +3720,11 @@ module ActiveRecord
             @model._written_sql(key, val)
           end
           parts.push("#{key} = #{written}")
+        end
+        # Only for the Hash form, as in Rails: SQL text is written as given.
+        lock = @model._lock_column
+        unless lock == "" || updates.key?(lock.to_sym) || updates.key?(lock)
+          parts.push(@model._lock_bump_sql)
         end
         parts.join(", ")
       else
@@ -3745,6 +3751,7 @@ module ActiveRecord
       parts.push("updated_at = #{now}") if @model.schema_columns.include?(:updated_at)
       parts.push("#{name} = #{now}") unless name.nil?
       return 0 if parts.empty?
+      parts.push(@model._lock_bump_sql) unless @model._lock_column == ""
       update_all(parts.join(", "))
     end
 
