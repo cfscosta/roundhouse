@@ -1680,8 +1680,8 @@ module ActionView
       return "" if @broadcast_rendering == true
       return "" if ActionController.forgery_switched_off
       return "" if token_fields_omitted?
-      return "" if token.nil? || token == false
-      return csrf_token_hidden_input if token == true
+      return "" if token.nil? || token.is_a?(FalseClass)
+      return csrf_token_hidden_input if token.is_a?(TrueClass)
       %(<input type="hidden" name="authenticity_token" value="#{html_escape(token.to_s)}"#{hidden_autocomplete_attr} />)
     end
 

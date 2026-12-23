@@ -493,15 +493,6 @@ module ActiveSupport
   end
 end
 
-module Inflector
-  module ParameterizeTransliterate
-    def parameterize(str, separator: "-", preserve_case: false)
-      str.to_s.parameterize(separator: separator, preserve_case: preserve_case)
-    end
-  end
-  singleton_class.prepend(ParameterizeTransliterate)
-end
-
 class String
 
   # ActiveSupport's `String#first`, `last`, `from`, `to` (core_ext/string/access.rb).

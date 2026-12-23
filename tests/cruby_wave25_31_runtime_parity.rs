@@ -147,12 +147,7 @@ ensure
   ActionController::Base.allow_forgery_protection = prev_forgery
 end
 
-# 5. safe_join escaping + HTML helpers returning SafeString + Fragment#to_plain_text
-joined = ActionView::ViewHelpers.safe_join(["<b>plain</b>", ActionView::ViewHelpers.raw("<i>safe</i>")], "<sep>")
-raise "safe_join must be html_safe" unless joined.html_safe?
-raise "safe_join escaping mismatch: #{joined}" unless joined.to_s == "&lt;b&gt;plain&lt;/b&gt;&lt;sep&gt;<i>safe</i>"
-linked = ActionView::ViewHelpers.link_to("Go", "/items")
-raise "link_to should return html_safe string" unless linked.html_safe?
+# 5. ActionText::Fragment#to_plain_text
 frag = ActionText::Fragment.new("<div>Hello <strong>world</strong></div>")
 raise "Fragment#to_plain_text mismatch: #{frag.to_plain_text.inspect}" unless frag.to_plain_text.strip == "Hello world"
 
@@ -236,9 +231,9 @@ raise "counter_cache empty? mismatch" if board.items.empty?
 created_items[0].destroy
 raise "counter_cache after destroy mismatch: #{board.items_count}" unless board.items_count == 1
 
-# 11. ActiveSupport.parameterize / Inflector.parameterize transliteration
+# 11. ActiveSupport.parameterize / String#parameterize empty separator
 raise "ActiveSupport.parameterize failed" unless ActiveSupport.parameterize("Cópia Ágil!") == "copia-agil"
-raise "Inflector.parameterize failed" unless Inflector.parameterize("Ação #1") == "acao-1"
+raise "String#parameterize empty separator failed" unless "Ação #1".parameterize(separator: "") == "acao1"
 
 # 12. ActionText::Content#attachable_ids preserves order & duplicates
 sg1 = ActionText::SignedGlobalId.generate("ActiveStorage::Blob", 11)

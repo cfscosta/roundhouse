@@ -485,16 +485,10 @@ module ActiveRecord
     # as `_shared_initialize`, so a test can hold the two to the same ivars.
     alias_method :_shared_initialize, :initialize
 
-    def initialize(attrs = {})
+    def initialize(_attrs = {})
       @id_previously_changed = false
       @persisted = false
       @destroyed = false
-      if attrs.is_a?(Hash) && !attrs.empty?
-        attrs.each_key do |k|
-          next if respond_to?(:"#{k}=")
-          _unknown_mass_attribute(k.to_s)
-        end
-      end
     end
 
     NO_ATTRIBUTE_API_NAMES = [].freeze
