@@ -367,7 +367,155 @@ fn carries_keywords(args: &[Expr]) -> bool {
 /// ambiguity to rule out and no reason to require a globally unique
 /// name. Two helpers in ONE class with the same name are still skipped,
 /// because then the call site genuinely does not say which.
+/// Unflatten a test helper's `from_keyword` parameters back to Ruby keywords
+/// whenever positional rewriting cannot preserve its call sites: either a
+/// parameter up through the keyword group has a context-bound default
+/// (`token: @system_token`, `a = Room.count`) or a self-send in the test class
+/// (or a subclass) forwards `**opts` / `**limit(...)`.
+///
+/// Must run before `kwsplat::apply_kwsplat_expansion` so `kwsplat` sees the
+/// preserved keyword signature and does not clear `ERASED_KEYWORD_SPLAT` from
+/// call sites targeting that helper. Idempotent.
+pub(crate) fn unflatten_test_helpers(app: &mut App) {
+    let parents: HashMap<crate::ident::ClassId, crate::ident::ClassId> = app
+        .test_modules
+        .iter()
+        .filter_map(|tm| tm.parent.as_ref().map(|p| (tm.name.clone(), p.clone())))
+        .collect();
+    let mut splatted_by_class: HashMap<crate::ident::ClassId, crate::det::HashSet<Symbol>> =
+        HashMap::default();
+    fn collect_splatted_self_sends(e: &Expr, out: &mut crate::det::HashSet<Symbol>) {
+        e.node
+            .for_each_child(&mut |c| collect_splatted_self_sends(c, out));
+        let ExprNode::Send { recv, method, args, .. } = &*e.node else {
+            return;
+        };
+        if !recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) {
+            return;
+        }
+        let has_splat = args.iter().any(|a| {
+            a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0
+                || matches!(
+                    &*a.node,
+                    ExprNode::KeywordSplat { .. }
+                        | ExprNode::ForwardKeywords
+                        | ExprNode::ForwardKeywordsWithPairs { .. }
+                        | ExprNode::ForwardArgs
+                )
+        });
+        if has_splat {
+            out.insert(method.clone());
+        }
+    }
+    for tm in &app.test_modules {
+        let mut names = crate::det::HashSet::default();
+        if let Some(setup) = &tm.setup {
+            collect_splatted_self_sends(setup, &mut names);
+        }
+        for t in &tm.tests {
+            collect_splatted_self_sends(&t.body, &mut names);
+        }
+        for m in &tm.helpers {
+            collect_splatted_self_sends(&m.body, &mut names);
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let mut cur = Some(tm.name.clone());
+        let mut seen = crate::det::HashSet::default();
+        while let Some(cid) = cur {
+            if !seen.insert(cid.clone()) {
+                break;
+            }
+            splatted_by_class
+                .entry(cid.clone())
+                .or_default()
+                .extend(names.iter().cloned());
+            cur = parents.get(&cid).cloned();
+        }
+    }
+    // First identify every `(class_id, helper_name)` that directly needs Ruby
+    // keywords restored (context-bound default, splatted self-send, or already
+    // carrying a surviving keyword parameter).
+    let mut must_unflatten: crate::det::HashSet<(crate::ident::ClassId, Symbol)> =
+        crate::det::HashSet::default();
+    let mut defined_helpers: crate::det::HashSet<(crate::ident::ClassId, Symbol)> =
+        crate::det::HashSet::default();
+    for tm in &app.test_modules {
+        let splatted = splatted_by_class.get(&tm.name);
+        for m in &tm.helpers {
+            defined_helpers.insert((tm.name.clone(), m.name.clone()));
+            if m.params.iter().any(|p| p.keyword) {
+                must_unflatten.insert((tm.name.clone(), m.name.clone()));
+                continue;
+            }
+            if m.params.iter().any(|p| p.rest || p.forwarding) {
+                continue;
+            }
+            let Some(last_kw) = m.params.iter().rposition(|p| p.from_keyword) else {
+                continue;
+            };
+            let has_context_bound_default = m.params[..=last_kw]
+                .iter()
+                .any(|p| p.default.as_ref().is_some_and(|d| !is_context_free(d)));
+            let called_with_splat = splatted.is_some_and(|s| s.contains(&m.name));
+            if has_context_bound_default || called_with_splat {
+                must_unflatten.insert((tm.name.clone(), m.name.clone()));
+            }
+        }
+    }
+    // Preserve the calling contract across override families: if either a
+    // parent or child test class keeps Ruby keywords for helper `foo`, every
+    // compatible override of `foo` in that inheritance chain must also keep
+    // Ruby keywords so inherited tests and overrides agree on how `foo` is called.
+    let edges: Vec<(crate::ident::ClassId, crate::ident::ClassId)> = app
+        .test_modules
+        .iter()
+        .filter_map(|tm| tm.parent.as_ref().map(|p| (tm.name.clone(), p.clone())))
+        .collect();
+    loop {
+        let before = must_unflatten.len();
+        let current: Vec<(crate::ident::ClassId, Symbol)> = must_unflatten.iter().cloned().collect();
+        for (cls, name) in current {
+            for (child, parent) in &edges {
+                if *parent == cls && defined_helpers.contains(&(child.clone(), name.clone())) {
+                    must_unflatten.insert((child.clone(), name.clone()));
+                } else if *child == cls && defined_helpers.contains(&(parent.clone(), name.clone())) {
+                    must_unflatten.insert((parent.clone(), name.clone()));
+                }
+            }
+        }
+        if must_unflatten.len() == before {
+            break;
+        }
+    }
+    for tm in &mut app.test_modules {
+        for m in &mut tm.helpers {
+            if m.params.iter().any(|p| p.rest || p.keyword || p.forwarding) {
+                continue;
+            }
+            if !m.params.iter().any(|p| p.from_keyword) {
+                continue;
+            }
+            if must_unflatten.contains(&(tm.name.clone(), m.name.clone())) {
+                for p in &mut m.params {
+                    if p.from_keyword {
+                        p.keyword = true;
+                        p.from_keyword = false;
+                    } else if p.from_kwrest {
+                        p.keyword = true;
+                        p.rest = true;
+                        p.from_kwrest = false;
+                        p.default = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn apply_to_test_modules(app: &mut App) {
+    unflatten_test_helpers(app);
     for tm in &mut app.test_modules {
         let mut instance_params: HashMap<Symbol, Vec<Slot>> = HashMap::default();
         let mut instance_ambiguous: Vec<Symbol> = Vec::new();
