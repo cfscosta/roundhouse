@@ -22,6 +22,62 @@ pub fn apply_params_permit_lowering(app: &mut App) {
         }
     }
     super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, owner.and_then(|o| lists.get(o)).unwrap_or(&none)));
+    // Not controllers: their lowering still reads `merge` / `except` on a permitted local as written.
+    for model in &mut app.models {
+        for item in &mut model.body {
+            if let crate::dialect::ModelBodyItem::Method { method, .. } = item {
+                keyed_calls_on_parameters(&mut method.body);
+            }
+        }
+    }
+    for class in &mut app.library_classes {
+        for method in &mut class.methods {
+            keyed_calls_on_parameters(&mut method.body);
+        }
+    }
+}
+
+/// `merge`, `except`, `slice`, `values_at` and `dig` naming Symbol keys on Parameters a method is handed, as the calls
+/// that find the key the Hash holds. A plain `except(:admin)` left a request's "admin" in, and `merge(admin: false)`
+/// left it beside the new one (#1658).
+fn keyed_calls_on_parameters(expr: &mut Expr) {
+    expr.node.for_each_child_mut(&mut keyed_calls_on_parameters);
+    let is_handed = |e: &Expr| match &*e.node {
+        ExprNode::Var { .. } => is_parameters(e.ty.as_ref()) || may_be_parameters(e.ty.as_ref()),
+        ExprNode::Send { recv: Some(r), method, .. } => {
+            matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params")
+                && matches!(method.as_str(), "indifferent_merge" | "indifferent_defaults" | "indifferent_except" | "indifferent_slice")
+        }
+        _ => false,
+    };
+    let span = expr.span;
+    let ty = expr.ty.clone();
+    let reverse = expr.decisions & crate::expr::REVERSE_MERGE != 0;
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else { return };
+    let names_symbols = !args.is_empty() && args.iter().all(|a| sym_name(a).is_some());
+    let (via, args) = match (method.as_str(), args.as_slice()) {
+        ("merge", [defaulted]) if reverse && is_symbol_keyed_hash(r) && is_handed(defaulted) => {
+            ("indifferent_defaults", vec![defaulted.clone(), r.clone()])
+        }
+        ("merge", [other]) if !reverse && is_symbol_keyed_hash(other) && is_handed(r) => {
+            ("indifferent_merge", vec![r.clone(), other.clone()])
+        }
+        ("except" | "slice" | "values_at" | "dig", names) if names_symbols && is_handed(r) => {
+            let mut keys = Expr::new(span, ExprNode::Array { elements: names.to_vec(), style: Default::default() });
+            keys.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Sym) });
+            let via = match method.as_str() {
+                "except" => "indifferent_except",
+                "slice" => "indifferent_slice",
+                "values_at" => "indifferent_values_at",
+                _ => "indifferent_dig",
+            };
+            (via, vec![r.clone(), keys])
+        }
+        _ => return,
+    };
+    let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
+    *expr = send(span, Some(params), via, args);
+    expr.ty = ty;
 }
 
 /// Per controller, the no-argument methods it has or inherits that answer a request list's permitted elements
