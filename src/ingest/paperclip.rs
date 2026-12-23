@@ -142,6 +142,23 @@ struct Declared {
     unstored: Vec<Diagnostic>,
 }
 
+/// Each option of one style's own Hash that the storing half does not carry, in a lambda that answers the styles too.
+fn style_options_beyond_storing(styles: &Expr, out: &mut Vec<String>) {
+    let ExprNode::Hash { entries, .. } = &*styles.node else {
+        return styles.node.for_each_child(&mut |child| style_options_beyond_storing(child, out));
+    };
+    for (_, style) in entries {
+        let ExprNode::Hash { entries: options, .. } = &*style.node else { continue };
+        for (key, _) in options {
+            match &*key.node {
+                ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "geometry" | "format") => {}
+                ExprNode::Lit { value: Literal::Sym { value } } => out.push(format!("a style's `{}:`", value.as_str())),
+                _ => out.push("a style's option whose name is not written out".to_string()),
+            }
+        }
+    }
+}
+
 /// Each option in a Hash of them that the storing half does not carry: another storage, a processor or a command line
 /// of the app's own.
 fn options_beyond_storing(expr: &Expr, out: &mut Vec<String>) {
@@ -159,6 +176,9 @@ fn options_beyond_storing(expr: &Expr, out: &mut Vec<String>) {
                 && matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "filesystem");
             if !here && !CARRIED.contains(&name.as_str()) {
                 out.push(format!("`{}:`", name.as_str()));
+            }
+            if name.as_str() == "styles" {
+                style_options_beyond_storing(value, out);
             }
         }
         return;
