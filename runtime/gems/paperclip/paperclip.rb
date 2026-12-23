@@ -132,6 +132,10 @@ module Paperclip
       !file?
     end
 
+    def presence
+      file? ? self : nil
+    end
+
     def exists?(_style_name = nil)
       raise NotImplementedError, "Paperclip::Attachment#exists? is not supported for S3" if s3?
       file? && File.exist?(path(_style_name))
