@@ -854,6 +854,24 @@ module ActiveSupport
     ordered
   end
 
+  def self.pick(list, keys)
+    first = list.first
+    return nil if first.nil?
+
+    keys.length > 1 ? keys.map { |key| first[key] } : first[keys[0]]
+  end
+
+  # Not a leading space count: Rails indents with the character the text already uses.
+  def self.indent(text, amount, indent_string = nil, indent_empty_lines = false)
+    unit = indent_string || text[/^[ \t]/] || " "
+    pad = unit * amount
+    text.lines.map { |line| indent_empty_lines || line != "\n" ? pad + line : line }.join
+  end
+
+  def self.ordinal(number)
+    ActiveSupport::Inflector.ordinalize(number).delete_prefix(number.to_s)
+  end
+
   def self.string_from(text, position)
     text[position, text.length]
   end
@@ -1951,6 +1969,60 @@ module ActiveSupport
 
   def self.end_of_year(t)
     local_time(t.year, 12, 31, 23, 59, 59, 999_999_999)
+  end
+
+  def self.beginning_of_quarter(t)
+    local_time(t.year, t.month - (t.month - 1) % 3, 1, 0, 0, 0, 0)
+  end
+
+  def self.end_of_quarter(t)
+    end_of_month(months_since(beginning_of_quarter(t), 2))
+  end
+
+  def self.quarter(t)
+    (t.month + 2) / 3
+  end
+
+  def self.next_quarter(t)
+    months_since(t, 3)
+  end
+
+  def self.prev_quarter(t)
+    months_since(t, -3)
+  end
+
+  def self.next_weekday(t)
+    days_since(t, t.wday == 5 ? 3 : (t.wday == 6 ? 2 : 1))
+  end
+
+  def self.prev_weekday(t)
+    days_since(t, t.wday == 1 ? -3 : (t.wday == 0 ? -2 : -1))
+  end
+
+  def self.next_occurring(t, wday)
+    days_since(t, (wday - t.wday + 6) % 7 + 1)
+  end
+
+  def self.prev_occurring(t, wday)
+    days_since(t, -((t.wday - wday + 6) % 7 + 1))
+  end
+
+  def self.seconds_since_midnight(t)
+    t.to_i - beginning_of_day(t).to_i + t.nsec / 1_000_000_000.0
+  end
+
+  def self.seconds_until_end_of_day(t)
+    end_of_day(t).to_i - t.to_i
+  end
+
+  # Not one shift of months: Rails moves the years first, so Feb 29 + 1 year + 1 month is Mar 28.
+  def self.advance_time(t, years, months, weeks, days, hours, minutes, seconds)
+    moved = t
+    moved = months_since(moved, 12 * years) unless years.nil?
+    moved = months_since(moved, months) unless months.nil?
+    moved = days_since(moved, 7 * weeks) unless weeks.nil?
+    moved = days_since(moved, days) unless days.nil?
+    moved + (hours || 0) * 3600 + (minutes || 0) * 60 + (seconds || 0)
   end
 
   def self.same_day?(a, b)

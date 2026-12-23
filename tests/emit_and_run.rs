@@ -23214,6 +23214,10 @@ mod controller_append_callbacks;
 mod routing_method_boot_state;
 #[path = "emit_and_run/boot_base_mixins.rs"]
 mod boot_base_mixins;
+#[path = "support/core_ext_calendar_app.rs"]
+mod core_ext_calendar_app;
+#[path = "emit_and_run/core_ext_calendar.rs"]
+mod core_ext_calendar;
 #[path = "support/core_ext_calls_app.rs"]
 mod core_ext_calls_app;
 #[path = "emit_and_run/core_ext_calls.rs"]

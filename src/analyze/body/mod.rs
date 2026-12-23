@@ -4064,7 +4064,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 // Not `Integer?`: `nil.to_fs` raises in Rails, so only a number that cannot be nil types.
                 if matches!(recv_ty, Some(Ty::Int) | Some(Ty::Float))
-                    && crate::lower::number_to_fs::is_delimited_to_fs(method, args)
+                    && crate::lower::number_to_fs::is_number_to_fs(method, args)
                 {
                     return Ty::Str;
                 }

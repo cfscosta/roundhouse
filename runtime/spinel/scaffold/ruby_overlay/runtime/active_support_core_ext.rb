@@ -71,34 +71,17 @@ end
 class Numeric
   unless method_defined?(:to_fs)
     def to_fs(format = :default, options = {})
+      helper = ActiveSupport::NumberHelper
       case format
-      when :delimited
-        delimiter = options.fetch(:delimiter, ",")
-        separator = options.fetch(:separator, ".")
-        parts = to_s.split(".", 2)
-        parts[0] = parts[0].gsub(/(\d)(?=(\d{3})+(?!\d))/, "\\1#{delimiter}")
-        parts.join(separator)
-      when :rounded
-        precision = options.fetch(:precision, 3)
-        Kernel.format("%.#{precision}f", to_f)
-      when :percentage
-        precision = options.fetch(:precision, 3)
-        "#{Kernel.format("%.#{precision}f", to_f)}%"
+      when :delimited then helper.number_to_delimited(self, options)
+      when :rounded then helper.number_to_rounded(self, options)
+      when :percentage then helper.number_to_percentage(self, options)
+      when :currency then helper.number_to_currency(self, options)
+      when :phone then helper.number_to_phone(self, options)
+      when :human then helper.number_to_human(self, options)
+      when :human_size then helper.number_to_human_size(self, options)
       else
         to_s
-      end
-    end
-  end
-end
-
-module ActiveSupport
-  module Inflector
-    unless respond_to?(:transliterate)
-      def self.transliterate(string, replacement = "?")
-        s = string.to_s
-        return s.dup if s.ascii_only?
-        s.gsub(String::TRANSLITERATE_RE, String::TRANSLITERATE_MAP)
-         .gsub(/[^\x00-\x7F]/, replacement.to_s)
       end
     end
   end
@@ -449,24 +432,8 @@ class String
   # AS `parameterize`: transliterate accented Latin characters, downcase (unless
   # `preserve_case: true`), squash non-alphanumerics to the separator, collapse
   # runs, and trim edges. Keeps the zero-transliteration ASCII fast path.
-  TRANSLITERATE_MAP = {
-    "À" => "A", "Á" => "A", "Â" => "A", "Ã" => "A", "Ä" => "A", "Å" => "A", "Æ" => "AE",
-    "Ç" => "C", "È" => "E", "É" => "E", "Ê" => "E", "Ë" => "E",
-    "Ì" => "I", "Í" => "I", "Î" => "I", "Ï" => "I", "Ð" => "D", "Ñ" => "N",
-    "Ò" => "O", "Ó" => "O", "Ô" => "O", "Õ" => "O", "Ö" => "O", "Ø" => "O",
-    "Ù" => "U", "Ú" => "U", "Û" => "U", "Ü" => "U", "Ý" => "Y", "Þ" => "Th", "ß" => "ss",
-    "à" => "a", "á" => "a", "â" => "a", "ã" => "a", "ä" => "a", "å" => "a", "æ" => "ae",
-    "ç" => "c", "è" => "e", "é" => "e", "ê" => "e", "ë" => "e",
-    "ì" => "i", "í" => "i", "î" => "i", "ï" => "i", "ð" => "d", "ñ" => "n",
-    "ò" => "o", "ó" => "o", "ô" => "o", "õ" => "o", "ö" => "o", "ø" => "o",
-    "ù" => "u", "ú" => "u", "û" => "u", "ü" => "u", "ý" => "y", "þ" => "th", "ÿ" => "y",
-    "Œ" => "OE", "œ" => "oe", "Š" => "S", "š" => "s", "Ÿ" => "Y", "Ž" => "Z", "ž" => "z",
-    "Ł" => "L", "ł" => "l", "Ń" => "N", "ń" => "n", "Ś" => "S", "ś" => "s", "Ź" => "Z", "ź" => "z", "Ż" => "Z", "ż" => "z"
-  }.freeze
-  TRANSLITERATE_RE = /[#{Regexp.escape(TRANSLITERATE_MAP.keys.join)}]/
-
   def parameterize(separator: "-", preserve_case: false)
-    base = ascii_only? ? self : gsub(TRANSLITERATE_RE, TRANSLITERATE_MAP)
+    base = ascii_only? ? self : ActiveSupport::Inflector.transliterate(self)
     base = base.downcase unless preserve_case
     pattern = preserve_case ? /[^a-zA-Z0-9\-_]+/ : /[^a-z0-9\-_]+/
     if separator == "-"

@@ -11063,6 +11063,16 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     // `lower::string_core_ext`'s grounded `String#parameterize`: `runtime/ruby/inflector_ext.rb`, which no strict
     // target loads (its body is Regexp `gsub`s).
     ("Inflector", "parameterize"),
+    ("ActiveSupport", "pick"),
+    ("ActiveSupport", "indent"),
+    ("ActiveSupport", "ordinal"),
+    // `lower::number_to_fs`' formats: `runtime/ruby/active_support_number_helper.rb`, which no strict target loads.
+    ("ActiveSupport::NumberHelper", "number_to_currency"),
+    ("ActiveSupport::NumberHelper", "number_to_percentage"),
+    ("ActiveSupport::NumberHelper", "number_to_phone"),
+    ("ActiveSupport::NumberHelper", "number_to_rounded"),
+    ("ActiveSupport::NumberHelper", "number_to_human"),
+    ("ActiveSupport::NumberHelper", "number_to_human_size"),
     ("ActiveSupport", "errors_attribute_names"),
     ("ActiveSupport", "errors_delete"),
     ("ActiveSupport", "errors_details"),
