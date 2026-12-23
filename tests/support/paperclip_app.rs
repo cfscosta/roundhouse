@@ -52,7 +52,7 @@ none = Pic.create!
 check "nothing attached", [none.photo.url(:thumb), none.photo.path, none.photo?, none.photo.blank?], ["/images/thumb/missing.png", nil, false, true]
 
 needed = Pic.new(photo_file_size: 0)
-check "presence asks for the file", [needed.valid?, needed.errors.full_messages], [false, ["Photo can't be blank"]]
+check "presence asks for the file", [needed.valid?, needed.errors.to_a], [false, ["Photo can't be blank"]]
 needed.photo_file_name = "a.png"
 check "and is met by one", needed.valid?, true
 
