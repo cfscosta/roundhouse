@@ -162,6 +162,7 @@ pub(super) fn collect(
         visibility::validate_data(block.body(), file, &[], &id)?;
         let visibility = Visibility::resolve(Some(&body), file, None)?;
         let mut methods = Vec::new();
+        let mut factory_constants = Vec::new();
         let mut unknown_calls = Vec::new();
         let (mut includes, mut include_spans) = (Vec::new(), Vec::new());
         for statement in flatten_statements(body) {
@@ -207,12 +208,26 @@ pub(super) fn collect(
                 // Rails' `delegate_missing_to :target` (active_support/core_ext/module/delegation.rb): the two
                 // methods it defines. The target read through `self`, not bare: a target named `block` or `args`
                 // would read the method's own parameter.
+                let decl_span = node_span(&statement, file);
                 let source = format!(
                     "class {id}\n  def respond_to_missing?(name, include_private = false)\n    self.{target}.respond_to?(name, include_private) || super\n  end\n\n  def method_missing(method, *args, &block)\n    if self.{target}.respond_to?(method)\n      self.{target}.public_send(method, *args, &block)\n    else\n      super\n    end\n  end\nend\n",
                     id = id.0.as_str(),
                 );
                 let classes = super::library_class::ingest_library_classes(source.as_bytes(), file)?;
-                methods.extend(classes.into_iter().flat_map(|c| c.methods));
+                methods.extend(classes.into_iter().flat_map(|c| c.methods).map(|mut method| {
+                    method.name_span = crate::span::Span {
+                        file: decl_span.file,
+                        start: decl_span.start,
+                        end: decl_span.start,
+                    };
+                    method
+                }));
+            } else if let Some((const_name, value_node)) = statement.as_call_node().and_then(|call| const_set_call(&call)) {
+                let mut value_expr = ingest_expr(&value_node, file)?;
+                if value_expr.span.is_synthetic() {
+                    value_expr.span = node_span(&statement, file);
+                }
+                factory_constants.push((Symbol::from(const_name), value_expr));
             } else if let Some(write) = statement.as_constant_write_node() {
                 let constant = constant_id_str(&write.name()).to_string();
                 if owner_names.contains(&constant) {
@@ -254,7 +269,7 @@ pub(super) fn collect(
             origin: Some(LibraryClassOrigin::DataFactory {
                 declaration_span: node_span(&call.as_node(), file),
             }),
-            constants: Vec::new(),
+            constants: factory_constants,
             conditional_definitions: Vec::new(),
             unknown_calls,
         });
@@ -276,6 +291,28 @@ fn constant_include(call: &ruby_prism::CallNode<'_>) -> Option<Vec<Vec<String>>>
     let args: Vec<_> = call.arguments()?.arguments().iter().collect();
     (!args.is_empty()).then_some(())?;
     args.iter().map(|arg| constant_path_of(arg)).collect()
+}
+
+/// `const_set(:NAME, value)` (or `const_set("NAME", value)`) inside a
+/// `Data.define(...) do ... end` block: Ruby forbids literal `NAME = ...`
+/// inside a block, so `const_set` is the idiomatic way to declare a
+/// constant on a `Data` value class.
+fn const_set_call<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<(String, Node<'pr>)> {
+    if call.receiver().is_some() || call.block().is_some() || constant_id_str(&call.name()) != "const_set" {
+        return None;
+    }
+    let mut args = call.arguments()?.arguments().iter();
+    let first = args.next()?;
+    let second = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    let name = super::util::symbol_or_string_value(&first)?;
+    let first_byte = name.as_bytes().first()?;
+    if !first_byte.is_ascii_uppercase() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    Some((name, second))
 }
 
 /// `delegate_missing_to :account`: a literal Symbol target and nothing else (no `allow_nil:`).

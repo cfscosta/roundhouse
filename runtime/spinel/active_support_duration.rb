@@ -138,11 +138,19 @@ module ActiveSupport
       ActiveSupport.now.utc - @seconds
     end
 
+    def before
+      ActiveSupport.now.utc - @seconds
+    end
+
     def from_now
       ActiveSupport.now.utc + @seconds
     end
 
     def since
+      ActiveSupport.now.utc + @seconds
+    end
+
+    def after
       ActiveSupport.now.utc + @seconds
     end
 
