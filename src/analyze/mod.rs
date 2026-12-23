@@ -13806,6 +13806,7 @@ fn register_serialized_columns(body: &[ModelBodyItem], methods: &mut HashMap<Sym
         for name in args.iter().map_while(name_arg) {
             methods.insert(name.clone(), Ty::Untyped);
             methods.insert(Symbol::from(format!("{}=", name.as_str())), Ty::Untyped);
+            methods.insert(Symbol::from(format!("_read_{}_raw", name.as_str())), Ty::Untyped);
         }
     }
 }

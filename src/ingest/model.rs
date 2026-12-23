@@ -883,6 +883,10 @@ pub(super) fn type_alias_methods(app: &mut crate::App) {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
             let [to, from] = args.as_slice() else { continue };
             let (Some(new), Some(old), "alias_method") = (name(to), name(from), method.as_str()) else { continue };
+            // Not an alias to itself, which Ruby leaves alone: its forwarder would call itself.
+            if new == old {
+                continue;
+            }
             // Not a def of this body, which was copied already unless it calls `super`: a renamed copy would reach its own.
             if model.body[..i].iter().any(|item| matches!(item, ModelBodyItem::Method { method, .. }
                 if method.name == old && method.receiver == crate::dialect::MethodReceiver::Instance))
