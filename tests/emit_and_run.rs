@@ -21753,6 +21753,8 @@ mod global_id_only;
 mod preloader_scope;
 #[path = "emit_and_run/where_associated.rs"]
 mod where_associated;
+#[path = "emit_and_run/turbo_frame_record_options.rs"]
+mod turbo_frame_record_options;
 #[path = "emit_and_run/broadcast_render_streamables.rs"]
 mod broadcast_render_streamables;
 #[path = "emit_and_run/reset_counters.rs"]
@@ -23372,6 +23374,10 @@ mod errors_delete_type;
 
 #[path = "emit_and_run/errors_copy.rs"]
 mod errors_copy;
+#[path = "support/errors_message_app.rs"]
+mod errors_message_app;
+#[path = "emit_and_run/errors_message.rs"]
+mod errors_message;
 
 #[path = "emit_and_run/errors_computed_field.rs"]
 mod errors_computed_field;

@@ -1,4 +1,9 @@
 module Paperclip
+  def self.type_among?: (untyped type, Array[untyped] given) -> bool
+  def self.type_allowed?: (untyped type, Array[untyped] given) -> bool
+  def self.type_names: (Array[untyped] given) -> String
+  def self.human_size: (untyped size) -> String
+
   class Style
     def name: () -> Symbol
     def geometry: () -> untyped
