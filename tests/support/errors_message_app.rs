@@ -28,6 +28,16 @@ pub(crate) fn app() -> emit_and_run::Overlay {
     errors.add(:weight, :too_big, count: lighten, message: "over #{weight}") if name == "ordered"
   end
 
+  def told
+    valid?
+    [errors.to_a, errors.map { |e| e.type }]
+  end
+
+  def odd?
+    valid?
+    errors.added?(:weight, :odd)
+  end
+
   def told_value
     "saw %{value}"
   end
@@ -47,7 +57,7 @@ end
 pub(crate) const SCRIPT: &str = r##"def check(what, got, want)
   raise "#{what}: #{got.inspect}, want #{want.inspect}" unless got == want
 end
-told = ->(name) { parcel = Parcel.new(name: name, weight: 5); parcel.valid?; [parcel.errors.to_a, parcel.errors.map { |e| e.type }] }
+told = ->(name) { Parcel.new(name: name, weight: 5).told }
 check "a literal", told.call("literal"), [["Name is wrong"], [:invalid]]
 check "a built one", told.call("built"), [["Name is built"], [:taken]]
 check "one a method answers", told.call("called"), [["Weight must be under 5"], [:too_heavy]]
@@ -57,9 +67,7 @@ check "the attribute's value", told.call("valued"), [["Weight bad 5"], [:odd]]
 check "in a computed message", told.call("computed"), [["Weight saw 5"], [:odd]]
 check "of the record, none", told.call("whole"), [["got <>"], [:closed]]
 check "read after the options", told.call("late"), [["Weight bad 3"], [:odd]]
-odd = Parcel.new(name: "valued", weight: 5)
-odd.valid?
-check "and is no option of the error", odd.errors.added?(:weight, :odd), true
+check "and is no option of the error", Parcel.new(name: "valued", weight: 5).odd?, true
 check "the model's own text for the attribute is first", told.call("translated"), [["Name in the locale"], [:worded]]
 check "but not its text for any", told.call("untranslated"), [["Weight but this"], [:worded]]
 check "the options run in their order", told.call("ordered"), [["Weight over 3"], [:too_big]]
