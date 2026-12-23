@@ -19699,6 +19699,8 @@ end
             // owner's hop records, and an owner already holding its target
             // keeps it; when every owner does, nothing runs.
             PreloadKind::ThroughHop { target, hop, hop_many, hop_model, source, source_many, one, apart, distinct, readonly } => {
+                // Not read as direct children by `Preloader#preload_scoped_assoc`: the rows hold no key of the owner.
+                let _ = write!(src, "\ndef self._preload_scoped_{name}?\n  true\nend\n");
                 let for_hops = |body: &str| {
                     if *hop_many {
                         format!("    r.{hop}_target.each do |h|\n{body}\n    end")
