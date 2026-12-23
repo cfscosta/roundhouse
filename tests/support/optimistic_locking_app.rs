@@ -23,11 +23,22 @@ pub(crate) fn app() -> emit_and_run::Overlay {
     t.integer "n"
     t.integer "revision"
   end
+  create_table "papers", force: :cascade do |t|
+    t.integer "n"
+    t.integer "revision", default: 0
+    t.integer "lock_version", default: 0
+  end
+  create_table "looses", force: :cascade do |t|
+    t.integer "n"
+    t.integer "lock_version", default: 0
+  end
 end
 "#,
         )
         .write("app/models/doc.rb", "class Doc < ApplicationRecord\nend\n")
         .write("app/models/plain.rb", "class Plain < ApplicationRecord\n  self.lock_optimistically = false\nend\n")
+        .write("app/models/paper.rb", "class Paper < ApplicationRecord\n  self.locking_column = \"revision\"\nend\n")
+        .write("app/models/loose.rb", "class Loose < Plain\n  self.table_name = \"looses\"\nend\n")
         .write("app/models/note.rb", "class Note < ApplicationRecord\n  self.locking_column = :revision\nend\n")
 }
 
@@ -122,6 +133,17 @@ c = Note.find(note.id)
 d = Note.find(note.id)
 c.update!(n: 2)
 check "a column of its own, NULL at first", [Note.find(note.id).revision, stale { d.update!(n: 3) }], [1, "Attempted to update a stale object: Note."]
+paper = Paper.create!(n: 1)
+paper.update!(n: 2)
+check "the declared column, not the usual one", [paper.revision, paper.lock_version], [1, 0]
+Loose.create!(n: 1)
+first = Loose.first
+second = Loose.first
+first.update!(n: 2)
+second.update!(n: 3)
+Loose.update_all(n: 4)
+check "a parent's switch", [Loose.first.n, Loose.first.lock_version], [4, 0]
+
 Doc.find(doc.id).destroy
 check "a fresh destroy", Doc.where(id: doc.id).count, 0
 "##;

@@ -8,10 +8,16 @@ use crate::schema::{Column, ColumnType};
 
 const WAS: &str = "__lock_was";
 
-/// The column the model locks on, unless it turns locking off.
-pub(crate) fn lock_column<'a>(model: &Model, table: &'a Table) -> Option<&'a Column> {
-    let setting = |name: &str| {
-        // The last one written, as each runs in turn.
+fn parent<'a>(models: &'a [Model], model: &Model) -> Option<&'a Model> {
+    let parent = model.parent.as_ref()?;
+    models.iter().find(|m| m.name == *parent && m.name != model.name)
+}
+
+/// The column the model locks on, unless it or an ancestor turns locking off. `locking_column` is the model's own alone:
+/// Rails starts each class from `lock_version`, whatever its parent declares.
+pub(crate) fn lock_column<'a>(models: &[Model], model: &Model, table: &'a Table) -> Option<&'a Column> {
+    // The last one written, as each runs in turn.
+    let written = |model: &Model, name: &str| {
         model.body.iter().rev().find_map(|item| match item {
             crate::dialect::ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
                 ExprNode::Send { recv: Some(recv), method, args, .. }
@@ -24,9 +30,16 @@ pub(crate) fn lock_column<'a>(model: &Model, table: &'a Table) -> Option<&'a Col
             _ => None,
         })
     };
-    if matches!(setting("lock_optimistically=").as_deref(), Some(ExprNode::Lit { value: crate::expr::Literal::Bool { value: false } })) {
-        return None;
+    let mut class = Some(model);
+    for _ in 0..32 {
+        let Some(at) = class else { break };
+        match written(at, "lock_optimistically=").as_deref() {
+            Some(ExprNode::Lit { value: crate::expr::Literal::Bool { value: false } }) => return None,
+            Some(_) => break,
+            None => class = parent(models, at),
+        }
     }
+    let setting = |name: &str| written(model, name);
     let name = match setting("locking_column=").as_deref() {
         Some(ExprNode::Lit { value: crate::expr::Literal::Str { value } }) => value.clone(),
         Some(ExprNode::Lit { value: crate::expr::Literal::Sym { value } }) => value.as_str().to_string(),
@@ -36,6 +49,30 @@ pub(crate) fn lock_column<'a>(model: &Model, table: &'a Table) -> Option<&'a Col
         .columns
         .iter()
         .find(|c| c.name.as_str() == name && c.generated.is_none() && matches!(c.col_type, ColumnType::Integer | ColumnType::BigInt))
+}
+
+/// Whether a model this one inherits from locks: its `_lock_column` would answer for a child that does not.
+pub(super) fn parent_locks(models: &[Model], model: &Model, schema: &Schema) -> bool {
+    let mut class = parent(models, model);
+    for _ in 0..32 {
+        let Some(at) = class else { return false };
+        if schema.tables.get(&at.table.0).is_some_and(|table| lock_column(models, at, table).is_some()) {
+            return true;
+        }
+        class = parent(models, at);
+    }
+    false
+}
+
+/// `_lock_column`, "" for no locking.
+pub(super) fn lock_column_method(owner: &ClassId, like: &MethodDef, name: &str) -> MethodDef {
+    let mut version = like.clone();
+    version.name = Symbol::from("_lock_column");
+    version.receiver = MethodReceiver::Class;
+    version.body = lit_str(name.to_string());
+    version.signature = Some(fn_sig(vec![], Ty::Str));
+    version.enclosing_class = Some(owner.0.clone());
+    version
 }
 
 /// A setting [`lock_column`] reads: a literal `self.lock_optimistically =` or `self.locking_column =`.
@@ -76,12 +113,7 @@ pub(super) fn guard_writes(owner: &ClassId, writes: &mut Vec<MethodDef>, column:
         guards.push(guard);
         write.name = Symbol::from(format!("{}_row", name.as_str()));
     }
-    let mut version = guards[0].clone();
-    version.name = Symbol::from("_lock_column");
-    version.receiver = MethodReceiver::Class;
-    version.body = lit_str(column.name.as_str().to_string());
-    version.signature = Some(fn_sig(vec![], Ty::Str));
-    version.enclosing_class = Some(owner.0.clone());
+    let version = lock_column_method(owner, &guards[0], column.name.as_str());
     guards.push(version);
     writes.extend(guards);
 }

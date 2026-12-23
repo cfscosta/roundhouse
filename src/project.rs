@@ -2665,7 +2665,7 @@ fn report_optimistic_locking(app: &App, target: BuildTarget) {
     }
     for model in &app.models {
         let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
-        if let Some(column) = crate::lower::model_to_library::adapter_emit::locking::lock_column(model, table) {
+        if let Some(column) = crate::lower::model_to_library::adapter_emit::locking::lock_column(&app.models, model, table) {
             emit::diagnostics::report_unsupported(
                 model.span,
                 target.as_str(),

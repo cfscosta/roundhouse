@@ -57,6 +57,7 @@ pub(super) mod uniqueness;
 
 pub(super) fn push_adapter_methods(
     methods: &mut Vec<MethodDef>,
+    models: &[Model],
     model: &Model,
     table: &Table,
     schema: &Schema,
@@ -69,7 +70,7 @@ pub(super) fn push_adapter_methods(
     methods.push(synth_adapter_last(owner, table, schema));
     methods.push(synth_adapter_insert(owner, table, schema, writes_supplied_keys));
     // A strict target's runtime counts no changed rows: `project` reports the model there.
-    let locked = locking::lock_column(model, table).filter(|_| writes_supplied_keys);
+    let locked = locking::lock_column(models, model, table).filter(|_| writes_supplied_keys);
     let mut writes = vec![
         synth_adapter_update(owner, table, schema, writes_supplied_keys, locked),
         synth_adapter_touch(owner, table, schema, locked),
@@ -77,6 +78,9 @@ pub(super) fn push_adapter_methods(
     ];
     if let Some(column) = locked {
         locking::guard_writes(owner, &mut writes, column);
+    } else if writes_supplied_keys && locking::parent_locks(models, model, schema) {
+        let none = locking::lock_column_method(owner, &writes[0], "");
+        writes.push(none);
     }
     methods.extend(writes);
     methods.push(synth_adapter_count(owner, table, schema));
