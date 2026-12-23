@@ -172,6 +172,23 @@ module ActionView
       tokens.uniq.join(" ")
     end
 
+    def self.token_list(*args)
+      class_names(*args)
+    end
+
+    # turbo-rails `Turbo::Frames::FrameRequest` helpers exposed to views and helpers.
+    def self.turbo_frame_request_id
+      request = ActionController::Current.request
+      return nil if request.nil?
+      request.headers["Turbo-Frame"]
+    end
+
+    def self.turbo_frame_request?
+      id = turbo_frame_request_id
+      return false if id.nil?
+      !id.to_s.strip.empty?
+    end
+
     def self.number_helper_for_template(method, value, options = {})
       ActionView::Helpers::NumberHelper.template_number_helper(method, value, options)
     end

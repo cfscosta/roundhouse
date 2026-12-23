@@ -88,6 +88,8 @@ mod test_helper_reopens;
 mod collection_select;
 #[path = "emit_and_run/collection_check_boxes.rs"]
 mod collection_check_boxes;
+#[path = "emit_and_run/sibling_module_calls.rs"]
+mod sibling_module_calls;
 #[path = "emit_and_run/scheduled_jobs.rs"]
 mod scheduled_jobs;
 #[path = "emit_and_run/recurring_tasks.rs"]
@@ -904,6 +906,8 @@ mod respond_to_fold;
 mod attribute_api_boolean_cast;
 #[path = "emit_and_run/hash_fetch_one_arg.rs"]
 mod hash_fetch_one_arg;
+#[path = "emit_and_run/data_factory_qualified_constant.rs"]
+mod data_factory_qualified_constant;
 #[path = "emit_and_run/numericality_unknown_option.rs"]
 mod numericality_unknown_option;
 #[path = "emit_and_run/numericality_equal_to_other_than.rs"]
@@ -21731,6 +21735,10 @@ mod accessor_override;
 mod counter_cache_updates;
 #[path = "emit_and_run/own_presence_method.rs"]
 mod own_presence_method;
+#[path = "emit_and_run/global_id_only.rs"]
+mod global_id_only;
+#[path = "emit_and_run/preloader_scope.rs"]
+mod preloader_scope;
 #[path = "emit_and_run/reset_counters.rs"]
 mod reset_counters;
 #[path = "emit_and_run/console_only_definitions.rs"]

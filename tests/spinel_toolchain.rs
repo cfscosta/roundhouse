@@ -674,14 +674,17 @@ fn literal_isolated_engine_mount_dispatches_on_native_http() {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn finite_concern_class_configuration_runs_natively() {
-    for (overlay, assertions) in [
-        (class_configuration::overlay(), class_configuration::ASSERTIONS),
-        (class_configuration::empty_overlay(), class_configuration::EMPTY_ASSERTIONS),
-    ] {
-        let run = overlay.run_spinel(assertions);
-        run.assert_passes();
-        assert!(run.stdout.contains("finite class configuration contract passed"));
-    }
+    let run = class_configuration::overlay().run_spinel(class_configuration::ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("finite class configuration contract passed"));
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn an_empty_finite_concern_class_configuration_runs_natively() {
+    let run = class_configuration::empty_overlay().run_spinel(class_configuration::EMPTY_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("finite class configuration contract passed"));
 }
 
 /// The native half of `emit_and_run::dry_initializer_classes_run_lowered`.

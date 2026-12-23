@@ -847,7 +847,11 @@ fn untyped_subexpressions_baseline() {
     // MEASURED 1688 merging the two above.
     // MEASURED 1690 with `increment!` and its kin (+2, in active_record/connection.rb): the attribute's name and the
     // amount are read here without their RBS.
-    const CEILING: usize = 1690;
+    // +9 for appending `select(*specs)` / `append_select_specs!` (switching internal projection helpers to `reselect`
+    // leaves `select` / `append_select_specs!` unseeded in active_record/relation.rb); relation.rbs types them.
+    // +2 on `create_or_find_by` / `create_or_find_by!` yielding to an optional block
+    // (`yield created` in `active_record/connection.rb`); connection.rbs types the block for the RBS-paired gate.
+    const CEILING: usize = 1701;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

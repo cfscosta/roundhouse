@@ -994,10 +994,48 @@ fn ingest_library_classes_impl(
     }
     if file_level {
         let made_here: Vec<&str> = factories.iter().map(|c| c.name.0.as_str()).collect();
-        let openings = super::top_level_mixins::openings(&root, file, &made_here);
+        let mut openings = super::top_level_mixins::openings(&root, file, &made_here);
+        mark_data_factory_constants(&mut openings, &out, &factories);
         out.extend(openings);
     }
     Ok(super::class_new_factory::order_with_file_classes(factories, out))
+}
+
+/// `Sel::LEVELS = %w[…].freeze` below the `Sel = Data.define(…) do … end`
+/// of the same file is the factory's own constant, not a second opening of
+/// it. Such an opening takes the factory's origin, and
+/// `top_level_mixins::settle`, which knows every class the path may name,
+/// hands the constant over. Literals only: any other value may run code
+/// between the two writes, so it stays an opening, which `analyze::data`
+/// reports. So does one below any code the file's class bodies run after
+/// the factory: the write moves up to the factory, and that code could tell
+/// (`Sel.const_defined?(:LEVELS)`).
+fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[LibraryClass], factories: &[LibraryClass]) {
+    let runs = |statement: &Expr| match &*statement.node {
+        ExprNode::Assign { value, .. } => !data_literal(value),
+        _ => !data_literal(statement),
+    };
+    let running: Vec<u32> = classes.iter().chain(factories).chain(openings.iter())
+        .flat_map(|class| {
+            class.constants.iter().map(|(_, value)| value)
+                .chain(&class.class_ivar_initializers)
+                .chain(&class.unknown_calls)
+                .filter(|statement| runs(statement))
+                .map(|statement| statement.span.start)
+                .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
+        })
+        .collect();
+    for opening in openings {
+        let [(_, value)] = opening.constants.as_slice() else { continue };
+        let Some(origin) = classes.iter().find(|class| class.name == opening.name).and_then(|class| class.origin.as_ref()) else { continue };
+        let crate::dialect::LibraryClassOrigin::DataFactory { declaration_span } = origin else { continue };
+        if data_literal(value)
+            && value.span.start >= declaration_span.end
+            && !running.iter().any(|at| (declaration_span.end..value.span.start).contains(at))
+        {
+            opening.origin = Some(origin.clone());
+        }
+    }
 }
 
 /// The block of `NAME = Data.define(:a, :b) do def … end end`, when that
@@ -5063,6 +5101,62 @@ fn walk_decl_body_hosted<'pr>(
             ));
         }
         if let Some(call) = stmt.as_call_node() {
+            // `singleton_class.attr_accessor :on` (and `attr_reader` / `attr_writer`,
+            // bare or `self.singleton_class.attr_*`): Ruby 3 shorthand for
+            // `class << self; attr_accessor :on; end`.
+            if call.block().is_none()
+                && call.receiver().and_then(|r| r.as_call_node()).is_some_and(|rc| {
+                    constant_id_str(&rc.name()) == "singleton_class"
+                        && rc.receiver().is_none_or(|rr| rr.as_self_node().is_some())
+                        && rc.arguments().is_none()
+                        && rc.block().is_none()
+                })
+                && matches!(
+                    constant_id_str(&call.name()),
+                    "attr_reader" | "attr_writer" | "attr_accessor"
+                )
+            {
+                let kw = constant_id_str(&call.name());
+                let mut names: Vec<Symbol> = Vec::new();
+                let mut all_symbols = true;
+                if let Some(args) = call.arguments() {
+                    for arg in args.arguments().iter() {
+                        if let Some(s) = symbol_value(&arg) {
+                            names.push(Symbol::from(s));
+                        } else {
+                            all_symbols = false;
+                        }
+                    }
+                }
+                if all_symbols && !names.is_empty() {
+                    let name_span = Span {
+                        file: super::sources::file_id(file),
+                        start: call.location().start_offset() as u32,
+                        end: call.location().end_offset() as u32,
+                    };
+                    let want_reader = kw.ends_with("_reader") || kw.ends_with("_accessor");
+                    let want_writer = kw.ends_with("_writer") || kw.ends_with("_accessor");
+                    for name in &names {
+                        if want_reader {
+                            let mut method = synth_attr_reader(owner, name, MethodReceiver::Class);
+                            method.name_span = name_span;
+                            visibility.apply(&statement, &mut method);
+                            if !out.methods.iter().any(|e| e.name == method.name && e.receiver == method.receiver) {
+                                out.methods.push(method);
+                            }
+                        }
+                        if want_writer {
+                            let mut method = synth_attr_writer(owner, name, MethodReceiver::Class);
+                            method.name_span = name_span;
+                            visibility.apply(&statement, &mut method);
+                            if !out.methods.iter().any(|e| e.name == method.name && e.receiver == method.receiver) {
+                                out.methods.push(method);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             // `include X` and `self.include(X)` are the same call: the
             // explicit-self spelling is how a file that must satisfy a
             // type checker writes it (`self #: as untyped` on the line

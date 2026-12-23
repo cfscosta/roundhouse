@@ -3154,11 +3154,68 @@ fn walk_load_time_paths(expr: &Expr, owner: &LibraryClass, visited: &mut BTreeSe
     walk_load_time_paths_on(expr, owner, MethodReceiver::Class, visited, paths);
 }
 
+fn invoked_lambda_active_defaults<'a>(call: &'a Expr, closure: &'a Expr, is_proc: bool) -> Vec<&'a Expr> {
+    let (ExprNode::Lambda { params, extra_params, rest_param, .. }, ExprNode::Send { args, .. }) =
+        (&*closure.node, &*call.node)
+    else {
+        return Vec::new();
+    };
+    let given = args
+        .iter()
+        .filter(|a| !matches!(&*a.node, ExprNode::Hash { .. } | ExprNode::KeywordSplat { .. }))
+        .count();
+    // A splat or `...` passes a count not known here, and a rest parameter's trailing required ones take
+    // arguments ahead of an optional (and a 1-arg proc call unpacks an Array over several parameters):
+    // every default may run.
+    let proc_one = given == 1
+        && params.len() + extra_params.iter().filter(|p| !p.keyword).count() > 1
+        && is_proc;
+    let splat = rest_param.is_some()
+        || proc_one
+        || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs));
+    let named: Vec<&str> = match args.last().map(|a| &*a.node) {
+        Some(ExprNode::Hash { entries, kwargs: true })
+            if !entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::KeywordSplat { .. })) =>
+        {
+            entries
+                .iter()
+                .filter_map(|(k, _)| match &*k.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut optional = 0;
+    for p in extra_params {
+        let positional = !p.keyword && !p.rest && !p.forwarding && !p.from_keyword && !p.from_kwrest;
+        if positional {
+            optional += 1;
+        }
+        let Some(default) = p.default.as_ref() else { continue };
+        let runs = if p.keyword {
+            !named.contains(&p.name.as_str())
+        } else if positional {
+            splat || params.len() + optional > given
+        } else {
+            true
+        };
+        if runs {
+            out.push(default);
+        }
+    }
+    out
+}
+
 // Not by name alone: a class-body `configure` runs `def self.configure`, never an instance method of that name.
 fn walk_load_time_paths_on(expr: &Expr, owner: &LibraryClass, side: MethodReceiver, visited: &mut BTreeSet<String>, paths: &mut BTreeSet<Vec<String>>) {
-    if let Some((lambda, _)) = invoked_lambda(expr) {
-        if let ExprNode::Lambda { extra_params, body, .. } = &*lambda.node {
-            walk_param_defaults(extra_params, owner, side, visited, paths);
+    if let Some((lambda, is_proc)) = invoked_lambda(expr) {
+        if let ExprNode::Lambda { body, .. } = &*lambda.node {
+            for default in invoked_lambda_active_defaults(expr, lambda, is_proc) {
+                walk_load_time_paths_on(default, owner, side, visited, paths);
+            }
             walk_load_time_paths_on(body, owner, side, visited, paths);
         } else {
             walk_load_time_paths_on(lambda, owner, side, visited, paths);
@@ -3204,11 +3261,16 @@ fn walk_load_time_paths_on(expr: &Expr, owner: &LibraryClass, side: MethodReceiv
         }
         let stores_block = matches!(method.as_str(), "proc" | "lambda")
             || (method.as_str() == "new" && matches!(recv.as_ref().map(|recv| &*recv.node),
-                Some(ExprNode::Const { path }) if path.len() == 1 && path[0].as_str() == "Proc"));
+                Some(ExprNode::Const { path }) if path.iter().filter(|p| !p.as_str().is_empty()).map(|p| p.as_str()).eq(["Proc"])));
         if !stores_block {
             if let Some(block) = block {
-                let body = match &*block.node { ExprNode::Lambda { body, .. } => body, _ => block };
-                walk_load_time_paths_on(body, owner, side, visited, paths);
+                match &*block.node {
+                    ExprNode::Lambda { extra_params, body, .. } => {
+                        walk_param_defaults(extra_params, owner, side, visited, paths);
+                        walk_load_time_paths_on(body, owner, side, visited, paths);
+                    }
+                    _ => walk_load_time_paths_on(block, owner, side, visited, paths),
+                }
             }
         }
         return;
@@ -7269,6 +7331,10 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             };
             if m.receiver == MethodReceiver::Instance {
                 own_methods.extend(controller_shadows.iter().cloned());
+                if controller_names.contains(&lc.name) {
+                    own_methods.insert(Symbol::from("turbo_frame_request?"));
+                    own_methods.insert(Symbol::from("turbo_frame_request_id"));
+                }
             }
             own_methods.extend(match m.receiver {
                 MethodReceiver::Instance => inherited_instance.iter().cloned(),
@@ -8106,6 +8172,9 @@ fn is_framework_view_helper(name: &str) -> bool {
             | "fragment_name_with_digest"
             | "content_security_policy_nonce"
             | "class_names"
+            | "token_list"
+            | "turbo_frame_request?"
+            | "turbo_frame_request_id"
             | "label_tag"
             | "l"
             | "localize"
@@ -12337,9 +12406,10 @@ pub(crate) fn apply_rich_text_record_touch(lcs: &mut [LibraryClass], app: &App) 
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
         for (_, attr) in crate::lower::rich_text::rich_text_attrs(model) {
             let slot = Symbol::from(format!("__rich_text_{}", attr.as_str()));
+            let builder = format!("build_rich_text_{}", attr.as_str());
             let writers = [
                 format!("rich_text_{}", attr.as_str()),
-                format!("build_rich_text_{}", attr.as_str()),
+                builder.clone(),
                 format!("_preload_rich_text_{}", attr.as_str()),
             ];
             for m in lc.methods.iter_mut() {
@@ -12347,7 +12417,56 @@ pub(crate) fn apply_rich_text_record_touch(lcs: &mut [LibraryClass], app: &App) 
                     continue;
                 }
                 adopt_after_slot_writes(&mut m.body, &slot);
+                if m.name.as_str() == builder {
+                    clear_rich_text_body_change(&mut m.body);
+                }
             }
+        }
+    }
+}
+
+/// In `build_rich_text_<attr>`, insert `record.clear_attribute_change("body")`
+/// right after `record.body = ""` so lazily building an empty rich text on read
+/// (`record.content`) does not mark `body` as having a pending change
+/// (`will_save_change_to_body? == false`, matching Rails).
+fn clear_rich_text_body_change(e: &mut Expr) {
+    e.node.for_each_child_mut(&mut clear_rich_text_body_change);
+    let ExprNode::Seq { exprs } = &mut *e.node else { return };
+    let mut i = 0;
+    while i < exprs.len() {
+        let recv_var = match &*exprs[i].node {
+            ExprNode::Assign {
+                target: LValue::Attr { recv, name },
+                value,
+            } if name.as_str() == "body"
+                && matches!(&*value.node, ExprNode::Lit { value: Literal::Str { value } } if value.is_empty()) =>
+            {
+                Some(recv.clone())
+            }
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "body="
+                    && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value: Literal::Str { value } } if value.is_empty())) =>
+            {
+                Some(r.clone())
+            }
+            _ => None,
+        };
+        if let Some(recv) = recv_var {
+            let span = exprs[i].span;
+            let clear = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(recv),
+                    method: Symbol::from("clear_attribute_change"),
+                    args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Str { value: "body".to_string() } })],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            exprs.insert(i + 1, clear);
+            i += 2;
+        } else {
+            i += 1;
         }
     }
 }
@@ -14161,6 +14280,33 @@ fn emit_library_class_decl_inner(
         }
         paths.iter().filter_map(|p| resolve(p, load_time)).collect()
     };
+    let resolve_factory_const = |fc_val: &Expr, factory: &LibraryClass| -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut load_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+        walk_load_time_paths(fc_val, factory, &mut BTreeSet::new(), &mut load_paths);
+        let mut reached: BTreeSet<Vec<String>> = BTreeSet::new();
+        walk_load_time_callee_paths(fc_val, Some((factory, MethodReceiver::Class)), classes, &mut BTreeSet::new(), &mut reached, 6);
+        let own = source_gem_dir(app, lc);
+        let gems: BTreeSet<String> = reached
+            .iter()
+            .filter_map(|path| classes.iter().find(|c| c.name.0.as_str() == path.join("::")))
+            .chain(load_time_callee_receivers(fc_val, classes))
+            .filter_map(|c| source_gem_dir(app, c))
+            .filter(|g| own.as_ref() != Some(g))
+            .collect();
+        for c in classes.iter().filter(|c| source_gem_dir(app, c).is_some_and(|g| gems.contains(&g))) {
+            reached.insert(c.name.0.as_str().split("::").map(str::to_string).collect());
+        }
+        load_paths.extend(reached);
+        let load_reqs: BTreeSet<String> = load_paths.iter().filter_map(|p| resolve(p, true)).collect();
+        let mut all_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+        walk_const_paths(fc_val, &mut all_paths);
+        let stored_reqs: BTreeSet<String> = all_paths
+            .iter()
+            .filter_map(|p| resolve(p, false))
+            .filter(|r| !load_reqs.contains(r))
+            .collect();
+        (load_reqs, stored_reqs)
+    };
     // Initializers and eager constants share the source's load-time order,
     // including when a dependency requires closing and reopening the class.
     enum BodyItem<'a> {
@@ -14269,6 +14415,7 @@ fn emit_library_class_decl_inner(
     // Every require the file needs at its TOP: the class-body calls and
     // deferred constants (both run at load), and the method bodies.
     let mut body_requires: BTreeSet<String> = BTreeSet::new();
+    let mut tail_requires: BTreeSet<String> = BTreeSet::new();
     // Not a call the body drops (a Concern's `included do` the splice could not
     // carry, reported as a residue): it never runs in this file, so what it names
     // is no load-time need of it. Requiring it anyway closes a cycle against the
@@ -14284,6 +14431,13 @@ fn emit_library_class_decl_inner(
     }
     for &i in &deferred {
         body_requires.extend(resolve_all(&lc.constants[i].1, true));
+        if let Some(factory) = lifted_data_factory(lc, lc.constants[i].0.as_str(), classes, factories) {
+            for (_, fc_val) in &factory.constants {
+                let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
+                body_requires.extend(load_reqs);
+                tail_requires.extend(stored_reqs);
+            }
+        }
     }
     // Not every method body at load: only what an initializer reaches, or a body-only edge closes a cycle (devise.rb, url_helpers.rb).
     if initializers_call_self {
@@ -14492,14 +14646,28 @@ fn emit_library_class_decl_inner(
     // looks at this class's constants is churn (lobsters' `Markdowner`
     // requiring `user`), so the trigger is a required file whose own
     // load-time code reads one of the constants above it.
-    let per_body: Vec<BTreeSet<String>> =
-        body.iter().map(|(_, item)| match item {
-            BodyItem::Constant(_, expr) | BodyItem::Initializer(expr) | BodyItem::Call(expr) => {
+    let mut per_body: Vec<BTreeSet<String>> = Vec::with_capacity(body.len());
+    for (_, item) in &body {
+        let reqs = match item {
+            BodyItem::Constant(i, expr) => {
+                let mut reqs = resolve_all(expr, true);
+                if let Some(factory) = lifted_data_factory(lc, lc.constants[*i].0.as_str(), classes, factories) {
+                    for (_, fc_val) in &factory.constants {
+                        let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
+                        reqs.extend(load_reqs);
+                        tail_requires.extend(stored_reqs);
+                    }
+                }
+                reqs
+            }
+            BodyItem::Initializer(expr) | BodyItem::Call(expr) => {
                 resolve_all(expr, true)
             }
             BodyItem::Include(inc) | BodyItem::Load(inc) => late_require(inc),
             BodyItem::Method(_) => BTreeSet::new(),
-        }).collect();
+        };
+        per_body.push(reqs);
+    }
     let mut splits = std::collections::BTreeMap::new();
     for p in 1..per_body.len() {
         let mut before: BTreeSet<String> = body_requires.clone();
@@ -14534,7 +14702,7 @@ fn emit_library_class_decl_inner(
     }
     body_requires.retain(|r| !requires.contains(r));
     requires.extend(body_requires);
-    tail_requires.retain(|r| !requires.contains(r));
+    tail_requires.retain(|r| !requires.contains(r) && !deferred_requires.contains(r));
     for r in &requires {
         writeln!(s, "require_relative {r:?}").unwrap();
     }
@@ -14869,13 +15037,18 @@ fn emit_library_class_decl_inner(
                     crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
                         call.span, None, "Data.define", "delegate in a Data.define block could not be lowered"));
                 }
-                // A nested module an include names is written ahead of the factory, as the owner's own includes ask.
+                // A nested module an include or constant initializer names is written ahead of the factory.
                 for include in &factory.includes {
                     nested.borrow_mut().write_include(s, depth, lc, include);
                 }
+                for (_, fc_val) in &factory.constants {
+                    nested.borrow_mut().write_expr(s, depth, factory, fc_val);
+                }
                 writeln!(s, "{body_pad}{} = {rendered} do", cname.as_str()).unwrap();
-                // Each `include A, B` as one call, among the methods where the block wrote it: Ruby includes a call's
-                // arguments last first, and an `included` hook may read a method defined above it.
+                // Each `include A, B` and `const_set(:NAME, val)` interleaved among the methods in source
+                // order: Ruby includes a call's arguments last first, an `included` hook may read a method
+                // or constant defined above it, and a `const_set` initializer may call a singleton method
+                // or rely on an include written above it.
                 let mut groups: Vec<(u32, Vec<&str>)> = Vec::new();
                 for (i, include) in factory.includes.iter().enumerate() {
                     let start = factory.include_spans.get(i).map_or(0, |span| span.start);
@@ -14884,17 +15057,86 @@ fn emit_library_class_decl_inner(
                         _ => groups.push((start, vec![include.0.as_str()])),
                     }
                 }
-                let mut pending = groups.into_iter().peekable();
-                for method in &factory.methods {
-                    while let Some((_, names)) = pending.next_if(|(at, _)| *at <= method.name_span.start) {
+                let factory_span = match factory.origin {
+                    Some(crate::dialect::LibraryClassOrigin::DataFactory { declaration_span })
+                        if !declaration_span.is_synthetic() =>
+                    {
+                        Some(declaration_span)
+                    }
+                    _ => None,
+                };
+                let in_factory_block = |span: crate::span::Span| match factory_span {
+                    Some(ds) => !span.is_synthetic() && span.file == ds.file && span.start >= ds.start && span.start <= ds.end,
+                    None => false,
+                };
+                let mut block_constants: Vec<(&Symbol, &Expr)> = Vec::new();
+                let mut below_constants: Vec<(&Symbol, &Expr)> = Vec::new();
+                for (fc_name, fc_val) in &factory.constants {
+                    if in_factory_block(fc_val.span) {
+                        block_constants.push((fc_name, fc_val));
+                    } else {
+                        below_constants.push((fc_name, fc_val));
+                    }
+                }
+                enum FactoryStmt<'a> {
+                    Include(Vec<&'a str>),
+                    Const(&'a Symbol, &'a Expr),
+                }
+                let mut stmts: Vec<(u32, FactoryStmt<'_>)> = groups
+                    .into_iter()
+                    .map(|(at, names)| (at, FactoryStmt::Include(names)))
+                    .chain(
+                        block_constants
+                            .into_iter()
+                            .map(|(fc_name, fc_val)| (fc_val.span.start, FactoryStmt::Const(fc_name, fc_val))),
+                    )
+                    .collect();
+                stmts.sort_by_key(|(at, _)| *at);
+                let mut pending = stmts.into_iter().peekable();
+                let write_stmt = |s: &mut String, stmt: FactoryStmt<'_>| match stmt {
+                    FactoryStmt::Include(names) => {
                         writeln!(s, "{body_pad}  include {}", names.join(", ")).unwrap();
+                    }
+                    FactoryStmt::Const(fc_name, fc_val) => {
+                        writeln!(s, "{body_pad}  const_set(:{}, {})", fc_name.as_str(), super::expr::emit_arg(fc_val)).unwrap();
+                    }
+                };
+                let mut owner_methods: Vec<&MethodDef> = Vec::new();
+                let mut other_methods: Vec<&MethodDef> = Vec::new();
+                for method in &factory.methods {
+                    let in_owner = match factory_span {
+                        Some(ds) => {
+                            !method.name_span.is_synthetic()
+                                && method.name_span.file == ds.file
+                                && method.name_span.start >= ds.start
+                                && method.name_span.start <= ds.end
+                        }
+                        None => !method.name_span.is_synthetic(),
+                    };
+                    if in_owner {
+                        owner_methods.push(method);
+                    } else {
+                        other_methods.push(method);
+                    }
+                }
+                owner_methods.sort_by_key(|m| m.name_span.start);
+                for method in owner_methods {
+                    while let Some((_, stmt)) = pending.next_if(|(at, _)| *at <= method.name_span.start) {
+                        write_stmt(s, stmt);
                     }
                     render_library_method(s, method, &format!("{body_pad}  "));
                 }
-                for (_, names) in pending {
-                    writeln!(s, "{body_pad}  include {}", names.join(", ")).unwrap();
+                for (_, stmt) in pending {
+                    write_stmt(s, stmt);
+                }
+                for method in other_methods {
+                    render_library_method(s, method, &format!("{body_pad}  "));
                 }
                 writeln!(s, "{body_pad}end").unwrap();
+                // `X::NAME = …` below the factory: in its block, a bare write would be the owner's.
+                for (name, value) in below_constants {
+                    writeln!(s, "{body_pad}{}::{} = {}", cname.as_str(), name.as_str(), super::emit_expr(value).trim_end()).unwrap();
+                }
                 continue;
             }
             // One of the class's `class << self` is its singleton
@@ -17176,40 +17418,8 @@ fn walk_load_time_callee_paths(
         walk_load_time_callee_paths(body, current, classes, visited, out, depth);
         // ...and the defaults the call leaves to run: an optional positional past what it passes (a closure fills
         // its required ones first), a keyword it does not name
-        if let (ExprNode::Lambda { params, extra_params, rest_param, .. }, ExprNode::Send { args, .. }) = (&*closure.node, &*e.node) {
-            let given = args.iter().filter(|a| !matches!(&*a.node, ExprNode::Hash { .. } | ExprNode::KeywordSplat { .. })).count();
-            // (a splat or a `...` passes a count not known here, and a rest parameter's trailing required ones take
-            // arguments ahead of an optional: every default may run)
-            // (nor does one argument to a proc, which unpacks an Array over several parameters)
-            let proc_one = given == 1
-                && params.len() + extra_params.iter().filter(|p| !p.keyword).count() > 1
-                && is_proc;
-            let splat = rest_param.is_some()
-                || proc_one
-                || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs));
-            let named: Vec<&str> = match args.last().map(|a| &*a.node) {
-                Some(ExprNode::Hash { entries, kwargs: true }) if !entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::KeywordSplat { .. })) => entries
-                    .iter()
-                    .filter_map(|(k, _)| match &*k.node {
-                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let mut optional = 0;
-            for p in extra_params {
-                let Some(default) = p.default.as_ref() else { continue };
-                let runs = if p.keyword {
-                    !named.contains(&p.name.as_str())
-                } else {
-                    optional += 1;
-                    splat || params.len() + optional > given
-                };
-                if runs {
-                    walk_load_time_callee_paths(default, current, classes, visited, out, depth);
-                }
-            }
+        for default in invoked_lambda_active_defaults(e, closure, is_proc) {
+            walk_load_time_callee_paths(default, current, classes, visited, out, depth);
         }
     }
     // Not into a closure otherwise: stored, it runs later.
@@ -17228,6 +17438,64 @@ fn source_gem_dir(app: &App, c: &LibraryClass) -> Option<String> {
     let path = app.source_path(file)?;
     let (_, rest) = path.split_once("source_gems/")?;
     Some(rest.split('/').next()?.to_string())
+}
+
+/// The classes of `classes` a load-time call in `e` names as its receiver,
+/// skipping stored closure bodies while walking immediately invoked closures.
+fn load_time_callee_receivers<'c>(e: &Expr, classes: &'c [LibraryClass]) -> Vec<&'c LibraryClass> {
+    let mut out = Vec::new();
+    fn walk<'c>(e: &Expr, classes: &'c [LibraryClass], out: &mut Vec<&'c LibraryClass>) {
+        if let Some((closure, is_proc)) = invoked_lambda(e) {
+            if let ExprNode::Lambda { body, .. } = &*closure.node {
+                for default in invoked_lambda_active_defaults(e, closure, is_proc) {
+                    walk(default, classes, out);
+                }
+                walk(body, classes, out);
+            } else {
+                walk(closure, classes, out);
+            }
+        }
+        if matches!(&*e.node, ExprNode::Lambda { .. }) {
+            return;
+        }
+        if let ExprNode::Send { recv, method, args, block, .. } = &*e.node {
+            if let Some(r) = recv
+                && let ExprNode::Const { path } = &*r.node
+            {
+                let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+                if let Some(c) = classes.iter().find(|c| c.name.0.as_str() == name) {
+                    out.push(c);
+                }
+            }
+            for child in recv.iter().chain(args.iter()) {
+                walk(child, classes, out);
+            }
+            let stores_block = matches!(method.as_str(), "proc" | "lambda")
+                || (method.as_str() == "new"
+                    && matches!(
+                        recv.as_ref().map(|r| &*r.node),
+                        Some(ExprNode::Const { path })
+                            if path.iter().filter(|p| !p.as_str().is_empty()).map(|p| p.as_str()).eq(["Proc"])
+                    ));
+            if !stores_block && let Some(block) = block {
+                match &*block.node {
+                    ExprNode::Lambda { extra_params, body, .. } => {
+                        for p in extra_params {
+                            if let Some(default) = &p.default {
+                                walk(default, classes, out);
+                            }
+                        }
+                        walk(body, classes, out);
+                    }
+                    _ => walk(block, classes, out),
+                }
+            }
+            return;
+        }
+        e.node.for_each_child(&mut |child| walk(child, classes, out));
+    }
+    walk(e, classes, &mut out);
+    out
 }
 
 /// The classes of `classes` a call in `e` names as its receiver (`TZInfo::Timezone.all`).
@@ -18194,6 +18462,87 @@ fn boolean_cast_body(col: &Symbol) -> Expr {
 // benchmark's build-then-render flows are unaffected).
 /// Synthesize runtime batch loaders when includes hints occur, leaving
 /// associations whose restrictions cannot be preserved to their lazy readers.
+/// Synthesize `def self._missing_join(assoc)` on every model class with
+/// associations so CRuby's runtime `Relation#missing(:assoc)` and
+/// `Relation#associated(:assoc)` (`where.missing` / `where.associated`) can
+/// resolve association LEFT OUTER JOIN SQL + target primary key even on
+/// dynamic relation receivers.
+pub(crate) fn apply_missing_join_lowering(lcs: &mut [LibraryClass], app: &App) {
+    if app.models.is_empty() {
+        return;
+    }
+    let reg = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+    let specs = reg.missing_joins();
+    if specs.is_empty() {
+        return;
+    }
+    let parents = reg.model_parents();
+    let mut by_model: std::collections::BTreeMap<&ClassId, std::collections::BTreeMap<&str, (&str, &str)>> =
+        std::collections::BTreeMap::new();
+    for ((model, assoc), (join_sql, pk_col)) in specs {
+        by_model
+            .entry(model)
+            .or_default()
+            .insert(assoc.as_str(), (join_sql.as_str(), pk_col.as_str()));
+    }
+    let mut declared_by_model: std::collections::BTreeMap<&ClassId, std::collections::BTreeSet<&str>> =
+        std::collections::BTreeMap::new();
+    for m in &app.models {
+        let set = declared_by_model.entry(&m.name).or_default();
+        for a in m.associations() {
+            set.insert(a.name().as_str());
+        }
+    }
+    for lc in lcs.iter_mut() {
+        if lc.methods.iter().any(|m| m.name.as_str() == "_missing_join" && m.receiver == MethodReceiver::Class) {
+            continue;
+        }
+        let mut merged: std::collections::BTreeMap<&str, (&str, &str)> = std::collections::BTreeMap::new();
+        let mut had_declared_shadow = false;
+        let chain: Vec<&ClassId> = std::iter::successors(Some(&lc.name), |c| parents.get(*c))
+            .take(parents.len() + 1)
+            .collect();
+        for class in chain.into_iter().rev() {
+            // A subclass redeclaring an ancestor's association (even with an
+            // unrenderable scope or unsupported kind removed by `scope_join_tails`)
+            // shadows the parent's `_missing_join` spec rather than inheriting it.
+            if let Some(declared) = declared_by_model.get(class) {
+                for &assoc in declared {
+                    if merged.remove(assoc).is_some() {
+                        had_declared_shadow = true;
+                    }
+                }
+            }
+            if let Some(entries) = by_model.get(class) {
+                for (&assoc, &pair) in entries {
+                    merged.insert(assoc, pair);
+                }
+            }
+        }
+        if merged.is_empty() && !had_declared_shadow {
+            continue;
+        }
+        let src = if merged.is_empty() {
+            String::from("def self._missing_join(_assoc)\n  nil\nend\n")
+        } else {
+            let mut s = String::from("def self._missing_join(assoc)\n  case assoc\n");
+            for (assoc, (join_sql, pk_col)) in merged {
+                s.push_str(&format!(
+                    "  when :{assoc}\n    [{}, {}]\n",
+                    super::expr::ruby_str_literal(join_sql),
+                    super::expr::ruby_str_literal(pk_col),
+                ));
+            }
+            s.push_str("  else\n    nil\n  end\nend\n");
+            s
+        };
+        let parsed = crate::runtime_src::parse_methods(&src).unwrap_or_else(|e| {
+            panic!("apply_missing_join_lowering: generated source failed to parse: {e}\n{src}")
+        });
+        lc.methods.extend(parsed);
+    }
+}
+
 pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::Association;
 
@@ -18399,6 +18748,9 @@ fn expr_mentions_includes(expr: &Expr) -> bool {
                 *found = true;
                 return;
             }
+            // `Preloader.new(..., scope: ...)` stays a `Preloader.new` call rather
+            // than lowering to `Preloading.records`, and still needs the batch
+            // loaders on the target models.
             if method.as_str() == "new"
                 && matches!(&*recv.node, ExprNode::Const { path }
                     if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["ActiveRecord", "Associations", "Preloader"]))
@@ -19352,6 +19704,12 @@ end
             PreloadKind::HasMany { fk, owner_key, target, direct, as_type, scope_chain } => {
                 let collect_keys = collect_owner_keys(owner_key).replace('\n', "\n  ");
                 let load = fk_batch_load_scoped(target, fk, direct.as_ref(), as_type.as_ref(), scope_chain.as_ref());
+                if scope_chain.is_some() || as_type.is_some() {
+                    let _ = write!(
+                        src,
+                        "\ndef self._preload_scoped_{name}?\n  true\nend\n"
+                    );
+                }
                 let _ = write!(
                     src,
                     r#"
@@ -19391,6 +19749,10 @@ end
                 let _ = write!(
                     src,
                     r#"
+def self._preload_scoped_{name}?
+  true
+end
+
 def self._preload_batch_{name}(records)
   ids = []
   records.each do |r|
@@ -19425,6 +19787,12 @@ end
             PreloadKind::HasOne { fk, owner_key, target, direct, as_type, scope_chain } => {
                 let collect_keys = collect_owner_keys(owner_key).replace('\n', "\n  ");
                 let load = fk_batch_load_scoped(target, fk, direct.as_ref(), as_type.as_ref(), scope_chain.as_ref());
+                if scope_chain.is_some() || as_type.is_some() {
+                    let _ = write!(
+                        src,
+                        "\ndef self._preload_scoped_{name}?\n  true\nend\n"
+                    );
+                }
                 let _ = write!(
                     src,
                     r#"
@@ -19462,6 +19830,8 @@ end
             // owner's hop records, and an owner already holding its target
             // keeps it; when every owner does, nothing runs.
             PreloadKind::ThroughHop { target, hop, hop_many, hop_model, source, source_many, one, apart, distinct, readonly } => {
+                // Not read as direct children by `Preloader#preload_scoped_assoc`: the rows hold no key of the owner.
+                let _ = write!(src, "\ndef self._preload_scoped_{name}?\n  true\nend\n");
                 let for_hops = |body: &str| {
                     if *hop_many {
                         format!("    r.{hop}_target.each do |h|\n{body}\n    end")

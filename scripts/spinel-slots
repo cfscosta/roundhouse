@@ -10,6 +10,10 @@ case "${1:-}" in
   # Not behind a slot: `spin` reads the compiler's version before each build, and that compiles nothing.
   --version|-v) exec "$real" "$@" ;;
 esac
+# Not behind a slot either: the harness asks what a contract loads before each compile, and a kept binary would wait for a compile it does not need.
+case " $* " in
+  *" --dump-load-graph "*) exec "$real" "$@" ;;
+esac
 
 while :; do
   i=0

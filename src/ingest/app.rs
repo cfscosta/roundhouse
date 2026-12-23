@@ -1877,9 +1877,11 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     Ok(mut classes) => {
                         append_marker_concerns(&mut classes, &source, &path_str);
                         if is_helper_module {
-                            app.helper_modules.extend(classes.iter().map(|lc| lc.name.clone()));
+                            app.helper_modules.extend(
+                                classes.iter().filter(|lc| lc.is_module).map(|lc| lc.name.clone()),
+                            );
                         }
-                        for lc in classes.iter().filter(|_| is_helper_module) {
+                        for lc in classes.iter().filter(|lc| is_helper_module && lc.is_module) {
                             // Rails resolves a helper's `include`d
                             // modules into the same view surface —
                             // lobsters' ApplicationHelper includes
@@ -3023,6 +3025,36 @@ end
     }
     app.views.extend(view_lookup.select(&app, dir, &walked, &ingested));
 
+    // Synthesize turbo-rails' built-in `layouts/turbo_rails/frame.html.erb`
+    // when a controller declares `layout "turbo_rails/frame"` and the host app
+    // does not supply its own override.
+    let uses_turbo_frame_layout = app.controllers.iter().any(|c| {
+        matches!(
+            &c.layout,
+            crate::dialect::LayoutDecl::Declared(call)
+                if matches!(
+                    &call.value,
+                    crate::dialect::LayoutValue::Name { name } if name.as_str() == "turbo_rails/frame"
+                )
+        )
+    });
+    if uses_turbo_frame_layout
+        && !app
+            .views
+            .iter()
+            .any(|v| v.name.as_str() == "layouts/turbo_rails/frame" && v.format.as_str() == "html")
+    {
+        const TURBO_FRAME_LAYOUT: &str = "<html>\n  <head>\n    <%= csrf_meta_tags %>\n    <%= yield :head %>\n  </head>\n  <body>\n    <%= yield %>\n  </body>\n</html>\n";
+        if let Some(view) = unwrap_or_record(ingest_template(
+            TURBO_FRAME_LAYOUT,
+            Path::new("layouts/turbo_rails/frame.html.erb"),
+            "app/views/layouts/turbo_rails/frame.html.erb",
+            ViewEngine::Erb.compile_fn(),
+        ))? {
+            app.views.push(view);
+        }
+    }
+
     // Shared test-support modules — `test/test_helpers/*.rb`, mixed
     // into every test case by the app's own `test/test_helper.rb`
     // (`include SessionTestHelper, MentionTestHelper, TurboTestHelper`).
@@ -4059,7 +4091,7 @@ end
     // the controller that called it directly.
     super::allow_browser::lower_allow_browser(&mut app);
     super::controller_csp::expand(&mut app);
-    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores, &const_resolver.for_sources(&sources), &sources);
+    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores.clone(), &const_resolver.for_sources(&sources), &sources);
     // The concern that wraps the pagy gem's `pagy` in a bounds check.
     super::pagy::lower_pagy(&mut app)?;
     super::invisible_captcha::lower_invisible_captcha(&mut app);
@@ -4103,6 +4135,10 @@ end
     super::class_attribute::expand(&mut app, &concern_class_method_spans, &framework_shadow_scopes);
     super::controller_class_methods::splice(&mut app, &concern_class_method_spans);
     expand_class_body_macros(&mut app)?;
+    // Re-run rate_limit lowering for any `rate_limit(...)` calls produced by expanded controller concern macros.
+    let macro_sources = std::mem::take(&mut app.sources);
+    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores, &splice_resolver, &macro_sources);
+    app.sources = macro_sources;
     // After the splice: a guard constant may live on an ancestor or arrive with a concern.
     super::caches_page::expand(&mut app);
     // After the splice and the macros: a concern's action, or one a macro synthesizes, gates its permit too.
@@ -4957,7 +4993,12 @@ fn record_mixin_sends(app: &mut App) {
         walk(&view.body, &mut library_sends);
     }
     for module in &app.test_modules {
-        module.setup.iter().chain(module.tests.iter().map(|t| &t.body)).for_each(|e| walk(e, &mut library_sends));
+        module
+            .setup
+            .iter()
+            .chain(module.constants.iter().map(|(_, v)| v))
+            .chain(module.tests.iter().map(|t| &t.body))
+            .for_each(|e| walk(e, &mut library_sends));
         module.helpers.iter().for_each(|m| walk_method(m, &mut library_sends));
     }
     let mut found: Vec<Vec<crate::ident::Symbol>> = Vec::new();
@@ -9171,6 +9212,16 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
         }
     }
 
+    let mut module_constants: HashMap<ClassId, crate::det::HashSet<crate::Symbol>> = HashMap::default();
+    for lc in &app.library_classes {
+        if !lc.constants.is_empty() {
+            let entry = module_constants.entry(lc.name.clone()).or_default();
+            for (cname, _) in &lc.constants {
+                entry.insert(cname.clone());
+            }
+        }
+    }
+
     for controller in &mut app.controllers {
         let includes = &surfaces.controllers[&controller.name].direct_includes;
         if includes.is_empty() {
@@ -9285,7 +9336,8 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
             }
             // A keyword shape that can't be bound (see `substitute_params`) refuses the macro, like any other
             // statement that isn't filter DSL.
-            let Some(body) = substitute_params(macro_def, args) else {
+            let module_consts = module_constants.get(&module).map(|owned| (&module, owned));
+            let Some(body) = substitute_params(macro_def, args, module_consts) else {
                 survey::record(&IngestError::Unsupported {
                     file: format!("{}", controller.name.0.as_str()),
                     message: format!(
@@ -9301,6 +9353,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
                 &body,
                 &module,
                 &macros,
+                module_consts,
                 &shadowed_macros,
                 &mut Vec::new(),
             )
@@ -9450,6 +9503,7 @@ fn expand_nested_filter_macros(
     body: &crate::expr::Expr,
     module: &crate::ident::ClassId,
     macros: &HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>>,
+    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
     shadowed: &crate::det::HashSet<crate::ident::Symbol>,
     stack: &mut Vec<crate::ident::Symbol>,
 ) -> Option<crate::expr::Expr> {
@@ -9461,6 +9515,7 @@ fn expand_nested_filter_macros(
         body: &Expr,
         module: &crate::ident::ClassId,
         macros: &HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>>,
+        module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
         shadowed: &crate::det::HashSet<crate::ident::Symbol>,
         stack: &mut Vec<crate::ident::Symbol>,
         remaining: &mut usize,
@@ -9495,12 +9550,12 @@ fn expand_nested_filter_macros(
                 return None;
             }
             stack.push(method.clone());
-            let Some(nested) = substitute_params(def, args) else {
+            let Some(nested) = substitute_params(def, args, module_consts) else {
                 stack.pop();
                 return None;
             };
             let expanded =
-                expand_statements(&nested, module, macros, shadowed, stack, remaining);
+                expand_statements(&nested, module, macros, module_consts, shadowed, stack, remaining);
             stack.pop();
             out.extend(expanded?);
         }
@@ -9508,7 +9563,7 @@ fn expand_nested_filter_macros(
     }
 
     let mut remaining = MAX_EXPANSION_STATEMENTS;
-    let exprs = expand_statements(body, module, macros, shadowed, stack, &mut remaining)?;
+    let exprs = expand_statements(body, module, macros, module_consts, shadowed, stack, &mut remaining)?;
     Some(Expr::new(body.span, ExprNode::Seq { exprs }))
 }
 
@@ -9654,6 +9709,7 @@ fn method_stores_keyword_rest(method: &crate::dialect::MethodDef) -> bool {
 fn substitute_params(
     macro_def: &crate::dialect::MethodDef,
     args: &[crate::expr::Expr],
+    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
 ) -> Option<crate::expr::Expr> {
     use crate::expr::ExprNode;
 
@@ -9667,12 +9723,26 @@ fn substitute_params(
         expr.node.for_each_child_mut(&mut |child| replace(child, bindings));
     }
 
+    let qualify_default = |default: &crate::expr::Expr| -> crate::expr::Expr {
+        let mut expr = default.clone();
+        if let Some((module, owned)) = module_consts {
+            qualify_macro_module_consts(&mut expr, module, owned);
+        }
+        expr
+    };
+
     let span = macro_def.body.span;
     // `options = actions.extract_options!` on the `*actions` parameter:
     // the trailing Hash of the call is the options, everything before it
     // the actions. Bound here because after substitution the receiver is
     // an Array literal and `actions` below must not still hold the Hash.
     let mut body = macro_def.body.clone();
+    // Qualify bare constants owned by the concern module in the macro's own
+    // body BEFORE substituting call-site arguments, so a caller-supplied
+    // constant with the same name keeps resolving in the caller's scope.
+    if let Some((module, owned)) = module_consts {
+        qualify_macro_module_consts(&mut body, module, owned);
+    }
     let mut extracted: Vec<(crate::ident::Symbol, crate::expr::Expr)> = Vec::new();
     if let (ExprNode::Seq { exprs }, Some((rest_index, rest))) = (
         &mut *body.node,
@@ -9755,7 +9825,7 @@ fn substitute_params(
         !extracted.iter().any(|(n, _)| n == &p.name) && ((p.keyword && !p.rest) || p.from_keyword)
     });
     let mut bindings: Vec<(crate::ident::Symbol, crate::expr::Expr)> = if has_named_keyword {
-        bind_params_by_name(macro_def, args, &extracted, span)?
+        bind_params_by_name(macro_def, args, &extracted, span, module_consts)?
     } else {
         macro_def
             .params
@@ -9770,7 +9840,7 @@ fn substitute_params(
                         ExprNode::KeywordSplat { value } => value.clone(),
                         _ => a.clone(),
                     },
-                    None if p.default.is_some() => p.default.clone().expect("checked"),
+                    None if p.default.is_some() => qualify_default(p.default.as_ref().expect("checked")),
                     // `p.rest` alone doesn't say which: `library_class`'s
                     // `body_forwards_rest` keeps a literally-forwarded
                     // `**kwrest` as `Param::keyword(name, None); p.rest =
@@ -9875,8 +9945,17 @@ fn bind_params_by_name(
     args: &[crate::expr::Expr],
     extracted: &[(crate::ident::Symbol, crate::expr::Expr)],
     span: crate::span::Span,
+    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
 ) -> Option<Vec<(crate::ident::Symbol, crate::expr::Expr)>> {
     use crate::expr::{Expr, ExprNode, Literal};
+
+    let qualify_default = |default: &Expr| -> Expr {
+        let mut expr = default.clone();
+        if let Some((module, owned)) = module_consts {
+            qualify_macro_module_consts(&mut expr, module, owned);
+        }
+        expr
+    };
 
     let remaining: Vec<&crate::dialect::Param> = macro_def
         .params
@@ -9937,7 +10016,7 @@ fn bind_params_by_name(
                 positional_bindings.push((p.name.clone(), for_leading_and_rest[cursor].clone()));
                 cursor += 1;
             } else if let Some(default) = &p.default {
-                positional_bindings.push((p.name.clone(), default.clone()));
+                positional_bindings.push((p.name.clone(), qualify_default(default)));
             } else {
                 return None; // a required positional the call doesn't supply
             }
@@ -9960,7 +10039,7 @@ fn bind_params_by_name(
                 positional_bindings.push((p.name.clone(), positional_args[cursor].clone()));
                 cursor += 1;
             } else if let Some(default) = &p.default {
-                positional_bindings.push((p.name.clone(), default.clone()));
+                positional_bindings.push((p.name.clone(), qualify_default(default)));
             } else {
                 return None; // a required positional the call doesn't supply
             }
@@ -10023,7 +10102,7 @@ fn bind_params_by_name(
                 keyword_bindings.push((p.name.clone(), v.clone()));
             }
             None => match &p.default {
-                Some(default) => keyword_bindings.push((p.name.clone(), default.clone())),
+                Some(default) => keyword_bindings.push((p.name.clone(), qualify_default(default))),
                 None => return None, // a required keyword the call omits
             },
         }
@@ -10819,6 +10898,11 @@ fn expand_macro_filters(
             };
             &substituted
         };
+        // A conditional filter whose predicate folded to false (`after_action :x if false`)
+        // reduces to `nil` — a no-op statement inside the macro body.
+        if matches!(&*candidate.node, ExprNode::Lit { value: crate::expr::Literal::Nil }) {
+            continue;
+        }
         if let Some(filters) = filter_from_send(candidate, module) {
             out.extend(filters.into_iter().map(MacroFilterItem::Filter));
             seen_filter = true;
@@ -10875,9 +10959,60 @@ fn expand_macro_filters(
             seen_filter = true;
             continue;
         }
+        // `rate_limit(...)` expanded from a concern macro (e.g. `ConnectorBinaryDownload#limit_binary_downloads`):
+        // fold literal string interpolations (`"#{name}_ip"` -> `"sap_ip"`) before handing it to `lower_rate_limit`.
+        // Constants owned by `module` were already qualified before parameter substitution so caller arguments stay intact.
+        if matches!(
+            &*candidate.node,
+            ExprNode::Send { recv: None, method, block: None, .. } if method.as_str() == "rate_limit"
+        ) {
+            let mut expanded_rate_limit = candidate.clone();
+            fold_macro_string_interps(&mut expanded_rate_limit);
+            out.push(MacroFilterItem::Block(expanded_rate_limit));
+            seen_filter = true;
+            continue;
+        }
         return Err(MacroExpansionRefusal::NotFilterDsl);
     }
     if out.is_empty() { Err(MacroExpansionRefusal::NotFilterDsl) } else { Ok(out) }
+}
+
+fn fold_macro_string_interps(expr: &mut crate::expr::Expr) {
+    use crate::expr::{ExprNode, InterpPart, Literal};
+    expr.node.for_each_child_mut(&mut fold_macro_string_interps);
+    if let ExprNode::StringInterp { parts } = &*expr.node {
+        let mut out = String::new();
+        for part in parts {
+            match part {
+                InterpPart::Text { value } => out.push_str(value),
+                InterpPart::Expr { expr: inner } => match &*inner.node {
+                    ExprNode::Lit { value: Literal::Str { value } } => out.push_str(value),
+                    ExprNode::Lit { value: Literal::Sym { value } } => out.push_str(value.as_str()),
+                    ExprNode::Lit { value: Literal::Int { value } } => out.push_str(&value.to_string()),
+                    _ => return,
+                },
+            }
+        }
+        *expr.node = ExprNode::Lit { value: Literal::Str { value: out } };
+    }
+}
+
+fn qualify_macro_module_consts(
+    expr: &mut crate::expr::Expr,
+    module: &ClassId,
+    owned: &crate::det::HashSet<crate::Symbol>,
+) {
+    use crate::expr::ExprNode;
+    expr.node.for_each_child_mut(&mut |c| qualify_macro_module_consts(c, module, owned));
+    if let ExprNode::Const { path } = &mut *expr.node
+        && path.len() == 1
+        && owned.contains(&path[0])
+    {
+        let mut qualified: Vec<crate::Symbol> =
+            module.0.as_str().split("::").map(crate::Symbol::from).collect();
+        qualified.push(path[0].clone());
+        *path = qualified;
+    }
 }
 
 /// Replace every `Var` read in `expr` naming one of `by_name`'s locals,
@@ -15201,7 +15336,11 @@ fn synthesize_rails_health_controller(app: &mut crate::App) {
     let routed = crate::lower::routes::flatten_routes_reachable(app)
         .iter()
         .any(|r| r.controller.0.as_str() == RAILS_HEALTH_CONTROLLER);
-    if !routed || app.controllers.iter().any(|c| c.name.0.as_str() == RAILS_HEALTH_CONTROLLER) {
+    let inherited = app
+        .controllers
+        .iter()
+        .any(|c| c.parent.as_ref().is_some_and(|p| p.0.as_str() == RAILS_HEALTH_CONTROLLER));
+    if (!routed && !inherited) || app.controllers.iter().any(|c| c.name.0.as_str() == RAILS_HEALTH_CONTROLLER) {
         return;
     }
     // The JSON arm is Rails' `render json: { status: "up", timestamp:

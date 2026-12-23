@@ -226,6 +226,8 @@ pub struct Analyzer {
     session_key_types: HashMap<String, Ty>,
     /// [`App::ractor_lowered`].
     ractor_lowered: bool,
+    /// True when any app model or library class defines an instance `as_json`.
+    app_defines_as_json: bool,
     /// Registered Data factories that use the generated initializer, so
     /// `.new` call-site types do not manufacture a source `initialize`.
     data_factories_without_custom_initialize: HashSet<ClassId>,
@@ -1618,6 +1620,11 @@ impl Analyzer {
             relation_params: relation_params::relation_params(app),
             session_key_types: HashMap::default(),
             ractor_lowered: app.ractor_lowered,
+            app_defines_as_json: app.models.iter().any(|m| {
+                m.methods().any(|md| md.receiver == crate::dialect::MethodReceiver::Instance && md.name.as_str() == "as_json")
+            }) || app.library_classes.iter().any(|lc| {
+                lc.methods.iter().any(|md| md.receiver == crate::dialect::MethodReceiver::Instance && md.name.as_str() == "as_json")
+            }),
             data_factories_without_custom_initialize,
             view_seeds: None,
             callers_by_target: HashMap::default(),
@@ -1659,7 +1666,7 @@ impl Analyzer {
             .with_open_classes(&self.open_classes)
             .with_typed_constants(&self.typed_constants)
             .with_data_factories(&self.data_factories);
-        let typer = typer.with_class_factories(&self.class_factories).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_ractor_lowered(self.ractor_lowered);
+        let typer = typer.with_class_factories(&self.class_factories).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_ractor_lowered(self.ractor_lowered).with_app_defines_as_json(self.app_defines_as_json);
         if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer }
     }
 
@@ -2156,6 +2163,11 @@ impl Analyzer {
             if !session_moved && self.inferred_params == before && returns_settled && !(app.pins_unresolved_params && self.pin_open_params()) {
                 rounds.restamp.end = LoopEnd::Settled(round);
                 break;
+            }
+            // Not left to the settled round: a return that nests itself (aasm's callbacks answer arrays of what they
+            // answer) moves every pass, and the slot kept the type of the callers that have one.
+            if app.pins_unresolved_params && rounds.restamp.passes + 1 >= FIXPOINT_CAP && self.inferred_params == before {
+                self.pin_open_params();
             }
             if rounds.restamp.passes == FIXPOINT_CAP {
                 break;
@@ -2771,7 +2783,7 @@ impl Analyzer {
                 .with_i18n(&self.i18n, &self.helper_modules)
                 .with_typed_constants(&resolved)
                 .with_data_factories(&self.data_factories);
-            let typer = typer.with_class_factories(&self.class_factories).with_ractor_lowered(self.ractor_lowered);
+            let typer = typer.with_class_factories(&self.class_factories).with_ractor_lowered(self.ractor_lowered).with_app_defines_as_json(self.app_defines_as_json);
             let typer = if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer };
             for (self_ty, name, id, value, production) in entries.iter_mut() {
                 let ctx = Ctx {
@@ -7452,6 +7464,7 @@ impl Analyzer {
     ) -> Vec<(ParamKey, Vec<Ty>)> {
         let mut placed: HashMap<(&ClassId, &Symbol, SiteRecv, Option<&Symbol>), Vec<ParamKey>> = HashMap::default();
         let mut children: Option<HashMap<&ClassId, Vec<&ClassId>>> = None;
+        let mut lookups: Option<ModuleHosts<'_>> = None;
         let mut observations = Vec::new();
         for &(class_id, (_, method, arg_tys, kw_tys, recv, from)) in sites {
             let keys = placed
@@ -7460,13 +7473,32 @@ impl Analyzer {
                     let Some(key) = self.param_key(defined, class_id.clone(), method.clone(), *recv) else { return Vec::new() };
                     let children = children.get_or_insert_with(|| self.subclasses_by_parent());
                     let below = self.overrides_below(children, defined, class_id, &key, from.as_ref());
-                    std::iter::once(key).chain(below).collect()
+                    let beside = if *recv == SiteRecv::Instance && !defined.contains(&key) && self.classes.get(class_id).is_some_and(|c| c.is_module) {
+                        lookups.get_or_insert_with(|| self.module_hosts(defined)).answers(defined, class_id, method)
+                    } else {
+                        Vec::new()
+                    };
+                    std::iter::once(key).chain(below).chain(beside).collect()
                 })
                 .clone();
             for key in keys {
                 // Not the placed row: keyword placement pads the slots a call leaves to their defaults with the same `Var`.
                 let positional = arg_tys.len().saturating_sub(usize::from(kw_tys.group));
-                let shape = params_by_method.get(&key).or_else(|| {
+                // Not by name onto a parameter that is no keyword: `label(name: 1)` hands `def label(name)` the whole Hash.
+                let hash_bound = |shape: &&ParamShape| {
+                    !shape.keywords_by_kind
+                        // Not where a `**opts` takes the keys no keyword names.
+                        && !shape.slots.iter().any(|(_, kind)| matches!(kind, ParamKind::KeywordRest))
+                        && !kw_tys.keys.is_empty()
+                        && params_by_method.keyword_named.get(&key).and_then(|named| named.as_ref())
+                            .is_some_and(|named| {
+                                !kw_tys.keys.iter().any(|(k, _)| named.contains(k))
+                                    // Nor onto a keyword, where Ruby raises: `to_csv(option: x)` over `def to_csv(company:)`.
+                                    && shape.slots.get(positional).is_some_and(|(name, _)| !named.contains(name))
+                            })
+                };
+                let direct = params_by_method.get(&key);
+                let shape = if direct.as_ref().is_some_and(hash_bound) { None } else { direct.or_else(|| {
                     // Not an includer whose own `def`s disagree: Ruby runs those, never the module's.
                     if params_by_method.poisoned.contains(&key) {
                         return None;
@@ -7489,7 +7521,7 @@ impl Analyzer {
                             kw_tys.keys.iter().all(|(k, _)| keyword_named.contains(k))
                         };
                     by_keyword.then_some(shape)
-                });
+                }) };
                 for (i, t) in arg_tys.iter().take(positional).enumerate() {
                     // Not skipped without a shape: a concern's method keys to the includer, which has none, and its row folds into the module's.
                     let plain = shape.is_none_or(|s| s.slots.get(i).is_some_and(|(_, kind)| matches!(kind, ParamKind::Required | ParamKind::Optional)));
@@ -7541,6 +7573,67 @@ impl Analyzer {
             }
         }
         children
+    }
+
+    fn module_hosts<'a>(&'a self, defined: &'a BTreeSet<ParamKey>) -> ModuleHosts<'a> {
+        // Ruby's `include`: each module goes in right after the class, with its own ancestors behind it, and one that is
+        // there already keeps its place, the rest going in behind it.
+        fn modules<'a>(
+            classes: &'a HashMap<ClassId, ClassInfo>,
+            of: &'a ClassId,
+            inherited: &[&'a ClassId],
+            depth: usize,
+            expanded: &mut HashMap<&'a ClassId, Vec<&'a ClassId>>,
+        ) -> Vec<&'a ClassId> {
+            let mut out: Vec<&'a ClassId> = Vec::new();
+            let Some(info) = classes.get(of).filter(|_| depth < 32) else { return out };
+            for module in &info.includes {
+                if !expanded.contains_key(module) {
+                    // Entered before its own modules: two that include each other end here.
+                    expanded.insert(module, Vec::new());
+                    let own = modules(classes, module, &[], depth + 1, expanded);
+                    expanded.insert(module, own);
+                }
+                let mut at = 0;
+                for m in std::iter::once(module).chain(expanded[module].iter().copied()) {
+                    if inherited.contains(&m) {
+                        continue;
+                    }
+                    match out.iter().position(|have| *have == m) {
+                        Some(have) => at = have + 1,
+                        None => {
+                            out.insert(at, m);
+                            at += 1;
+                        }
+                    }
+                }
+            }
+            out
+        }
+        let mut expanded = HashMap::default();
+        let mut hosts = ModuleHosts { lookups: Vec::new(), by_module: HashMap::default(), names: defined.iter().map(|key| &key.1).collect() };
+        for (id, _) in self.classes.iter().filter(|(_, c)| !c.is_module) {
+            let mut chain = vec![id];
+            while let Some(parent) = self.classes.get(chain[chain.len() - 1]).and_then(|c| c.parent.as_ref())
+                && chain.len() < 64
+                && !chain.contains(&parent)
+            {
+                chain.push(parent);
+            }
+            // From the top down: Ruby adds no module a superclass has already.
+            let mut lookup: Vec<&ClassId> = Vec::new();
+            for class in chain.into_iter().rev() {
+                let added = modules(&self.classes, class, &lookup, 0, &mut expanded);
+                lookup = std::iter::once(class).chain(added).chain(lookup).collect();
+            }
+            if lookup.len() > 1 {
+                for module in lookup.iter().filter(|c| self.classes.get(**c).is_some_and(|c| c.is_module)) {
+                    hosts.by_module.entry(*module).or_default().push(hosts.lookups.len());
+                }
+                hosts.lookups.push(lookup);
+            }
+        }
+        hosts
     }
 
     /// The `def`s of `key`'s method that subclasses of the receiver's class put in front of `key`'s: Ruby runs them when the receiver is one of those subclasses.
@@ -11752,6 +11845,34 @@ enum SiteRecv {
     DotClass,
 }
 
+/// Where Ruby looks for a method of each class that includes a module, nearest first: its own `def`s, its modules' with
+/// the last included first, then its parent's.
+struct ModuleHosts<'a> {
+    lookups: Vec<Vec<&'a ClassId>>,
+    by_module: HashMap<&'a ClassId, Vec<usize>>,
+    /// Every method name the app defines: most calls a module leaves to its host are a library's.
+    names: crate::det::HashSet<&'a Symbol>,
+}
+
+impl ModuleHosts<'_> {
+    /// The `def`s a module's call on its own `self` reaches when it defines none itself: in each class that includes
+    /// it, the nearest one (aasm's persistence module calls a method its ORM module defines). A class that overrides the
+    /// calling method counts too: its `super` runs the module's, and a type too wide is safe where one too narrow is not.
+    fn answers(&self, defined: &BTreeSet<ParamKey>, module: &ClassId, method: &Symbol) -> Vec<ParamKey> {
+        if !self.names.contains(method) {
+            return Vec::new();
+        }
+        let nearest = |lookup: &Vec<&ClassId>, name: &Symbol| {
+            lookup.iter().map(|owner| ((*owner).clone(), name.clone(), MethodReceiver::Instance)).find(|key| defined.contains(key))
+        };
+        let hosts = self.by_module.get(module).into_iter().flatten().map(|i| &self.lookups[*i]);
+        let found: BTreeSet<ParamKey> = hosts
+            .filter_map(|lookup| nearest(lookup, method))
+            .collect();
+        found.into_iter().collect()
+    }
+}
+
 /// The last field names the enclosing `def` of a call on its own `self`: a subclass that redefines it never runs this call.
 type SendSite = (ClassId, Symbol, Vec<Ty>, SiteKeywords, SiteRecv, Option<Symbol>);
 
@@ -14707,7 +14828,7 @@ impl Analyzer {
     /// is measured on a copy. Destructured without `..`, so a new field has
     /// to be listed here; `Copy` fields own no heap.
     pub fn census_drop(self) -> HashMap<ClassId, ClassInfo> {
-        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _ } = self;
+        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, app_defines_as_json: _ } = self;
         let mut freed: Vec<(&str, i64)> = vec![
             ("classes (kept)", crate::memory_census::live_delta(|| classes.clone())),
             ("module_self_types", crate::memory_census::freed_by(|| drop(module_self_types))),

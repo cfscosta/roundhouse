@@ -83,6 +83,12 @@ pub(super) fn push_validate_method(
                 let is_collection = model.associations().any(|a| {
                     matches!(a, Association::HasMany { name, .. } if name == &v.attribute)
                 });
+                // Not the `@attr` slot a column has: a typed_store attribute lives in its store column, behind the reader Rails validates through.
+                // A defaulted `attribute` holds nil in `@attr` until its reader applies the default.
+                // Nor for an attribute no column holds (Devise's `password`): Rails validates what its reader answers.
+                let virtual_attr = attr_ty.is_none() && !is_assoc && attachment.is_none() && !is_collection && !own_ivar_accessor(model, &v.attribute);
+                // Nor where the model writes its own reader over the column's or the accessor's: Rails validates what that answers.
+                let through_reader = store_attrs.contains(&v.attribute) || defaulted_attrs.contains(&v.attribute) || encrypted_attrs.contains(&v.attribute) || virtual_attr || own_reader;
                 for rule in &v.rules {
                     // The enum's own `validate: true` check lists the stored values, which is what the slot holds. A reader the
                     // model writes answers the label, as Rails' enum reader does, and Rails validates through it.
@@ -95,6 +101,17 @@ pub(super) fn push_validate_method(
                                 values: mapping.iter().map(|(label, _)| Literal::Str { value: label.clone() }).collect(),
                                 range: None,
                             };
+                            &labels
+                        }
+                        // A list the model wrote names labels, which Rails' reader answers; the slot holds what they store.
+                        (ValidationRule::Inclusion { values, range: None }, Some(mapping))
+                            if !through_reader && !(span.is_synthetic() && model.enum_validated.contains(&v.attribute)) =>
+                        {
+                            labels = ValidationRule::Inclusion { values: stored_for_labels(values, mapping), range: None };
+                            &labels
+                        }
+                        (ValidationRule::Exclusion { values, range: None }, Some(mapping)) if !through_reader => {
+                            labels = ValidationRule::Exclusion { values: stored_for_labels(values, mapping), range: None };
                             &labels
                         }
                         _ => rule,
@@ -189,12 +206,7 @@ pub(super) fn push_validate_method(
                     } else {
                         validation_rule_to_calls(msgs, &v.attribute, rule, attr_ty, runtime_relation)
                     };
-                    // Not the `@attr` slot a column has: a typed_store attribute lives in its store column, behind the reader Rails validates through.
-                    // A defaulted `attribute` holds nil in `@attr` until its reader applies the default.
-                    // Nor for an attribute no column holds (Devise's `password`): Rails validates what its reader answers.
-                    let virtual_attr = attr_ty.is_none() && !is_assoc && attachment.is_none() && !is_collection && !own_ivar_accessor(model, &v.attribute);
-                    // Nor where the model writes its own reader over the column's or the accessor's: Rails validates what that answers.
-                    if store_attrs.contains(&v.attribute) || defaulted_attrs.contains(&v.attribute) || encrypted_attrs.contains(&v.attribute) || virtual_attr || own_reader {
+                    if through_reader {
                         for check in &mut produced {
                             read_through_reader(check, &v.attribute);
                         }
@@ -2199,6 +2211,22 @@ fn inline_inclusion_check(
     let push_err =
         errors_push(attr.as_str(), msgs.error(attr.as_str(), "inclusion", &Default::default()));
     if_with_nil_else(not_included, push_err)
+}
+
+/// What an enum column stores for each label in `values`. The reader Rails validates through answers a String label or
+/// nil, so any other element (a Symbol, a name the enum lacks) matches no record and is left out. So is a label whose
+/// stored value an unlisted label shares, which `enum_alias_gaps_for_target` reports. A list left empty is kept as
+/// written, and its labels match no stored value.
+fn stored_for_labels(values: &[Literal], mapping: &[(String, Literal)]) -> Vec<Literal> {
+    let stored: Vec<Literal> = values
+        .iter()
+        .filter_map(|value| match value {
+            Literal::Str { value } if !crate::lower::validations::shares_value_with_unlisted(value, values, mapping) => mapping.iter().find(|(label, _)| label == value).map(|(_, stored)| stored.clone()),
+            Literal::Nil => Some(Literal::Nil),
+            _ => None,
+        })
+        .collect();
+    if stored.is_empty() { values.to_vec() } else { stored }
 }
 
 /// Inline `inclusion:` / `exclusion:` with a callable `in:`, the set read
