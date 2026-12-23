@@ -5489,6 +5489,18 @@ impl<'a> BodyTyper<'a> {
                             bindings.insert(name, Ty::Array { elem: std::sync::Arc::new(new_elem) });
                         }
                     }
+                    for (is_ivar, name, mapped, certain) in collect_map_bangs(&exprs[i]) {
+                        let bindings = if is_ivar {
+                            &mut local_ctx.ivar_bindings
+                        } else {
+                            &mut local_ctx.local_bindings
+                        };
+                        if let Some(Ty::Array { elem }) = bindings.get(&name) {
+                            // Not replaced for a call in a branch, loop or block: it may never run.
+                            let new_elem = if certain { mapped } else { union_of((**elem).clone(), mapped) };
+                            bindings.insert(name, Ty::Array { elem: std::sync::Arc::new(new_elem) });
+                        }
+                    }
                     // Nil-seeded scalar refinement — the `size = nil` …
                     // `size = v` pair, where the write is usually nested
                     // in a block and so invisible to this statement walk.
@@ -6488,6 +6500,37 @@ fn collect_flatten_bangs(stmt: &Expr) -> Vec<(bool, Symbol, send::FlattenDepth, 
     stmt.node.for_each_child(&mut |child| nested(child, &mut out));
     if let Some((is_ivar, name, depth)) = flatten_bang(stmt) {
         out.push((is_ivar, name, depth, true));
+    }
+    out
+}
+
+/// Every `map!` / `collect!` in `stmt` on a plain local or ivar, as `(is_ivar, name, element_ty, certain)`.
+fn collect_map_bangs(stmt: &Expr) -> Vec<(bool, Symbol, Ty, bool)> {
+    fn map_bang(expr: &Expr) -> Option<(bool, Symbol, Ty)> {
+        let ExprNode::Send { recv: Some(recv), method, block: Some(_), .. } = &*expr.node else { return None };
+        if !matches!(method.as_str(), "map!" | "collect!") {
+            return None;
+        }
+        let Some(Ty::Array { elem }) = &expr.ty else { return None };
+        if elem.is_open() {
+            return None;
+        }
+        match &*recv.node {
+            ExprNode::Ivar { name } => Some((true, name.clone(), (**elem).clone())),
+            ExprNode::Var { name, .. } => Some((false, name.clone(), (**elem).clone())),
+            _ => None,
+        }
+    }
+    fn nested(expr: &Expr, out: &mut Vec<(bool, Symbol, Ty, bool)>) {
+        if let Some((is_ivar, name, elem)) = map_bang(expr) {
+            out.push((is_ivar, name, elem, false));
+        }
+        expr.node.for_each_child(&mut |child| nested(child, out));
+    }
+    let mut out = Vec::new();
+    stmt.node.for_each_child(&mut |child| nested(child, &mut out));
+    if let Some((is_ivar, name, elem)) = map_bang(stmt) {
+        out.push((is_ivar, name, elem, true));
     }
     out
 }
