@@ -368,10 +368,9 @@ module Aws
 
       def _call(http_method, options, query, headers, body)
         _check
-        content_sha256 = Signer.sha256_of(body)
         attempt = 1
         while true
-          response = _send(http_method, options, query, headers, body, content_sha256)
+          response = _send(http_method, options, query, headers, body)
           status = response.code.to_i
           # A copy that fails once under way has answered 200 by then, and an answer cut short tells nothing.
           in_xml = headers.key?("x-amz-copy-source") || query.include?("list-type=2")
@@ -393,10 +392,10 @@ module Aws
         Output.new(found, said)
       end
 
-      def _send(http_method, options, query, headers, body, content_sha256)
+      def _send(http_method, options, query, headers, body)
         scheme, host, path = _place(options[:bucket], options[:key])
         path = "/" if path == ""
-        signed = @signer.sign(http_method, host, path, query, headers, content_sha256, Time.now)
+        signed = @signer.sign(http_method, host, path, query, headers, Signer.sha256_of(body), Time.now)
         uri = URI.parse("#{scheme}://#{host}#{path}")
         http = Net::HTTP.new(uri.host, uri.port)
         http.use_ssl = scheme == "https"
@@ -479,10 +478,12 @@ module Aws
       end
 
       def upload_file(source, options = {})
-        if source.respond_to?(:read)
-          @client.put_object(_here(options).merge({ body: source }))
-        else
-          File.open(source.to_s, "rb") { |file| @client.put_object(_here(options).merge({ body: file })) }
+        # Not `File.open` with a block, nor `options.merge` below, until matz/spinel#18227: either had Spinel refuse the program.
+        body = source.respond_to?(:read) ? source : File.open(source.to_s, "rb")
+        begin
+          @client.put_object(_here(options).merge({ body: body }))
+        ensure
+          body.close unless source.respond_to?(:read)
         end
         true
       end
@@ -511,8 +512,10 @@ module Aws
         # A String is the header as it goes out, escaped already.
         return @client.copy_object(_here(options).merge({ copy_source: source })) if source.is_a?(String)
         from = source.is_a?(Object) ? { bucket: source.bucket_name, key: source.key } : source
+        # What the source says of itself is over the options.
+        given = options.reject { |name, _value| from.key?(name) }
         rest = from.reject { |name, _value| name == :bucket || name == :key }
-        @client.copy_object(_here(options).merge(rest).merge({ copy_source: _source(from[:bucket], from[:key]) }))
+        @client.copy_object(_here(rest.merge(given)).merge({ copy_source: _source(from[:bucket], from[:key]) }))
       end
 
       def move_to(target, options = {})
