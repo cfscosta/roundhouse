@@ -1830,6 +1830,27 @@ fn report_unsupported_keys(app: &App, target: BuildTarget) {
 /// True when the app schema or emitted roots mention a date-only value
 /// (or `DateTime`). Shared by the unsupported-target gate and Spinel's
 /// conditional load of its `date` package.
+/// The Ruby family's Date package also carries `ActiveSupport.zone_strptime`, which `Time.zone.strptime` grounds to.
+// Not part of `app_uses_date`: a strict target refuses an app wholesale on that, where this call is reported alone.
+fn app_needs_date_package(app: &App) -> bool {
+    fn calls_zone_strptime(e: &crate::expr::Expr) -> bool {
+        if matches!(&*e.node, crate::expr::ExprNode::Send { recv: Some(r), method, args, .. }
+            if method.as_str() == "strptime" && args.len() == 2 && crate::emit::ruby::is_time_zone_call(r))
+        {
+            return true;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |child| found |= calls_zone_strptime(child));
+        found
+    }
+    if app_uses_date(app) {
+        return true;
+    }
+    let mut found = false;
+    crate::lower::for_each_emit_body_ref(app, &mut |e| found |= calls_zone_strptime(e));
+    found
+}
+
 fn app_uses_date(app: &App) -> bool {
     fn expr_has_date(e: &crate::expr::Expr) -> bool {
         if e.ty.as_ref().is_some_and(crate::ty::Ty::contains_date)
@@ -2637,6 +2658,21 @@ fn emits_namespaced_controllers(target: BuildTarget) -> bool {
     matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel)
 }
 
+/// The gem's bulk insert on a target whose runtime has none.
+fn report_activerecord_import(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    for span in crate::lower::activerecord_import::spans(app) {
+        emit::diagnostics::report_unsupported(
+            span,
+            target.as_str(),
+            crate::lower::activerecord_import::GEM,
+            format!("activerecord-import's bulk insert is the Ruby-family runtime's; the {} runtime ships none", target.as_str()),
+        );
+    }
+}
+
 /// Only the Ruby response layer normalizes the writer's charset and nil
 /// behavior. A source override is the app's method, not this runtime surface.
 fn report_controller_content_type_writers(app: &App, target: BuildTarget) {
@@ -3233,7 +3269,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
             || app.library_classes.iter().any(|class| class.methods.iter().any(|method| method.name.as_str() == name))
             || app.controllers.iter().any(|controller| controller.actions().any(|action| action.name.as_str() == name))
     };
-    let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "attribute_in_database", "create_or_find_by", "create_or_find_by!", "cache_page", "expire_page", "page_cache_directory", "view_context"]
+    let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "attribute_in_database", "increment!", "decrement!", "mark_for_destruction", "marked_for_destruction?", "create_or_find_by", "create_or_find_by!", "cache_page", "expire_page", "page_cache_directory", "view_context"]
         .into_iter()
         .filter(|name| !defines(name))
         .collect();
@@ -3316,6 +3352,9 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (None, "throw") if kernel.contains(&"throw") => Some("Kernel#throw"),
                 (None, "catch") if kernel.contains(&"catch") => Some("Kernel#catch"),
                 (_, "update_attribute") if kernel.contains(&"update_attribute") => Some("ActiveRecord::Base#update_attribute"),
+                (_, name @ ("mark_for_destruction" | "marked_for_destruction?")) if kernel.contains(&name) => Some("ActiveRecord::Base#mark_for_destruction"),
+                // The bare form: `touch: true` is written out where it is called (`lower::column_ops`).
+                (_, name @ ("increment!" | "decrement!")) if kernel.contains(&name) => Some("ActiveRecord::Base#increment!"),
                 (_, "attribute_in_database") if kernel.contains(&"attribute_in_database") => Some("ActiveRecord::Base#attribute_in_database"),
                 (_, "create_or_find_by") if kernel.contains(&"create_or_find_by") => Some("ActiveRecord::Relation#create_or_find_by"),
                 (_, "create_or_find_by!") if kernel.contains(&"create_or_find_by!") => Some("ActiveRecord::Relation#create_or_find_by!"),
@@ -3343,6 +3382,24 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                     _ => None,
                 },
                 (Some(_), "fetch") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#fetch"),
+                // The Rational these answer is CRuby's and Spinel's own; no strict runtime carries one.
+                (Some(_), "rationalize" | "to_r")
+                    if matches!(recv_ty, Some(Ty::Int | Ty::Float))
+                        || matches!(recv_ty, Some(Ty::Union { variants }) if variants.iter().all(|v| matches!(v, Ty::Int | Ty::Float))) => Some("Numeric#rationalize"),
+                // Not on Crystal: its own Array answers these two as Ruby's does.
+                (Some(_), "transpose") if !matches!(target, BuildTarget::Crystal) && matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#transpose"),
+                (Some(_), "shuffle") if !matches!(target, BuildTarget::Crystal) && matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#shuffle"),
+                (Some(_), "minmax") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#minmax"),
+                (Some(_), "minmax_by") if matches!(recv_ty, Some(Ty::Array { .. } | Ty::Hash { .. })) => Some("Enumerable#minmax_by"),
+                (Some(_), "group_by") if matches!(recv_ty, Some(Ty::Hash { .. })) => Some("Hash#group_by"),
+                (Some(_), "find_all") if matches!(recv_ty, Some(Ty::Hash { .. })) => Some("Hash#find_all"),
+                (Some(_), "nonzero?") if matches!(recv_ty, Some(Ty::Float)) => Some("Float#nonzero?"),
+                (Some(_), "each_with_index") if matches!(recv_ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Range") => Some("Range#each_with_index"),
+                // `lower::range_enumerable` leaves these on the range: a bound's class is unknown, or nil makes it endless.
+                (Some(r), name) if (name == "to_a" || crate::lower::range_enumerable::THROUGH_ARRAY.contains(&name))
+                    && (matches!(&*r.node, ExprNode::Range { end: None, .. })
+                        || matches!(recv_ty, Some(Ty::Class { id, args }) if id.0.as_str() == "Range" && !matches!(args.as_slice(), [Ty::Int] | [Ty::Str])))
+                    && crate::lower::range_enumerable::iterated_elem(recv_ty).is_some() => Some("Range's Enumerable calls on bounds not known to be Integers"),
                 (Some(_), "grapheme_clusters") if matches!(recv_ty, Some(Ty::Str)) => Some("String#grapheme_clusters"),
                 (Some(_), "truncate_bytes") if matches!(recv_ty, Some(Ty::Str)) => Some("String#truncate_bytes"),
                 // Typed for the CSRF token's XOR (runtime/ruby/action_controller/authenticity_token.rb, which
@@ -4453,6 +4510,7 @@ fn target_files_inner(
     report_config_for(app, target);
     report_i18n_table_sites(app, target);
     report_controller_content_type_writers(app, target);
+    report_activerecord_import(app, target);
     report_controller_layouts(app, target);
     // Snapshot the optional measurement override at the target boundary. The
     // lowerers receive a value; they never consult process-global environment.
@@ -4495,6 +4553,10 @@ fn target_files_inner(
     // `presence:` on a NOT NULL number with no default, which a strict
     // target's zero-started field cannot see as unset.
     for d in crate::lower::validations::presence_gaps_for_target(app, target) {
+        emit::diagnostics::push(d);
+    }
+    // `inclusion:`/`exclusion:` over one of two enum labels that store the same value.
+    for d in crate::lower::validations::enum_alias_gaps_for_target(app, target) {
         emit::diagnostics::push(d);
     }
     for d in crate::lower::relation_residue::default_scope_gaps_for_target(app, target) {
@@ -6521,6 +6583,10 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    // rails_pulse is a Rails Engine gem (its entry file requires ActiveSupport::Concern
+    // and Railties, which the standalone Ruby/JRuby tree does not load). Ship
+    // Roundhouse's pure-Ruby `runtime/gems/rails_pulse` package instead.
+    apply_ruby_rails_pulse_package(&mut files, app)?;
     // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
     // tests (`require Rails.root.join("db/migrate/...")`) can load and
     // execute them against `ActiveRecord::Migration` at runtime.
@@ -6640,7 +6706,7 @@ fn ruby_family_runtime_files(
     // `spinel_files`. Re-inject only the shared `date_*` helpers — not
     // Spinel's Date polyfill or date-JSON reopen (see
     // `inject_cruby_date_calendar_helpers`).
-    if app_uses_date(app) {
+    if app_needs_date_package(app) {
         inject_cruby_date_calendar_boot_requires(&mut files)?;
     }
     inject_array_column_require(&mut files, app)?;
@@ -10786,10 +10852,11 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "Net::HTTPHeaderSyntaxError" | "Net::HTTPError" | "Net::HTTPRetriableError"
         | "Net::HTTPClientException" | "Net::HTTPFatalError" | "Net::ProtocolError"
         | "Net::ProtoFatalError" | "Net::ProtoServerError" | "Net::ProtoRetriableError"
-        | "Net::WriteTimeout" | "Net::HTTPInformation"
+        | "Net::WriteTimeout" | "Net::HTTPInformation" | "Net::HTTPClientError" | "Net::HTTPServerError"
         // `packages/strscan` and `packages/zlib` on spinel; no strict runtime carries either.
         | "StringScanner" | "Zlib::GzipWriter" | "Zlib::Deflate" | "Zlib::GzipReader" | "Zlib::Error"
         | "Zlib::BEST_COMPRESSION" | "Zlib::MAX_WBITS" | "Zlib::FINISH"
+        | "Nokogiri::VERSION"
         | "OpenSSL::Digest::SHA1" | "OpenSSL::Digest::SHA256"
         | "OpenSSL::Digest::SHA384" | "OpenSSL::Digest::SHA512" | "OpenSSL" | "OpenSSL::KDF"
         | "OpenSSL::PKey" | "OpenSSL::PKey::PKey" | "OpenSSL::PKey::EC" | "OpenSSL::PKey::EC::Group"
@@ -11497,6 +11564,17 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("Zlib::{flag} is a bundled zlib constant, which the {target} runtime does not supply"),
             );
         }
+        if !matches!(target, "jruby" | "spinel")
+            && let crate::expr::ExprNode::Const { path } = &*expr.node
+            && path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).eq(["Nokogiri", "VERSION"])
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "bundled_constant",
+                format!("Nokogiri::VERSION is a nokogiri gem constant, which the {target} runtime does not supply"),
+            );
+        }
         // A Hash value, so the class/module gate does not see it either.
         if !matches!(target, "jruby" | "spinel")
             && let crate::expr::ExprNode::Const { path } = &*expr.node
@@ -11541,13 +11619,28 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         }
         if !matches!(target, "jruby" | "spinel")
             && let crate::expr::ExprNode::Const { path } = &*expr.node
-            && matches!(path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect::<Vec<_>>()[..], ["RUBY_VERSION" | "RUBY_PLATFORM" | "RUBY_ENGINE"] | ["Object", "RUBY_VERSION" | "RUBY_PLATFORM" | "RUBY_ENGINE"])
+            && matches!(path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect::<Vec<_>>()[..], ["RUBY_VERSION" | "RUBY_PLATFORM" | "RUBY_ENGINE" | "RUBY_DESCRIPTION"] | ["Object", "RUBY_VERSION" | "RUBY_PLATFORM" | "RUBY_ENGINE" | "RUBY_DESCRIPTION"])
         {
             emit::diagnostics::report_unsupported(
                 expr.span,
                 target,
                 "bundled_constant",
                 format!("`{}` is the running Ruby's, which the {target} emit has none of", path.last().map(|s| s.as_str()).unwrap_or_default()),
+            );
+        }
+        // Ruby's stdlib and spinel's packages carry these; no strict runtime does.
+        if !matches!(target, "jruby" | "spinel")
+            && let crate::expr::ExprNode::Const { path } = &*expr.node
+            && matches!(path.iter().map(|s| s.as_str()).skip_while(|s| matches!(*s, "" | "Object")).collect::<Vec<_>>()[..],
+                ["Digest", "SHA384" | "SHA512"] | ["File", "FNM_DOTMATCH"])
+            // An app's own `Digest::SHA512` is emitted with the app; its `Object::` spelling is not (`Object.Digest`).
+            && !app_defines_class(app, &crate::ident::ClassId(crate::ident::Symbol::from(path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::"))))
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "bundled_constant",
+                format!("`{}` is Ruby's stdlib, which the {target} runtime does not supply", path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")),
             );
         }
         // A strict emit spelled these as methods its class objects do not have.
@@ -11626,6 +11719,19 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 target,
                 "format.js",
                 format!("a `format.js` arm needs Rails' same-origin check of the request, which only the Ruby-family runtime makes; the {target} runtime ships none"),
+            );
+        }
+        if !matches!(target, "jruby" | "spinel" | "futamura")
+            && let crate::expr::ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
+            && method.as_str() == "strptime"
+            && args.len() == 2
+            && crate::emit::ruby::is_time_zone_call(r)
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "Time.zone.strptime",
+                format!("`Time.zone.strptime` reads the format's fields in the app's zone through the Ruby-family runtime's `Date._strptime`; the {target} runtime ships none"),
             );
         }
         // `String#in_time_zone` is the Ruby family's `ActiveSupport.zone_parse`; no strict runtime parses in the app's zone.
@@ -12105,6 +12211,47 @@ fn apply_gem_packages(files: &mut Vec<(String, String)>, app: &App) -> Result<()
     Ok(())
 }
 
+/// Ship Roundhouse's pure-Ruby `rails_pulse` remote-mode package on Ruby/JRuby
+/// trees when the app loads `rails_pulse`: the upstream gem is a Rails Engine
+/// requiring `ActiveSupport::Concern` and `Rails::Engine` at require time.
+fn apply_ruby_rails_pulse_package(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    const ANCHOR: &str = "require_relative \"runtime/gem_facades\"\n";
+    let Some(lock) = app.gem_lock.as_ref() else { return Ok(()) };
+    let Some(package) = crate::gems::GEM_PACKAGES.iter().find(|p| p.gem == "rails_pulse") else {
+        return Ok(());
+    };
+    if !package_loads(lock, package) {
+        return Ok(());
+    }
+    let dir = format!("runtime/gems/{}", package.dir);
+    crate::runtime_files::walk_into(&dir, &format!("{dir}/"), files)?;
+    let mut boot_lines = format!("require_relative \"{dir}/{}\"\n", package.entry);
+    let settings: Vec<&str> = app
+        .gem_package_settings
+        .iter()
+        .filter(|s| s.gem == package.gem && s.carried())
+        .map(|s| s.statement.as_str())
+        .collect();
+    if !settings.is_empty() {
+        boot_lines.push_str(&format!("# {}'s settings from config/initializers.\n", package.gem));
+        for statement in settings {
+            boot_lines.push_str(statement);
+            boot_lines.push('\n');
+        }
+    }
+    let (_, boot) = files
+        .iter_mut()
+        .rev()
+        .find(|(p, _)| p == "boot.rb")
+        .ok_or("apply_ruby_rails_pulse_package: no boot.rb")?;
+    let at = boot
+        .find(ANCHOR)
+        .ok_or("apply_ruby_rails_pulse_package: boot.rb lost its runtime/gem_facades require")?
+        + ANCHOR.len();
+    boot.insert_str(at, &boot_lines);
+    Ok(())
+}
+
 /// solid_queue's own models replace the queue stand-in: an app that
 /// carries them (`ingest::source_gems::framework_models`) ships
 /// `runtime/solid_queue_runner.rb` in place of `runtime/solid_queue_standin.rb`.
@@ -12538,7 +12685,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         *main = main.replacen(CALL, "    unless RequestHooks.request_begin(req, res)\n      OutermostMiddleware.dispatch(req, res)\n", 1);
     }
 
-    let needs_date = app_uses_date(app);
+    let needs_date = app_needs_date_package(app);
 
     // Temporal-intrinsics sidecar — the flat walk above picks only .rb,
     // and spinel's strict unresolved-call gate needs `parse_db_time`'s
@@ -13172,7 +13319,35 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // under the Ruby→Ruby round-trip; under spinel AOT they are priced by
     // the strict whole-graph check, which is the point (spinel as
     // completeness oracle).
-    files.extend(sort_files(emit::ruby::emit_library(app)));
+    // Append reopenings of ActiveRecord models (e.g. `app/models/judge/calibration.rb`
+    // reopening `class Judge` to define `Calibration = Data.define(...)`) onto the
+    // model's own emitted `.rb`/`.rbs` file instead of letting `dedupe_last_wins`
+    // overwrite the lowered model with the parentless reopening.
+    let model_paths: std::collections::HashSet<String> = app
+        .models
+        .iter()
+        .flat_map(|m| {
+            let rb = emit::ruby::class_paths::class_rb(m.name.0.as_str())
+                .to_string_lossy()
+                .into_owned();
+            let rbs = emit::ruby::class_paths::class_rbs(m.name.0.as_str())
+                .to_string_lossy()
+                .into_owned();
+            [rb, rbs]
+        })
+        .collect();
+    for (path, content) in sort_files(emit::ruby::emit_library(app)) {
+        if model_paths.contains(&path)
+            && let Some((_, existing)) = files.iter_mut().rev().find(|(p, _)| p == &path)
+        {
+            if *existing != content {
+                existing.push('\n');
+                existing.push_str(&content);
+            }
+        } else {
+            files.push((path, content));
+        }
+    }
     if cruby && !app.current_attribute_classes.is_empty() {
         append_cruby_current_attributes_set(&mut files, app);
     }
@@ -13186,6 +13361,15 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     let js = fixture.join("app/javascript");
     if js.exists() {
         walk_dir_into(&js, "app/javascript/", &mut files)?;
+    }
+    // Verbatim `lib/` source tree: `SOURCE_FILE_PATH` rewrites `__dir__` inside
+    // transpiled `lib/*.rb` files back to `<out>/lib/...` so code that reads
+    // sibling source or template files from disk (e.g. `File.read(File.expand_path("sub/file.rb", __dir__))`)
+    // finds the original files at the emitted root. Apply the same sensitive-file
+    // and symlink-containment rules as `walk_data_files_into`.
+    let raw_lib = fixture.join("lib");
+    if raw_lib.exists() {
+        walk_lib_files_into(fixture, &raw_lib, &mut files)?;
     }
     // importmap-rails' OTHER source root, and one the blog fixture does
     // not have — which is why it went missing until an app that uses it
@@ -13247,6 +13431,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // anything the emit produces at the same path wins.
     let mut data = Vec::new();
     walk_data_files_into(fixture, &mut data)?;
+    carry_source_file_path_targets(app, fixture, &files, &mut data);
     files.splice(0..0, data);
 
     let mut files = dedupe_last_wins(files);
@@ -13329,6 +13514,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_spinel_sql_functions(&mut files, app)?;
     apply_pagination_demand(&mut files)?;
     apply_pagy_demand(&mut files, app)?;
+    apply_activerecord_import_demand(&mut files, app)?;
     apply_pay_demand(&mut files, app)?;
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
@@ -13494,6 +13680,23 @@ fn apply_pagy_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(),
     Ok(())
 }
 
+/// The activerecord-import gem's `Model.import` (`runtime/gems/activerecord_import/`), for an app that calls it. Not one
+/// of `GEM_PACKAGES`: those are Spinel's alone and ship on the lockfile's word, and the Ruby family needs this one too.
+fn apply_activerecord_import_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    if !crate::lower::activerecord_import::called(app) {
+        return Ok(());
+    }
+    const DIR: &str = "runtime/gems/activerecord_import";
+    crate::runtime_files::walk_into(DIR, &format!("{DIR}/"), files)?;
+    // After Active Record, which it reopens.
+    let (_, active_record) = files
+        .iter_mut()
+        .find(|(p, _)| p == "runtime/active_record.rb")
+        .ok_or("spinel tree has no runtime/active_record.rb to load activerecord-import after")?;
+    active_record.push_str("require_relative \"gems/activerecord_import/activerecord_import\"\n");
+    Ok(())
+}
+
 /// The app's initializer-registered SQL functions on the spinel tree:
 /// `runtime/sql_functions.rb` (see `spinel_sql_functions_file`), required
 /// by `runtime/db.rb` and installed on every connection the pool opens,
@@ -13554,9 +13757,12 @@ fn apply_spinel_sql_functions(files: &mut Vec<(String, String)>, app: &App) -> R
 /// include). The stub-slot clears — mocha's and webmock's — go in
 /// whichever of the two was demanded, because the slots they clear are
 /// defined by runtime files every helper requires, not by either gem.
+const STUB_LIFECYCLE_SETUP: &str = "  def setup\n    SchemaSetup.reset! if defined?(SchemaSetup)";
+const STUB_LIFECYCLE_TEARDOWN: &str = "  def teardown\n  end";
+
 fn patch_stub_lifecycle(helper: &mut String, with_mocha: bool) {
-    const SETUP: &str = "  def setup\n    SchemaSetup.reset! if defined?(SchemaSetup)";
-    const TEARDOWN: &str = "  def teardown\n  end";
+    const SETUP: &str = STUB_LIFECYCLE_SETUP;
+    const TEARDOWN: &str = STUB_LIFECYCLE_TEARDOWN;
 
     if helper.contains("Mocha::API") || helper.contains("HttpStub.clear") {
         return;
@@ -13576,6 +13782,7 @@ fn patch_stub_lifecycle(helper: &mut String, with_mocha: bool) {
         };
         helper.replace_range(at..at + SETUP.len(), &with_include);
     }
+    // Not left to the next setup's clears: the shim loads the fixtures before it, and their ERB would read this test's stubs.
     // The slots' own verifies run in teardown whether or not the gem is
     // there: a count filed by `expect_<m>(n)` and not met raises here,
     // which the autorun shim charges to the test that filed it — the
@@ -13584,10 +13791,10 @@ fn patch_stub_lifecycle(helper: &mut String, with_mocha: bool) {
     if let Some(at) = helper.find(TEARDOWN) {
         let verified = if with_mocha {
             format!(
-                "  def teardown\n{verifies}    mocha_verify if defined?(Mocha)\n  ensure\n    mocha_teardown if defined?(Mocha)\n  end"
+                "  def teardown\n{verifies}    mocha_verify if defined?(Mocha)\n  ensure\n{clears}    mocha_teardown if defined?(Mocha)\n  end"
             )
         } else {
-            format!("  def teardown\n{verifies}  end")
+            format!("  def teardown\n{verifies}  ensure\n{clears}  end")
         };
         helper.replace_range(at..at + TEARDOWN.len(), &verified);
     }
@@ -17290,6 +17497,118 @@ fn walk_dir_into_skipping(
     Ok(())
 }
 
+fn walk_lib_files_into(
+    app_root: &Path,
+    lib_root: &Path,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    // Not `is_secret_data_name` for Ruby source or a directory: `lib/tokenizer.rb` and `lib/tokens/` hold code.
+    fn secret(name: &str, is_dir: bool) -> bool {
+        let lower = name.to_ascii_lowercase();
+        if !is_dir && !lower.ends_with(".rb") {
+            return is_secret_data_name(name);
+        }
+        ["credential", "secret", "password", "master.key"].iter().any(|word| lower.contains(word)) || lower.ends_with(".key")
+    }
+    fn canonical_target_allowed(
+        canonical_root: Option<&Path>,
+        target: &Path,
+        is_dir: bool,
+    ) -> bool {
+        let Some(inside) = canonical_root.and_then(|r| target.strip_prefix(r).ok()) else {
+            return false;
+        };
+        let parts: Vec<String> = inside
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if parts.is_empty() {
+            return false;
+        }
+        let excluded = parts.iter().enumerate().any(|(i, part)| {
+            part.starts_with('.')
+                || secret(part, i + 1 < parts.len() || is_dir)
+                || ((i + 1 < parts.len() || is_dir) && SKIP_DIRS.contains(&part.as_str()))
+                || (i == 0 && (parts.len() > 1 || is_dir) && (part == "sorbet" || part == "out"))
+        });
+        !excluded && parts.join("/") != "config/database.yml"
+    }
+    let root_meta = match fs::symlink_metadata(lib_root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("failed to inspect {}: {e}", lib_root.display())),
+    };
+    let canonical_root = fs::canonicalize(app_root).ok();
+    let Ok(canonical_lib) = fs::canonicalize(lib_root) else {
+        return Ok(());
+    };
+    if !canonical_target_allowed(canonical_root.as_deref(), &canonical_lib, true) {
+        return Ok(());
+    }
+    if root_meta.file_type().is_symlink() {
+        if !fs::metadata(&canonical_lib).is_ok_and(|m| m.is_dir()) {
+            return Ok(());
+        }
+    } else if !root_meta.file_type().is_dir() {
+        return Ok(());
+    }
+    let mut stack = vec![(lib_root.to_path_buf(), "lib/".to_string())];
+    let mut visited: crate::det::HashSet<std::path::PathBuf> = crate::det::HashSet::default();
+    while let Some((dir, prefix)) = stack.pop() {
+        let Ok(canonical_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !canonical_target_allowed(canonical_root.as_deref(), &canonical_dir, true)
+            || !visited.insert(canonical_dir)
+        {
+            continue;
+        }
+        let read_dir = fs::read_dir(&dir)
+            .map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+        let mut entries = Vec::new();
+        for entry in read_dir {
+            entries.push(entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?);
+        }
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let ty = entry
+                .file_type()
+                .map_err(|e| format!("failed to read file type for {}: {e}", entry.path().display()))?;
+            if name.starts_with('.') || secret(&name, ty.is_dir()) {
+                continue;
+            }
+            let rel = format!("{prefix}{name}");
+            if ty.is_dir() {
+                if !SKIP_DIRS.contains(&name.as_str()) {
+                    stack.push((entry.path(), format!("{rel}/")));
+                }
+            } else if ty.is_file()
+                || (ty.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_file()))
+            {
+                let allowed = fs::canonicalize(entry.path()).is_ok_and(|target| {
+                    canonical_target_allowed(canonical_root.as_deref(), &target, false)
+                });
+                if !allowed {
+                    continue;
+                }
+                match fs::read_to_string(entry.path()) {
+                    Ok(content) => {
+                        let linked = fs::canonicalize(entry.path()).ok().and_then(|t| Some(t.file_name()?.to_string_lossy().into_owned()));
+                        let is_yaml = is_yaml_name(&name) || linked.as_deref().is_some_and(is_yaml_name);
+                        if !(is_yaml && yaml_contains_literal_credentials(&content)) {
+                            out.push((rel, content));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+                    Err(e) => return Err(format!("failed to read {}: {e}", entry.path().display())),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The app's data files (`*.yml`, `*.yaml`, `*.json`, each optionally
 /// `.erb`), carried verbatim at their Rails.root-relative paths: app code
 /// reads them by a path it builds from `Rails.root` (a class body that
@@ -17305,14 +17624,74 @@ fn walk_dir_into_skipping(
 /// `DatabaseYml`), and anything named for credentials, secrets, passwords
 /// or keys. Encrypted material (`*.ejson`, `credentials.yml.enc`,
 /// `master.key`) has no data extension and is never copied.
+fn has_dot_ext(lower: &str, ext: &str) -> bool {
+    lower.match_indices(ext).any(|(idx, _)| {
+        let end = idx + ext.len();
+        end == lower.len() || lower.as_bytes()[end] == b'.'
+    })
+}
+
+fn is_secret_data_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.split('.').next().unwrap_or(lower.as_str());
+    [
+        "credential",
+        "secret",
+        "password",
+        "token",
+        "master.key",
+        "private_key",
+        "private-key",
+        "privkey",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+        || matches!(
+            stem,
+            "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | "id_dsa"
+                | "id_xmss"
+                | "id_ed25519_sk"
+                | "id_ecdsa_sk"
+                | "netrc"
+        )
+        || [
+            ".key",
+            ".pem",
+            ".p12",
+            ".pfx",
+            ".jks",
+            ".keystore",
+            ".ejson",
+            ".enc",
+            ".der",
+            ".env",
+            ".ppk",
+            ".gpg",
+            ".asc",
+        ]
+        .iter()
+        .any(|ext| has_dot_ext(&lower, ext))
+}
+
+fn is_yaml_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !lower.ends_with(".rb") && (has_dot_ext(&lower, ".yml") || has_dot_ext(&lower, ".yaml"))
+}
+
 fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
-    fn data_file(name: &str) -> bool {
-        let name = name.strip_suffix(".erb").unwrap_or(name);
-        [".yml", ".yaml", ".json"].iter().any(|ext| name.ends_with(ext))
-    }
-    fn secret(name: &str) -> bool {
+    fn data_file(rel: &str, name: &str) -> bool {
         let lower = name.to_ascii_lowercase();
-        ["credential", "secret", "password", "master.key"].iter().any(|word| lower.contains(word)) || lower.ends_with(".key")
+        let stripped = lower.strip_suffix(".erb").unwrap_or(&lower);
+        if [".yml", ".yaml", ".json"].iter().any(|ext| stripped.ends_with(ext)) {
+            return true;
+        }
+        // Non-Ruby data, template, and helper script files under `config/` and
+        // `script/` (e.g. `config/board_usage.md`, `script/docker-address-pools`)
+        // read via `Rails.root.join(...)`.
+        (rel.starts_with("config/") || rel.starts_with("script/")) && !lower.ends_with(".rb")
     }
     let canonical_root = fs::canonicalize(root).ok();
     let mut stack = vec![(root.to_path_buf(), String::new())];
@@ -17322,7 +17701,7 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || secret(&name) {
+            if name.starts_with('.') || is_secret_data_name(&name) {
                 continue;
             }
             let Ok(ty) = entry.file_type() else { continue };
@@ -17333,21 +17712,30 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
             // The target must pass the same exclusions as a file at its own
             // path would: a `config/data.yml` linking to `config/secrets.yml`
             // or `config/database.yml` is not carried.
-            let linked_file = ty.is_symlink()
-                && fs::metadata(entry.path()).is_ok_and(|m| m.is_file())
-                && fs::canonicalize(entry.path()).is_ok_and(|target| {
-                    let Some(inside) = canonical_root.as_ref().and_then(|r| target.strip_prefix(r).ok()) else {
-                        return false;
-                    };
+            let linked_target = if ty.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_file()) {
+                fs::canonicalize(entry.path()).ok().and_then(|target| {
+                    let inside = canonical_root.as_ref().and_then(|r| target.strip_prefix(r).ok())?;
                     let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
                     let excluded = parts.iter().enumerate().any(|(i, part)| {
                         part.starts_with('.')
-                            || secret(part)
+                            || is_secret_data_name(part)
                             || (i + 1 < parts.len() && SKIP_DIRS.contains(&part.as_str()))
                             || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
                     });
-                    !excluded && parts.join("/") != "config/database.yml" && parts.last().is_some_and(|last| data_file(last))
-                });
+                    let inside_rel = parts.join("/");
+                    let last = parts.last()?;
+                    if !excluded
+                        && !inside_rel.eq_ignore_ascii_case("config/database.yml")
+                        && data_file(&inside_rel, last)
+                    {
+                        Some(last.clone())
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             if ty.is_dir() {
                 // `out/` is the CLI's default output root (`out/<target>`):
                 // walking it would carry the previous emit into the next one.
@@ -17355,15 +17743,115 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
                 if !SKIP_DIRS.contains(&name.as_str()) && !top_skip {
                     stack.push((entry.path(), format!("{rel}/")));
                 }
-            } else if (ty.is_file() || linked_file) && data_file(&name) && rel != "config/database.yml" {
+            } else if (ty.is_file() || linked_target.is_some())
+                && data_file(&rel, &name)
+                && !rel.eq_ignore_ascii_case("config/database.yml")
+            {
                 // Not UTF-8: `collect_binary_assets` carries what it can.
                 if let Ok(content) = fs::read_to_string(entry.path()) {
+                    let is_yaml = is_yaml_name(&name)
+                        || linked_target.as_deref().is_some_and(is_yaml_name);
+                    if is_yaml && yaml_contains_literal_credentials(&content) {
+                        continue;
+                    }
                     out.push((rel, content));
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Carry the original source `.rb` file for any relocated app file that reads
+/// `__FILE__` (`SOURCE_FILE_PATH`) when the emitted tree puts its compiled code
+/// elsewhere (e.g. `app/helpers/application_helper.rb` emitted under
+/// `app/models/application_helper.rb`), so runtime reads like
+/// `Digest::SHA256.file(__FILE__)` resolve to the real file.
+///
+/// Files under `app/models/`, `app/controllers/`, and `app/views/` are skipped:
+/// those directories are swept by aggregators and never need raw un-lowered
+/// copies (e.g. spliced concern macros referencing `ActiveSupport::Concern`).
+fn carry_source_file_path_targets(
+    app: &App,
+    fixture: &Path,
+    emitted: &[(String, String)],
+    out: &mut Vec<(String, String)>,
+) {
+    use crate::expr::{Expr, ExprNode, Literal, SOURCE_FILE_PATH};
+    use std::collections::BTreeSet;
+
+    fn collect(expr: &Expr, paths: &mut BTreeSet<String>) {
+        if expr.decisions & SOURCE_FILE_PATH != 0
+            && let ExprNode::Lit { value: Literal::Str { value } } = &*expr.node
+            && value.ends_with(".rb")
+        {
+            paths.insert(value.clone());
+        }
+        expr.node.for_each_child(&mut |c| collect(c, paths));
+    }
+
+    let mut needed = BTreeSet::new();
+    crate::lower::for_each_emit_body_ref(app, &mut |e| collect(e, &mut needed));
+    for lc in &app.library_classes {
+        for (_, val) in &lc.constants {
+            collect(val, &mut needed);
+        }
+        for init in &lc.class_ivar_initializers {
+            collect(init, &mut needed);
+        }
+    }
+    for m in &app.models {
+        for item in &m.body {
+            if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item {
+                collect(expr, &mut needed);
+            }
+        }
+    }
+
+    let existing: std::collections::HashSet<String> = emitted
+        .iter()
+        .chain(out.iter())
+        .map(|(p, _)| p.clone())
+        .collect();
+    let canonical_root = fs::canonicalize(fixture).ok();
+    for rel in needed {
+        if existing.contains(&rel)
+            || rel.starts_with("app/models/")
+            || rel.starts_with("app/controllers/")
+            || rel.starts_with("app/views/")
+        {
+            continue;
+        }
+        let path = Path::new(&rel);
+        if path.is_absolute()
+            || path.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        if path
+            .components()
+            .any(|c| is_secret_data_name(&c.as_os_str().to_string_lossy()))
+        {
+            continue;
+        }
+        let full = fixture.join(path);
+        let inside_root = canonical_root.as_ref().is_none_or(|root| {
+            fs::canonicalize(&full).is_ok_and(|target| {
+                target.strip_prefix(root).is_ok_and(|inside| {
+                    !inside.components().any(|c| {
+                        let part = c.as_os_str().to_string_lossy();
+                        part.starts_with('.') || is_secret_data_name(&part)
+                    })
+                })
+            })
+        });
+        if full.is_file()
+            && inside_root
+            && let Ok(content) = fs::read_to_string(&full)
+        {
+            out.push((rel, content));
+        }
+    }
 }
 
 /// Carry literal `Rails.root.join(...)` files referenced by the app or its tests
@@ -17600,7 +18088,8 @@ pub(crate) fn yaml_contains_literal_credentials(content: &str) -> bool {
             out.push_str(&rest[..start]);
             let after = &rest[start + 2..];
             if let Some(end) = after.find("%>") {
-                out.push_str("\"__rh_erb__\"");
+                // Not quoted: the tag may already stand inside quotes (`url: "<%= ENV["URL"] %>"`), and a second pair ends the scalar.
+                out.push_str(SENTINEL);
                 rest = &after[end + 2..];
             } else {
                 out.push_str(rest);
@@ -17672,6 +18161,17 @@ pub(crate) fn yaml_contains_literal_credentials(content: &str) -> bool {
     match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&scrubbed) {
         Ok(doc) => inspect_value(&doc),
         Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod stub_lifecycle_anchor_tests {
+    // patch_stub_lifecycle skips a splice it cannot find without a word, which took mocha and campfire down at once.
+    #[test]
+    fn the_shipped_test_helper_carries_both_splice_anchors() {
+        let helper = include_str!("../runtime/spinel/test/test_helper.rb");
+        assert!(helper.contains(super::STUB_LIFECYCLE_SETUP), "test_helper.rb lost the setup anchor patch_stub_lifecycle splices at");
+        assert!(helper.contains(super::STUB_LIFECYCLE_TEARDOWN), "test_helper.rb lost the teardown anchor patch_stub_lifecycle splices at");
     }
 }
 
@@ -18163,6 +18663,40 @@ mod tests {
         assert!(error.contains("main.rb has 0 lines `      SidekiqWorker.cli(argv)`"), "{error}");
     }
 
+    #[test]
+    fn lib_files_are_carried_without_the_secrets_beside_them() {
+        let root = std::env::temp_dir().join(format!("rh-lib-secrets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("lib/tokens")).unwrap();
+        fs::create_dir_all(root.join("lib/master.key")).unwrap();
+        for (path, text) in [
+            ("lib/tokenizer.rb", "class Tokenizer; end\n"),
+            ("lib/tokens/list.rb", "LIST = []\n"),
+            ("lib/schema.yml.rb", "puts Foo.new(name: \"x\")\n"),
+            ("lib/endpoint.yml.erb", "url: \"<%= ENV[\"URL\"] %>\"\npassword: '<%= ENV[\"PW\"] %>'\n"),
+            ("lib/words.txt", "a\n"),
+            ("lib/limits.yml", "max: 3\n"),
+            ("lib/server.pem", "PEM\n"),
+            ("lib/id_rsa", "KEY\n"),
+            ("lib/api_token.txt", "T\n"),
+            ("lib/service.yml", "password: hunter2\n"),
+            ("lib/quoted.yml.erb", "url: \"<%= ENV[\"URL\"] %>\"\npassword: \"hunter2\"\n"),
+            ("lib/master.key/active", "KEY\n"),
+            ("lib/master.key.rb", "KEY\n"),
+        ] {
+            fs::write(root.join(path), text).unwrap();
+        }
+        let mut files = Vec::new();
+        super::walk_lib_files_into(&root, &root.join("lib"), &mut files).unwrap();
+        let mut paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            ["lib/endpoint.yml.erb", "lib/limits.yml", "lib/schema.yml.rb", "lib/tokenizer.rb", "lib/tokens/list.rb", "lib/words.txt"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A symlinked data file is carried by its contents only when its
     /// target would be carried at its own path.
     #[cfg(unix)]
@@ -18170,18 +18704,44 @@ mod tests {
     fn a_symlinked_data_file_is_carried_only_when_its_target_would_be() {
         let root = std::env::temp_dir().join(format!("rh-data-links-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(root.join("config/deploy")).unwrap();
+        fs::create_dir_all(root.join("script")).unwrap();
         fs::write(root.join("config/real.yml"), "a: 1\n").unwrap();
+        fs::write(root.join("config/board_usage.md"), "# usage\n").unwrap();
+        fs::write(root.join("script/docker-address-pools"), "10.0.0.0/8\n").unwrap();
         fs::write(root.join("config/secrets.yml"), "secret_key_base: x\n").unwrap();
         fs::write(root.join("config/database.yml"), "test: {}\n").unwrap();
+        fs::write(root.join("config/api_token.txt"), "tok_123\n").unwrap();
+        fs::write(root.join("config/deploy/id_rsa"), "PRIVATE KEY\n").unwrap();
+        fs::write(root.join("config/deploy/id_ed25519"), "PRIVATE KEY\n").unwrap();
+        fs::write(root.join("config/server.pem.erb"), "PEM\n").unwrap();
+        fs::write(root.join("config/server.key.bak"), "KEY\n").unwrap();
+        fs::write(root.join("config/app.env.local"), "SECRET=1\n").unwrap();
+        fs::write(root.join("config/service.YML"), "password: example\n").unwrap();
+        fs::write(root.join("config/safe.YML"), "timeout: 5\n").unwrap();
+        fs::write(root.join("config/database.YML"), "test: {}\n").unwrap();
         std::os::unix::fs::symlink(root.join("config/real.yml"), root.join("config/alias.yml")).unwrap();
         std::os::unix::fs::symlink(root.join("config/secrets.yml"), root.join("config/data.yml")).unwrap();
         std::os::unix::fs::symlink(root.join("config/database.yml"), root.join("config/db.yml")).unwrap();
+        std::os::unix::fs::symlink(root.join("config/service.YML"), root.join("config/service_alias.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("config/api_token.txt"), root.join("config/token_alias.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("config/api_token.txt"), root.join("config/notes.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("config/deploy/id_rsa"), root.join("config/deploy/readme.md")).unwrap();
         let mut out = Vec::new();
         walk_data_files_into(&root, &mut out).unwrap();
-        let carried: Vec<&str> = out.iter().map(|(path, _)| path.as_str()).collect();
+        let mut carried: Vec<&str> = out.iter().map(|(path, _)| path.as_str()).collect();
+        carried.sort_unstable();
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(carried, ["config/alias.yml", "config/real.yml"]);
+        assert_eq!(
+            carried,
+            [
+                "config/alias.yml",
+                "config/board_usage.md",
+                "config/real.yml",
+                "config/safe.YML",
+                "script/docker-address-pools",
+            ]
+        );
     }
 
     #[test]

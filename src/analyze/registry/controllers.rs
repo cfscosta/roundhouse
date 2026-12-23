@@ -93,9 +93,11 @@ pub(in crate::analyze) fn register(
         ] {
             p.instance_methods.insert(Symbol::from(m), Ty::Bool);
         }
-        for m in ["to_h", "to_unsafe_h", "to_hash", "to_unsafe_hash", "to_hwia", "as_json"] {
-            p.instance_methods.insert(Symbol::from(m), hash_str_untyped.clone());
+        let indifferent_params_hash = crate::analyze::indifferent::of(param_value_ty(true));
+        for m in ["to_h", "to_unsafe_h", "to_hash", "to_unsafe_hash", "to_hwia"] {
+            p.instance_methods.insert(Symbol::from(m), indifferent_params_hash.clone());
         }
+        p.instance_methods.insert(Symbol::from("as_json"), hash_str_untyped.clone());
         p.instance_methods.insert(
             Symbol::from("keys"),
             Ty::Array { elem: std::sync::Arc::new(Ty::Str) },
@@ -338,6 +340,11 @@ pub(in crate::analyze) fn register(
     for m in ["action_name", "controller_name", "controller_path"] {
         app_ctrl.class_methods.insert(Symbol::from(m), Ty::Str);
     }
+    app_ctrl.class_methods.insert(Symbol::from("turbo_frame_request?"), Ty::Bool);
+    app_ctrl.class_methods.insert(
+        Symbol::from("turbo_frame_request_id"),
+        Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
+    );
     app_ctrl.class_methods.insert(Symbol::from("default_render"), Ty::Nil);
     // Route URL helpers (controller side — `redirect_to articles_url`).
     for name in route_helper_names {

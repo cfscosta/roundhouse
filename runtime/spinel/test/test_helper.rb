@@ -1327,8 +1327,9 @@ class TestBase
   # and `__t.test_X`; we run the DB reset first so user `setup`
   # methods see fresh state. (Subclasses that override `setup`
   # invoke `super` — same Minitest before_setup → setup ordering.)
+  # setup skips the reset inside the test's transaction: the shim reloaded the fixtures before it, and a TRUNCATE there hangs on PostgreSQL.
   def setup
-    SchemaSetup.reset! if defined?(SchemaSetup)
+    SchemaSetup.reset! if defined?(SchemaSetup) && !Db.transaction_open?
     # Each test's integration session starts on Rails' default origin;
     # a test body's `_url` reads it (`RequestDispatch#sync_url_origin`).
     ActionView::ViewHelpers.url_origin = "http://www.example.com" if defined?(ActionView::ViewHelpers)
@@ -2897,6 +2898,14 @@ module RequestDispatch
     type.split(";").first.to_s.strip.downcase == "application/x-www-form-urlencoded"
   end
 
+  # Does the request declare a JSON body (with or without a charset),
+  # matching `CgiIo.parse_request` (`application/json`).
+  def json_body?(headers)
+    type = +""
+    headers.each { |k, v| type = v.to_s if env_key(k.to_s) == "CONTENT_TYPE" }
+    type.start_with?("application/json")
+  end
+
   def dispatch_request(method, path, params, headers = {}, as = nil)
     path = integration_request_path(path)
     # turbo-rails' `as: :turbo_stream` encoder: the params travel as
@@ -2932,7 +2941,7 @@ module RequestDispatch
     # `room_messages_url(@room, before: @messages.third)`, which is how
     # a query string reaches a test path at all: a route helper renders
     # its non-segment options into one.
-    match_path, _, query = path.partition("?")
+    match_path, _, query = path.partition("#")[0].partition("?")
     # A form's hidden `_method` carries the real verb (Rack's
     # MethodOverride), exactly as both production dispatchers apply it
     # after the body parse. campfire's fetch-metadata test posts
@@ -2959,7 +2968,7 @@ module RequestDispatch
       last_segment.include?(".") ? last_segment.split(".").last.to_s : "",
       asked_env.fetch("HTTP_ACCEPT", "").to_s,
       asked_env.fetch("HTTP_X_REQUESTED_WITH", "").to_s,
-      as == :json ? "application/json" : ""
+      (as == :json || json_body?(headers)) ? "application/json" : ""
     )
     # Through the gem middleware's stack, as Rails' integration tests run the request: what a
     # middleware sets in the env (`env["warden"]`) is the request's, and one may answer it itself.
@@ -2981,7 +2990,22 @@ module RequestDispatch
       matched = RouteTable.match_asking(
         method, match_path, [RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table, asked
       )
-      raise "No route matches #{method} #{path}" if matched.nil?
+      if matched.nil?
+        if Rails.application.config_test_show_exceptions == "rescuable"
+          @__response = ActionResponse.new(
+            status: 404,
+            body: "<h1>404 Not Found</h1>",
+            location: nil,
+            flash: ActionDispatch::Flash.new,
+            cookies: ActionController::CookieJar.new({}),
+            content_type: "text/html; charset=utf-8",
+            headers: {},
+          )
+          @response = @__response
+          next [404, { "Content-Type" => "text/html; charset=utf-8" }, [@__response.body]]
+        end
+        raise "No route matches #{method} #{path}"
+      end
       controller = case matched.controller
                    when :articles then ArticlesController.new
                    when :comments then CommentsController.new
@@ -3044,14 +3068,31 @@ module RequestDispatch
     CgiIo.parse_form_into(query, from_query) unless query.empty?
     from_caller = stringify_keys({})
     request_body = +""
+    bad_json = false
     stringify_scalars = as != :json || wire_method == "GET"
     if params.is_a?(String)
       request_body = params.to_s
       # Rack parses a form-urlencoded String body into the params, as
       # it does a browser's form post: auction-rails' `submit_form`
       # posts `URI.encode_www_form(pairs)` under that content type.
-      CgiIo.parse_form_into(request_body, from_caller) if form_body?(headers)
-    else
+      if form_body?(headers)
+        CgiIo.parse_form_into(request_body, from_caller)
+      elsif (as == :json || json_body?(headers)) && !request_body.strip.empty?
+        # Rails parses a JSON String body (`params: payload.to_json,
+        # headers: { "Content-Type" => "application/json" }`) into params
+        # just like `as: :json` with a Hash.
+        begin
+          parsed = JSON.parse(request_body)
+          if parsed.is_a?(Hash)
+            parsed.each { |k, v| from_caller[k.to_s] = CgiIo.json_munge(v) }
+          else
+            from_caller["_json"] = CgiIo.json_munge(parsed)
+          end
+        rescue JSON::ParserError
+          bad_json = true
+        end
+      end
+    elsif !params.nil?
       params.each do |k, v|
         key = k.to_s
         if v.is_a?(Hash)
@@ -3153,7 +3194,13 @@ module RequestDispatch
     # applied OVER the defaults below (so a test can override
     # REMOTE_ADDR / HTTP_USER_AGENT) but under the four keys the
     # dispatch itself owns.
-    request_path, _, request_query = path.partition("?")
+    request_path, _, request_query = path.partition("#")[0].partition("?")
+    if (wire_method == "GET" || wire_method == "HEAD") && params.is_a?(Hash) && !params.empty?
+      extra_query = ActiveSupport.to_query(params)
+      if !extra_query.empty?
+        request_query = request_query.empty? ? extra_query : request_query + "&" + extra_query
+      end
+    end
     env = {
       "HTTP_HOST"       => host,
       "REMOTE_ADDR"     => "127.0.0.1",
@@ -3222,9 +3269,12 @@ module RequestDispatch
         end
       end
     end
-    # A form-encoded String body is the body's params too, as the
-    # production dispatcher records its parsed body (main.rb).
-    controller.request.request_parameters = from_caller if params.is_a?(String) && form_body?(headers)
+    # A form-encoded or JSON String body is the body's params too, as the
+    # production dispatcher records its parsed body (main.rb), so
+    # ParamsWrapper can wrap flat keys from raw JSON posts too.
+    if params.is_a?(String) && (form_body?(headers) || as == :json || json_body?(headers))
+      controller.request.request_parameters = from_caller
+    end
     # The query string's params alone (`request.query_parameters`), by the
     # parser the merge above already used.
     CgiIo.parse_form_into(request_query, controller.request.query_parameters) unless request_query.empty?
@@ -3272,6 +3322,7 @@ module RequestDispatch
     rescues = Rails.application.config_test_show_exceptions != "none"
     handled_error = false
     begin
+      raise ActionController::BadRequest.new("Invalid JSON body") if bad_json
       if Db.in_lease?
         cached = Db.query_cache_enabled?
         Db.query_cache_begin unless cached
@@ -3373,7 +3424,15 @@ module RequestDispatch
   # left as it is. The one rule the corpus exercises: campfire's
   # direct-upload test PUTs bytes under a `"Content-Type"` header.
   def env_key(name)
-    return name if name == name.upcase && !name.include?("-")
+    if name == name.upcase && !name.include?("-") && (
+         ActionDispatch::Http::Headers::CGI_VARIABLES.include?(name) ||
+         name.start_with?("HTTP_") || name.start_with?("REQUEST_") || name.start_with?("PATH_") ||
+         name.start_with?("QUERY_") || name.start_with?("SCRIPT_") || name.start_with?("SERVER_") ||
+         name.start_with?("REMOTE_") || name.start_with?("RACK_") || name.start_with?("ACTION_DISPATCH") ||
+         name.start_with?("ORIGINAL_")
+       )
+      return name
+    end
     key = name.upcase.tr("-", "_")
     key == "CONTENT_TYPE" || key == "CONTENT_LENGTH" ? key : "HTTP_" + key
   end

@@ -81,6 +81,193 @@ fn record_return_overridden(
         || (method == "lock!" && source_methods.instance_method(class, "reload"))
 }
 
+/// Rewrite each tabled model's synthesized `_adapter_reload` so a missing row
+/// raises `::ActiveRecord::RecordNotFound` after finalizing the statement,
+/// matching Rails' `reload` / `lock!` / `with_lock` contract on Ruby targets.
+pub(super) fn apply_reload_not_found(lcs: &mut [LibraryClass], app: &App) {
+    let tabled: crate::det::HashSet<&ClassId> = app
+        .models
+        .iter()
+        .filter(|m| app.schema.tables.contains_key(&m.table.0))
+        .map(|m| &m.name)
+        .collect();
+    for lc in lcs {
+        if !tabled.contains(&lc.name) {
+            continue;
+        }
+        let Some(m) = lc
+            .methods
+            .iter_mut()
+            .find(|m| m.name.as_str() == "_adapter_reload" && m.receiver == MethodReceiver::Instance)
+        else {
+            continue;
+        };
+        let model_name = lc.name.0.as_str().to_string();
+        rewrite_reload_body_not_found(&mut m.body, &model_name);
+    }
+}
+
+fn rewrite_reload_body_not_found(body: &mut Expr, model_name: &str) -> bool {
+    let ExprNode::Seq { exprs } = &mut *body.node else {
+        return false;
+    };
+    let step_idx = exprs.iter().position(|e| {
+        matches!(
+            &*e.node,
+            ExprNode::If { cond, .. }
+                if matches!(
+                    &*cond.node,
+                    ExprNode::Send { recv: Some(r), method, .. }
+                        if method.as_str() == "step?"
+                            && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Db"))
+                )
+        )
+    });
+    let Some(step_idx) = step_idx else {
+        for e in exprs.iter_mut() {
+            if rewrite_reload_body_not_found(e, model_name) {
+                return true;
+            }
+        }
+        return false;
+    };
+    let finalize_idx = exprs.iter().enumerate().skip(step_idx + 1).find_map(|(i, e)| {
+        matches!(
+            &*e.node,
+            ExprNode::Send { recv: Some(r), method, .. }
+                if method.as_str() == "finalize"
+                    && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Db"))
+        )
+        .then_some(i)
+    });
+    let Some(finalize_idx) = finalize_idx else {
+        return false;
+    };
+
+    let span = exprs[step_idx].span;
+    let found_id = VarId(0);
+    let found_name = Symbol::from("__rh_found");
+    let found_var = || {
+        let mut v = Expr::new(
+            span,
+            ExprNode::Var {
+                id: found_id,
+                name: found_name.clone(),
+            },
+        );
+        v.ty = Some(Ty::Bool);
+        v
+    };
+
+    let step_call = match &mut *exprs[step_idx].node {
+        ExprNode::If { cond, .. } => std::mem::replace(cond, found_var()),
+        _ => unreachable!(),
+    };
+    let mut assign_found = Expr::new(
+        span,
+        ExprNode::Assign {
+            target: LValue::Var {
+                id: found_id,
+                name: found_name.clone(),
+            },
+            value: step_call,
+        },
+    );
+    assign_found.ty = Some(Ty::Bool);
+
+    let err_const = Expr::new(
+        span,
+        ExprNode::Const {
+            path: vec![
+                Symbol::from(""),
+                Symbol::from("ActiveRecord"),
+                Symbol::from("RecordNotFound"),
+            ],
+        },
+    );
+    let pk_to_s = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(Expr::new(span, ExprNode::SelfRef)),
+                            method: Symbol::from("class"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )),
+                    method: Symbol::from("primary_key"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            )),
+            method: Symbol::from("to_s"),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        },
+    );
+    let pk_val = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(Expr::new(span, ExprNode::SelfRef)),
+            method: Symbol::from("_primary_key_value"),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        },
+    );
+    let err_new = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(err_const),
+            method: Symbol::from("new"),
+            args: vec![
+                Expr::new(
+                    span,
+                    ExprNode::Lit {
+                        value: Literal::Str {
+                            value: format!("Couldn't find {model_name}"),
+                        },
+                    },
+                ),
+                Expr::new(
+                    span,
+                    ExprNode::Lit {
+                        value: Literal::Str {
+                            value: model_name.to_string(),
+                        },
+                    },
+                ),
+                pk_to_s,
+                pk_val,
+            ],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    let raise_missing = Expr::new(
+        span,
+        ExprNode::If {
+            cond: found_var(),
+            then_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+            else_branch: Expr::new(span, ExprNode::Raise { value: err_new }),
+        },
+    );
+
+    // Insert the raise right after `Db.finalize(stmt)` first (higher index),
+    // then insert `__rh_found = Db.step?(stmt)` right before the `if`.
+    exprs.insert(finalize_idx + 1, raise_missing);
+    exprs.insert(step_idx, assign_found);
+    true
+}
+
 /// Lower library classes for Ruby and emit their source/RBS file pairs, grouping
 /// nested declarations with their owners where possible. Lifted Data factories
 /// participate in lowering but emit inside their owner's constant declaration,
@@ -200,9 +387,14 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
         !lc.is_module && lc.parent.is_none() && spliced_factories.contains(lc.name.0.as_str())
     };
     let data_blocks: Vec<&LibraryClass> = lcs.iter().filter(|lc| is_spliced_factory(lc)).collect();
+    let model_names: crate::det::HashSet<&str> =
+        app.models.iter().map(|m| m.name.0.as_str()).collect();
+    let is_model_reopening = |lc: &LibraryClass| {
+        !lc.is_module && lc.parent.is_none() && model_names.contains(lc.name.0.as_str())
+    };
     let emitted_here: crate::det::HashSet<&str> = lcs
         .iter()
-        .filter(|lc| !is_spliced_factory(lc))
+        .filter(|lc| !is_spliced_factory(lc) && !is_model_reopening(lc))
         .map(|lc| lc.name.0.as_str())
         .collect();
     let owner_in_this_tree = |lc: &LibraryClass| -> Option<String> {
@@ -233,7 +425,8 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
             children[at].push(kid);
         }
     }
-    let roots: Vec<(&LibraryClass, Vec<&LibraryClass>)> = roots.into_iter().zip(children).collect();
+    let mut roots: Vec<(&LibraryClass, Vec<&LibraryClass>)> = roots.into_iter().zip(children).collect();
+    order_unranked_openings(&mut roots, app);
     super::par_render::map(app, classes, &roots, |(lc, kids)| {
         let lc: &LibraryClass = lc;
         // `underscore`, not `snake_case`: a namespaced reopen
@@ -312,6 +505,1898 @@ fn order_openings_by_load(lcs: &mut [LibraryClass], app: &App) {
         let ordered: Vec<LibraryClass> = keyed.iter().map(|&(_, at)| lcs[group[at]].clone()).collect();
         for (slot, lc) in group.iter().zip(ordered) {
             lcs[*slot] = lc;
+        }
+    }
+}
+
+/// Order openings of a class split across autoloaded app files (e.g.
+/// `app/services/site_deployer.rb` and `app/services/site_deployer/call_log.rb`)
+/// that have no explicit `require` order in `file_load_ranks`.
+///
+/// Same-file openings keep their exact source order as a single file unit.
+/// Across files, under Zeitwerk, the class's own canonical file
+/// (`…/<underscore(name)>.rb`) loads before nested files that reopen it, and
+/// any file unit whose unconditional load-time expressions or nested classes
+/// reference a nested class or constant defined in another file unit loads
+/// after it.
+fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryClass>)], app: &App) {
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::default();
+    for (at, (lc, _)) in roots.iter().enumerate() {
+        by_name.entry(lc.name.0.as_str()).or_default().push(at);
+    }
+    let groups: Vec<(&str, Vec<usize>)> = by_name.into_iter().filter(|(_, g)| g.len() > 1).collect();
+    if groups.is_empty() {
+        return;
+    }
+    let ranks = file_load_ranks(app);
+    let root_lcs: Vec<&LibraryClass> = roots.iter().map(|(lc, _)| *lc).collect();
+    let root_files = opening_files(&root_lcs, app);
+    for (name, group) in groups {
+        // Groups participating in explicit gem `require` graphs were already ordered
+        // (or deliberately left alone on conditional requires) by `order_openings_by_load`.
+        if group.iter().any(|&at| root_files[at].as_ref().is_some_and(|f| ranks.contains_key(f))) {
+            continue;
+        }
+        // Group same-file openings into atomic units so source order within a file is never disturbed.
+        let mut units: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+        for &at in &group {
+            if let Some(file) = root_files[at].as_ref()
+                && let Some(unit) = units.iter_mut().find(|(f, _)| f.as_deref() == Some(file.as_str()))
+            {
+                unit.1.push(at);
+            } else {
+                units.push((root_files[at].clone(), vec![at]));
+            }
+        }
+        if units.len() <= 1 {
+            continue;
+        }
+
+        let canonical = format!("{}.rb", crate::naming::underscore(name));
+        let canonical_suffix = format!("/{canonical}");
+        let is_canonical = |unit_idx: usize| {
+            units[unit_idx]
+                .0
+                .as_deref()
+                .is_some_and(|f| f == canonical || f.ends_with(&canonical_suffix))
+        };
+        let mut initial: Vec<usize> = (0..units.len()).collect();
+        initial.sort_by_key(|&u| !is_canonical(u));
+
+        let all_kids: Vec<&LibraryClass> = group.iter().flat_map(|&at| roots[at].1.iter().copied()).collect();
+        let all_kid_names: BTreeSet<String> = all_kids.iter().map(|k| k.name.0.as_str().to_string()).collect();
+        let mut kid_owner: HashMap<&str, usize> = HashMap::default();
+        let mut const_owner: HashMap<&str, usize> = HashMap::default();
+        // Ordered distinct unit indices writing each `(class_name, const_name)` so writes to
+        // the same constant keep their original order even when canonical priority runs.
+        let mut const_writers: HashMap<(String, String), Vec<usize>> = HashMap::default();
+        // First unit declaring an explicit superclass for each non-module class in the group,
+        // plus units whose opening of that class is a bare reopen without a superclass.
+        let mut superclass_definer: HashMap<String, usize> = HashMap::default();
+        let mut bare_reopen_units: HashMap<String, BTreeSet<usize>> = HashMap::default();
+        // Methods defined anywhere in the group, keyed by `(class_name, method_name, receiver)`.
+        let mut method_owners: HashMap<(String, String, MethodReceiver), BTreeSet<usize>> = HashMap::default();
+        // Short constant/child names owned by each class in the group for identity resolution.
+        let mut known_consts_by_class: HashMap<String, BTreeSet<String>> = HashMap::default();
+        // All openings in the group by class name (for resolving `include` hooks).
+        let mut group_classes: HashMap<String, Vec<&LibraryClass>> = HashMap::default();
+        let record_writer = |cls: &str, cname: &str, u: usize, writers: &mut HashMap<(String, String), Vec<usize>>, known: &mut HashMap<String, BTreeSet<String>>| {
+            let list = writers.entry((cls.to_string(), cname.to_string())).or_default();
+            if list.last().copied() != Some(u) && !list.contains(&u) {
+                list.push(u);
+            }
+            known.entry(cls.to_string()).or_default().insert(cname.to_string());
+        };
+        for (unit_idx, (_, slots)) in units.iter().enumerate() {
+            let mut root_has_parent = false;
+            let mut root_is_class = false;
+            let mut kid_has_parent: HashMap<&str, bool> = HashMap::default();
+            for &at in slots {
+                let (lc, kids) = &roots[at];
+                group_classes.entry(lc.name.0.as_str().to_string()).or_default().push(*lc);
+                if !lc.is_module {
+                    root_is_class = true;
+                    if lc.parent.is_some() {
+                        root_has_parent = true;
+                    }
+                }
+                for kid in kids {
+                    let kname = kid.name.0.as_str();
+                    group_classes.entry(kname.to_string()).or_default().push(*kid);
+                    kid_owner.entry(kname).or_insert(unit_idx);
+                    if let Some((parent_cls, child_short)) = kname.rsplit_once("::") {
+                        known_consts_by_class
+                            .entry(parent_cls.to_string())
+                            .or_default()
+                            .insert(child_short.to_string());
+                    }
+                    if let Some(short) = kname.strip_prefix(&format!("{name}::")).and_then(|r| r.split("::").next()) {
+                        known_consts_by_class.entry(name.to_string()).or_default().insert(short.to_string());
+                    }
+                    if !kid.is_module {
+                        let entry = kid_has_parent.entry(kname).or_insert(false);
+                        if kid.parent.is_some() {
+                            *entry = true;
+                        }
+                    }
+                    for (cname, _) in &kid.constants {
+                        record_writer(kname, cname.as_str(), unit_idx, &mut const_writers, &mut known_consts_by_class);
+                    }
+                    for m in &kid.methods {
+                        method_owners
+                            .entry((kname.to_string(), m.name.as_str().to_string(), m.receiver))
+                            .or_default()
+                            .insert(unit_idx);
+                    }
+                }
+                for (cname, _) in &lc.constants {
+                    const_owner.entry(cname.as_str()).or_insert(unit_idx);
+                    record_writer(name, cname.as_str(), unit_idx, &mut const_writers, &mut known_consts_by_class);
+                }
+                for m in &lc.methods {
+                    method_owners
+                        .entry((name.to_string(), m.name.as_str().to_string(), m.receiver))
+                        .or_default()
+                        .insert(unit_idx);
+                }
+            }
+            if root_is_class {
+                if root_has_parent {
+                    superclass_definer.entry(name.to_string()).or_insert(unit_idx);
+                } else {
+                    bare_reopen_units.entry(name.to_string()).or_default().insert(unit_idx);
+                }
+            }
+            for (kname, has_parent) in kid_has_parent {
+                if has_parent {
+                    superclass_definer.entry(kname.to_string()).or_insert(unit_idx);
+                } else {
+                    bare_reopen_units.entry(kname.to_string()).or_default().insert(unit_idx);
+                }
+            }
+        }
+        let _ = &const_owner;
+        let mut deps_by_unit: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); units.len()];
+        let mut ivar_reads_by_unit: Vec<BTreeSet<(String, Symbol)>> = vec![BTreeSet::new(); units.len()];
+        let mut ivar_writes_by_unit: Vec<BTreeSet<(String, Symbol)>> = vec![BTreeSet::new(); units.len()];
+        let mut cvar_reads_by_unit: Vec<BTreeSet<(String, Symbol)>> = vec![BTreeSet::new(); units.len()];
+        let mut cvar_writes_by_unit: Vec<BTreeSet<(String, Symbol)>> = vec![BTreeSet::new(); units.len()];
+        let mut dynamic_const_writes_by_unit: Vec<BTreeSet<(String, String)>> = vec![BTreeSet::new(); units.len()];
+        let mut read_const_paths_by_unit: Vec<BTreeSet<(String, Vec<String>)>> = vec![BTreeSet::new(); units.len()];
+        // Per-unit class index so cross-unit method calls walk the exact provider unit's definitions.
+        let mut unit_classes_by_unit: Vec<HashMap<String, Vec<&LibraryClass>>> =
+            Vec::with_capacity(units.len());
+        for (_, slots) in &units {
+            let mut umap: HashMap<String, Vec<&LibraryClass>> = HashMap::default();
+            for &at in slots {
+                let (lc, kids) = &roots[at];
+                umap.entry(lc.name.0.as_str().to_string()).or_default().push(*lc);
+                for kid in kids {
+                    umap.entry(kid.name.0.as_str().to_string()).or_default().push(*kid);
+                }
+            }
+            unit_classes_by_unit.push(umap);
+        }
+
+        // Preserve superclass-defining openings ahead of bare reopens (root and nested classes).
+        for (cls_name, &def_unit) in &superclass_definer {
+            if let Some(reopens) = bare_reopen_units.get(cls_name) {
+                for &reopen_u in reopens {
+                    if reopen_u != def_unit {
+                        deps_by_unit[reopen_u].insert(def_unit);
+                    }
+                }
+            }
+        }
+        // Preserve original order of units that redefine the same method on the same class/receiver side.
+        for owners in method_owners.values() {
+            let ordered_owners: Vec<usize> = owners.iter().copied().collect();
+            for pair in ordered_owners.windows(2) {
+                if pair[0] != pair[1] {
+                    deps_by_unit[pair[1]].insert(pair[0]);
+                }
+            }
+        }
+
+        for (unit_idx, (_, slots)) in units.iter().enumerate() {
+            let mut deps: BTreeSet<usize> = std::mem::take(&mut deps_by_unit[unit_idx]);
+            let unit_classes = &unit_classes_by_unit[unit_idx];
+            let mut ivar_reads = BTreeSet::new();
+            let mut ivar_writes = BTreeSet::new();
+            let mut cvar_reads = BTreeSet::new();
+            let mut cvar_writes = BTreeSet::new();
+            let mut dyn_const_writes = BTreeSet::new();
+            let mut unit_reads: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
+            for &at in slots {
+                let (lc, kids) = &roots[at];
+                let mut own_scoped_paths: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
+                let mut ctx = OpeningWalkCtx {
+                    root_owner: name,
+                    owner_name: lc.name.0.as_str().to_string(),
+                    unit_classes,
+                    unit_classes_by_unit: &unit_classes_by_unit,
+                    group_classes: &group_classes,
+                    unit_idx,
+                    method_owners: &method_owners,
+                    known_consts_by_class: &known_consts_by_class,
+                    visited_bodies: HashMap::default(),
+                    active_new_overrides: BTreeSet::new(),
+                    visited_defaults: HashMap::default(),
+                    paths: &mut own_scoped_paths,
+                    unit_deps: &mut deps,
+                    ivar_reads: &mut ivar_reads,
+                    ivar_writes: &mut ivar_writes,
+                    cvar_reads: &mut cvar_reads,
+                    cvar_writes: &mut cvar_writes,
+                    const_writes: &mut dyn_const_writes,
+                };
+                let empty_guard = BTreeSet::new();
+                for value in lc.constants.iter().map(|(_, v)| v)
+                    .chain(&lc.class_ivar_initializers)
+                    .chain(&lc.unknown_calls)
+                {
+                    walk_opening_load_time_paths(value, MethodReceiver::Class, &empty_guard, None, &mut ctx);
+                }
+                for cd in &lc.conditional_definitions {
+                    walk_conditional_definitions(cd, &empty_guard, &mut ctx);
+                }
+                // Account for load-time method-definition callbacks (`singleton_method_added` / `method_added`)
+                // and `include` hooks (`included`) that run when this opening executes.
+                walk_method_definition_callbacks(lc, &empty_guard, &mut ctx);
+                walk_include_hooks(lc, &empty_guard, &mut ctx);
+                for class in lc.parent.iter().chain(&lc.includes) {
+                    own_scoped_paths.insert((
+                        lc.name.0.as_str().to_string(),
+                        class.0.as_str().split("::").map(str::to_string).collect(),
+                    ));
+                }
+                let own_raw_paths: BTreeSet<Vec<String>> = own_scoped_paths
+                    .iter()
+                    .filter(|(scope, _)| scope == lc.name.0.as_str())
+                    .map(|(_, p)| p.clone())
+                    .collect();
+                for req in nested_names_in_paths(lc, &own_raw_paths, &all_kid_names) {
+                    if let Some(&target) = kid_owner.get(req.as_str()) && target != unit_idx {
+                        deps.insert(target);
+                    }
+                }
+                unit_reads.extend(own_scoped_paths);
+                for kid in kids {
+                    let mut kid_scoped_paths: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
+                    let mut kctx = OpeningWalkCtx {
+                        root_owner: name,
+                        owner_name: kid.name.0.as_str().to_string(),
+                        unit_classes,
+                        unit_classes_by_unit: &unit_classes_by_unit,
+                        group_classes: &group_classes,
+                        unit_idx,
+                        method_owners: &method_owners,
+                        known_consts_by_class: &known_consts_by_class,
+                        visited_bodies: HashMap::default(),
+                        active_new_overrides: BTreeSet::new(),
+                        visited_defaults: HashMap::default(),
+                        paths: &mut kid_scoped_paths,
+                        unit_deps: &mut deps,
+                        ivar_reads: &mut ivar_reads,
+                        ivar_writes: &mut ivar_writes,
+                        cvar_reads: &mut cvar_reads,
+                        cvar_writes: &mut cvar_writes,
+                        const_writes: &mut dyn_const_writes,
+                    };
+                    for value in kid.constants.iter().map(|(_, v)| v)
+                        .chain(&kid.class_ivar_initializers)
+                        .chain(&kid.unknown_calls)
+                    {
+                        walk_opening_load_time_paths(value, MethodReceiver::Class, &empty_guard, None, &mut kctx);
+                    }
+                    for cd in &kid.conditional_definitions {
+                        walk_conditional_definitions(cd, &empty_guard, &mut kctx);
+                    }
+                    walk_method_definition_callbacks(kid, &empty_guard, &mut kctx);
+                    walk_include_hooks(kid, &empty_guard, &mut kctx);
+                    for class in kid.parent.iter().chain(&kid.includes) {
+                        kid_scoped_paths.insert((
+                            kid.name.0.as_str().to_string(),
+                            class.0.as_str().split("::").map(str::to_string).collect(),
+                        ));
+                    }
+                    let kid_raw_paths: BTreeSet<Vec<String>> = kid_scoped_paths
+                        .iter()
+                        .filter(|(scope, _)| scope == kid.name.0.as_str())
+                        .map(|(_, p)| p.clone())
+                        .collect();
+                    for req in nested_names_in_paths(kid, &kid_raw_paths, &all_kid_names) {
+                        if let Some(&target) = kid_owner.get(req.as_str()) && target != unit_idx {
+                            deps.insert(target);
+                        }
+                    }
+                    unit_reads.extend(kid_scoped_paths);
+                }
+            }
+            deps_by_unit[unit_idx] = deps;
+            ivar_reads_by_unit[unit_idx] = ivar_reads;
+            ivar_writes_by_unit[unit_idx] = ivar_writes;
+            cvar_reads_by_unit[unit_idx] = cvar_reads;
+            cvar_writes_by_unit[unit_idx] = cvar_writes;
+            dynamic_const_writes_by_unit[unit_idx] = dyn_const_writes;
+            read_const_paths_by_unit[unit_idx] = unit_reads;
+        }
+        // Merge load-time dynamic constant writes (`Owner::MODE = ...`, `const_set(:MODE, ...)`)
+        // into both `const_writers` and `known_consts_by_class` BEFORE resolving reader edges so
+        // readers of load-time `const_set` constants wait for their provider.
+        for (unit_idx, writes) in dynamic_const_writes_by_unit.into_iter().enumerate() {
+            for (cls, cname) in writes {
+                let list = const_writers.entry((cls.clone(), cname.clone())).or_default();
+                if !list.contains(&unit_idx) {
+                    list.push(unit_idx);
+                }
+                known_consts_by_class.entry(cls).or_default().insert(cname);
+            }
+        }
+        let mut first_const_provider: HashMap<(String, String), usize> = HashMap::default();
+        for ((cls, cname), writers) in const_writers.iter_mut() {
+            writers.sort_unstable();
+            writers.dedup();
+            if let Some(&first_u) = writers.first() {
+                first_const_provider.insert((cls.clone(), cname.clone()), first_u);
+            }
+            for pair in writers.windows(2) {
+                if pair[0] != pair[1] {
+                    deps_by_unit[pair[1]].insert(pair[0]);
+                }
+            }
+        }
+        for (&kname, &owner_u) in &kid_owner {
+            if let Some((parent_cls, child_short)) = kname.rsplit_once("::") {
+                first_const_provider
+                    .entry((parent_cls.to_string(), child_short.to_string()))
+                    .or_insert(owner_u);
+            }
+        }
+        // Resolve every recorded constant read in its lexical scope (root or nested)
+        // against both declarative constants and load-time `const_set` providers.
+        let owner_segs: Vec<&str> = name.split("::").collect();
+        for (unit_idx, scoped_reads) in read_const_paths_by_unit.into_iter().enumerate() {
+            let add_chain = |base_cls: &str, segs: &[&str], deps: &mut BTreeSet<usize>| {
+                let mut cur = base_cls.to_string();
+                for &seg in segs {
+                    if let Some(&target) = first_const_provider.get(&(cur.clone(), seg.to_string()))
+                        && target != unit_idx
+                    {
+                        deps.insert(target);
+                    }
+                    cur.push_str("::");
+                    cur.push_str(seg);
+                }
+            };
+            for (scope, path) in scoped_reads {
+                let rooted = path.first().is_some_and(String::is_empty);
+                let segs: Vec<&str> = path.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+                let Some(&first_seg) = segs.first() else { continue };
+                if rooted {
+                    if segs.len() > owner_segs.len() && segs[..owner_segs.len()] == owner_segs[..] {
+                        add_chain(name, &segs[owner_segs.len()..], &mut deps_by_unit[unit_idx]);
+                    }
+                    continue;
+                }
+                let mut cur_scope = scope.as_str();
+                let mut matched_scope = false;
+                loop {
+                    let has_const = known_consts_by_class
+                        .get(cur_scope)
+                        .is_some_and(|cs| cs.contains(first_seg))
+                        || first_const_provider.contains_key(&(cur_scope.to_string(), first_seg.to_string()));
+                    if has_const {
+                        add_chain(cur_scope, &segs, &mut deps_by_unit[unit_idx]);
+                        matched_scope = true;
+                        break;
+                    }
+                    if cur_scope == name {
+                        break;
+                    }
+                    let Some((outer, _)) = cur_scope.rsplit_once("::") else {
+                        break;
+                    };
+                    cur_scope = outer;
+                }
+                if !matched_scope {
+                    if segs.len() > owner_segs.len() && segs[..owner_segs.len()] == owner_segs[..] {
+                        add_chain(name, &segs[owner_segs.len()..], &mut deps_by_unit[unit_idx]);
+                    } else {
+                        for prefix_len in (1..owner_segs.len()).rev() {
+                            let suffix = &owner_segs[prefix_len..];
+                            if segs.len() > suffix.len() && segs[..suffix.len()] == *suffix {
+                                add_chain(name, &segs[suffix.len()..], &mut deps_by_unit[unit_idx]);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Build transitive ancestor/mixin sets for class-variable (`@@`) shared-storage checks.
+        let cvar_ancestors = build_cvar_ancestors(name, &group_classes);
+        let cvar_conflict = |a: &(String, Symbol), b: &(String, Symbol)| -> bool {
+            if a.1 != b.1 {
+                return false;
+            }
+            if a.0 == b.0 {
+                return true;
+            }
+            let (Some(set_a), Some(set_b)) = (cvar_ancestors.get(&a.0), cvar_ancestors.get(&b.0)) else {
+                return false;
+            };
+            set_a.iter().any(|anc| set_b.contains(anc))
+        };
+        // Preserve original load-time order between units that share a class instance variable
+        // or shared class-variable (`@@`) storage when at least one writes it.
+        for i in 0..units.len() {
+            for j in (i + 1)..units.len() {
+                let ivar_hit = ivar_writes_by_unit[i]
+                    .iter()
+                    .any(|iv| ivar_reads_by_unit[j].contains(iv) || ivar_writes_by_unit[j].contains(iv))
+                    || ivar_reads_by_unit[i]
+                        .iter()
+                        .any(|iv| ivar_writes_by_unit[j].contains(iv));
+                let cvar_hit = cvar_writes_by_unit[i].iter().any(|cv| {
+                    cvar_reads_by_unit[j].iter().any(|o| cvar_conflict(cv, o))
+                        || cvar_writes_by_unit[j].iter().any(|o| cvar_conflict(cv, o))
+                }) || cvar_reads_by_unit[i]
+                    .iter()
+                    .any(|cv| cvar_writes_by_unit[j].iter().any(|o| cvar_conflict(cv, o)));
+                if ivar_hit || cvar_hit {
+                    deps_by_unit[j].insert(i);
+                }
+            }
+        }
+        let ordered = order_units_with_fallback(&initial, &deps_by_unit);
+        let reordered: Vec<(&LibraryClass, Vec<&LibraryClass>)> = ordered
+            .into_iter()
+            .flat_map(|u| units[u].1.iter().map(|&at| roots[at].clone()))
+            .collect();
+        for (&slot, item) in group.iter().zip(reordered) {
+            roots[slot] = item;
+        }
+    }
+}
+
+/// Topologically order `canonical_order` according to `deps_by_unit`, picking
+/// the highest-priority ready unit after every placement so the canonical opening
+/// is reconsidered as soon as its prerequisites are satisfied. If the sort stalls
+/// on a cycle, fall back to the original unit order `0..units.len()`.
+fn order_units_with_fallback(canonical_order: &[usize], deps_by_unit: &[BTreeSet<usize>]) -> Vec<usize> {
+    let mut pending: Vec<usize> = canonical_order.to_vec();
+    let mut ordered: Vec<usize> = Vec::with_capacity(pending.len());
+    let mut placed: BTreeSet<usize> = BTreeSet::new();
+    while !pending.is_empty() {
+        let next_pos = pending
+            .iter()
+            .position(|&u| !deps_by_unit[u].iter().any(|d| *d != u && !placed.contains(d)));
+        let Some(pos) = next_pos else {
+            return (0..deps_by_unit.len()).collect();
+        };
+        let u = pending.remove(pos);
+        placed.insert(u);
+        ordered.push(u);
+    }
+    ordered
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ConstIdentity {
+    Rooted(String),
+    Relative(String),
+}
+
+struct OpeningWalkCtx<'a> {
+    root_owner: &'a str,
+    owner_name: String,
+    unit_classes: &'a HashMap<String, Vec<&'a LibraryClass>>,
+    unit_classes_by_unit: &'a [HashMap<String, Vec<&'a LibraryClass>>],
+    group_classes: &'a HashMap<String, Vec<&'a LibraryClass>>,
+    unit_idx: usize,
+    method_owners: &'a HashMap<(String, String, MethodReceiver), BTreeSet<usize>>,
+    known_consts_by_class: &'a HashMap<String, BTreeSet<String>>,
+    visited_bodies: HashMap<String, Vec<BTreeSet<ConstIdentity>>>,
+    active_new_overrides: BTreeSet<String>,
+    visited_defaults: HashMap<usize, Vec<BTreeSet<ConstIdentity>>>,
+    paths: &'a mut BTreeSet<(String, Vec<String>)>,
+    unit_deps: &'a mut BTreeSet<usize>,
+    ivar_reads: &'a mut BTreeSet<(String, Symbol)>,
+    ivar_writes: &'a mut BTreeSet<(String, Symbol)>,
+    cvar_reads: &'a mut BTreeSet<(String, Symbol)>,
+    cvar_writes: &'a mut BTreeSet<(String, Symbol)>,
+    const_writes: &'a mut BTreeSet<(String, String)>,
+}
+
+/// Resolve each class/module in the group to its reflexive transitive set of
+/// superclasses and included modules (resolved lexically within the group when
+/// present), so `@@cvar` reads/writes across classes sharing storage stay ordered.
+fn build_cvar_ancestors(
+    root_owner: &str,
+    group_classes: &HashMap<String, Vec<&LibraryClass>>,
+) -> HashMap<String, BTreeSet<String>> {
+    let resolve_rel = |owner: &str, raw: &str| -> String {
+        let rooted = raw.starts_with("::");
+        let clean = raw.trim_start_matches("::");
+        if !rooted {
+            let mut scope = owner;
+            loop {
+                let cand = format!("{scope}::{clean}");
+                if group_classes.contains_key(&cand) {
+                    return cand;
+                }
+                if scope == root_owner {
+                    break;
+                }
+                let Some((outer, _)) = scope.rsplit_once("::") else {
+                    break;
+                };
+                scope = outer;
+            }
+        }
+        clean.to_string()
+    };
+    let mut direct: HashMap<String, BTreeSet<String>> = HashMap::default();
+    for (cls, openings) in group_classes {
+        let entry = direct.entry(cls.clone()).or_default();
+        for o in openings {
+            for rel in o.parent.iter().chain(&o.includes) {
+                entry.insert(resolve_rel(cls, rel.0.as_str()));
+            }
+        }
+    }
+    let mut out: HashMap<String, BTreeSet<String>> = HashMap::default();
+    for cls in group_classes.keys() {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![cls.clone()];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(parents) = direct.get(&cur) {
+                for p in parents {
+                    if !seen.contains(p) {
+                        stack.push(p.clone());
+                    }
+                }
+            }
+        }
+        out.insert(cls.clone(), seen);
+    }
+    out
+}
+
+/// Walk load-time predicates and executable branch statements of a
+/// `ConditionalDefinitions` (`if`/`unless` wrapping method or class definitions)
+/// without walking ordinary method bodies defined inside its arms.
+fn walk_conditional_definitions(
+    cd: &crate::dialect::ConditionalDefinitions,
+    guarded: &BTreeSet<ConstIdentity>,
+    ctx: &mut OpeningWalkCtx<'_>,
+) {
+    let mut cur_guarded = guarded.clone();
+    for (idx, arm) in cd.arms.iter().enumerate() {
+        let body_guarded = if let Some(cond) = &arm.condition {
+            if let Some((guarded_then, target, evaluated)) = extract_presence_guard(cond, ctx) {
+                for ev in evaluated {
+                    walk_opening_load_time_paths(ev, MethodReceiver::Class, &cur_guarded, None, ctx);
+                }
+                let effective_then = if cd.negated && idx == 0 {
+                    !guarded_then
+                } else {
+                    guarded_then
+                };
+                let mut then_guard = cur_guarded.clone();
+                if let Some(ident) = target {
+                    if effective_then {
+                        then_guard.insert(ident);
+                    } else {
+                        cur_guarded.insert(ident);
+                    }
+                }
+                then_guard
+            } else {
+                walk_opening_load_time_paths(cond, MethodReceiver::Class, &cur_guarded, None, ctx);
+                cur_guarded.clone()
+            }
+        } else {
+            cur_guarded.clone()
+        };
+        for stmt in &arm.statements {
+            walk_opening_load_time_paths(stmt, MethodReceiver::Class, &body_guarded, None, ctx);
+        }
+        for nested in &arm.nested {
+            walk_conditional_definitions(nested, &body_guarded, ctx);
+        }
+    }
+}
+
+impl<'a> OpeningWalkCtx<'a> {
+    fn resolve_const_identity(&self, path: &[String]) -> Option<ConstIdentity> {
+        let rooted = path.first().is_some_and(String::is_empty);
+        let trimmed: Vec<&str> = path.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+        let &first = trimmed.first()?;
+        let joined = trimmed.join("::");
+        if rooted {
+            return Some(ConstIdentity::Rooted(joined));
+        }
+        // Check enclosing lexical scopes from `owner_name` up to `root_owner`.
+        let mut scope = self.owner_name.as_str();
+        loop {
+            if self
+                .known_consts_by_class
+                .get(scope)
+                .is_some_and(|cs| cs.contains(first))
+            {
+                return Some(ConstIdentity::Rooted(format!("{scope}::{joined}")));
+            }
+            if scope == self.root_owner {
+                break;
+            }
+            let Some((outer, _)) = scope.rsplit_once("::") else {
+                break;
+            };
+            scope = outer;
+        }
+        if joined == self.root_owner || joined.starts_with(&format!("{}::", self.root_owner)) {
+            return Some(ConstIdentity::Rooted(joined));
+        }
+        Some(ConstIdentity::Relative(joined))
+    }
+
+    fn resolve_target_class(&self, recv: Option<&Expr>) -> Option<String> {
+        match recv {
+            None => Some(self.owner_name.clone()),
+            Some(r) => match &*r.node {
+                ExprNode::SelfRef => Some(self.owner_name.clone()),
+                ExprNode::Const { path } => {
+                    let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
+                    let trimmed: Vec<&str> = path
+                        .iter()
+                        .map(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let joined = trimmed.join("::");
+                    if !rooted {
+                        let mut scope = self.owner_name.as_str();
+                        loop {
+                            let nested = format!("{scope}::{joined}");
+                            if self.unit_classes.contains_key(&nested)
+                                || self.group_classes.contains_key(&nested)
+                                || self.known_consts_by_class.contains_key(&nested)
+                            {
+                                return Some(nested);
+                            }
+                            if scope == self.root_owner {
+                                break;
+                            }
+                            let Some((outer, _)) = scope.rsplit_once("::") else {
+                                break;
+                            };
+                            scope = outer;
+                        }
+                    }
+                    if self.unit_classes.contains_key(&joined)
+                        || self.group_classes.contains_key(&joined)
+                        || joined == self.owner_name
+                        || joined == self.root_owner
+                    {
+                        Some(joined)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+        }
+    }
+
+    fn is_const_defined_overridden(&self, recv: Option<&Expr>) -> bool {
+        match recv {
+            None => self.method_owners.contains_key(&(
+                self.owner_name.clone(),
+                "const_defined?".to_string(),
+                MethodReceiver::Class,
+            )),
+            Some(r) => match &*r.node {
+                ExprNode::SelfRef => self.method_owners.contains_key(&(
+                    self.owner_name.clone(),
+                    "const_defined?".to_string(),
+                    MethodReceiver::Class,
+                )),
+                ExprNode::Const { .. } => self.resolve_target_class(Some(r)).is_some_and(|cls| {
+                    self.method_owners.contains_key(&(
+                        cls,
+                        "const_defined?".to_string(),
+                        MethodReceiver::Class,
+                    ))
+                }),
+                // Dynamic receiver cannot be assumed to use built-in Module#const_defined?.
+                _ => true,
+            },
+        }
+    }
+}
+
+fn guard_already_covered(done: &[BTreeSet<ConstIdentity>], cur: &BTreeSet<ConstIdentity>) -> bool {
+    done.iter().any(|prev| prev.is_subset(cur))
+}
+
+fn record_guard_covered(done: &mut Vec<BTreeSet<ConstIdentity>>, cur: BTreeSet<ConstIdentity>) {
+    done.retain(|prev| !cur.is_subset(prev));
+    done.push(cur);
+}
+
+/// Walk `singleton_method_added` / `method_added` callbacks that Ruby runs at load
+/// time when `lc` defines class or instance methods.
+fn walk_method_definition_callbacks(
+    lc: &LibraryClass,
+    guarded: &BTreeSet<ConstIdentity>,
+    ctx: &mut OpeningWalkCtx<'_>,
+) {
+    let has_class_method = lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class);
+    let has_instance_method = lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance);
+    let dummy_name = [Expr::new(
+        Span::synthetic(),
+        ExprNode::Lit { value: Literal::Sym { value: Symbol::from("__method") } },
+    )];
+    for (triggered, cb_name) in [
+        (has_class_method, "singleton_method_added"),
+        (has_instance_method, "method_added"),
+    ] {
+        if !triggered {
+            continue;
+        }
+        let target_cls = lc.name.0.as_str();
+        if let Some(owners) = ctx.method_owners.get(&(
+            target_cls.to_string(),
+            cb_name.to_string(),
+            MethodReceiver::Class,
+        )) {
+            for &owner_u in owners {
+                if owner_u < ctx.unit_idx {
+                    ctx.unit_deps.insert(owner_u);
+                }
+            }
+        }
+        invoke_class_or_instance_method(
+            target_cls,
+            cb_name,
+            MethodReceiver::Class,
+            &dummy_name,
+            guarded,
+            ctx,
+        );
+    }
+}
+
+/// Walk `included` hooks on modules included by `lc` at load time, without
+/// scanning ordinary methods that do not execute during class load.
+fn walk_include_hooks(
+    lc: &LibraryClass,
+    guarded: &BTreeSet<ConstIdentity>,
+    ctx: &mut OpeningWalkCtx<'_>,
+) {
+    let dummy_base = [Expr::new(Span::synthetic(), ExprNode::SelfRef)];
+    for inc in &lc.includes {
+        let raw = inc.0.as_str();
+        let rooted = raw.starts_with("::");
+        let clean = raw.trim_start_matches("::");
+        let mut resolved: Option<String> = None;
+        if !rooted {
+            let mut scope = lc.name.0.as_str();
+            loop {
+                let candidate = format!("{scope}::{clean}");
+                if ctx.group_classes.contains_key(&candidate) {
+                    resolved = Some(candidate);
+                    break;
+                }
+                if scope == ctx.root_owner {
+                    break;
+                }
+                let Some((outer, _)) = scope.rsplit_once("::") else {
+                    break;
+                };
+                scope = outer;
+            }
+        }
+        if resolved.is_none() && ctx.group_classes.contains_key(clean) {
+            resolved = Some(clean.to_string());
+        }
+        let Some(mod_name) = resolved else { continue };
+        if let Some(owners) = ctx.method_owners.get(&(
+            mod_name.clone(),
+            "included".to_string(),
+            MethodReceiver::Class,
+        )) {
+            for &owner_u in owners {
+                if owner_u < ctx.unit_idx {
+                    ctx.unit_deps.insert(owner_u);
+                }
+            }
+        }
+        let defs: Vec<&crate::dialect::MethodDef> = ctx
+            .group_classes
+            .get(&mod_name)
+            .into_iter()
+            .flat_map(|openings| openings.iter())
+            .flat_map(|o| o.methods.iter())
+            .filter(|m| m.name.as_str() == "included" && m.receiver == MethodReceiver::Class)
+            .collect();
+        if !defs.is_empty() {
+            invoke_resolved_methods(
+                &mod_name,
+                &mod_name,
+                "included",
+                MethodReceiver::Class,
+                &defs,
+                &dummy_base,
+                guarded,
+                ctx,
+            );
+        }
+    }
+}
+
+/// Extract the specific constant identity tested by a `defined?(Const)` or
+/// built-in `[Recv.]const_defined?(:Const)` guard, plus polarity (`true` means
+/// the constant is proved present in the `then` branch). Also returns any
+/// runtime-evaluated subexpressions inside `cond` (e.g. `Recv` and arguments
+/// of `const_defined?`) that must still be walked unconditionally.
+fn extract_presence_guard<'a>(
+    cond: &'a Expr,
+    ctx: &OpeningWalkCtx<'_>,
+) -> Option<(bool, Option<ConstIdentity>, Vec<&'a Expr>)> {
+    match &*cond.node {
+        ExprNode::Defined { operand } => {
+            let target = match &*operand.node {
+                ExprNode::Const { path } => {
+                    let parts: Vec<String> = path.iter().map(|p| p.as_str().to_string()).collect();
+                    ctx.resolve_const_identity(&parts)
+                }
+                _ => None,
+            };
+            Some((true, target, Vec::new()))
+        }
+        ExprNode::Send { recv, method, args, .. } if method.as_str() == "const_defined?" => {
+            if ctx.is_const_defined_overridden(recv.as_ref()) {
+                return None;
+            }
+            let mut evaluated: Vec<&'a Expr> = Vec::new();
+            if let Some(r) = recv {
+                evaluated.push(r);
+            }
+            for a in args {
+                evaluated.push(a);
+            }
+            let const_name = args.first().and_then(|a| match &*a.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+                ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+                _ => None,
+            });
+            let inherit_false = matches!(
+                args.get(1).map(|a| &*a.node),
+                Some(ExprNode::Lit { value: Literal::Bool { value: false } })
+            );
+            let target = const_name.and_then(|cname| {
+                let parts: Vec<String> = cname.split("::").map(str::to_string).collect();
+                if cname.starts_with("::") {
+                    return ctx.resolve_const_identity(&parts);
+                }
+                let target_cls = ctx.resolve_target_class(recv.as_ref())?;
+                let trimmed_parts: Vec<&str> =
+                    parts.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+                if trimmed_parts.is_empty() {
+                    return None;
+                }
+                // Without `inherit = false`, `const_defined?` succeeds via any
+                // superclass or included module and therefore cannot prove that
+                // the receiver's own constant (or a lexically enclosing one) is
+                // already defined.
+                if !inherit_false {
+                    let has_ancestors = ctx
+                        .group_classes
+                        .get(&target_cls)
+                        .is_some_and(|openings| {
+                            openings
+                                .iter()
+                                .any(|o| o.parent.is_some() || !o.includes.is_empty())
+                        });
+                    if has_ancestors {
+                        return None;
+                    }
+                }
+                // `Module#const_defined?` checks `target_cls` itself (never its
+                // lexically enclosing namespaces), so bind the proved identity
+                // directly to `target_cls::...`.
+                Some(ConstIdentity::Rooted(format!(
+                    "{target_cls}::{}",
+                    trimmed_parts.join("::")
+                )))
+            });
+            Some((true, target, evaluated))
+        }
+        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+            if method.as_str() == "!" && args.is_empty() =>
+        {
+            let (polarity, target, evaluated) = extract_presence_guard(inner, ctx)?;
+            Some((!polarity, target, evaluated))
+        }
+        _ => None,
+    }
+}
+
+fn is_provably_builtin_hash(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Hash { .. } => true,
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "merge" && args.len() == 1 =>
+        {
+            is_provably_builtin_hash(recv)
+        }
+        _ => matches!(expr.ty, Some(Ty::Hash { .. })),
+    }
+}
+
+fn is_provably_nonempty_hash(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Hash { entries, .. } => !entries.is_empty(),
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "merge" && args.len() == 1 =>
+        {
+            is_provably_builtin_hash(recv)
+                && (is_provably_nonempty_hash(recv) || is_provably_nonempty_hash(&args[0]))
+        }
+        _ => false,
+    }
+}
+
+fn body_reaches_initialize_explicitly(expr: &Expr) -> bool {
+    let mut found = matches!(&*expr.node, ExprNode::Super { .. })
+        || matches!(
+            &*expr.node,
+            ExprNode::Send { method, .. } if method.as_str() == "initialize"
+        );
+    if !found {
+        expr.node.for_each_child(&mut |c| found |= body_reaches_initialize_explicitly(c));
+    }
+    found
+}
+
+fn body_calls_allocate(expr: &Expr) -> bool {
+    let mut found = matches!(
+        &*expr.node,
+        ExprNode::Send { method, .. } if method.as_str() == "allocate"
+    );
+    if !found {
+        expr.node.for_each_child(&mut |c| found |= body_calls_allocate(c));
+    }
+    found
+}
+
+/// Walk parameter defaults of `method` (or an immediately invoked lambda) that
+/// can actually execute for a call with `args`, memoized per default expression
+/// identity and guard context upon entry so repeated/cyclic traversals stay linear.
+fn walk_unsupplied_param_defaults(
+    params: &[crate::dialect::Param],
+    args: &[Expr],
+    side: MethodReceiver,
+    guarded: &BTreeSet<ConstIdentity>,
+    in_new_override: Option<(&str, &[Expr])>,
+    ctx: &mut OpeningWalkCtx<'_>,
+) {
+    let has_splat = args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs));
+    let callee_takes_keywords = params.iter().any(|p| p.keyword);
+    let mut passed_kw: BTreeSet<&str> = BTreeSet::new();
+    let mut positional_count = 0usize;
+    for arg in args {
+        if arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 {
+            if !callee_takes_keywords {
+                if is_provably_nonempty_hash(arg) {
+                    positional_count += 1;
+                }
+            } else if let ExprNode::Hash { entries, .. } = &*arg.node {
+                for (k, _) in entries {
+                    if let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node {
+                        passed_kw.insert(value.as_str());
+                    }
+                }
+            }
+            continue;
+        }
+        match &*arg.node {
+            ExprNode::Hash { entries, kwargs: true } => {
+                if !callee_takes_keywords {
+                    if !entries.is_empty() {
+                        positional_count += 1;
+                    }
+                } else {
+                    for (k, _) in entries {
+                        if let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node {
+                            passed_kw.insert(value.as_str());
+                        }
+                    }
+                }
+            }
+            ExprNode::KeywordSplat { value } => {
+                if !callee_takes_keywords {
+                    if is_provably_nonempty_hash(value) {
+                        positional_count += 1;
+                    }
+                } else if let ExprNode::Hash { entries, .. } = &*value.node {
+                    for (k, _) in entries {
+                        if let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node {
+                            passed_kw.insert(value.as_str());
+                        }
+                    }
+                }
+            }
+            ExprNode::ForwardKeywords => {}
+            ExprNode::ForwardKeywordsWithPairs { entries } => {
+                if !callee_takes_keywords && !entries.is_empty() {
+                    positional_count += 1;
+                }
+            }
+            _ => positional_count += 1,
+        }
+    }
+    // Ruby reserves positional arguments for both leading and trailing required
+    // positional parameters before binding optional positional parameters.
+    let positional: Vec<(usize, &crate::dialect::Param)> = params
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.keyword)
+        .collect();
+    let first_non_req = positional
+        .iter()
+        .position(|(_, p)| p.rest || p.default.is_some())
+        .unwrap_or(positional.len());
+    let pre_req = first_non_req;
+    let post_req = positional[first_non_req..]
+        .iter()
+        .filter(|(_, p)| !p.rest && p.default.is_none())
+        .count();
+    let supplied_optionals = positional_count.saturating_sub(pre_req + post_req);
+    let mut opt_idx = 0usize;
+    for param in params {
+        let walk_slot = if param.keyword {
+            !param.rest && !passed_kw.contains(param.name.as_str())
+        } else if !param.rest && param.default.is_some() {
+            let supplied = !has_splat && opt_idx < supplied_optionals;
+            opt_idx += 1;
+            !supplied
+        } else {
+            false
+        };
+        if walk_slot && let Some(default) = &param.default {
+            let key = default as *const Expr as usize;
+            if ctx
+                .visited_defaults
+                .get(&key)
+                .is_some_and(|done| guard_already_covered(done, guarded))
+            {
+                continue;
+            }
+            record_guard_covered(
+                ctx.visited_defaults.entry(key).or_default(),
+                guarded.clone(),
+            );
+            walk_opening_load_time_paths(default, side, guarded, in_new_override, ctx);
+        }
+    }
+}
+
+fn lambda_params_as_method_params<'a>(
+    params: &[Symbol],
+    rest_param: &Option<Symbol>,
+    extra_params: &'a [crate::dialect::Param],
+) -> Vec<crate::dialect::Param> {
+    let mut combined: Vec<crate::dialect::Param> = params
+        .iter()
+        .cloned()
+        .map(crate::dialect::Param::positional)
+        .collect();
+    let mut inserted_rest = false;
+    for p in extra_params {
+        if p.keyword && !inserted_rest && let Some(r) = rest_param {
+            let mut rp = crate::dialect::Param::positional(r.clone());
+            rp.rest = true;
+            combined.push(rp);
+            inserted_rest = true;
+        }
+        combined.push(p.clone());
+    }
+    if !inserted_rest && let Some(r) = rest_param {
+        let mut rp = crate::dialect::Param::positional(r.clone());
+        rp.rest = true;
+        combined.push(rp);
+    }
+    combined
+}
+
+/// Guaranteed positional argument count yielded into an executing block, when known.
+fn guaranteed_block_yield_count(
+    recv: Option<&Expr>,
+    method: &str,
+    ctx: &OpeningWalkCtx<'_>,
+) -> usize {
+    if matches!(method, "tap" | "then" | "yield_self") {
+        let literal_recv = recv.is_some_and(|r| {
+            matches!(
+                &*r.node,
+                ExprNode::Lit { .. }
+                    | ExprNode::Array { .. }
+                    | ExprNode::Hash { .. }
+                    | ExprNode::StringInterp { .. }
+            )
+        });
+        let app_defines_method = ctx
+            .method_owners
+            .keys()
+            .any(|(_, m, _)| m.as_str() == method);
+        if literal_recv || !app_defines_method {
+            return 1;
+        }
+        return 0;
+    }
+    let Some(r) = recv else {
+        return 0;
+    };
+    match &*r.node {
+        ExprNode::Array { elements, .. }
+            if !elements.is_empty()
+                && elements.iter().all(|el| {
+                    !matches!(&*el.node, ExprNode::Splat { .. } | ExprNode::Array { .. })
+                })
+                && matches!(
+                    method,
+                    "each"
+                        | "map"
+                        | "collect"
+                        | "select"
+                        | "filter"
+                        | "reject"
+                        | "find"
+                        | "detect"
+                        | "any?"
+                        | "all?"
+                        | "none?"
+                        | "one?"
+                        | "count"
+                        | "filter_map"
+                        | "flat_map"
+                        | "collect_concat"
+                        | "sort_by"
+                        | "group_by"
+                ) =>
+        {
+            1
+        }
+        ExprNode::Hash { entries, .. }
+            if !entries.is_empty()
+                && matches!(method, "each" | "each_pair" | "map" | "select" | "reject") =>
+        {
+            2
+        }
+        ExprNode::Lit { value: Literal::Int { value } }
+            if *value > 0 && matches!(method, "times" | "upto" | "downto") =>
+        {
+            1
+        }
+        _ => 0,
+    }
+}
+
+fn resolve_parent_class(
+    cls: &str,
+    unit_classes: &HashMap<String, Vec<&LibraryClass>>,
+    group_classes: &HashMap<String, Vec<&LibraryClass>>,
+) -> Option<String> {
+    let parent_raw = unit_classes
+        .get(cls)
+        .into_iter()
+        .flatten()
+        .chain(group_classes.get(cls).into_iter().flatten())
+        .find_map(|o| o.parent.as_ref().map(|p| p.0.as_str()))?;
+    let rooted = parent_raw.starts_with("::");
+    let clean = parent_raw.trim_start_matches("::");
+    if !rooted {
+        let mut scope = cls;
+        loop {
+            let cand = format!("{scope}::{clean}");
+            if group_classes.contains_key(&cand) {
+                return Some(cand);
+            }
+            let Some((outer, _)) = scope.rsplit_once("::") else {
+                break;
+            };
+            scope = outer;
+        }
+    }
+    group_classes.contains_key(clean).then(|| clean.to_string())
+}
+
+fn invoke_resolved_methods(
+    defining_cls: &str,
+    receiver_cls: &str,
+    called: &str,
+    on: MethodReceiver,
+    matching: &[&crate::dialect::MethodDef],
+    args: &[Expr],
+    guarded: &BTreeSet<ConstIdentity>,
+    ctx: &mut OpeningWalkCtx<'_>,
+) {
+    let prev_owner = std::mem::replace(&mut ctx.owner_name, defining_cls.to_string());
+    let mkey = format!(
+        "{defining_cls}{}{called}",
+        if on == MethodReceiver::Class { "." } else { "#" }
+    );
+    let is_new_override = called == "new" && on == MethodReceiver::Class;
+    let new_ctx = is_new_override.then_some((receiver_cls, args));
+    for def in matching {
+        walk_unsupplied_param_defaults(&def.params, args, on, guarded, new_ctx, ctx);
+    }
+    if is_new_override {
+        if ctx.active_new_overrides.insert(mkey.clone()) {
+            for def in matching {
+                walk_opening_load_time_paths(&def.body, on, guarded, new_ctx, ctx);
+                if body_calls_allocate(&def.body) && !body_reaches_initialize_explicitly(&def.body) {
+                    invoke_class_or_instance_method(
+                        receiver_cls,
+                        "initialize",
+                        MethodReceiver::Instance,
+                        &[],
+                        guarded,
+                        ctx,
+                    );
+                }
+            }
+            ctx.active_new_overrides.remove(&mkey);
+        }
+    } else if !ctx
+        .visited_bodies
+        .get(&mkey)
+        .is_some_and(|done| guard_already_covered(done, guarded))
+    {
+        // Mark covered on entry so cyclic call graphs are traversed once per
+        // `(definition, guard_context)` rather than exponentially.
+        record_guard_covered(
+            ctx.visited_bodies.entry(mkey).or_default(),
+            guarded.clone(),
+        );
+        for def in matching {
+            walk_opening_load_time_paths(&def.body, on, guarded, None, ctx);
+        }
+    }
+    ctx.owner_name = prev_owner;
+}
+
+fn invoke_class_or_instance_method(
+    target_cls: &str,
+    called: &str,
+    on: MethodReceiver,
+    args: &[Expr],
+    guarded: &BTreeSet<ConstIdentity>,
+    ctx: &mut OpeningWalkCtx<'_>,
+) {
+    let mut cur_cls = target_cls.to_string();
+    let mut seen_cls: BTreeSet<String> = BTreeSet::new();
+    while seen_cls.insert(cur_cls.clone()) {
+        let local_defs: Vec<&LibraryClass> = ctx
+            .unit_classes
+            .get(&cur_cls)
+            .cloned()
+            .unwrap_or_default();
+        let matching: Vec<&crate::dialect::MethodDef> = local_defs
+            .iter()
+            .flat_map(|o| o.methods.iter())
+            .filter(|m| m.name.as_str() == called && m.receiver == on)
+            .collect();
+        if !matching.is_empty() {
+            invoke_resolved_methods(
+                &cur_cls,
+                target_cls,
+                called,
+                on,
+                &matching,
+                args,
+                guarded,
+                ctx,
+            );
+            return;
+        }
+        if let Some(units_with) = ctx
+            .method_owners
+            .get(&(cur_cls.clone(), called.to_string(), on))
+            && !units_with.contains(&ctx.unit_idx)
+        {
+            // Prefer the latest provider unit preceding this unit in original
+            // order (the definition active at load time), falling back to a
+            // unique provider unit when none precedes it.
+            let target_unit = units_with
+                .iter()
+                .copied()
+                .filter(|&u| u < ctx.unit_idx)
+                .next_back()
+                .or_else(|| (units_with.len() == 1).then(|| *units_with.iter().next().unwrap()));
+            if let Some(target_unit) = target_unit {
+                ctx.unit_deps.insert(target_unit);
+                let provider_matching: Vec<&crate::dialect::MethodDef> = ctx
+                    .unit_classes_by_unit
+                    .get(target_unit)
+                    .and_then(|m| m.get(&cur_cls))
+                    .into_iter()
+                    .flat_map(|openings| openings.iter())
+                    .flat_map(|o| o.methods.iter())
+                    .filter(|m| m.name.as_str() == called && m.receiver == on)
+                    .collect();
+                if !provider_matching.is_empty() {
+                    invoke_resolved_methods(
+                        &cur_cls,
+                        target_cls,
+                        called,
+                        on,
+                        &provider_matching,
+                        args,
+                        guarded,
+                        ctx,
+                    );
+                }
+            }
+            return;
+        }
+        let Some(parent_cls) =
+            resolve_parent_class(&cur_cls, ctx.unit_classes, ctx.group_classes)
+        else {
+            return;
+        };
+        cur_cls = parent_cls;
+    }
+}
+
+/// Load-time path walker for cross-file opening dependencies: suppresses only
+/// the specific constant identity proved present by a built-in `defined?` /
+/// `const_defined?` guard, walks only defaults of parameters not supplied by
+/// the call site (memoized per default expression identity and guard context),
+/// follows calls into nested classes and overridden `new` -> `initialize`
+/// forwarding sites, and tracks class ivars.
+fn walk_opening_load_time_paths(
+    expr: &Expr,
+    side: MethodReceiver,
+    guarded: &BTreeSet<ConstIdentity>,
+    in_new_override: Option<(&str, &[Expr])>,
+    ctx: &mut OpeningWalkCtx<'_>,
+) {
+    if let Some((lambda, is_proc)) = invoked_lambda(expr) {
+        let call_args: &[Expr] = match &*expr.node {
+            ExprNode::Send { args, .. } => args.as_slice(),
+            _ => &[],
+        };
+        if let ExprNode::Lambda {
+            params,
+            rest_param,
+            extra_params,
+            body,
+            ..
+        } = &*lambda.node
+        {
+            // Keep per-default identity tied to the AST node in `extra_params`
+            // (not cloned copies or synthetic spans) so distinct synthetic
+            // lambdas never alias in `visited_defaults`.
+            let combined = lambda_params_as_method_params(params, rest_param, extra_params);
+            let mut default_ptrs: Vec<Option<usize>> = vec![None; combined.len()];
+            let mut extra_cursor = 0usize;
+            for (ci, cp) in combined.iter().enumerate() {
+                if cp.default.is_some() {
+                    while extra_cursor < extra_params.len() {
+                        let ep = &extra_params[extra_cursor];
+                        extra_cursor += 1;
+                        if let Some(orig_d) = &ep.default
+                            && ep.name == cp.name
+                            && ep.keyword == cp.keyword
+                        {
+                            default_ptrs[ci] = Some(orig_d as *const Expr as usize);
+                            break;
+                        }
+                    }
+                }
+            }
+            walk_unsupplied_lambda_defaults(
+                &combined,
+                &default_ptrs,
+                call_args,
+                is_proc,
+                side,
+                guarded,
+                in_new_override,
+                ctx,
+            );
+            walk_opening_load_time_paths(body, side, guarded, in_new_override, ctx);
+        } else {
+            walk_opening_load_time_paths(lambda, side, guarded, in_new_override, ctx);
+        }
+        // Also walk the call's arguments (which run before entering the lambda).
+        for a in call_args {
+            walk_opening_load_time_paths(a, side, guarded, in_new_override, ctx);
+        }
+        return;
+    }
+    if let ExprNode::Lambda { .. } | ExprNode::Defined { .. } = &*expr.node {
+        return;
+    }
+    if let ExprNode::If { cond, then_branch, else_branch } = &*expr.node {
+        if let Some((guarded_then, target, evaluated)) = extract_presence_guard(cond, ctx) {
+            for ev in evaluated {
+                walk_opening_load_time_paths(ev, side, guarded, in_new_override, ctx);
+            }
+            let mut next_guarded = guarded.clone();
+            if let Some(ident) = target {
+                next_guarded.insert(ident);
+            }
+            if guarded_then {
+                walk_opening_load_time_paths(
+                    then_branch,
+                    side,
+                    &next_guarded,
+                    in_new_override,
+                    ctx,
+                );
+                walk_opening_load_time_paths(
+                    else_branch,
+                    side,
+                    guarded,
+                    in_new_override,
+                    ctx,
+                );
+            } else {
+                walk_opening_load_time_paths(
+                    then_branch,
+                    side,
+                    guarded,
+                    in_new_override,
+                    ctx,
+                );
+                walk_opening_load_time_paths(
+                    else_branch,
+                    side,
+                    &next_guarded,
+                    in_new_override,
+                    ctx,
+                );
+            }
+            return;
+        }
+    }
+    // Track class-variable (`@@name`) reads and writes separately from `@ivar`
+    // across both class-side and instance-side load-time execution (e.g. `new` -> `initialize`),
+    // since Ruby shares `@@` storage across class and instance methods and inheritance hierarchies.
+    match &*expr.node {
+        ExprNode::Var { name, .. } if name.as_str().starts_with("@@") => {
+            ctx.cvar_reads.insert((ctx.owner_name.clone(), name.clone()));
+        }
+        ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+            if name.as_str().starts_with("@@") =>
+        {
+            ctx.cvar_writes.insert((ctx.owner_name.clone(), name.clone()));
+        }
+        ExprNode::OpAssign { target: LValue::Var { name, .. }, .. }
+            if name.as_str().starts_with("@@") =>
+        {
+            ctx.cvar_reads.insert((ctx.owner_name.clone(), name.clone()));
+            ctx.cvar_writes.insert((ctx.owner_name.clone(), name.clone()));
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for t in targets {
+                if let LValue::Var { name, .. } = t
+                    && name.as_str().starts_with("@@")
+                {
+                    ctx.cvar_writes.insert((ctx.owner_name.clone(), name.clone()));
+                }
+            }
+        }
+        _ => {}
+    }
+    if side == MethodReceiver::Class {
+        let record_lvalue_const = |path: &[Symbol], ctx: &mut OpeningWalkCtx<'_>| {
+            let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
+            let trimmed: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+            let Some(&leaf) = trimmed.last() else { return };
+            let target_cls = if trimmed.len() == 1 {
+                ctx.owner_name.clone()
+            } else {
+                let prefix_joined = trimmed[..trimmed.len() - 1].join("::");
+                if !rooted {
+                    let mut scope = ctx.owner_name.as_str();
+                    let mut found = None;
+                    loop {
+                        let cand = format!("{scope}::{prefix_joined}");
+                        if ctx.group_classes.contains_key(&cand) {
+                            found = Some(cand);
+                            break;
+                        }
+                        if scope == ctx.root_owner {
+                            break;
+                        }
+                        let Some((outer, _)) = scope.rsplit_once("::") else {
+                            break;
+                        };
+                        scope = outer;
+                    }
+                    found.unwrap_or(prefix_joined)
+                } else {
+                    prefix_joined
+                }
+            };
+            ctx.const_writes.insert((target_cls, leaf.to_string()));
+        };
+        match &*expr.node {
+            ExprNode::Ivar { name } => {
+                ctx.ivar_reads
+                    .insert((ctx.owner_name.clone(), name.clone()));
+            }
+            ExprNode::Assign { target: LValue::Ivar { name }, .. } => {
+                ctx.ivar_writes
+                    .insert((ctx.owner_name.clone(), name.clone()));
+            }
+            ExprNode::Assign { target: LValue::Const { path }, .. }
+            | ExprNode::OpAssign { target: LValue::Const { path }, .. } => {
+                record_lvalue_const(path, ctx);
+            }
+            ExprNode::OpAssign { target: LValue::Ivar { name }, .. } => {
+                ctx.ivar_reads
+                    .insert((ctx.owner_name.clone(), name.clone()));
+                ctx.ivar_writes
+                    .insert((ctx.owner_name.clone(), name.clone()));
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    match t {
+                        LValue::Ivar { name } => {
+                            ctx.ivar_writes
+                                .insert((ctx.owner_name.clone(), name.clone()));
+                        }
+                        LValue::Const { path } => record_lvalue_const(path, ctx),
+                        _ => {}
+                    }
+                }
+            }
+            ExprNode::Send { recv, method, args, .. } if method.as_str() == "const_set" => {
+                if let Some(target_cls) = ctx.resolve_target_class(recv.as_ref())
+                    && let Some(first) = args.first()
+                {
+                    let cname = match &*first.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+                        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+                        _ => None,
+                    };
+                    if let Some(c) = cname {
+                        ctx.const_writes.insert((target_cls, c));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let ExprNode::Super { args, block } = &*expr.node {
+        if let Some(sargs) = args {
+            for a in sargs {
+                walk_opening_load_time_paths(a, side, guarded, in_new_override, ctx);
+            }
+        }
+        if let Some(b) = block {
+            walk_opening_load_time_paths(b, side, guarded, in_new_override, ctx);
+        }
+        if let Some((new_cls, outer_args)) = in_new_override {
+            let fwd_args = args.as_deref().unwrap_or(outer_args);
+            invoke_class_or_instance_method(
+                new_cls,
+                "initialize",
+                MethodReceiver::Instance,
+                fwd_args,
+                guarded,
+                ctx,
+            );
+        }
+        return;
+    }
+    if let ExprNode::Const { path } = &*expr.node {
+        let collected: Vec<String> = path.iter().map(|part| part.as_str().to_string()).collect();
+        let is_guarded = ctx
+            .resolve_const_identity(&collected)
+            .is_some_and(|id| guarded.contains(&id));
+        if !is_guarded {
+            ctx.paths.insert((ctx.owner_name.clone(), collected));
+        }
+    }
+    if let ExprNode::Send { recv, method, args, block, .. } = &*expr.node {
+        if let Some((new_cls, _)) = in_new_override
+            && method.as_str() == "initialize"
+        {
+            invoke_class_or_instance_method(
+                new_cls,
+                "initialize",
+                MethodReceiver::Instance,
+                args,
+                guarded,
+                ctx,
+            );
+        } else if let Some(target_cls) = ctx.resolve_target_class(recv.as_ref()) {
+            let call_side = if recv.is_some()
+                && !matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::SelfRef))
+            {
+                MethodReceiver::Class
+            } else {
+                side
+            };
+            let overridden_new = {
+                let mut cur = target_cls.clone();
+                let mut seen = BTreeSet::new();
+                let mut found = false;
+                while seen.insert(cur.clone()) {
+                    if ctx.method_owners.contains_key(&(
+                        cur.clone(),
+                        "new".to_string(),
+                        MethodReceiver::Class,
+                    )) {
+                        found = true;
+                        break;
+                    }
+                    let Some(parent_cls) =
+                        resolve_parent_class(&cur, ctx.unit_classes, ctx.group_classes)
+                    else {
+                        break;
+                    };
+                    cur = parent_cls;
+                }
+                found
+            };
+            if method.as_str() == "new" && call_side == MethodReceiver::Class {
+                if !overridden_new {
+                    invoke_class_or_instance_method(
+                        &target_cls,
+                        "initialize",
+                        MethodReceiver::Instance,
+                        args,
+                        guarded,
+                        ctx,
+                    );
+                } else {
+                    invoke_class_or_instance_method(
+                        &target_cls,
+                        "new",
+                        MethodReceiver::Class,
+                        args,
+                        guarded,
+                        ctx,
+                    );
+                }
+            } else {
+                invoke_class_or_instance_method(
+                    &target_cls,
+                    method.as_str(),
+                    call_side,
+                    args,
+                    guarded,
+                    ctx,
+                );
+            }
+        }
+        for value in recv.iter().chain(args) {
+            walk_opening_load_time_paths(value, side, guarded, in_new_override, ctx);
+        }
+        let is_proc_const = matches!(
+            recv.as_ref().map(|recv| &*recv.node),
+            Some(ExprNode::Const { path })
+                if matches!(path.as_slice(), [p] if p.as_str() == "Proc")
+                    || matches!(path.as_slice(), [root, p] if root.as_str().is_empty() && p.as_str() == "Proc")
+        );
+        let stores_block = matches!(method.as_str(), "proc" | "lambda")
+            || (method.as_str() == "new" && is_proc_const);
+        if !stores_block
+            && let Some(block) = block
+        {
+            match &*block.node {
+                ExprNode::Lambda {
+                    params,
+                    extra_params,
+                    body,
+                    ..
+                } => {
+                    let yield_count =
+                        guaranteed_block_yield_count(recv.as_ref(), method.as_str(), ctx);
+                    let supplied_optionals = yield_count.saturating_sub(params.len());
+                    let mut opt_idx = 0usize;
+                    for p in extra_params {
+                        if let Some(default) = &p.default {
+                            let walk_default = if p.keyword {
+                                !p.rest
+                            } else if !p.rest {
+                                let supplied = opt_idx < supplied_optionals;
+                                opt_idx += 1;
+                                !supplied
+                            } else {
+                                false
+                            };
+                            if walk_default {
+                                walk_opening_load_time_paths(
+                                    default,
+                                    side,
+                                    guarded,
+                                    in_new_override,
+                                    ctx,
+                                );
+                            }
+                        }
+                    }
+                    walk_opening_load_time_paths(
+                        body,
+                        side,
+                        guarded,
+                        in_new_override,
+                        ctx,
+                    );
+                }
+                _ => {
+                    walk_opening_load_time_paths(
+                        block,
+                        side,
+                        guarded,
+                        in_new_override,
+                        ctx,
+                    );
+                }
+            }
+        }
+        return;
+    }
+    expr.node.for_each_child(&mut |child| {
+        walk_opening_load_time_paths(child, side, guarded, in_new_override, ctx);
+    });
+}
+
+fn walk_unsupplied_lambda_defaults(
+    params: &[crate::dialect::Param],
+    default_ptrs: &[Option<usize>],
+    args: &[Expr],
+    is_proc: bool,
+    side: MethodReceiver,
+    guarded: &BTreeSet<ConstIdentity>,
+    in_new_override: Option<(&str, &[Expr])>,
+    ctx: &mut OpeningWalkCtx<'_>,
+) {
+    let mut has_splat = args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs));
+    let callee_takes_keywords = params.iter().any(|p| p.keyword);
+    let mut passed_kw: BTreeSet<&str> = BTreeSet::new();
+    let mut positional_count = 0usize;
+    let mut single_positional_arg: Option<&Expr> = None;
+    for arg in args {
+        if arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 {
+            if !callee_takes_keywords {
+                if is_provably_nonempty_hash(arg) {
+                    positional_count += 1;
+                }
+            } else if let ExprNode::Hash { entries, .. } = &*arg.node {
+                for (k, _) in entries {
+                    if let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node {
+                        passed_kw.insert(value.as_str());
+                    }
+                }
+            }
+            continue;
+        }
+        match &*arg.node {
+            ExprNode::Hash { entries, kwargs: true } => {
+                if !callee_takes_keywords {
+                    if !entries.is_empty() {
+                        positional_count += 1;
+                    }
+                } else {
+                    for (k, _) in entries {
+                        if let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node {
+                            passed_kw.insert(value.as_str());
+                        }
+                    }
+                }
+            }
+            ExprNode::KeywordSplat { value } => {
+                if !callee_takes_keywords {
+                    if is_provably_nonempty_hash(value) {
+                        positional_count += 1;
+                    }
+                } else if let ExprNode::Hash { entries, .. } = &*value.node {
+                    for (k, _) in entries {
+                        if let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node {
+                            passed_kw.insert(value.as_str());
+                        }
+                    }
+                }
+            }
+            ExprNode::ForwardKeywords => {}
+            ExprNode::ForwardKeywordsWithPairs { entries } => {
+                if !callee_takes_keywords && !entries.is_empty() {
+                    positional_count += 1;
+                }
+            }
+            _ => {
+                positional_count += 1;
+                single_positional_arg = Some(arg);
+            }
+        }
+    }
+    let positional: Vec<(usize, &crate::dialect::Param)> = params
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.keyword)
+        .collect();
+    // Non-lambda Procs unpack a single Array (or `to_ary`-convertible) argument
+    // when the proc accepts multiple non-rest positional parameters (`|x = SEED, y = 2|`).
+    let non_rest_positional = positional.iter().filter(|(_, p)| !p.rest).count();
+    if is_proc
+        && !has_splat
+        && non_rest_positional >= 2
+        && args.len() == 1
+        && positional_count == 1
+        && let Some(arg) = single_positional_arg
+    {
+        match &*arg.node {
+            ExprNode::Array { elements, .. } => {
+                if elements.iter().any(|el| matches!(&*el.node, ExprNode::Splat { .. })) {
+                    has_splat = true;
+                } else {
+                    positional_count = elements.len();
+                }
+            }
+            ExprNode::Lit { .. }
+            | ExprNode::Hash { .. }
+            | ExprNode::StringInterp { .. }
+            | ExprNode::Lambda { .. }
+            | ExprNode::Range { .. } => {}
+            _ => {
+                // Unknown runtime expression may evaluate to an empty Array (or `to_ary -> []`).
+                positional_count = 0;
+            }
+        }
+    }
+    let first_non_req = positional
+        .iter()
+        .position(|(_, p)| p.rest || p.default.is_some())
+        .unwrap_or(positional.len());
+    let pre_req = first_non_req;
+    let post_req = positional[first_non_req..]
+        .iter()
+        .filter(|(_, p)| !p.rest && p.default.is_none())
+        .count();
+    let supplied_optionals = positional_count.saturating_sub(pre_req + post_req);
+    let mut opt_idx = 0usize;
+    for (param_idx, param) in params.iter().enumerate() {
+        let walk_slot = if param.keyword {
+            !param.rest && !passed_kw.contains(param.name.as_str())
+        } else if !param.rest && param.default.is_some() {
+            let supplied = !has_splat && opt_idx < supplied_optionals;
+            opt_idx += 1;
+            !supplied
+        } else {
+            false
+        };
+        if walk_slot && let Some(default) = &param.default {
+            if let Some(key) = default_ptrs.get(param_idx).copied().flatten() {
+                if ctx
+                    .visited_defaults
+                    .get(&key)
+                    .is_some_and(|done| guard_already_covered(done, guarded))
+                {
+                    continue;
+                }
+                record_guard_covered(
+                    ctx.visited_defaults.entry(key).or_default(),
+                    guarded.clone(),
+                );
+            }
+            walk_opening_load_time_paths(default, side, guarded, in_new_override, ctx);
         }
     }
 }
@@ -897,7 +2982,7 @@ fn emit_library_class_with_nested(
         // were resolved inside the child's enclosing segments, which
         // are the parent's followed by the child's own — the position
         // it is spliced into.
-        let sidecar = super::rbs::emit_library_class_rbs(kid, &rb_path);
+        let sidecar = super::rbs::emit_library_class_rbs(&super::rbs::with_module_self_params_untyped(kid, app), &rb_path);
         let lines: Vec<&str> = sidecar.content.lines().collect();
         if let Some(block) = child_block(&lines, depth, kid.name.0.as_str()) {
             sidecar_blocks.push(within_namespaces(block, parent.name.0.as_str(), kid.name.0.as_str(), classes));
@@ -931,7 +3016,7 @@ fn emit_library_class_with_nested(
     // Only once the `.rb` took the body: a sidecar must describe the
     // file beside it, and a child left out of the one stays out of the
     // other.
-    let mut rbs = super::rbs::emit_library_class_rbs(parent, &out_path);
+    let mut rbs = super::rbs::emit_library_class_rbs(&super::rbs::with_module_self_params_untyped(parent, app), &out_path);
     let (indent, sidecar_blocks) = if compact_form {
         (String::new(), compact(&raw_sidecar))
     } else {
@@ -1016,21 +3101,42 @@ fn nested_names_in_paths(owner: &LibraryClass, paths: &BTreeSet<Vec<String>>, na
 }
 
 /// Lambda or proc invoked in this expression: `-> { … }.call`,
-/// `lambda { … }.call`, `proc { … }[]`. A stored closure runs later;
-/// one invoked here runs while the parent statement loads.
-fn invoked_lambda(expr: &Expr) -> Option<&Expr> {
+/// `lambda { … }.call`, `proc { … }[]`, `Proc.new { … }.yield`. Returns the
+/// closure node and whether it has non-lambda `Proc` argument unpacking semantics.
+/// A stored closure runs later; one invoked here runs while the parent statement loads.
+fn invoked_lambda(expr: &Expr) -> Option<(&Expr, bool)> {
     let ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node else {
         return None;
     };
-    if !matches!(method.as_str(), "call" | "[]") {
+    if !matches!(method.as_str(), "call" | "[]" | "===" | "yield") {
         return None;
     }
     match &*recv.node {
-        ExprNode::Lambda { .. } => Some(recv),
-        ExprNode::Send { recv: None, method, args, block: Some(block), .. }
-            if args.is_empty() && matches!(method.as_str(), "lambda" | "proc") =>
+        ExprNode::Lambda { .. } => Some((recv, false)),
+        ExprNode::Send { recv: inner_recv, method, args, block: Some(block), .. }
+            if args.is_empty() =>
         {
-            Some(block)
+            let is_kernel = matches!(
+                inner_recv.as_ref().map(|r| &*r.node),
+                Some(ExprNode::Const { path })
+                    if matches!(path.as_slice(), [p] if p.as_str() == "Kernel")
+                        || matches!(path.as_slice(), [root, p] if root.as_str().is_empty() && p.as_str() == "Kernel")
+            );
+            let is_proc_const = matches!(
+                inner_recv.as_ref().map(|r| &*r.node),
+                Some(ExprNode::Const { path })
+                    if matches!(path.as_slice(), [p] if p.as_str() == "Proc")
+                        || matches!(path.as_slice(), [root, p] if root.as_str().is_empty() && p.as_str() == "Proc")
+            );
+            if (inner_recv.is_none() || is_kernel) && method.as_str() == "lambda" {
+                Some((block, false))
+            } else if ((inner_recv.is_none() || is_kernel) && method.as_str() == "proc")
+                || (is_proc_const && method.as_str() == "new")
+            {
+                Some((block, true))
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -1048,11 +3154,68 @@ fn walk_load_time_paths(expr: &Expr, owner: &LibraryClass, visited: &mut BTreeSe
     walk_load_time_paths_on(expr, owner, MethodReceiver::Class, visited, paths);
 }
 
+fn invoked_lambda_active_defaults<'a>(call: &'a Expr, closure: &'a Expr, is_proc: bool) -> Vec<&'a Expr> {
+    let (ExprNode::Lambda { params, extra_params, rest_param, .. }, ExprNode::Send { args, .. }) =
+        (&*closure.node, &*call.node)
+    else {
+        return Vec::new();
+    };
+    let given = args
+        .iter()
+        .filter(|a| !matches!(&*a.node, ExprNode::Hash { .. } | ExprNode::KeywordSplat { .. }))
+        .count();
+    // A splat or `...` passes a count not known here, and a rest parameter's trailing required ones take
+    // arguments ahead of an optional (and a 1-arg proc call unpacks an Array over several parameters):
+    // every default may run.
+    let proc_one = given == 1
+        && params.len() + extra_params.iter().filter(|p| !p.keyword).count() > 1
+        && is_proc;
+    let splat = rest_param.is_some()
+        || proc_one
+        || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs));
+    let named: Vec<&str> = match args.last().map(|a| &*a.node) {
+        Some(ExprNode::Hash { entries, kwargs: true })
+            if !entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::KeywordSplat { .. })) =>
+        {
+            entries
+                .iter()
+                .filter_map(|(k, _)| match &*k.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut optional = 0;
+    for p in extra_params {
+        let positional = !p.keyword && !p.rest && !p.forwarding && !p.from_keyword && !p.from_kwrest;
+        if positional {
+            optional += 1;
+        }
+        let Some(default) = p.default.as_ref() else { continue };
+        let runs = if p.keyword {
+            !named.contains(&p.name.as_str())
+        } else if positional {
+            splat || params.len() + optional > given
+        } else {
+            true
+        };
+        if runs {
+            out.push(default);
+        }
+    }
+    out
+}
+
 // Not by name alone: a class-body `configure` runs `def self.configure`, never an instance method of that name.
 fn walk_load_time_paths_on(expr: &Expr, owner: &LibraryClass, side: MethodReceiver, visited: &mut BTreeSet<String>, paths: &mut BTreeSet<Vec<String>>) {
-    if let Some(lambda) = invoked_lambda(expr) {
-        if let ExprNode::Lambda { extra_params, body, .. } = &*lambda.node {
-            walk_param_defaults(extra_params, owner, side, visited, paths);
+    if let Some((lambda, is_proc)) = invoked_lambda(expr) {
+        if let ExprNode::Lambda { body, .. } = &*lambda.node {
+            for default in invoked_lambda_active_defaults(expr, lambda, is_proc) {
+                walk_load_time_paths_on(default, owner, side, visited, paths);
+            }
             walk_load_time_paths_on(body, owner, side, visited, paths);
         } else {
             walk_load_time_paths_on(lambda, owner, side, visited, paths);
@@ -1098,11 +3261,16 @@ fn walk_load_time_paths_on(expr: &Expr, owner: &LibraryClass, side: MethodReceiv
         }
         let stores_block = matches!(method.as_str(), "proc" | "lambda")
             || (method.as_str() == "new" && matches!(recv.as_ref().map(|recv| &*recv.node),
-                Some(ExprNode::Const { path }) if path.len() == 1 && path[0].as_str() == "Proc"));
+                Some(ExprNode::Const { path }) if path.iter().filter(|p| !p.as_str().is_empty()).map(|p| p.as_str()).eq(["Proc"])));
         if !stores_block {
             if let Some(block) = block {
-                let body = match &*block.node { ExprNode::Lambda { body, .. } => body, _ => block };
-                walk_load_time_paths_on(body, owner, side, visited, paths);
+                match &*block.node {
+                    ExprNode::Lambda { extra_params, body, .. } => {
+                        walk_param_defaults(extra_params, owner, side, visited, paths);
+                        walk_load_time_paths_on(body, owner, side, visited, paths);
+                    }
+                    _ => walk_load_time_paths_on(block, owner, side, visited, paths),
+                }
             }
         }
         return;
@@ -2253,7 +4421,9 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         library_parent.entry(&other.name).or_insert(other.parent.as_ref());
     }
     for lc in lcs.iter_mut() {
-        if let Some(model) = model_named.get(&lc.name).copied() {
+        if lc.parent.is_some()
+            && let Some(model) = model_named.get(&lc.name).copied()
+        {
             crate::lower::rich_text::push_preload_scope_methods(&mut lc.methods, model);
             if crate::lower::plain_text_attr::record_table_present(&app.schema) {
                 crate::lower::plain_text_attr::push_preload_scope_methods(&mut lc.methods, model);
@@ -2319,7 +4489,9 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // whose app declares no scope; campfire declares several, which is
     // why it never showed there).
     let mut wants_assoc_lookup = false;
+    let mut wants_cardinality = false;
     crate::lower::for_each_hook_body_ref(app, &mut |body| {
+        wants_cardinality = wants_cardinality || crate::lower::scope_chain::mentions_assoc_cardinality(body, &assocs);
         wants_assoc_lookup = wants_assoc_lookup
             || crate::lower::scope_chain::mentions_assoc_lookup(body, &assocs)
             || crate::lower::scope_chain::mentions_assoc_constructor(body, &assocs)
@@ -2334,7 +4506,10 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             _ => false,
         })
     });
-    if !crate::lower::scope_chain::any_scopes(&scopes)
+    // An app that asks this pass for nothing but a has_many's `size`, `empty?` and `any?` gets those three rewritten
+    // in its methods, and none of what the pass does to a body whole: no relation seeded from an ivar another method
+    // bound, no copy of a shared concern's methods.
+    let cardinality_alone = !crate::lower::scope_chain::any_scopes(&scopes)
         && assoc_class_methods.is_empty()
         && !wants_assoc_lookup
         // An app with no scopes at all can still declare an association
@@ -2343,15 +4518,17 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         && !wants_model_chain
         && !has_uniqueness_conditions
         && query_arguments.is_empty()
-        && app.relation_params.chained.is_empty()
-    {
+        && app.relation_params.chained.is_empty();
+    if cardinality_alone && !wants_cardinality {
         return;
     }
     drop(_span);
     let _span = crate::timings::begin("scope lowering: setup");
     let names = crate::lower::scope_chain::all_scope_names(&scopes);
-    let user_returns = crate::lower::scope_chain::build_user_method_returns(&app.models);
+    let user_returns = crate::lower::scope_chain::build_user_method_returns(&app.models)
+        .with_non_ar_classes(&app.library_classes);
     let unique_keys = crate::lower::scope_chain::build_unique_keys(app);
+    let own_readers = crate::lower::scope_chain::OwnReaders::new(app);
     let regs = crate::lower::scope_chain::Registries {
         scopes: &scopes,
         models: &models,
@@ -2363,6 +4540,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         owner_objects: true,
         controller_body: false,
         relation_params: Some(&app.relation_params),
+        own_readers: Some(&own_readers),
     };
     let controller_names: crate::det::HashSet<&crate::ident::ClassId> =
         app.controllers.iter().map(|c| &c.name).collect();
@@ -2434,7 +4612,10 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                     .flatten()
                     .filter(|owner| model_named.contains_key(owner))
             });
-        if let Some(model) = model_named.get(&lc.name).copied() {
+        if lc.parent.is_some()
+            && !cardinality_alone
+            && let Some(model) = model_named.get(&lc.name).copied()
+        {
             crate::lower::model_to_library::push_scope_methods(
                 &mut lc.methods,
                 model,
@@ -2475,6 +4656,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                         &models,
                         &assocs,
                         &unique_keys,
+                        None,
                     );
                 }
             }
@@ -2571,7 +4753,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         // one that answers the same in the model (`load_time_stable`).
         let mut includer_copies: Vec<MethodDef> = Vec::new();
         let mut carried_conditionals: Vec<crate::dialect::ConditionalDefinitions> = Vec::new();
-        if is_model {
+        if is_model && !cardinality_alone {
             let chain = app
                 .models
                 .iter()
@@ -2601,6 +4783,8 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 for d in out.params.iter_mut().filter_map(|p| p.default.as_mut()) {
                     if mentions_instance(d) {
                         crate::lower::scope_chain::rewrite_call_site(d, &regs, None, owner);
+                    } else {
+                        crate::lower::scope_chain::rewrite_assoc_cardinality(d, &regs, None, owner);
                     }
                 }
                 out
@@ -2786,7 +4970,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             if m.name.as_str().starts_with("__scope_") {
                 continue;
             }
-            let ivar_seeds = crate::lower::scope_chain::ivar_seeds_for(&m.body, &ivar_bindings);
+            let ivar_seeds = if cardinality_alone {
+                Vec::new()
+            } else {
+                crate::lower::scope_chain::ivar_seeds_for(&m.body, &ivar_bindings)
+            };
             let class_self = (m.receiver == MethodReceiver::Class)
                 .then(|| if is_model { Some(lc.name.clone()) } else { concern_owner.clone() })
                 .flatten();
@@ -2812,8 +5000,12 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                         &assoc_class_methods,
                     )
                     || (class_self.is_some()
-                        && crate::lower::scope_chain::mentions_bare_chain_start(e))
+                        && crate::lower::scope_chain::mentions_bare_chain_start(
+                            e,
+                            crate::lower::scope_chain::defines_own_unscoped(&app.models, class_self.as_ref()),
+                        ))
             };
+            let mentions = |e: &Expr| !cardinality_alone && mentions(e);
             if !ivar_seeds.is_empty() {
                 crate::lower::scope_chain::rewrite_call_site_seeded(
                     &mut m.body,
@@ -2824,6 +5016,13 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 );
             } else if mentions(&m.body) {
                 crate::lower::scope_chain::rewrite_call_site(
+                    &mut m.body,
+                    &regs,
+                    class_self.as_ref(),
+                    instance_self.as_ref(),
+                );
+            } else {
+                crate::lower::scope_chain::rewrite_assoc_cardinality(
                     &mut m.body,
                     &regs,
                     class_self.as_ref(),
@@ -2845,6 +5044,13 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                             class_self.as_ref(),
                             instance_self.as_ref(),
                         );
+                    } else {
+                        crate::lower::scope_chain::rewrite_assoc_cardinality(
+                            d,
+                            &regs,
+                            class_self.as_ref(),
+                            instance_self.as_ref(),
+                        );
                     }
                 }
             }
@@ -2860,6 +5066,16 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // them. Placement here (not inside push_scope_methods) is
     // load-bearing for the same reason.
     for lc in lcs.iter_mut() {
+        let default_scopes =
+            model_named.get(&lc.name).copied().and_then(crate::lower::default_scope::relation_scope_methods_source);
+        if let Some(source) = default_scopes {
+            let methods = crate::runtime_src::parse_methods(&source)
+                .unwrap_or_else(|e| panic!("default scope methods: generated source failed to parse: {e}\n{source}"));
+            for mut method in methods {
+                method.enclosing_class = Some(lc.name.0.clone());
+                lc.methods.push(method);
+            }
+        }
         if let Some(per_model) = scopes.get(&lc.name) {
             if !per_model.is_empty() {
                 crate::lower::model_to_library::push_scope_variants(
@@ -3840,7 +6056,11 @@ pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
             }
             // A polymorphic writer reads the record's declared key, which
             // need not be its `id`: the autosave assigns through it again.
-            lc.methods.push(autosave_method(&lc.name, &name, &fk, keyed_switch || sequence));
+            // Rails inserts no autosaved target marked for destruction; without autosave the mark has no effect.
+            let skips_marked = [format!("__autosave_{}_save", name.as_str()), format!("__nested_{}_save", name.as_str())]
+                .iter()
+                .any(|hook| lc.methods.iter().any(|m| m.name.as_str() == hook));
+            lc.methods.push(autosave_method(&lc.name, &name, &fk, keyed_switch || sequence, skips_marked));
             fold_autosave_call_into_hook(&mut lc.methods, &lc.name, &name);
             guard_default_on_reader(&mut lc.methods, &name, &fk);
             route_init_through_writer(lc, &name, &fk);
@@ -4022,6 +6242,7 @@ fn autosave_method(
     name: &Symbol,
     fk: &Symbol,
     rekey_through_writer: bool,
+    skips_marked: bool,
 ) -> crate::dialect::MethodDef {
     let span = Span::synthetic();
     let syn = |n| Expr::new(span, n);
@@ -4063,6 +6284,7 @@ fn autosave_method(
         ),
         send(send(cache(), "nil?"), "!"),
     );
+    let cond = if skips_marked { and(cond, send(send(cache(), "marked_for_destruction?"), "!")) } else { cond };
     let body = syn(ExprNode::If {
         cond,
         then_branch: syn(ExprNode::Seq {
@@ -4280,20 +6502,22 @@ pub(crate) fn apply_through_assoc_lowering(lcs: &mut [LibraryClass], app: &App) 
 /// Registries a through association's scope body is threaded through
 /// before it is evaluated on its own model's relation (see
 /// [`through_hop_scope`]).
-struct HopRegistries {
+struct HopRegistries<'a> {
     scopes: crate::lower::scope_chain::ScopeRegistry,
     models: crate::det::HashSet<ClassId>,
     assocs: crate::lower::scope_chain::AssocRegistry,
     unique_keys: crate::lower::scope_chain::UniqueKeys,
+    own_readers: crate::lower::scope_chain::OwnReaders<'a>,
 }
 
-impl HopRegistries {
-    fn build(app: &App) -> Self {
+impl<'a> HopRegistries<'a> {
+    fn build(app: &'a App) -> Self {
         HopRegistries {
             scopes: crate::lower::scope_chain::build_scope_registry(&app.models),
             models: crate::lower::scope_chain::model_set(&app.models),
             assocs: crate::lower::scope_chain::build_assoc_registry_for_app(app),
             unique_keys: crate::lower::scope_chain::build_unique_keys(app),
+            own_readers: crate::lower::scope_chain::OwnReaders::new(app),
         }
     }
 }
@@ -4359,6 +6583,7 @@ fn through_hop_scope(
         &regs.models,
         &regs.assocs,
         &regs.unique_keys,
+        Some(&regs.own_readers),
     );
     // A body that never reads its relation is not a relation chain, and
     // stays unapplied, unless it ends in a literal `nil` or `false`: that
@@ -4912,6 +7137,11 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 .map(|m| (lc.name.clone(), m.name.clone()))
         })
         .collect();
+    // Every opening of each library class, by name: the ancestry walk below runs once per class in `lcs`.
+    let mut openings: HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>> = HashMap::default();
+    for c in &app.library_classes {
+        openings.entry(&c.name).or_default().push(c);
+    }
     for lc in lcs.iter_mut() {
         // CONTROLLERS in the index provide `helper_method`s to views:
         // only the call-site rewrite applies to them — their methods
@@ -5002,21 +7232,26 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 if class != &lc.name {
                     order.push(class);
                 }
-                let parts: Vec<&crate::dialect::LibraryClass> = app.library_classes.iter().filter(|c| &c.name == class).collect();
+                let parts: &[&crate::dialect::LibraryClass] = openings.get(class).map_or(&[], Vec::as_slice);
                 // Popped last-in first: the parent goes on before the modules, which come off last included first.
                 pending.extend(parts.iter().filter_map(|p| p.parent.as_ref()));
                 pending.extend(parts.iter().flat_map(|p| p.includes.iter()));
             }
-            for name in app.helper_method_index.keys() {
-                let first = order.iter().find(|class| {
-                    app.library_classes
-                        .iter()
-                        .filter(|c| &c.name == **class)
-                        .any(|c| c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == *name))
-                });
+            // Each helper name goes to the first class in `order` that defines it.
+            let mut answered = crate::det::HashSet::default();
+            for class in &order {
                 // The same test that turns a helper module's methods into its functions (`is_helper_module`).
-                if first.is_some_and(|class| !helper_modules.contains(*class) || controller_names.contains(*class)) {
-                    inherited_instance.insert(name.clone());
+                let keeps_call = !helper_modules.contains(*class) || controller_names.contains(*class);
+                for c in openings.get(*class).into_iter().flatten() {
+                    for m in &c.methods {
+                        if m.receiver == MethodReceiver::Instance
+                            && app.helper_method_index.contains_key(&m.name)
+                            && answered.insert(m.name.clone())
+                            && keeps_call
+                        {
+                            inherited_instance.insert(m.name.clone());
+                        }
+                    }
                 }
             }
             // A concern's bare call runs on the class that includes it, so
@@ -5096,6 +7331,10 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             };
             if m.receiver == MethodReceiver::Instance {
                 own_methods.extend(controller_shadows.iter().cloned());
+                if controller_names.contains(&lc.name) {
+                    own_methods.insert(Symbol::from("turbo_frame_request?"));
+                    own_methods.insert(Symbol::from("turbo_frame_request_id"));
+                }
             }
             own_methods.extend(match m.receiver {
                 MethodReceiver::Instance => inherited_instance.iter().cloned(),
@@ -5935,6 +8174,9 @@ fn is_framework_view_helper(name: &str) -> bool {
             | "fragment_name_with_digest"
             | "content_security_policy_nonce"
             | "class_names"
+            | "token_list"
+            | "turbo_frame_request?"
+            | "turbo_frame_request_id"
             | "label_tag"
             | "l"
             | "localize"
@@ -5967,6 +8209,22 @@ fn is_framework_view_helper(name: &str) -> bool {
             | "hidden_field_tag"
             | "check_box_tag"
             | "radio_button_tag"
+            | "text_field_tag"
+            | "password_field_tag"
+            | "file_field_tag"
+            | "email_field_tag"
+            | "number_field_tag"
+            | "search_field_tag"
+            | "telephone_field_tag"
+            | "tel_field_tag"
+            | "url_field_tag"
+            | "date_field_tag"
+            | "time_field_tag"
+            | "datetime_local_field_tag"
+            | "month_field_tag"
+            | "week_field_tag"
+            | "color_field_tag"
+            | "range_field_tag"
             | "text_area_tag"
             | "select_tag"
             | "options_for_select"
@@ -6392,9 +8650,15 @@ fn is_view_helper_element(method: &str) -> bool {
                 | "number_field_tag"
                 | "search_field_tag"
                 | "telephone_field_tag"
+                | "tel_field_tag"
                 | "url_field_tag"
                 | "date_field_tag"
+                | "time_field_tag"
+                | "datetime_local_field_tag"
+                | "month_field_tag"
+                | "week_field_tag"
                 | "color_field_tag"
+                | "range_field_tag"
                 // The `<option>` builders, same rule.
                 | "options_for_select"
                 | "options_from_collection_for_select"
@@ -6406,14 +8670,47 @@ fn is_view_helper_element(method: &str) -> bool {
 /// A `link_to` label or `content_tag` content Rails holds as a safe buffer: a framework element, or an app helper
 /// known to answer one (`element_helpers`). A bare call
 /// is the enclosing helper module's own method when it defines one, as Ruby dispatches it, else the indexed helper's.
+fn is_html_safe_text_branch_or_empty(e: &Expr, index: &HashMap<Symbol, ClassId>, saw_safe: &mut bool) -> bool {
+    let e = strip_to_s(e);
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Nil } => true,
+        ExprNode::Lit { value: Literal::Str { value } } if value.is_empty() => true,
+        ExprNode::If { then_branch, else_branch, .. } => {
+            is_html_safe_text_branch_or_empty(then_branch, index, saw_safe)
+                && is_html_safe_text_branch_or_empty(else_branch, index, saw_safe)
+        }
+        ExprNode::Case { arms, .. } if !arms.is_empty() => {
+            arms.iter().all(|a| is_html_safe_text_branch_or_empty(&a.body, index, saw_safe))
+        }
+        _ => {
+            if is_html_safe_text(e, index) {
+                *saw_safe = true;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 fn is_html_safe_text(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
     let e = strip_to_s(e);
+    if matches!(&*e.node, ExprNode::If { .. } | ExprNode::Case { .. }) {
+        let mut saw_safe = false;
+        return is_html_safe_text_branch_or_empty(e, index, &mut saw_safe) && saw_safe;
+    }
     let ExprNode::Send { recv, method, block, .. } = &*e.node else {
         return false;
     };
     let module = match recv.as_ref().map(|r| &*r.node) {
         Some(ExprNode::Const { path }) => {
-            let joined = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+            let joined = path
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("::");
+            let joined = joined.trim_start_matches("::").to_string();
             if joined == "ActionView::ViewHelpers" {
                 return !block_breaks(block) && is_strict_view_element(method.as_str());
             }
@@ -8315,6 +10612,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
         self_returns: crate::det::HashMap::default(),
         own_methods: None,
         local_records: crate::det::HashMap::default(),
+        scalar_locals: crate::det::HashSet::default(),
         non_name_locals: crate::det::HashSet::default(),
         self_model: None,
         next_local: std::cell::Cell::new(0),
@@ -8404,10 +10702,35 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
             (tests || controller_classes.contains(lc.name.0.as_str())).then_some(&route_helpers.own_to_param_segments);
         sig.self_model = Some(lc.name.0.as_str().to_string())
             .filter(|n| all_models.contains(n));
+        let wrapper_scalar_params: crate::det::HashMap<String, Vec<String>> = lc
+            .methods
+            .iter()
+            .filter_map(|m| {
+                let Some(crate::ty::Ty::Fn(fn_ty)) = &m.signature else { return None };
+                let scalars: Vec<String> = fn_ty
+                    .params
+                    .iter()
+                    .filter(|p| is_scalar_route_ty(p.ty.peel_nilable()))
+                    .map(|p| p.name.as_str().to_string())
+                    .collect();
+                (!scalars.is_empty()).then(|| (m.name.as_str().to_string(), scalars))
+            })
+            .collect();
         for m in &mut lc.methods {
             sig.local_records.clear();
+            sig.scalar_locals.clear();
             sig.non_name_locals.clear();
-            sig.local_records = collect_local_records(&m.body, &sig);
+            if let Some(scalars) = wrapper_scalar_params.get(m.name.as_str()) {
+                sig.scalar_locals.extend(scalars.iter().cloned());
+            }
+            if let Some(base) = m.name.as_str().strip_suffix("_into") {
+                if let Some(scalars) = wrapper_scalar_params.get(base) {
+                    sig.scalar_locals.extend(scalars.iter().cloned());
+                }
+            }
+            let (records, assigned_scalars) = collect_local_records(&m.body, &sig);
+            sig.local_records = records;
+            sig.scalar_locals.extend(assigned_scalars);
             {
                 let mut taken = sig.taken_locals.borrow_mut();
                 taken.clear();
@@ -8434,21 +10757,40 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
 /// any assignment does not resolve (or two disagree about) answers
 /// nothing — including through `OpAssign`/`MultiAssign`, which this
 /// pass cannot read.
+fn is_scalar_route_ty(ty: &crate::ty::Ty) -> bool {
+    matches!(
+        ty,
+        crate::ty::Ty::Str
+            | crate::ty::Ty::Int
+            | crate::ty::Ty::Float
+            | crate::ty::Ty::Sym
+            | crate::ty::Ty::Bool
+    )
+}
+
 fn collect_local_records(
     body: &Expr,
     sig: &RecordSignals<'_>,
-) -> crate::det::HashMap<String, String> {
+) -> (crate::det::HashMap<String, String>, crate::det::HashSet<String>) {
     fn walk(
         e: &Expr,
         sig: &RecordSignals<'_>,
         out: &mut crate::det::HashMap<String, String>,
         poisoned: &mut crate::det::HashSet<String>,
+        scalars: &mut crate::det::HashSet<String>,
+        scalar_poisoned: &mut crate::det::HashSet<String>,
     ) {
         let unresolve = |name: &Symbol,
                              out: &mut crate::det::HashMap<String, String>,
                              poisoned: &mut crate::det::HashSet<String>| {
             out.remove(name.as_str());
             poisoned.insert(name.as_str().to_string());
+        };
+        let unresolve_scalar = |name: &Symbol,
+                                    scalars: &mut crate::det::HashSet<String>,
+                                    scalar_poisoned: &mut crate::det::HashSet<String>| {
+            scalars.remove(name.as_str());
+            scalar_poisoned.insert(name.as_str().to_string());
         };
         match &*e.node {
             ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
@@ -8461,28 +10803,42 @@ fn collect_local_records(
                                 out.insert(name.as_str().to_string(), model);
                             }
                         }
+                        unresolve_scalar(name, scalars, scalar_poisoned);
                     }
-                    _ => unresolve(name, out, poisoned),
+                    _ => {
+                        unresolve(name, out, poisoned);
+                        if !scalar_poisoned.contains(name.as_str())
+                            && value.ty.as_ref().map(crate::ty::Ty::peel_nilable).is_some_and(is_scalar_route_ty)
+                        {
+                            scalars.insert(name.as_str().to_string());
+                        } else {
+                            unresolve_scalar(name, scalars, scalar_poisoned);
+                        }
+                    }
                 }
             }
             ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
                 unresolve(name, out, poisoned);
+                unresolve_scalar(name, scalars, scalar_poisoned);
             }
             ExprNode::MultiAssign { targets, .. } => {
                 for t in targets {
                     if let LValue::Var { name, .. } = t {
                         unresolve(name, out, poisoned);
+                        unresolve_scalar(name, scalars, scalar_poisoned);
                     }
                 }
             }
             _ => {}
         }
-        e.node.for_each_child(&mut |c| walk(c, sig, out, poisoned));
+        e.node.for_each_child(&mut |c| walk(c, sig, out, poisoned, scalars, scalar_poisoned));
     }
     let mut out = crate::det::HashMap::default();
     let mut poisoned = crate::det::HashSet::default();
-    walk(body, sig, &mut out, &mut poisoned);
-    out
+    let mut scalars = crate::det::HashSet::default();
+    let mut scalar_poisoned = crate::det::HashSet::default();
+    walk(body, sig, &mut out, &mut poisoned, &mut scalars, &mut scalar_poisoned);
+    (out, scalars)
 }
 
 /// The last expression a body evaluates to — its return value for
@@ -8815,6 +11171,11 @@ pub(crate) struct RecordSignals<'a> {
     /// assignment must resolve, and to the same model, or the name
     /// answers nothing.
     local_records: crate::det::HashMap<String, String>,
+    /// Parameters declared as scalars in the method's signature (or its
+    /// wrapper twin for `<view>_into`) plus locals exclusively assigned
+    /// scalar-typed values: these never resolve to a model by name alone
+    /// (`tag` typed `String` when a `Tag` model also exists).
+    scalar_locals: crate::det::HashSet<String>,
     /// Block-scoped locals bound by an iterator over a non-model collection
     /// (e.g. `card.tag_list.each do |tag|`). Disables Signal (3)'s bare-name
     /// model guess while preserving positive type signals.
@@ -9766,7 +12127,10 @@ fn arg_record_model(arg: &Expr, sig: &RecordSignals<'_>) -> Option<String> {
         // `room_path(room)` unconverted — the same owner-form note
         // `scope_chain::owner_model_from_name` carries.
         ExprNode::Var { name, .. } | ExprNode::Ivar { name } => {
-            if matches!(&*arg.node, ExprNode::Var { .. }) && sig.non_name_locals.contains(name.as_str()) {
+            if matches!(&*arg.node, ExprNode::Var { .. })
+                && (sig.scalar_locals.contains(name.as_str())
+                    || sig.non_name_locals.contains(name.as_str()))
+            {
                 return None;
             }
             let camel = crate::naming::camelize(name.as_str());
@@ -9792,7 +12156,9 @@ fn arg_record_model(arg: &Expr, sig: &RecordSignals<'_>) -> Option<String> {
                 .find(|camel| all_models.contains(camel))
         }
         ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
-            if sig.non_name_locals.contains(method.as_str()) {
+            if sig.scalar_locals.contains(method.as_str())
+                || sig.non_name_locals.contains(method.as_str())
+            {
                 return None;
             }
             if let Some(model) = sig.local_records.get(method.as_str()) {
@@ -10087,9 +12453,10 @@ pub(crate) fn apply_rich_text_record_touch(lcs: &mut [LibraryClass], app: &App) 
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
         for (_, attr) in crate::lower::rich_text::rich_text_attrs(model) {
             let slot = Symbol::from(format!("__rich_text_{}", attr.as_str()));
+            let builder = format!("build_rich_text_{}", attr.as_str());
             let writers = [
                 format!("rich_text_{}", attr.as_str()),
-                format!("build_rich_text_{}", attr.as_str()),
+                builder.clone(),
                 format!("_preload_rich_text_{}", attr.as_str()),
             ];
             for m in lc.methods.iter_mut() {
@@ -10097,7 +12464,56 @@ pub(crate) fn apply_rich_text_record_touch(lcs: &mut [LibraryClass], app: &App) 
                     continue;
                 }
                 adopt_after_slot_writes(&mut m.body, &slot);
+                if m.name.as_str() == builder {
+                    clear_rich_text_body_change(&mut m.body);
+                }
             }
+        }
+    }
+}
+
+/// In `build_rich_text_<attr>`, insert `record.clear_attribute_change("body")`
+/// right after `record.body = ""` so lazily building an empty rich text on read
+/// (`record.content`) does not mark `body` as having a pending change
+/// (`will_save_change_to_body? == false`, matching Rails).
+fn clear_rich_text_body_change(e: &mut Expr) {
+    e.node.for_each_child_mut(&mut clear_rich_text_body_change);
+    let ExprNode::Seq { exprs } = &mut *e.node else { return };
+    let mut i = 0;
+    while i < exprs.len() {
+        let recv_var = match &*exprs[i].node {
+            ExprNode::Assign {
+                target: LValue::Attr { recv, name },
+                value,
+            } if name.as_str() == "body"
+                && matches!(&*value.node, ExprNode::Lit { value: Literal::Str { value } } if value.is_empty()) =>
+            {
+                Some(recv.clone())
+            }
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "body="
+                    && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value: Literal::Str { value } } if value.is_empty())) =>
+            {
+                Some(r.clone())
+            }
+            _ => None,
+        };
+        if let Some(recv) = recv_var {
+            let span = exprs[i].span;
+            let clear = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(recv),
+                    method: Symbol::from("clear_attribute_change"),
+                    args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Str { value: "body".to_string() } })],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            exprs.insert(i + 1, clear);
+            i += 2;
+        } else {
+            i += 1;
         }
     }
 }
@@ -10581,6 +12997,15 @@ pub(crate) fn zoneless_in_time_zone(expr: &Expr) -> Option<&Expr> {
     (named && string_or_nil(r.ty.as_ref())).then_some(r)
 }
 
+/// `Time.zone` (or `::Time.zone`).
+pub(crate) fn is_time_zone_call(e: &Expr) -> bool {
+    matches!(&*e.node,
+        ExprNode::Send { recv: Some(z), method, args, block: None, .. }
+            if method.as_str() == "zone" && args.is_empty()
+                && matches!(&*z.node, ExprNode::Const { path }
+                    if path.last().is_some_and(|s| s.as_str() == "Time") && path[..path.len() - 1].iter().all(|s| s.as_str().is_empty())))
+}
+
 // Not left as `Time.parse`: a time-only string takes its date from now, and `travel_to` moves only `ActiveSupport.now`.
 fn rewrite_time_parse(expr: &mut Expr) {
     expr.node.for_each_child_mut(&mut |c| rewrite_time_parse(c));
@@ -10599,6 +13024,17 @@ fn rewrite_time_parse(expr: &mut Expr) {
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node else {
         return;
     };
+    if method.as_str() == "strptime" && args.len() == 2 && is_time_zone_call(r) {
+        let args = args.clone();
+        *expr.node = ExprNode::Send {
+            recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
+            method: Symbol::from("zone_strptime"),
+            args,
+            block: None,
+            parenthesized: true,
+        };
+        return;
+    }
     if method.as_str() != "parse" || args.len() != 1 {
         return;
     }
@@ -11131,7 +13567,7 @@ fn emit_library_class_pair_in(
     out_path: PathBuf,
 ) -> Vec<EmittedFile> {
     let rb = emit_library_class_decl_in(lc, app, classes, factories, out_path.clone(), &[], &[]);
-    let rbs = super::rbs::emit_library_class_rbs_with_factories(lc, &out_path, classes, factories);
+    let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::with_module_self_params_untyped(lc, app), &out_path, classes, factories);
     vec![rb, rbs]
 }
 
@@ -11148,7 +13584,7 @@ pub(super) fn emit_library_class_pair_with_synthesized(
         out_path.clone(),
         synthesized_siblings,
     );
-    let rbs = super::rbs::emit_library_class_rbs_with_factories(lc, &out_path, &app.library_classes, &[]);
+    let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::with_module_self_params_untyped(lc, app), &out_path, &app.library_classes, &[]);
     vec![rb, rbs]
 }
 
@@ -11478,6 +13914,156 @@ fn render_library_method(s: &mut String, m: &MethodDef, body_pad: &str) {
     if let Some(directive) = directive {
         writeln!(s, "{body_pad}{directive} :{}", m.name).unwrap();
     }
+}
+
+/// Concern flattening (`ingest::app`) renames an overridden concern method
+/// `foo` to `__super_<foo>` (or `__super2_<foo>`, ...) so the overriding
+/// definition can chain into it. If the renamed concern method itself still
+/// calls `super` (targeting the superclass's `foo`), bare `super` would search
+/// the superclass for `__super_<foo>` and raise `NoMethodError`. Detect that
+/// shape and return the original method name `foo`.
+fn renamed_concern_super_origin<'a>(lc: &LibraryClass, m: &'a MethodDef) -> Option<&'a str> {
+    if m.receiver != MethodReceiver::Instance || lc.parent.is_none() {
+        return None;
+    }
+    let rest = m.name.as_str().strip_prefix("__super")?;
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    let orig = rest.strip_prefix('_')?;
+    if orig.is_empty() {
+        return None;
+    }
+    lc.methods
+        .iter()
+        .any(|other| other.receiver == MethodReceiver::Instance && other.name.as_str() == orig)
+        .then_some(orig)
+}
+
+fn expr_contains_super(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Super { .. });
+    if !found {
+        e.node.for_each_child(&mut |c| {
+            if !found && expr_contains_super(c) {
+                found = true;
+            }
+        });
+    }
+    found
+}
+
+fn rewrite_renamed_concern_super(
+    e: &mut Expr,
+    class_name: &ClassId,
+    orig_method: &str,
+    params: &[crate::dialect::Param],
+    block_param: Option<&crate::dialect::Param>,
+) {
+    if let ExprNode::Super { args, block: super_block } = &*e.node {
+        let span = e.span;
+        let mut const_path: Vec<Symbol> = vec![Symbol::from("")];
+        const_path.extend(
+            class_name
+                .0
+                .as_str()
+                .trim_start_matches("::")
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .map(Symbol::from),
+        );
+        let owner = Expr::new(span, ExprNode::Const { path: const_path });
+        let superclass = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(owner),
+                method: Symbol::from("superclass"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let unbound = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(superclass),
+                method: Symbol::from("instance_method"),
+                args: vec![Expr::new(
+                    span,
+                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from(orig_method) } },
+                )],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let mut call_args = vec![Expr::new(span, ExprNode::SelfRef)];
+        let is_forwarding = args.is_none() && params.iter().any(|p| p.forwarding);
+        let block = if let Some(b) = super_block {
+            let mut cloned = b.clone();
+            rewrite_renamed_concern_super(&mut cloned, class_name, orig_method, params, block_param);
+            Some(cloned)
+        } else if is_forwarding {
+            None
+        } else {
+            block_param.and_then(|bp| {
+                (!bp.name.as_str().is_empty()).then(|| {
+                    Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: bp.name.clone() })
+                })
+            })
+        };
+        match args {
+            Some(explicit) => {
+                let mut cloned = explicit.clone();
+                for arg in &mut cloned {
+                    rewrite_renamed_concern_super(arg, class_name, orig_method, params, block_param);
+                }
+                call_args.extend(cloned);
+            }
+            None if is_forwarding => {
+                call_args.push(Expr::new(span, ExprNode::ForwardArgs));
+            }
+            None => {
+                let var = |n: &Symbol| {
+                    Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: n.clone() })
+                };
+                let mut kw_entries: Vec<(Expr, Expr)> = Vec::new();
+                for p in params {
+                    if p.keyword {
+                        if p.rest {
+                            if !p.name.as_str().is_empty() {
+                                kw_entries.push((
+                                    Expr::new(span, ExprNode::KeywordSplat { value: var(&p.name) }),
+                                    Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                                ));
+                            }
+                        } else {
+                            kw_entries.push((
+                                Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: p.name.clone() } }),
+                                var(&p.name),
+                            ));
+                        }
+                    } else if p.rest {
+                        if !p.name.as_str().is_empty() {
+                            call_args.push(Expr::new(span, ExprNode::Splat { value: var(&p.name) }));
+                        }
+                    } else if !p.name.as_str().is_empty() {
+                        call_args.push(var(&p.name));
+                    }
+                }
+                if !kw_entries.is_empty() {
+                    call_args.push(Expr::new(span, ExprNode::Hash { entries: kw_entries, kwargs: true }));
+                }
+            }
+        }
+        *e.node = ExprNode::Send {
+            recv: Some(unbound),
+            method: Symbol::from("bind_call"),
+            args: call_args,
+            block,
+            parenthesized: true,
+        };
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| {
+        rewrite_renamed_concern_super(c, class_name, orig_method, params, block_param);
+    });
 }
 
 /// Assemble a library class's Ruby file with its requires and declarations.
@@ -11891,6 +14477,33 @@ fn emit_library_class_decl_inner(
         }
         paths.iter().filter_map(|p| resolve(p, load_time)).collect()
     };
+    let resolve_factory_const = |fc_val: &Expr, factory: &LibraryClass| -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut load_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+        walk_load_time_paths(fc_val, factory, &mut BTreeSet::new(), &mut load_paths);
+        let mut reached: BTreeSet<Vec<String>> = BTreeSet::new();
+        walk_load_time_callee_paths(fc_val, Some((factory, MethodReceiver::Class)), classes, &mut BTreeSet::new(), &mut reached, 6);
+        let own = source_gem_dir(app, lc);
+        let gems: BTreeSet<String> = reached
+            .iter()
+            .filter_map(|path| classes.iter().find(|c| c.name.0.as_str() == path.join("::")))
+            .chain(load_time_callee_receivers(fc_val, classes))
+            .filter_map(|c| source_gem_dir(app, c))
+            .filter(|g| own.as_ref() != Some(g))
+            .collect();
+        for c in classes.iter().filter(|c| source_gem_dir(app, c).is_some_and(|g| gems.contains(&g))) {
+            reached.insert(c.name.0.as_str().split("::").map(str::to_string).collect());
+        }
+        load_paths.extend(reached);
+        let load_reqs: BTreeSet<String> = load_paths.iter().filter_map(|p| resolve(p, true)).collect();
+        let mut all_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+        walk_const_paths(fc_val, &mut all_paths);
+        let stored_reqs: BTreeSet<String> = all_paths
+            .iter()
+            .filter_map(|p| resolve(p, false))
+            .filter(|r| !load_reqs.contains(r))
+            .collect();
+        (load_reqs, stored_reqs)
+    };
     // Initializers and eager constants share the source's load-time order,
     // including when a dependency requires closing and reopening the class.
     enum BodyItem<'a> {
@@ -11999,6 +14612,7 @@ fn emit_library_class_decl_inner(
     // Every require the file needs at its TOP: the class-body calls and
     // deferred constants (both run at load), and the method bodies.
     let mut body_requires: BTreeSet<String> = BTreeSet::new();
+    let mut tail_requires: BTreeSet<String> = BTreeSet::new();
     // Not a call the body drops (a Concern's `included do` the splice could not
     // carry, reported as a residue): it never runs in this file, so what it names
     // is no load-time need of it. Requiring it anyway closes a cycle against the
@@ -12014,6 +14628,13 @@ fn emit_library_class_decl_inner(
     }
     for &i in &deferred {
         body_requires.extend(resolve_all(&lc.constants[i].1, true));
+        if let Some(factory) = lifted_data_factory(lc, lc.constants[i].0.as_str(), classes, factories) {
+            for (_, fc_val) in &factory.constants {
+                let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
+                body_requires.extend(load_reqs);
+                tail_requires.extend(stored_reqs);
+            }
+        }
     }
     // Not every method body at load: only what an initializer reaches, or a body-only edge closes a cycle (devise.rb, url_helpers.rb).
     if initializers_call_self {
@@ -12057,6 +14678,12 @@ fn emit_library_class_decl_inner(
         .filter(|class| **class != name && descends(class))
         .filter_map(|class| resolve(&class.split("::").map(str::to_string).collect(), false))
         .collect();
+    // A base class with subclasses (e.g. `ApplicationController`) that renders
+    // a view must require `app/views` AFTER the class body: a view can require
+    // one of its subclasses, and loading `app/views` at the top would reopen the
+    // subclass before `class ApplicationController` is defined.
+    let has_subclasses = !subclass_requires.is_empty() || parents.values().any(|p| *p == name);
+    let views_require = has_subclasses.then(|| relpath(&out_dir, "app/views"));
     let mut tail_requires: BTreeSet<String> = BTreeSet::new();
     let factory_methods: Vec<&MethodDef> = lc
         .constants
@@ -12077,7 +14704,7 @@ fn emit_library_class_decl_inner(
             body_requires.extend(paths.iter().filter_map(|p| resolve(p, true)));
         } else {
             for r in resolve_all(&m.body, false) {
-                if subclass_requires.contains(&r) {
+                if subclass_requires.contains(&r) || views_require.as_ref() == Some(&r) {
                     tail_requires.insert(r);
                 } else {
                     body_requires.insert(r);
@@ -12216,14 +14843,28 @@ fn emit_library_class_decl_inner(
     // looks at this class's constants is churn (lobsters' `Markdowner`
     // requiring `user`), so the trigger is a required file whose own
     // load-time code reads one of the constants above it.
-    let per_body: Vec<BTreeSet<String>> =
-        body.iter().map(|(_, item)| match item {
-            BodyItem::Constant(_, expr) | BodyItem::Initializer(expr) | BodyItem::Call(expr) => {
+    let mut per_body: Vec<BTreeSet<String>> = Vec::with_capacity(body.len());
+    for (_, item) in &body {
+        let reqs = match item {
+            BodyItem::Constant(i, expr) => {
+                let mut reqs = resolve_all(expr, true);
+                if let Some(factory) = lifted_data_factory(lc, lc.constants[*i].0.as_str(), classes, factories) {
+                    for (_, fc_val) in &factory.constants {
+                        let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
+                        reqs.extend(load_reqs);
+                        tail_requires.extend(stored_reqs);
+                    }
+                }
+                reqs
+            }
+            BodyItem::Initializer(expr) | BodyItem::Call(expr) => {
                 resolve_all(expr, true)
             }
             BodyItem::Include(inc) | BodyItem::Load(inc) => late_require(inc),
             BodyItem::Method(_) => BTreeSet::new(),
-        }).collect();
+        };
+        per_body.push(reqs);
+    }
     let mut splits = std::collections::BTreeMap::new();
     for p in 1..per_body.len() {
         let mut before: BTreeSet<String> = body_requires.clone();
@@ -12258,7 +14899,7 @@ fn emit_library_class_decl_inner(
     }
     body_requires.retain(|r| !requires.contains(r));
     requires.extend(body_requires);
-    tail_requires.retain(|r| !requires.contains(r));
+    tail_requires.retain(|r| !requires.contains(r) && !deferred_requires.contains(r));
     for r in &requires {
         writeln!(s, "require_relative {r:?}").unwrap();
     }
@@ -12334,7 +14975,9 @@ fn emit_library_class_decl_inner(
                 ))
             })
             .collect();
-        format!("Data.define({})", members.join(", "))
+        // A generated base stands in its subclass's namespace, which can have a `Data` of its own.
+        let root = if lc.generated_base_owner().is_some() { "::" } else { "" };
+        format!("{root}Data.define({})", members.join(", "))
     });
     // A split reopens the class later in the file, without the factory.
     let open_header = |s: &mut String, factory: Option<&str>| {
@@ -12591,13 +15234,18 @@ fn emit_library_class_decl_inner(
                     crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
                         call.span, None, "Data.define", "delegate in a Data.define block could not be lowered"));
                 }
-                // A nested module an include names is written ahead of the factory, as the owner's own includes ask.
+                // A nested module an include or constant initializer names is written ahead of the factory.
                 for include in &factory.includes {
                     nested.borrow_mut().write_include(s, depth, lc, include);
                 }
+                for (_, fc_val) in &factory.constants {
+                    nested.borrow_mut().write_expr(s, depth, factory, fc_val);
+                }
                 writeln!(s, "{body_pad}{} = {rendered} do", cname.as_str()).unwrap();
-                // Each `include A, B` as one call, among the methods where the block wrote it: Ruby includes a call's
-                // arguments last first, and an `included` hook may read a method defined above it.
+                // Each `include A, B` and `const_set(:NAME, val)` interleaved among the methods in source
+                // order: Ruby includes a call's arguments last first, an `included` hook may read a method
+                // or constant defined above it, and a `const_set` initializer may call a singleton method
+                // or rely on an include written above it.
                 let mut groups: Vec<(u32, Vec<&str>)> = Vec::new();
                 for (i, include) in factory.includes.iter().enumerate() {
                     let start = factory.include_spans.get(i).map_or(0, |span| span.start);
@@ -12606,17 +15254,86 @@ fn emit_library_class_decl_inner(
                         _ => groups.push((start, vec![include.0.as_str()])),
                     }
                 }
-                let mut pending = groups.into_iter().peekable();
-                for method in &factory.methods {
-                    while let Some((_, names)) = pending.next_if(|(at, _)| *at <= method.name_span.start) {
+                let factory_span = match factory.origin {
+                    Some(crate::dialect::LibraryClassOrigin::DataFactory { declaration_span })
+                        if !declaration_span.is_synthetic() =>
+                    {
+                        Some(declaration_span)
+                    }
+                    _ => None,
+                };
+                let in_factory_block = |span: crate::span::Span| match factory_span {
+                    Some(ds) => !span.is_synthetic() && span.file == ds.file && span.start >= ds.start && span.start <= ds.end,
+                    None => false,
+                };
+                let mut block_constants: Vec<(&Symbol, &Expr)> = Vec::new();
+                let mut below_constants: Vec<(&Symbol, &Expr)> = Vec::new();
+                for (fc_name, fc_val) in &factory.constants {
+                    if in_factory_block(fc_val.span) {
+                        block_constants.push((fc_name, fc_val));
+                    } else {
+                        below_constants.push((fc_name, fc_val));
+                    }
+                }
+                enum FactoryStmt<'a> {
+                    Include(Vec<&'a str>),
+                    Const(&'a Symbol, &'a Expr),
+                }
+                let mut stmts: Vec<(u32, FactoryStmt<'_>)> = groups
+                    .into_iter()
+                    .map(|(at, names)| (at, FactoryStmt::Include(names)))
+                    .chain(
+                        block_constants
+                            .into_iter()
+                            .map(|(fc_name, fc_val)| (fc_val.span.start, FactoryStmt::Const(fc_name, fc_val))),
+                    )
+                    .collect();
+                stmts.sort_by_key(|(at, _)| *at);
+                let mut pending = stmts.into_iter().peekable();
+                let write_stmt = |s: &mut String, stmt: FactoryStmt<'_>| match stmt {
+                    FactoryStmt::Include(names) => {
                         writeln!(s, "{body_pad}  include {}", names.join(", ")).unwrap();
+                    }
+                    FactoryStmt::Const(fc_name, fc_val) => {
+                        writeln!(s, "{body_pad}  const_set(:{}, {})", fc_name.as_str(), super::expr::emit_arg(fc_val)).unwrap();
+                    }
+                };
+                let mut owner_methods: Vec<&MethodDef> = Vec::new();
+                let mut other_methods: Vec<&MethodDef> = Vec::new();
+                for method in &factory.methods {
+                    let in_owner = match factory_span {
+                        Some(ds) => {
+                            !method.name_span.is_synthetic()
+                                && method.name_span.file == ds.file
+                                && method.name_span.start >= ds.start
+                                && method.name_span.start <= ds.end
+                        }
+                        None => !method.name_span.is_synthetic(),
+                    };
+                    if in_owner {
+                        owner_methods.push(method);
+                    } else {
+                        other_methods.push(method);
+                    }
+                }
+                owner_methods.sort_by_key(|m| m.name_span.start);
+                for method in owner_methods {
+                    while let Some((_, stmt)) = pending.next_if(|(at, _)| *at <= method.name_span.start) {
+                        write_stmt(s, stmt);
                     }
                     render_library_method(s, method, &format!("{body_pad}  "));
                 }
-                for (_, names) in pending {
-                    writeln!(s, "{body_pad}  include {}", names.join(", ")).unwrap();
+                for (_, stmt) in pending {
+                    write_stmt(s, stmt);
+                }
+                for method in other_methods {
+                    render_library_method(s, method, &format!("{body_pad}  "));
                 }
                 writeln!(s, "{body_pad}end").unwrap();
+                // `X::NAME = …` below the factory: in its block, a bare write would be the owner's.
+                for (name, value) in below_constants {
+                    writeln!(s, "{body_pad}{}::{} = {}", cname.as_str(), name.as_str(), super::emit_expr(value).trim_end()).unwrap();
+                }
                 continue;
             }
             // One of the class's `class << self` is its singleton
@@ -12756,16 +15473,44 @@ fn emit_library_class_decl_inner(
         if render_conditional(s, m) {
             return;
         }
+        // On CRuby/JRuby, a tableless `ActiveModel::Model`/`Validations` class
+        // does not inherit `ActiveRecord::Base#errors`, so wrap its synthetic
+        // `@errors` accumulator in `ActiveRecord::Base::ErrorMessages` just
+        // like `ActiveRecord::Base#errors` on the overlay.
+        if app.native_object_extend
+            && lc.parent.is_none()
+            && m.receiver == MethodReceiver::Instance
+            && m.name.as_str() == "errors"
+            && m.name_span.is_synthetic()
+            && m.params.is_empty()
+            && lc.methods.iter().any(|other| other.receiver == MethodReceiver::Instance && other.name.as_str() == "error_details")
+        {
+            writeln!(s, "{body_pad}def errors").unwrap();
+            writeln!(s, "{body_pad}  e = @errors").unwrap();
+            writeln!(s, "{body_pad}  return @errors = ActiveRecord::Base::ErrorMessages.new(self, ActiveRecord::Base::NO_ERROR_MESSAGES) if e.nil?").unwrap();
+            writeln!(s, "{body_pad}  @errors = ActiveRecord::Base::ErrorMessages.new(self, e) if e.instance_of?(Array)").unwrap();
+            writeln!(s, "{body_pad}  @errors").unwrap();
+            writeln!(s, "{body_pad}end").unwrap();
+            return;
+        }
+        let mut owned: Option<MethodDef> = None;
         if lc.data_define().is_some_and(|(_, span)| m.name_span.file == span.file && m.name_span.start >= span.start && m.name_span.end <= span.end) {
-            let mut m = m.clone();
-            m.body = top_level(&m.body);
-            for param in m.params.iter_mut().chain(m.block_param.iter_mut()) {
+            let mut copy = m.clone();
+            copy.body = top_level(&copy.body);
+            for param in copy.params.iter_mut().chain(copy.block_param.iter_mut()) {
                 param.default = param.default.as_ref().map(&top_level);
             }
-            render_library_method(s, &m, &body_pad);
-        } else {
-            render_library_method(s, m, &body_pad);
+            owned = Some(copy);
         }
+        if let Some(orig) = renamed_concern_super_origin(lc, m)
+            && expr_contains_super(&owned.as_ref().unwrap_or(m).body)
+        {
+            let copy = owned.get_or_insert_with(|| m.clone());
+            let params = copy.params.clone();
+            let block_param = copy.block_param.clone();
+            rewrite_renamed_concern_super(&mut copy.body, &lc.name, orig, &params, block_param.as_ref());
+        }
+        render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
     };
     let render_body = |s: &mut String, items: &[(u32, BodyItem<'_>)]| {
         for (_, item) in items {
@@ -14176,6 +16921,9 @@ pub(super) fn file_owner(name: &str, app: &App, classes: &[LibraryClass]) -> Str
 /// the MODEL `Account` — whose file then referenced a constant nothing
 /// had loaded. Both sides ask this now.
 fn owns_a_file(name: &str, app: &App, classes: &[LibraryClass]) -> bool {
+    if is_model_named(name, app) {
+        return false;
+    }
     library_classes_named(name, app, classes).iter().any(|c| !c.is_module)
 }
 
@@ -14867,7 +17615,7 @@ fn walk_load_time_callee_paths(
     }
 
     // A closure called right there (`-> { … }.call`) runs now: its body is walked as the expression's.
-    if let Some(closure) = invoked_lambda(e) {
+    if let Some((closure, is_proc)) = invoked_lambda(e) {
         let body = match &*closure.node {
             ExprNode::Lambda { body, .. } => body,
             _ => closure,
@@ -14875,40 +17623,8 @@ fn walk_load_time_callee_paths(
         walk_load_time_callee_paths(body, current, classes, visited, out, depth);
         // ...and the defaults the call leaves to run: an optional positional past what it passes (a closure fills
         // its required ones first), a keyword it does not name
-        if let (ExprNode::Lambda { params, extra_params, rest_param, .. }, ExprNode::Send { args, .. }) = (&*closure.node, &*e.node) {
-            let given = args.iter().filter(|a| !matches!(&*a.node, ExprNode::Hash { .. } | ExprNode::KeywordSplat { .. })).count();
-            // (a splat or a `...` passes a count not known here, and a rest parameter's trailing required ones take
-            // arguments ahead of an optional: every default may run)
-            // (nor does one argument to a proc, which unpacks an Array over several parameters)
-            let proc_one = given == 1
-                && params.len() + extra_params.iter().filter(|p| !p.keyword).count() > 1
-                && matches!(&*e.node, ExprNode::Send { recv: Some(r), .. } if matches!(&*r.node, ExprNode::Send { method, .. } if method.as_str() == "proc"));
-            let splat = rest_param.is_some()
-                || proc_one
-                || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::ForwardArgs));
-            let named: Vec<&str> = match args.last().map(|a| &*a.node) {
-                Some(ExprNode::Hash { entries, kwargs: true }) if !entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::KeywordSplat { .. })) => entries
-                    .iter()
-                    .filter_map(|(k, _)| match &*k.node {
-                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let mut optional = 0;
-            for p in extra_params {
-                let Some(default) = p.default.as_ref() else { continue };
-                let runs = if p.keyword {
-                    !named.contains(&p.name.as_str())
-                } else {
-                    optional += 1;
-                    splat || params.len() + optional > given
-                };
-                if runs {
-                    walk_load_time_callee_paths(default, current, classes, visited, out, depth);
-                }
-            }
+        for default in invoked_lambda_active_defaults(e, closure, is_proc) {
+            walk_load_time_callee_paths(default, current, classes, visited, out, depth);
         }
     }
     // Not into a closure otherwise: stored, it runs later.
@@ -14927,6 +17643,64 @@ fn source_gem_dir(app: &App, c: &LibraryClass) -> Option<String> {
     let path = app.source_path(file)?;
     let (_, rest) = path.split_once("source_gems/")?;
     Some(rest.split('/').next()?.to_string())
+}
+
+/// The classes of `classes` a load-time call in `e` names as its receiver,
+/// skipping stored closure bodies while walking immediately invoked closures.
+fn load_time_callee_receivers<'c>(e: &Expr, classes: &'c [LibraryClass]) -> Vec<&'c LibraryClass> {
+    let mut out = Vec::new();
+    fn walk<'c>(e: &Expr, classes: &'c [LibraryClass], out: &mut Vec<&'c LibraryClass>) {
+        if let Some((closure, is_proc)) = invoked_lambda(e) {
+            if let ExprNode::Lambda { body, .. } = &*closure.node {
+                for default in invoked_lambda_active_defaults(e, closure, is_proc) {
+                    walk(default, classes, out);
+                }
+                walk(body, classes, out);
+            } else {
+                walk(closure, classes, out);
+            }
+        }
+        if matches!(&*e.node, ExprNode::Lambda { .. }) {
+            return;
+        }
+        if let ExprNode::Send { recv, method, args, block, .. } = &*e.node {
+            if let Some(r) = recv
+                && let ExprNode::Const { path } = &*r.node
+            {
+                let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+                if let Some(c) = classes.iter().find(|c| c.name.0.as_str() == name) {
+                    out.push(c);
+                }
+            }
+            for child in recv.iter().chain(args.iter()) {
+                walk(child, classes, out);
+            }
+            let stores_block = matches!(method.as_str(), "proc" | "lambda")
+                || (method.as_str() == "new"
+                    && matches!(
+                        recv.as_ref().map(|r| &*r.node),
+                        Some(ExprNode::Const { path })
+                            if path.iter().filter(|p| !p.as_str().is_empty()).map(|p| p.as_str()).eq(["Proc"])
+                    ));
+            if !stores_block && let Some(block) = block {
+                match &*block.node {
+                    ExprNode::Lambda { extra_params, body, .. } => {
+                        for p in extra_params {
+                            if let Some(default) = &p.default {
+                                walk(default, classes, out);
+                            }
+                        }
+                        walk(body, classes, out);
+                    }
+                    _ => walk(block, classes, out),
+                }
+            }
+            return;
+        }
+        e.node.for_each_child(&mut |child| walk(child, classes, out));
+    }
+    walk(e, classes, &mut out);
+    out
 }
 
 /// The classes of `classes` a call in `e` names as its receiver (`TZInfo::Timezone.all`).
@@ -15893,6 +18667,87 @@ fn boolean_cast_body(col: &Symbol) -> Expr {
 // benchmark's build-then-render flows are unaffected).
 /// Synthesize runtime batch loaders when includes hints occur, leaving
 /// associations whose restrictions cannot be preserved to their lazy readers.
+/// Synthesize `def self._missing_join(assoc)` on every model class with
+/// associations so CRuby's runtime `Relation#missing(:assoc)` and
+/// `Relation#associated(:assoc)` (`where.missing` / `where.associated`) can
+/// resolve association LEFT OUTER JOIN SQL + target primary key even on
+/// dynamic relation receivers.
+pub(crate) fn apply_missing_join_lowering(lcs: &mut [LibraryClass], app: &App) {
+    if app.models.is_empty() {
+        return;
+    }
+    let reg = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+    let specs = reg.missing_joins();
+    if specs.is_empty() {
+        return;
+    }
+    let parents = reg.model_parents();
+    let mut by_model: std::collections::BTreeMap<&ClassId, std::collections::BTreeMap<&str, (&str, &str)>> =
+        std::collections::BTreeMap::new();
+    for ((model, assoc), (join_sql, pk_col)) in specs {
+        by_model
+            .entry(model)
+            .or_default()
+            .insert(assoc.as_str(), (join_sql.as_str(), pk_col.as_str()));
+    }
+    let mut declared_by_model: std::collections::BTreeMap<&ClassId, std::collections::BTreeSet<&str>> =
+        std::collections::BTreeMap::new();
+    for m in &app.models {
+        let set = declared_by_model.entry(&m.name).or_default();
+        for a in m.associations() {
+            set.insert(a.name().as_str());
+        }
+    }
+    for lc in lcs.iter_mut() {
+        if lc.methods.iter().any(|m| m.name.as_str() == "_missing_join" && m.receiver == MethodReceiver::Class) {
+            continue;
+        }
+        let mut merged: std::collections::BTreeMap<&str, (&str, &str)> = std::collections::BTreeMap::new();
+        let mut had_declared_shadow = false;
+        let chain: Vec<&ClassId> = std::iter::successors(Some(&lc.name), |c| parents.get(*c))
+            .take(parents.len() + 1)
+            .collect();
+        for class in chain.into_iter().rev() {
+            // A subclass redeclaring an ancestor's association (even with an
+            // unrenderable scope or unsupported kind removed by `scope_join_tails`)
+            // shadows the parent's `_missing_join` spec rather than inheriting it.
+            if let Some(declared) = declared_by_model.get(class) {
+                for &assoc in declared {
+                    if merged.remove(assoc).is_some() {
+                        had_declared_shadow = true;
+                    }
+                }
+            }
+            if let Some(entries) = by_model.get(class) {
+                for (&assoc, &pair) in entries {
+                    merged.insert(assoc, pair);
+                }
+            }
+        }
+        if merged.is_empty() && !had_declared_shadow {
+            continue;
+        }
+        let src = if merged.is_empty() {
+            String::from("def self._missing_join(_assoc)\n  nil\nend\n")
+        } else {
+            let mut s = String::from("def self._missing_join(assoc)\n  case assoc\n");
+            for (assoc, (join_sql, pk_col)) in merged {
+                s.push_str(&format!(
+                    "  when :{assoc}\n    [{}, {}]\n",
+                    super::expr::ruby_str_literal(join_sql),
+                    super::expr::ruby_str_literal(pk_col),
+                ));
+            }
+            s.push_str("  else\n    nil\n  end\nend\n");
+            s
+        };
+        let parsed = crate::runtime_src::parse_methods(&src).unwrap_or_else(|e| {
+            panic!("apply_missing_join_lowering: generated source failed to parse: {e}\n{src}")
+        });
+        lc.methods.extend(parsed);
+    }
+}
+
 pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::Association;
 
@@ -15940,6 +18795,73 @@ pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
             }) {
                 continue; // user-defined names win
             }
+            m.enclosing_class = Some(lc.name.0.clone());
+            lc.methods.push(m);
+        }
+    }
+}
+
+/// Synthesize `def self._join_tail(assoc)` on every model class that declares
+/// at least one resolvable association join in `scope_chain::build_assoc_registry`.
+/// Consumed by `ActiveRecord::Relation#join_fragment_for` when `joins(:assoc)` /
+/// `left_joins(:assoc)` runs on a dynamic relation whose model wasn't statically
+/// known at transpile time.
+pub(crate) fn apply_join_tail_lowering(lcs: &mut [LibraryClass], app: &App) {
+    if app.models.is_empty() {
+        return;
+    }
+    let reg = crate::lower::scope_chain::build_assoc_registry(&app.models);
+    let tails = reg.export_join_tails(&app.models);
+    let mut by_model: HashMap<&str, Vec<(&str, Option<&str>)>> = HashMap::default();
+    let mut declared_by_model: HashMap<&str, BTreeSet<&str>> = HashMap::default();
+    for m in &app.models {
+        let set = declared_by_model.entry(m.name.0.as_str()).or_default();
+        for a in m.associations() {
+            set.insert(a.name().as_str());
+        }
+    }
+    for (&model_name, assocs) in &declared_by_model {
+        let mut entries: Vec<(&str, Option<&str>)> = Vec::new();
+        for &assoc in assocs {
+            let tail = tails
+                .get(&(ClassId(Symbol::from(model_name)), Symbol::from(assoc)))
+                .map(|s| s.as_str());
+            entries.push((assoc, tail));
+        }
+        if !entries.is_empty() {
+            by_model.insert(model_name, entries);
+        }
+    }
+    if by_model.is_empty() {
+        return;
+    }
+    for lc in lcs.iter_mut() {
+        let Some(entries) = by_model.get_mut(lc.name.0.as_str()) else { continue };
+        if lc.methods.iter().any(|m| m.name.as_str() == "_join_tail" && m.receiver == MethodReceiver::Class) {
+            continue;
+        }
+        entries.sort_by_key(|(assoc, _)| *assoc);
+        let mut src = String::from("def self._join_tail(assoc)\n  case assoc\n");
+        for (assoc, tail) in entries.iter() {
+            match tail {
+                Some(tail) => {
+                    let node = crate::lower::scope_chain::join_sql_node(Span::synthetic(), (*tail).to_string());
+                    let rendered = match &node {
+                        ExprNode::Lit { value: Literal::Str { value } } => super::expr::ruby_str_literal(value),
+                        _ => super::expr::emit_expr(&Expr::new(Span::synthetic(), node)),
+                    };
+                    let _ = write!(src, "  when :{assoc}\n    {rendered}\n");
+                }
+                None => {
+                    let _ = write!(src, "  when :{assoc}\n    nil\n");
+                }
+            }
+        }
+        src.push_str("  else\n    super\n  end\nend\n");
+        let methods = crate::runtime_src::parse_methods(&src).unwrap_or_else(|e| {
+            panic!("apply_join_tail_lowering: generated source failed to parse: {e}\n{src}")
+        });
+        for mut m in methods {
             m.enclosing_class = Some(lc.name.0.clone());
             lc.methods.push(m);
         }
@@ -16001,6 +18923,12 @@ fn app_mentions_includes(app: &App) -> bool {
                 _ => false,
             })
         })
+        || app.test_modules.iter().any(|tm| {
+            tm.setup.as_ref().is_some_and(in_expr)
+                || tm.tests.iter().any(|t| in_expr(&t.body))
+                || tm.helpers.iter().any(|m| in_expr(&m.body))
+                || tm.inner_classes.iter().any(|lc| lc.methods.iter().any(|m| in_expr(&m.body)))
+        })
 }
 
 fn expr_mentions_includes(expr: &Expr) -> bool {
@@ -16015,12 +18943,22 @@ fn expr_mentions_includes(expr: &Expr) -> bool {
                 return;
             }
             // `Preloader.new(...).call` lowers to `Preloading.records`
-            // when the records are not one known model. That call is
-            // the only mention, and the batch loaders have to exist
-            // for it.
+            // when the records are not one known model. That call (or an
+            // unlowered `Preloader.new` in a test) may be the only mention,
+            // and the batch loaders have to exist for it.
             if method.as_str() == "records"
                 && matches!(&*recv.node, ExprNode::Const { path }
                     if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["ActiveRecord", "Preloading"]))
+            {
+                *found = true;
+                return;
+            }
+            // `Preloader.new(..., scope: ...)` stays a `Preloader.new` call rather
+            // than lowering to `Preloading.records`, and still needs the batch
+            // loaders on the target models.
+            if method.as_str() == "new"
+                && matches!(&*recv.node, ExprNode::Const { path }
+                    if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["ActiveRecord", "Associations", "Preloader"]))
             {
                 *found = true;
                 return;
@@ -16069,15 +19007,31 @@ enum PreloadKind {
     /// as the lazy reader and Rails' preloader answer.
     BelongsTo { fk: String, target: String, table: String, key_list: &'static str, default_scoped: bool },
     /// (fk column on the target, target class, `direct_select`: the
-    /// target's table and key helper when the batch can write its SELECT)
-    HasMany { fk: String, owner_key: String, target: String, direct: Option<String> },
+    /// target's table when the batch can write its SELECT, optional
+    /// polymorphic `(type_col, owner_class)` predicate, optional safe
+    /// relation scope `(starts_on_model, ruby_suffix)`).
+    HasMany {
+        fk: String,
+        owner_key: String,
+        target: String,
+        direct: Option<String>,
+        as_type: Option<(String, String)>,
+        scope_chain: Option<(bool, String)>,
+    },
     /// Scoped `has_many` whose reader's lowered relation chain depends only on
     /// `{ fk: @owner_key }` and has no `limit`/`offset`, allowing batched IN
     /// preloading with the scope's filters and orderings preserved.
     HasManyScoped { fk: String, owner_key: String, target: String, load_expr: String },
     /// `has_one` — same FK-on-target batch as has_many, installing one
     /// record (or nil) per owner through the single-record preload setter.
-    HasOne { fk: String, owner_key: String, target: String, direct: Option<String> },
+    HasOne {
+        fk: String,
+        owner_key: String,
+        target: String,
+        direct: Option<String>,
+        as_type: Option<(String, String)>,
+        scope_chain: Option<(bool, String)>,
+    },
     /// Batched form of the through-reader join:
     /// `SELECT <t>.*, <thr>.<thr_fk> AS __src FROM <t> JOIN <thr> ON
     /// <thr>.<src_fk> = <t>.id WHERE <thr>.<thr_fk> IN (...)`.
@@ -16119,9 +19073,10 @@ enum PreloadKind {
     PlainText { attr: String, owner: String },
 }
 
-/// Would `assoc`'s joined `through:` batch load rows of a model whose
-/// `default_scope` the runtime Relation applies
-/// (`lower::default_scope`): its target, or its `through:` model?
+/// Would `assoc`'s raw-SQL batch (belongs_to, `through:`) load rows of a
+/// model whose `default_scope` the runtime Relation applies
+/// (`lower::default_scope`): its target, or its `through:` model? An order
+/// is nothing to a `belongs_to`, which loads one row; `readonly` is.
 fn touches_default_scoped(model: &crate::dialect::Model, assoc: &crate::dialect::Association, app: &App) -> bool {
     use crate::dialect::Association;
     let scoped = |id: &ClassId| {
@@ -16133,10 +19088,14 @@ fn touches_default_scoped(model: &crate::dialect::Model, assoc: &crate::dialect:
         }
         _ => return false,
     };
-    // A direct batch loads through `Relation.new(<target>)`, which applies
-    // the scope itself, when a default scope applies: `batch_load` for
-    // has_many / has_one, `default_scoped` for belongs_to.
-    let Some(thr) = through else { return false };
+    // A direct has_many / has_one batch writes its own SELECT only when
+    // `Relation.new(<target>)` would add no condition, and loads through
+    // that Relation, which applies the scope itself, when a default scope
+    // applies (`batch_load`).
+    let Some(thr) = through else {
+        return matches!(assoc, Association::BelongsTo { .. })
+            && app.models.iter().any(|m| &m.name == target && crate::lower::default_scope::shows_in_one_row(m));
+    };
     scoped(target) || {
         model.associations().any(|a| {
             a.name() == thr
@@ -16155,7 +19114,6 @@ fn direct_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialect::As
     if crate::lower::assoc_primary_key::unsupported_reason(model, &app.models, assoc).is_some() {
         return None;
     }
-    let model_exists = |id: &ClassId| app.models.iter().any(|m| &m.name == id);
     match assoc {
         // A scoped one keeps its lazy reader, which finds through the
         // scope, as a scoped has_many does below. So does a polymorphic
@@ -16180,29 +19138,53 @@ fn direct_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialect::As
                 target: target.0.as_str().to_string(),
                 table: table_literal(app, target),
                 key_list: if string_key { "escape_string_list" } else { "escape_int_list" },
-                default_scoped: crate::lower::default_scope::default_scope(target_model).is_some(),
+                default_scoped: crate::lower::default_scope::shows_in_one_row(target_model),
             })
         }
-        // This loader only applies the foreign-key predicate. A scope
-        // or polymorphic owner-type restriction must stay on the lazy
-        // reader until the batch query can preserve it as well.
-        Association::HasMany { target, foreign_key, through: None, scope: None, as_interface: None, .. } => {
-            model_exists(target).then(|| PreloadKind::HasMany {
+        Association::HasMany { target, foreign_key, through: None, scope, as_interface, .. } => {
+            let target_model = app.models.iter().find(|m| &m.name == target)?;
+            let scope_chain = match scope {
+                Some(expr) => Some(preloadable_assoc_scope(expr, target_model)?),
+                None => None,
+            };
+            let as_type = as_interface.as_ref().map(|intf| {
+                (format!("{}_type", intf.as_str()), model.name.0.as_str().to_string())
+            });
+            let direct = if scope_chain.is_none() && as_type.is_none() {
+                direct_select(app, model, assoc.owner_key().as_str(), target, foreign_key.as_str())
+            } else {
+                None
+            };
+            Some(PreloadKind::HasMany {
                 fk: foreign_key.as_str().to_string(),
                 owner_key: assoc.owner_key().as_str().to_string(),
                 target: target.0.as_str().to_string(),
-                direct: direct_select(app, model, assoc.owner_key().as_str(), target, foreign_key.as_str()),
+                direct,
+                as_type,
+                scope_chain,
             })
         }
-        // Same restriction as has_many: FK-only batch. Scoped or
-        // polymorphic has_one stays on the lazy reader until the
-        // batch can preserve those predicates.
-        Association::HasOne { target, foreign_key, through: None, scope: None, as_interface: None, .. } => {
-            model_exists(target).then(|| PreloadKind::HasOne {
+        Association::HasOne { target, foreign_key, through: None, scope, as_interface, .. } => {
+            let target_model = app.models.iter().find(|m| &m.name == target)?;
+            let scope_chain = match scope {
+                Some(expr) => Some(preloadable_assoc_scope(expr, target_model)?),
+                None => None,
+            };
+            let as_type = as_interface.as_ref().map(|intf| {
+                (format!("{}_type", intf.as_str()), model.name.0.as_str().to_string())
+            });
+            let direct = if scope_chain.is_none() && as_type.is_none() {
+                direct_select(app, model, assoc.owner_key().as_str(), target, foreign_key.as_str())
+            } else {
+                None
+            };
+            Some(PreloadKind::HasOne {
                 fk: foreign_key.as_str().to_string(),
                 owner_key: assoc.owner_key().as_str().to_string(),
                 target: target.0.as_str().to_string(),
-                direct: direct_select(app, model, assoc.owner_key().as_str(), target, foreign_key.as_str()),
+                direct,
+                as_type,
+                scope_chain,
             })
         }
         _ => None,
@@ -16246,6 +19228,148 @@ fn table_literal(app: &App, class: &ClassId) -> String {
 
 /// A has_many / has_one batch's load: the target's rows whose `fk` is one
 /// of the owners' ids.
+fn preloadable_assoc_scope(scope: &Expr, target: &crate::dialect::Model) -> Option<(bool, String)> {
+    const SAFE_RELATION_METHODS: &[&str] = &[
+        "where",
+        "not",
+        "order",
+        "distinct",
+        "joins",
+        "left_joins",
+        "left_outer_joins",
+        "includes",
+        "preload",
+    ];
+    fn arg_is_pure(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit { .. } | ExprNode::Const { .. } => true,
+            ExprNode::Array { elements, .. } => elements.iter().all(arg_is_pure),
+            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| arg_is_pure(k) && arg_is_pure(v)),
+            ExprNode::Range { begin, end, .. } => {
+                begin.as_ref().is_none_or(|s| arg_is_pure(s))
+                    && end.as_ref().is_none_or(|s| arg_is_pure(s))
+            }
+            ExprNode::Send { recv, args, block: None, .. } => {
+                recv.as_ref().is_some_and(|r| arg_is_pure(r)) && args.iter().all(arg_is_pure)
+            }
+            _ => false,
+        }
+    }
+    fn scope_body_is_batch_safe(
+        e: &Expr,
+        target: &crate::dialect::Model,
+        visited: &mut Vec<Symbol>,
+    ) -> bool {
+        let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else {
+            return false;
+        };
+        if !args.iter().all(arg_is_pure) {
+            return false;
+        }
+        let m = method.as_str();
+        match recv {
+            None => {
+                if SAFE_RELATION_METHODS.contains(&m) {
+                    true
+                } else if args.is_empty() {
+                    let Some(scope) = target.scopes().find(|s| s.name.as_str() == m && s.params.is_empty()) else {
+                        return false;
+                    };
+                    if visited.contains(&scope.name) {
+                        return false;
+                    }
+                    visited.push(scope.name.clone());
+                    let ok = scope_body_is_batch_safe(&scope.body, target, visited);
+                    visited.pop();
+                    ok
+                } else {
+                    false
+                }
+            }
+            Some(inner) => {
+                SAFE_RELATION_METHODS.contains(&m) && scope_body_is_batch_safe(inner, target, visited)
+            }
+        }
+    }
+    fn reroot_safe(
+        e: &Expr,
+        target: &crate::dialect::Model,
+        starts_on_model: &mut bool,
+    ) -> Option<Expr> {
+        let ExprNode::Send { recv, method, args, block: None, parenthesized } = &*e.node else {
+            return None;
+        };
+        if !args.iter().all(arg_is_pure) {
+            return None;
+        }
+        let m = method.as_str();
+        let new_recv = match recv {
+            None => {
+                if SAFE_RELATION_METHODS.contains(&m) {
+                    *starts_on_model = false;
+                } else if args.is_empty() {
+                    let scope = target.scopes().find(|s| s.name.as_str() == m && s.params.is_empty())?;
+                    let mut visited = vec![scope.name.clone()];
+                    if !scope_body_is_batch_safe(&scope.body, target, &mut visited) {
+                        return None;
+                    }
+                    *starts_on_model = true;
+                } else {
+                    return None;
+                }
+                Expr::new(
+                    e.span,
+                    ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("__rh_preload_rel") },
+                )
+            }
+            Some(inner) => {
+                if !SAFE_RELATION_METHODS.contains(&m) {
+                    return None;
+                }
+                reroot_safe(inner, target, starts_on_model)?
+            }
+        };
+        Some(Expr::new(
+            e.span,
+            ExprNode::Send {
+                recv: Some(new_recv),
+                method: method.clone(),
+                args: args.clone(),
+                block: None,
+                parenthesized: *parenthesized,
+            },
+        ))
+    }
+    let mut starts_on_model = false;
+    let rerooted = reroot_safe(scope, target, &mut starts_on_model)?;
+    let emitted = crate::emit::ruby::expr::emit_expr(&rerooted);
+    let suffix = emitted.strip_prefix("__rh_preload_rel")?.to_string();
+    Some((starts_on_model, suffix))
+}
+
+fn fk_batch_load_scoped(
+    target: &str,
+    fk: &str,
+    direct: Option<&String>,
+    as_type: Option<&(String, String)>,
+    scope_chain: Option<&(bool, String)>,
+) -> String {
+    let hash = match as_type {
+        Some((type_col, owner_class)) => format!("{fk}: ids, {type_col}: {owner_class:?}"),
+        None => format!("{fk}: ids"),
+    };
+    if let Some((starts_on_model, suffix)) = scope_chain {
+        if *starts_on_model {
+            return format!("    loaded = {target}{suffix}.where({hash}).to_a");
+        }
+        return format!("    loaded = ActiveRecord::Relation.new({target}).where({hash}){suffix}.to_a");
+    }
+    if as_type.is_some() {
+        return format!("    loaded = ActiveRecord::Relation.new({target}).where({hash}).to_a");
+    }
+    fk_batch_load(target, fk, direct)
+}
+
 fn fk_batch_load(target: &str, fk: &str, table: Option<&String>) -> String {
     let sql_where = table.map(|table| (table.as_str(), format!("{table}.\\\"{fk}\\\" IN (\" + Db.escape_int_list(keys) + \")")));
     batch_load(target, &format!("{fk}: ids"), sql_where.as_ref().map(|(t, w)| (*t, w.as_str())))
@@ -16353,15 +19477,18 @@ fn through_hop_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialec
     }
     let hop = model.associations().filter(|a| a.name() == thr_name).last()?;
     let (hop_many, hop_target) = match direct_preload_kind(model, hop, app)? {
-        PreloadKind::HasMany { target, .. } => (true, target),
-        PreloadKind::BelongsTo { target, .. } | PreloadKind::HasOne { target, .. } => (false, target),
+        PreloadKind::HasMany { target, as_type: None, scope_chain: None, .. } => (true, target),
+        PreloadKind::BelongsTo { target, .. }
+        | PreloadKind::HasOne { target, as_type: None, scope_chain: None, .. } => (false, target),
         _ => return None,
     };
     let hop_model = app.models.iter().find(|m| m.name.0.as_str() == hop_target)?;
     let source = hop_model.through_source(assoc)?;
     let source_kind = direct_preload_kind(hop_model, source, app)?;
     let source_target = match &source_kind {
-        PreloadKind::BelongsTo { target, .. } | PreloadKind::HasMany { target, .. } | PreloadKind::HasOne { target, .. } => target,
+        PreloadKind::BelongsTo { target, .. }
+        | PreloadKind::HasMany { target, as_type: None, scope_chain: None, .. }
+        | PreloadKind::HasOne { target, as_type: None, scope_chain: None, .. } => target,
         _ => return None,
     };
     if source_target != target.0.as_str() {
@@ -16779,9 +19906,15 @@ end
             // query); its records are still answered for the next level, as
             // Rails answers `already_loaded_records`. As the belongs_to
             // batch above does.
-            PreloadKind::HasMany { fk, owner_key, target, direct } => {
+            PreloadKind::HasMany { fk, owner_key, target, direct, as_type, scope_chain } => {
                 let collect_keys = collect_owner_keys(owner_key).replace('\n', "\n  ");
-                let load = fk_batch_load(target, fk, direct.as_ref());
+                let load = fk_batch_load_scoped(target, fk, direct.as_ref(), as_type.as_ref(), scope_chain.as_ref());
+                if scope_chain.is_some() || as_type.is_some() {
+                    let _ = write!(
+                        src,
+                        "\ndef self._preload_scoped_{name}?\n  true\nend\n"
+                    );
+                }
                 let _ = write!(
                     src,
                     r#"
@@ -16821,6 +19954,10 @@ end
                 let _ = write!(
                     src,
                     r#"
+def self._preload_scoped_{name}?
+  true
+end
+
 def self._preload_batch_{name}(records)
   ids = []
   records.each do |r|
@@ -16852,9 +19989,15 @@ end
 "#
                 );
             }
-            PreloadKind::HasOne { fk, owner_key, target, direct } => {
+            PreloadKind::HasOne { fk, owner_key, target, direct, as_type, scope_chain } => {
                 let collect_keys = collect_owner_keys(owner_key).replace('\n', "\n  ");
-                let load = fk_batch_load(target, fk, direct.as_ref());
+                let load = fk_batch_load_scoped(target, fk, direct.as_ref(), as_type.as_ref(), scope_chain.as_ref());
+                if scope_chain.is_some() || as_type.is_some() {
+                    let _ = write!(
+                        src,
+                        "\ndef self._preload_scoped_{name}?\n  true\nend\n"
+                    );
+                }
                 let _ = write!(
                     src,
                     r#"
@@ -16892,6 +20035,8 @@ end
             // owner's hop records, and an owner already holding its target
             // keeps it; when every owner does, nothing runs.
             PreloadKind::ThroughHop { target, hop, hop_many, hop_model, source, source_many, one, apart, distinct, readonly } => {
+                // Not read as direct children by `Preloader#preload_scoped_assoc`: the rows hold no key of the owner.
+                let _ = write!(src, "\ndef self._preload_scoped_{name}?\n  true\nend\n");
                 let for_hops = |body: &str| {
                     if *hop_many {
                         format!("    r.{hop}_target.each do |h|\n{body}\n    end")
@@ -17238,29 +20383,38 @@ end
     let own = model.table.0.as_str();
     let mut joins = String::new();
     for (name, kind) in &targets {
-        let (table, on) = match kind {
-            // The target's own table, bare: the batch's `table` is spelled
-            // for the string literal its SELECT is written in
-            // (`table_literal`), and this JOIN is written through `{:?}`.
-            // A default-scoped target's ON clause would need its scope.
+        // The target's own table, bare: the batch's `table` is spelled for
+        // the string literal its SELECT is written in (`table_literal`),
+        // and this JOIN is written through `{:?}`.
+        let (target, on) = match kind {
+            // A belongs_to with a default-scoped target is not joined: a
+            // condition on its table needs a `joins` of the app's own.
             PreloadKind::BelongsTo { default_scoped: true, .. } => continue,
-            PreloadKind::BelongsTo { fk, target, .. } => {
-                let Some(t) = app.models.iter().find(|m| m.name.0.as_str() == target) else { continue };
-                (t.table.0.as_str().to_string(), format!("{{t}}.id = {own}.{fk}"))
-            }
-            PreloadKind::HasOne { fk, owner_key, target, .. } => {
-                let Some(t) = app.models.iter().find(|m| m.name.0.as_str() == target) else { continue };
-                (t.table.0.as_str().to_string(), format!("{{t}}.{fk} = {own}.{owner_key}"))
+            PreloadKind::BelongsTo { fk, target, .. } => (target, format!("{{t}}.id = {own}.{fk}")),
+            PreloadKind::HasOne { fk, owner_key, target, as_type: None, scope_chain: None, .. } => {
+                (target, format!("{{t}}.{fk} = {own}.{owner_key}"))
             }
             _ => continue,
         };
-        let aliased = format!("LEFT OUTER JOIN {table} {name} ON {}", on.replace("{t}", name));
-        let plain = format!("LEFT OUTER JOIN {table} ON {}", on.replace("{t}", &table));
+        let Some(t) = app.models.iter().find(|m| m.name.0.as_str() == target) else { continue };
+        let table = t.table.0.as_str().to_string();
+        let mut aliased = format!("{:?}", format!("LEFT OUTER JOIN {table} {name} ON {}", on.replace("{t}", name)));
+        let mut plain = format!("{:?}", format!("LEFT OUTER JOIN {table} ON {}", on.replace("{t}", &table)));
+        // The target's default scope ends the ON clause, as Rails writes it.
+        // It names the table itself, so under another name it chooses the
+        // rows from a table of its own.
+        if crate::lower::default_scope::narrows_a_join(t) {
+            let scope = format!("#{{{target}._default_scope_join_sql}}");
+            let key = app.schema.tables.get(&t.table.0).and_then(|t| t.columns.iter().find(|c| c.primary_key));
+            let key = key.map_or("id", |c| c.name.as_str());
+            aliased.insert_str(aliased.len() - 1, &format!(" AND {name}.{key} IN (SELECT {key} FROM {table} WHERE 1=1{scope})"));
+            plain.insert_str(plain.len() - 1, &scope);
+        }
         let names = |q: &str| format!("conditions.include?(\"\\\"{q}\\\".\")");
         let ref_marker = |q: &str| format!("conditions.include?(\"\\\"__ref_{q}\\\".\")");
         let _ = write!(
             joins,
-            "  when \"{name}\"\n    return nil if joined.include?(\"JOIN {table} \") || joined.include?(\"JOIN \\\"{table}\\\" \")\n    return {aliased:?} if {}\n    return {plain:?} if {} || {} || {}\n",
+            "  when \"{name}\"\n    return nil if joined.include?(\"JOIN {table} \") || joined.include?(\"JOIN \\\"{table}\\\" \")\n    return {aliased} if {}\n    return {plain} if {} || {} || {}\n",
             names(name),
             names(&table),
             ref_marker(name),
@@ -17298,10 +20452,89 @@ end
         );
     }
 
+    // Group plain `belongs_to` associations sharing the same `(target, table,
+    // key_list)` when a model declares 2 or more of them (e.g. multiple
+    // `*_connector` slots pointing at `Connector`): preloading several of them
+    // in one `preload_associations` call then issues a single `IN (...)` query,
+    // matching Rails' `Preloader` grouping by target class.
+    let mut bt_groups: Vec<(String, String, &'static str, bool, Vec<(String, String)>)> = Vec::new();
+    for (name, kind) in &targets {
+        if let PreloadKind::BelongsTo { fk, target, table, key_list, default_scoped } = kind {
+            if let Some(group) = bt_groups
+                .iter_mut()
+                .find(|(t, tb, kl, ds, _)| t == target && tb == table && *kl == *key_list && *ds == *default_scoped)
+            {
+                group.4.push((name.clone(), fk.clone()));
+            } else {
+                bt_groups.push((target.clone(), table.clone(), *key_list, *default_scoped, vec![(name.clone(), fk.clone())]));
+            }
+        }
+    }
+    bt_groups.retain(|(_, _, _, _, members)| members.len() >= 2);
+    for (idx, (target, table, key_list, default_scoped, members)) in bt_groups.iter().enumerate() {
+        let raw_table = app
+            .models
+            .iter()
+            .find(|m| m.name.0.as_str() == target)
+            .map_or_else(
+                || table.replace("\\\"", ""),
+                |m| m.table.0.as_str().to_string(),
+            );
+        let quoted_table = format!("\\\"{}\\\"", raw_table.replace('"', "\"\""));
+        let mut collect_arms = String::new();
+        let mut seat_arms = String::new();
+        for (name, fk) in members {
+            let _ = write!(
+                collect_arms,
+                "      when :{name}\n        unless r.{name}_loaded?\n          v = r[:{fk}]\n          ids << v unless v.nil? || v == 0\n        end\n"
+            );
+            let _ = write!(
+                seat_arms,
+                "      when :{name}\n        r._preload_{name}(by_id[r[:{fk}]]) unless r.{name}_loaded?\n"
+            );
+        }
+        let load = if *default_scoped {
+            format!(
+                "    ActiveRecord::Relation.new({target}).drop_inherited_scope!.where({{id: ids}}).to_a.each do |rec|\n      by_id[rec.id] = rec\n    end"
+            )
+        } else {
+            format!(
+                "    adapter = ActiveRecord.adapter\n    adapter.each_row(\"SELECT {quoted_table}.* FROM {quoted_table} WHERE {quoted_table}.\\\"id\\\" IN (\" + Db.{key_list}(ids) + \")\") do |row|\n      rec = {target}.instantiate(row)\n      by_id[rec.id] = rec\n    end"
+            )
+        };
+        let _ = write!(
+            src,
+            r#"
+def self._preload_batch_bt_group_{idx}(records, names)
+  ids = []
+  names.each do |name|
+    records.each do |r|
+      case name
+{collect_arms}      end
+    end
+  end
+  ids.uniq!
+  by_id = {{}}
+  if ids.length > 0
+{load}
+  end
+  names.each do |name|
+    records.each do |r|
+      case name
+{seat_arms}      end
+    end
+  end
+  nil
+end
+"#
+        );
+    }
+
     // Spec walker — the entry point `Relation#to_a` calls. Specs are
     // Symbols, Hashes (nested: `story: :user`), or Arrays of either.
-    src.push_str(
-        r#"
+    if bt_groups.is_empty() {
+        src.push_str(
+            r#"
 def self.preload_associations(records, specs)
   return nil if records.length == 0
   specs.each do |spec|
@@ -17322,7 +20555,56 @@ def self.preload_associations(records, specs)
   nil
 end
 "#,
-    );
+        );
+    } else {
+        let mut init_groups = String::new();
+        let mut match_groups = String::new();
+        let mut flush_groups = String::new();
+        for (idx, (_, _, _, _, members)) in bt_groups.iter().enumerate() {
+            let _ = writeln!(init_groups, "  g{idx} = []");
+            let cond = members
+                .iter()
+                .map(|(n, _)| format!("spec == :{n}"))
+                .collect::<Vec<_>>()
+                .join(" || ");
+            let kw = if idx == 0 { "if" } else { "elsif" };
+            let _ = write!(match_groups, "    {kw} {cond}\n      g{idx} << spec\n");
+            let _ = write!(
+                flush_groups,
+                "  if g{idx}.length >= 2\n    _preload_batch_bt_group_{idx}(records, g{idx})\n  else\n    g{idx}.each do |name|\n      _preload_dispatch(records, name, nil)\n    end\n  end\n"
+            );
+        }
+        let _ = write!(
+            src,
+            r#"
+def self.preload_associations(records, specs)
+  return nil if records.length == 0
+{init_groups}  rest = []
+  specs.each do |spec|
+{match_groups}    else
+      rest << spec
+    end
+  end
+{flush_groups}  rest.each do |spec|
+    if spec.is_a?(Hash)
+      spec.each do |name, nested|
+        if nested.is_a?(ActiveRecord::EagerFilter)
+          _eager_dispatch(records, name, nested)
+        else
+          _preload_dispatch(records, name, nested)
+        end
+      end
+    elsif spec.is_a?(Array)
+      preload_associations(records, spec)
+    elsif !spec.nil?
+      _preload_dispatch(records, spec, nil)
+    end
+  end
+  nil
+end
+"#
+        );
+    }
 
     src
 }
