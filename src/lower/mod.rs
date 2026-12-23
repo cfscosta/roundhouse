@@ -96,6 +96,7 @@ pub mod stub_const;
 pub mod webmock;
 pub mod global_id_locate;
 pub mod record_snapshot;
+pub mod activerecord_import;
 pub mod record_clone;
 pub mod array_ordinal;
 pub mod each_with_index;
@@ -1004,7 +1005,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     stub_const::apply_stub_const_lowering(app);
     ran!("stub_const");
     crate::timings::phase("post-analyze: fused context rewrites", || {
-        fused::apply_fused_context_rewrites(app, matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel));
+        fused::apply_fused_context_rewrites(
+            app,
+            matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel),
+            matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
+        );
     });
     ran!("time_current");
     ran!("webmock");
@@ -1013,6 +1018,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("try_guard");
     record_snapshot::apply_record_snapshot_lowering(app);
     record_clone::mark_cloned_models(app);
+    activerecord_import::mark_imported_models(app);
     ran!("record_snapshot");
     method_missing_calls::apply_method_missing_calls(app, registry, target);
     dynamic_try::apply_dynamic_try(app, registry, target);

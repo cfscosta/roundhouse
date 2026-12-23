@@ -436,6 +436,9 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut Vec<LibraryClass>, app: &App) {
     // N+1 lazy reads. Runs last so nothing reprocesses the synthesized
     // bodies (no-op unless the app mentions includes).
     library::apply_preload_lowering(&mut lcs, app);
+    if !expr::spinel_app_emit_enabled() {
+        library::apply_missing_join_lowering(&mut lcs, app);
+    }
     // Runtime association join resolution: per-model `self._join_tail(assoc)`
     // from `scope_chain::build_assoc_registry`, so dynamic relations (e.g.
     // `accessible_boards.joins(:cards)`) resolve the exact same join SQL as
