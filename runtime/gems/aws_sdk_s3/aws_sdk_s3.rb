@@ -165,7 +165,23 @@ module Aws
 
       ATTEMPTS = 3
 
+      # What each operation takes here. The compiler reports any other option it can see (`lower::aws_s3`), and one it
+      # cannot raises rather than being dropped.
+      SETTINGS = [:region, :credentials, :access_key_id, :secret_access_key, :session_token, :endpoint, :force_path_style]
+      PLACE = [:bucket, :key]
+      WRITE = PLACE + [:metadata] + HEADERS.keys
+      LIST = [:bucket, :prefix, :delimiter, :max_keys, :start_after, :continuation_token]
+      SIGN = [:expires_in, :response_cache_control, :response_content_disposition, :response_content_encoding, :response_content_language, :response_content_type, :response_expires] + HEADERS.keys
+
+      def self.check(operation, options, known)
+        options.each_key do |option|
+          raise NotImplementedError, "aws-sdk-s3's `#{operation}` with `#{option}:` is not modeled" unless known.include?(option)
+        end
+        nil
+      end
+
       def initialize(options = {})
+        Client.check("new", options, SETTINGS)
         given = options[:credentials]
         id = given.nil? ? options[:access_key_id] : given.access_key_id
         secret = given.nil? ? options[:secret_access_key] : given.secret_access_key
@@ -184,30 +200,36 @@ module Aws
       end
 
       def put_object(options)
+        Client.check("put_object", options, WRITE + [:body])
         headers = { "content-type" => "application/octet-stream" }.merge(_headers(options))
         _call("PUT", options, "", headers, _bytes(options[:body]))
       end
 
       def get_object(options)
+        Client.check("get_object", options, PLACE + [:range])
         headers = options[:range].nil? ? {} : { "range" => options[:range].to_s }
         _call("GET", options, "", headers, "")
       end
 
       def head_object(options)
+        Client.check("head_object", options, PLACE)
         _call("HEAD", options, "", {}, "")
       end
 
       def delete_object(options)
+        Client.check("delete_object", options, PLACE)
         _call("DELETE", options, "", {}, "")
       end
 
       def copy_object(options)
+        Client.check("copy_object", options, WRITE + [:copy_source])
         headers = _headers(options)
         headers["x-amz-copy-source"] = options[:copy_source].to_s
         CopyOutput.new(Client.tag(_call("PUT", options, "", headers, "").body.read.to_s, "ETag"))
       end
 
       def list_objects_v2(options)
+        Client.check("list_objects_v2", options, LIST)
         asked = ["list-type=2"]
         { prefix: "prefix", delimiter: "delimiter", max_keys: "max-keys", start_after: "start-after", continuation_token: "continuation-token" }.each do |option, name|
           asked << "#{name}=#{Signer.escape(options[option])}" unless options[option].nil?
@@ -238,6 +260,7 @@ module Aws
       end
 
       def presigned(http_method, bucket, key, options)
+        Client.check("presigned_url", options, SIGN)
         expires = options[:expires_in] || 900
         raise ArgumentError, "expires_in value of #{expires} exceeds one-week maximum." if expires > 604_800
         raise ArgumentError, "expires_in value of #{expires} cannot be 0 or less." if expires <= 0

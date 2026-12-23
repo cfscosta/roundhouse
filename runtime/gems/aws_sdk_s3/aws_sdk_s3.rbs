@@ -87,6 +87,13 @@ module Aws
     class Client
       HEADERS: Hash[Symbol, String]
       ATTEMPTS: Integer
+      SETTINGS: Array[Symbol]
+      PLACE: Array[Symbol]
+      WRITE: Array[Symbol]
+      LIST: Array[Symbol]
+      SIGN: Array[Symbol]
+
+      def self.check: (String operation, Hash[Symbol, untyped] options, Array[Symbol] known) -> void
 
       def initialize: (?Hash[Symbol, untyped] options) -> void
       def put_object: (Hash[Symbol, untyped] options) -> Aws::S3::Output

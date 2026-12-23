@@ -2691,6 +2691,21 @@ fn report_optimistic_locking(app: &App, target: BuildTarget) {
     }
 }
 
+/// The S3 client on a target whose tree has none.
+fn report_aws_s3(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    for span in crate::lower::aws_s3::uses(app) {
+        emit::diagnostics::report_unsupported(
+            span,
+            target.as_str(),
+            crate::lower::aws_s3::GEM,
+            format!("the S3 client is the Ruby-family runtime's; the {} runtime ships none", target.as_str()),
+        );
+    }
+}
+
 /// The gem's bulk insert on a target whose runtime has none.
 fn report_activerecord_import(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
@@ -4546,6 +4561,7 @@ fn target_files_inner(
     report_optimistic_locking(app, target);
     report_activerecord_import(app, target);
     report_paperclip(app, target);
+    report_aws_s3(app, target);
     report_controller_layouts(app, target);
     // Snapshot the optional measurement override at the target boundary. The
     // lowerers receive a value; they never consult process-global environment.
@@ -13748,6 +13764,7 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
     let gems = [
         ("activerecord_import", crate::lower::activerecord_import::called(app)),
         ("paperclip", crate::ingest::paperclip::used(app)),
+        ("aws_sdk_s3", !crate::lower::aws_s3::uses(app).is_empty()),
     ];
     for (gem, _) in gems.into_iter().filter(|(_, used)| *used) {
         let dir = format!("runtime/gems/{gem}");
