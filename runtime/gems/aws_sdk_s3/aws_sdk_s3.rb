@@ -178,9 +178,9 @@ module Aws
         names.each do |name|
           raise ArgumentError, "missing required parameter params[:#{name}]" if options[name].nil?
         end
-        [:bucket, :key].each do |name|
-          raise ArgumentError, ":#{name} must not be blank" if names.include?(name) && options[name].to_s.strip == ""
-        end
+        raise ArgumentError, ":bucket must not be blank" if names.include?(:bucket) && options[:bucket].to_s.strip == ""
+        # A key of spaces is one.
+        raise ArgumentError, ":key must not be blank" if names.include?(:key) && options[:key].to_s == ""
         nil
       end
 
@@ -480,9 +480,9 @@ module Aws
 
       def upload_file(source, options = {})
         if source.respond_to?(:read)
-          put(options.merge({ body: source }))
+          @client.put_object(_here(options).merge({ body: source }))
         else
-          File.open(source.to_s, "rb") { |file| put(options.merge({ body: file })) }
+          File.open(source.to_s, "rb") { |file| @client.put_object(_here(options).merge({ body: file })) }
         end
         true
       end
@@ -512,7 +512,7 @@ module Aws
         return @client.copy_object(_here(options).merge({ copy_source: source })) if source.is_a?(String)
         from = source.is_a?(Object) ? { bucket: source.bucket_name, key: source.key } : source
         rest = from.reject { |name, _value| name == :bucket || name == :key }
-        @client.copy_object(_here(options.merge(rest)).merge({ copy_source: _source(from[:bucket], from[:key]) }))
+        @client.copy_object(_here(options).merge(rest).merge({ copy_source: _source(from[:bucket], from[:key]) }))
       end
 
       def move_to(target, options = {})
