@@ -835,6 +835,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("yaml", GemFate::Stdlib),
     ("zlib", GemFate::Stdlib),
     // ── Modeled (each row names where) ───────────────────────────
+    ("activerecord-import", GemFate::Modeled), // lower/activerecord_import + runtime/gems/activerecord_import: import/import!/bulk_import/bulk_import! over records, hashes and rows (not recursive, synchronize, returning, validate_with_context, track_validation_failures, batch_progress); ruby family and spinel
     ("acts_as_tenant", GemFate::Modeled), // ingest/acts_as_tenant: acts_as_tenant -> belongs_to + dynamic default_scope + create stamp; validates_uniqueness_to_tenant; ActsAsTenant as CurrentAttributes (current_tenant, with_tenant, without_tenant); set_current_tenant_through_filter (not has_global_records/through/polymorphic/require_tenant/subdomain/immutability)
     ("acts_as_votable", GemFate::Modeled), // ingest/acts_as_votable: ActsAsVotable::Vote on `votes`; acts_as_votable/acts_as_voter macros -> votes_for/votes + vote_by/liked_by/unvote_by/update_cached_votes (not vote_up_for/get_voted/association extensions)
     // Not Modeled: the catalog types Addressable::URI, but no tree has a body for it, so it runs as the gem itself.

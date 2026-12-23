@@ -447,6 +447,10 @@ mod job_rest_params;
 mod regexp_constants;
 #[path = "emit_and_run/upsert.rs"]
 mod upsert;
+#[path = "support/activerecord_import_app.rs"]
+mod activerecord_import_app;
+#[path = "emit_and_run/activerecord_import.rs"]
+mod activerecord_import;
 #[path = "emit_and_run/relation_parts.rs"]
 mod relation_parts;
 #[path = "support/relation_fork.rs"]
@@ -21737,6 +21741,8 @@ mod own_presence_method;
 mod global_id_only;
 #[path = "emit_and_run/preloader_scope.rs"]
 mod preloader_scope;
+#[path = "emit_and_run/where_associated.rs"]
+mod where_associated;
 #[path = "emit_and_run/reset_counters.rs"]
 mod reset_counters;
 #[path = "emit_and_run/console_only_definitions.rs"]

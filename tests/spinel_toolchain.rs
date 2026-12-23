@@ -1277,6 +1277,10 @@ mod ivar_yield_helper;
 mod bare_render_app;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
+#[path = "support/activerecord_import_app.rs"]
+mod activerecord_import_app;
+#[path = "spinel_toolchain/activerecord_import.rs"]
+mod activerecord_import;
 #[path = "support/count_column_app.rs"]
 mod count_column_app;
 #[path = "support/attribute_api_names_app.rs"]
