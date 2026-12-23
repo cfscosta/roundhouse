@@ -10,8 +10,8 @@ pub(crate) fn app() -> emit_and_run::Overlay {
         .write("Gemfile.lock", LOCK)
         .write("db/schema.rb", "ActiveRecord::Schema.define do\nend\n")
         .write(
-            "app/models/store.rb",
-            r#"class Store
+            "app/models/file_keeper.rb",
+            r#"class FileKeeper
   def initialize(port)
     @resource = Aws::S3::Resource.new(region: "ap-northeast-1", access_key_id: "AK", secret_access_key: "SK", endpoint: "http://127.0.0.1:#{port}", force_path_style: true)
   end
@@ -105,7 +105,7 @@ Thread.new do
   end
 end
 
-store = Store.new(port)
+store = FileKeeper.new(port)
 store.put("dir/a b.txt", "abc")
 check "read back", store.read("dir/a b.txt"), "abc"
 check "the path as sent", kept.keys, ["/b/dir/a%20b.txt"]
