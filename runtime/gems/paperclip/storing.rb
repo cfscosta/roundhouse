@@ -1,0 +1,227 @@
+# frozen_string_literal: true
+# kt-paperclip's writing side for files kept on this machine: `record.photo = file` sets the columns and makes the
+# styles, the save writes them, and a file that was replaced, cleared or destroyed goes with the save or the commit.
+# The bytes are held, not temporary files; ImageMagick's `convert` and `identify` make the styles, as in the gem.
+module Paperclip
+  class Error < StandardError
+  end
+
+  module Errors
+    class NotIdentifiedByImageMagickError < Paperclip::Error
+    end
+  end
+
+  class AdapterRegistry
+    class NoHandlerError < Paperclip::Error
+    end
+  end
+
+  # What an assignment reads of the file it is given.
+  class Source
+    attr_reader :name, :data, :content_type
+
+    def initialize(name, data, content_type)
+      @name = name
+      @data = data
+      @content_type = content_type
+    end
+
+    def self.of(file)
+      if file.is_a?(Attachment)
+        return Source.new(file.original_filename.to_s, File.binread(file.path.to_s), file.content_type.to_s)
+      end
+      name = ""
+      data = ""
+      if file.is_a?(ActionDispatch::Http::UploadedFile)
+        name = file.original_filename.to_s
+        data = file.read.to_s
+      elsif file.is_a?(StringIO)
+        name = "data"
+        file.rewind
+        data = file.read.to_s
+      elsif file.is_a?(File)
+        name = File.basename(file.path)
+        data = File.binread(file.path)
+      else
+        raise AdapterRegistry::NoHandlerError, "No handler found for #{file.inspect}"
+      end
+      data = data.b
+      Source.new(name, data, Paperclip.detect(name, data))
+    end
+  end
+
+  EMPTY_TYPE = "inode/x-empty"
+
+  # The kinds told by their first bytes, as Marcel's table has them.
+  def self.kind_of_bytes(data)
+    return "image/png" if data.start_with?("\x89PNG".b)
+    return "image/jpeg" if data.start_with?("\xFF\xD8\xFF".b)
+    return "image/gif" if data.start_with?("GIF87a".b) || data.start_with?("GIF89a".b)
+    return "image/bmp" if data.start_with?("BM".b)
+    return "image/tiff" if data.start_with?("II*\x00".b) || data.start_with?("MM\x00*".b)
+    return "application/pdf" if data.start_with?("%PDF-".b)
+    return "image/webp" if data.start_with?("RIFF".b) && data.byteslice(8, 4) == "WEBP".b
+    return "video/mp4" if data.byteslice(4, 4) == "ftyp".b
+    ""
+  end
+
+  # The type of what is in the file: its bytes' where they tell, else its name's. Not the one the browser sent.
+  def self.detect(name, data)
+    return EMPTY_TYPE if data.empty?
+    kind = kind_of_bytes(data)
+    return kind unless kind == ""
+    named = ActiveStorage.content_type_for_filename(name)
+    return named unless named == "application/octet-stream"
+    found = _run(["file", "-b", "--mime", "-"], data).split(/[:;\s]+/).first.to_s
+    found == "" ? named : found
+  end
+
+  # The answer of a command given `data`, "" where it fails.
+  def self._run(command, data)
+    out, _err, status = Open3.capture3(*command, stdin_data: data, binmode: true)
+    status.success? ? out : ""
+  rescue Errno::ENOENT
+    ""
+  end
+
+  class Attachment
+    def assign(file)
+      return self if file.is_a?(String) && file.empty?
+      source = file.nil? ? nil : Source.of(file)
+      clear
+      return self if source.nil?
+      _queued["original"] = source.data
+      _write("file_name", source.name.gsub(%r{[&$+,/:;=?@<>\[\]\{\}|\\^~%# ]}, "_"))
+      _write("content_type", source.content_type.strip)
+      _write("file_size", source.data.bytesize)
+      _write("fingerprint", Digest::MD5.hexdigest(source.data))
+      now = Time.now
+      _write("created_at", now) if _read("created_at").nil?
+      _write("updated_at", now)
+      @dirty = true
+      @spoofed = _spoofed?(source)
+      _make_styles if @options[:validate_media_type] == false || !@spoofed
+      self
+    end
+
+    def dirty?
+      @dirty ? true : false
+    end
+
+    # The files go with the next save, the columns now.
+    def clear
+      _queue_deletes
+      @queued = {}
+      @failures = []
+      ["file_name", "content_type", "file_size", "fingerprint", "created_at", "updated_at"].each { |column| _write(column, nil) }
+      nil
+    end
+
+    def destroy
+      clear
+      save
+    end
+
+    def save
+      flush_deletes unless @options[:keep_old_files]
+      _queued.each do |style, data|
+        to = path(style).to_s
+        FileUtils.mkdir_p(File.dirname(to))
+        File.binwrite(to, data)
+        File.chmod(0o666 & ~File.umask, to)
+      end
+      @queued = {}
+      @dirty = false
+      true
+    end
+
+    # Empty folders above the file go too, up to the first that holds something.
+    def flush_deletes
+      _deletes.uniq.each do |file|
+        File.delete(file) if File.exist?(file)
+        folder = File.dirname(file)
+        while Dir.exist?(folder) && Dir.empty?(folder)
+          Dir.rmdir(folder)
+          folder = File.dirname(folder)
+        end
+      end
+      @deletes = []
+      nil
+    end
+
+    # What the record's validation adds: a file that is not what its name says, a style that could not be made.
+    def failures
+      found = (@failures || []).dup
+      found.unshift("has contents that are not what they are reported to be") if @spoofed && dirty? && @options[:validate_media_type] != false
+      found
+    end
+
+    def _queued
+      @queued ||= {}
+    end
+
+    def _deletes
+      @deletes ||= []
+    end
+
+    def _queue_deletes
+      return nil if !file? || @options[:preserve_files]
+      (["original"] + styles.keys.map { |style| style.to_s }).uniq.each do |style|
+        file = path(style).to_s
+        _deletes << file if File.exist?(file)
+      end
+      nil
+    end
+
+    def _write(attribute, value)
+      column = "#{@name}_#{attribute}".to_sym
+      @instance[column] = value if @instance.class.schema_columns.include?(column)
+      nil
+    end
+
+    # The bytes' kind against the kind the name stands for; a name with no extension is not doubted.
+    def _spoofed?(source)
+      return true if source.content_type == EMPTY_TYPE
+      extension = File.extname(source.name).downcase
+      return false if extension == ""
+      named = ActiveStorage.content_type_for_filename(source.name)
+      # A name that stands for no type at all stands for none the bytes could be.
+      return true if named == "application/octet-stream" && extension != ".bin"
+      named.split("/").first != source.content_type.split("/").first
+    end
+
+    def _make_styles
+      made = {}
+      styles.each do |style, given|
+        geometry = given.is_a?(Hash) ? given[:geometry].to_s : (given.is_a?(Array) ? given[0].to_s : given.to_s)
+        begin
+          made[style.to_s] = _thumbnail(_queued["original"], geometry, _extension(style.to_s))
+        rescue Errors::NotIdentifiedByImageMagickError => e
+          @failures << e.message
+        end
+      end
+      made.each { |style, data| _queued[style] = data }
+      nil
+    end
+
+    def _thumbnail(data, geometry, format)
+      size = Paperclip._run(["identify", "-format", "%wx%h,%[exif:orientation]", "-[0]"], data)
+      raise Errors::NotIdentifiedByImageMagickError, "Could not identify image size" if size == ""
+      Paperclip._run(["convert", "-[0]", "-auto-orient"] + _transformation(size, geometry) + ["#{format}:-"], data)
+    end
+
+    # `64x64#` fills the box and cuts what is over; any other geometry is ImageMagick's own.
+    def _transformation(size, geometry)
+      return ["-resize", geometry] unless geometry.end_with?("#")
+      width, height = size.split(",").first.to_s.split("x").map { |side| side.to_f }
+      width, height = height, width if [5, 6, 7, 8].include?(size.split(",")[1].to_i)
+      wide, high = geometry.delete("#").split("x").map { |side| side.to_i }
+      across = wide / width
+      down = high / height
+      if down <= across
+        return ["-resize", "#{wide}x", "-crop", "#{wide}x#{high}+0+#{((height * across - high) / 2).to_i}", "+repage"]
+      end
+      ["-resize", "x#{high}", "-crop", "#{wide}x#{high}+#{((width * down - wide) / 2).to_i}+0", "+repage"]
+    end
+  end
+end
