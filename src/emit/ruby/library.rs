@@ -14668,6 +14668,8 @@ fn emit_library_class_decl_inner(
     // it is placed there, in the block's own order (`App::block_position`).
     let blocks: &[crate::app::IncludedBlock] = app.included_blocks.get(&lc.name).map_or(&[], Vec::as_slice);
     let in_block = |span: &crate::span::Span| app.block_position(&lc.name, *span);
+    // Where a constant or a method stands: in its block's order, else at its own position.
+    let place = |span: &crate::span::Span| in_block(span).map_or(span.start, |position| position.offset);
     let key = |span: &crate::span::Span| match (in_block(span), model_file) {
         (Some(position), _) => position.offset,
         (None, Some(file)) if span.file != file => 0,
@@ -14682,7 +14684,7 @@ fn emit_library_class_decl_inner(
         in_block(span).map_or((0, 0), |position| (position.block + 1, position.within))
     };
     let mut body: Vec<_> = eager.iter().map(|&i| {
-        (key(&lc.constants[i].1.span), BodyItem::Constant(i, &lc.constants[i].1))
+        (place(&lc.constants[i].1.span), BodyItem::Constant(i, &lc.constants[i].1))
     }).collect();
     body.extend(lc.class_ivar_initializers.iter().filter(|init| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
@@ -14752,7 +14754,7 @@ fn emit_library_class_decl_inner(
             lc.methods
                 .iter()
                 .filter(|m| method_in_ordered_body(m))
-                .map(|m| (key(&m.name_span), BodyItem::Method(m))),
+                .map(|m| (place(&m.name_span), BodyItem::Method(m))),
         );
     }
     for (slot, start) in &moved_includes {
