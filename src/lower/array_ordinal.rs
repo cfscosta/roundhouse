@@ -32,8 +32,9 @@ use crate::ty::Ty;
 
 /// `(name, index)` — activesupport's `array/access.rb`, verbatim.
 /// `first` and `last` are Ruby's own and need no rewrite.
-const ORDINALS: [(&str, i64); 4] =
-    [("second", 1), ("third", 2), ("fourth", 3), ("fifth", 4)];
+const ORDINALS: [(&str, i64); 7] = [
+    ("second", 1), ("third", 2), ("fourth", 3), ("fifth", 4), ("forty_two", 41), ("second_to_last", -2), ("third_to_last", -3),
+];
 
 /// The same rewrite over one TEST body, for `test_module_to_library`
 /// to run once that body is typed — a test's `@messages` is bound in
@@ -65,7 +66,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
     // strict target, so only an index inside it is read.
     match &recv.ty {
         Some(Ty::Array { .. }) => {}
-        Some(Ty::Tuple { elems }) if (*index as usize) < elems.len() => {}
+        Some(Ty::Tuple { elems }) if usize::try_from(*index).is_ok_and(|i| i < elems.len()) => {}
         _ => return false,
     }
     let span = expr.span;
