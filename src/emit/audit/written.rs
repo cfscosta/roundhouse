@@ -70,8 +70,9 @@ fn opens_one_of(text: &str, names: &HashSet<&str>) -> bool {
     ["class", "module"].iter().any(|keyword| {
         text.match_indices(keyword).any(|(at, _)| {
             let path = text[at + keyword.len()..].trim_start();
-            let end = path.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(path.len());
-            names.contains(last_segment(&path[..end]))
+            let end = path.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':')).unwrap_or(path.len());
+            // Not compared where the name goes on past ASCII: which characters Ruby takes there is its own to say.
+            path[end..].starts_with(|c: char| !c.is_ascii()) || names.contains(last_segment(&path[..end]))
         })
     })
 }
@@ -488,5 +489,19 @@ mod tests {
         let found = super::findings(&super::Index::of(&files), &classes, &files);
         assert_eq!(found.len(), 1);
         assert!(!found[0].span.is_synthetic());
+    }
+
+    #[test]
+    fn a_module_named_past_ascii_is_read() {
+        assert_eq!(findings("module A\u{301}\n  def self.run\n    missing\n  end\nend\n").len(), 1);
+    }
+
+    #[test]
+    fn a_file_is_read_only_if_it_opens_one_of_the_classes() {
+        let names = super::HashSet::from_iter(["Page"]);
+        assert!(super::opens_one_of("class Page\nend\n", &names));
+        assert!(super::opens_one_of("  class ::Admin::Page < Base\n", &names));
+        assert!(super::opens_one_of("module\n  Page\n", &names));
+        assert!(!super::opens_one_of("class PageList\n  Page.new\nend\n", &names));
     }
 }
