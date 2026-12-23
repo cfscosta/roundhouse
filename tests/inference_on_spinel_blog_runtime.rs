@@ -851,7 +851,9 @@ fn untyped_subexpressions_baseline() {
     // leaves `select` / `append_select_specs!` unseeded in active_record/relation.rb); relation.rbs types them.
     // +2 on `create_or_find_by` / `create_or_find_by!` yielding to an optional block
     // (`yield created` in `active_record/connection.rb`); connection.rbs types the block for the RBS-paired gate.
-    const CEILING: usize = 1701;
+    // +1 on savepoint release error re-raise (`rescue Exception => e ... raise e` in `active_record/connection.rb`
+    // so non-local `return` inside `transaction(requires_new: true)` releases its savepoint in `ensure`).
+    const CEILING: usize = 1702;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

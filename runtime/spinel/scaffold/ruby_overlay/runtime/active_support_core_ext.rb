@@ -365,28 +365,51 @@ class String
     self[0].downcase + self[1..].to_s
   end
 
-  # AS `parameterize`: downcase, squash non-alphanumerics to the
-  # separator, collapse runs, trim edges. (No transliteration pass —
-  # the corpus titles are ASCII; non-ASCII chars drop like Rails'
-  # post-transliterate "?" placeholders do under gsub.)
-  def parameterize(separator: "-")
-    # Default-separator fast path: literal regexes are compiled once and
-    # cached per call-site, where the general path below rebuilds two
-    # regexes from `Regexp.escape(separator)` on every call. `separator`
-    # is "-" for essentially every caller (Story#title_as_url et al.),
-    # so this halves both the time and the allocations of the hottest
-    # parameterize sites while staying byte-identical.
-    if separator == "-"
+  # AS `parameterize`: transliterate non-ASCII characters (when present),
+  # optionally downcase, squash non-alphanumerics to the separator, collapse
+  # runs, and trim edges. Preserves the zero-extra-work ASCII default fast path.
+  def parameterize(separator: "-", preserve_case: false)
+    if ascii_only? && separator == "-" && !preserve_case
       return downcase
         .gsub(/[^a-z0-9\-_]+/, "-")
         .gsub(/-{2,}/, "-")
         .gsub(/\A-|-\z/, "")
     end
-    downcase
-      .gsub(/[^a-z0-9\-_]+/, separator)
-      .gsub(/#{Regexp.escape(separator)}{2,}/, separator)
-      .gsub(/\A#{Regexp.escape(separator)}|#{Regexp.escape(separator)}\z/, "")
+    base = if !ascii_only? && defined?(ActiveSupport::Inflector) && ActiveSupport::Inflector.respond_to?(:transliterate)
+      ActiveSupport::Inflector.transliterate(self)
+    else
+      self
+    end
+    str = preserve_case ? base : base.downcase
+    pattern = preserve_case ? /[^a-zA-Z0-9\-_]+/ : /[^a-z0-9\-_]+/
+    return str.gsub(pattern, "") if separator.nil? || separator.empty?
+    sep_re = Regexp.escape(separator)
+    str
+      .gsub(pattern, separator)
+      .gsub(/#{sep_re}{2,}/, separator)
+      .gsub(/\A#{sep_re}|#{sep_re}\z/, "")
   end
+end
+
+module ActiveSupport
+  # Delegate compiler-lowered `ActiveSupport.parameterize(str)` to CRuby's
+  # transliterating `String#parameterize` so accented Latin characters
+  # ("Cópia" -> "copia") match Rails' `ActiveSupport::Inflector.parameterize`.
+  def self.parameterize(str, separator: "-", preserve_case: false)
+    str.to_s.parameterize(separator: separator, preserve_case: preserve_case)
+  end
+end
+
+module Inflector
+  module ParameterizeTransliterate
+    def parameterize(str, separator: "-", preserve_case: false)
+      str.to_s.parameterize(separator: separator, preserve_case: preserve_case)
+    end
+  end
+  singleton_class.prepend(ParameterizeTransliterate)
+end
+
+class String
 
   # ActiveSupport's `String#first`, `last`, `from`, `to` (core_ext/string/access.rb).
   unless method_defined?(:first)
@@ -1745,8 +1768,43 @@ if defined?(ActionText::Content)
         end
         out
       end
+
+      # Preserve document order AND duplicate blob citations in `attachable_ids`
+      # on CRuby (the shared runtime dedupes IDs for strict-target `.uniq`),
+      # matching Rails' `ActionText::Content#attachables`.
+      def attachable_ids(model_name)
+        out = []
+        attachments.each do |att|
+          sgid = att.attributes.fetch("sgid", "")
+          if sgid != "" && ActionText::SignedGlobalId.model_of(sgid) == model_name
+            id = ActionText::SignedGlobalId.id_of(sgid)
+            out << id if id != 0
+          end
+        end
+        out
+      end
     end
   end
+end
+
+# CRuby `Rails::Application` Proc parameter filters (e.g.
+# `config.filter_parameters += [->(_key, value) { ... }]`): appended to
+# `config_filter_parameters` via a prepended module so generated subclasses'
+# `def config_filter_parameters` still supply literal filters first.
+if defined?(Rails::Application)
+  module RoundhouseCrubyFilterParameterProcs
+    def add_cruby_filter_parameter_proc(filter_proc)
+      (@__rh_cruby_filter_parameter_procs ||= []) << filter_proc
+      self
+    end
+
+    def config_filter_parameters
+      base = super
+      extras = @__rh_cruby_filter_parameter_procs
+      extras && !extras.empty? ? (base + extras) : base
+    end
+  end
+  Rails::Application.prepend(RoundhouseCrubyFilterParameterProcs)
 end
 
 module ActiveSupport

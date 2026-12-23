@@ -93,6 +93,14 @@ module ActiveStorage
       end
     end
 
+    def self.find(id)
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT " + columns("b") + ' FROM "active_storage_blobs" b WHERE b.id = ' +
+        ActiveRecord.adapter.escape_value(id) + " LIMIT 1"
+      )
+      rows.length == 0 ? nil : from_row(rows[0])
+    end
+
     def persisted?
       !@id.nil? && @id != 0
     end
@@ -102,7 +110,7 @@ module ActiveStorage
       data = @pending_upload_data
       if !data.nil?
         @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, data.bytesize) : SecureRandom.base36(28) if @key.nil? || @key.empty?
-        Blob.service.upload(@key, data)
+        Blob.service.upload(@key, StringIO.new(data), checksum: @checksum)
       elsif @key.nil? || @key.empty?
         @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, @byte_size.to_i) : SecureRandom.base36(28)
       end
@@ -380,9 +388,7 @@ module ActiveStorage
         dims = defined?(ImageAnalyzer) && ImageAnalyzer.respond_to?(:dimensions) ? ImageAnalyzer.dimensions(data, ctype) : [0, 0]
         meta = metadata.is_a?(BlobMetadata) ? metadata : BlobMetadata.new(dims[0], dims[1])
         checksum = Digest::MD5.base64digest(data)
-        blob = Blob.new(0, key, fname, ctype, data.bytesize, meta, checksum)
-        blob.instance_variable_set(:@pending_upload_data, data)
-        blob
+        Blob.new(0, key, fname, ctype, data.bytesize, meta, checksum)
       end
 
       # ActiveRecord-compatible `Blob.find_by(id: ...)` / `find_by(key: ...)`

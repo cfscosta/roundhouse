@@ -83,13 +83,42 @@ module ActionView
       SafeString.new(value.to_s)
     end
 
-    # `safe_join` answers a SafeBuffer in Rails, so an `h(...)` of what it
-    # joined (a helper's, or a value handed on) leaves the markup alone.
-    # The parts are joined as the shared body joins them.
-    # Not each part escaped unless html_safe, as Rails does: an app helper's markup reaches here unmarked (the emit
-    # drops its `.html_safe`), and would be escaped.
+    # Rails' `safe_join`: flatten parts, HTML-escape any non-html_safe String
+    # (leaving SafeString markup untouched), join with the escaped separator,
+    # and mark the result html_safe (matching `safe_string_spinel.rb` and Rails).
     def self.safe_join(parts, separator = "")
-      SafeString.new(parts.join(separator))
+      sep = html_escape(separator)
+      out = +""
+      Array(parts).flatten.each_with_index do |part, i|
+        out << sep if i > 0
+        out << html_escape(part)
+      end
+      SafeString.new(out)
+    end
+
+    # HTML-producing helpers return SafeBuffer in Rails so `safe_join`, `h(...)`,
+    # and dynamic `<%= send(...) %>` calls do not double-escape their markup.
+    %i[
+      link_to link_to_raw mail_to button_to button_to_raw button_to_html
+      content_tag content_tag_html tag image_tag stylesheet_link_tag
+      javascript_include_tag csrf_meta_tags csp_meta_tag turbo_stream_from
+      hidden_field_tag text_field_tag password_field_tag email_field_tag
+      number_field_tag search_field_tag url_field_tag date_field_tag
+      file_field_tag text_area_tag options_for_select select_tag select_tag_html
+      check_box_tag radio_button_tag label_tag submit_tag time_tag
+    ].each do |m|
+      next unless singleton_class.method_defined?(m)
+      raw_name = :"__rh_raw_#{m}"
+      next if singleton_class.method_defined?(raw_name)
+      singleton_class.alias_method(raw_name, m)
+      define_singleton_method(m) do |*args, **kwargs, &block|
+        res = if kwargs.empty?
+          __send__(raw_name, *args, &block)
+        else
+          __send__(raw_name, *args, **kwargs, &block)
+        end
+        res.is_a?(String) && !res.html_safe? ? SafeString.new(res) : res
+      end
     end
 
     # Rails' `content_for?` is `present?`-based: a slot holding only
@@ -101,27 +130,6 @@ module ActionView
     # `empty?` form; blog never deposits whitespace-only slots.
     def self.content_for?(slot)
       !get_slot(slot).strip.empty?
-    end
-
-    # FormTagHelper input builders return SafeBuffer in Rails so dynamic calls
-    # (e.g. `<%= send(type, name, value, checked, ...) %>` wrapped in
-    # `html_escape(... .to_s)`) render unescaped HTML.
-    if singleton_class.method_defined?(:check_box_tag)
-      class << self
-        alias_method :__rh_raw_check_box_tag, :check_box_tag
-      end
-      def self.check_box_tag(name, *args)
-        SafeString.new(__rh_raw_check_box_tag(name, *args))
-      end
-    end
-
-    if singleton_class.method_defined?(:radio_button_tag)
-      class << self
-        alias_method :__rh_raw_radio_button_tag, :radio_button_tag
-      end
-      def self.radio_button_tag(name, value, *args)
-        SafeString.new(__rh_raw_radio_button_tag(name, value, *args))
-      end
     end
   end
 end
@@ -211,6 +219,21 @@ module ActionText
       out
     end
     private :_rh_plain_text_children
+  end
+
+  class Fragment
+    # Delegate through `Content#to_plain_text` so Nokogiri-based plain-text
+    # conversion (from `ActionTextContentPlainText`) is used consistently
+    # whether callers ask `content.to_plain_text` or `fragment.to_plain_text`.
+    def to_plain_text
+      flush_pending_removals
+      cached = @plain_text
+      return cached if !cached.nil? && @plain_text_for == @html
+      text = Content.new(@html, canonicalize: false).to_plain_text
+      @plain_text_for = @html.dup
+      @plain_text = text
+      text
+    end
   end
 
   class Content

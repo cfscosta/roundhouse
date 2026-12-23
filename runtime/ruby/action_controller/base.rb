@@ -1132,6 +1132,14 @@ module ActionController
       nil
     end
 
+    # Default fallback for `allow_browser`: strict targets answer 406 via
+    # `head(:not_acceptable)`; the CRuby overlay reopens this to render
+    # `public/406-unsupported-browser.html` and instrument
+    # `render_template.action_view` like Rails' ActionPack.
+    def render_unsupported_browser
+      head(:not_acceptable)
+    end
+
     # `response.headers["Expires"] = …` — Rails actions reach header
     # state through the response object; this controller IS its own
     # response, so `response` returns self and `headers` the extra-header
