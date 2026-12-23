@@ -868,6 +868,14 @@ module Db
     (1..n).map { |k| md.get_column_name(k) }
   end
 
+  def self._current_row(_stmt)
+    nil
+  end
+
+  def self._stmt_columns(_stmt)
+    nil
+  end
+
   def self.column_int(stmt, i)
     return stmt.row[i].to_i if stmt.replay
     stmt.rs.get_int(i + 1)

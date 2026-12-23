@@ -263,7 +263,7 @@ check("a preloaded proxy", [loaded.attachments.equal?(rows), loaded.loaded?, loa
 "##);
 }
 
-/// Dirty compares a loaded row with what it was loaded with: `attributes`, a new Hash at each call.
+/// Dirty compares a loaded row with what it was loaded with: lazy hydration keeps the raw row and builds zero Hashes until Dirty asks.
 #[test]
 fn a_loaded_row_keeps_the_hash_it_built_as_its_baseline() {
     run(r##"
@@ -278,7 +278,7 @@ hashes = lambda do |limit|
 ensure
   GC.enable
 end
-check("Hashes per loaded row", (hashes.(101) - hashes.(1)) / 100.0, 1.0)
+check("Hashes per loaded row", (hashes.(101) - hashes.(1)) / 100.0, 0.0)
 row = Message.order(:id).first
 row.attributes["title"] = "mine"
 check("after the app wrote in what `attributes` answered", [row.changed?, row.title, row.attributes["title"]], [false, "one", "one"])

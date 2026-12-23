@@ -1343,7 +1343,13 @@ module ActiveRecord
                   ActiveSupport::Notifications.respond_to?(:listening?) &&
                   ActiveSupport::Notifications.listening?("instantiation.active_record")
       start = listening ? ActiveSupport::Notifications.monotonic_now : nil
-      records = super
+      prev_batched = Thread.current[:__rh_instantiation_batched]
+      Thread.current[:__rh_instantiation_batched] = true if listening
+      begin
+        records = super
+      ensure
+        Thread.current[:__rh_instantiation_batched] = prev_batched
+      end
       if listening && records.is_a?(Array) && !records.empty?
         ActiveSupport::Notifications.publish(
           "instantiation.active_record",
@@ -2255,8 +2261,7 @@ module ActiveRecord
                 cur = owner.instance_variable_get(cc_iv).to_i
                 updated = [cur + delta, 0].max
                 owner.instance_variable_set(cc_iv, updated)
-                if owner.instance_variable_defined?(:@__last_saved_attributes) &&
-                   !owner.instance_variable_get(:@__last_saved_attributes).nil?
+                if owner._has_dirty_baseline?
                   owner.clear_attribute_change(cc.to_s)
                 end
               end
@@ -2306,6 +2311,88 @@ module ActiveRecord
   Base.prepend(AutoCachedAssocInvalidation)
 
   class Relation
+    SPLIT_JOIN_TOKEN_RE = /--[^\n]*|\/\*.*?\*\/|\/\*.*\z|'(?:''|[^'])*(?:'|\z)|"(?:""|[^"])*(?:"|\z)|\(|\)| (?:INNER|LEFT OUTER|LEFT|RIGHT OUTER|CROSS) JOIN /m
+    LEADING_JOIN_RE = /\A\s*(?:INNER|LEFT OUTER|LEFT|RIGHT OUTER|CROSS)\z/
+
+    # Fast CRuby override of `Relation#split_join_clauses` avoiding per-char
+    # String allocations when splitting SQL join fragments.
+    def split_join_clauses(frag)
+      first_join = frag.index(" JOIN ")
+      if first_join.nil? ||
+         (frag.index(" JOIN ", first_join + 6).nil? &&
+          (first_join == 0 || (first_join <= 24 && LEADING_JOIN_RE.match?(frag[0, first_join]))))
+        piece = frag.strip
+        return [] if piece.empty?
+        return [frag.include?("--") ? "#{piece}\n" : piece]
+      end
+
+      out = []
+      start = 0
+      paren_depth = 0
+      pos = 0
+      n = frag.length
+      while pos < n
+        m = SPLIT_JOIN_TOKEN_RE.match(frag, pos)
+        break unless m
+        tok = m[0]
+        m_start = m.begin(0)
+        m_end = m.end(0)
+        if tok == "("
+          paren_depth += 1
+        elsif tok == ")"
+          paren_depth -= 1 if paren_depth > 0
+        elsif paren_depth == 0 && m_start > start && tok.start_with?(" ")
+          raw_piece = frag[start, m_start - start]
+          piece = raw_piece.strip
+          out << (raw_piece.include?("--") ? "#{piece}\n" : piece) unless piece.empty?
+          start = m_start + 1
+        end
+        pos = m_end
+      end
+      if start < n
+        raw_tail = frag[start, n - start]
+        tail = raw_tail.strip
+        out << (raw_tail.include?("--") ? "#{tail}\n" : tail) unless tail.empty?
+      end
+      out
+    end
+
+    # Direct positional partial-SELECT hydration on CRuby SQLite: avoids
+    # per-row String-keyed Hash construction (`each_row`), `<Model>Row.from_raw`,
+    # and per-row `_note_unloaded` scans on queries such as `Model.select(...)`.
+    def load_records
+      return [] if @null
+      records = if @select_sql.nil? && @from.nil?
+        @model._hydrate_all(select_sql_with(@model._columns_sql))
+      else
+        sql = if @select_sql.nil? && !from_names_table?
+          if rendered_joins.length > 0 || from_contains_join?
+            raise(ArgumentError.new("from(...) without select(...) cannot project wildcard columns over joins when FROM does not name #{@table}"))
+          end
+          select_sql_with("*")
+        else
+          bound_sql
+        end
+        if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter &&
+           @model.respond_to?(:_rh_hydrate_specs) && Db.respond_to?(:_current_row)
+          @model._hydrate_selected_all(sql)
+        else
+          hydrated = []
+          adapter = ActiveRecord.adapter
+          adapter.each_row(sql) { |row| hydrated << @model.instantiate(row) }
+          hydrated
+        end
+      end
+      if @includes.length > 0 && !@skip_preloading && records.length > 0
+        @model.preload_associations(records, @includes.dup)
+      end
+      records.each { |record| record.readonly! } if @readonly
+      owner = @inverse_owner
+      name = @inverse_name
+      owner._set_inverse_from_queries(name, records) unless owner.nil? || name.nil?
+      records
+    end
+
     def create_with(value)
       rel = spawn
       if value.nil?

@@ -1719,7 +1719,7 @@ module Db
       return replay_handle(hit, sql)
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
-    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
+    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
     conn  = current_dbh
     begin_snapshot(conn)
     cache = conn.instance_variable_get(:@rh_stmt_cache)
@@ -1738,7 +1738,7 @@ module Db
         stmt = conn.prepare(sql)
       rescue StandardError
         if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-          ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+          ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
         end
         raise
       end
@@ -1752,7 +1752,7 @@ module Db
           stmt = conn.prepare(sql)
         rescue StandardError
           if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
           end
           raise
         end
@@ -1762,7 +1762,7 @@ module Db
           stmt = conn.prepare(sql)
         rescue StandardError
           if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
           end
           raise
         end
@@ -1804,7 +1804,7 @@ module Db
       end
     end
     handle = { stmt: stmt, row: nil, cached: cached, capture: nil, open: open, sql: sql }
-    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if t0
+    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0 if t0
     open[stmt] = handle
     handle[:capture] = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation } if !qcache.nil? && !parameterized
     handle
@@ -1858,19 +1858,19 @@ module Db
       return replay_handle(hit, sql)
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
-    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
+    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
     conn = current_dbh
     begin_snapshot(conn)
     begin
       stmt = conn.prepare(sql)
     rescue StandardError
       if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-        ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+        ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
       end
       raise
     end
     handle = statement_handle(open_statements(conn), stmt, sql, false, !qcache.nil? && !parameterized)
-    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if t0
+    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0 if t0
     handle
   end
 
@@ -1928,12 +1928,14 @@ module Db
       note_prepared_write(entry[:sql])
     end
     if entry[:sql_spent]
-      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
       begin
         row = entry[:stmt].step
-      ensure
-        entry[:sql_spent] += Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+      rescue Exception
+        entry[:sql_spent] += Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0
+        raise
       end
+      entry[:sql_spent] += Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0
       flush_statement_timing(entry) if row.nil?
     else
       row = entry[:stmt].step
@@ -1971,6 +1973,89 @@ module Db
     end
     Db.raise_statement_error(error.message, error.is_a?(SQLite3::BusyException)) if error.is_a?(SQLite3::Exception)
     raise error
+  end
+
+  def self._current_row(handle)
+    handle[:row]
+  end
+
+  def self._stmt_columns(handle)
+    if (r = handle[:replay])
+      r[:names]
+    else
+      handle[:stmt].columns
+    end
+  end
+
+  def self._stmt_types(handle)
+    if (r = handle[:replay])
+      r[:types]
+    else
+      stmt = handle[:stmt]
+      stmt && stmt.respond_to?(:types) ? stmt.types : nil
+    end
+  end
+
+  def self._row_int(v)
+    v.to_i
+  end
+
+  def self._row_int_opt(v)
+    v.nil? ? nil : v.to_i
+  end
+
+  def self._row_float(v)
+    v.to_f
+  end
+
+  def self._row_float_opt(v)
+    v.nil? ? nil : v.to_f
+  end
+
+  def self._row_bool(v)
+    v.to_i != 0
+  end
+
+  def self._row_bool_opt(v)
+    v.nil? ? nil : v.to_i != 0
+  end
+
+  def self._row_text(v)
+    return "" if v.nil?
+    s = v.is_a?(String) ? v : v.to_s
+    if s.encoding == Encoding::BINARY
+      utf8 = s.dup.force_encoding(Encoding::UTF_8)
+      return utf8 if utf8.valid_encoding?
+    end
+    s
+  end
+
+  def self._row_text_opt(v)
+    return nil if v.nil?
+    s = v.is_a?(String) ? v : v.to_s
+    if s.encoding == Encoding::BINARY
+      utf8 = s.dup.force_encoding(Encoding::UTF_8)
+      return utf8 if utf8.valid_encoding?
+    end
+    s
+  end
+
+  def self._row_binary(v)
+    v.nil? ? "" : v.to_s
+  end
+
+  def self._row_binary_opt(v)
+    v.nil? ? nil : v.to_s
+  end
+
+  def self._row_value(v, col_type)
+    if v.is_a?(String) && v.encoding == Encoding::BINARY
+      unless col_type && col_type.to_s.casecmp?("blob")
+        utf8 = v.dup.force_encoding(Encoding::UTF_8)
+        return utf8 if utf8.valid_encoding?
+      end
+    end
+    v
   end
 
   def self.column_int(handle, i)
@@ -2241,9 +2326,10 @@ module Db
   end
 
   def self.flush_statement_timing(entry)
-    spent = entry[:sql_spent]
-    return if spent.nil?
+    spent_ns = entry[:sql_spent]
+    return if spent_ns.nil?
     entry[:sql_spent] = nil
+    spent = spent_ns / 1_000_000_000.0
     sql = entry[:sql]
     if write_sql?(sql)
       conn = current_dbh
