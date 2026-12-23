@@ -60,6 +60,29 @@ pub fn dir(prefix: &str) -> PathBuf {
     dir_in(&base, prefix)
 }
 
+/// As [`dir`], named `{prefix}-{name}` where that name is free, so that the same
+/// inputs stand in the same place run after run. A name that exists is not
+/// adopted, as in [`dir`]: a fresh `{prefix}-{pid}-{n}` is made instead.
+pub fn dir_named(prefix: &str, name: &str) -> PathBuf {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .expect("canonicalize the system temp directory");
+    let dir = base.join(format!("{prefix}-{name}"));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(&dir) {
+        Ok(()) => {
+            remove_at_exit(&dir);
+            dir
+        }
+        Err(_) => dir_in(&base, prefix),
+    }
+}
+
 /// As [`dir`], under `base` instead of the system temp directory.
 pub fn dir_in(base: &std::path::Path, prefix: &str) -> PathBuf {
     // The base is shared, not ours (the system temp directory or

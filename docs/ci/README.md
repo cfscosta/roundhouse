@@ -273,8 +273,15 @@ compiler cache once per Spinel revision for the same reason: one per run was
 
 `spinel-framework` keeps its binaries the same way, in a store of its own.
 
-Not covered yet: the tests that build through `spin build` or `spin test`,
-and the suites that call the compiler themselves. A roll's second run on the pinned revision compiles
+A build through `spin build` or `spin test`, and a suite that calls the
+compiler itself with a full path, is kept where the compiler is called, in
+the slots wrapper (`scripts/spinel-slots`, `ci-spinel-objects.py take` and
+`keep`). Such a build names its sources by where they stand (`__FILE__`,
+raise frames), so its binary is only for a tree in the same place: the name
+holds the directory, and the harness puts a test's tree in a directory named
+for its inputs when the store is on (`scratch::dir_named`), not for the
+process. A command the wrapper does not know the outputs of (a flag outside
+its list, no `-o`) compiles as before. A roll's second run on the pinned revision compiles
 without the store, which holds the candidate's binaries.
 
 ## Request full, Spinel, focus, or fresh validation

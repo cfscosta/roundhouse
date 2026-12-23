@@ -2,6 +2,7 @@
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -162,6 +163,146 @@ class Slots(unittest.TestCase):
 
     def test_a_shell_that_cannot_set_the_limit_still_compiles(self):
         self.assertIn(self.limit(), {str(13 * 1024 * 1024), "unlimited"})
+
+
+class Wrapper(unittest.TestCase):
+    """scripts/spinel-slots with the store: a compiler that counts its runs and says what its entry loads."""
+
+    COMPILER = """#!/bin/sh
+entry=; out=; dump=; prev=
+for arg; do
+  case "$arg" in
+    --dump-load-graph) dump=1 ;;
+    *.rb) [ -n "$entry" ] || entry=$arg ;;
+  esac
+  [ "$prev" = -o ] && out=$arg
+  prev=$arg
+done
+if [ -n "$dump" ]; then
+  echo "load graph: 2 files, 1 sites"
+  echo "file 0 $entry"
+  echo "file 1 $(dirname "$entry")/lib.rb"
+  exit 0
+fi
+echo run >> "$RUNS"
+[ -f "$(dirname "$entry")/refuse" ] && { echo refused >&2; exit 1; }
+mkdir -p "$(dirname "$out")"
+cat "$entry" "$(dirname "$entry")/lib.rb" > "$out"
+echo compiled
+echo warned >&2
+"""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.directory.name).resolve()
+        (self.tmp / "bin").mkdir()
+        flock = self.tmp / "bin" / "flock"
+        flock.write_text("#!/bin/sh\nexit 0\n")
+        flock.chmod(0o755)
+        self.real = self.tmp / "spinel-real"
+        self.real.write_text(self.COMPILER)
+        self.real.chmod(0o755)
+        self.app = self.tmp / "app"
+        (self.app / "bin").mkdir(parents=True)
+        (self.app / "bin" / "blog.rb").write_text("require_relative 'lib'\n")
+        (self.app / "bin" / "lib.rb").write_text("X = 1\n")
+        self.entry = str(self.app / "bin" / "blog.rb")
+        self.out = self.app / "build" / "bin" / "blog"
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def compile(self, *argv, store=True, **env):
+        return subprocess.run(
+            ["sh", str(ROOT / "scripts/spinel-slots"), *argv],
+            cwd=self.app,
+            env={
+                **{k: v for k, v in os.environ.items() if not k.startswith(("SPINEL_", "RH_SPINEL_"))},
+                "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}",
+                "SPINEL_SLOTS_REAL": str(self.real),
+                "SPINEL_SLOTS_DIR": str(self.tmp / "slots"),
+                "RUNS": str(self.tmp / "runs"),
+                **({"SPINEL_OBJECTS_TOOL": str(ROOT / "scripts/ci-spinel-objects.py"), "RH_SPINEL_OBJECTS": str(self.tmp / "store"), "RH_SPINEL_OBJECTS_KEY": "rev-a image"} if store else {}),
+                **env,
+            },
+            capture_output=True,
+            text=True,
+        )
+
+    def runs(self):
+        path = self.tmp / "runs"
+        return len(path.read_text().splitlines()) if path.is_file() else 0
+
+    def build(self, **more):
+        return self.compile(self.entry, "--strict-require", "-I", str(self.app), "-o", str(self.out), **more)
+
+    def test_a_build_in_the_same_place_from_the_same_files_takes_the_kept_binary(self):
+        first = self.build()
+        self.assertEqual((first.returncode, first.stdout, self.runs()), (0, "compiled\n", 1), first.stderr)
+        self.out.unlink()
+        second = self.build()
+        self.assertEqual((second.returncode, second.stdout, self.runs()), (0, "compiled\n", 1), second.stderr)
+        self.assertEqual(self.out.read_text(), "require_relative 'lib'\nX = 1\n")
+        self.assertTrue(os.access(self.out, os.X_OK))
+        self.assertIn("warned\n", second.stderr)
+        self.assertRegex(second.stderr, r"spinel objects: reused [0-9a-f]{64}\n")
+        store = self.tmp / "store"
+        self.assertEqual((len(objects.marked(store, "used")), len(objects.marked(store, "new"))), (1, 1))
+        kept = next(p for p in store.iterdir() if (p / "contract").is_file())
+        self.assertIn("inputs  the load graph, in place\n", (kept / "listing.txt").read_text())
+
+    def test_a_loaded_file_a_flag_a_toolchain_or_another_place_compiles_again(self):
+        self.build()
+        (self.app / "bin" / "lib.rb").write_text("X = 2\n")
+        self.build()
+        self.assertEqual(self.runs(), 2, "a loaded file changed")
+        self.compile(self.entry, "-I", str(self.app), "-o", str(self.out))
+        self.assertEqual(self.runs(), 3, "a flag changed")
+        self.build(RH_SPINEL_OBJECTS_KEY="rev-b image")
+        self.assertEqual(self.runs(), 4, "the compiler changed")
+        moved = self.tmp / "elsewhere"
+        shutil.copytree(self.app, moved)
+        subprocess.run(
+            ["sh", str(ROOT / "scripts/spinel-slots"), str(moved / "bin/blog.rb"), "--strict-require", "-I", str(moved), "-o", str(moved / "build/bin/blog")],
+            cwd=moved,
+            env={**os.environ, "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}", "SPINEL_SLOTS_REAL": str(self.real), "SPINEL_SLOTS_DIR": str(self.tmp / "slots"), "RUNS": str(self.tmp / "runs"), "SPINEL_OBJECTS_TOOL": str(ROOT / "scripts/ci-spinel-objects.py"), "RH_SPINEL_OBJECTS": str(self.tmp / "store"), "RH_SPINEL_OBJECTS_KEY": "rev-b image"},
+            capture_output=True,
+        )
+        self.assertEqual(self.runs(), 5, "these builds name their sources by where they stand")
+        self.build(RH_SPINEL_OBJECTS_KEY="rev-b image")
+        self.assertEqual(self.runs(), 5)
+
+    def test_a_file_the_entry_does_not_load_changes_nothing(self):
+        self.build()
+        (self.app / "test_helper.rb").write_text("# changed\n")
+        self.build()
+        self.assertEqual(self.runs(), 1)
+
+    def test_what_this_store_does_not_keep_compiles_each_time(self):
+        for label, argv in [
+            ("a relative entry is the harness's to name", ["bin/blog.rb", "-o", "build/bin/blog"]),
+            ("a flag that may write another file", [self.entry, "--emit-types", "-o", str(self.out)]),
+            ("no output named", [self.entry]),
+        ]:
+            with self.subTest(label):
+                before = self.runs()
+                self.compile(*argv)
+                self.compile(*argv)
+                self.assertEqual(self.runs(), before + 2)
+        self.assertFalse((self.tmp / "store").exists() and any((p / "contract").is_file() for p in (self.tmp / "store").iterdir()))
+
+    def test_a_failed_compile_is_not_kept(self):
+        (self.app / "bin" / "refuse").write_text("")
+        refused = self.build()
+        self.assertEqual((refused.returncode, refused.stderr), (1, "refused\n"))
+        self.build()
+        self.assertEqual(self.runs(), 2)
+
+    def test_without_the_store_every_compile_runs(self):
+        self.build(store=False)
+        self.build(store=False)
+        self.assertEqual(self.runs(), 2)
+        self.assertFalse((self.tmp / "store").exists())
 
 
 if __name__ == "__main__":

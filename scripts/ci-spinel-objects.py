@@ -2,8 +2,10 @@
 """The store of binaries unchanged Spinel trees compiled to (tests/support/emit_and_run.rs `objects`), between runs."""
 
 import argparse
+import hashlib
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -73,6 +75,149 @@ def merge(store, shards, keep=KEEP, now=None):
     return {"reused": max(reused, 0), "added": added, "kept": len(kept), "dropped": len(entries) - len(kept), "refreshed": refreshed}
 
 
+# Not every flag: one that writes a second file, or prints instead of compiling, has outputs this store does not keep.
+PLAIN_SWITCHES = {"--strict-require", "--debug", "-g", "--no-line-map", "--defer-refusals", "--no-inline-hot", "-w", "--warn-widen", "--check-stores"}
+VALUE_FLAGS = {"-I", "--rbs", "--link", "-D", "-O", "--cc", "--file-prefix-map"}
+VALUE_PREFIXES = ("--jobs=", "--cc=", "--int-overflow=", "--string-repr=", "-O", "-I", "-D")
+
+
+def compile_shape(argv):
+    entry = output = None
+    signatures = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "-o" or arg in VALUE_FLAGS:
+            if i + 1 >= len(argv):
+                return None
+            if arg == "-o":
+                output = argv[i + 1]
+            elif arg == "--rbs":
+                signatures.append(argv[i + 1])
+            i += 2
+            continue
+        if arg in PLAIN_SWITCHES or arg.startswith(VALUE_PREFIXES):
+            i += 1
+            continue
+        if arg.startswith("-") or entry is not None or not arg.endswith(".rb"):
+            return None
+        entry = arg
+        i += 1
+    # Not a relative entry: the harness names those builds itself, by a tree that may stand anywhere (`objects` in harness.rs).
+    if entry is None or output is None or not os.path.isabs(entry):
+        return None
+    return entry, output, signatures
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def compile_name(real, argv, toolchain, cwd, environ):
+    shape = compile_shape(argv)
+    if shape is None or not toolchain.strip():
+        return None
+    _, output, signatures = shape
+    asked = [a for i, a in enumerate(argv) if a != "-o" and (i == 0 or argv[i - 1] != "-o")]
+    graph = subprocess.run([real, *asked, "--dump-load-graph"], cwd=cwd, capture_output=True, text=True)
+    if graph.returncode != 0:
+        return None
+    files = [line.split(" ", 2)[2] for line in graph.stdout.splitlines() if line.startswith("file ") and line.count(" ") >= 2]
+    if not files:
+        return None
+    for directory in signatures:
+        root = Path(cwd, directory)
+        files += sorted(str(p) for p in root.rglob("*.rbs")) if root.is_dir() else []
+    switches = sorted(
+        (name, value)
+        for name, value in environ.items()
+        if (name.startswith(("SPINEL_", "SP_")) or name in ("CC", "CFLAGS", "CPPFLAGS", "LDFLAGS"))
+        and name not in ("SPINEL_SLOTS", "SPINEL_SLOTS_DIR", "SPINEL_SLOTS_REAL", "SPINEL_OBJECTS_TOOL")
+    )
+    digest = hashlib.sha256()
+    listing = [f"toolchain  {toolchain}", f"flags  {' '.join(asked)}", "inputs  the load graph, in place"]
+
+    def field(text):
+        data = text.encode()
+        digest.update(len(data).to_bytes(8, "little"))
+        digest.update(data)
+
+    # Not the tree's place taken out, as the harness does: these builds name their sources by where they stand, so another place is another binary.
+    for text in (toolchain, str(cwd), output, *asked, graph.stdout):
+        field(text)
+    for name, value in switches:
+        field(name)
+        field(value)
+        listing.append(f"{hashlib.sha256(value.encode()).hexdigest()}  env {name}")
+    for path in files:
+        try:
+            content = sha256(path)
+        except OSError:
+            return None
+        field(path)
+        field(content)
+        listing.append(f"{content}  {path}")
+    return digest.hexdigest(), "\n".join(listing) + "\n"
+
+
+def mark(store, what, key):
+    directory = Path(store) / f".{what}"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / key).write_text("")
+
+
+def take(store, real, argv, pending, toolchain, cwd=None, environ=None):
+    cwd = cwd or os.getcwd()
+    named = compile_name(real, argv, toolchain, cwd, os.environ if environ is None else environ)
+    if named is None:
+        return 4
+    key, listing = named
+    entry = Path(store) / key
+    output = Path(cwd, compile_shape(argv)[1])
+    if (entry / "contract").is_file():
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(entry / "contract", output)
+        output.chmod(0o755)
+        sys.stdout.write((entry / "compile.stdout").read_text(errors="replace"))
+        sys.stderr.write((entry / "compile.stderr").read_text(errors="replace"))
+        sys.stderr.write(f"spinel objects: reused {key}\n")
+        mark(store, "used", key)
+        return 0
+    Path(pending).write_text(f"{key}\n{listing}")
+    return 3
+
+
+def keep(store, real, argv, pending, cwd=None):
+    cwd = cwd or os.getcwd()
+    key, _, listing = Path(pending).read_text().partition("\n")
+    Path(pending).unlink(missing_ok=True)
+    done = subprocess.run([real, *argv], cwd=cwd, capture_output=True)
+    sys.stdout.buffer.write(done.stdout)
+    sys.stderr.buffer.write(done.stderr)
+    output = Path(cwd, compile_shape(argv)[1])
+    # Not a failed compile: a compiler the runner stopped for memory exits as a refusal does, and would be kept as one.
+    if done.returncode == 0 and key and output.is_file():
+        store = Path(store)
+        partial = store / f".partial-{os.getpid()}-{key}"
+        try:
+            partial.mkdir(parents=True)
+            shutil.copyfile(output, partial / "contract")
+            (partial / "compile.stdout").write_bytes(done.stdout)
+            (partial / "compile.stderr").write_bytes(done.stderr)
+            (partial / "listing.txt").write_text(listing)
+            # Not written in place: another compile of the same command would take a binary half copied.
+            partial.rename(store / key)
+            mark(store, "new", key)
+        except OSError:
+            shutil.rmtree(partial, ignore_errors=True)
+        mark(store, "used", key)
+    return done.returncode
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -83,7 +228,21 @@ def main():
     mer.add_argument("--store", required=True)
     mer.add_argument("--shards", required=True)
     mer.add_argument("--keep", type=int, default=KEEP)
-    args = parser.parse_args()
+    for name in ("take", "keep"):
+        one = sub.add_parser(name)
+        one.add_argument("--real", required=True)
+        one.add_argument("--pending", required=True)
+    argv = sys.argv[1:]
+    split = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:split])
+    command = argv[split + 1 :]
+    if args.command in ("take", "keep"):
+        store = os.environ.get("RH_SPINEL_OBJECTS", "")
+        if not store:
+            return 4
+        if args.command == "take":
+            return take(store, args.real, command, args.pending, os.environ.get("RH_SPINEL_OBJECTS_KEY", ""))
+        return keep(store, args.real, command, args.pending)
     if args.command == "pack":
         reused, compiled = pack(args.store, args.out)
         print(f"{reused} compiles took a kept binary, {compiled} ran")
