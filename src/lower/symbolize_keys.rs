@@ -462,7 +462,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool, preserve_native
                 other => other,
             };
             match hash_ty {
-                Some(Ty::Hash { key, .. }) if **key == Ty::Sym && matches!(r.ty, Some(Ty::Hash { .. })) && !preserve_native_keys => {
+                Some(Ty::Hash { key, .. }) if **key == Ty::Sym && matches!(r.ty, Some(Ty::Hash { .. })) && !(preserve_native_keys && method.as_str() == "symbolize_keys") => {
                     Some(r.clone())
                 }
                 // A String-keyed receiver: the real conversion, through

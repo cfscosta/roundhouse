@@ -1643,13 +1643,18 @@ module ActiveRecord
 
     def joins_specs!(method, specs)
       raise ArgumentError, "The method .#{method}() must contain arguments." if specs.empty?
-      specs.each { |spec| joins!(spec) }
+      kind = method == "joins" ? "INNER JOIN" : "LEFT OUTER JOIN"
+      specs.each { |spec| joins_with_kind!(kind, spec) }
       self
     end
 
     def joins!(spec)
+      joins_with_kind!("INNER JOIN", spec)
+    end
+
+    def joins_with_kind!(kind, spec)
       unload_records
-      frag = join_fragment(spec)
+      frag = join_fragment_for(kind, spec)
       append_join_clauses!(frag)
       self
     end
@@ -1661,7 +1666,7 @@ module ActiveRecord
     def append_join_clauses!(frag)
       clauses = split_join_clauses(frag)
       clauses.each do |clause|
-        unless @joins.include?(clause)
+        unless join_already_present?(clause)
           own_joins
           @joins << clause
         end
@@ -1759,12 +1764,33 @@ module ActiveRecord
       out
     end
 
+    def normalize_join_kind(frag)
+      frag.gsub("LEFT OUTER JOIN ", "INNER JOIN ").gsub("LEFT JOIN ", "INNER JOIN ")
+    end
+
+    def join_already_present?(frag)
+      return true if @joins.include?(frag)
+      norm = normalize_join_kind(frag)
+      @joins.any? { |existing| normalize_join_kind(existing) == norm }
+    end
+
     def left_outer_joins(*specs)
       spawn.joins_specs!("left_outer_joins", specs)
     end
 
     def join_fragment(spec)
+      join_fragment_for("INNER JOIN", spec)
+    end
+
+    def join_fragment_for(kind, spec)
       return spec if spec.is_a?(String)
+      if spec.is_a?(Symbol)
+        tail = @model._join_tail(spec)
+        unless tail.nil?
+          adjusted = kind == "INNER JOIN" ? tail : tail.gsub(" INNER JOIN ", " #{kind} ")
+          return "#{kind} #{adjusted}"
+        end
+      end
       raise("joins(#{spec}): an association join is resolved at transpile " \
             "time and this one was not — the receiver's class has no entry " \
             "in the association registry (an STI subclass, a habtm, or an " \
@@ -1807,19 +1833,31 @@ module ActiveRecord
     # the query. Raise instead.
     def select(*specs)
       raise ArgumentError, "select: no columns (a block form reached the projection)" if specs.empty?
-      spawn.select_specs!(specs)
+      spawn.append_select_specs!(specs)
+    end
+
+    def append_select_specs!(specs)
+      unload_records
+      joined = format_select_specs(specs)
+      @select_sql = @select_sql.nil? ? joined : "#{@select_sql}, #{joined}"
+      self
     end
 
     def select_specs!(specs)
       unload_records
+      @select_sql = format_select_specs(specs)
+      self
+    end
+
+    def format_select_specs(specs)
       owner = from_names_table? ? "#{quoted_table}." : ""
       cols = []
       specs.each do |spec|
         cols << (spec.is_a?(Symbol) ? "#{owner}#{ActiveRecord.adapter.quote_column_name(spec.to_s)}" : spec.to_s)
       end
-      @select_sql = cols.join(", ")
-      self
+      cols.join(", ")
     end
+    private :format_select_specs
 
     # Rails' `reselect(*args)`: the projection replaced by these columns
     # (query_methods.rb `reselect!` assigns `select_values`).
@@ -1996,6 +2034,10 @@ module ActiveRecord
       @scope_attributes = @scope_attributes.merge(other.scope_attributes) if other.table_sql == @table
       merge_reference_names!(other)
       merge_orders!(other)
+      other_select = other.select_sql_value
+      unless other_select.nil?
+        @select_sql = @select_sql.nil? ? other_select : "#{@select_sql}, #{other_select}"
+      end
       mark_null! if other.null_relation?
       @none = true if other.explicit_none?
       self
@@ -2109,6 +2151,10 @@ module ActiveRecord
 
     def having_clauses
       @havings
+    end
+
+    def select_sql_value
+      @select_sql
     end
 
     # `rel.arel` — the relation reified as its SELECT text, for the
@@ -2380,7 +2426,7 @@ module ActiveRecord
       return "0" if @null
       unless has_column
         cols = @distinct ? "#{@table}.#{@model.primary_key}" : "1 AS __rh_cache_one"
-        scoped = select(cols)
+        scoped = reselect(cols)
         sql = "SELECT COUNT(*) AS n FROM (#{scoped.bound_sql}) AS __rh_cache_window"
         rows = ActiveRecord.adapter.select_rows(sql)
         return "0" if rows.length == 0
@@ -2389,7 +2435,7 @@ module ActiveRecord
       quoted = ActiveRecord.adapter.quote_column_name(timestamp_column)
       ts_select = "#{@table}.#{quoted} AS __rh_cache_ts"
       ts_select = "#{@table}.#{@model.primary_key}, #{ts_select}" if @distinct
-      scoped = select(ts_select)
+      scoped = reselect(ts_select)
       sql = "SELECT COUNT(*) AS n, MAX(__rh_cache_ts) AS maxts FROM (#{scoped.bound_sql}) AS __rh_cache_window"
       rows = ActiveRecord.adapter.select_rows(sql)
       return "0" if rows.length == 0
@@ -3229,6 +3275,7 @@ module ActiveRecord
     # Returns Float: lobsters' hotness math is float arithmetic. On an
     # integer column the lowering calls `sum_integer` instead.
     def sum(expr)
+      raise NotImplementedError, "sum(#{expr.inspect}) on a grouped relation" unless @groups.empty?
       return 0.0 if @null
       rows = ActiveRecord.adapter.select_rows(sum_sql(expr))
       rows.length == 0 ? 0.0 : rows[0]["n"].to_f
@@ -3236,6 +3283,7 @@ module ActiveRecord
 
     # `sum(:col)` on an integer column, which Rails answers as an Integer.
     def sum_integer(expr)
+      raise NotImplementedError, "sum(#{expr.inspect}) on a grouped relation" unless @groups.empty?
       return 0 if @null
       rows = ActiveRecord.adapter.select_rows(sum_sql(expr))
       rows.length == 0 ? 0 : rows[0]["n"].to_i
@@ -3278,7 +3326,7 @@ module ActiveRecord
       return grouped_extreme(column.to_s, function) if @groups.length > 0
       projection = "#{function}(#{aggregate_column(column.to_s)}) AS value"
       projection = "#{@select_sql}, #{projection}" if @havings.length > 0 && !@select_sql.nil?
-      scoped = select(projection)
+      scoped = reselect(projection)
       scoped.clear_ordering
       rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
       return nil if rows.length == 0
@@ -3300,7 +3348,7 @@ module ActiveRecord
       end
       selects << "#{function}(#{aggregate_column(column)}) AS value"
       selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
-      scoped = select(selects.join(", "))
+      scoped = reselect(selects.join(", "))
       scoped.clear_ordering
       rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
       grouped = {}
@@ -3348,10 +3396,12 @@ module ActiveRecord
     # hydrated model fields; otherwise SQLite returns temporal values as text.
     def cast_schema_value(value, column)
       return nil if value.nil?
-      return ActiveSupport.cast_boolean(value) if @model.schema_boolean_columns.include?(column)
-      return ActiveSupport.parse_db_time(value) if @model.schema_time_columns.include?(column)
-      return cast_schema_date(value) if @model.schema_date_columns.include?(column)
-      return value.to_f if @model.schema_decimal_columns.include?(column)
+      unless column.nil?
+        return ActiveSupport.cast_boolean(value) if @model.schema_boolean_columns.include?(column)
+        return ActiveSupport.parse_db_time(value) if @model.schema_time_columns.include?(column)
+        return cast_schema_date(value) if @model.schema_date_columns.include?(column)
+        return value.to_f if @model.schema_decimal_columns.include?(column)
+      end
       value
     end
     private :cast_schema_value
@@ -3389,6 +3439,12 @@ module ActiveRecord
     # distinct projection counts distinct values per group (#343).
     def group_count
       return {} if @null
+      windowed = !(@limit.nil? && @offset.nil?)
+      if @distinct && windowed && !@select_sql.nil?
+        raise NotImplementedError, "a grouped count of a distinct select with a limit"
+      end
+      # Not the subquery below: its outer rows hold no column the order names. Rails counts the distinct keys too.
+      return group_count_of(primary_key.to_sym) if @distinct && @select_sql.nil? && (windowed || !@orders.empty?)
       key = @groups.join(", ")
       names = []
       selects = []
@@ -3426,31 +3482,102 @@ module ActiveRecord
             "#{inner} WHERE #{clause}"
           end
         end
-        "SELECT #{group_names}, COUNT(*) AS n FROM (#{inner}) AS __rh_gc GROUP BY #{group_names}"
+        "SELECT #{group_names}, COUNT(*) AS count_all FROM (#{inner}) AS __rh_gc GROUP BY #{group_names}"
       else
+        # Not `n`: Rails names it `count_all`, which an app's own `order("count_all DESC")` reads.
         proj = if @select_sql.nil?
-          "#{projection}, COUNT(*) AS n"
+          "#{projection}, COUNT(*) AS count_all"
         else
-          "#{@select_sql}, #{projection}, COUNT(*) AS n"
+          "#{@select_sql}, #{projection}, COUNT(*) AS count_all"
         end
-        append_group_having(
+        append_window(append_group_having(
           append_join_where("#{cte_prefix}SELECT #{proj} FROM #{from_source}")
-        )
+        ))
       end
       h = {}
       rows = ActiveRecord.adapter.select_rows(sql)
       rows.each do |row|
-        key_values = []
-        names.each_with_index do |name, index|
-          value = row[name]
-          group_column = schema_group_column(@groups[index])
-          key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
-        end
-        group_key = names.length == 1 ? key_values[0] : key_values
-        h[group_key] = row["n"].to_i
+        h[grouped_key(row)] = row["count_all"].to_i
       end
       h
     end
+
+    # The key a grouped row answers: its one group's value, or an Array of them.
+    def grouped_key(row)
+      key_values = []
+      @groups.each_with_index do |group, index|
+        value = row["__rh_group_#{index}"]
+        group_column = schema_group_column(group)
+        key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
+      end
+      key_values.length == 1 ? key_values[0] : key_values
+    end
+    private :grouped_key
+
+    # `group(:col).sum(:n)` / `.count(:n)`: Rails' Hash of group-key => aggregate. Not `sum`'s and `count_of`'s own
+    # answer: the grouped terminal is renamed (`lower::group_count`), so each keeps one return type.
+    def group_sum(expr)
+      h = {}
+      return h if @null
+      ActiveRecord.adapter.select_rows(grouped_aggregate_sql("SUM", expr)).each do |row|
+        h[grouped_key(row)] = row[grouped_alias("SUM", expr)].to_f
+      end
+      h
+    end
+
+    def group_sum_integer(expr)
+      h = {}
+      return h if @null
+      ActiveRecord.adapter.select_rows(grouped_aggregate_sql("SUM", expr)).each do |row|
+        h[grouped_key(row)] = row[grouped_alias("SUM", expr)].to_i
+      end
+      h
+    end
+
+    def group_count_of(column)
+      if column.is_a?(Symbol) && column.to_s == "all"
+        # Rails counts DISTINCT primary key for `distinct.count(:all)` even when
+        # `select(...)` is present (`SELECT COUNT(DISTINCT "t"."id")`).
+        return group_count_of(primary_key.to_sym) if @distinct
+        return group_count
+      end
+      h = {}
+      return h if @null
+      ActiveRecord.adapter.select_rows(grouped_aggregate_sql("COUNT", column)).each do |row|
+        h[grouped_key(row)] = row[grouped_alias("COUNT", column)].to_i
+      end
+      h
+    end
+
+    # Rails' `execute_grouped_calculation`: the order and window stay on the grouped query, a HAVING keeps the
+    # projection it may name, and DISTINCT moves into the aggregate.
+    def grouped_aggregate_sql(function, expr)
+      name = expr.to_s
+      # Not every Symbol: `:"items.id"` names its table already.
+      term = name.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) ? aggregate_column(name) : name
+      # Not twice: a String that says DISTINCT itself takes the relation's off (Rails' `distinct_select?`).
+      dist = @distinct && !(expr.is_a?(String) && name.match?(/\bdistinct[\s(]/i)) ? "DISTINCT " : ""
+      selects = []
+      projection = @select_sql
+      selects << projection if @havings.length > 0 && !projection.nil?
+      selects << "#{function}(#{dist}#{term}) AS #{grouped_alias(function, expr)}"
+      @groups.each_with_index { |group, index| selects << "#{group} AS __rh_group_#{index}" }
+      prior_distinct = @distinct
+      @select_sql = selects.join(", ")
+      @distinct = false
+      sql = select_sql_with("")
+      @select_sql = projection
+      @distinct = prior_distinct
+      sql
+    end
+    private :grouped_aggregate_sql
+
+    # Rails' `column_alias_for` (`sum_amount`), which an app's own `order("sum_amount DESC")` names.
+    def grouped_alias(function, expr)
+      words = "#{function} #{expr}".downcase.gsub("*", "all").gsub(/[^a-z0-9_]+/, "_")
+      words.sub(/_+\z/, "")[0, 63].to_s
+    end
+    private :grouped_alias
 
     # Loaded: cache length. Unloaded: exists? (SELECT 1 LIMIT 1).
     def empty?
@@ -3837,14 +3964,17 @@ module ActiveRecord
         @select_sql = prior
       end
       if columns.length == 1
+        col0 = columns[0]
+        cast0 = schema_group_column(col0.to_s)
         first_key = unambiguous ? plain_keys[0].to_s : "v0"
-        return rows.map { |row| @model.decode_plucked(columns[0], row[first_key]) }
+        return rows.map { |row| cast_schema_value(@model.decode_plucked(col0, row[first_key]), cast0) }
       end
+      casts = columns.map { |col| schema_group_column(col.to_s) }
       rows.map do |row|
         values = []
         columns.each_with_index do |col, index|
           row_key = unambiguous ? plain_keys[index].to_s : "v#{index}"
-          values << @model.decode_plucked(col, row[row_key])
+          values << cast_schema_value(@model.decode_plucked(col, row[row_key]), casts[index])
         end
         values
       end
@@ -3906,7 +4036,7 @@ module ActiveRecord
         values = []
         row.each do |name, value|
           column = plain.key?(name) ? plain[name] : name
-          values << @model.decode_plucked(column, value)
+          values << cast_schema_value(@model.decode_plucked(column, value), schema_group_column(column))
         end
         if values.length < expected
           raise ArgumentError, "pluck expected #{expected} columns but the row has #{values.length}: result columns share a name, give them distinct names with AS"

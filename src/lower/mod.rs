@@ -114,6 +114,7 @@ pub mod errors_index;
 pub mod job_class_side;
 pub mod transaction_after_commit;
 pub mod module_mattr_storage;
+pub mod counter_cache_target;
 pub mod job_payload;
 mod recurring_tasks;
 pub mod sidekiq_native;
@@ -1003,7 +1004,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     stub_const::apply_stub_const_lowering(app);
     ran!("stub_const");
     crate::timings::phase("post-analyze: fused context rewrites", || {
-        fused::apply_fused_context_rewrites(app, matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel));
+        fused::apply_fused_context_rewrites(
+            app,
+            matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel),
+            matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
+        );
     });
     ran!("time_current");
     ran!("webmock");
@@ -1341,6 +1346,9 @@ pub(crate) fn for_each_test_body(
     for tm in &mut app.test_modules {
         if let Some(setup) = &mut tm.setup {
             f(setup);
+        }
+        for (_, value) in &mut tm.constants {
+            f(value);
         }
         for t in &mut tm.tests {
             f(&mut t.body);

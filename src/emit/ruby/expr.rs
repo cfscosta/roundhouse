@@ -297,6 +297,10 @@ fn emit_coerced_rest_multi_write(exprs: &[Expr]) -> Option<String> {
         }
     }
 
+    if !(BODY_STATEMENTS.with(Cell::get) || SPINEL_APP_EMIT.with(Cell::get)) {
+        return None;
+    }
+
     if !(0..exprs.len()).any(|i| is_uncoerced_mw_start(exprs, i).is_some()) {
         return None;
     }
@@ -406,7 +410,7 @@ pub(crate) fn with_spinel_app_emit<R>(yes: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn spinel_app_emit_enabled() -> bool {
+pub(crate) fn spinel_app_emit_enabled() -> bool {
     SPINEL_APP_EMIT.with(Cell::get) && !BODY_STATEMENTS.with(Cell::get)
 }
 

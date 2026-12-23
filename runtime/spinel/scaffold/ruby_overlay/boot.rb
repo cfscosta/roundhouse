@@ -33,6 +33,7 @@ require "erb"
 # its bundled `packages/bigdecimal`, required per file by the BUNDLED
 # table in src/project.rs.
 require "bigdecimal"
+require "rubygems/package"
 
 require_relative "runtime/sqlite_adapter"
 # Db primitive surface — backs the lowerer-emitted `_adapter_*`
@@ -303,6 +304,7 @@ require_relative "runtime/view_buffer_cap"
 # subclasses, and after broadcasts, whose `record` it calls.
 require_relative "runtime/action_cable"
 require_relative "runtime/turbo_streams"
+require_relative "runtime/turbo_streams_cruby"
 require_relative "runtime/cgi_io"
 # The Cookie header parsed once per distinct header per thread, a
 # permanent cookie's Expires formatted once per second.
@@ -391,6 +393,12 @@ require_relative "runtime/route_helpers_routes"
 # Rails 8.1.4 `send_data(filename:)`: the Content-Disposition escaping
 # works over UTF-8 bytes, so it is a Ruby-family reopen as well.
 require_relative "runtime/action_controller_send_data"
+# Rails puts `lib/` on `$LOAD_PATH` so initializers (`require "rails_ext/..."`)
+# resolve carried `lib/` files alongside compiled models. Append rather than
+# unshift so stdlib and bundled gems keep precedence.
+__rh_lib_dir = File.expand_path("lib", __dir__)
+$LOAD_PATH.push(__rh_lib_dir) if File.directory?(__rh_lib_dir) && !$LOAD_PATH.include?(__rh_lib_dir)
+
 # Rails 8 defaults `ActiveSupport::Logger.new(io)` to `SimpleFormatter`
 # (plain `"#{msg}\n"` without Ruby `::Logger::Formatter`'s timestamp header),
 # while still honoring custom `logger.formatter = ...`. Loaded after gems so

@@ -158,8 +158,9 @@ end
   def refuse
     b = Board.find(params[:id])
     streams = [
-      turbo_stream.replace("notice_box", partial: "boards/spot", locals: { board: b, label: "refused" }),
-      turbo_stream.replace_all(".err", html: "<span>bad</span>")
+      turbo_stream.replace("notice_box", partial: "boards/spot", object: b, as: :board, locals: { label: "refused" }),
+      turbo_stream.replace_all(".err", html: "<span>bad</span>".html_safe),
+      turbo_stream.append("raw_box", html: "<script>alert(1)</script>")
     ]
     return send(:render, turbo_stream: streams, status: :unprocessable_entity)
   end
@@ -287,6 +288,7 @@ class Wave11Test < ActionDispatch::IntegrationTest
     assert_includes response.body, '<turbo-stream action="replace" target="notice_box"><template>'
     assert_includes response.body, "Dev:refused"
     assert_includes response.body, '<turbo-stream action="replace" targets=".err"><template><span>bad</span></template></turbo-stream>'
+    assert_includes response.body, '<turbo-stream action="append" target="raw_box"><template>&lt;script&gt;alert(1)&lt;/script&gt;</template></turbo-stream>'
   end
 
   test "caller_locations excludes relocated file via bare __FILE__" do

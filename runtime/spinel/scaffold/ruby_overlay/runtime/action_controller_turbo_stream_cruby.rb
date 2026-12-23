@@ -54,15 +54,23 @@ module Turbo
 
       def render_stream_body(content, partial:, locals:, html:, extra:, &block)
         if !html.nil?
-          html.to_s
+          ActionView::ViewHelpers.erb_escape(html)
         elsif !partial.nil?
+          render_opts = {}
           merged = locals.is_a?(Hash) ? locals.dup : {}
-          extra.each { |k, v| merged[k] = v unless %i[formats variants].include?(k) }
-          ActionView::ViewHelpers.render_view_dynamic(partial: partial, locals: merged, controller: @controller).to_s
+          extra.each do |k, v|
+            next if %i[formats variants].include?(k)
+            if %i[object collection as spacer_template layout].include?(k)
+              render_opts[k] = v
+            else
+              merged[k] = v
+            end
+          end
+          ActionView::ViewHelpers.render_view_dynamic(partial: partial, locals: merged, controller: @controller, **render_opts, &block).to_s
         elsif !content.nil?
-          content.to_s
+          ActionView::ViewHelpers.erb_escape(content)
         elsif block
-          block.call.to_s
+          ActionView::ViewHelpers.erb_escape(block.call)
         else
           ""
         end
@@ -108,7 +116,7 @@ module ActionController
         elsif !plain.nil?
           return super(plain.to_s, status: status, content_type: content_type || "text/plain", location: location)
         elsif !html.nil?
-          return super(html.to_s, status: status, content_type: content_type || "text/html", location: location)
+          return super(ActionView::ViewHelpers.erb_escape(html), status: status, content_type: content_type || "text/html", location: location)
         else
           # Forward remaining kwargs (e.g. `body:` handled by `RenderBodyKwargCruby`,
           # or unmodeled options like `layout: "other"` which raise `ArgumentError`).
