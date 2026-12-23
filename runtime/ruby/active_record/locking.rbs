@@ -10,5 +10,7 @@ module ActiveRecord
     def _adapter_delete_locked: () -> void
     def _move_lock: (String action) { () -> void } -> void
     def _delete_row_at_lock: () -> void
+    def _held_lock: () -> Integer?
+    def _hold_lock: (Integer? value) -> void
   end
 end

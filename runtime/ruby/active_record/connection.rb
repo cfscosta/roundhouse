@@ -1909,7 +1909,8 @@ module ActiveRecord
       clear_attribute_change(name)
       lock = self.class._lock_column
       unless lock == ""
-        self[lock.to_sym] = (self[lock.to_sym] || 0) + 1
+        held = _held_lock
+        _hold_lock((held.nil? ? 0 : held) + 1)
         clear_attribute_change(lock)
       end
       self
@@ -3246,7 +3247,7 @@ module ActiveRecord
       @__rollback_saved = false
       @__rollback_baseline = nil
       @__rollback_unloaded_writes = nil
-      self[self.class._lock_column.to_sym] = 0 unless self.class._lock_column == ""
+      _hold_lock(0) unless self.class._lock_column == ""
       _clear_for_dup
       nil
     end
@@ -3411,6 +3412,10 @@ module ActiveRecord
         self[name.to_sym] = value
       end
       self
+    end
+
+    def _writes_named_columns?
+      !@__write_only.nil?
     end
 
     # The columns the emitted `_adapter_update` writes, as Rails' partial

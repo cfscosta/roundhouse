@@ -27,11 +27,11 @@ module ActiveRecord
     def _adapter_update_locked
       return nil if _columns_to_write.empty?
       # Not for `update_columns`, whose WHERE has the version but which neither moves it nor raises, as in Rails.
-      if @__write_only.nil?
-        _move_lock("update") { _adapter_update_row }
-      else
+      if _writes_named_columns?
         @__lock_was = attribute_in_database(self.class._lock_column)
         _adapter_update_row
+      else
+        _move_lock("update") { _adapter_update_row }
       end
       nil
     end
@@ -40,13 +40,13 @@ module ActiveRecord
       return nil unless self.class.schema_columns.include?(:updated_at)
       _move_lock("touch") { _adapter_touch_row }
       # A touch leaves the other pending changes pending, but not the version it wrote.
-      clear_attribute_change(self.class._lock_column) unless @__last_saved_attributes.nil?
+      clear_attribute_change(self.class._lock_column)
       nil
     end
 
     # `delete`: the version is in the WHERE, and a row it misses is no error, as in Rails.
     def _delete_row_at_lock
-      @__lock_was = self[self.class._lock_column.to_sym]
+      @__lock_was = _held_lock
       _adapter_delete_row
     end
 
@@ -59,18 +59,26 @@ module ActiveRecord
     # The version as the record holds it, which an assignment (a form's hidden field) may have changed: that one is
     # what Rails compares. Put back when the write fails, so the record can be reloaded and tried again.
     def _move_lock(action)
-      column = self.class._lock_column.to_sym
-      was = self[column]
+      was = _held_lock
       @__lock_was = was
-      self[column] = (was.nil? ? 0 : was) + 1
+      _hold_lock((was.nil? ? 0 : was) + 1)
       moved = false
       begin
         yield
         raise StaleObjectError.new(self, action) if ActiveRecord.adapter.changes == 0
         moved = true
       ensure
-        self[column] = was unless moved
+        _hold_lock(was) unless moved
       end
+      nil
+    end
+
+    def _held_lock
+      self[self.class._lock_column.to_sym]
+    end
+
+    def _hold_lock(value)
+      self[self.class._lock_column.to_sym] = value
       nil
     end
   end
