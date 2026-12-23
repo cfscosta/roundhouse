@@ -7432,6 +7432,7 @@ fn rails_exception_classes_answer_their_status() {
     when "not_saved" then raise ActiveRecord::RecordNotSaved.new("not saved", Article.new)
     when "invalid" then Article.new(title: "").save!
     when "token" then raise ActionController::InvalidAuthenticityToken
+    when "stale" then raise ActiveRecord::StaleObjectError.new(Article.new, "update")
     when "readonly"
       begin
         raise ActiveRecord::ReadOnlyRecord, "frozen"
@@ -7455,6 +7456,7 @@ end
   "/fail/not_saved" => 422,
   "/fail/invalid" => 422,
   "/fail/token" => 422,
+  "/fail/stale" => 409,
   "/fail/none" => 200,
   "/fail/readonly" => 200,
 }.each do |path, want|
@@ -7465,6 +7467,43 @@ _, body = call("/fail/readonly")
 raise "readonly body #{body.inspect}" unless body.include?("frozen")
 "##,
         )
+        .assert_passes();
+}
+
+/// The same mapping inside an integration test, whose request helper answers it itself (#1519).
+#[test]
+fn an_integration_test_answers_rails_rescue_responses() {
+    emit_and_run::real_blog()
+        .edit(
+            "config/routes.rb",
+            "  root \"articles#index\"\n",
+            "  root \"articles#index\"\n  get \"/fail/:kind\", to: \"failures#show\"\n",
+        )
+        .write(
+            "app/controllers/failures_controller.rb",
+            r#"class FailuresController < ApplicationController
+  def show
+    raise ActionController::InvalidAuthenticityToken if params[:kind] == "token"
+    raise ActiveRecord::StaleObjectError.new(Article.new, "update")
+  end
+end
+"#,
+        )
+        .write(
+            "test/controllers/failures_controller_test.rb",
+            r#"require "test_helper"
+
+class FailuresControllerTest < ActionDispatch::IntegrationTest
+  test "rescued" do
+    get "/fail/token"
+    assert_response 422
+    get "/fail/stale"
+    assert_response :conflict
+  end
+end
+"#,
+        )
+        .run_test("test/controllers/failures_controller_test.rb")
         .assert_passes();
 }
 

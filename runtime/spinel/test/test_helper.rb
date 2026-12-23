@@ -3392,7 +3392,11 @@ module RequestDispatch
       raise e unless rescues
       handled_error = true
       controller.render(controller.unacceptable_body, status: 406, content_type: controller.unacceptable_content_type)
-    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidCrossOriginRequest => e
+    rescue ActiveRecord::StaleObjectError => e
+      raise e unless rescues
+      handled_error = true
+      controller.render("<h1>409 Conflict</h1>", status: 409, content_type: "text/html; charset=utf-8")
+    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken, ActionController::InvalidCrossOriginRequest => e
       raise e unless rescues
       handled_error = true
       controller.render("<h1>422 Unprocessable Content</h1>", status: 422, content_type: "text/html; charset=utf-8")
