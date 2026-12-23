@@ -33,6 +33,12 @@ pub(crate) fn used(app: &App) -> bool {
     !app.paperclip_attachments.is_empty()
 }
 
+/// Whether `attribute` is the reader written here for a `has_attached_file`, not a column or a method of the model's own.
+pub(crate) fn reads(model: &Model, attribute: &Symbol) -> bool {
+    let options = format!("_{}_attachment_options", attribute.as_str());
+    model.body.iter().any(|item| matches!(item, ModelBodyItem::Method { method, .. } if method.name.as_str() == options && method.receiver == crate::dialect::MethodReceiver::Class))
+}
+
 pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     if !locked(app) {
         return;

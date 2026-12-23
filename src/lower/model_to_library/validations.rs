@@ -151,6 +151,13 @@ pub(super) fn push_validate_method(
                             attachment_blank_cond(model, &v.attribute, kind),
                             errors_push(v.attribute.as_str(), msgs.error(v.attribute.as_str(), "blank", &Default::default())),
                         )]
+                    } else if matches!(rule, ValidationRule::Presence | ValidationRule::Absence) && crate::ingest::paperclip::reads(model, &v.attribute) {
+                        // Paperclip's reader answers an object with a file or without: Rails asks it `blank?`.
+                        let (asks, kind) = if matches!(rule, ValidationRule::Presence) { ("blank?", "blank") } else { ("present?", "present") };
+                        vec![if_with_nil_else(
+                            send(self_call(v.attribute.clone()), asks, vec![]),
+                            errors_push(v.attribute.as_str(), msgs.error(v.attribute.as_str(), kind, &Default::default())),
+                        )]
                     } else if matches!(rule, ValidationRule::Acceptance { .. })
                         && super::markers::synthesized_boolean_attribute(model, &v.attribute)
                     {

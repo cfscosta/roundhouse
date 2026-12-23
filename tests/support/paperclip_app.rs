@@ -21,7 +21,7 @@ pub(crate) fn app() -> emit_and_run::Overlay {
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write(
             "app/models/pic.rb",
-            "class Pic < ApplicationRecord\n  has_attached_file :photo, styles: { medium: \"300x300>\", thumb: [\"100x100>\", :png] }, default_url: \"/images/:style/missing.png\"\nend\n",
+            "class Pic < ApplicationRecord\n  has_attached_file :photo, styles: { medium: \"300x300>\", thumb: [\"100x100>\", :png] }, default_url: \"/images/:style/missing.png\"\n  validates :photo, presence: true, if: -> { photo_file_size == 0 }\nend\n",
         )
         .write(
             "app/models/scan.rb",
@@ -50,6 +50,11 @@ check "present", [pic.photo?, photo.present?, photo.blank?], [true, true, false]
 
 none = Pic.create!
 check "nothing attached", [none.photo.url(:thumb), none.photo.path, none.photo?, none.photo.blank?], ["/images/thumb/missing.png", nil, false, true]
+
+needed = Pic.new(photo_file_size: 0)
+check "presence asks for the file", [needed.valid?, needed.errors.full_messages], [false, ["Photo can't be blank"]]
+needed.photo_file_name = "a.png"
+check "and is met by one", needed.valid?, true
 
 scan = Scan.create!(photo_file_name: "a.tar.gz", photo_updated_at: at)
 digest = OpenSSL::HMAC.hexdigest("SHA1", "s", "scans/photos/1/thumb/1767323045")
