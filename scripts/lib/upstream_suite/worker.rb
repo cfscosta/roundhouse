@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
 # Boot the emitted tree once, then run each upstream test file in a fork of
-# it, so files cannot see each other and the boot is paid for once.
+# it, so files cannot see each other and the boot is paid for once. A suite
+# with no tree loads what it runs against from its own test helper.
 # scripts/upstream-suite is the front end and sends the job on stdin.
 
 require "json"
@@ -9,9 +10,9 @@ job = JSON.parse($stdin.read)
 stage = File.realpath(job["stage"])
 replaced = job["replaces"]
 
-require "minitest"
-require File.join(job["tree"], "boot")
-Minitest.seed = 0
+require job["runner"] == "rspec" ? "rspec/core" : "minitest"
+require File.join(job["tree"], "boot") if job["tree"]
+Minitest.seed = 0 if job["runner"] == "minitest"
 
 # The gem under test is installed on most machines, so an unblocked require would test it against itself.
 module UpstreamSuiteRequires
@@ -31,7 +32,7 @@ UpstreamSuiteRequires.replaced = replaced
 UpstreamSuiteRequires.stage = stage
 Object.prepend(UpstreamSuiteRequires)
 
-if job["all_failures"]
+if job["all_failures"] && job["runner"] == "minitest"
   # A test stops at its first failed assertion, which hides every later difference in the same test.
   module UpstreamSuiteSoftAssert
     def assert(test, message = nil)
@@ -42,6 +43,28 @@ if job["all_failures"]
     end
   end
   Minitest::Test.prepend(UpstreamSuiteSoftAssert)
+end
+
+# Two examples may share a description; the second is "… (2)". A description made of an object's `inspect` has its
+# address and path, which no ledger could name.
+def upstream_suite_example_name(example, seen)
+  name = example.full_description.gsub(/#<(\w+):0x\h+[^>]*>/, '#<\1>')
+  seen[name] += 1
+  seen[name] == 1 ? name : "#{name} (#{seen[name]})"
+end
+
+def upstream_suite_specs(path)
+  status = RSpec::Core::Runner.run(["--options", File::NULL, "--order", "defined", path], $stderr, $stdout)
+  seen = Hash.new(0)
+  results = RSpec.world.all_examples.each_with_object({}) do |example, all|
+    result = example.execution_result
+    error = result.exception
+    messages = error ? ["#{error.class}: #{error.message}\n#{Array(error.backtrace).first(4).join("\n")}"] : []
+    all[upstream_suite_example_name(example, seen)] = { "status" => result.status == :passed ? "pass" : "fail", "messages" => messages }
+  end
+  # An error outside every example (a file that does not load) is in no result.
+  abort "rspec failed outside its examples" if status != 0 && results.none? { |_, r| r["status"] == "fail" }
+  results
 end
 
 def upstream_suite_results
@@ -57,11 +80,15 @@ def upstream_suite_results
   end
 end
 
-def upstream_suite_run(stage, file, replaced, result)
+def upstream_suite_run(stage, file, replaced, runner, result)
   path = File.join(stage, file)
-  $LOAD_PATH.unshift(File.dirname(path), path[%r{\A.*?/test(?=/)}])
-  load path
-  results = upstream_suite_results
+  $LOAD_PATH.unshift(File.dirname(path), path[%r{\A.*?/(?:test|spec)(?=/)}])
+  if runner == "rspec"
+    results = upstream_suite_specs(path)
+  else
+    load path
+    results = upstream_suite_results
+  end
   gems = replaced.map { |n| Regexp.escape(n.delete("_")) }.join("|")
   leaked = $LOADED_FEATURES.grep(%r{/gems/(#{gems})-\d})
   abort "the real gem was loaded:\n#{leaked.first(5).join("\n")}" unless leaked.empty?
@@ -77,7 +104,7 @@ until queue.empty? && running.empty?
     pid = fork do
       $stdout.reopen("#{slot}.log", "w")
       $stderr.reopen($stdout)
-      upstream_suite_run(stage, file, replaced, "#{slot}.json")
+      upstream_suite_run(stage, file, replaced, job["runner"], "#{slot}.json")
       $stdout.flush
       exit!(0)
     end
