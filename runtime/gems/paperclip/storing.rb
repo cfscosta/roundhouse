@@ -184,7 +184,7 @@ module Paperclip
     end
 
     def _write(attribute, value)
-      column = "#{@name}_#{attribute}".to_sym
+      column = "#{@column}_#{attribute}".to_sym
       @instance[column] = value if @instance.class.schema_columns.include?(column)
       nil
     end
@@ -203,9 +203,8 @@ module Paperclip
     def _make_styles
       made = {}
       styles.each do |style, given|
-        geometry = given.is_a?(Hash) ? given[:geometry].to_s : (given.is_a?(Array) ? given[0].to_s : given.to_s)
         begin
-          made[style.to_s] = _thumbnail(_queued["original"], geometry, _extension(style.to_s))
+          made[style.to_s] = _thumbnail(_queued["original"], given.geometry.to_s, _extension(style.to_s))
         rescue Errors::NotIdentifiedByImageMagickError => e
           @failures << e.message
         end

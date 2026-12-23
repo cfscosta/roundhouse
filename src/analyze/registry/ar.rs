@@ -135,7 +135,7 @@ pub(in crate::analyze) fn register_paperclip(classes: &mut HashMap<ClassId, Clas
     let cls = classes.entry(id).or_default();
     cls.class_methods.entry(Symbol::from("new")).or_insert(self_ty);
     cls.class_methods.entry(Symbol::from("defaults=")).or_insert(Ty::Untyped);
-    for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_')) {
+    for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_') && !matches!(m.as_str(), "defaults" | "defaults=")) {
         cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
     }
 }
