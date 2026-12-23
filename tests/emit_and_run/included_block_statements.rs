@@ -3,51 +3,12 @@
 //! expected value is ActiveSupport 8.1's.
 
 use super::emit_and_run;
+use super::included_block_app::{app, shapes, HOOKS, MIXED, MIXED_CHECK, SHAPES_CHECK};
 use emit_and_run::Overlay;
-
-/// `Host` includes `Conc`, whose block is `block` and whose class methods
-/// are `class_methods`.
-fn app(block: &str, class_methods: &str) -> Overlay {
-    emit_and_run::empty_app()
-        .write(
-            "app/models/conc.rb",
-            &format!(
-                "module Conc\n  extend ActiveSupport::Concern\n\n  included do\n{block}  end\n\n  class_methods do\n{class_methods}  end\n\n  def kind\n    :conc\n  end\nend\n"
-            ),
-        )
-        .write("app/models/loud.rb", "module Loud\n  def shout\n    \"hey\"\n  end\nend\n")
-        .write("app/models/first_word.rb", "module FirstWord\n  def hello\n    \"pre-\" + super\n  end\nend\n")
-        .write(
-            "app/models/host.rb",
-            "class Host\n  def hello\n    \"hi\"\n  end\n\n  def items\n    [1, 2]\n  end\n\n  include Conc\nend\n",
-        )
-}
-
-const HOOKS: &str = "    def hooks\n      @hooks ||= []\n    end\n\n    def before(event, name)\n      hooks << [event, name, limit]\n    end\n";
-
-const MIXED: &str = "    class_attribute :limit, default: 1\n    self.limit = 2\n    before :cache, :check!\n    self.limit = 3\n    before :store, :sweep!\n    extend Loud\n    delegate :size, to: :items\n    alias_method :greet, :hello\n    attr_accessor :note\n";
-
-const MIXED_CHECK: &str = r#"
-raise Host.hooks.inspect unless Host.hooks == [[:cache, :check!, 2], [:store, :sweep!, 3]]
-raise Host.limit.inspect unless Host.limit == 3
-raise Host.shout.inspect unless Host.shout == "hey"
-host = Host.new
-raise host.size.inspect unless host.size == 2
-raise host.greet.inspect unless host.greet == "hi"
-host.note = 4
-raise host.note.inspect unless host.note == 4
-puts "ALL OK"
-"#;
 
 #[test]
 fn a_mixed_block_runs_in_its_own_order() {
     app(MIXED, HOOKS).run_ruby(MIXED_CHECK).assert_passes();
-}
-
-#[test]
-#[ignore = "requires the Spinel toolchain"]
-fn a_mixed_block_runs_in_its_own_order_on_spinel() {
-    app(MIXED, HOOKS).run_spinel(MIXED_CHECK).assert_passes();
 }
 
 #[test]
@@ -176,11 +137,11 @@ fn a_models_block_reads_as_its_body_does() {
     emit_and_run::real_blog()
         .write(
             "app/models/concerns/limited.rb",
-            "module Limited\n  extend ActiveSupport::Concern\n\n  included do\n    class_attribute :lim, default: 3\n    self.lim = 7\n    attr_accessor :note\n    class << self\n      attr_accessor :zed\n    end\n    def shout\n      \"hey\"\n    end\n    alias_method :yell, :shout\n    mattr_accessor :mode, default: :fast\n  end\nend\n",
+            "module Limited\n  extend ActiveSupport::Concern\n\n  included do\n    class_attribute :lim, default: 3\n    self.lim = 7\n    attr_accessor :note\n    class << self\n      attr_accessor :zed\n    end\n    def shout\n      \"hey\"\n    end\n    alias_method :yell, :shout\n    mattr_accessor :mode, default: :fast\n    %w[draft live].each do |state|\n      define_method(\"#{state}_label\") { state }\n    end\n  end\nend\n",
         )
         .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  include Limited\n")
         .run_ruby(
-            "a = Article.new\na.note = 1\nArticle.zed = 4\nraise [a.note, Article.lim, Article.zed].inspect unless [a.note, Article.lim, Article.zed] == [1, 7, 4]\nraise a.yell.inspect unless a.yell == \"hey\"\nraise Article.mode.inspect unless Article.mode == :fast && a.mode == :fast\nputs \"ALL OK\"\n",
+            "a = Article.new\na.note = 1\nArticle.zed = 4\nraise [a.note, Article.lim, Article.zed].inspect unless [a.note, Article.lim, Article.zed] == [1, 7, 4]\nraise a.yell.inspect unless a.yell == \"hey\"\nraise a.live_label.inspect unless a.draft_label == \"draft\" && a.live_label == \"live\"\nraise Article.mode.inspect unless Article.mode == :fast && a.mode == :fast\nputs \"ALL OK\"\n",
         )
         .assert_passes();
 }
@@ -249,4 +210,17 @@ fn a_controllers_block_is_still_reported_as_dropped() {
         let warnings = app.emit_warnings(roundhouse::project::BuildTarget::Ruby);
         assert!(warnings.iter().any(|w| w.message.contains("`included`")), "{host:?}: {warnings:#?}");
     }
+}
+
+#[test]
+fn the_remaining_shapes_run() {
+    shapes().run_ruby(SHAPES_CHECK).assert_passes();
+}
+
+// Ruby only: Spinel refuses an accessor with no `default:`.
+#[test]
+fn a_class_variable_accessor_with_no_default_sits_beside_an_attribute() {
+    app("    class_attribute :limit, default: 3\n    cattr_accessor :mode\n", "")
+        .run_ruby("Host.mode = 2\nraise [Host.limit, Host.mode].inspect unless [Host.limit, Host.mode] == [3, 2]\nputs \"ALL OK\"\n")
+        .assert_passes();
 }
