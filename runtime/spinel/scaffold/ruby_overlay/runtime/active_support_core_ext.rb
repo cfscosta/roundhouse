@@ -1786,10 +1786,16 @@ if defined?(ActiveSupport::Notifications)
         binds
       end
 
+      LAZY_SQL_BINDS_PROC = lambda do |h, k|
+        if k == :binds
+          h[:binds] = ActiveSupport::Notifications.sql_binds_for(h[:sql])
+        end
+      end
+
       class Subscriber
         def notify(name, start, finish, wall, payload)
-          if name == "sql.active_record" && payload.is_a?(Hash) && !payload.key?(:binds)
-            payload[:binds] = ActiveSupport::Notifications.sql_binds_for(payload[:sql])
+          if name == "sql.active_record" && payload.is_a?(Hash) && !payload.frozen? && !payload.key?(:binds) && payload.default_proc.nil?
+            payload.default_proc = LAZY_SQL_BINDS_PROC
           end
           if @monotonic
             @listener.call(name, start, finish, nil, payload)

@@ -566,6 +566,10 @@ module ActiveRecord
   class Base
     def self.reset_column_information
       @__rh_column_defaults = nil
+      @__cruby_schema_column_names = nil
+      @__cruby_column_names_reset = true
+      @__cruby_schema_col_set = nil
+      @__cruby_schema_non_pk_pairs = nil
       nil
     end
 

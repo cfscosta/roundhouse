@@ -946,6 +946,10 @@ module ActiveRecord
 
     def self.column_names
       ignored = ignored_columns
+      if !@__cruby_column_names_reset && respond_to?(:schema_columns) && !(cols = schema_columns).empty?
+        names = (@__cruby_schema_column_names ||= cols.map(&:to_s).freeze)
+        return ignored.empty? ? names : names.reject { |name| ignored.include?(name) }.freeze
+      end
       names = _shared_column_names
       ignored.empty? ? names : names.reject { |name| ignored.include?(name) }
     end
@@ -1013,11 +1017,41 @@ module ActiveRecord
           end
         else
           prev = previous[key]
+          prev = prev.decode if defined?(RoundhouseJsonColumn::RawBaseline) && prev.is_a?(RoundhouseJsonColumn::RawBaseline)
           prev = touched if key == "updated_at" && !touched.nil?
           changes[key] = [prev, value] if prev != value || (!forced.nil? && forced.include?(key))
         end
       end
       changes
+    end
+
+    def __track_saved_changes(was_new)
+      previous = @__last_saved_attributes
+      current = attributes
+      forced = @__forced_changes
+      changes = {}
+      has_raw_baseline = defined?(RoundhouseJsonColumn::RawBaseline)
+      current.each do |key, value|
+        prev = previous.nil? ? nil : previous[key]
+        prev = prev.decode if has_raw_baseline && prev.is_a?(RoundhouseJsonColumn::RawBaseline)
+        changes[key] = [prev, value] if prev != value || (!forced.nil? && forced.include?(key))
+      end
+      @__before_last_save = previous
+      @__last_saved_attributes = _attributes_snapshot
+      @__touched_updated_at = nil
+      @__unloaded_writes = nil
+      @__forced_changes = nil
+      @saved_changes = changes
+      @id_previously_changed = was_new
+      nil
+    end
+
+    def attribute_previously_was(name)
+      pair = saved_changes[name]
+      before = _before_last_save
+      value = pair.nil? ? (before.nil? ? nil : before[name]) : pair[0]
+      value = value.decode if defined?(RoundhouseJsonColumn::RawBaseline) && value.is_a?(RoundhouseJsonColumn::RawBaseline)
+      value.is_a?(Array) || value.is_a?(String) ? value.dup : value
     end
 
     def attribute_was(name)
@@ -1259,11 +1293,36 @@ module ActiveRecord
   # for statically synthesized selected-alias readers (`RH_SELECTED_ALIAS_READERS`).
   module DynamicSelectedAliases
     def _note_unloaded(row)
-      super
+      klass = self.class
+      col_set = klass.instance_variable_get(:@__cruby_schema_col_set)
+      non_pk_pairs = klass.instance_variable_get(:@__cruby_schema_non_pk_pairs)
+      if col_set.nil? || non_pk_pairs.nil?
+        schema = klass.schema_columns
+        pk = klass.primary_key
+        col_set = {}
+        non_pk_pairs = []
+        schema.each do |c|
+          s = c.to_s.freeze
+          col_set[s] = true
+          non_pk_pairs << [c, s].freeze unless s == pk
+        end
+        col_set.freeze
+        non_pk_pairs.freeze
+        klass.instance_variable_set(:@__cruby_schema_col_set, col_set)
+        klass.instance_variable_set(:@__cruby_schema_non_pk_pairs, non_pk_pairs)
+      end
+
+      missing = nil
+      non_pk_pairs.each do |pair|
+        unless row.key?(pair[1])
+          (missing ||= []) << pair[0]
+        end
+      end
+      @__unloaded_columns = missing
+
       @__selected_aliases = nil
-      schema = self.class.schema_columns
       row.each_key do |k|
-        unless schema.include?(k.to_sym)
+        unless col_set.key?(k)
           @__selected_aliases = row
           break
         end
