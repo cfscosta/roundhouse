@@ -21753,6 +21753,8 @@ mod global_id_only;
 mod preloader_scope;
 #[path = "emit_and_run/where_associated.rs"]
 mod where_associated;
+#[path = "emit_and_run/turbo_frame_record_options.rs"]
+mod turbo_frame_record_options;
 #[path = "emit_and_run/broadcast_render_streamables.rs"]
 mod broadcast_render_streamables;
 #[path = "emit_and_run/reset_counters.rs"]
