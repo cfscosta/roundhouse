@@ -266,6 +266,30 @@ fn a_shard_builds_the_groups_the_plan_made_not_ones_of_its_own_cases() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[path = "support/scratch.rs"]
+mod scratch_dirs;
+
+#[test]
+fn a_named_scratch_directory_is_the_same_place_until_it_is_taken() {
+    let name = format!("named-{}", std::process::id());
+    let first = scratch_dirs::dir_named("rh-scratch-named", &name);
+    assert!(first.ends_with(format!("rh-scratch-named-{name}")), "{}", first.display());
+    // Not adopted: a directory that is there, ours or planted, is left alone.
+    let second = scratch_dirs::dir_named("rh-scratch-named", &name);
+    assert_ne!(first, second);
+    assert!(second.is_dir());
+    let token = std::fs::read_to_string(first.join(".scratch-owner")).unwrap();
+    assert!(scratch_dirs::still_owned(&first, &token));
+    std::fs::remove_dir_all(&first).unwrap();
+    assert!(!scratch_dirs::still_owned(&first, &token));
+    let again = scratch_dirs::dir_named("rh-scratch-named", &name);
+    assert_eq!(again, first, "once it is gone the name is free again");
+    assert!(!scratch_dirs::still_owned(&first, &token), "the first maker's exit must leave the next one's tree");
+    for dir in [second, again] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[cfg(unix)]
 mod objects {
     use super::emit_and_run::objects::{compile_in, key};
