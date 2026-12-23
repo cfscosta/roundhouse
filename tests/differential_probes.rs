@@ -266,7 +266,6 @@ const KNOWN_RUBY_ASSOCIATION: &[Known] = &[
     known("assoc:sum(:id)#namesake", SUMMED_IN_HAND),
     known("assoc:exists?#*", FROM_LOADED_ROWS),
     known("assoc:order.*#*", FROM_LOADED_ROWS),
-    known("assoc:sum(10){}#*", "`sum(10) { }` starts from 0: the list's `sum` drops its argument when it is given a block"),
     known("assoc:limit.first(2)#*", "`first(2)` after `limit(1)` puts its own limit in the place of the smaller one"),
 ];
 
@@ -297,6 +296,7 @@ const KNOWN_RUBY_ASSOCIATION_SELECTS: &[Known] = &[
     known("assoc:pluck#*", NOT_KEPT),
     known("assoc:ids#*", NOT_KEPT),
     known("assoc:sum{}#*", NOT_KEPT),
+    known("assoc:sum(10){}#*", NOT_KEPT),
     known("assoc:include?(*)#*", NOT_KEPT),
     known("assoc:where+last(1)#*", NOT_KEPT),
     known("assoc:count#*", "`count` on the list reads its rows, then counts them with a SELECT of its own"),

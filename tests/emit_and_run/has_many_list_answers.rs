@@ -82,6 +82,14 @@ end
   def discard(title)
     books.destroy_by(title: title).length
   end
+
+  def pages_from(start)
+    books.sum(start) { |book| book.pages }
+  end
+
+  def titles_joined
+    books.sum("") { |book| book.title }
+  end
 end
 "##)
         .write("app/models/crate.rb", r##"class Crate < ApplicationRecord
@@ -171,6 +179,17 @@ end
     kept = Shelf.create!(label: "kept")
     Book.create!(title: "kept", pages: 7, shelf: kept)
     [Shelf.new(id: kept.id).titles, Book.where(shelf_id: nil).order(:id).map(&:title), kept.rename_all]
+  end
+
+  def self.three
+    [Book, Tag, Shelf, Crate, Tray].each(&:delete_all)
+    shelf = Shelf.create!(label: "three")
+    [["a", 1], ["b", 2], ["c", 4]].each { |title, pages| Book.create!(title: title, pages: pages, shelf: shelf) }
+    Shelf.find(shelf.id)
+  end
+
+  def self.sums(shelf)
+    [shelf.pages_from(0), shelf.pages_from(10), shelf.titles_joined]
   end
 end
 "##)
@@ -294,4 +313,16 @@ fn the_list_of_an_unsaved_owner_finds_no_rows_and_changes_none_on_spinel() {
     let run = app().run_spinel_with_db(UNSAVED);
     run.assert_passes();
     assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+}
+
+/// What `sum` is given beside a block is where it starts, a String too.
+#[test]
+fn a_sum_with_a_block_starts_from_its_argument() {
+    app()
+        .run_ruby(
+            r##"got = Probe.sums(Probe.three)
+raise "sums #{got.inspect}, Rails [7, 17, \"abc\"]" unless got == [7, 17, "abc"]
+"##,
+        )
+        .assert_passes();
 }

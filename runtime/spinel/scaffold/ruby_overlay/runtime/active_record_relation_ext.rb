@@ -1665,7 +1665,7 @@ module ActiveRecord
       end
 
       def sum(*args, &block)
-        return super(&block) if block
+        return super(*args, &block) if block
         return super() if args.empty?
         return _relation.sum(*args) if args.length == 1 && (args[0].is_a?(Symbol) || args[0].is_a?(String))
         super(*args)
