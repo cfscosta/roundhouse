@@ -202,6 +202,8 @@ fn a_condition_rails_rejects_or_ingest_cannot_read_is_a_gap() {
             ("if: LIST", "refused rather than silently run"),
             ("if: [ *LIST ]", "refused rather than silently run"),
             ("if: -> { return true if a?; b? }", "refused rather than silently run"),
+            ("if: [ -> { break false } ]", "refused rather than silently run"),
+            ("if: [ ->(unused = (@allow = true)) { @allow } ]", "refused rather than silently run"),
             ("**options", "refused rather than silently run"),
         ] {
             for filter in [
@@ -215,6 +217,16 @@ fn a_condition_rails_rejects_or_ingest_cannot_read_is_a_gap() {
             }
         }
     }
+}
+
+#[test]
+fn a_block_filters_options_merged_from_a_splat_are_a_gap() {
+    for options in ["**{ if: :a? }, only: :index", "only: :index, **{ if: [ :a?, :b? ] }"] {
+        let (strict, gaps) = ingest(&format!("before_action({options}) {{ mark(\"x\") }}"));
+        assert!(strict.as_ref().is_err_and(|e| e.contains("refused rather than silently run")), "{options}: {strict:?}");
+        assert_eq!(gaps.iter().filter(|gap| gap.contains("refused rather than silently run")).count(), 1, "{options}: {gaps:#?}");
+    }
+    assert_eq!(ingest("before_action :a?, **{ if: :b? }, only: :index"), (Ok(()), Vec::new()));
 }
 
 #[test]

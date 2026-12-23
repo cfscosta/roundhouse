@@ -2270,6 +2270,10 @@ fn guard_condition(e: &Expr) -> Option<Expr> {
     if jumps_out_of_guard(&body) {
         return None;
     }
+    // Not extracted without it: the default's code runs before the body in Rails.
+    if extra_params.iter().any(|p| p.default.is_some()) {
+        return None;
+    }
     let formals = params.iter().chain(rest_param).chain(block_param).chain(extra_params.iter().map(|p| &p.name));
     if formals.clone().any(|name| reads_local(&body, name)) {
         let [controller] = params.as_slice() else { return None };
@@ -2322,7 +2326,14 @@ fn jumps_out_of_guard(body: &Expr) -> bool {
         });
         found
     }
-    contains_next_outside_loop_or_block(body) || returns(body)
+    fn breaks(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Break { .. });
+        if !matches!(&*e.node, ExprNode::Lambda { .. } | ExprNode::While { .. }) {
+            e.node.for_each_child(&mut |c| found = found || breaks(c));
+        }
+        found
+    }
+    contains_next_outside_loop_or_block(body) || returns(body) || breaks(body)
 }
 
 fn reads_local(e: &Expr, name: &Symbol) -> bool {
@@ -2459,7 +2470,13 @@ fn parse_filter_call_with_consts(
             continue;
         }
         let (pairs, complete) = option_pairs(&arg);
-        if !complete {
+        // Not read for a block target: ingest writes `**{ if: :a? }, only: :b` as a `merge` call, whose options the lowering never sees.
+        let merged = block_target
+            && arg.as_keyword_hash_node().is_some_and(|hash| {
+                let elements = hash.elements();
+                elements.len() > 1 && elements.iter().any(|e| e.as_assoc_splat_node().is_some())
+            });
+        if !complete || merged {
             unread_guard = true;
             unread_options = true;
         }
