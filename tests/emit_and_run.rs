@@ -17173,6 +17173,10 @@ mod data_attribute_app;
 mod data_attribute_values;
 #[path = "emit_and_run/string_bytes.rs"]
 mod string_bytes;
+#[path = "support/helper_escaping_app.rs"]
+mod helper_escaping_app;
+#[path = "emit_and_run/helper_escaping.rs"]
+mod helper_escaping;
 #[path = "emit_and_run/class_body_unknown_call.rs"]
 mod class_body_unknown_call;
 #[path = "support/to_json_escapes_app.rs"]

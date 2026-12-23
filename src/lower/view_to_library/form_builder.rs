@@ -3476,10 +3476,11 @@ fn emit_valueless_input_field(
     }
     let mut out = Vec::new();
     if ty == "file" {
+        const DIRECT_UPLOAD_KEY: &str = "data-direct-upload-url";
         // Rails deletes only the Symbol `:direct_upload`; a String spelling
-        // stays an ordinary attribute, so note it before the keys are merged.
-        let direct_upload_is_string = opts.iter().any(|(k, _)| {
-            matches!(&*k.node, ExprNode::Lit { value: Literal::Str { value } } if value == "direct_upload")
+        // stays an ordinary attribute, so find it before the keys are merged.
+        let direct_upload_at = opts.iter().position(|(k, _)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "direct_upload")
         });
         // Normalize string keys to symbol keys once so every lookup
         // (`include_hidden`, `multiple`, `name`, `disabled`) and the attribute
@@ -3517,13 +3518,24 @@ fn emit_valueless_input_field(
         let has_dynamic_shared_opt = may_emit_hidden
             && (last_opt(&opts, "name").is_some_and(|v| !is_lit_val(v))
                 || last_opt(&opts, "disabled").is_some_and(|v| !is_lit_val(v)));
-        let needs_source_order_bind =
-            has_dynamic_include_hidden || has_dynamic_mult || has_dynamic_shared_opt;
+        let direct_upload_flag = direct_upload_at.map(|i| &opts[i].1);
+        let has_dynamic_direct_upload = direct_upload_flag.is_some_and(|v| !is_lit_val(v));
+        // A literal truthy flag always replaces the caller's own URL.
+        let replaces_url = direct_upload_flag.is_some_and(|v| is_lit_val(v) && !is_lit_falsy(v));
+        let drops_dynamic_url =
+            replaces_url && last_opt(&opts, DIRECT_UPLOAD_KEY).is_some_and(|v| !is_lit_val(v));
+        let needs_source_order_bind = has_dynamic_include_hidden
+            || has_dynamic_mult
+            || has_dynamic_shared_opt
+            || has_dynamic_direct_upload
+            || drops_dynamic_url;
         // Evaluate non-literal option values once in source order whenever a
-        // consumed (`include_hidden`) or multi-consumer (`multiple`, `name`,
+        // consumed (`include_hidden`, `direct_upload`), replaced
+        // (`data-direct-upload-url`) or multi-consumer (`multiple`, `name`,
         // `disabled`) option would otherwise be skipped, reordered, or
         // evaluated twice.
         let mut include_hidden: Option<Expr> = None;
+        let mut direct_upload: Option<Expr> = None;
         if needs_source_order_bind {
             fn rewrite_opt_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                 super::predicates::rewrite_predicates_in(
@@ -3583,8 +3595,14 @@ fn emit_valueless_input_field(
             }
             let mut counter = 0usize;
             let mut kept = Vec::with_capacity(opts.len());
-            for (k, v) in opts {
-                if is_key(&k, "include_hidden") {
+            for (i, (k, v)) in opts.into_iter().enumerate() {
+                if direct_upload_at == Some(i) {
+                    direct_upload = Some(bind_opt_val(v, &mut out, &mut counter, ctx, false));
+                } else if replaces_url && is_key(&k, DIRECT_UPLOAD_KEY) && !is_lit_val(&v) {
+                    // Evaluated for its effects; the key keeps its place.
+                    out.push(rewrite_opt_expr(&v, ctx));
+                    kept.push((k, super::nil_lit()));
+                } else if is_key(&k, "include_hidden") {
                     if may_emit_hidden {
                         include_hidden = Some(bind_opt_val(v, &mut out, &mut counter, ctx, false));
                     } else if !is_lit_val(&v) {
@@ -3604,6 +3622,7 @@ fn emit_valueless_input_field(
             }
             opts = kept;
         } else {
+            direct_upload = direct_upload_at.map(|i| opts.remove(i).1);
             opts.retain(|(k, v)| {
                 if is_key(k, "include_hidden") {
                     include_hidden = Some(v.clone());
@@ -3667,24 +3686,22 @@ fn emit_valueless_input_field(
         }
         // Rails' `convert_direct_upload_option_to_url`: `direct_upload:` is
         // no HTML attribute; a truthy one adds the URL activestorage.js reads.
-        if !direct_upload_is_string
-            && let Some(flag) = super::attr_parts::take_opt(&mut opts, "direct_upload")
+        if let Some(flag) = direct_upload
             && !is_lit_falsy(&flag)
         {
-            const KEY: &str = "data-direct-upload-url";
             let mut url = string_interp(vec![
                 InterpPart::Expr { expr: rails_protocol_expr() },
                 InterpPart::Expr { expr: rails_domain_expr() },
                 InterpPart::Text { value: DIRECT_UPLOAD_URL.to_string() },
             ]);
             if !matches!(&*flag.node, ExprNode::Lit { .. }) {
-                let otherwise = opt_value(&opts, KEY).unwrap_or_else(super::nil_lit);
+                let otherwise = opt_value(&opts, DIRECT_UPLOAD_KEY).unwrap_or_else(super::nil_lit);
                 url = Expr::new(
                     Span::synthetic(),
                     ExprNode::If { cond: flag, then_branch: url, else_branch: otherwise },
                 );
             }
-            opts = assign_opt(&opts, KEY, url);
+            opts = assign_opt(&opts, DIRECT_UPLOAD_KEY, url);
         }
     }
     let parts = text_field_parts(ty, &opts, None, binding, field_sym.as_str());
