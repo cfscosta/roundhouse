@@ -144,7 +144,7 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, unstored: Opt
             "  validate :_validate_{name}_file\n  after_save :_save_{name}_file\n  before_destroy :_let_{name}_file_go\n  after_commit :_delete_{name}_file, on: :destroy\n\n",
         );
         let writes = format!(
-            "  def {name}=(file)\n    {name}.assign(file)\n    {CHECKS}\n    {name}.process if errors.empty?\n  end\n\n  def _validate_{name}_file\n    {name}.failures.each {{ |failure| errors.add(:{name}, failure) }}\n  end\n\n  def _save_{name}_file\n    {name}.save\n  end\n\n  def _let_{name}_file_go\n    {name}.queue_deletes\n  end\n\n  def _delete_{name}_file\n    {name}.flush_deletes\n  end\n\n",
+            "  def {name}=(upload)\n    self.{name}.assign(upload)\n    {CHECKS}\n    self.{name}.process if errors.empty?\n  end\n\n  def _validate_{name}_file\n    {name}.failures.each {{ |failure| errors.add(:{name}, failure) }}\n  end\n\n  def _save_{name}_file\n    {name}.save\n  end\n\n  def _let_{name}_file_go\n    {name}.queue_deletes\n  end\n\n  def _delete_{name}_file\n    {name}.flush_deletes\n  end\n\n",
         );
         let (hooks, writes) = if beyond.is_none() { (hooks, writes) } else { (String::new(), String::new()) };
         let source = format!(
