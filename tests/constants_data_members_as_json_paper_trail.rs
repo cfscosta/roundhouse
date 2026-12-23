@@ -197,6 +197,21 @@ raise "PaperTrail.request { :ok } returned #{block_val.inspect}" unless block_va
 # Restore title to Beta before destroy check below
 PaperTrail.request(enabled: false) { rec.update!(title: "Beta") }
 
+# :legacy, the gem's default, raises where a create's version is not written, and only there
+PaperTrail.config.version_error_behavior = :legacy
+ConfigVersion.define_singleton_method(:create!) { |*| raise "no version written" }
+failed = begin
+  AuditedBoardProbe.create!(title: "Gamma")
+  nil
+rescue RuntimeError => e
+  e.message
+end
+raise "a create's failed version was swallowed" unless failed == "no version written"
+rec.update!(title: "Delta")
+ConfigVersion.singleton_class.send(:remove_method, :create!)
+PaperTrail.request(enabled: false) { rec.update!(title: "Beta") }
+PaperTrail.config.version_error_behavior = :exception
+
 # Destroying SHOULD record a destroy version
 rec.destroy!
 raise "expected 3 versions after destroy, got #{ConfigVersion.count}" unless ConfigVersion.count == 3
@@ -213,6 +228,20 @@ puts "ALL_PR12_OK"
         run.stdout,
         run.stderr
     );
+}
+
+/// The macro names no constant of the gem's, so a target without the gem has only the call to go by.
+#[test]
+fn an_audited_model_is_refused_where_the_gem_is_not_shipped() {
+    let app = || {
+        emit_and_run::real_blog()
+            .write("Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    paper_trail (16.0.0)\n    rails (8.1.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  paper_trail\n  rails\n")
+            .edit("app/models/comment.rb", "  belongs_to :article\n", "  belongs_to :article\n  has_paper_trail versions: { class_name: \"Article\" }\n")
+    };
+    let (_files, diags) = app().emit(roundhouse::project::BuildTarget::Rust);
+    assert!(diags.iter().any(|e| e.contains("has_paper_trail")), "{diags:?}");
+    let (_files, diags) = app().emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(!diags.iter().any(|e| e.contains("has_paper_trail")), "{diags:?}");
 }
 
 #[test]

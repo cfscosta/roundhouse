@@ -283,7 +283,8 @@ module PaperTrail
     rescue ::PaperTrail::Error
       raise
     rescue StandardError
-      raise if PaperTrail.config.version_error_behavior == :exception
+      behavior = PaperTrail.config.version_error_behavior
+      raise if behavior == :exception || (behavior == :legacy && event == "create")
     end
   end
 
