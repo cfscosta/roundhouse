@@ -864,6 +864,38 @@ fn report_hook_statement(hook: Option<&str>, file: &str, node: &Node<'_>, model:
     ));
 }
 
+/// Not where the statement is read: a concern's splice and the class-body macros still look for the call itself.
+pub(super) fn type_alias_methods(app: &mut crate::App) {
+    fn name(e: &Expr) -> Option<Symbol> {
+        match &*e.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+            ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
+            _ => None,
+        }
+    }
+    for model in &mut app.models {
+        for i in 0..model.body.len() {
+            let ModelBodyItem::Unknown { expr, .. } = &model.body[i] else { continue };
+            if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 {
+                continue;
+            }
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
+            let [to, from] = args.as_slice() else { continue };
+            let (Some(new), Some(old), "alias_method") = (name(to), name(from), method.as_str()) else { continue };
+            // Not a def of this body, which was copied already unless it calls `super`: a renamed copy would reach its own.
+            if model.body[..i].iter().any(|item| matches!(item, ModelBodyItem::Method { method, .. }
+                if method.name == old && method.receiver == crate::dialect::MethodReceiver::Instance))
+            {
+                continue;
+            }
+            let span = expr.span;
+            let ModelBodyItem::Unknown { leading_comments, leading_blank_line, .. } = &mut model.body[i] else { continue };
+            let (leading_comments, leading_blank_line) = (std::mem::take(leading_comments), *leading_blank_line);
+            model.body[i] = ModelBodyItem::Alias { new, old, leading_comments, leading_blank_line, span };
+        }
+    }
+}
+
 /// `alias_method :to, :from` (literal names) of the last instance def of
 /// `from` already in `body`, renamed `to`. None when the def calls
 /// `super`.

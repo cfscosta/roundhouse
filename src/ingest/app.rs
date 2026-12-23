@@ -4203,6 +4203,7 @@ end
     gap_acceptance_on_undeclared(&mut app);
     define_confirmation_accessors(&mut app);
     crate::lower::for_each_hook_body(&mut app, &mut drop_discarded_permits);
+    super::model::type_alias_methods(&mut app);
     super::built_send::devirtualize(&mut app);
     super::built_send::devirtualize_param_sends(&mut app);
     record_mixin_sends(&mut app);

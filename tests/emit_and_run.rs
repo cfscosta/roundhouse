@@ -431,6 +431,8 @@ mod built_predicate_send_app;
 mod built_predicate_send;
 #[path = "support/built_accessor_send_app.rs"]
 mod built_accessor_send_app;
+#[path = "emit_and_run/alias_method_targets.rs"]
+mod alias_method_targets;
 #[path = "emit_and_run/built_accessor_send.rs"]
 mod built_accessor_send;
 #[path = "emit_and_run/time_zone_default.rs"]
