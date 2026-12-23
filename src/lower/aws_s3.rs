@@ -72,7 +72,7 @@ fn options(class: &str, method: &str) -> Option<Vec<&'static str>> {
         ("Object", "copy_to" | "copy_from" | "move_to") => &[PLACE, HEADERS, &["metadata"]],
         ("Object", "presigned_url") => &[SIGN, HEADERS],
         ("Presigner", "presigned_url") => &[PLACE, SIGN, HEADERS],
-        ("Bucket", "objects") => &[LIST],
+        ("Bucket", "objects") => &[LIST, &["bucket"]],
         ("Client", "new") => &[SETTINGS],
         ("Resource" | "Bucket" | "Object" | "Presigner", "new") => &[SETTINGS, &["client"]],
         _ => return None,

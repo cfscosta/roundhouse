@@ -48,6 +48,18 @@ module Aws
         OpenSSL::Digest::SHA256.hexdigest(data)
       end
 
+      # The same of a String or of a file, read a piece at a time.
+      def self.sha256_of(body)
+        return sha256(body) if body.is_a?(String)
+        digest = OpenSSL::Digest::SHA256.new
+        body.rewind
+        while (piece = body.read(1_048_576))
+          digest.update(piece)
+        end
+        body.rewind
+        digest.hexdigest
+      end
+
       # All but the unreserved characters, a space as %20.
       def self.escape(text)
         out = +""
