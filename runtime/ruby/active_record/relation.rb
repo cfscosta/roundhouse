@@ -1663,11 +1663,113 @@ module ActiveRecord
     def joins_with_kind!(kind, spec)
       unload_records
       frag = join_fragment_for(kind, spec)
-      unless join_already_present?(frag)
-        own_joins
-        @joins << frag
-      end
+      append_join_clauses!(frag)
       self
+    end
+
+    # Split multi-hop SQL join strings (e.g. "INNER JOIN a ON ... INNER JOIN b ON ...")
+    # into individual clauses before deduplicating, so combining `joins(:a)` and
+    # `joins(a: :b)` never repeats `INNER JOIN a ON ...` (which SQLite rejects as
+    # ambiguous column references).
+    def append_join_clauses!(frag)
+      clauses = split_join_clauses(frag)
+      clauses.each do |clause|
+        unless join_already_present?(clause)
+          own_joins
+          @joins << clause
+        end
+      end
+      nil
+    end
+
+    def split_join_clauses(frag)
+      markers = [" INNER JOIN ", " LEFT OUTER JOIN ", " LEFT JOIN ", " RIGHT OUTER JOIN ", " CROSS JOIN "]
+      out = []
+      n = frag.length
+      start = 0
+      i = 0
+      in_single = false
+      in_double = false
+      in_line_comment = false
+      in_block_comment = false
+      paren_depth = 0
+      while i < n
+        ch = frag[i].to_s
+        nxt = (i + 1 < n) ? frag[i + 1].to_s : ""
+        if in_line_comment
+          in_line_comment = false if ch == "\n"
+          i += 1
+        elsif in_block_comment
+          if ch == "*" && nxt == "/"
+            in_block_comment = false
+            i += 2
+          else
+            i += 1
+          end
+        elsif in_single
+          if ch == "'" && nxt == "'"
+            i += 2
+          elsif ch == "'"
+            in_single = false
+            i += 1
+          else
+            i += 1
+          end
+        elsif in_double
+          if ch == "\"" && nxt == "\""
+            i += 2
+          elsif ch == "\""
+            in_double = false
+            i += 1
+          else
+            i += 1
+          end
+        elsif ch == "-" && nxt == "-"
+          in_line_comment = true
+          i += 2
+        elsif ch == "/" && nxt == "*"
+          in_block_comment = true
+          i += 2
+        elsif ch == "'"
+          in_single = true
+          i += 1
+        elsif ch == "\""
+          in_double = true
+          i += 1
+        elsif ch == "("
+          paren_depth += 1
+          i += 1
+        elsif ch == ")"
+          paren_depth -= 1 if paren_depth > 0
+          i += 1
+        else
+          matched = false
+          if i > start && paren_depth == 0
+            markers.each do |marker|
+              if frag[i, marker.length] == marker
+                raw_piece = frag[start, i - start].to_s
+                piece = raw_piece.strip
+                if !piece.empty?
+                  out << (raw_piece.include?("--") ? "#{piece}\n" : piece)
+                end
+                start = i + 1
+                i += marker.length
+                matched = true
+                break
+              end
+            end
+          end
+          i += 1 unless matched
+        end
+      end
+      if start < n
+        raw_tail = frag[start, n - start].to_s
+        tail = raw_tail.strip
+        if !tail.empty?
+          out << (raw_tail.include?("--") ? "#{tail}\n" : tail)
+        end
+      end
+      out
     end
 
     def normalize_join_kind(frag)
