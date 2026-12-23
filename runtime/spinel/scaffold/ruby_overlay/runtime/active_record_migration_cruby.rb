@@ -264,6 +264,7 @@ module ActiveRecord
       end
 
       def reset_column_information
+        @__rh_column_defaults = nil
         @__dyn_columns_meta = nil
         __dyn_columns_meta unless ActiveRecord.adapter.nil?
         nil
@@ -564,6 +565,7 @@ module ActiveRecord
 
   class Base
     def self.reset_column_information
+      @__rh_column_defaults = nil
       nil
     end
 
