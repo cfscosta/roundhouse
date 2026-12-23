@@ -3831,7 +3831,7 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
     let Some(lock) = app.gem_lock.as_ref() else { return };
     let census = crate::gems::GemCensus::of(lock);
     let carried = crate::gems::native_extension_gem_namespaces(app);
-    let unknown: crate::det::HashSet<&str> = census
+    let mut unknown: crate::det::HashSet<&str> = census
         .unknown()
         .map(|gem| gem.name.as_str())
         .chain(
@@ -3843,6 +3843,20 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
         .filter(|gem| !carried.contains(&crate::gems::namespace_of(gem)))
         .filter(|gem| !app.extension_gems.iter().any(|e| e == *gem))
         .collect();
+    // `rack` is Framework so `auto_source_gems` does not compile it from source,
+    // but Spinel only ships the Rack constants in `spinel_carried_constants()`
+    // (`Rack::Utils`, `Rack::BodyProxy`, `Rack::Request`, `Rack::Response`). Keep
+    // unported `Rack::*` constants (such as `Rack::Builder`) refused on Spinel
+    // unless `rack` itself is compiled from source.
+    if lock.dependencies.iter().any(|d| d == "rack")
+        && !lock.is_source("rack")
+        && !lock.is_in_repo("rack")
+        && !lock.is_from_git("rack")
+        && !app.extension_gems.iter().any(|g| g == "rack")
+        && !carried.contains("Rack")
+    {
+        unknown.insert("rack");
+    }
     if unknown.is_empty() {
         return;
     }
@@ -9863,7 +9877,12 @@ fn apply_boot_program(files: &mut Vec<(String, String)>, app: &App, target: Requ
             files.retain(|(p, _)| p != "config/initializers.rb");
             for (path, content) in files.iter_mut() {
                 if path == "boot.rb" {
-                    *content = content.replace("\nrequire_relative \"config/initializers\"\n", "");
+                    *content = content
+                        .replace(
+                            "\nRails::Application.with_initializer_key_generator_digest { require_relative \"config/initializers\" }\n",
+                            "",
+                        )
+                        .replace("\nrequire_relative \"config/initializers\"\n", "");
                 }
             }
         }
@@ -9880,9 +9899,14 @@ fn apply_boot_program(files: &mut Vec<(String, String)>, app: &App, target: Requ
     }
     files.retain(|(p, _)| p != "config/initializers.rb");
     files.push(("config/initializers.rb".to_string(), src));
+    let boot_line = if ruby_family {
+        "\nRails::Application.with_initializer_key_generator_digest { require_relative \"config/initializers\" }\n"
+    } else {
+        "\nrequire_relative \"config/initializers\"\n"
+    };
     for (path, content) in files.iter_mut() {
         if path == "boot.rb" && !content.contains("require_relative \"config/initializers\"") {
-            content.push_str("\nrequire_relative \"config/initializers\"\n");
+            content.push_str(boot_line);
         }
     }
 }
