@@ -18110,10 +18110,28 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         if [".yml", ".yaml", ".json"].iter().any(|ext| stripped.ends_with(ext)) {
             return true;
         }
-        // Non-Ruby data, template, and helper script files under `config/` and
-        // `script/` (e.g. `config/board_usage.md`, `script/docker-address-pools`)
-        // read via `Rails.root.join(...)`.
-        (rel.starts_with("config/") || rel.starts_with("script/")) && !lower.ends_with(".rb")
+        // Non-Ruby data, template, documentation, and helper script files under
+        // `config/`, `script/`, `docs/`, and `images/` read via `Rails.root.join(...)`.
+        (rel.starts_with("config/")
+            || rel.starts_with("script/")
+            || rel.starts_with("docs/")
+            || rel.starts_with("images/"))
+            && !lower.ends_with(".rb")
+    }
+    fn is_secret_data_entry(rel: &str, name: &str, is_dir: bool) -> bool {
+        if !is_secret_data_name(name) {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !is_dir
+            && (rel.starts_with("images/") || rel.starts_with("script/"))
+            && !lower.contains('.')
+            && lower.contains("credential")
+            && !is_secret_data_name(&lower.replace("credential", ""))
+        {
+            return false;
+        }
+        true
     }
     let canonical_root = fs::canonicalize(root).ok();
     let mut stack = vec![(root.to_path_buf(), String::new())];
@@ -18123,11 +18141,12 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || is_secret_data_name(&name) {
+            let rel = format!("{prefix}{name}");
+            let Ok(ty) = entry.file_type() else { continue };
+            let entry_is_dir = ty.is_dir() || (ty.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
+            if name.starts_with('.') || is_secret_data_entry(&rel, &name, entry_is_dir) {
                 continue;
             }
-            let Ok(ty) = entry.file_type() else { continue };
-            let rel = format!("{prefix}{name}");
             // A symlinked data file is carried by its contents when it
             // resolves to a regular file inside the app; a link that leaves
             // the app (or a symlinked directory) is not followed.
@@ -18138,13 +18157,14 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
                 fs::canonicalize(entry.path()).ok().and_then(|target| {
                     let inside = canonical_root.as_ref().and_then(|r| target.strip_prefix(r).ok())?;
                     let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                    let inside_rel = parts.join("/");
                     let excluded = parts.iter().enumerate().any(|(i, part)| {
+                        let part_is_dir = i + 1 < parts.len();
                         part.starts_with('.')
-                            || is_secret_data_name(part)
-                            || (i + 1 < parts.len() && SKIP_DIRS.contains(&part.as_str()))
+                            || is_secret_data_entry(&inside_rel, part, part_is_dir)
+                            || (part_is_dir && SKIP_DIRS.contains(&part.as_str()))
                             || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
                     });
-                    let inside_rel = parts.join("/");
                     let last = parts.last()?;
                     if !excluded
                         && !inside_rel.eq_ignore_ascii_case("config/database.yml")

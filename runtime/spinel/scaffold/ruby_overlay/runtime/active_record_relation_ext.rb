@@ -393,6 +393,22 @@ module ActiveRecord
       rh_shared_select(*specs)
     end
 
+    # Rails' `ActiveRecord::Relation#explain`: runs EXPLAIN QUERY PLAN (SQLite)
+    # or EXPLAIN (PostgreSQL) on the relation's bound SQL and returns a readable plan.
+    def explain
+      sql = to_sql
+      bound = bound_sql
+      plan_sql = if defined?(Db) && Db.respond_to?(:adapter_name) && Db.adapter_name.to_s == "postgresql"
+        "EXPLAIN #{bound}"
+      else
+        "EXPLAIN QUERY PLAN #{bound}"
+      end
+      rows = ActiveRecord.adapter.select_rows(plan_sql)
+      lines = ["EXPLAIN for: #{sql}"]
+      rows.each { |row| lines << Array(row).join("|") }
+      lines.join("\n")
+    end
+
     # Quote-aware named-bind substitution for both Symbol and String keys,
     # skipping single- and double-quoted SQL literals (with doubled-quote
     # escapes) and `::` casts so `:name` inside SQL strings is never rewritten.
