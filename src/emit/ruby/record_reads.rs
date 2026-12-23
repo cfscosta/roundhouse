@@ -16,9 +16,10 @@ use crate::span::Span;
 use crate::ty::Ty;
 
 /// The class-level lists of column names a record's reads consult.
-const NAME_LISTS: [&str; 6] = [
+const NAME_LISTS: [&str; 7] = [
     "schema_columns",
     "schema_attribute_api_names",
+    "schema_attribute_api_casting_names",
     "schema_boolean_columns",
     "schema_time_columns",
     "schema_date_columns",

@@ -663,6 +663,10 @@ module ActiveRecord
       NO_ATTRIBUTE_API_NAMES
     end
 
+    def self.schema_attribute_api_casting_names
+      NO_ATTRIBUTE_API_NAMES
+    end
+
     NO_ERROR_MESSAGES = [].freeze
 
     def errors
@@ -770,8 +774,8 @@ module ActiveRecord
       specs = _rh_hydrate_specs
       pk = primary_key.to_s
       api_writers = nil
-      if respond_to?(:schema_attribute_api_names)
-        api_names = schema_attribute_api_names
+      if respond_to?(:schema_attribute_api_casting_names)
+        api_names = schema_attribute_api_casting_names
         if api_names && !api_names.empty?
           api_writers = {}
           api_names.each do |a|

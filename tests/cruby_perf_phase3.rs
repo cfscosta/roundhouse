@@ -53,6 +53,11 @@ const NOTE: &str = r#"class Note < ApplicationRecord
   belongs_to :folder, optional: true, counter_cache: true
   normalizes :code, with: ->(v) { v.strip.downcase }
   attribute :comments_total, :integer
+  attribute :custom_note, :string
+
+  def custom_note=(val)
+    raise "custom writer must not run during select"
+  end
 end
 "#;
 
@@ -297,10 +302,13 @@ r2.body = "Temp"
 r2.restore_attributes([:body])
 raise "r2 :body should be unloaded again" if r2.has_attribute?(:body)
 
-# SQL aliases work through _hydrate_selected_all, including declared attributes with casting writers.
-aliased = Note.select("notes.id, notes.title, LENGTH(notes.title) AS title_len, '007' AS comments_total").order(:id).first
+# SQL aliases work through _hydrate_selected_all, including declared attributes with casting writers,
+# while user-defined writers on declared attributes are NOT invoked during select hydration.
+aliased = Note.select("notes.id, notes.title, LENGTH(notes.title) AS title_len, '007' AS comments_total, 'raw' AS custom_note").order(:id).first
 raise "alias reader mismatch: #{aliased.title_len.inspect}" unless aliased.title_len == 6 && aliased[:title_len] == 6 && aliased.has_attribute?(:title_len)
 raise "declared attribute cast mismatch: #{[aliased.comments_total, aliased[:comments_total]].inspect}" unless aliased.comments_total == 7 && aliased[:comments_total] == 7
+raise "schema_attribute_api_names must keep custom_note" unless Note.schema_attribute_api_names.include?(:custom_note)
+raise "schema_attribute_api_casting_names must exclude custom_note" if Note.schema_attribute_api_casting_names.include?(:custom_note)
 
 # QueryCache replay works with _hydrate_selected_all.
 ActiveRecord::Base.cache do
