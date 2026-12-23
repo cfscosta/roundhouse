@@ -2579,7 +2579,17 @@ impl<'a> BodyTyper<'a> {
                         | "date_beginning_of_month"
                         | "date_end_of_month"
                         | "date_beginning_of_year"
-                        | "date_end_of_year" => return Ty::Date,
+                        | "date_end_of_year"
+                        | "date_beginning_of_quarter"
+                        | "date_end_of_quarter"
+                        | "date_next_quarter"
+                        | "date_prev_quarter"
+                        | "date_next_weekday"
+                        | "date_prev_weekday"
+                        | "date_next_occurring"
+                        | "date_prev_occurring"
+                        | "date_change"
+                        | "date_advance" => return Ty::Date,
                         "date_at_midnight"
                         | "date_beginning_of_day"
                         | "date_end_of_day" => return Ty::Time,
@@ -3723,6 +3733,12 @@ impl<'a> BodyTyper<'a> {
             Some(Ty::Time) if method.as_str() == "formatted_offset" => {
                 if args.is_empty() { Ty::Str } else { unknown() }
             }
+            Some(Ty::Time)
+                if matches!(method.as_str(), "next_occurring" | "prev_occurring")
+                    && !crate::lower::time_calendar::date_options_answered(method.as_str(), args) =>
+            {
+                unknown()
+            }
             Some(Ty::Time) => time_method(method).unwrap_or_else(unknown),
             Some(Ty::Date) => date_method(method, args).unwrap_or_else(unknown),
             // `Integer#in_time_zone` lowers only for ≤1 arg (invariant 6).
@@ -4032,7 +4048,7 @@ pub(super) fn range_method(method: &Symbol, elem: Option<&Ty>) -> Option<Ty> {
         // Endpoint / single-element accessors yield the bound type.
         "first" | "last" | "min" | "max" | "begin" | "end" => elem_ty(),
         // Membership / shape predicates.
-        "include?" | "member?" | "cover?" | "===" | "exclude_end?" => Ty::Bool,
+        "include?" | "member?" | "cover?" | "===" | "exclude_end?" | "overlap?" | "overlaps?" => Ty::Bool,
         "size" | "count" | "sum" => Ty::Int,
         "to_a" | "to_ary" | "entries" => Ty::Array { elem: std::sync::Arc::new(elem_ty()) },
         // `step` / `each` return the receiver range for chaining.
@@ -4086,7 +4102,10 @@ pub(super) fn time_method(method: &Symbol) -> Option<Ty> {
         | "weeks_ago" | "weeks_since" | "next_week" | "prev_week" | "last_week"
         | "prev_month" | "next_month" | "last_month" | "months_ago" | "months_since"
         | "prev_year" | "next_year" | "last_year" | "years_ago" | "years_since"
-        | "change" | "advance" | "ago" | "since" | "from_now"
+        | "beginning_of_quarter" | "end_of_quarter" | "at_beginning_of_quarter" | "at_end_of_quarter"
+        | "next_quarter" | "prev_quarter" | "last_quarter" | "monday" | "sunday"
+        | "next_weekday" | "prev_weekday" | "last_weekday" | "next_occurring" | "prev_occurring"
+        | "change" | "advance" | "ago" | "since" | "in" | "from_now"
         | "round" | "floor" | "ceil" | "to_datetime" => time(),
         "to_date" => Ty::Date,
         "+" => time(),
@@ -4095,7 +4114,7 @@ pub(super) fn time_method(method: &Symbol) -> Option<Ty> {
         // gradual `Untyped` (the chains read `.before?`/`/ 60`/`> 1.minute`
         // off the result, all of which absorb Untyped).
         "-" => Ty::Untyped,
-        "all_day" | "all_week" | "all_month" | "all_year" => Ty::Class {
+        "all_day" | "all_week" | "all_month" | "all_quarter" | "all_year" => Ty::Class {
             id: ClassId(Symbol::from("Range")),
             args: vec![time()].into(),
         },
@@ -4107,7 +4126,8 @@ pub(super) fn time_method(method: &Symbol) -> Option<Ty> {
         "to_i" | "tv_sec" | "tv_usec" | "tv_nsec" | "year" | "month" | "mon"
         | "day" | "mday" | "hour" | "min" | "sec" | "usec" | "nsec"
         | "wday" | "yday" | "<=>" | "utc_offset" | "gmt_offset" | "gmtoff" => Ty::Int,
-        "to_f" => Ty::Float,
+        "quarter" | "seconds_until_end_of_day" => Ty::Int,
+        "to_f" | "seconds_since_midnight" => Ty::Float,
         "sec_fraction" => rational(),
         // Time#subsec answers the Integer 0 on a whole second, a Rational otherwise.
         "subsec" => Ty::Union { variants: vec![Ty::Int, rational()].into() },
@@ -4242,6 +4262,9 @@ fn date_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
         | "last_month" | "last_year"
         | "beginning_of_month" | "end_of_month" | "at_beginning_of_month" | "at_end_of_month"
         | "beginning_of_year" | "end_of_year" | "at_beginning_of_year" | "at_end_of_year"
+        | "beginning_of_quarter" | "end_of_quarter" | "at_beginning_of_quarter" | "at_end_of_quarter"
+        | "next_quarter" | "prev_quarter" | "last_quarter" | "monday" | "sunday"
+        | "next_weekday" | "prev_weekday" | "last_weekday"
             if zero =>
         {
             date()
@@ -4265,14 +4288,17 @@ fn date_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
             id: ClassId(Symbol::from("Range")),
             args: vec![time()].into(),
         },
-        "all_week" | "all_month" | "all_year" if zero => Ty::Class {
+        "advance" | "change" | "next_occurring" | "prev_occurring"
+            if crate::lower::time_calendar::date_options_answered(method.as_str(), args) => date(),
+        "quarter" if zero => Ty::Int,
+        "all_week" | "all_month" | "all_quarter" | "all_year" if zero => Ty::Class {
             id: ClassId(Symbol::from("Range")),
             args: vec![date()].into(),
         },
         "year" | "month" | "mon" | "day" | "mday" | "wday" | "yday" | "cweek" | "cwyear" | "cwday" if zero => Ty::Int,
         "<=>" if args.len() == 1 => Ty::Int,
         "iso8601" | "xmlschema" | "to_s" | "strftime" | "inspect" => Ty::Str,
-        // `change` / `advance` / `between?` / `after?` / `before?` stay
+        // `between?` / `after?` / `before?` stay
         // unmodeled until runtime + lowering exist (invariant 6).
         "<" | ">" | "<=" | ">=" if args.len() == 1 => Ty::Bool,
         "leap?"
@@ -5250,8 +5276,9 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         // `String extension` gap.
         "pluralize" | "singularize" | "camelize" | "camelcase"
         | "underscore" | "dasherize" | "titleize" | "titlecase"
+        | "upcase_first" | "downcase_first"
         | "humanize" | "demodulize" | "deconstantize" | "classify"
-        | "foreign_key" | "upcase_first" | "downcase_first"
+        | "foreign_key"
         | "parameterize" | "truncate" | "truncate_words" | "truncate_bytes"
         | "squish" | "remove" | "indent" | "strip_heredoc"
         | "html_safe" | "to_query" | "to_param" | "to" => Ty::Str,

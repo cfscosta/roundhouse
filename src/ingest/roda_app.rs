@@ -865,6 +865,7 @@ impl<'f> RouteWalker<'f> {
                 entries.push(RouteSpec::Root {
                     target: "root#index".to_string(),
                     as_name: None,
+                    constraints: indexmap::IndexMap::new(),
                 });
                 continue;
             }

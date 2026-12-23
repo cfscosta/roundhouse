@@ -1820,6 +1820,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             &crate::lower::routes::ruby_family_helper_id_segments(app),
             &crate::lower::routes::direct_helper_names(app),
             true,
+            cruby,
             app.native_object_extend,
         );
         // The url-rewritten copy of every test module is lowering input

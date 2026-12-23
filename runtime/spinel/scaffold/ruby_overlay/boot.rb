@@ -163,6 +163,9 @@ require_relative "runtime/response_headers_cruby"
 require_relative "runtime/response_header_names_cruby"
 # Signed cookies verified once per value per thread, not per request.
 require_relative "runtime/message_verifier_cruby"
+require_relative "runtime/active_support_message_verifier_cruby"
+# Not beside runtime/global_id_locator: `GlobalID::Verifier` is a subclass of the verifier above.
+require_relative "runtime/global_id_cruby"
 # A fresh request id written as one String (after runtime/action_dispatch, which defines RequestId).
 require_relative "runtime/request_id_cruby"
 # `allow_browser`'s verdict once per User-Agent per thread, not per request.

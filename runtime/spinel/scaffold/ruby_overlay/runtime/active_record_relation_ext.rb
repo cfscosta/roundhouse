@@ -204,33 +204,16 @@ module ActiveRecord
     end
 
     JOIN_BOUNDARY_RE = /\G(?:(?:LEFT|RIGHT|FULL)\s+(?:OUTER\s+)?|INNER\s+|CROSS\s+)?JOIN\b/i
+    JOIN_CLAUSE_SCAN_RE = /'(?:''|[^'])*'|\b((?:(?:LEFT|RIGHT|FULL)\s+(?:OUTER\s+)?|INNER\s+|CROSS\s+)?JOIN)\b/i.freeze
     JOIN_CLAUSE_HEAD_RE = /\A(?:(?:LEFT|RIGHT|FULL)\s+(?:OUTER\s+)?|INNER\s+|CROSS\s+)?JOIN\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))(?:\s+(?:AS\s+)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*)))?\s+ON\s+/i
 
     def _parse_join_clauses(sql)
       text = sql.to_s
+      return [] unless text.match?(/JOIN/i)
       starts = []
-      pos = 0
-      in_quote = false
-      while pos < text.length
-        ch = text[pos]
-        if ch == "'"
-          if in_quote && text[pos + 1] == "'"
-            pos += 2
-            next
-          end
-          in_quote = !in_quote
-          pos += 1
-          next
-        end
-        if !in_quote && (pos == 0 || text[pos - 1] !~ /[A-Za-z0-9_]/)
-          m = JOIN_BOUNDARY_RE.match(text, pos)
-          if m && m.begin(0) == pos
-            starts << pos
-            pos = m.end(0)
-            next
-          end
-        end
-        pos += 1
+      text.scan(JOIN_CLAUSE_SCAN_RE) do
+        m = Regexp.last_match
+        starts << m.begin(1) if m[1]
       end
       return [] if starts.empty?
 
@@ -537,19 +520,26 @@ module ActiveRecord
       ensure
         @select_sql = prior
       end
-      decoders = columns.map { |col| _cruby_pluck_decoder(col) }
-      if columns.length == 1
-        target_model, target_col = decoders[0]
-        first_key = unambiguous ? plain_keys[0] : "v0"
-        return rows.map { |row| _cruby_decode_plucked_value(target_model, target_col, row[first_key]) }
+      decoders = columns.each_with_index.map do |col, idx|
+        target_model, target_col = _cruby_pluck_decoder(col)
+        col_type = if target_col.is_a?(Symbol)
+          table_name = target_model.respond_to?(:table_name) ? target_model.table_name : nil
+          _cruby_column_type(target_model, table_name, target_col)
+        end
+        row_key = unambiguous ? plain_keys[idx] : "v#{idx}"
+        [target_model, target_col, col_type, row_key]
       end
+      if columns.length == 1
+        target_model, target_col, col_type, first_key = decoders[0]
+        return rows.map { |row| _cruby_decode_plucked_typed(target_model, target_col, col_type, row[first_key]) }
+      end
+      ncols = columns.length
       rows.map do |row|
-        values = Array.new(columns.length)
+        values = Array.new(ncols)
         i = 0
-        while i < columns.length
-          target_model, target_col = decoders[i]
-          row_key = unambiguous ? plain_keys[i] : "v#{i}"
-          values[i] = _cruby_decode_plucked_value(target_model, target_col, row[row_key])
+        while i < ncols
+          target_model, target_col, col_type, row_key = decoders[i]
+          values[i] = _cruby_decode_plucked_typed(target_model, target_col, col_type, row[row_key])
           i += 1
         end
         values
@@ -1226,11 +1216,17 @@ module ActiveRecord
     end
 
     def _cruby_decode_plucked_value(target_model, attr_sym, raw)
+      col_type = if attr_sym.is_a?(Symbol)
+        table_name = target_model.respond_to?(:table_name) ? target_model.table_name : nil
+        _cruby_column_type(target_model, table_name, attr_sym)
+      end
+      _cruby_decode_plucked_typed(target_model, attr_sym, col_type, raw)
+    end
+
+    def _cruby_decode_plucked_typed(target_model, attr_sym, col_type, raw)
       val = target_model.decode_plucked(attr_sym, raw)
       return nil if val.nil?
-      return val unless attr_sym.is_a?(Symbol)
-      table_name = target_model.respond_to?(:table_name) ? target_model.table_name : nil
-      col_type = _cruby_column_type(target_model, table_name, attr_sym)
+      return val if col_type.nil?
       case col_type
       when :boolean
         return val if val == true || val == false
@@ -1572,6 +1568,25 @@ module ActiveRecord
           end
         end
         out
+      end
+    end
+
+    # O(N) CRuby replacement for shared `Preloading.records`: groups records
+    # by class in one pass instead of `records.take(i).any?` (O(N^2)).
+    if defined?(ActiveRecord::Preloading)
+      module ::ActiveRecord::Preloading
+        def self.records(records, specs)
+          return nil if records.nil? || records.empty?
+          if records.length == 1
+            records[0]._preload_as_group(records, specs)
+            return nil
+          end
+          grouped = records.group_by(&:class)
+          grouped.each_value do |group|
+            group[0]._preload_as_group(group, specs)
+          end
+          nil
+        end
       end
     end
 
