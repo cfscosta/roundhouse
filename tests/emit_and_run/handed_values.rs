@@ -84,3 +84,29 @@ fn an_overriding_reader_has_the_columns_type_in_a_query_option() {
     let model = std::fs::read_to_string(emitted.join("app/models/comment.rb")).expect("comment.rb");
     assert!(model.contains("articles_path(page: self.article_id.to_s)") || model.contains("articles_path(page: article_id.to_s)"), "{model}");
 }
+
+/// `association(:x)` on a record nothing types reads the runtime's proxy, which never saw a `belongs_to` loaded.
+#[test]
+fn an_untyped_records_association_answers_whether_it_is_loaded() {
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/comment.rb",
+            "  belongs_to :article\n",
+            "  belongs_to :article\n\n  def self.probe(record, name)\n    [record.association(name).loaded?, record.association(name).target&.id]\n  end\n",
+        )
+        .run_ruby(
+            r#"article = Article.new(title: "Title", body: "A body long enough")
+article.save
+comment = Comment.new(article_id: article.id, commenter: "c", body: "b")
+comment.save
+comment = Comment.find(comment.id)
+before = Comment.probe(comment, :article)
+comment.article
+got = [before, Comment.probe(comment, :article)]
+raise "got #{got.inspect}" unless got == [[false, nil], [true, article.id]]
+puts "association passed"
+"#,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("association passed"), "{}", run.stdout);
+}

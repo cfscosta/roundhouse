@@ -1325,7 +1325,10 @@ module ActiveRecord
         @loaded_ivar, @cache_ivar, @reader_name = resolve_slots(@owner, @name)
       end
 
+      # Not the flag alone: a belongs_to keeps none, and its cache is stale once the foreign key changes.
       def loaded?
+        generated = :"#{@reader_name}_loaded?"
+        return !!@owner.public_send(generated) if @owner.class.method_defined?(generated)
         !!@owner.instance_variable_get(@loaded_ivar)
       end
 
