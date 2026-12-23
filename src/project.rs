@@ -10257,8 +10257,9 @@ fn normalize_relative_rb_path(from_file: &str, rel: &str) -> String {
 }
 
 fn order_models_before_split_requires(models: Vec<String>, files: &[(String, String)]) -> Vec<String> {
+    use crate::det::HashMap;
     use std::cmp::Reverse;
-    use std::collections::{BinaryHeap, HashMap};
+    use std::collections::BinaryHeap;
 
     let n = models.len();
     if n < 2 {
