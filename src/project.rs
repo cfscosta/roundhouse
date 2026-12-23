@@ -10277,6 +10277,109 @@ fn gem_literally_required(app: &App) -> crate::det::HashSet<String> {
     out
 }
 
+fn normalize_relative_rb_path(from_file: &str, rel: &str) -> String {
+    let dir = from_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let mut parts: Vec<&str> = if dir.is_empty() { Vec::new() } else { dir.split('/').collect() };
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut joined = parts.join("/");
+    if !joined.ends_with(".rb") {
+        joined.push_str(".rb");
+    }
+    joined
+}
+
+fn order_models_before_split_requires(models: Vec<String>, files: &[(String, String)]) -> Vec<String> {
+    use crate::det::HashMap;
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let n = models.len();
+    if n < 2 {
+        return models;
+    }
+    let index_by_path: HashMap<&str, usize> =
+        models.iter().enumerate().map(|(i, p)| (p.as_str(), i)).collect();
+    let content_by_path: HashMap<&str, &str> = files
+        .iter()
+        .filter_map(|(p, c)| index_by_path.contains_key(p.as_str()).then_some((p.as_str(), c.as_str())))
+        .collect();
+
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_degree: Vec<usize> = vec![0; n];
+    let mut any_edge = false;
+
+    for (i, path) in models.iter().enumerate() {
+        let Some(&content) = content_by_path.get(path.as_str()) else { continue };
+        let mut seen_decl = false;
+        for line in content.lines() {
+            if line.starts_with("class ") || line.starts_with("module ") {
+                seen_decl = true;
+                continue;
+            }
+            if !seen_decl {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("require_relative \"")
+                && let Some(rel) = rest.strip_suffix('"')
+                && !rel.contains('"')
+            {
+                let target = normalize_relative_rb_path(path, rel);
+                if let Some(&j) = index_by_path.get(target.as_str())
+                    && j != i
+                    && !edges[i].contains(&j)
+                {
+                    edges[i].push(j);
+                    in_degree[j] += 1;
+                    any_edge = true;
+                }
+            }
+        }
+    }
+
+    if !any_edge {
+        return models;
+    }
+
+    let mut heap: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    for (i, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            heap.push(Reverse(i));
+        }
+    }
+    let mut emitted = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    while order.len() < n {
+        let u = match heap.pop() {
+            Some(Reverse(u)) => u,
+            None => (0..n).find(|&i| !emitted[i]).unwrap(),
+        };
+        if emitted[u] {
+            continue;
+        }
+        emitted[u] = true;
+        order.push(u);
+        for &v in &edges[u] {
+            if !emitted[v] && in_degree[v] > 0 {
+                in_degree[v] -= 1;
+                if in_degree[v] == 0 {
+                    heap.push(Reverse(v));
+                }
+            }
+        }
+    }
+
+    let mut slots: Vec<Option<String>> = models.into_iter().map(Some).collect();
+    order.into_iter().map(|i| slots[i].take().unwrap()).collect()
+}
+
 fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
     use std::fmt::Write;
 
@@ -10296,6 +10399,12 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         .filter(|path| models.contains(path))
         .collect();
     models.retain(|path| !gem_first.contains(path));
+    // If model file A splits its class body to `require_relative` model file B
+    // (because B reads a constant A defines above the split), A must precede B
+    // in `app/models.rb`; loading B first triggers B's top-level require of A,
+    // which then hits A's mid-file require of B as a circular no-op before B's
+    // module is defined. Keep alphabetical order everywhere else.
+    let models = order_models_before_split_requires(models, files);
     let models: Vec<String> = gem_first.into_iter().chain(models).collect();
 
     let mut body = String::from(
@@ -11137,6 +11246,16 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     // `lower::string_core_ext`'s grounded `String#parameterize`: `runtime/ruby/inflector_ext.rb`, which no strict
     // target loads (its body is Regexp `gsub`s).
     ("Inflector", "parameterize"),
+    ("ActiveSupport", "pick"),
+    ("ActiveSupport", "indent"),
+    ("ActiveSupport", "ordinal"),
+    // `lower::number_to_fs`' formats: `runtime/ruby/active_support_number_helper.rb`, which no strict target loads.
+    ("ActiveSupport::NumberHelper", "number_to_currency"),
+    ("ActiveSupport::NumberHelper", "number_to_percentage"),
+    ("ActiveSupport::NumberHelper", "number_to_phone"),
+    ("ActiveSupport::NumberHelper", "number_to_rounded"),
+    ("ActiveSupport::NumberHelper", "number_to_human"),
+    ("ActiveSupport::NumberHelper", "number_to_human_size"),
     ("ActiveSupport", "errors_attribute_names"),
     ("ActiveSupport", "errors_delete"),
     ("ActiveSupport", "errors_details"),
@@ -16379,7 +16498,24 @@ fn write_bundled_requires(files: &mut [(String, String)]) {
     for (i, require_line) in bundled_require_gaps(files) {
         insert_require_line(&mut files[i].1, &require_line);
     }
+    load_decimal_format(files);
     apply_bundled_gem_wiring(files);
+}
+
+/// Load `runtime/active_support_bigdecimal.rb` from the boot of a tree that uses BigDecimal. Not from every boot:
+/// the file would compile the bigdecimal package into an app that has no decimal.
+fn load_decimal_format(files: &mut [(String, String)]) {
+    const FORMAT: &str = "runtime/active_support_bigdecimal";
+    let decimal = files.iter().any(|(path, content)| {
+        path.ends_with(".rb") && *path != format!("{FORMAT}.rb") && content.lines().any(|line| line.trim() == "require \"bigdecimal\"")
+    });
+    let shipped = files.iter().any(|(path, _)| *path == format!("{FORMAT}.rb"));
+    let line = format!("require_relative \"{FORMAT}\"");
+    if let Some((_, boot)) = files.iter_mut().find(|(path, _)| path == "boot.rb").filter(|_| decimal && shipped)
+        && !boot.contains(&line)
+    {
+        insert_require_line(boot, &line);
+    }
 }
 
 /// Write `line` (a `require`) at the top of a Ruby file, after its
@@ -20007,6 +20143,7 @@ mod tests {
         app.routes.entries.push(crate::dialect::RouteSpec::Root {
             target: "articles#index".to_string(),
             as_name: None,
+            constraints: Default::default(),
         });
 
         let mut files = vec![
@@ -20088,6 +20225,7 @@ mod tests {
         app.routes.entries.push(crate::dialect::RouteSpec::Root {
             target: "widgets#index".to_string(),
             as_name: None,
+            constraints: Default::default(),
         });
         let mut files = scaffold();
         apply_route_table_root(&mut files, &app);

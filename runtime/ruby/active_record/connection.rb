@@ -3569,28 +3569,49 @@ module ActiveRecord
       nil
     end
 
-    # Rails' `restore_attributes`: every pending change written back, as
-    # `restore_attribute!` writes one, answering the names it restored. A
-    # write to a column the row's `select` left out is pending too, though
-    # the diff may not show it (nil over the unloaded nil): restoring it
-    # drops the write and leaves the column unloaded again, so a save
-    # leaves it as the row holds it and a later write is noted afresh.
-    def restore_attributes
-      names = changes_to_save.keys
-      names.each { |name| restore_attribute!(name) }
+    # Rails' `restore_attributes(attributes = changed)`: every pending change
+    # (or only the named attributes, when given) written back, as
+    # `restore_attribute!` writes one, answering the supplied selector (or the
+    # initial pending names when called with no argument). A write to a column
+    # the row's `select` left out is pending too, though the diff may not show
+    # it (nil over the unloaded nil): restoring it drops the write and leaves
+    # the column unloaded again right after that attribute finishes, so a later
+    # writer that raises or re-writes an already-restored column sees the live
+    # unloaded state and a writer's `clear_attribute_changes` is never undone.
+    def restore_attributes(attributes = nil)
+      if attributes.nil?
+        names = changes_to_save.keys
+        wrote = @__unloaded_writes
+        unless wrote.nil?
+          wrote.each { |name| names.push(name) unless names.include?(name) }
+        end
+        names.each { |name| _restore_attribute_and_unloaded(name) }
+        names
+      else
+        attributes.each { |attr| _restore_attribute_and_unloaded(attr.to_s) }
+        attributes
+      end
+    end
+
+    def _restore_attribute_and_unloaded(name)
       wrote = @__unloaded_writes
-      unless wrote.nil?
+      was_unloaded = !wrote.nil? && wrote.include?(name)
+      restore_attribute!(name)
+      if was_unloaded
+        live = @__unloaded_writes
+        unless live.nil?
+          live.delete(name)
+          @__unloaded_writes = nil if live.empty?
+        end
         unloaded = @__unloaded_columns
-        unloaded = [] if unloaded.nil?
-        wrote.each do |name|
-          names.push(name) unless names.include?(name)
+        if unloaded.nil?
+          @__unloaded_columns = [name.to_sym]
+        else
           column = name.to_sym
           unloaded.push(column) unless unloaded.include?(column)
         end
-        @__unloaded_columns = unloaded
-        @__unloaded_writes = nil
       end
-      names
+      nil
     end
 
     # ---- cache_key / cache_version / cache_key_with_version ---------
