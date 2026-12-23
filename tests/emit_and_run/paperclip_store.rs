@@ -46,9 +46,9 @@ fn a_declaration_puts_a_default_out_of_force() {
 
 const UPLOAD_TEST: &str = r#"require "test_helper"
 
-class UploadedFileTest < ActionDispatch::IntegrationTest
+class NotesControllerTest < ActionDispatch::IntegrationTest
   test "a file kept while the app runs is served" do
-    get "/"
+    get "/notes"
     article = Article.first
     article.keep_note("n.txt", "noted")
     get article.photo.url(:original, timestamp: false)
@@ -71,8 +71,10 @@ fn a_new_file_is_served_from_public() {
             "class Article < ApplicationRecord\n",
             "class Article < ApplicationRecord\n  has_attached_file :photo\n\n  def keep_note(name, text)\n    self.photo = ActionDispatch::Http::UploadedFile.new(text, name, \"text/plain\")\n    save!\n  end\n\n",
         )
-        .write("test/controllers/uploaded_file_test.rb", UPLOAD_TEST)
-        .run_test("test/controllers/uploaded_file_test.rb")
+        .edit("config/routes.rb", "  root \"articles#index\"\n", "  root \"articles#index\"\n  get \"/notes\", to: \"notes#index\"\n")
+        .write("app/controllers/notes_controller.rb", "class NotesController < ApplicationController\n  def index\n    head :ok\n  end\nend\n")
+        .write("test/controllers/notes_controller_test.rb", UPLOAD_TEST)
+        .run_test("test/controllers/notes_controller_test.rb")
         .assert_passes();
 }
 
