@@ -301,6 +301,10 @@ check("two first uses at once", cards.where(archived: true).map(&:title), %w[thr
 cards = board.cards
 Card.create!(board_id: Board.first.id, title: "later")
 check("a row saved after the read", [cards.size, cards.where(title: "later").count], [3, 1])
-check("a frozen read", board.cards.freeze.respond_to?(:heavy), true)
+cards = board.cards.freeze
+check("a frozen read", cards.respond_to?(:heavy), true)
+Card.create!(board_id: Board.first.id, title: "after the freeze")
+# Rails refuses to reset a frozen association; here it reads again, and the calls after it see that.
+check("a reset of a frozen read", cards.tap(&:reset).order(:id).map(&:title).last, "after the freeze") if cards.is_a?(Array)
 "##);
 }

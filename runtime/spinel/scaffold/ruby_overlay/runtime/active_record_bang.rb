@@ -353,7 +353,7 @@ module ActiveRecord
       @error_details ||= []
     end
 
-    # The Dirty baseline every hydrated row takes (`_note_hydrated`), copied as a table: the shared body
+    # The Dirty baseline a hydrated row takes through `_note_hydrated`, copied as a table: the shared body
     # (connection.rb) builds the copy key by key, hashing and storing each column of each row again, and a
     # page hydrates many rows (Campfire's room page about 130). That copy is always a plain Hash;
     # `transform_values` keeps an identity Hash's comparison and the indifferent Hash answers its own class,
@@ -363,6 +363,16 @@ module ActiveRecord
     def _attributes_snapshot
       snap = attributes.transform_values { |value| value.is_a?(Array) ? value.dup : value }
       snap.instance_of?(Hash) && !snap.compare_by_identity? ? snap : {}.merge!(snap)
+    end
+
+    # `_note_hydrated` with the row's `attributes` in hand, kept as the baseline without a copy. The model's
+    # factories call it where the compiler sees that `attributes` builds a new Hash of plain values at each call
+    # (src/emit/ruby/record_reads.rs).
+    def _note_hydrated_as(row)
+      @__last_saved_attributes = row
+      @__touched_updated_at = nil
+      @__unloaded_writes = nil
+      nil
     end
 
     # Rails' `ActiveModel::Dirty` per-attribute change readers (`attribute_change_to_be_saved`
