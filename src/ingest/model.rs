@@ -4034,6 +4034,8 @@ impl ClassConsts {
         self.element_hash_keys.extend(other.element_hash_keys);
         self.integers.extend(other.integers);
         self.from_union.extend(other.from_union);
+        self.changed_lists.extend(other.changed_lists);
+        self.runtime_array_names.extend(other.runtime_array_names);
     }
 
     /// Copy into this table the folded values of the constants the body

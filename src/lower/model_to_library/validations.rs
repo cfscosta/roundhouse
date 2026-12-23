@@ -227,7 +227,10 @@ pub(super) fn push_validate_method(
                     } else {
                         validation_rule_to_calls(msgs, &v.attribute, rule, attr_ty, runtime_relation)
                     };
-                    if through_reader {
+                    // A set read when the rule runs names an enum's labels, which only the reader answers: the slot holds what they store.
+                    let asks_labels = matches!(rule, ValidationRule::InclusionCall { .. } | ValidationRule::ExclusionCall { .. })
+                        && model.enums.contains_key(&v.attribute);
+                    if through_reader || asks_labels {
                         for check in &mut produced {
                             read_through_reader(check, &v.attribute);
                         }

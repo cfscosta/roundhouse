@@ -3,7 +3,7 @@
 
 use super::emit_and_run;
 
-const COLUMNS: &str = "create_table \"articles\", force: :cascade do |t|\n    t.string \"kind\"\n    t.string \"mode\"\n    t.string \"shade\"";
+const COLUMNS: &str = "create_table \"articles\", force: :cascade do |t|\n    t.string \"kind\"\n    t.string \"mode\"\n    t.string \"shade\"\n    t.string \"phase\"\n    t.string \"stage\"";
 
 const MODEL: &str = r#"class Article < ApplicationRecord
   has_many :comments, dependent: :destroy
@@ -11,8 +11,14 @@ const MODEL: &str = r#"class Article < ApplicationRecord
   validates :mode, inclusion: { in: Registry::MODES }
   validates :shade, exclusion: { in: Registry::MODES }
 
+  enum :phase, { open: "O", closed: "C" }
+  enum :stage, { draft: "D", live: "L" }
+  validates :phase, inclusion: { in: Registry::PHASES }, allow_nil: true
+  validates :stage, exclusion: { in: -> { %w[live] } }
+
   def self.dispatch(kind) = ConfigOperation.run(kind, "x")
   def self.allow(mode) = Registry.add(mode)
+  def self.open_phase(phase) = Registry.add_phase(phase)
 "#;
 
 const CONFIG_OPERATION: &str = r#"module ConfigOperation
@@ -29,7 +35,7 @@ const CONFIG_OPERATION: &str = r#"module ConfigOperation
 end
 "#;
 
-const REGISTRY: &str = "class Registry\n  MODES = %w[open]\n\n  def self.add(mode)\n    MODES << mode\n  end\nend\n";
+const REGISTRY: &str = "class Registry\n  NAME = \"registry\"\nend\n\nclass Registry\n  MODES = %w[open]\n  PHASES = %w[open]\n\n  def self.add_phase(phase)\n    PHASES << phase\n  end\n\n  def self.add(mode)\n    MODES << mode\n  end\nend\n";
 
 pub fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
@@ -53,5 +59,14 @@ check("in both sets", errors_for("tool", "open", "late"), [])
 check("in neither", errors_for("other", "late", "open"), ["Kind is not included in the list", "Mode is not included in the list", "Shade is reserved"])
 Article.allow("late")
 check("after the set grew", errors_for("form", "late", "late"), ["Shade is reserved"])
+def enum_errors(phase, stage)
+  article = Article.new(title: "Live", body: "A body long enough to validate.", kind: "tool", mode: "open", phase: phase, stage: stage)
+  article.valid?
+  article.errors.to_a
+end
+check("enum labels", enum_errors("open", "draft"), [])
+check("enum labels not in the sets", enum_errors("closed", "live"), ["Phase is not included in the list", "Stage is reserved"])
+Article.open_phase("closed")
+check("after the labels grew", enum_errors("closed", "draft"), [])
 puts "live in: passed"
 "##;
