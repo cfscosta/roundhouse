@@ -2658,7 +2658,6 @@ fn emits_namespaced_controllers(target: BuildTarget) -> bool {
     matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel)
 }
 
-<<<<<<< HEAD
 /// An attachment on a target whose tree has no such runtime. Not Roda, whose tree keeps the declaration to convert.
 fn report_paperclip(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Roda) {
@@ -2671,8 +2670,9 @@ fn report_paperclip(app: &App, target: BuildTarget) {
             "has_attached_file",
             format!("kt-paperclip's attachments are the Ruby-family runtime's; the {} runtime ships none", target.as_str()),
         );
-||||||| b737aa1f3e5
-=======
+    }
+}
+
 /// A model with a `lock_version` on a target whose runtime does not compare it: its saves would overwrite each other.
 fn report_optimistic_locking(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
@@ -2688,7 +2688,6 @@ fn report_optimistic_locking(app: &App, target: BuildTarget) {
                 format!("`{}` locks on `{}`, which the {} runtime does not compare", model.name.0.as_str(), column.name.as_str(), target.as_str()),
             );
         }
->>>>>>> paperclip-validate
     }
 }
 
