@@ -15000,6 +15000,27 @@ fn emit_library_class_decl_inner(
                         _ => groups.push((start, vec![include.0.as_str()])),
                     }
                 }
+                let factory_span = match factory.origin {
+                    Some(crate::dialect::LibraryClassOrigin::DataFactory { declaration_span })
+                        if !declaration_span.is_synthetic() =>
+                    {
+                        Some(declaration_span)
+                    }
+                    _ => None,
+                };
+                let in_factory_block = |span: crate::span::Span| match factory_span {
+                    Some(ds) => !span.is_synthetic() && span.file == ds.file && span.start >= ds.start && span.start <= ds.end,
+                    None => false,
+                };
+                let mut block_constants: Vec<(&Symbol, &Expr)> = Vec::new();
+                let mut below_constants: Vec<(&Symbol, &Expr)> = Vec::new();
+                for (fc_name, fc_val) in &factory.constants {
+                    if in_factory_block(fc_val.span) {
+                        block_constants.push((fc_name, fc_val));
+                    } else {
+                        below_constants.push((fc_name, fc_val));
+                    }
+                }
                 enum FactoryStmt<'a> {
                     Include(Vec<&'a str>),
                     Const(&'a Symbol, &'a Expr),
@@ -15008,9 +15029,8 @@ fn emit_library_class_decl_inner(
                     .into_iter()
                     .map(|(at, names)| (at, FactoryStmt::Include(names)))
                     .chain(
-                        factory
-                            .constants
-                            .iter()
+                        block_constants
+                            .into_iter()
                             .map(|(fc_name, fc_val)| (fc_val.span.start, FactoryStmt::Const(fc_name, fc_val))),
                     )
                     .collect();
@@ -15023,14 +15043,6 @@ fn emit_library_class_decl_inner(
                     FactoryStmt::Const(fc_name, fc_val) => {
                         writeln!(s, "{body_pad}  const_set(:{}, {})", fc_name.as_str(), super::expr::emit_arg(fc_val)).unwrap();
                     }
-                };
-                let factory_span = match factory.origin {
-                    Some(crate::dialect::LibraryClassOrigin::DataFactory { declaration_span })
-                        if !declaration_span.is_synthetic() =>
-                    {
-                        Some(declaration_span)
-                    }
-                    _ => None,
                 };
                 let mut owner_methods: Vec<&MethodDef> = Vec::new();
                 let mut other_methods: Vec<&MethodDef> = Vec::new();
@@ -15065,7 +15077,7 @@ fn emit_library_class_decl_inner(
                 }
                 writeln!(s, "{body_pad}end").unwrap();
                 // `X::NAME = …` below the factory: in its block, a bare write would be the owner's.
-                for (name, value) in &factory.constants {
+                for (name, value) in below_constants {
                     writeln!(s, "{body_pad}{}::{} = {}", cname.as_str(), name.as_str(), super::emit_expr(value).trim_end()).unwrap();
                 }
                 continue;
