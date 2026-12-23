@@ -51,8 +51,15 @@ pub(crate) fn as_declared(app: &App, model: &Model) -> Option<Model> {
     let (_, replaced) = app.paperclip_sources.iter().find(|(name, _)| *name == model.name)?;
     let mut model = model.clone();
     for (declaration, written) in replaced {
-        let at = model.body.iter().position(|item| written.contains(item)).unwrap_or(model.body.len());
-        model.body.retain(|item| !written.contains(item));
+        // Not `==`: analysis has typed the model's own copies since.
+        let same = |item: &ModelBodyItem| {
+            written.iter().any(|one| match (one, item) {
+                (ModelBodyItem::Method { method: a, .. }, ModelBodyItem::Method { method: b, .. }) => a.name == b.name && a.receiver == b.receiver,
+                _ => std::mem::discriminant(one) == std::mem::discriminant(item) && one.span() == item.span(),
+            })
+        };
+        let at = model.body.iter().position(same).unwrap_or(model.body.len());
+        model.body.retain(|item| !same(item));
         model.body.insert(at.min(model.body.len()), declaration.clone());
     }
     Some(model)

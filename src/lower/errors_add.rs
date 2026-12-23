@@ -209,6 +209,12 @@ impl Labels<'_> {
 }
 
 fn residue(expr: &Expr, reason: &str) -> Diagnostic {
+    let strict = |arg: &Expr| {
+        matches!(&*arg.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "strict")))
+    };
+    if matches!(&*expr.node, ExprNode::Send { args, .. } if args.iter().any(strict)) {
+        return Diagnostic::unsupported(expr.span, None, "errors.add", "`strict:` raises the error instead of adding it, which is not modeled".to_string());
+    }
     crate::lower::residue_diagnostic(
         "errors_add",
         "errors.add",

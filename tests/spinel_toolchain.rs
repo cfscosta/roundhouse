@@ -1305,6 +1305,10 @@ mod paperclip_store_app;
 mod paperclip_store;
 #[path = "spinel_toolchain/count_column.rs"]
 mod count_column;
+#[path = "support/optimistic_locking_app.rs"]
+mod optimistic_locking_app;
+#[path = "spinel_toolchain/optimistic_locking.rs"]
+mod optimistic_locking;
 #[path = "spinel_toolchain/attribute_api_attribute_names.rs"]
 mod attribute_api_attribute_names;
 #[path = "support/delegate_block_app.rs"]

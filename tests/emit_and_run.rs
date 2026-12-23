@@ -455,6 +455,10 @@ mod activerecord_import_app;
 mod activerecord_import;
 #[path = "emit_and_run/relation_parts.rs"]
 mod relation_parts;
+#[path = "support/optimistic_locking_app.rs"]
+mod optimistic_locking_app;
+#[path = "emit_and_run/optimistic_locking.rs"]
+mod optimistic_locking;
 #[path = "support/relation_fork.rs"]
 mod relation_fork_contract;
 #[path = "emit_and_run/relation_fork.rs"]

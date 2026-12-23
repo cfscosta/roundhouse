@@ -34,11 +34,27 @@ pub(super) fn apply(lcs: &mut [LibraryClass], library: &[LibraryClass]) {
 
 /// The models whose `attributes` is, for every row they hydrate, a new Hash that nothing else holds and that has no
 /// Array in it: the snapshot `_note_hydrated` takes of it would be an equal Hash. A subclass's row comes from the
-/// same factory, so an override there counts against its ancestors, and one in a module against every model.
+/// same factory, so an override there counts against its ancestors, and one in a module against every model. A
+/// snapshot a class overrides is its descendants' too, whose own `attributes` does not replace it.
 fn models_building_their_table(lcs: &[LibraryClass], library: &[LibraryClass]) -> HashSet<ClassId> {
     let is_table = |m: &MethodDef| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attributes" && is_scalar_table(&m.body);
     let mut models: HashSet<ClassId> = lcs.iter().filter(|lc| lc.methods.iter().any(is_table)).map(|lc| lc.name.clone()).collect();
     let all = || lcs.iter().chain(library);
+    let is_snapshot = |m: &MethodDef| {
+        m.receiver == MethodReceiver::Instance && matches!(m.name.as_str(), "_attributes_snapshot" | "_typed_store_stored")
+    };
+    let parent_of = |id: &ClassId| all().find(|c| c.name == *id && c.parent.is_some()).and_then(|c| c.parent.clone());
+    models.retain(|model| {
+        let mut above = parent_of(model);
+        for _ in 0..32 {
+            let Some(id) = above else { break };
+            if all().any(|c| c.name == id && c.methods.iter().any(is_snapshot)) {
+                return false;
+            }
+            above = parent_of(&id);
+        }
+        true
+    });
     for lc in all() {
         let overrides = |m: &MethodDef| {
             m.receiver == MethodReceiver::Instance
@@ -58,7 +74,7 @@ fn models_building_their_table(lcs: &[LibraryClass], library: &[LibraryClass]) -
         for _ in 0..32 {
             let Some(id) = at else { break };
             models.remove(&id);
-            at = all().find(|c| c.name == id && c.parent.is_some()).and_then(|c| c.parent.clone());
+            at = parent_of(&id);
         }
     }
     models

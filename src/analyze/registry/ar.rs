@@ -129,6 +129,16 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
 pub(in crate::analyze) fn register_paperclip(classes: &mut HashMap<ClassId, ClassInfo>) {
     const RBS: &str = include_str!("../../../runtime/gems/paperclip/paperclip.rbs");
     let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    // What a written validation asks of the module itself.
+    let module = ClassId(Symbol::from("Paperclip"));
+    if let Some(methods) = parsed.get(&module) {
+        let cls = classes.entry(module).or_default();
+        for name in ["type_among?", "type_allowed?", "type_names", "human_size"].map(Symbol::from) {
+            if let Some(ty) = methods.get(&name) {
+                cls.class_methods.entry(name).or_insert_with(|| ty.clone());
+            }
+        }
+    }
     let id = ClassId(Symbol::from("Paperclip::Attachment"));
     let Some(methods) = parsed.get(&id) else { return };
     let self_ty = Ty::Class { id: id.clone(), args: vec![].into() };

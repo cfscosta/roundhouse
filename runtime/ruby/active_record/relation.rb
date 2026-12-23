@@ -178,7 +178,7 @@ module ActiveRecord
     def initialize(model, scoped = true)
       @model = model
       @table = model._table_sql
-      start_lists
+      _start_lists
       # Rails' `reordering_value`: set by `reorder`, so a merge of this
       # relation replaces the receiver's ordering instead of extending it.
       @reordering = false
@@ -225,7 +225,7 @@ module ActiveRecord
     # The empty lists a new relation starts from, each its own. The CRuby
     # and JRuby trees start every relation from one empty list instead
     # (active_record_relation_ext.rb).
-    def start_lists
+    def _start_lists
       @wheres = []
       @where_cols = []
       # Parallel to `@wheres`: true when that clause forced NullRelation
@@ -3700,6 +3700,7 @@ module ActiveRecord
     # `sanitize_sql_for_assignment` writes it: `?` (an Array as its list)
     # or `:name` from a Hash. Returns the affected-row count.
     def update_all(updates)
+      raise ArgumentError, "Empty list of attributes to change" if updates.respond_to?(:empty?) && updates.empty?
       return 0 if @null
       set_sql = if updates.is_a?(Array)
         # The binds `where` substitutes: positional `?` (an Array bind as
@@ -3719,6 +3720,11 @@ module ActiveRecord
             @model._written_sql(key, val)
           end
           parts.push("#{key} = #{written}")
+        end
+        # Only for the Hash form, as in Rails: SQL text is written as given.
+        lock = @model._lock_column
+        unless lock == "" || updates.key?(lock.to_sym) || updates.key?(lock)
+          parts.push(@model._lock_bump_sql)
         end
         parts.join(", ")
       else
@@ -3745,6 +3751,7 @@ module ActiveRecord
       parts.push("updated_at = #{now}") if @model.schema_columns.include?(:updated_at)
       parts.push("#{name} = #{now}") unless name.nil?
       return 0 if parts.empty?
+      parts.push(@model._lock_bump_sql) unless @model._lock_column == ""
       update_all(parts.join(", "))
     end
 

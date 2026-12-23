@@ -13,5 +13,5 @@ fn a_message_beside_a_type_replaces_its_text() {
 fn a_strict_error_stays_reported() {
     let model = "class Parcel < ApplicationRecord\n  validate :told_why\n\n  def told_why\n    errors.add(:name, :invalid, message: \"bad\", strict: true)\n  end\nend\n";
     let (_, errors) = app().write("app/models/parcel.rb", model).emit(roundhouse::project::BuildTarget::Ruby);
-    assert!(!errors.is_empty(), "a strict error was taken");
+    assert!(errors.iter().any(|e| e.contains("`strict:` raises the error")), "{errors:#?}");
 }
