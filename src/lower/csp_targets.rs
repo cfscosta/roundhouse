@@ -14,12 +14,11 @@ pub(super) fn apply(app: &mut App, target: BuildTarget) -> Vec<Diagnostic> {
     }
     // Not dropped in silence: the responses would be less restricted than the app says.
     let mut refuse = |span, whose: String| {
-        diags.push(super::residue_diagnostic(
-            "csp_targets",
-            "content_security_policy",
+        diags.push(Diagnostic::unsupported(
             span,
-            "no_csp_at_runtime",
-            format!("{whose} `content_security_policy` is not sent on this target: only the ruby family writes the Content-Security-Policy header"),
+            Some(crate::ident::Symbol::from(target.as_str())),
+            "content_security_policy",
+            format!("{whose} policy: only the ruby family writes the Content-Security-Policy header"),
         ));
     };
     if let Some(policy) = app.rails_application.as_ref().and_then(|lc| lc.methods.iter().find(|m| m.name.as_str() == "content_security_policy")) {

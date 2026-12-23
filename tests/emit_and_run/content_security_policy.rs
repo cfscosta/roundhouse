@@ -210,7 +210,7 @@ fn a_target_without_the_header_refuses_the_policy() {
     for target in [BuildTarget::Typescript, BuildTarget::Crystal, BuildTarget::Python] {
         let (_emitted, errors) = app().emit(target);
         for whose in ["the app's", "`StoriesController`'s"] {
-            assert!(errors.iter().any(|e| e.contains(&format!("{whose} `content_security_policy` is not sent on this target"))), "{target:?} {whose}: {errors:?}");
+            assert!(errors.iter().any(|e| e.contains("content_security_policy not supported") && e.contains(&format!("{whose} policy"))), "{target:?} {whose}: {errors:?}");
         }
     }
 }
