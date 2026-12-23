@@ -11002,6 +11002,19 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "cast_string"),
     // `lower::enumerable_ext`'s `extract_options!`, beside it in `active_support_ext.rb`.
     ("ActiveSupport", "extract_options!"),
+    // `lower::core_ext_calls`' helpers, in the same file.
+    ("ActiveSupport", "array_from"),
+    ("ActiveSupport", "array_to"),
+    ("ActiveSupport", "in_groups"),
+    ("ActiveSupport", "in_groups_of"),
+    ("ActiveSupport", "array_split"),
+    ("ActiveSupport", "array_split_by"),
+    ("ActiveSupport", "array_extract!"),
+    ("ActiveSupport", "string_from"),
+    ("ActiveSupport", "string_to"),
+    ("ActiveSupport", "multiple_of?"),
+    ("ActiveSupport", "hash_slice!"),
+    ("ActiveSupport", "in_order_of"),
     // The deprecator's stderr line, beside it in `active_support_ext.rb`.
     ("ActiveSupport", "deprecation_line"),
     ("ActiveSupport", "cast_integer"),
