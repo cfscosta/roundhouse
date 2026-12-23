@@ -46,7 +46,7 @@ module Aws
     end
 
     class Output
-      def body: () -> StringIO
+      def body: () -> ::StringIO
       def initialize: (Hash[String, String] headers, String body) -> void
       def etag: () -> String?
       def content_type: () -> String?
@@ -54,7 +54,7 @@ module Aws
       def cache_control: () -> String?
       def content_disposition: () -> String?
       def version_id: () -> String?
-      def last_modified: () -> Time?
+      def last_modified: () -> ::Time?
       def metadata: () -> Hash[String, String]
     end
 
@@ -72,8 +72,8 @@ module Aws
       def key: () -> String
       def size: () -> Integer
       def etag: () -> String
-      def last_modified: () -> Time
-      def initialize: (String key, Integer size, String etag, Time last_modified) -> void
+      def last_modified: () -> ::Time
+      def initialize: (String key, Integer size, String etag, ::Time last_modified) -> void
     end
 
     class ListOutput
@@ -147,7 +147,7 @@ module Aws
       def content_length: () -> Integer
       def content_type: () -> String?
       def etag: () -> String?
-      def last_modified: () -> Time?
+      def last_modified: () -> ::Time?
       def metadata: () -> Hash[String, String]
       def _head: () -> Aws::S3::Output
       def _here: (Hash[Symbol, untyped] options) -> Hash[Symbol, untyped]

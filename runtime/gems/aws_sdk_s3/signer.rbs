@@ -5,8 +5,8 @@ module Aws
       UNSIGNED: String
 
       def initialize: (String access_key_id, String secret_access_key, String session_token, String region) -> void
-      def sign: (String http_method, String host, String path, String query, Hash[String, String] headers, String content_sha256, Time time) -> Hash[String, String]
-      def presign: (String http_method, String host, String path, String query, Hash[String, String] headers, Integer expires_in, Time time) -> String
+      def sign: (String http_method, String host, String path, String query, Hash[String, String] headers, String content_sha256, ::Time time) -> Hash[String, String]
+      def presign: (String http_method, String host, String path, String query, Hash[String, String] headers, Integer expires_in, ::Time time) -> String
       def self.sha256: (String data) -> String
       def self.escape: (untyped text) -> String
       def self.escape_path: (String path) -> String
