@@ -98,6 +98,9 @@ module Db
   # working set with room; a prepared stmt is ~KBs, so worst case is a
   # few MB per connection.
   STMT_CACHE_CAP = 4096
+  # Skip caching very large transient SQL strings (e.g., wide `IN (...)` lists)
+  # so one-off multi-kilobyte statements do not bloat per-connection C memory.
+  STMT_CACHE_MAX_SQL_BYTES = 2048
   # Query-log capture (issue #27). `nil` ⇒ not capturing; an Array ⇒
   # accumulate the SQL each prepare/exec issues. The funnel hook
   # `record_query` is near-free (one nil check) when not capturing, so
@@ -178,8 +181,10 @@ module Db
     # cache_size=-2000 / mmap_size=0. Negative cache_size is a KiB
     # budget (-65536 = 64 MiB); mmap_size maps the file so hits skip
     # the read() copy. Harmless on :memory: (pages are already heap).
-    db.execute("PRAGMA cache_size=-65536")
-    db.execute("PRAGMA mmap_size=268435456")
+    cache_kb = ENV["ROUNDHOUSE_SQLITE_CACHE_SIZE"]
+    mmap_bytes = ENV["ROUNDHOUSE_SQLITE_MMAP_SIZE"]
+    db.execute("PRAGMA cache_size=#{cache_kb && !cache_kb.empty? ? cache_kb.to_i : -65536}")
+    db.execute("PRAGMA mmap_size=#{mmap_bytes && !mmap_bytes.empty? ? mmap_bytes.to_i : 268435456}")
     # Not SQLite's default (off): Rails' DEFAULT_PRAGMAS turn it on, as db.rb's PRAGMAS do.
     db.execute("PRAGMA foreign_keys=ON")
     # The gem's default is 0: a second writer fails at once with
@@ -1728,10 +1733,7 @@ module Db
     end
     recent = conn.instance_variable_get(:@rh_stmt_recent)
     open = conn.instance_variable_get(:@rh_open) || open_statements(conn)
-    stmt   = cache[sql]
-    cached = true
-    if !stmt.nil? && open.key?(stmt)
-      # A nested reader of this shape needs its own cursor and bindings.
+    if sql.bytesize > STMT_CACHE_MAX_SQL_BYTES
       begin
         stmt = conn.prepare(sql)
       rescue StandardError
@@ -1741,50 +1743,65 @@ module Db
         raise
       end
       cached = false
-    elsif stmt.nil?
-      begin
-        stmt = conn.prepare(sql)
-      rescue StandardError
-        if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-          ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+    else
+      stmt   = cache[sql]
+      cached = true
+      if !stmt.nil? && open.key?(stmt)
+        # A nested reader of this shape needs its own cursor and bindings.
+        begin
+          stmt = conn.prepare(sql)
+        rescue StandardError
+          if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
+            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+          end
+          raise
         end
-        raise
-      end
-      if cache.size >= STMT_CACHE_CAP
-        # Evict least-recently-used (`recent` is insertion-ordered and
-        # hits below re-insert there, so its earliest key is the LRU). Skip
-        # any statement still held by an open handle — closing it
-        # under a live cursor would break nested prepare patterns. If
-        # everything is somehow in use, insert past the cap (soft
-        # bound) rather than close a live statement.
-        live = nil
-        recent.each_key do |candidate|
-          next if open.key?(candidate)
-          live = candidate
-          break
+        cached = false
+      elsif stmt.nil?
+        begin
+          stmt = conn.prepare(sql)
+        rescue StandardError
+          if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
+            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+          end
+          raise
         end
-        unless live.nil?
-          evicted = live
-          cache.delete(recent.delete(live))
-          begin
-            evicted.close
-          rescue StandardError
-            # The fresh prepare already succeeded. Own both resources
-            # before propagating the eviction error so lease cleanup can
-            # close the fresh statement and quarantine a failed evictee.
-            open[evicted] = { stmt: evicted, row: nil, cached: false, capture: nil, open: open } unless evicted.closed?
-            open[stmt] = { stmt: stmt, row: nil, cached: false, capture: nil, open: open } unless stmt.closed?
-            raise
+        if cache.size >= STMT_CACHE_CAP
+          # Evict least-recently-used (`recent` is insertion-ordered and
+          # hits below re-insert there, so its earliest key is the LRU). Skip
+          # any statement still held by an open handle — closing it
+          # under a live cursor would break nested prepare patterns. If
+          # everything is somehow in use, insert past the cap (soft
+          # bound) rather than close a live statement.
+          live = nil
+          recent.each_key do |candidate|
+            next if open.key?(candidate)
+            live = candidate
+            break
+          end
+          unless live.nil?
+            evicted = live
+            cache.delete(recent.delete(live))
+            begin
+              evicted.close
+            rescue StandardError
+              # The fresh prepare already succeeded. Own both resources
+              # before propagating the eviction error so lease cleanup can
+              # close the fresh statement and quarantine a failed evictee.
+              open[evicted] = { stmt: evicted, row: nil, cached: false, capture: nil, open: open } unless evicted.closed?
+              open[stmt] = { stmt: stmt, row: nil, cached: false, capture: nil, open: open } unless stmt.closed?
+              raise
+            end
           end
         end
+        cache[sql] = stmt
+        recent[stmt] = -sql
+      else
+        # Only a successful release makes a statement idle: it is already
+        # reset and unbound. Re-insert to record recency (LRU discipline).
+        kept = recent.delete(stmt)
+        recent[stmt] = kept.nil? ? -sql : kept
       end
-      cache[sql] = stmt
-      recent[stmt] = -sql
-    else
-      # Only a successful release makes a statement idle: it is already
-      # reset and unbound. Re-insert to record recency (LRU discipline).
-      kept = recent.delete(stmt)
-      recent[stmt] = kept.nil? ? -sql : kept
     end
     handle = { stmt: stmt, row: nil, cached: cached, capture: nil, open: open, sql: sql }
     handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if t0
