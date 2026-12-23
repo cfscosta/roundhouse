@@ -1069,7 +1069,8 @@ pub mod objects {
         for (name, value) in &switches {
             field(&mut h, name.as_bytes());
             field(&mut h, value.as_bytes());
-            listing.push_str(&format!("env  {name}={value}\n"));
+            // Not the value: the listing is uploaded and kept, and a switch could one day hold what should not be.
+            listing.push_str(&format!("{}  env {name}\n", hex(&Sha256::digest(value.as_bytes()))));
         }
         // Not every file of the tree: test/test_helper.rb is in each one and in no contract, and a change to it compiled all of them again.
         match load_graph(emitted, compiler, flags) {
@@ -1082,7 +1083,9 @@ pub mod objects {
                     file(&mut h, &mut listing, name, path)?;
                 }
                 // Not the loaded files' sidecars alone: --rbs reads the directory, and which signatures it takes is the compiler's to say.
-                if flags.contains(&"--rbs") {
+                // Not the caller's flags alone: the slots wrapper adds its own (SPINEL_SLOTS_FLAGS) to every compile.
+                let wrapped = std::env::var("SPINEL_SLOTS_FLAGS").unwrap_or_default();
+                if flags.contains(&"--rbs") || wrapped.split_whitespace().any(|flag| flag == "--rbs") {
                     let mut signatures = Vec::new();
                     walk(emitted, emitted, &|path| path.extension().is_some_and(|e| e == "rbs"), &mut signatures)?;
                     for path in signatures {

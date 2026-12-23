@@ -262,8 +262,9 @@ that used to change it with every run are fixed: the real-blog fixture's
 migrations carry fixed versions instead of the second they were generated
 (`scripts/create-blog`), and each shard builds the shared groups the plan
 made instead of grouping its own cases. Beside each binary the store keeps
-`listing.txt`, the hash of every file of its tree, so a test that compiles
-again when it should not shows which file changed.
+`listing.txt`, the hash of each input its name is made of (the loaded files
+and signatures, or every file of the tree when there was no load graph), so
+a test that compiles again when it should not shows which input changed.
 
 The repository's caches share 10 GB, and what was read longest ago is dropped
 first, so a store is kept only while runs read it. `spinel-build` keeps its
