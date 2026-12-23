@@ -2,6 +2,7 @@
 require "digest"
 require "fileutils"
 require "open3"
+require "securerandom"
 require "stringio"
 require "tempfile"
 # kt-paperclip's writing side for files kept on this machine: `record.photo = file` sets the columns and makes the
@@ -234,11 +235,15 @@ module Paperclip
 
     def _put_file(to, data)
       FileUtils.mkdir_p(File.dirname(to))
-      # Not in place: a server may read the path while it is written.
-      part = "#{to}.#{Process.pid}.part"
-      File.binwrite(part, data)
-      File.chmod(0o666 & ~File.umask, part)
-      File.rename(part, to)
+      # Not in place, where a server may read half of it, nor under a name made of its own, which may be as long as names go.
+      part = File.join(File.dirname(to), ".#{SecureRandom.hex(16)}")
+      begin
+        File.binwrite(part, data)
+        File.chmod(0o666 & ~File.umask, part)
+        File.rename(part, to)
+      ensure
+        _remove(part)
+      end
       nil
     end
 
