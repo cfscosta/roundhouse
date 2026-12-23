@@ -63,12 +63,27 @@ pub(crate) fn pluralize_call_args_valid(args: &[Expr]) -> bool {
         && (args.len() == 2 || extract_pluralize_plural_arg(&args[2]).is_some())
 }
 
+/// `naming::pluralize`, with an irregular word's capitals as Rails writes them: the first letter kept and the table's own
+/// after it (`CHILD` is `Children`), where the shared one keeps as much of the word as the two forms share.
+fn plural_in_case(word: &str) -> String {
+    let many = crate::naming::pluralize(word);
+    let (lower, lower_many) = (word.to_lowercase(), many.to_lowercase());
+    let irregular = [("person", "people"), ("man", "men"), ("child", "children"), ("sex", "sexes"), ("move", "moves"), ("zombie", "zombies")];
+    match irregular.iter().find(|(one, more)| lower.ends_with(one) && lower_many.ends_with(more)) {
+        Some((one, more)) if word.is_ascii() => {
+            let first = word.len() - one.len() + 1;
+            format!("{}{}", &word[..first], &more[1..])
+        }
+        _ => many,
+    }
+}
+
 pub(crate) fn pluralize_helper_call(count: Expr, word: Expr, plural: Option<Expr>) -> Expr {
     let span = count.span;
     // A word written out whose plural is more than an `s` is settled here: the strict targets' runtime only adds one.
     let plural = plural.or_else(|| match &*word.node {
         ExprNode::Lit { value: Literal::Str { value } } => {
-            let many = crate::naming::pluralize(value);
+            let many = plural_in_case(value);
             (many != format!("{value}s")).then(|| {
                 let mut e = Expr::new(word.span, ExprNode::Lit { value: Literal::Str { value: many } });
                 e.ty = Some(crate::ty::Ty::Str);

@@ -9,7 +9,7 @@ fn app() -> emit_and_run::Overlay {
             "app/helpers/articles_helper.rb",
             "module ArticlesHelper
   def held(count, word) = pluralize(count, word)
-  def written(count) = [pluralize(count, \"category\"), pluralize(count, \"child\"), pluralize(count, \"news\"), pluralize(count, \"comment\")].join(\", \")
+  def written(count) = [pluralize(count, \"category\"), pluralize(count, \"child\"), pluralize(count, \"news\"), pluralize(count, \"CHILD\"), pluralize(count, \"Woman\"), pluralize(count, \"comment\")].join(\", \")
 end
 ",
         )
@@ -20,7 +20,7 @@ end
 }
 
 const SCRIPT: &str = r##"got = Views::Articles.show(Article.new(title: "status", body: "A body long enough."))
-want = "2 boxes|1 box|3 cities|2 folks|2 statuses|1 status|2 categories, 2 children, 2 news, 2 comments|1 category, 1 child, 1 news, 1 comment"
+want = "2 boxes|1 box|3 cities|2 folks|2 statuses|1 status|2 categories, 2 children, 2 news, 2 Children, 2 Women, 2 comments|1 category, 1 child, 1 news, 1 CHILD, 1 Woman, 1 comment"
 raise got unless got.strip == want
 puts "plurals passed"
 "##;
