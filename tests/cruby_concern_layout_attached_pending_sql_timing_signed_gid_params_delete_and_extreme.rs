@@ -248,7 +248,7 @@ class NewsControllerTest < ActionDispatch::IntegrationTest
     # Regression: registered custom GlobalID locator returning nil is terminal.
     b_custom = Board.create!(name: "BlockedByLocator", visibility: "private")
     GlobalID::Locator.use("blocked_app") { |_gid| nil }
-    custom_parsed = SignedGlobalID.new("Board", b_custom.id, "blocked_app")
+    custom_parsed = SignedGlobalID.new("gid://blocked_app/Board/#{b_custom.id}")
     assert_nil custom_parsed.find
 
     # Regression: persisted record with staged pending blob clears pending on direct attach.
