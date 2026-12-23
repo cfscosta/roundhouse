@@ -403,6 +403,8 @@ module Main
       # Rails' rescue_responses answer :not_acceptable, and
       # PublicExceptions renders the status page in the requested format.
       return [406, controller.unacceptable_body, controller.unacceptable_content_type, nil, {}, {}, {}, {}, {}]
+    rescue ActiveRecord::StaleObjectError
+      return [409, "<h1>409 Conflict</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
     rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken, ActionController::InvalidCrossOriginRequest
       # Not a 500: Rails' rescue_responses answer these with 422.
       return [422, "<h1>422 Unprocessable Content</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]

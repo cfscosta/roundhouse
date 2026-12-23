@@ -1384,7 +1384,9 @@ module ActiveRecord
     # Rails' `restore_attributes`: every pending change (or the named subset)
     # written back, answering the supplied selector (or pending names). None here, for the same reason.
     def restore_attributes(attributes = nil)
-      attributes.nil? ? changes_to_save.keys : attributes
+      # Not `changes_to_save.keys`, empty here all the same: its Strings are no Array of Strings and Symbols in C#.
+      return attributes unless attributes.nil?
+      []
     end
 
     # `id` never appears in the subclass `attributes` hash, so the

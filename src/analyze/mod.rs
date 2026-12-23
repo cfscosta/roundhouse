@@ -613,6 +613,8 @@ impl Analyzer {
                 } else {
                     ty.clone()
                 };
+                // What `super` in an overriding accessor calls (`column_accessors::rewrite_super`).
+                cls.instance_methods.entry(Symbol::from(format!("_read_{n}_raw"))).or_insert(reader_ty.clone());
                 cls.instance_methods.insert(name.clone(), reader_ty);
                 if model.enums.contains_key(name) {
                     // What was assigned, in any form the writer takes, or the stored value.

@@ -771,6 +771,10 @@ module Main
       res.body = controller.unacceptable_body
       res.headers["Content-Type"] = controller.unacceptable_content_type
       return
+    rescue ActiveRecord::StaleObjectError
+      res.status = 409
+      res.body = "<h1>409 Conflict</h1>"
+      return
     rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken, ActionController::InvalidCrossOriginRequest
       # Not a 500: Rails' rescue_responses answer these with 422.
       res.status = 422
