@@ -3,6 +3,7 @@ require "digest"
 require "fileutils"
 require "open3"
 require "stringio"
+require "tempfile"
 # kt-paperclip's writing side for files kept on this machine: `record.photo = file` sets the columns and makes the
 # styles, the save writes them, and a file that was replaced, cleared or destroyed goes with the save or the commit.
 # The bytes are held, not temporary files; ImageMagick's `convert` and `identify` make the styles, as in the gem.
@@ -35,7 +36,7 @@ module Paperclip
 
     def self.of(file)
       if file.is_a?(Attachment)
-        return Source.new(file.original_filename.to_s, File.binread(file.path.to_s), file.content_type.to_s)
+        return Source.new(file.original_filename.to_s, file._original_data, file.content_type.to_s)
       end
       name = ""
       data = ""
@@ -43,12 +44,12 @@ module Paperclip
         name = file.original_filename.to_s
         data = file.read.to_s
       elsif file.is_a?(StringIO)
-        name = "data"
+        name = file.respond_to?(:original_filename) ? file.original_filename.to_s : "data"
         file.rewind
         data = file.read.to_s
-      elsif file.is_a?(File)
-        name = File.basename(file.path)
-        data = File.binread(file.path)
+      elsif file.is_a?(File) || file.is_a?(Tempfile)
+        name = file.respond_to?(:original_filename) ? file.original_filename.to_s : File.basename(file.path.to_s)
+        data = File.binread(file.path.to_s)
       else
         raise AdapterRegistry::NoHandlerError, "No handler found for #{file.inspect}"
       end
@@ -107,8 +108,18 @@ module Paperclip
 
   class Attachment
     def assign(file)
+      stage(file)
+      process
+      self
+    end
+
+    # The assignment up to its styles, which a record's writer makes once its checks of the file pass.
+    def stage(file)
       return self if file.is_a?(String) && file.empty?
-      source = file.nil? ? nil : Source.of(file)
+      source = file.nil? || (file.is_a?(Attachment) && !file.file?) ? nil : Source.of(file)
+      unless @instance.class.schema_columns.include?("#{@column}_file_name".to_sym)
+        raise Paperclip::Error, "#{@instance.class} model missing required attr_accessor for '#{@column}_file_name'"
+      end
       clear
       return self if source.nil?
       _queued["original"] = source.data
@@ -127,7 +138,12 @@ module Paperclip
     # Makes the styles, once the record's own checks of the file pass.
     def process
       return nil unless dirty? && _queued.key?("original")
-      _make_styles if @options[:validate_media_type] == false || !@spoofed
+      return nil if @spoofed && @options[:validate_media_type] != false
+      _make_styles
+      if styles.key?(:original)
+        _write("file_size", _queued["original"].bytesize)
+        _write("fingerprint", Digest::MD5.hexdigest(_queued["original"]))
+      end
       nil
     end
 
@@ -140,7 +156,8 @@ module Paperclip
       queue_deletes
       @queued = {}
       @failures = []
-      ["file_name", "content_type", "file_size", "fingerprint", "created_at", "updated_at"].each { |column| _write(column, nil) }
+      # `created_at` stays, as the gem leaves it.
+      ["file_name", "content_type", "file_size", "fingerprint", "updated_at"].each { |column| _write(column, nil) }
       nil
     end
 
@@ -181,6 +198,16 @@ module Paperclip
       found = (@failures || []).dup
       found.unshift("has contents that are not what they are reported to be") if @spoofed && dirty? && @options[:validate_media_type] != false
       found
+    end
+
+    def _waiting_size
+      waiting = _queued["original"]
+      waiting.nil? ? nil : waiting.bytesize
+    end
+
+    # Another record takes a file not saved yet too.
+    def _original_data
+      _queued["original"] || File.binread(path(:original).to_s)
     end
 
     def _queued

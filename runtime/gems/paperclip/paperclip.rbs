@@ -8,7 +8,7 @@ module Paperclip
     def name: () -> Symbol
     def geometry: () -> untyped
     def format: () -> untyped
-    def initialize: (Symbol name, untyped given) -> void
+    def initialize: (Symbol name, untyped given, untyped record) -> void
     def []: (Symbol key) -> untyped
   end
 
@@ -47,6 +47,8 @@ module Paperclip
     def s3_host_name: () -> String
     def s3_host_alias: () -> String
     def _style: (untyped style_name) -> String
+    def _waiting_size: () -> Integer?
+    def _merged: (Hash[Symbol, untyped] defaults, Hash[Symbol, untyped] given) -> Hash[Symbol, untyped]
     def _with_storage: (Hash[Symbol, untyped] options) -> Hash[Symbol, untyped]
     def _pattern: (untyped option) -> String
     def _path_option: () -> String

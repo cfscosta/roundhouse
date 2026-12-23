@@ -32,6 +32,8 @@ module Paperclip
 
   class Attachment
     def assign: (untyped file) -> untyped
+    def stage: (untyped file) -> untyped
+    def _original_data: () -> String
     def process: () -> void
     def dirty?: () -> bool
     def clear: () -> void

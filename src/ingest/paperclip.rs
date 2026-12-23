@@ -199,7 +199,7 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, unstored: Opt
             "  validate :_validate_{name}_file\n  after_save :_save_{name}_file\n  before_destroy :_let_{name}_file_go\n  after_commit :_delete_{name}_file, on: :destroy\n\n",
         );
         let writes = format!(
-            "  def {name}=(upload)\n    self.{name}.assign(upload)\n    {CHECKS}\n    self.{name}.process if errors.empty?\n  end\n\n  def _validate_{name}_file\n    {name}.failures.each {{ |failure| errors.add(:{name}, failure) }}\n  end\n\n  def _save_{name}_file\n    {name}.save\n  end\n\n  def _let_{name}_file_go\n    {name}.queue_deletes\n  end\n\n  def _delete_{name}_file\n    {name}.flush_deletes\n  end\n\n",
+            "  def {name}=(upload)\n    self.{name}.stage(upload)\n    {CHECKS}\n    self.{name}.process if errors.empty?\n  end\n\n  def _validate_{name}_file\n    {name}.failures.each {{ |failure| errors.add(:{name}, failure) }}\n  end\n\n  def _save_{name}_file\n    {name}.save\n  end\n\n  def _let_{name}_file_go\n    {name}.queue_deletes\n  end\n\n  def _delete_{name}_file\n    {name}.flush_deletes\n  end\n\n",
         );
         let (hooks, writes) = if beyond.is_none() { (hooks, writes) } else { (String::new(), String::new()) };
         let source = format!(
@@ -485,7 +485,7 @@ fn condition(value: Expr) -> Option<Expr> {
         ExprNode::Lit { value: Literal::Sym { value: name } } => {
             Some(Expr::new(span, ExprNode::Send { recv: None, method: name.clone(), args: vec![], block: None, parenthesized: false }))
         }
-        ExprNode::Lambda { params, body, .. } if params.len() <= 1 => {
+        ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } if params.len() <= 1 && extra_params.is_empty() => {
             // A `return` or `next` would leave the validation's method, and a block's own name is not the record's.
             fn bars(e: &Expr, param: Option<&Symbol>) -> bool {
                 let mut barred = match &*e.node {

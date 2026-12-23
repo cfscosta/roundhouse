@@ -566,7 +566,7 @@ fn dynamic_add(expr: &mut Expr, labels: &Labels) -> bool {
         for (k, v) in given {
             let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return false };
             // It raises instead of adding.
-            if key.as_str() == "strict" {
+            if matches!(key.as_str(), "strict" | "__value") {
                 return false;
             }
             if key.as_str() == "message" {

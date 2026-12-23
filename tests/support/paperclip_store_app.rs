@@ -17,7 +17,7 @@ pub(crate) fn app() -> emit_and_run::Overlay {
         .write(
             "app/models/stamp.rb",
             r#"class Stamp < ApplicationRecord
-  has_attached_file :file, path: ":rails_root/tmp/store_probe/stamps/:style.:extension", styles: { small: "4x4>", crop: "4x4#", jpg: ["", :jpg] }
+  has_attached_file :file, path: ":rails_root/tmp/store_probe/stamps/:style.:extension", styles: { small: ->(stamp) { stamp.name == "big" ? "8x8>" : "4x4>" }, crop: "4x4#", jpg: ["", :jpg] }
   validates_attachment_content_type :file, content_type: /\Aimage/
 end
 "#,
@@ -40,6 +40,15 @@ end
   def swap(name, text)
     self.file = self.class.upload(name, text)
     save
+  end
+
+  def take_temporary(text)
+    file = Tempfile.new(["note", ".txt"])
+    file.write(text)
+    file.flush
+    self.file = file
+    save!
+    [file_file_name == File.basename(file.path), File.binread(self.file.path)]
   end
 
   def drop_file
@@ -85,6 +94,12 @@ Doc.find(copy.id).destroy
 check "a destroy", [tree.call, Dir.exist?(root + "/2")], [[], false]
 kept = Doc.keep("k.txt", "k")
 check "through create!", File.binread(kept.file.path), "k"
+check "a temporary file", Doc.new.take_temporary("t"), [true, "t"]
+empty = Doc.create!
+taker = Doc.keep("k.txt", "k")
+taker.file = empty.file
+taker.save!
+check "another's that has none", taker.file?, false
 Doc.find(kept.id).destroy
 
 if ENV["PATH"].to_s.split(":").any? { |folder| File.executable?(folder + "/identify") }
@@ -92,6 +107,7 @@ if ENV["PATH"].to_s.split(":").any? { |folder| File.executable?(folder + "/ident
   stamp = Stamp.create!(file: Doc.upload("s.png", png))
   sides = ->(style) { File.binread(stamp.file.path(style)).unpack("@16NN") }
   check "the styles", [sides.call(:small), sides.call(:crop), File.binread(stamp.file.path(:jpg)).getbyte(0)], [[2, 4], [4, 4], 255]
+  check "a geometry the record picks", (big = Stamp.new(name: "big"); big.file = Doc.upload("s.png", png); big.save!; File.binread(big.file.path(:small)).unpack("@16NN")), [4, 8]
   fake = Stamp.new(file: Doc.upload("s.png", "\x89PNG\r\n\x1A\n0000"))
   check "a picture that is none", [fake.valid?, fake.errors.to_a.uniq], [false, ["File Could not identify image size"]]
 end
