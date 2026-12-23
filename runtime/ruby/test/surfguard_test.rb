@@ -107,7 +107,11 @@ class SurfguardTest < Minitest::Test
     ["::ffff:0:127.0.0.1", true],
     ["::ffff:0:192.168.0.1", true],
     ["::ffff:0:8.8.8.8", false],
-    ["not-an-address", true],  ].freeze
+    ["not-an-address", true],
+    ["12.0.0.1", false],
+    ["012.0.0.1", true],
+    ["1.2.3.4::", true],
+  ].freeze
 
   def test_blocked_address_matches_the_gem
     mismatches = CASES.reject { |addr, blocked| Surfguard.blocked_address?(addr) == blocked }
