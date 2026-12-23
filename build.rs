@@ -153,17 +153,17 @@ fn without_method_bodies(text: &str) -> String {
         if code.starts_with('#') {
             continue;
         }
-        let end = format!("{}end", &line[..line.len() - code.len()]);
-        let mut rest = lines.clone();
-        if let Some(signature) = code.strip_prefix("def ")
-            && !is_whole_def(signature)
-            && let Some(end) = rest.find(|l| l.strip_prefix(&end).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')))
-        {
-            // Not with its parameters, which may go on over lines that are dropped here.
-            let name = &signature[..signature.find(['(', ' ', ';']).unwrap_or(signature.len())];
-            writeln!(out, "def {name}\n{end}").expect("format a method");
-            lines = rest;
-            continue;
+        if let Some(signature) = code.strip_prefix("def ").filter(|signature| !is_whole_def(signature)) {
+            let end = format!("{}end", &line[..line.len() - code.len()]);
+            let mut rest = lines.clone();
+            let closes = |l: &&str| l.strip_prefix(&end).map_or(false, |r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+            if let Some(end) = rest.find(closes) {
+                // Not with its parameters, which may go on over lines that are dropped here.
+                let name = &signature[..signature.find(['(', ' ', ';']).unwrap_or(signature.len())];
+                writeln!(out, "def {name}\n{end}").expect("format a method");
+                lines = rest;
+                continue;
+            }
         }
         out.push_str(line);
         out.push('\n');
