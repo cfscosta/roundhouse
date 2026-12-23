@@ -1920,8 +1920,8 @@ module ActiveRecord
       nil
     end
 
-    # `merge(other)` — fold another relation's WHEREs and ORDER BY in.
-    # v1 handles the common case (merging a same-table scope's conditions).
+    # `merge(other)` — fold another relation's WHEREs, the other clauses
+    # that select rows (`merge_row_selection!`) and its ORDER BY in.
     def merge(other)
       spawn.merge!(other)
     end
@@ -1939,6 +1939,7 @@ module ActiveRecord
       # What a record built through the other one starts with, for a relation on the same table.
       @scope_attributes = @scope_attributes.merge(other.scope_attributes) if other.table_sql == @table
       merge_reference_names!(other)
+      merge_row_selection!(other)
       merge_orders!(other)
       other_select = other.select_sql_value
       unless other_select.nil?
@@ -1947,6 +1948,37 @@ module ActiveRecord
       mark_null! if other.null_relation?
       @none = true if other.explicit_none?
       self
+    end
+
+    def merge_row_selection!(other)
+      other.join_clauses.each do |j|
+        unless join_already_present?(j)
+          own_joins
+          @joins << j
+        end
+      end
+      other.group_clauses.each do |g|
+        unless @groups.include?(g)
+          own_groups
+          @groups << g
+        end
+      end
+      other.having_clauses.each do |h|
+        unless @havings.include?(h)
+          own_havings
+          @havings << h
+        end
+      end
+      other.cte_clauses.each do |c|
+        unless @ctes.include?(c)
+          own_ctes
+          @ctes << c
+        end
+      end
+      @distinct = true if other.distinct_value
+      @limit = other.limit_value unless other.limit_value.nil?
+      @offset = other.offset_value unless other.offset_value.nil?
+      nil
     end
 
     # Rails' `Merger#merge_multi_values`: the other relation's orderings
@@ -2057,6 +2089,22 @@ module ActiveRecord
 
     def having_clauses
       @havings
+    end
+
+    def join_clauses
+      @joins
+    end
+
+    def group_clauses
+      @groups
+    end
+
+    def cte_clauses
+      @ctes
+    end
+
+    def distinct_value
+      @distinct
     end
 
     def select_sql_value
@@ -2419,12 +2467,20 @@ module ActiveRecord
     # Recorded `includes` run here unless `skip_preloading!` is set.
     def load_records
       return [] if @null
-      records = if @select_sql.nil?
+      records = if @select_sql.nil? && @from.nil?
         @model._hydrate_all(select_sql_with(@model._columns_sql))
       else
+        sql = if @select_sql.nil? && !from_names_table?
+          if rendered_joins.length > 0 || from_contains_join?
+            raise(ArgumentError.new("from(...) without select(...) cannot project wildcard columns over joins when FROM does not name #{@table}"))
+          end
+          select_sql_with("*")
+        else
+          bound_sql
+        end
         hydrated = []
         adapter = ActiveRecord.adapter
-        adapter.each_row(bound_sql) { |row| hydrated << @model.instantiate(row) }
+        adapter.each_row(sql) { |row| hydrated << @model.instantiate(row) }
         hydrated
       end
       if @includes.length > 0 && !@skip_preloading && records.length > 0
@@ -3644,8 +3700,14 @@ module ActiveRecord
     # Rails contract: no callbacks, no per-row loads, returns the
     # affected-row count.
     def delete_all
+      # Not `@null`: Rails answers 0 early only for `none`, so `distinct.where(id: []).delete_all` still raises.
+      return 0 if @none
+      unsupported = []
+      unsupported << "distinct" if @distinct
+      unsupported << "with" if @ctes.length > 0
+      raise ActiveRecordError, "delete_all doesn't support #{unsupported.join(", ")}" if unsupported.length > 0
       return 0 if @null
-      sql = "DELETE FROM #{@table}#{scoped_write_where}"
+      sql = "DELETE FROM #{@table}#{scoped_write_where(true)}"
       ActiveRecord.adapter.execute_ddl(sql)
       ActiveRecord.adapter.changes
     end
@@ -3732,7 +3794,7 @@ module ActiveRecord
       end
       # Quote raw metadata, not `_table_sql`, which may already be quoted.
       table = ActiveRecord.adapter.quote_column_name(@model.table_name)
-      sql = "UPDATE #{table} SET #{set_sql}#{scoped_write_where}"
+      sql = "UPDATE #{table} SET #{set_sql}#{scoped_write_where(false)}"
       ActiveRecord.adapter.execute_ddl(sql)
       ActiveRecord.adapter.changes
     end
@@ -3789,22 +3851,27 @@ module ActiveRecord
     # Returns "" for the unscoped case so an unconditional `delete_all`
     # still emits a bare `DELETE FROM <table>` — Rails' truncate-shaped
     # statement, not a subquery over every row.
-    def scoped_write_where
+    def scoped_write_where(group_joined)
       windowed = @orders.length > 0 || !@limit.nil? || !@offset.nil?
       # Not `@joins` alone: an `includes` a condition or `references` names joins too, as a read renders it.
       joined = rendered_joins.length > 0
-      return "" if @wheres.length == 0 && !joined && !windowed
-      if !joined && !windowed
+      # Not either one alone: Rails' `has_group_by_and_having?` ignores a GROUP BY or a HAVING without the other.
+      grouped = @groups.length > 0 && @havings.length > 0
+      return "" if @wheres.length == 0 && !joined && !windowed && !grouped
+      if !joined && !windowed && !grouped
         return " WHERE #{@wheres.join(" AND ")}"
       end
       primary_key = @model.primary_key
       if windowed && joined
-        inner = append_window(append_join_where("SELECT #{@model._columns_sql} FROM #{@table}"))
+        inner = append_window(append_group_having(append_join_where("SELECT #{@model._columns_sql} FROM #{@table}")))
         return " WHERE #{primary_key} IN (SELECT #{primary_key} FROM (#{inner}) AS __rh_window)"
       end
       key = "#{@table}.#{primary_key}"
       key = "#{key} AS #{primary_key}" if windowed
-      inner = append_window(append_join_where("SELECT #{key} FROM #{@table}"))
+      inner = append_join_where("SELECT #{key} FROM #{@table}")
+      # Not for every statement: Rails writes a joined UPDATE as `UPDATE … FROM`, which drops a lone GROUP BY; its DELETE keeps it.
+      inner = append_group_having(inner) if grouped || windowed || group_joined
+      inner = append_window(inner)
       " WHERE #{primary_key} IN (#{inner})"
     end
 
@@ -4636,6 +4703,42 @@ module ActiveRecord
           end
           at = src.index(name, at + 1)
         end
+      end
+      false
+    end
+
+    # Whether a raw `@from` clause itself introduces a top-level JOIN outside
+    # any parenthesized subquery (e.g. `"(SELECT ...) AS recent INNER JOIN labels ..."`),
+    # where `SELECT *` would mix columns from joined tables.
+    def from_contains_join?
+      raw = @from
+      return false if raw.nil?
+      src = raw.downcase
+      depth = 0
+      in_single = false
+      in_double = false
+      i = 0
+      len = src.length
+      while i < len
+        ch = src[i].to_s
+        if in_single
+          in_single = false if ch == "'"
+        elsif in_double
+          in_double = false if ch == "\""
+        elsif ch == "'"
+          in_single = true
+        elsif ch == "\""
+          in_double = true
+        elsif ch == "("
+          depth += 1
+        elsif ch == ")"
+          depth -= 1 if depth > 0
+        elsif depth == 0 && ch == "j" && src[i, 4] == "join"
+          left_ok = i == 0 || !word_char?(src[i - 1].to_s)
+          right_ok = i + 4 >= len || !word_char?(src[i + 4].to_s)
+          return true if left_ok && right_ok
+        end
+        i += 1
       end
       false
     end
