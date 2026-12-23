@@ -1910,10 +1910,11 @@ impl AssocRegistry {
         }
     }
     /// Every has_many whose name the app defines once more, in any class, module or test: as a method (a `def`, an
-    /// `alias`, a call that defines or stubs one, the text of an eval), or as the same association in a model below one
-    /// that has it. The record may be that class's, have that module mixed in from anywhere, or be given the method
-    /// alone, and then that reader is the one Rails calls. A method defined under a name the app computes may be any of
-    /// them that the name's texts allow, on a record of the class that defines it.
+    /// `alias`, a call that defines one, the text of an eval), or as the same association in a model below one that has it.
+    /// The record may be that class's, have that module mixed in from anywhere, or be given the method alone, and then
+    /// that reader is the one Rails calls. A method defined under a name the app computes may be any of them that the
+    /// name's texts allow, on a record of the class that defines it. On CRuby a record also answers for itself, stubs
+    /// included, as the program runs (`_reader_replaced?`).
     fn own_readers(&self, app: &crate::App) -> crate::det::HashSet<(ClassId, Symbol)> {
         use crate::dialect::ModelBodyItem;
         /// The calls whose block has the `self` around them. Any other may run its block on another object.
@@ -1943,19 +1944,13 @@ impl AssocRegistry {
                     (method, _) => (method, &args[..]),
                 };
                 let eval = matches!(method, "class_eval" | "module_eval" | "instance_eval");
-                let stubs = matches!(method, "stubs" | "expects" | "stub") && recv.is_some();
-                let bridge = recv.as_ref().is_some_and(|r| {
-                    matches!(&*r.node, ExprNode::Const { path } if path.iter().map(Symbol::as_str).eq(["MochaBridge"]))
-                });
                 // The first argument is the name, or the text: `alias_method :new, :old` defines the first alone.
                 let first = &args[..args.len().min(1)];
                 let defined = match method {
                     "attr" | "attr_reader" | "attr_accessor" | "delegate" | "has_one_attached" | "has_many_attached"
                     | "has_rich_text" => args,
                     "define_method" | "define_singleton_method" | "alias_method" => first,
-                    _ if eval || stubs => first,
-                    // A stub as `lower::mocha` leaves it: `MochaBridge.chain("Author", :any_instance_stubs, :posts, …)`.
-                    "chain" if bridge => args.get(2..3).unwrap_or_default(),
+                    _ if eval => first,
                     _ => &[],
                 };
                 for arg in defined {
@@ -1964,10 +1959,6 @@ impl AssocRegistry {
                         (_, Some(text)) => {
                             let words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
                             names.extend(words.map(Symbol::from));
-                        }
-                        // `stubs(posts: [])`.
-                        (ExprNode::Hash { entries, .. }, _) if stubs => {
-                            names.extend(entries.iter().filter_map(|(name, _)| text(name)).map(Symbol::from));
                         }
                         // The options: `to:`, `prefix:`.
                         (ExprNode::Hash { .. }, _) => {}
@@ -2000,7 +1991,7 @@ impl AssocRegistry {
         crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| {
             by_call(body, owner.filter(|o| classes.contains(o)), &mut names, &mut computed)
         });
-        // An app's tests replace readers too.
+        // An app's tests define methods too.
         crate::lower::for_each_forwarding_root_ref(app, &mut |body| by_call(body, None, &mut names, &mut computed));
         names.extend(app.models.iter().flat_map(|m| &m.body).filter_map(|item| match item {
             ModelBodyItem::Method { method, .. } => Some(method.name.clone()),
@@ -7005,9 +6996,14 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             // should be, and a local assigned again in a block, a method overridden below, a block run
                             // on another object make it a `Board`, whose key would count another author's posts. One
                             // that is not the model answers from its own reader.
+                            //
+                            // Last, before a query, it is asked whether that reader is still the one of the class that
+                            // declares the association (`_reader_replaced?`): `own_readers` finds one the app's text
+                            // defines, and a stub or a method given to this record alone has more spellings than a
+                            // search can list.
                             if let Some(model) = counted_model {
                                 let ty = expr.ty.clone();
-                                // The answer names the owner up to eight times. Rails reads it once, and an owner
+                                // The answer names the owner many times over. Rails reads it once, and an owner
                                 // that is a call (`Author.first`, a has_one reader, a helper) is read once here too:
                                 // its first mention, the condition's first operand, which always runs, assigns it to
                                 // a local (`(owner = …).is_a?`), and every other mention reads that local. The local
@@ -7030,13 +7026,16 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 let is_model = put(span, Some(first), Symbol::from("is_a?"), vec![const_expr(span, model)], None, true);
                                 let another = put(span, Some(is_model), Symbol::from("!"), vec![], None, false);
                                 let loaded = read(format!("{aname}_loaded?"));
-                                let from_reader = if held {
+                                let reader = syn(span, ExprNode::Lit { value: Literal::Sym { value: aname.clone() } });
+                                let replaced = put(span, Some(rest.clone()), Symbol::from("_reader_replaced?"), vec![const_expr(span, model), reader], None, true);
+                                let in_hand = if held {
                                     let none_held = put(span, Some(read(format!("__held_{aname}_list"))), Symbol::from("empty?"), vec![], None, false);
                                     either(crate::expr::BoolOpKind::Or, another, either(crate::expr::BoolOpKind::And, loaded, none_held))
                                 } else {
                                     let new = either(crate::expr::BoolOpKind::Or, another, read("new_record?".to_string()));
                                     either(crate::expr::BoolOpKind::Or, new, loaded)
                                 };
+                                let from_reader = either(crate::expr::BoolOpKind::Or, in_hand, replaced);
                                 let own = put(span, Some(read(aname.to_string())), method.clone(), vec![], None, false);
                                 let mut seed = seed;
                                 replace_owner(&mut seed, ir, &rest);
