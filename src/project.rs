@@ -11715,6 +11715,14 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("`{}` is the Ruby-family runtime's; the {target} runtime ships none", method.as_str()),
             );
         }
+        if !matches!(target, "ruby" | "jruby" | "spinel" | "futamura") && crate::lower::bulk_import::is_import(expr) {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                crate::lower::bulk_import::GEM,
+                format!("activerecord-import's bulk insert is the Ruby-family runtime's; the {target} runtime ships none"),
+            );
+        }
         // `translate_site` / `translate_runtime` are reported with their call (`report_i18n_table_sites`).
         if let crate::expr::ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node
             && matches!(&*recv.node, crate::expr::ExprNode::Const { path } if path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).eq(["I18n"]))
@@ -13457,6 +13465,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_spinel_sql_functions(&mut files, app)?;
     apply_pagination_demand(&mut files)?;
     apply_pagy_demand(&mut files, app)?;
+    apply_import_demand(&mut files, app)?;
     apply_pay_demand(&mut files, app)?;
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
@@ -13619,6 +13628,26 @@ fn apply_pagy_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(),
             src.push_str(&format!("\nPagy.default_limit = {limit}\n"));
         }
     }
+    Ok(())
+}
+
+/// activerecord-import's `import` (runtime/ruby/active_record/import.rb) rides the tree only for an app that calls it.
+fn apply_import_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    if crate::lower::bulk_import::called(app) {
+        return Ok(());
+    }
+    const REQUIRE: &str = "require_relative \"active_record/import\"\n";
+    let ar = files
+        .iter_mut()
+        .find(|(p, _)| p == "runtime/active_record.rb")
+        .ok_or("spinel tree has no runtime/active_record.rb")?;
+    if !ar.1.contains(REQUIRE) {
+        return Err("runtime/active_record.rb: the import require moved".into());
+    }
+    ar.1 = ar.1.replacen(REQUIRE, "", 1);
+    files.retain(|(p, _)| {
+        !matches!(p.as_str(), "runtime/active_record/import.rb" | "runtime/active_record/import.rbs" | "sig/runtime/active_record/import.rbs")
+    });
     Ok(())
 }
 

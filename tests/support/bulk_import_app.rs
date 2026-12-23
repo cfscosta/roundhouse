@@ -1,0 +1,178 @@
+//! The app and scripts `emit_and_run::bulk_import` and its Spinel lane share. Every expected answer is
+//! activerecord-import 2.3.0's own, from the same questions put to it over Active Record 8.1 on SQLite.
+
+use super::emit_and_run;
+
+const LOCK: &str = "GEM\n  remote: https://rubygems.org/\n  specs:\n    activerecord-import (2.3.0)\n      activerecord (>= 4.2)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  activerecord-import\n";
+
+pub(crate) fn app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write("Gemfile.lock", LOCK)
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
+        .write(
+            "db/schema.rb",
+            r#"ActiveRecord::Schema.define do
+  create_table "teams", force: :cascade do |t|
+    t.string "name"
+  end
+  create_table "tags", force: :cascade do |t|
+    t.integer "team_id"
+    t.string "name"
+    t.integer "n", default: 7
+    t.integer "kind", default: 0
+    t.string "mood", default: "ok"
+    t.json "meta"
+    t.boolean "on", default: false
+    t.date "day"
+    t.integer "lock_version", default: 0
+    t.datetime "created_at"
+    t.datetime "updated_at"
+    t.index ["team_id", "name"], unique: true
+  end
+  create_table "pets", force: :cascade do |t|
+    t.string "type"
+    t.string "name"
+  end
+  create_table "cats", force: :cascade do |t|
+    t.string "name"
+    t.string "state"
+  end
+end
+"#,
+        )
+        .write("app/models/team.rb", "class Team < ApplicationRecord\n  has_many :tags\nend\n")
+        .write("app/models/pet.rb", "class Pet < ApplicationRecord\nend\n")
+        .write("app/models/dog.rb", "class Dog < Pet\nend\n")
+        .write("app/models/cat.rb", "class Cat < ApplicationRecord\n  default_scope { where(state: \"live\") }\nend\n")
+        .write("app/models/loader.rb", "class Loader\n  def self.pets\n    Dog.import([{ name: \"h\" }], { validate: false })\n    Dog.import([:name], [[\"r\"]])\n    Pet.import([Dog.new(name: \"q\")])\n    Pet.import([:name], [Dog.new(name: \"pl\")])\n    Cat.import([{ name: \"c\" }])\n    Cat.import([{ name: \"cs\", state: \"dead\" }])\n  end\nend\n")
+        .write(
+            "app/models/tag.rb",
+            r#"class Tag < ApplicationRecord
+  belongs_to :team
+  enum :kind, { a: 0, b: 1 }
+  enum :mood, { fine: "ok", bad: "ng" }
+  validates :name, presence: true
+  validates :name, uniqueness: true
+  before_validation { throw :abort if name == "halt" }
+  before_save { raise "a save callback ran" if name.to_s.start_with?("import") }
+
+  def self.load_all(rows)
+    import(rows, validate: false)
+  end
+end
+"#,
+        )
+}
+
+pub(crate) const RECORDS: &str = r##"def check(what, got, want)
+  raise "#{what}: #{got.inspect}, want #{want.inspect}" unless got == want
+end
+team = Team.create!(name: "t")
+
+good = Tag.new(team: team, name: "import1", kind: :b, mood: :bad, meta: { "a" => [1] }, on: true, day: Date.new(2026, 1, 2))
+bad = Tag.new(team: team)
+result = Tag.import([good, bad])
+check "inserts", result.num_inserts, 1
+check "ids", result.ids, []
+check "failed", result.failed_instances.length, 1
+check "messages", bad.errors.first, "Name can't be blank"
+check "still new", good.new_record?, true
+row = Tag.find_by(name: "import1")
+check "enum", [row.kind, row.mood], ["b", "bad"]
+check "json", row.meta, { "a" => [1] }
+check "bool and default", [row.on, row.n], [true, 7]
+check "date", row.day.to_s, "2026-01-02"
+check "stamped", row.created_at.nil?, false
+
+check "uniqueness is skipped", Tag.import([Tag.new(team: Team.create!(name: "u"), name: "import1")]).num_inserts, 1
+check "the key alone decides", Tag.import([Tag.new(team_id: 999, name: "import2")]).failed_instances.length, 0
+unsaved = Tag.new(team: Team.new(name: "new"), name: "import3")
+Tag.import([unsaved])
+check "an unsaved parent", unsaved.errors.first, "Team must exist"
+Tag.import([Tag.new(team: team, name: "halt")])
+check "an aborted before_validation", Tag.where(name: "halt").count, 1
+
+before = Tag.count
+raised = begin
+  Tag.import!([Tag.new(team: team, name: "import4"), Tag.new(team: team)], validate: false)
+  "nothing"
+rescue ActiveRecord::RecordInvalid => e
+  e.message
+end
+check "import!", raised, "Validation failed: Name can't be blank"
+check "import! writes none", Tag.count, before
+check "all_or_none", Tag.import([Tag.new(team: team, name: "import5"), Tag.new(team: team)], all_or_none: true).num_inserts, 0
+check "empty", Tag.import([]).num_inserts, 0
+check "a model's own call", Tag.load_all([Tag.new(team: team, name: nil)]).num_inserts, 1
+check "batches", Tag.import((1..5).map { |i| Tag.new(team: team, name: "importb#{i}") }, batch_size: 2).num_inserts, 3
+"##;
+
+pub(crate) const CONFLICTS: &str = r##"def check(what, got, want)
+  raise "#{what}: #{got.inspect}, want #{want.inspect}" unless got == want
+end
+team = Team.create!(name: "t")
+Tag.create!(team: team, name: "k", n: 1)
+fresh = -> { Tag.new(team: team, name: "k", n: 9, kind: :b) }
+read = -> { row = Tag.find_by(name: "k"); [row.n, row.kind, row.lock_version] }
+
+Tag.import([fresh.call], validate: false, on_duplicate_key_update: { conflict_target: [:team_id, :name], columns: [:n] })
+check "an array", read.call, [9, "a", 1]
+Tag.import([fresh.call], validate: false, on_duplicate_key_update: { conflict_target: [:team_id, :name], columns: { n: :kind } })
+check "a hash", read.call, [1, "a", 2]
+Tag.import([fresh.call], validate: false, on_duplicate_key_update: { conflict_target: [:team_id, :name], columns: :all })
+check "all", read.call, [9, "b", 3]
+Tag.import([fresh.call], validate: false, on_duplicate_key_update: { conflict_target: [:team_id, :name], columns: "n = tags.n + excluded.n" })
+check "sql", read.call, [18, "b", 3]
+Tag.import([fresh.call], validate: false, on_duplicate_key_update: { conflict_target: [:team_id, :name], columns: [:n], condition: "tags.n > 100" })
+check "a condition", read.call, [18, "b", 3]
+Tag.import([fresh.call], validate: false, on_duplicate_key_update: { conflict_target: [:team_id, :name] })
+check "no columns: updated_at alone", read.call, [18, "b", 4]
+Tag.import([fresh.call], validate: false, on_duplicate_key_ignore: true)
+check "ignored", read.call, [18, "b", 4]
+
+row = Tag.find_by(name: "k")
+row.n = 33
+Tag.import([row], on_duplicate_key_update: [:n])
+check "a loaded record, by its key", read.call, [33, "b", 5]
+taken = begin
+  Tag.import([fresh.call], validate: false)
+  "nothing"
+rescue ActiveRecord::RecordNotUnique
+  "not unique"
+end
+check "a conflict nothing handles", taken, "not unique"
+"##;
+
+pub(crate) const ROWS: &str = r##"def check(what, got, want)
+  raise "#{what}: #{got.inspect}, want #{want.inspect}" unless got == want
+end
+team = Team.create!(name: "t")
+Tag.import([{ team_id: team.id, name: "h1", kind: "b", day: "2026-01-03" }, { team_id: team.id, name: nil, kind: "a", day: nil }])
+row = Tag.find_by(name: "h1")
+check "a hash is cast", [row.kind, row.day.to_s, row.n], ["b", "2026-01-03", 7]
+check "an invalid hash is left out", Tag.count, 1
+Tag.import([:team_id, :name], [[team.id, "c1"], [team.id, "c2"]])
+check "rows", Tag.where(name: ["c1", "c2"]).count, 2
+Tag.import([:team_id, :name], [Tag.new(team: team, name: "c3", n: 55)])
+check "only the named columns", Tag.find_by(name: "c3").n, 7
+Tag.import([Tag.new(team: team, name: "c4")], timestamps: false)
+check "timestamps: false", Tag.find_by(name: "c4").created_at, nil
+extra = begin
+  Tag.import([{ name: "a" }, { name: "b", n: 1 }])
+  "nothing"
+rescue ArgumentError => e
+  e.message.lines.first.strip
+end
+check "keys differ", extra, "Hash key mismatch."
+column = begin
+  Tag.import([:team_id, :zip], [[1, "x"]], validate: false)
+  "nothing"
+rescue ActiveRecord::Import::MissingColumnError => e
+  e.message
+end
+check "no such column", column, "Missing column for value <zip> at index 1"
+
+Loader.pets
+check "a subclass's type", Pet.order(:id).map { |pet| [pet.name, pet[:type]] }, [["h", "Dog"], ["r", "Dog"], ["q", "Dog"], ["pl", nil]]
+check "a default scope's columns", Cat.unscoped.order(:id).map { |cat| [cat.name, cat.state] }, [["c", "live"], ["cs", "dead"]]
+"##;

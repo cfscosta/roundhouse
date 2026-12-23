@@ -332,6 +332,7 @@ impl Analyzer {
         // runtime's generator: a call it leaves as written must not type.
         let token_generators = crate::lower::secure_token::rails_generator_classes(app);
 
+        let bulk_import = if crate::lower::bulk_import::locked(app) { registry::ar::bulk_import_methods() } else { Vec::new() };
         for model in &app.models {
             let self_ty = Ty::Class { id: model.name.clone(), args: vec![].into() };
             let array_of_self =
@@ -440,6 +441,9 @@ impl Analyzer {
             // Inherited from Base in a routed app (below); a view's call on the connection class resolves here.
             for (method, ty) in ROUTED_SCOPE_METHODS.iter().filter(|_| app.database_routes.is_some()) {
                 cls.class_methods.insert(Symbol::from(*method), ty.clone());
+            }
+            for (method, ty) in &bulk_import {
+                cls.class_methods.insert(method.clone(), ty.clone());
             }
             cls.class_methods.insert(Symbol::from("current_transaction"), registry::ar::transaction_ty());
             cls.class_methods.insert(Symbol::from("connection"), registry::ar::connection_ty());
@@ -1232,6 +1236,9 @@ impl Analyzer {
         }
         registry::ar::register_action_text(&mut classes);
         registry::ar::register_action_cable(&mut classes);
+        if crate::lower::bulk_import::locked(app) {
+            registry::ar::register_bulk_import(&mut classes);
+        }
         if app.gem_lock.as_ref().is_some_and(|lock| lock.has("sentry-ruby")) {
             registry::ar::register_sentry(&mut classes);
         }

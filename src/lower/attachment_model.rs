@@ -135,6 +135,7 @@ pub fn synthesize_attachment_model(app: &mut App) {
         class_attr_defaults: indexmap::IndexMap::new(),
         lexical_shadows: Vec::new(),
         shares_attributes_with_clones: false,
+        bulk_imported: false,
         commit_callbacks_reversed,
         singleton_coders: Vec::new(),
     });

@@ -21,6 +21,8 @@ require_relative "active_record/signed_id"
 require_relative "active_record/token_for"
 # friendly_id's finder rule (Relation#friendly_find).
 require_relative "active_record/friendly_id"
+# activerecord-import; dropped for an app that never calls it (`project::apply_import_demand`).
+require_relative "active_record/import"
 require_relative "active_record/arel"
 require_relative "active_record/relation"
 require_relative "active_record/preloading"

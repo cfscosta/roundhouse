@@ -37,6 +37,7 @@ pub(super) fn push_validate_method(
     // added beside `validate`, which calls them.
     let mut probes: Vec<MethodDef> = Vec::new();
     let mut uniqueness_cond_idx: usize = 0;
+    let imported = model.bulk_imported && runtime_relation == super::RuntimeRelation::Present;
     let store_attrs: crate::det::HashSet<Symbol> = crate::lower::typed_store::typed_store_decls(&model.body)
         .into_iter()
         .flat_map(|(_, attrs)| attrs.into_iter().map(|a| a.name))
@@ -127,10 +128,22 @@ pub(super) fn push_validate_method(
                                 parenthesized: false,
                             },
                         );
-                        vec![if_with_nil_else(
+                        let check = if_with_nil_else(
                             send(reader, "nil?", vec![]),
                             errors_push(v.attribute.as_str(), msgs.error(v.attribute.as_str(), "blank", &Default::default())),
-                        )]
+                        );
+                        let key = model.associations().find_map(|a| match a {
+                            Association::BelongsTo { name, foreign_key, .. } if name == &v.attribute => Some(foreign_key),
+                            _ => None,
+                        });
+                        vec![match key.filter(|_| imported) {
+                            Some(key) => while_importing(
+                                "_bulk_importing?",
+                                if_with_nil_else(unset_key(key, None), errors_push(key.as_str(), msgs.error(key.as_str(), "blank", &Default::default()))),
+                                check,
+                            ),
+                            None => check,
+                        }]
                     } else if is_collection && matches!(rule, ValidationRule::Presence) {
                         let reader = Expr::new(
                             Span::synthetic(),
@@ -173,9 +186,10 @@ pub(super) fn push_validate_method(
                                 if conditions.is_some() {
                                     uniqueness_cond_idx += 1;
                                 }
-                                vec![inline_uniqueness_check(
+                                let check = inline_uniqueness_check(
                                     msgs, model, primary_key, &v.attribute, scope, *case_sensitive, *allow_nil, *allow_blank, conditions.as_ref(), uniqueness_cond_idx,
-                                )]
+                                );
+                                vec![if imported { while_importing("_import_skips_uniqueness?", nil(), check) } else { check }]
                             }
                             super::RuntimeRelation::Absent => {
                                 match if conditions.is_some() {
@@ -299,6 +313,11 @@ pub(super) fn push_validate_method(
                     };
                     let mut check =
                         inline_belongs_to_check(model_msgs, name, foreign_key, held.as_ref(), source);
+                    let by_key = imported.then(|| {
+                        let mut message = model_msgs.error(foreign_key.as_str(), "required", &Default::default());
+                        message.kind = "blank".to_string();
+                        if_with_nil_else(unset_key(foreign_key, held.as_ref()), errors_push(foreign_key.as_str(), message))
+                    });
                     // `accepts_nested_attributes_for` (`ingest::nested_attributes`)
                     // builds the record before the save, which writes its id:
                     // Rails checks the object it built, so a pending one passes,
@@ -309,6 +328,9 @@ pub(super) fn push_validate_method(
                         && super::model_defines_instance_method(model, &marked)
                     {
                         check = fail_when_marked(check, marked);
+                    }
+                    if let Some(by_key) = by_key {
+                        check = while_importing("_bulk_importing?", by_key, check);
                     }
                     check.inherit_span(span);
                     stmts.push(check);
@@ -1717,6 +1739,28 @@ fn rewrite_uniqueness_conditions(
     let mut out = body.clone();
     walk(&mut out, renames, Some(rel_var));
     out
+}
+
+/// `check`, or `importing` while activerecord-import validates the record (`runtime/ruby/active_record/import.rb`): the
+/// gem swaps an association's presence for its key's, and drops uniqueness.
+fn while_importing(asks: &str, importing: Expr, check: Expr) -> Expr {
+    let cond = crate::lower::typing::with_ty(self_call(Symbol::from(asks)), Ty::Bool);
+    Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch: importing, else_branch: check })
+}
+
+fn nil() -> Expr {
+    Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
+}
+
+/// The key slot holds none: nil, or the 0 a non-nullable one starts from.
+fn unset_key(key: &Symbol, held: Option<&Symbol>) -> Expr {
+    match held {
+        Some(storage) => send(ivar(storage), "nil?", vec![]),
+        None => {
+            let zero = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 0 } });
+            bool_op(BoolOpKind::Or, send(ivar(key), "nil?", vec![]), send(ivar(key), "==", vec![zero]))
+        }
+    }
 }
 
 /// What a required `belongs_to`'s presence check can read.

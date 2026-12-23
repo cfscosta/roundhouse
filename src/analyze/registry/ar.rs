@@ -124,6 +124,28 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
 }
 
+/// activerecord-import's class methods, which every model answers in an app that locks the gem.
+pub(in crate::analyze) fn bulk_import_methods() -> Vec<(Symbol, Ty)> {
+    let result = Ty::Class { id: ClassId(Symbol::from(crate::lower::bulk_import::RESULT)), args: vec![].into() };
+    crate::lower::bulk_import::METHODS.iter().map(|m| (Symbol::from(*m), result.clone())).collect()
+}
+
+/// The same on `ActiveRecord::Base` itself, and the Result's readers.
+pub(in crate::analyze) fn register_bulk_import(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("../../../runtime/ruby/active_record/import.rbs");
+    let base = classes.entry(ClassId(Symbol::from("ActiveRecord::Base"))).or_default();
+    for (method, ty) in bulk_import_methods() {
+        base.class_methods.entry(method).or_insert(ty);
+    }
+    let result = ClassId(Symbol::from(crate::lower::bulk_import::RESULT));
+    let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    let Some(methods) = parsed.get(&result) else { return };
+    let cls = classes.entry(result).or_default();
+    for (m, ty) in methods {
+        cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+    }
+}
+
 pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_connection_surface(classes);
     register_record_key_surface(classes);
