@@ -964,11 +964,13 @@ pub(super) fn ingest_model_body_items(
             span,
         }]);
     }
-    // `serialize`, `scope`, and association macros (`belongs_to`, `has_one`, `has_many`) beside or instead of `define_method`s.
+    // `serialize`, `scope`, association macros (`belongs_to`, `has_one`, `has_many`),
+    // and `validates` beside or instead of `define_method`s.
     enum Unrolled {
         Serialize(Expr),
         Scope(crate::dialect::Scope),
         Association(crate::dialect::Association, Span),
+        Validations(Vec<crate::dialect::Validation>, Span),
     }
     let mut macros = Vec::new();
     if let Some(methods) = super::define_method_loop::unroll_with_macros(stmt, owner, file, &mut macros)
@@ -982,6 +984,9 @@ pub(super) fn ingest_model_body_items(
                 {
                     unrolled_association(&expr, owner).map(|assoc| Unrolled::Association(assoc, expr.span))
                 }
+                ExprNode::Send { recv: None, method, .. } if method.as_str() == "validates" => {
+                    unrolled_validations(&expr).map(|vs| Unrolled::Validations(vs, expr.span))
+                }
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
@@ -990,13 +995,20 @@ pub(super) fn ingest_model_body_items(
         let mut items: Vec<ModelBodyItem> = Vec::new();
         for item in unrolled {
             let leading_comments = leading.take().unwrap_or_default();
-            items.push(match item {
-                Unrolled::Serialize(expr) => ModelBodyItem::Unknown { expr, leading_comments, leading_blank_line: false },
-                Unrolled::Scope(scope) => ModelBodyItem::Scope { scope, leading_comments, leading_blank_line: false },
-                Unrolled::Association(assoc, assoc_span) => {
-                    ModelBodyItem::Association { assoc, leading_comments, leading_blank_line: false, span: assoc_span }
+            match item {
+                Unrolled::Serialize(expr) => {
+                    items.push(ModelBodyItem::Unknown { expr, leading_comments, leading_blank_line: false });
                 }
-            });
+                Unrolled::Scope(scope) => {
+                    items.push(ModelBodyItem::Scope { scope, leading_comments, leading_blank_line: false });
+                }
+                Unrolled::Association(assoc, assoc_span) => {
+                    items.push(ModelBodyItem::Association { assoc, leading_comments, leading_blank_line: false, span: assoc_span });
+                }
+                Unrolled::Validations(vs, val_span) => {
+                    items.extend(validation_items(vs, leading_comments, val_span));
+                }
+            }
         }
         for method in methods {
             items.push(ModelBodyItem::Method { method, leading_comments: leading.take().unwrap_or_default(), leading_blank_line: false });
@@ -3354,6 +3366,11 @@ pub(super) struct ClassConsts {
     /// alias of another folded list: the literals with their kind kept
     /// (a Symbol is not a String), for `inclusion: { in: NAME }`.
     pub(super) lists: crate::det::HashMap<String, Vec<Literal>>,
+    /// Subset of `lists` whose array object is proven frozen (written with
+    /// `.freeze` or aliased from another frozen list constant).
+    pub(super) frozen_lists: crate::det::HashSet<String>,
+    /// Subset of `hash_keys` whose hash object is proven frozen.
+    pub(super) frozen_hash_keys: crate::det::HashSet<String>,
     /// `NAME = 0..100` / `(1...5)`: folded integer ranges for
     /// `numericality: { in: NAME }`, `length: { in: NAME }`, and `inclusion: { in: NAME }`.
     pub(super) ranges: crate::det::HashMap<String, crate::dialect::InclusionRange>,
@@ -3543,6 +3560,9 @@ impl ClassConsts {
             self.regexes.insert(name.clone(), re);
         }
         if let Some(list) = list {
+            if self.is_frozen_list(&value) {
+                self.frozen_lists.insert(name.clone());
+            }
             self.lists.insert(name.clone(), list);
         } else if Self::is_array_literal_node(&value) {
             self.runtime_array_names.insert(name.clone());
@@ -3551,6 +3571,9 @@ impl ClassConsts {
             self.ranges.insert(name.clone(), range);
         }
         if let Some(keys) = keys {
+            if self.is_frozen_hash(&value) {
+                self.frozen_hash_keys.insert(name.clone());
+            }
             self.hash_keys.insert(name.clone(), keys);
         }
         if let Some(atom) = atom {
@@ -3631,6 +3654,34 @@ impl ClassConsts {
         })
     }
 
+    /// Whether `node` evaluates to an explicitly frozen array: a `.freeze`
+    /// call (no arguments/block) on a foldable list, or an alias to another
+    /// list constant already proven frozen (through parentheses).
+    fn is_frozen_list(&self, node: &Node<'_>) -> bool {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.is_frozen_list(&inner);
+        }
+        if let Some(call) = node.as_call_node() {
+            return constant_id_str(&call.name()) == "freeze"
+                && call.arguments().is_none()
+                && call.block().is_none()
+                && call.receiver().is_some_and(|r| self.list(&r).is_some());
+        }
+        const_key(node).is_some_and(|key| self.frozen_lists.contains(&key))
+    }
+
+    fn is_frozen_hash(&self, node: &Node<'_>) -> bool {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.is_frozen_hash(&inner);
+        }
+        if let Some(call) = node.as_call_node() {
+            return constant_id_str(&call.name()) == "freeze"
+                && call.arguments().is_none()
+                && call.block().is_none()
+                && call.receiver().is_some_and(|r| self.hash_keys_of(&r).is_some());
+        }
+        const_key(node).is_some_and(|key| self.frozen_hash_keys.contains(&key))
+    }
     /// A list of literals the class body can fold: an array literal
     /// (`%w[…]`, `%i[…]`, `[…]`) whose every element is a literal, folded atom
     /// constant, Duration literal, or `*LIST` splat of a folded list; list
@@ -3652,12 +3703,16 @@ impl ClassConsts {
             if method == "keys" && call.arguments().is_none() && call.block().is_none() {
                 return self.hash_keys_of(&call.receiver()?);
             }
-            // `LIST_A + LIST_B` array concatenation.
-            if method == "+" && call.block().is_none() {
+            // `LIST_A + LIST_B` and `LIST_A.concat(LIST_B)` array concatenation.
+            if matches!(method.as_ref(), "+" | "concat") && call.block().is_none() {
                 let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
-                let [rhs] = args.as_slice() else { return None };
+                if args.is_empty() {
+                    return None;
+                }
                 let mut left = self.list(&call.receiver()?)?;
-                left.extend(self.list(rhs)?);
+                for rhs in &args {
+                    left.extend(self.list(rhs)?);
+                }
                 return Some(left);
             }
             return None;
@@ -3845,6 +3900,8 @@ impl ClassConsts {
         self.labels.extend(other.labels);
         self.regexes.extend(other.regexes);
         self.lists.extend(other.lists);
+        self.frozen_lists.extend(other.frozen_lists);
+        self.frozen_hash_keys.extend(other.frozen_hash_keys);
         self.ranges.extend(other.ranges);
         self.hash_keys.extend(other.hash_keys);
         self.element_hash_keys.extend(other.element_hash_keys);
@@ -3976,6 +4033,36 @@ impl ClassConsts {
                     && !(self.regexp_shadowed && table.from_union.contains(&member))
                 {
                     self.regexes.insert(key.clone(), value.clone());
+                }
+                if let Some((owner, member, table)) = constants.owner_immutable_constant(&key, owners)
+                    && Some(owner.as_str()) != own
+                {
+                    if let Some(value) = table.integers.get(&member) {
+                        self.integers.insert(key.clone(), *value);
+                    }
+                    if let Some(value) = table.scalars.get(&member)
+                        && matches!(
+                            value,
+                            Literal::Int { .. } | Literal::Float { .. } | Literal::Bool { .. } | Literal::Sym { .. }
+                        )
+                    {
+                        self.scalars.insert(key.clone(), value.clone());
+                    }
+                    if table.frozen_lists.contains(&member)
+                        && let Some(value) = table.lists.get(&member)
+                    {
+                        self.lists.insert(key.clone(), value.clone());
+                        self.frozen_lists.insert(key.clone());
+                    }
+                    if table.frozen_hash_keys.contains(&member)
+                        && let Some(value) = table.hash_keys.get(&member)
+                    {
+                        self.hash_keys.insert(key.clone(), value.clone());
+                        self.frozen_hash_keys.insert(key.clone());
+                    }
+                    if let Some(value) = table.ranges.get(&member) {
+                        self.ranges.insert(key.clone(), value.clone());
+                    }
                 }
             }
         }
@@ -5454,6 +5541,110 @@ fn unrolled_scope(expr: &Expr) -> Option<crate::dialect::Scope> {
     }
     let params = params.iter().map(|p| crate::dialect::Param::positional(p.clone())).collect();
     Some(crate::dialect::Scope { name, params, body: body.clone() })
+}
+
+fn unrolled_validations(expr: &Expr) -> Option<Vec<crate::dialect::Validation>> {
+    use crate::dialect::{Validation, ValidationRule};
+    let ExprNode::Send { args, block: None, .. } = &*expr.node else { return None };
+    let (opts, attr_args) = args.split_last()?;
+    let ExprNode::Hash { entries, .. } = &*opts.node else { return None };
+    if attr_args.is_empty() {
+        return None;
+    }
+    let mut attrs = Vec::with_capacity(attr_args.len());
+    for arg in attr_args {
+        let attr = match &*arg.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => value.clone(),
+            ExprNode::Lit { value: Literal::Str { value } } => Symbol::from(value.as_str()),
+            _ => return None,
+        };
+        attrs.push(attr);
+    }
+    let lit_str_or_sym = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        _ => None,
+    };
+    let lit_bool = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Bool { value } } => Some(*value),
+        _ => None,
+    };
+    let cond_expr = |e: &Expr| -> Option<Expr> {
+        match &*e.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(Expr::new(
+                e.span,
+                ExprNode::Send {
+                    recv: None,
+                    method: value.clone(),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                },
+            )),
+            ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. }
+                if params.is_empty() && extra_params.is_empty() =>
+            {
+                Some(body.clone())
+            }
+            _ => None,
+        }
+    };
+    let mut rules: Vec<ValidationRule> = Vec::new();
+    let mut if_cond: Option<Expr> = None;
+    let mut unless_cond: Option<Expr> = None;
+    let mut message: Option<String> = None;
+    for (k, v) in entries {
+        let key = lit_str_or_sym(k)?;
+        match key.as_str() {
+            "presence" => {
+                if lit_bool(v) == Some(true) {
+                    rules.push(ValidationRule::Presence);
+                } else if lit_bool(v) == Some(false) {
+                    // no-op
+                } else {
+                    return None;
+                }
+            }
+            "absence" => {
+                if lit_bool(v) == Some(true) {
+                    rules.push(ValidationRule::Absence);
+                } else if lit_bool(v) == Some(false) {
+                    // no-op
+                } else {
+                    return None;
+                }
+            }
+            "if" => {
+                let c = cond_expr(v)?;
+                if_cond = and_guard(if_cond, Some(c));
+            }
+            "unless" => {
+                let c = cond_expr(v)?;
+                unless_cond = and_guard(unless_cond, Some(c));
+            }
+            "message" => {
+                let ExprNode::Lit { value: Literal::Str { value } } = &*v.node else { return None };
+                message = Some(value.clone());
+            }
+            _ => return None,
+        }
+    }
+    if rules.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        attrs
+            .into_iter()
+            .map(|attribute| Validation {
+                prepend: false,
+                attribute,
+                rules: rules.clone(),
+                if_cond: if_cond.clone(),
+                unless_cond: unless_cond.clone(),
+                message: message.clone(),
+            })
+            .collect(),
+    )
 }
 
 fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::Association> {

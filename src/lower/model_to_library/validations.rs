@@ -511,6 +511,59 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
             names.push(name.clone());
         }
     }
+    // Track effective (final) visibility per `foo=` setter: a later public
+    // definition overrides an earlier private one, and vice versa.
+    let mut effective_vis: crate::det::HashMap<Symbol, crate::dialect::MethodVisibility> =
+        crate::det::HashMap::default();
+    for m in methods.iter() {
+        if m.receiver == MethodReceiver::Instance
+            && let Some(stem) = m.name.as_str().strip_suffix('=')
+        {
+            effective_vis.insert(Symbol::from(stem), m.visibility);
+        }
+    }
+    for item in &model.body {
+        if let crate::dialect::ModelBodyItem::Method { method, .. } = item
+            && method.receiver == MethodReceiver::Instance
+            && let Some(stem) = method.name.as_str().strip_suffix('=')
+        {
+            effective_vis.insert(Symbol::from(stem), method.visibility);
+        }
+    }
+    let is_public_writer = |sym: &Symbol| -> bool {
+        effective_vis
+            .get(sym)
+            .is_none_or(|vis| *vis == crate::dialect::MethodVisibility::Public)
+    };
+    // Custom public 1-arg `def foo=` setters on the model body must be invoked
+    // through `self.foo = ...` during `initialize` (matching `active_model_model`)
+    // rather than bypassing them with direct `@foo = ...` ivar assignment.
+    let mut custom_writers: Vec<Symbol> = Vec::new();
+    for item in &model.body {
+        let crate::dialect::ModelBodyItem::Method { method, .. } = item else { continue };
+        if method.receiver != MethodReceiver::Instance
+            || method.visibility != crate::dialect::MethodVisibility::Public
+            || method.params.len() != 1
+        {
+            continue;
+        }
+        let Some(stem) = method.name.as_str().strip_suffix('=') else { continue };
+        let mut chars = stem.chars();
+        if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let sym = Symbol::from(stem);
+        if is_public_writer(&sym) && !custom_writers.contains(&sym) {
+            custom_writers.push(sym);
+        }
+    }
+    for name in &custom_writers {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
     if !defines_initialize && !names.is_empty() {
         // ONE definition of what the module's constructor is — the
         // library-class twin (`lower::active_model_model`) covers the
@@ -519,11 +572,17 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
         // and the two must not drift into two constructors.
         let defaulted: Vec<Symbol> =
             super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
+        let mut through_writers = attribute_api.clone();
+        for name in &custom_writers {
+            if !through_writers.contains(name) {
+                through_writers.push(name.clone());
+            }
+        }
         methods.push(crate::lower::active_model_model::attributes_initialize(
             &model.name,
             model.span,
             &names,
-            &attribute_api,
+            &through_writers,
             &defaulted,
         ));
     }
@@ -532,30 +591,6 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
     // writers (`attr_accessor`, `attr_writer`, `attribute`, and public 1-arg
     // `def foo=`) — never `attr_reader`-only attributes or private setters.
     if !defines_assign_attributes {
-        // Track effective (final) visibility per `foo=` setter: a later public
-        // definition overrides an earlier private one, and vice versa.
-        let mut effective_vis: crate::det::HashMap<Symbol, crate::dialect::MethodVisibility> =
-            crate::det::HashMap::default();
-        for m in methods.iter() {
-            if m.receiver == MethodReceiver::Instance
-                && let Some(stem) = m.name.as_str().strip_suffix('=')
-            {
-                effective_vis.insert(Symbol::from(stem), m.visibility);
-            }
-        }
-        for item in &model.body {
-            if let crate::dialect::ModelBodyItem::Method { method, .. } = item
-                && method.receiver == MethodReceiver::Instance
-                && let Some(stem) = method.name.as_str().strip_suffix('=')
-            {
-                effective_vis.insert(Symbol::from(stem), method.visibility);
-            }
-        }
-        let is_public_writer = |sym: &Symbol| -> bool {
-            effective_vis
-                .get(sym)
-                .is_none_or(|vis| *vis == crate::dialect::MethodVisibility::Public)
-        };
         let mut assignable: Vec<Symbol> = Vec::new();
         for name in super::markers::attr_declared(model, false) {
             if is_public_writer(&name) && !assignable.contains(&name) {
@@ -567,24 +602,9 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
                 assignable.push(name.clone());
             }
         }
-        for item in &model.body {
-            let crate::dialect::ModelBodyItem::Method { method, .. } = item else { continue };
-            if method.receiver != MethodReceiver::Instance
-                || method.visibility != crate::dialect::MethodVisibility::Public
-                || method.params.len() != 1
-            {
-                continue;
-            }
-            let Some(stem) = method.name.as_str().strip_suffix('=') else { continue };
-            let mut chars = stem.chars();
-            if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                continue;
-            }
-            let sym = Symbol::from(stem);
-            if is_public_writer(&sym) && !assignable.contains(&sym) {
-                assignable.push(sym);
+        for name in &custom_writers {
+            if !assignable.contains(name) {
+                assignable.push(name.clone());
             }
         }
         if !assignable.is_empty() || model.parent.is_none() {
@@ -733,8 +753,6 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             block_param: None,
         });
     }
-    // Rails' `validate!`: `valid? || raise ActiveModel::ValidationError`, whose message joins the full messages.
-    // Not a `def self.validate!`: the instance method is what Rails defines, and the class-side one leaves it.
     let defines_instance = |name: &str| {
         model.body.iter().any(|item| matches!(
             item,
@@ -742,6 +760,45 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
                 if method.name.as_str() == name && method.receiver == MethodReceiver::Instance
         ))
     };
+    if !defines_instance("invalid?") {
+        let valid_call = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("valid?"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let body = Expr::new(
+            span,
+            ExprNode::If {
+                cond: valid_call,
+                then_branch: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }),
+                else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }),
+            },
+        );
+        methods.push(MethodDef {
+            visibility: crate::dialect::MethodVisibility::Public,
+            unsupported_formals: None,
+            has_anonymous_block: false,
+            name_span: crate::span::Span::synthetic(),
+            name: Symbol::from("invalid?"),
+            receiver: MethodReceiver::Instance,
+            params: Vec::new(),
+            body,
+            signature: Some(fn_sig(vec![], Ty::Bool)),
+            effects: EffectSet::default(),
+            enclosing_class: Some(model.name.0.clone()),
+            kind: AccessorKind::Method,
+            is_async: false,
+            mutates_self: true,
+            block_param: None,
+        });
+    }
+    // Rails' `validate!`: `valid? || raise ActiveModel::ValidationError`, whose message joins the full messages.
+    // Not a `def self.validate!`: the instance method is what Rails defines, and the class-side one leaves it.
     if !defines_instance("validate!") {
         let send = |recv: Option<Expr>, method: &str, args: Vec<Expr>| {
             Expr::new(span, ExprNode::Send { recv, method: Symbol::from(method), args, block: None, parenthesized: true })
@@ -1182,6 +1239,7 @@ fn inline_uniqueness_check(
         )
     };
     relation = send(relation, "not", vec![hash(primary_key.as_str(), ivar(primary_key))]);
+    let mut dirty_cols: Vec<Symbol> = vec![column.clone()];
     for name in scope {
         let columns: Vec<Symbol> = match model.associations().find(|a| {
             matches!(a, Association::BelongsTo { name: n, .. } if n == name)
@@ -1196,6 +1254,9 @@ fn inline_uniqueness_check(
             _ => vec![query_column(model, name.as_str())],
         };
         for column in columns {
+            if !dirty_cols.contains(&column) {
+                dirty_cols.push(column.clone());
+            }
             relation = send(relation, "where", vec![hash(column.as_str(), ivar(&column))]);
         }
     }
@@ -1266,10 +1327,25 @@ fn inline_uniqueness_check(
             None => check,
         };
     }
+    // Match Rails 8's `UniquenessValidator#validation_needed?`: on a persisted
+    // record without `conditions:`, skip the uniqueness query when neither the
+    // validated column nor any scope column changed since load/last save.
+    let dirty_guard = {
+        let mut g = send(super::self_ref(), "new_record?", vec![]);
+        for col in &dirty_cols {
+            let col_lit = Expr::new(
+                Span::synthetic(),
+                ExprNode::Lit { value: Literal::Str { value: col.as_str().to_string() } },
+            );
+            g = bool_op(BoolOpKind::Or, g, send(super::self_ref(), "attribute_changed?", vec![col_lit]));
+        }
+        g
+    };
     let mut taken = send(relation, "exists?", vec![]);
     if let Some(guard) = skip_guard {
         taken = bool_op(BoolOpKind::And, guard, taken);
     }
+    taken = bool_op(BoolOpKind::And, dirty_guard, taken);
     if_with_nil_else(taken, push_err)
 }
 

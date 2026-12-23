@@ -92,6 +92,9 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
         if !defines(lc, "valid?") {
             lc.methods.push(constant_predicate(&owner, "valid?", true));
         }
+        if !defines(lc, "invalid?") {
+            lc.methods.push(constant_predicate(&owner, "invalid?", false));
+        }
         if !defines(lc, "persisted?") {
             lc.methods.push(constant_predicate(&owner, "persisted?", false));
         }
