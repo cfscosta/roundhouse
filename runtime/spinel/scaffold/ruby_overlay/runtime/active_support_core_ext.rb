@@ -316,7 +316,26 @@ class SafeString < String
     SafeString.new(String.new(self) + ActionView::ViewHelpers.html_escape(other))
   end
 
+  # Rails' `SafeBuffer#%`: what a safe format is given is escaped, a Hash's values and an Array's elements.
+  def %(args)
+    return super unless html_safe?
+    escaped =
+      case args
+      when Hash then args.transform_values { |value| format_arg(value) }
+      else Array(args).map { |value| format_arg(value) }
+      end
+    SafeString.new(super(escaped))
+  end
+
+  # Rails' `SafeBuffer#*`.
+  def *(_)
+    html_safe? ? SafeString.new(super) : super
+  end
+
   private
+
+  # Not a number: `%d` and `%.2f` take one, and it holds nothing to escape.
+  def format_arg(value) = value.is_a?(Numeric) ? value : ActionView::ViewHelpers.html_escape(value)
 
   def set_block_back_references(block, match_data)
     block.binding.eval("proc { |m| $~ = m }").call(match_data)

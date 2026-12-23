@@ -3273,7 +3273,7 @@ impl<'a> BodyTyper<'a> {
                     return ty.clone();
                 }
                 if matches!(&crate::expr::ExprCold::diagnostic(&expr.cold), Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. })
-                    if matches!(construct.as_str(), "Module protocol" | "ActiveModel::Errors" | "ActiveModel::Error" | "Paperclip::Attachment" | "Rails" | "ActiveRecord::Base" | "String extension" | "Hash extension" | "not_nil!" | "Object extension" | "Module callback argument" | RUNTIME_MIXIN))
+                    if crate::gems::is_runtime_class(construct.as_str()) || matches!(construct.as_str(), "Module protocol" | "ActiveModel::Errors" | "ActiveModel::Error" | "Rails" | "ActiveRecord::Base" | "String extension" | "Hash extension" | "not_nil!" | "Object extension" | "Module callback argument" | RUNTIME_MIXIN))
                     || matches!(&crate::expr::ExprCold::diagnostic(&expr.cold), Some(crate::diagnostic::DiagnosticKind::SendDispatchFailed { .. }))
                 { crate::expr::ExprCold::set_diagnostic(&mut expr.cold, None); }
                 if self.inquirers.is_some()
@@ -4681,7 +4681,7 @@ impl<'a> BodyTyper<'a> {
                 if matches!(dispatched, Ty::Var { .. } | Ty::Untyped) && self.inquirers.is_some()
                     && !self.owns_operator(recv_ty.as_ref(), method, class_object_receiver) {
                     let gap = match super::singleton_of(recv_ty.as_ref()).or(recv_ty.as_ref()) {
-                        Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "ActiveModel::Errors" | "ActiveModel::Error" | "Paperclip::Attachment") => Some(id.0.as_str()),
+                        Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "ActiveModel::Errors" | "ActiveModel::Error") || crate::gems::is_runtime_class(id.0.as_str()) => Some(id.0.as_str()),
                         Some(Ty::Class { id, .. })
                             if matches!(id.0.as_str(), "Rails" | "ActiveRecord::Base")
                                 && !ctx.claimed_macro_template =>
@@ -5501,6 +5501,18 @@ impl<'a> BodyTyper<'a> {
                             } else {
                                 union_of((**elem).clone(), send::flatten_to(elem, depth.repeated()))
                             };
+                            bindings.insert(name, Ty::Array { elem: std::sync::Arc::new(new_elem) });
+                        }
+                    }
+                    for (is_ivar, name, mapped, certain) in collect_map_bangs(&exprs[i]) {
+                        let bindings = if is_ivar {
+                            &mut local_ctx.ivar_bindings
+                        } else {
+                            &mut local_ctx.local_bindings
+                        };
+                        if let Some(Ty::Array { elem }) = bindings.get(&name) {
+                            // Not replaced for a call in a branch, loop or block: it may never run.
+                            let new_elem = if certain { mapped } else { union_of((**elem).clone(), mapped) };
                             bindings.insert(name, Ty::Array { elem: std::sync::Arc::new(new_elem) });
                         }
                     }
@@ -6503,6 +6515,37 @@ fn collect_flatten_bangs(stmt: &Expr) -> Vec<(bool, Symbol, send::FlattenDepth, 
     stmt.node.for_each_child(&mut |child| nested(child, &mut out));
     if let Some((is_ivar, name, depth)) = flatten_bang(stmt) {
         out.push((is_ivar, name, depth, true));
+    }
+    out
+}
+
+/// Every `map!` / `collect!` in `stmt` on a plain local or ivar, as `(is_ivar, name, element_ty, certain)`.
+fn collect_map_bangs(stmt: &Expr) -> Vec<(bool, Symbol, Ty, bool)> {
+    fn map_bang(expr: &Expr) -> Option<(bool, Symbol, Ty)> {
+        let ExprNode::Send { recv: Some(recv), method, block: Some(_), .. } = &*expr.node else { return None };
+        if !matches!(method.as_str(), "map!" | "collect!") {
+            return None;
+        }
+        let Some(Ty::Array { elem }) = &expr.ty else { return None };
+        if elem.is_open() {
+            return None;
+        }
+        match &*recv.node {
+            ExprNode::Ivar { name } => Some((true, name.clone(), (**elem).clone())),
+            ExprNode::Var { name, .. } => Some((false, name.clone(), (**elem).clone())),
+            _ => None,
+        }
+    }
+    fn nested(expr: &Expr, out: &mut Vec<(bool, Symbol, Ty, bool)>) {
+        if let Some((is_ivar, name, elem)) = map_bang(expr) {
+            out.push((is_ivar, name, elem, false));
+        }
+        expr.node.for_each_child(&mut |child| nested(child, out));
+    }
+    let mut out = Vec::new();
+    stmt.node.for_each_child(&mut |child| nested(child, &mut out));
+    if let Some((is_ivar, name, elem)) = map_bang(stmt) {
+        out.push((is_ivar, name, elem, true));
     }
     out
 }

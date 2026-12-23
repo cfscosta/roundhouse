@@ -613,6 +613,8 @@ impl Analyzer {
                 } else {
                     ty.clone()
                 };
+                // What `super` in an overriding accessor calls (`column_accessors::rewrite_super`).
+                cls.instance_methods.entry(Symbol::from(format!("_read_{n}_raw"))).or_insert(reader_ty.clone());
                 cls.instance_methods.insert(name.clone(), reader_ty);
                 if model.enums.contains_key(name) {
                     // What was assigned, in any form the writer takes, or the stored value.
@@ -1249,6 +1251,9 @@ impl Analyzer {
         registry::ar::register_action_cable(&mut classes);
         if crate::ingest::paperclip::used(app) {
             registry::ar::register_paperclip(&mut classes, app.paperclip_stores);
+        }
+        if crate::lower::aws_s3::locked(app) {
+            registry::ar::register_aws_s3(&mut classes);
         }
         if crate::lower::activerecord_import::locked(app) {
             registry::ar::register_activerecord_import(&mut classes);
