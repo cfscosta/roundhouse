@@ -635,6 +635,12 @@ fn note_required_format(
 /// `defaults: { format: }` wins over it), `(.:format)` for the requirement
 /// (`lower::routes::with_format_requirement`).
 fn note_scope_format(value: &ruby_prism::Node<'_>, file: &str, defaults: &mut IndexMap<Symbol, (String, Span)>) -> bool {
+    if value.as_false_node().is_some() {
+        let span = super::util::node_span(value, file);
+        defaults.insert(Symbol::from(crate::lower::routes::SCOPE_FORMAT_KEY), (crate::dialect::FORMAT_NONE.to_string(), span));
+        defaults.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), (crate::dialect::FORMAT_NONE.to_string(), span));
+        return true;
+    }
     let Some(format) = string_value(value) else { return false };
     let Some(requirement) = plain_literal_source(&format) else { return false };
     let span = super::util::node_span(value, file);
@@ -1455,6 +1461,20 @@ fn ingest_route_stmts<'pr>(
             continue;
         }
 
+        // `{ "memory.git" => "", LegacyPaths::GIT_REPOSITORY => "legacy_" }.each do |repo, prefix| ... end`
+        // and `{ "" => %i[show page], "/search" => %i[search search_page] }.each do |suffix, (action, name)| ... end`:
+        // unroll literal Hash loops through the same `eval` frame as `literal_each_elements`.
+        if cx.hash_loops.get()
+            && let Some((key_param, val_binding, pairs)) = literal_hash_each_entries(&call)
+        {
+            match ingest_literal_hash_each(&call, &key_param, &val_binding, pairs, file, parent, cx) {
+                Ok(new_entries) => entries.extend(new_entries),
+                Err(err) if super::survey::is_active() => super::survey::record(&err),
+                Err(err) => return Err(err),
+            }
+            continue;
+        }
+
         if let Some(local) = call.receiver().and_then(|recv| recv.as_local_variable_read_node()) {
             // Not forgotten like a list: a forgotten String reads as an absent option (`controller: p` defaulted), and
             // `p.replace("new")` may change the one a later `path: p` reads, an alias of it too.
@@ -1698,7 +1718,9 @@ fn route_options_kept(call: &ruby_prism::CallNode<'_>, method: &str) -> bool {
             option.as_assoc_node().is_some_and(|pair| match symbol_value(&pair.key()) {
                 Some(key) if key == "format" => !std::mem::replace(&mut format_seen, true) && literal_format(pair.value())
                     && (http_method_from(method).is_some() || pair.value().as_true_node().is_some() || pair.value().as_regular_expression_node().is_some()
-                        || (matches!(method, "scope" | "namespace") && string_value(&pair.value()).is_some_and(|v| plain_literal_source(&v).is_some()))),
+                        || (matches!(method, "scope" | "namespace")
+                            && (pair.value().as_false_node().is_some()
+                                || string_value(&pair.value()).is_some_and(|v| plain_literal_source(&v).is_some())))),
                 Some(key) if key != "defaults" && (pair.value().as_regular_expression_node().is_some() || (method == "scope" && eval::regex(&pair.value()).is_some_and(|(rx, unsupported_modifiers)| !unsupported_modifiers && scope_constraint_supported(&rx)))) => true,
                 Some(key) if key == "defaults" => !std::mem::replace(&mut defaults_seen, true)
                     && pair.value().as_hash_node().is_some_and(|hash| hash.elements().iter().all(&default_kept)),
@@ -2088,6 +2110,12 @@ pub(super) fn with_route_constants<R>(consts: super::model::ClassConsts, f: impl
 /// a constant naming one, or `Regexp.union` of a String list constant.
 fn folded_regex(node: &Node<'_>) -> Option<(String, String)> {
     ROUTE_CONSTANTS.with(|cell| cell.borrow().as_ref().and_then(|consts| consts.regex(node)))
+}
+
+/// A constant path or name in a route file that folds to a scalar literal
+/// (`LegacyPaths::GIT_REPOSITORY`).
+fn folded_atom(node: &Node<'_>) -> Option<crate::expr::Literal> {
+    ROUTE_CONSTANTS.with(|cell| cell.borrow().as_ref().and_then(|consts| consts.atom(node)))
 }
 
 /// Param→regex-source map from a `constraints:` / `constraints(...)`
@@ -2501,6 +2529,176 @@ fn ingest_literal_each(
         }
         if let (Some(name), Some(outer)) = (&index, &shadowed_index) {
             eval::bind(name, outer.clone());
+        }
+        entries.extend(walked?);
+    }
+    Ok(entries)
+}
+
+enum HashValBinding {
+    Single(String),
+    Tuple(Vec<String>),
+}
+
+/// A literal Hash `.each do |k, v|` (or `.each do |k, (a, b)|`) loop whose
+/// keys and values evaluate through `eval::value` (including folded scalar
+/// constants and `%i[...]` / `%w[...]` list values).
+fn literal_hash_each_entries(
+    call: &ruby_prism::CallNode<'_>,
+) -> Option<(String, HashValBinding, Vec<(eval::HashKey, eval::RVal)>)> {
+    if constant_id_str(&call.name()) != "each" || call.arguments().is_some() {
+        return None;
+    }
+    let block = call.block()?.as_block_node()?;
+    let declared = block.parameters()?.as_block_parameters_node()?;
+    let params = declared.parameters()?;
+    if params.requireds().iter().count() != 2
+        || declared.locals().iter().next().is_some()
+        || params.optionals().iter().next().is_some()
+        || params.rest().is_some()
+        || params.posts().iter().next().is_some()
+        || params.keywords().iter().next().is_some()
+        || params.keyword_rest().is_some()
+        || params.block().is_some()
+    {
+        return None;
+    }
+    let reqs: Vec<Node<'_>> = params.requireds().iter().collect();
+    let key_param = constant_id_str(&reqs[0].as_required_parameter_node()?.name()).to_string();
+    let val_binding = if let Some(p) = reqs[1].as_required_parameter_node() {
+        let name = constant_id_str(&p.name()).to_string();
+        if name == key_param {
+            return None;
+        }
+        HashValBinding::Single(name)
+    } else if let Some(mt) = reqs[1].as_multi_target_node() {
+        if mt.rest().is_some() || mt.rights().iter().next().is_some() {
+            return None;
+        }
+        let mut names = Vec::new();
+        for slot in mt.lefts().iter() {
+            let name = constant_id_str(&slot.as_required_parameter_node()?.name()).to_string();
+            if name == key_param || names.contains(&name) {
+                return None;
+            }
+            names.push(name);
+        }
+        if names.is_empty() {
+            return None;
+        }
+        HashValBinding::Tuple(names)
+    } else {
+        return None;
+    };
+    // Require an inline literal Hash receiver so mutable local Hashes (`mappings.each { ... }`)
+    // are never iterated from a stale snapshot.
+    let recv = call.receiver()?;
+    if recv.as_hash_node().is_none() {
+        return None;
+    }
+    let eval::RVal::Hash(pairs) = eval::value(&recv)? else {
+        return None;
+    };
+    if pairs.is_empty() {
+        return None;
+    }
+    // Single-value loops whose body is a plain route call are handled (or explicitly kept as located gaps)
+    // by `literal_hash_each_calls`; this path handles tuple value destructuring (`|k, (a, b)|`) and
+    // scope/namespace or nested literal-Hash loop bodies.
+    if matches!(val_binding, HashValBinding::Single(_)) {
+        let body = block.body()?;
+        let stmts = flatten_statements(body);
+        if stmts.is_empty()
+            || !stmts.iter().all(|stmt| {
+                stmt.as_call_node().is_some_and(|inner| {
+                    (inner.receiver().is_none()
+                        && inner.block().is_some()
+                        && matches!(constant_id_str(&inner.name()), "scope" | "namespace"))
+                        || literal_hash_each_entries(&inner).is_some()
+                })
+            })
+        {
+            return None;
+        }
+    }
+    let mut seen_keys = Vec::with_capacity(pairs.len());
+    for (k, v) in &pairs {
+        if !matches!(k, eval::HashKey::Str(_) | eval::HashKey::Sym(_)) {
+            return None;
+        }
+        if seen_keys.contains(k) || matches!(v, eval::RVal::Unknown) {
+            return None;
+        }
+        match &val_binding {
+            HashValBinding::Single(_) => {
+                if !matches!(v, eval::RVal::Str(_) | eval::RVal::Sym(_)) {
+                    return None;
+                }
+            }
+            HashValBinding::Tuple(names) => match v {
+                eval::RVal::List(elems)
+                    if elems.len() == names.len()
+                        && elems.iter().all(|e| matches!(e, eval::RVal::Str(_) | eval::RVal::Sym(_))) => {}
+                _ => return None,
+            },
+        }
+        seen_keys.push(k.clone());
+    }
+    Some((key_param, val_binding, pairs))
+}
+
+fn hash_key_to_rval(key: eval::HashKey) -> eval::RVal {
+    match key {
+        eval::HashKey::Str(s) => eval::RVal::Str(s),
+        eval::HashKey::Sym(s) => eval::RVal::Sym(s),
+        eval::HashKey::Int(i) => eval::RVal::Int(i),
+        eval::HashKey::Bool(b) => eval::RVal::Bool(b),
+        eval::HashKey::Nil => eval::RVal::Nil,
+    }
+}
+
+fn ingest_literal_hash_each(
+    call: &ruby_prism::CallNode<'_>,
+    key_param: &str,
+    val_binding: &HashValBinding,
+    pairs: Vec<(eval::HashKey, eval::RVal)>,
+    file: &str,
+    parent: Option<&str>,
+    cx: &Ctx<'_>,
+) -> IngestResult<Vec<RouteSpec>> {
+    let Some(block) = call.block().and_then(|b| b.as_block_node()) else {
+        return Ok(Vec::new());
+    };
+    let mut bound_names = vec![key_param.to_string()];
+    match val_binding {
+        HashValBinding::Single(name) => bound_names.push(name.clone()),
+        HashValBinding::Tuple(names) => bound_names.extend(names.iter().cloned()),
+    }
+    let shadowed: Vec<(String, Option<eval::RVal>)> =
+        bound_names.iter().map(|n| (n.clone(), eval::get(n))).collect();
+    let mut entries = Vec::new();
+    for (k, v) in pairs {
+        let Some(body) = block.body() else { break };
+        eval::push_inherited_frame();
+        eval::bind(key_param, hash_key_to_rval(k));
+        match val_binding {
+            HashValBinding::Single(name) => eval::bind(name, v),
+            HashValBinding::Tuple(names) => {
+                if let eval::RVal::List(elems) = v {
+                    for (name, elem) in names.iter().zip(elems) {
+                        eval::bind(name, elem);
+                    }
+                }
+            }
+        }
+        let walked = cx.with_mount_scope(cx.mount_scope_depth.get() + 1, || {
+            ingest_route_body(body, file, parent, cx)
+        });
+        eval::pop_frame();
+        for (name, outer) in &shadowed {
+            if let Some(val) = outer {
+                eval::bind(name, val.clone());
+            }
         }
         entries.extend(walked?);
     }
@@ -3463,8 +3661,15 @@ fn ingest_scope_route(
     }
     // After every option, not where it is written: Rails' `constraints: { format: }` replaces the requirement a
     // `format: "json"` beside it forces, in either order, and leaves that default format in place.
+    // A scope's explicit `format: false` still disables the `(.:format)` suffix independently of `constraints: { format: }`.
     if let Some(src) = constrained_format {
-        defaults.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), (src.clone(), Span::synthetic()));
+        if defaults
+            .get(&Symbol::from(crate::dialect::FORMAT_REQUIREMENT))
+            .map(|(v, _)| v.as_str())
+            != Some(crate::dialect::FORMAT_NONE)
+        {
+            defaults.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), (src.clone(), Span::synthetic()));
+        }
         defaults.insert(Symbol::from(crate::lower::routes::SCOPE_FORMAT_CONSTRAINT_KEY), (src, Span::synthetic()));
     }
     let entries = cx.push_scope_constraints(false, (!mask_all).then_some(frame), || match controller {
@@ -4011,6 +4216,16 @@ mod eval {
         if let Some(read) = node.as_local_variable_read_node() {
             return lookup(constant_id_str(&read.name()));
         }
+        if node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() {
+            return super::folded_atom(node).and_then(|lit| match lit {
+                crate::expr::Literal::Str { value } => Some(RVal::Str(value)),
+                crate::expr::Literal::Sym { value } => Some(RVal::Sym(value.as_str().to_string())),
+                crate::expr::Literal::Int { value } => Some(RVal::Int(value)),
+                crate::expr::Literal::Bool { value } => Some(RVal::Bool(value)),
+                crate::expr::Literal::Nil => Some(RVal::Nil),
+                _ => None,
+            });
+        }
         if let Some(interp) = node.as_interpolated_string_node() {
             return interpolate(interp.parts().iter()).map(RVal::Str);
         }
@@ -4432,19 +4647,13 @@ fn ingest_explicit_route(
                 file: file.into(),
                 message: format!("{} route path is not a literal string", format!("{method:?}").to_lowercase()),
             });
-        } else if arg.as_symbol_node().is_some() && path.is_none() && to.is_none() {
-            // Positional SYMBOL arg — the same shortcut in the other
-            // spelling: `member do get :doff end` is identical to
-            // `get "doff"` in Rails, and lobsters' hats routes use it
-            // exclusively (`get :doff`, `post :doff_by_user`,
-            // `post :update_in_place`, `post :update_by_recreating`).
-            // Accepting only the String form silently dropped those four
-            // routes and their helpers. Guarded on `to.is_none()` so a
-            // symbol appearing after a target can't be mistaken for one.
-            if let Some(s) = symbol_value(&arg) {
-                path = Some(s);
-                action_symbol = true;
-            }
+        } else if let Some(s) = rsymbol(&arg).filter(|_| path.is_none() && to.is_none()) {
+            // Positional SYMBOL arg (literal `:doff` or a Symbol bound by a route loop) —
+            // the same shortcut in the other spelling: `member do get :doff end` is identical
+            // to `get "doff"` in Rails, and lobsters' hats routes use it exclusively.
+            // Guarded on `to.is_none()` so a symbol appearing after a target can't be mistaken for one.
+            path = Some(s);
+            action_symbol = true;
         } else if let Some(kh) = arg.as_keyword_hash_node() {
             // Two shapes share KeywordHashNode here:
             //   1. Modern kwargs hash: `get "/p", to: "c#a", as: :n` —
