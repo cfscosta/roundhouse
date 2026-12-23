@@ -587,6 +587,7 @@ fn routing_and_required_results_reject_false_green() {
         "tests/ci_archive_evidence_test.py",
         "tests/ci_site_test.py",
         "tests/ci_spinel_roll_test.py",
+        "tests/ci_spinel_objects_test.py",
     ] {
         let result = std::process::Command::new("python3")
             .args(["-B", test, "-v"])
@@ -1633,6 +1634,17 @@ fn only_the_roll_follows_spinel_master_and_only_its_last_job_may_write() {
     assert_eq!(
         ci_jobs["spinel-build-baseline"]["env"]["SPINEL_REVISION"].as_str(),
         Some("${{ inputs.spinel_baseline }}")
+    );
+    let compiler_cache = ci_jobs["spinel-build"]["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Restore Spinel compiler cache"))
+        .unwrap();
+    assert_eq!(
+        compiler_cache["with"]["key"].as_str(),
+        Some("spinel-sccache-${{ runner.os }}-${{ runner.arch }}-${{ env.SPINEL_REVISION }}"),
+        "one compiler cache per Spinel revision, saved once: a key per run filled the repository's cache"
     );
     for job in [
         "spinel-build-baseline",

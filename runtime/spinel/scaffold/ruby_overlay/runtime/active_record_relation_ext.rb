@@ -819,8 +819,14 @@ module ActiveRecord
     def self._association_relation(owner, assoc_name, source)
       model, base, fk_col, owner_id, type_col, type_val, unscope_fk, rows = source
       base ||= new(model, false)
+      saved_rel = if !owner_id.nil? && !owner.nil? && !assoc_name.nil? && owner.instance_variable_defined?(:@__rh_assoc_relations)
+        rels = owner.instance_variable_get(:@__rh_assoc_relations)
+        rels.is_a?(Hash) ? rels[assoc_name] : nil
+      end
       rel = if owner_id.nil?
         base.none
+      elsif saved_rel
+        saved_rel.unloaded_spawn
       else
         base = base.unscope(where: fk_col) if unscope_fk
         conds = { fk_col => owner_id }
@@ -1555,4 +1561,150 @@ module ActiveRecord
       yield
     end
   end
+
+  # Expand `where(assoc: record)` hashes on CRuby when `assoc` is not itself a
+  # schema column, matching Rails' `PredicateBuilder` for polymorphic
+  # (`<assoc>_type` + `<assoc>_id`) and standard `<assoc>_id` associations.
+  module RelationRecordHashConditions
+    def hash_conditions(hash)
+      if hash.is_a?(Hash) && @model.respond_to?(:schema_columns)
+        cols = @model.schema_columns
+        needs_expand = hash.any? do |k, v|
+          !cols.include?(k.to_sym) && (v.is_a?(ActiveRecord::Base) || v.nil?) && cols.include?(:"#{k}_id")
+        end
+        if needs_expand
+          merged = {}
+          hash.each do |k, v|
+            ksym = k.to_sym
+            if !cols.include?(ksym) && (v.is_a?(ActiveRecord::Base) || v.nil?) && cols.include?(:"#{k}_id")
+              merged[:"#{k}_type"] = v.nil? ? nil : v.class.base_class.name if cols.include?(:"#{k}_type")
+              merged[:"#{k}_id"] = v.nil? ? nil : v._primary_key_value
+            else
+              merged[k] = v
+            end
+          end
+          return super(merged)
+        end
+      end
+      super
+    end
+  end
+  Relation.prepend(RelationRecordHashConditions)
+
+  # Cache records loaded through an unrefined root `has_many` association
+  # `Relation` onto its persisted owner (`owner._preload_<assoc>(rows)`), and
+  # invalidate that cache on mutations (`unload_records`) or when a child
+  # record is created referencing that owner (covering test-lowered
+  # `owner.items.create!` -> `Item.create!(owner: owner)` rewrites). Derived/
+  # filtered clones clear `@__assoc_root` in `initialize_copy` so `.where(...)`
+  # / `.order(...)` queries never overwrite the owner's full association cache.
+  module RelationAssociationRootCaching
+    def _attach_association_owner(owner, assoc_name, fk_col = nil, type_col = nil, type_val = nil)
+      super
+      @__assoc_root = true
+      self
+    end
+
+    def load_records
+      rows = super
+      if @__assoc_root && @__assoc_owner && @__assoc_name &&
+         @limit.nil? && @offset.nil? &&
+         !(@__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?)
+        preload_m = :"_preload_#{@__assoc_name}"
+        if @__assoc_owner.respond_to?(preload_m)
+          saved = if @__assoc_owner.instance_variable_defined?(:@__rh_assoc_relations)
+            @__assoc_owner.instance_variable_get(:@__rh_assoc_relations)
+          end
+          unless saved
+            saved = {}
+            @__assoc_owner.instance_variable_set(:@__rh_assoc_relations, saved)
+          end
+          saved[@__assoc_name] = unloaded_spawn
+          @__assoc_owner.public_send(preload_m, rows)
+          auto = if @__assoc_owner.instance_variable_defined?(:@__rh_auto_cached_assocs)
+            @__assoc_owner.instance_variable_get(:@__rh_auto_cached_assocs)
+          end
+          unless auto
+            auto = {}
+            @__assoc_owner.instance_variable_set(:@__rh_auto_cached_assocs, auto)
+          end
+          auto[@__assoc_name] = @model
+        end
+      end
+      rows
+    end
+
+    def unload_records
+      res = super
+      if @__assoc_root && @__assoc_owner && @__assoc_name
+        @__assoc_owner.instance_variable_set(:"@#{@__assoc_name}_loaded", false)
+      end
+      res
+    end
+
+    def update_all(*args, **kwargs)
+      res = kwargs.empty? ? super(*args) : super(*args, **kwargs)
+      if @__assoc_owner && @__assoc_name
+        @__assoc_owner.instance_variable_set(:"@#{@__assoc_name}_loaded", false)
+      end
+      res
+    end
+
+    def delete_all(*args)
+      res = super
+      if @__assoc_owner && @__assoc_name
+        @__assoc_owner.instance_variable_set(:"@#{@__assoc_name}_loaded", false)
+      end
+      res
+    end
+
+    def destroy_all(*args)
+      res = super
+      if @__assoc_owner && @__assoc_name
+        @__assoc_owner.instance_variable_set(:"@#{@__assoc_name}_loaded", false)
+      end
+      res
+    end
+
+    def initialize_copy(other)
+      super
+      @__assoc_root = false
+    end
+  end
+  Relation.prepend(RelationAssociationRootCaching)
+
+  # When a `Relation` already holds loaded `@records` (for example after
+  # `inverse_of` seating or preloading), `first_n(n)` slices the loaded rows
+  # without hitting SQL or unloading `@records`, matching `last_n(n)` and
+  # Rails' `Relation#first(n)`.
+  module RelationFirstNLoaded
+    def first_n(n)
+      return @records.first(sql_limit(n)) unless @records.nil?
+      super
+    end
+  end
+  Relation.prepend(RelationFirstNLoaded)
+
+  module AutoCachedAssocInvalidation
+    def __track_saved_changes(was_new)
+      res = super
+      if was_new
+        instance_variables.each do |iv|
+          next unless iv.to_s.end_with?("_cache")
+          owner = instance_variable_get(iv)
+          next unless owner.is_a?(ActiveRecord::Base)
+          next unless owner.instance_variable_defined?(:@__rh_auto_cached_assocs)
+          auto = owner.instance_variable_get(:@__rh_auto_cached_assocs)
+          next unless auto.is_a?(Hash) && !auto.empty?
+          auto.each do |assoc_name, target_klass|
+            if is_a?(target_klass)
+              owner.instance_variable_set(:"@#{assoc_name}_loaded", false)
+            end
+          end
+        end
+      end
+      res
+    end
+  end
+  Base.prepend(AutoCachedAssocInvalidation)
 end
