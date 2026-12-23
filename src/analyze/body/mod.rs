@@ -660,6 +660,10 @@ pub struct BodyTyper<'a> {
     session_key_types: Option<&'a HashMap<String, Ty>>,
     /// [`crate::app::App::ractor_lowered`]: no `Ractor` call is read as written.
     ractor_lowered: bool,
+    /// True when any app model or library class defines an instance `as_json`
+    /// method, so dynamic `x.as_json` on an untyped receiver is not flagged as
+    /// an unsupported ActiveSupport `Object#as_json` extension.
+    app_defines_as_json: bool,
     /// Methods whose value is an ActiveSupport inquirer (see
     /// [`crate::analyze::inquiry`]); empty for the bare constructor,
     /// which the runtime-source typer and tests use.
@@ -687,6 +691,8 @@ pub struct BodyTyper<'a> {
     /// statement in the enclosing `Seq` (so a subsequent read of `Const` is not stamped as
     /// `DiagnosticKind::Unsupported { construct: "constant" }`).
     dynamically_loaded_constants: std::cell::RefCell<crate::det::HashSet<String>>,
+    /// [`Self::strict_descendants`] per class asked about: `classes` does not change while this typer lives.
+    strict_descendants: std::cell::RefCell<HashMap<ClassId, std::sync::Arc<[ClassId]>>>,
 }
 
 impl<'a> BodyTyper<'a> {
@@ -962,6 +968,7 @@ impl<'a> BodyTyper<'a> {
             relation_params: None,
             session_key_types: None,
             ractor_lowered: false,
+            app_defines_as_json: false,
             inquirers: None,
             i18n: None,
             helper_modules: None,
@@ -973,7 +980,33 @@ impl<'a> BodyTyper<'a> {
             scope_bindings: std::cell::RefCell::new(None),
             block_selector_param: std::cell::RefCell::new(None),
             dynamically_loaded_constants: std::cell::RefCell::new(crate::det::HashSet::default()),
+            strict_descendants: std::cell::RefCell::new(HashMap::default()),
         }
+    }
+
+    /// The classes whose parent chain reaches `of`, in `classes`' iteration order.
+    pub(super) fn strict_descendants(&self, of: &ClassId) -> std::sync::Arc<[ClassId]> {
+        if let Some(found) = self.strict_descendants.borrow().get(of) {
+            return found.clone();
+        }
+        let classes = self.classes();
+        let below = |id: &ClassId| {
+            let mut seen = crate::det::HashSet::default();
+            let mut current = classes.get(id).and_then(|c| c.parent.clone());
+            while let Some(p) = current {
+                if &p == of {
+                    return true;
+                }
+                if !seen.insert(p.clone()) {
+                    break;
+                }
+                current = classes.get(&p).and_then(|c| c.parent.clone());
+            }
+            false
+        };
+        let found: std::sync::Arc<[ClassId]> = classes.keys().filter(|id| below(id)).cloned().collect();
+        self.strict_descendants.borrow_mut().insert(of.clone(), found.clone());
+        found
     }
 
     /// Retype lambdas stored in this sequence once a later statement has
@@ -1157,6 +1190,11 @@ impl<'a> BodyTyper<'a> {
 
     pub(super) fn with_ractor_lowered(mut self, lowered: bool) -> Self {
         self.ractor_lowered = lowered;
+        self
+    }
+
+    pub(super) fn with_app_defines_as_json(mut self, defines: bool) -> Self {
+        self.app_defines_as_json = defines;
         self
     }
 
@@ -2245,22 +2283,7 @@ impl<'a> BodyTyper<'a> {
 
     // A value typed `A` may be an instance of a subclass of A, whose own `try`, `respond_to?` or method answers.
     fn descendants_never_answer(&self, of: &ClassId, asked: &Symbol) -> bool {
-        let classes = self.classes();
-        let below = |id: &ClassId| {
-            let mut seen = crate::det::HashSet::default();
-            let mut current = classes.get(id).and_then(|c| c.parent.clone());
-            while let Some(p) = current {
-                if &p == of {
-                    return true;
-                }
-                if !seen.insert(p.clone()) {
-                    break;
-                }
-                current = classes.get(&p).and_then(|c| c.parent.clone());
-            }
-            false
-        };
-        classes.keys().filter(|id| below(id)).all(|id| {
+        self.strict_descendants(of).iter().all(|id| {
             self.never_responds(&Ty::Class { id: id.clone(), args: Vec::new().into() }, asked)
                 && !self.chain_defines(id, &Symbol::from("try"))
                 && !self.chain_defines(id, &Symbol::from("respond_to?"))
@@ -4617,6 +4640,23 @@ impl<'a> BodyTyper<'a> {
                             && crate::lower::presence_in::grounded_list(&args[0]) => None,
                         _ if method.as_str() == "to_query" && args.is_empty() && block.is_none()
                             && matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped | Ty::Hash { .. })) => None,
+                        _ if method.as_str() == "as_json"
+                            && self.app_defines_as_json
+                            && matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped)) => None,
+                        // When a polymorphic helper (e.g. `page_slice`) returns a union
+                        // whose members include classes/models defining their own `def as_json`,
+                        // do not stamp ActiveSupport's `Object#as_json` gap on the union call.
+                        _ if method.as_str() == "as_json"
+                            && matches!(
+                                recv_ty.as_ref(),
+                                Some(Ty::Union { variants })
+                                    if !variants.is_empty()
+                                        && variants.iter().any(|v| self.owns_operator(Some(v), method, false))
+                                        && variants.iter().all(|v| matches!(v, Ty::Nil) || self.owns_operator(Some(v), method, false))
+                            ) =>
+                        {
+                            None
+                        }
                         _ if matches!(method.as_str(), "to_query" | "instance_values" | "acts_like?" | "presence_in" | "as_json" | "with_options" | "pretty_inspect") => Some("Object extension"),
                         _ => None,
                     };
@@ -5871,6 +5911,7 @@ fn splat_elements(ty: Ty) -> Option<Ty> {
             .into(),
         }),
         Ty::Union { variants } => variants.into_iter().filter_map(splat_elements).reduce(union_of),
+        Ty::Class { ref id, ref args } if id.0.as_str() == "Range" && !args.is_empty() => Some(args[0].clone()),
         other => Some(other.collection_elem().unwrap_or(other)),
     }
 }
@@ -8907,6 +8948,7 @@ mod tests {
             lookup: None,
             models_by_ivar: None,
             hash_readers: Some(&readers),
+            untyped_keys: false,
         };
         let mut out = HashMap::default();
         let body = synth(ExprNode::Seq { exprs: vec![
@@ -9565,6 +9607,9 @@ fn never_falsy(ty: &Ty) -> bool {
 
 // Not the `(str, now)` form: only one argument is grounded to `ActiveSupport.parse_time` / `zone_parse`.
 fn time_parse_ty(recv: &Expr, method: &Symbol, args: &[Expr]) -> Option<Ty> {
+    if method.as_str() == "strptime" && args.len() == 2 && crate::emit::ruby::is_time_zone_call(recv) {
+        return Some(Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() });
+    }
     if method.as_str() != "parse" || args.len() != 1 {
         return None;
     }

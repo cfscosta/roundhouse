@@ -674,14 +674,17 @@ fn literal_isolated_engine_mount_dispatches_on_native_http() {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn finite_concern_class_configuration_runs_natively() {
-    for (overlay, assertions) in [
-        (class_configuration::overlay(), class_configuration::ASSERTIONS),
-        (class_configuration::empty_overlay(), class_configuration::EMPTY_ASSERTIONS),
-    ] {
-        let run = overlay.run_spinel(assertions);
-        run.assert_passes();
-        assert!(run.stdout.contains("finite class configuration contract passed"));
-    }
+    let run = class_configuration::overlay().run_spinel(class_configuration::ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("finite class configuration contract passed"));
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn an_empty_finite_concern_class_configuration_runs_natively() {
+    let run = class_configuration::empty_overlay().run_spinel(class_configuration::EMPTY_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("finite class configuration contract passed"));
 }
 
 /// The native half of `emit_and_run::dry_initializer_classes_run_lowered`.
@@ -1230,6 +1233,8 @@ mod qualified_loop_constant;
 mod typeid_port;
 #[path = "spinel_toolchain/form_field_empty_value.rs"]
 mod form_field_empty_value;
+#[path = "spinel_toolchain/form_option_presence.rs"]
+mod form_option_presence;
 #[path = "support/form_field_reader_app.rs"]
 mod form_field_reader_app;
 #[path = "spinel_toolchain/form_field_reader.rs"]
@@ -1274,6 +1279,10 @@ mod ivar_yield_helper;
 mod bare_render_app;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
+#[path = "support/activerecord_import_app.rs"]
+mod activerecord_import_app;
+#[path = "spinel_toolchain/activerecord_import.rs"]
+mod activerecord_import;
 #[path = "support/count_column_app.rs"]
 mod count_column_app;
 #[path = "support/attribute_api_names_app.rs"]

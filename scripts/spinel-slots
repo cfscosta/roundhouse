@@ -10,6 +10,15 @@ case "${1:-}" in
   # Not behind a slot: `spin` reads the compiler's version before each build, and that compiles nothing.
   --version|-v) exec "$real" "$@" ;;
 esac
+# Not behind a slot either: the harness asks what a contract loads before each compile, and a kept binary would wait for a compile it does not need.
+case " $* " in
+  *" --dump-load-graph "*) exec "$real" "$@" ;;
+esac
+
+# Not the runner's whole memory for one compile: one cc1 took 15 of its 16 GB (aasm's C), the runner was shut down, and its shard left no result.
+# Not ten gigabytes: the limit is on address space, and view_component's cc1, which holds under 8 GB, ran out of it there.
+# Not fatal where the shell cannot set it (macOS): the limit is the runner's guard, not the compile's.
+ulimit -v "${SPINEL_SLOTS_KB:-13631488}" 2> /dev/null || true
 
 while :; do
   i=0

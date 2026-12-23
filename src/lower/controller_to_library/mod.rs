@@ -327,6 +327,20 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     extras: Vec<(ClassId, crate::analyze::ClassInfo)>,
     opts: LowerControllerOptions,
 ) -> Vec<LibraryClass> {
+    lower_controllers_with_arel_views_assocs_routes_and_relation_slots(
+        controllers,
+        extras,
+        opts,
+        None,
+    )
+}
+
+pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots(
+    controllers: &[Controller],
+    extras: Vec<(ClassId, crate::analyze::ClassInfo)>,
+    opts: LowerControllerOptions,
+    relation_arg_slots: Option<&crate::lower::arel::RelationArgCalleeSlots>,
+) -> Vec<LibraryClass> {
     let LowerControllerOptions {
         ruby_read_values,
         carry_nested_params,
@@ -424,12 +438,6 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
 
     let mut classes: crate::det::HashMap<ClassId, crate::analyze::ClassInfo> =
         crate::det::HashMap::default();
-    // Register synthesized Params classes so dispatch on
-    // `<Resource>Params.from_raw(@params)` and the typed factory
-    // accessors resolves through the body-typer.
-    for params_lc in &params_lcs {
-        classes.insert(params_lc.name.clone(), self::params::params_class_info(params_lc));
-    }
     // Framework runtime stubs (ViewHelpers, RouteHelpers, Inflector,
     // String, Broadcasts, FormBuilder, ErrorCollection). Same set
     // the view lowerer registers — controller actions call into the
@@ -443,7 +451,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             if let Some(sig) = &m.signature {
                 match m.receiver {
                     MethodReceiver::Instance => {
-                        info.instance_methods.insert(m.name.clone(), sig.clone());
+                        info.instance_methods.insert(m.name.clone(), analyzed_record_return(controller, &m.name, sig));
                         info.instance_method_kinds.insert(m.name.clone(), m.kind);
                     }
                     MethodReceiver::Class => {
@@ -457,6 +465,11 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
         // surface in every action body, and the typer needs signatures
         // to dispatch through SelfRef.
         insert_baseline_controller_methods(&mut info);
+        // Not each controller alone: an action calls the helpers its parent controller defines (`current_company`), whose
+        // answers the retyping would otherwise lose.
+        if let Some(parent) = controller.parent.as_ref().filter(|p| controllers.iter().any(|c| &c.name == *p)) {
+            info.parent = Some(parent.clone());
+        }
         // Tag baseline entries that lacked an explicit kind as Method
         // (render/redirect_to/head/params are all real method calls).
         for name in info.instance_methods.keys().cloned().collect::<Vec<_>>() {
@@ -469,6 +482,12 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     }
     for (id, info) in extras {
         classes.insert(id, info);
+    }
+    // Register synthesized Params classes AFTER `extras` so the full
+    // synthesized surface (`from_raw`, `to_h`, `to_hash`, `slice`, …) wins
+    // over any minimal `<Resource>Params` stub carried from `model_registry`.
+    for params_lc in &params_lcs {
+        classes.insert(params_lc.name.clone(), self::params::params_class_info(params_lc));
     }
 
     // Jbuilder LCs (`Views::Articles.<action>_json`). The
@@ -633,9 +652,13 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             let refined_across_methods = refined_result_methods.contains(&method.name);
             if let Some(schema) = schema {
                 if !refined_across_methods {
-                    rewritten |= crate::lower::arel::rewrite_arel_in_expr_with_ruby_values(
+                    let default_slots = crate::lower::arel::RelationArgCalleeSlots::default();
+                    let arg_slots = relation_arg_slots.unwrap_or(&default_slots);
+                    rewritten |= crate::lower::arel::rewrite_arel_in_expr_with_ruby_values_and_arg_slots(
                         &mut method.body, schema, &classes, assocs, ruby_read_values.then_some(&string_enums),
                         &relation_scope_names,
+                        arg_slots,
+                        Some((&controller.name, method.receiver)),
                         crate::lower::arel::SqliteVisitor { param_binds },
                     );
                 }
@@ -1365,10 +1388,52 @@ fn build_methods(
     // filter falls through to the preamble, which emits them in
     // declaration order.
     //
+    // Actions this controller reaches only through its parent. Rails
+    // dispatches them; the `case` in `synthesize_process_action` has to
+    // carry an arm or they fall off the end and answer 200. Nearest
+    // ancestor wins, and anything this controller defines itself (public
+    // OR private — a private override is still the method Ruby finds)
+    // is not inherited.
+    let own_names: crate::det::HashSet<Symbol> =
+        controller.actions().map(|a| a.name.clone()).collect();
+    // The ROUTES decide, not visibility. "Public" in this IR means
+    // "declared above the `private` marker", and lobsters'
+    // ApplicationController declares `authenticate_user`,
+    // `require_logged_in_user` and a dozen other FILTER TARGETS that
+    // way — gating on visibility put a dispatch arm for every one of
+    // them into 25 controllers. An action is what the router can send
+    // here; anything else is a method that happens to be public.
+    //
+    // `routed` is this controller's routed action names, already
+    // plumbed here for the format dispatch. `None` means the caller had
+    // no route table, and then nothing is inherited — declining is the
+    // previous behavior, and guessing without the router is what put
+    // `when :authenticate_user` in 25 files.
+    let mut inherited: Vec<Symbol> = Vec::new();
+    if let Some(routed) = routed {
+        let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        for ancestor in ancestor_chain(controller, all_controllers).iter().rev() {
+            let (ancestor_pubs, _) = split_public_private_actions(ancestor);
+            for a in ancestor_pubs {
+                if !routed.contains(&a.name)
+                    || own_names.contains(&a.name)
+                    || !seen.insert(a.name.clone())
+                {
+                    continue;
+                }
+                inherited.push(a.name.clone());
+            }
+        }
+    }
+    inherited.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
     // Nor in a controller another controller inherits from: the subclass
     // inherits the action with the filter already spliced in, runs the
     // same filter again from its own chain, and the splice is the parent's
     // target even where the subclass overrides it (#2688).
+    // Nor in a controller that dispatches inherited actions: inlining only
+    // reaches own `publics`, so an inherited action (such as `HealthController
+    // < Rails::HealthController` inheriting `#show`) would miss own filters.
     let has_descendants = all_controllers
         .iter()
         .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
@@ -1393,6 +1458,7 @@ fn build_methods(
     let inlining_ordered = own_filter_inlining_is_ordered(controller, &privs)
         && !has_descendants
         && !pa_hooked
+        && inherited.is_empty()
         && !spliced_halt_meets_an_after_filter(controller, all_controllers, &privs);
     let own_skipped = own_skipped_before_targets(controller);
     // `before_action :only_by_admins` that says no through
@@ -1472,45 +1538,6 @@ fn build_methods(
         })
         .cloned()
         .collect();
-
-    // Actions this controller reaches only through its parent. Rails
-    // dispatches them; the `case` in `synthesize_process_action` has to
-    // carry an arm or they fall off the end and answer 200. Nearest
-    // ancestor wins, and anything this controller defines itself (public
-    // OR private — a private override is still the method Ruby finds)
-    // is not inherited.
-    let own_names: crate::det::HashSet<Symbol> =
-        controller.actions().map(|a| a.name.clone()).collect();
-    // The ROUTES decide, not visibility. "Public" in this IR means
-    // "declared above the `private` marker", and lobsters'
-    // ApplicationController declares `authenticate_user`,
-    // `require_logged_in_user` and a dozen other FILTER TARGETS that
-    // way — gating on visibility put a dispatch arm for every one of
-    // them into 25 controllers. An action is what the router can send
-    // here; anything else is a method that happens to be public.
-    //
-    // `routed` is this controller's routed action names, already
-    // plumbed here for the format dispatch. `None` means the caller had
-    // no route table, and then nothing is inherited — declining is the
-    // previous behavior, and guessing without the router is what put
-    // `when :authenticate_user` in 25 files.
-    let mut inherited: Vec<Symbol> = Vec::new();
-    if let Some(routed) = routed {
-        let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
-        for ancestor in ancestor_chain(controller, all_controllers).iter().rev() {
-            let (ancestor_pubs, _) = split_public_private_actions(ancestor);
-            for a in ancestor_pubs {
-                if !routed.contains(&a.name)
-                    || own_names.contains(&a.name)
-                    || !seen.insert(a.name.clone())
-                {
-                    continue;
-                }
-                inherited.push(a.name.clone());
-            }
-        }
-    }
-    inherited.sort_by(|a, b| a.as_str().cmp(b.as_str()));
 
     // Routed actions nothing defines: no public method on this
     // controller or an ancestor (a template-only action already has a
@@ -3914,6 +3941,52 @@ fn rails_env_guard(cond: &Expr) -> Option<Expr> {
 
 /// `framework`, plus each ivar the analyzer typed where `body` reads it (the union of its reads, unresolved ones left
 /// out); the framework's own entries stand.
+/// A private helper's declared answer is gradual (`Untyped`); the analyzer typed its body. Where that is a record or
+/// nil (`@current_company ||= …`), the retyping takes it, so a call's association reads resolve to their owner.
+// Not the emitted signature: a strict target's helper keeps the gradual answer it is declared with.
+fn analyzed_record_return(controller: &Controller, name: &Symbol, sig: &Ty) -> Ty {
+    let Ty::Fn(f) = sig else { return sig.clone() };
+    if !matches!(*f.ret, Ty::Untyped) {
+        return sig.clone();
+    }
+    let Some(action) = controller.actions().find(|a| &a.name == name) else { return sig.clone() };
+    // Not with an early `return`: the body's type is only its last value's, which leaves the returned ones out.
+    if has_return(&action.body) {
+        return sig.clone();
+    }
+    let Some(body_ty) = action.body.ty.clone() else { return sig.clone() };
+    let record = |t: &Ty| matches!(t, Ty::Class { .. });
+    let ok = match &body_ty {
+        Ty::Class { .. } => true,
+        Ty::Union { variants } => variants.iter().any(record) && variants.iter().all(|v| record(v) || matches!(v, Ty::Nil)),
+        _ => false,
+    };
+    if !ok {
+        return sig.clone();
+    }
+    let mut f = f.clone();
+    f.ret = std::sync::Arc::new(body_ty);
+    Ty::Fn(f)
+}
+
+fn has_return(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Return { .. } => return true,
+        ExprNode::Lambda { .. } => return false,
+        // Not skipped with the other lambdas: a `return` in a call's own block leaves the method.
+        ExprNode::Send { block: Some(b), method, .. } if !matches!(method.as_str(), "lambda" | "define_method") => {
+            if matches!(&*b.node, ExprNode::Lambda { body, .. } if has_return(body)) {
+                return true;
+            }
+        }
+        ExprNode::Apply { block: Some(b), .. } | ExprNode::Super { block: Some(b), .. } if matches!(&*b.node, ExprNode::Lambda { body, .. } if has_return(body)) => return true,
+        _ => {}
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || has_return(c));
+    found
+}
+
 fn with_analyzed_ivar_reads(
     framework: &crate::det::HashMap<Symbol, Ty>,
     body: &Expr,

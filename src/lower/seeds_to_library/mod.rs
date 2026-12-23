@@ -172,15 +172,63 @@ fn assoc_create_rewrite(
     // exist (`::SavedSearchClass`). Only a caller that passes the models
     // can tell: `rewrite_assoc_create` (the seeds) passes none and keeps
     // the guess.
-    if declared.is_none() && !models.is_empty() && !models.iter().any(|m| m.name.0.as_str() == parent_class) {
-        return None;
+    if declared.is_none() && !models.is_empty() {
+        let Some(parent_model) = models.iter().find(|m| m.name.0.as_str() == parent_class) else {
+            return None;
+        };
+        let guessed = crate::naming::singularize_camelize(assoc_method.as_str());
+        if !models.iter().any(|m| m.name.0.as_str() == guessed)
+            || parent_model.methods().any(|m| {
+                m.name == *assoc_method && m.receiver == crate::dialect::MethodReceiver::Instance
+            })
+            || parent_model.associations().any(|a| {
+                matches!(
+                    a,
+                    crate::dialect::Association::BelongsTo { name, .. }
+                        | crate::dialect::Association::HasOne { name, .. }
+                        if name == assoc_method
+                )
+            })
+        {
+            return None;
+        }
     }
     let inverse = if owner_objects {
         models.iter().find(|m| m.name.0.as_str() == parent_class).and_then(|owner| {
             owner
                 .associations()
                 .find(|a| matches!(a, crate::dialect::Association::HasMany { name, .. } if name == assoc_method))
-                .and_then(|a| crate::lower::scope_chain::automatic_inverse(models, owner, a))
+                .and_then(|a| {
+                    if let crate::dialect::Association::HasMany {
+                        target,
+                        foreign_key,
+                        through: None,
+                        as_interface: None,
+                        inverse_of: Some(inv),
+                        ..
+                    } = a
+                    {
+                        if a.owner_key().as_str() == "id"
+                            && models.iter().find(|tm| &tm.name == target).is_some_and(|tm| {
+                                tm.associations().any(|ta| {
+                                    matches!(
+                                        ta,
+                                        crate::dialect::Association::BelongsTo {
+                                            name: bt,
+                                            foreign_key: bt_fk,
+                                            polymorphic: false,
+                                            primary_key: None,
+                                            ..
+                                        } if bt == inv && bt_fk == foreign_key
+                                    )
+                                })
+                            })
+                        {
+                            return Some(inv.clone());
+                        }
+                    }
+                    crate::lower::scope_chain::automatic_inverse(models, owner, a)
+                })
         })
     } else {
         None
