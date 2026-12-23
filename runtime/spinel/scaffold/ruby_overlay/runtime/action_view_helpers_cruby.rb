@@ -122,7 +122,7 @@ module ActionView
             next if inner_v.nil?
             inner_name = nested_attribute_name(k, inner_k)
             next if inner_name.empty?
-            out << " " << inner_name << "=\"" << attr_escape(inner_v.to_s) << "\""
+            out << " " << inner_name << "=\"" << attr_escape(nested_attr_text(inner_name, inner_v)) << "\""
           end
         elsif boolean_attr?(name)
           out << " " << name << "=\"" << name << "\"" unless v == false
@@ -388,6 +388,7 @@ module ActionView
     # and coerce array/token values with `attr_value_text`.
     def self.tag_attr(key, value)
       return "" if value.nil?
+      return " #{key}=\"#{attr_escape(nested_attr_text(key, value))}\"" if key.start_with?("data-", "aria-")
       return render_attrs({ key => value }) if value.is_a?(Hash)
       name = attribute_name(key)
       return "" if name.empty?

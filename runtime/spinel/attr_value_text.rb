@@ -38,5 +38,15 @@ module ActionView
       end
       tokens.join(" ")
     end
+
+    # Rails' rule for a value under `data:`: what is not a String, a Symbol or a number is its JSON, which a Stimulus
+    # value reads. Under `aria:` a list or a Hash is the tokens a `class:` one is.
+    def self.nested_attr_text(name, v)
+      if name.start_with?("aria-")
+        return attr_value_text(name, v.is_a?(Hash) ? [v] : v)
+      end
+      return ActiveSupport::JSON.encode(v) if v.is_a?(Array) || v.is_a?(Hash) || v.is_a?(Time)
+      v.to_s
+    end
   end
 end

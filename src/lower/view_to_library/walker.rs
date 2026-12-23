@@ -195,7 +195,8 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                             // Stamp with the appended chunk's span — one
                             // notch tighter than the enclosing
                             // `_buf = _buf + …` statement walk_body uses.
-                            let mut out = emit_io_append(&args[0], ctx);
+                            let shown = value_block_as_template(&args[0], ctx);
+                            let mut out = emit_io_append(shown.as_ref().unwrap_or(&args[0]), ctx);
                             for e in &mut out {
                                 e.inherit_span(args[0].span);
                             }
@@ -3119,6 +3120,51 @@ pub(super) fn reads_name(e: &Expr, name: &str) -> bool {
     let mut found = here;
     e.node.for_each_child(&mut |c| found = found || reads_name(c, name));
     found
+}
+
+/// `<%= content_tag(:p, class: "x") { title } %>` as `<%= content_tag(:p, class: "x") do %><%= title %><% end %>`: a tag
+/// helper's block that answers its content, not one that writes it, is read as the other form, which the walk expands.
+/// Not `link_to`, whose own arm reads such a block, nor a name the app defines.
+fn value_block_as_template(shown: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    let ExprNode::Send { recv, method, args, block: Some(block), .. } = &*unwrap_to_s(shown).node else { return None };
+    let builder = matches!(recv.as_ref().map(|r| &*r.node),
+        Some(ExprNode::Send { recv: None, method, args, block: None, .. }) if method.as_str() == "tag" && args.is_empty() && !ctx.is_local("tag"));
+    let name = if builder { "tag" } else { method.as_str() };
+    let helper = builder || recv.is_none() && matches!(name, "content_tag" | "button_tag" | "label_tag");
+    if !helper || ctx.app_helper_names.contains(name) || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
+        return None;
+    }
+    let ExprNode::Lambda { body, .. } = &*block.node else { return None };
+    if block_body_is_template(body) {
+        return None;
+    }
+    let mut out = shown.clone();
+    let call = match &mut *out.node {
+        ExprNode::Send { recv: Some(inner), method, block: None, .. } if method.as_str() == "to_s" => inner,
+        _ => &mut out,
+    };
+    let ExprNode::Send { block: Some(block), .. } = &mut *call.node else { return None };
+    let ExprNode::Lambda { body, .. } = &mut *block.node else { return None };
+    let last = match &mut *body.node {
+        ExprNode::Seq { exprs } => exprs.last_mut()?,
+        _ => body,
+    };
+    let span = last.span;
+    let content = std::mem::replace(last, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+    let buf = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") });
+    let text = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(content), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },
+    );
+    let joined = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(buf()), method: Symbol::from("+"), args: vec![text], block: None, parenthesized: false },
+    );
+    *last.node = ExprNode::Assign {
+        target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") },
+        value: joined,
+    };
+    Some(out)
 }
 
 /// Whether a helper's block is template markup: it writes the ERB buffer

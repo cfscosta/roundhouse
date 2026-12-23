@@ -3,5 +3,6 @@
 module ActionView
   module ViewHelpers
     def self.attr_value_text: (String name, untyped v) -> String
+    def self.nested_attr_text: (String name, untyped v) -> String
   end
 end
