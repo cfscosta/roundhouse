@@ -210,7 +210,9 @@ impl Labels<'_> {
 
 fn residue(expr: &Expr, reason: &str) -> Diagnostic {
     let strict = |arg: &Expr| {
-        matches!(&*arg.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "strict")))
+        matches!(&*arg.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(k, v)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "strict") && !matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } })
+        }))
     };
     if matches!(&*expr.node, ExprNode::Send { args, .. } if args.iter().any(strict)) {
         return Diagnostic::unsupported(expr.span, None, "errors.add", "`strict:` raises the error instead of adding it, which is not modeled".to_string());
@@ -565,8 +567,17 @@ fn dynamic_add(expr: &mut Expr, labels: &Labels) -> bool {
         let ExprNode::Hash { entries: given, .. } = &*opts.node else { unreachable!() };
         for (k, v) in given {
             let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return false };
-            // It raises instead of adding.
-            if matches!(key.as_str(), "strict" | "__value") {
+            // It raises instead of adding, unless it is off.
+            if key.as_str() == "strict" {
+                if matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } }) {
+                    continue;
+                }
+                return false;
+            }
+            // The name the attribute's own value goes under below.
+            if key.as_str() == "__value" {
+                return false;
+            }
                 return false;
             }
             if key.as_str() == "message" {

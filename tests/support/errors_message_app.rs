@@ -18,6 +18,7 @@ pub(crate) fn app() -> emit_and_run::Overlay {
     errors.add(:name, :taken, message: "is #{name}") if name == "built"
     errors.add(:weight, :too_heavy, message: limit_text) if name == "called"
     errors.add(:base, :closed, message: "All shut") if name == "base"
+    errors.add(:name, :invalid, message: "is lax", strict: false) if name == "lax"
     errors.add(:weight, :too_big, message: "over %{count}", count: 3) if name == "counted"
     errors.add(:weight, :odd, message: "bad %{value}") if name == "valued"
     errors.add(:weight, :odd, message: told_value) if name == "computed"
@@ -62,6 +63,7 @@ check "a literal", told.call("literal"), [["Name is wrong"], [:invalid]]
 check "a built one", told.call("built"), [["Name is built"], [:taken]]
 check "one a method answers", told.call("called"), [["Weight must be under 5"], [:too_heavy]]
 check "on the record", told.call("base"), [["All shut"], [:closed]]
+check "strict turned off", told.call("lax"), [["Name is lax"], [:invalid]]
 check "with an interpolation", told.call("counted"), [["Weight over 3"], [:too_big]]
 check "the attribute's value", told.call("valued"), [["Weight bad 5"], [:odd]]
 check "in a computed message", told.call("computed"), [["Weight saw 5"], [:odd]]
