@@ -735,20 +735,27 @@ module ActiveRecord
       rel.lock_clause!(clause)
     end
 
-    def create_or_find_by(conditions)
+    def create_or_find_by(conditions, &block)
       created = build(conditions)
       begin
-        model.transaction(requires_new: true) { created.save }
+        model.transaction(requires_new: true) do
+          yield created if block_given?
+          # Not left to `save`'s own answer: a record that is not saved takes back what the block wrote.
+          raise ActiveRecord::Rollback unless created.save
+        end
       rescue ActiveRecord::RecordNotUnique
         return find_by!(conditions)
       end
       created
     end
 
-    def create_or_find_by!(conditions)
+    def create_or_find_by!(conditions, &block)
       created = build(conditions)
       begin
-        model.transaction(requires_new: true) { created.save! }
+        model.transaction(requires_new: true) do
+          yield created if block_given?
+          created.save!
+        end
       rescue ActiveRecord::RecordNotUnique
         return find_by!(conditions)
       end
@@ -1561,8 +1568,12 @@ module ActiveRecord
     def self.update_counters(id, counters)
       parts = []
       counters.each do |col, delta|
-        parts.push("#{col} = COALESCE(#{col}, 0) + #{delta.to_i}")
+        name = ActiveRecord.adapter.quote_column_name(col.to_s)
+        # Not `to_i` for every delta: a decimal column's 0.5 would add nothing.
+        amount = delta.is_a?(Integer) || delta.is_a?(String) ? delta.to_i : delta.to_f
+        parts.push("#{name} = COALESCE(#{name}, 0) + #{amount}")
       end
+      parts.push(_lock_bump_sql) unless _lock_column == "" || counters.key?(_lock_column.to_sym)
       key = ActiveRecord.adapter.quote_column_name(primary_key.to_s)
       sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{key} = #{ActiveRecord.adapter.escape_value(_cast_primary_key(id))}"
       ActiveRecord.adapter.execute_ddl(sql)
@@ -1861,6 +1872,7 @@ module ActiveRecord
       _raise_readonly_record_error if readonly?
       _enlist_direct_write
       key = name.to_s
+      _note_lock unless self.class._lock_column == ""
       self[key.to_sym] = value
       @__write_only = [key]
       begin
@@ -1869,7 +1881,51 @@ module ActiveRecord
         @__write_only = nil
       end
       clear_attribute_change(key) unless @__last_saved_attributes.nil?
-      true
+      _direct_write_landed?
+    end
+
+    # Rails' mark an autosaving association reads (`ingest::nested_attributes`): the owner's save destroys the record.
+    # Alone it changes nothing, as in Rails, and `reload` takes it off.
+    def mark_for_destruction
+      @__marked_for_destruction = true
+    end
+
+    def marked_for_destruction?
+      @__marked_for_destruction == true
+    end
+
+    # Rails' `increment` / `decrement`: the attribute alone, a nil one counted from 0.
+    def increment(attribute, by = 1)
+      name = self.class._resolve_attribute_alias(attribute.to_s).to_sym
+      self[name] = (self[name] || 0) + by
+      self
+    end
+
+    def decrement(attribute, by = 1)
+      increment(attribute, -by)
+    end
+
+    # Rails' `increment!`: the row's own value moves by the difference, so another writer's count is kept, with no
+    # validation, callback or timestamp. Not with `touch:` here, which writes timestamps as well.
+    def increment!(attribute, by = 1, touch: nil)
+      raise NotImplementedError, "increment!'s touch: is not supported here" if touch
+      raise ActiveRecordError, "cannot update a new record" if new_record?
+      _raise_readonly_record_error if readonly?
+      name = self.class._resolve_attribute_alias(attribute.to_s)
+      increment(name, by)
+      self.class.update_counters(_primary_key_value, { name.to_sym => self[name.to_sym] - (attribute_in_database(name) || 0) })
+      clear_attribute_change(name)
+      lock = self.class._lock_column
+      unless lock == ""
+        held = _held_lock
+        _hold_lock((held.nil? ? 0 : held) + 1)
+        clear_attribute_change(lock)
+      end
+      self
+    end
+
+    def decrement!(attribute, by = 1, touch: nil)
+      increment!(attribute, -by, touch: touch)
     end
 
     # `record.update_columns(a: 1, b: 2)` — several attributes at once,
@@ -1887,6 +1943,7 @@ module ActiveRecord
       has_touch = false
       touch_opt = nil
       columns = self.class.schema_columns
+      _note_lock unless self.class._lock_column == ""
       attributes.each do |name, value|
         key = name.to_s
         canonical = self.class._resolve_attribute_alias(key)
@@ -1939,13 +1996,15 @@ module ActiveRecord
         @__write_only = nil
       end
       names.each { |name| clear_attribute_change(name) } unless @__last_saved_attributes.nil?
-      true
+      _direct_write_landed?
     end
 
     # `record.delete` — the row goes, with no callbacks (Rails'
     # `Persistence#delete`, beside `destroy`, which runs them).
     def delete
-      _adapter_delete if persisted?
+      if persisted?
+        self.class._lock_column == "" ? _adapter_delete : _delete_row_at_lock
+      end
       @persisted = false
       @destroyed = true
       self
@@ -2040,11 +2099,11 @@ module ActiveRecord
     end
 
     def self.create_or_find_by(conditions)
-      ActiveRecord::Relation.new(self).create_or_find_by(conditions.to_h)
+      ActiveRecord::Relation.new(self).create_or_find_by(conditions.to_h) { |record| yield record if block_given? }
     end
 
     def self.create_or_find_by!(conditions)
-      ActiveRecord::Relation.new(self).create_or_find_by!(conditions.to_h)
+      ActiveRecord::Relation.new(self).create_or_find_by!(conditions.to_h) { |record| yield record if block_given? }
     end
 
     # `Model.find_sole_by(attrs)` — Rails' `where(attrs).sole`; see
@@ -2101,10 +2160,14 @@ module ActiveRecord
       ActiveRecord::Relation.new(self, false)
     end
 
+    NO_DEFAULT_SCOPE_WHERE = {}.freeze
+
     # The conditions of the model's `default_scope { where(…) }`, which
     # `Relation#initialize` adds; a scoped model's emit overrides this.
+    # One Hash for every model with none: each has_many read asks
+    # (`_read_through_relation?`), and so does `apply_default_scope!`.
     def self._default_scope_where
-      {}
+      NO_DEFAULT_SCOPE_WHERE
     end
 
     # Whether the model has default scopes that build on a relation
@@ -3193,11 +3256,13 @@ module ActiveRecord
       @__rollback_saved = false
       @__rollback_baseline = nil
       @__rollback_unloaded_writes = nil
+      _hold_lock(0) unless self.class._lock_column == ""
       _clear_for_dup
       nil
     end
 
     def _note_reloaded
+      @__marked_for_destruction = false
       _note_hydrated
       @saved_changes = nil
       @id_previously_changed = false
@@ -3322,6 +3387,12 @@ module ActiveRecord
       nil
     end
 
+    def _forget_forced_change(key)
+      forced = @__forced_changes
+      forced.delete(key) unless forced.nil?
+      nil
+    end
+
     # Rails' `merge_target_lists`: the rows an association query answered,
     # with a record the association already held (one created or built
     # through it) standing in for its row, and the held records the query
@@ -3356,6 +3427,10 @@ module ActiveRecord
         self[name.to_sym] = value
       end
       self
+    end
+
+    def _writes_named_columns?
+      !@__write_only.nil?
     end
 
     # The columns the emitted `_adapter_update` writes, as Rails' partial

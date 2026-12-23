@@ -1592,9 +1592,21 @@ fn every_runtime_method_body_concretely_typed() {
     // which has no type before it is asked (+1 in active_record/relation.rb), and a bulk write tests what an enum stores
     // for a label, an Integer or a String (+1 in active_record/connection.rb).
     // MEASURED 1255 merging that with the two above.
-    // MEASURED 1263 with `ActiveSupport::Digest` (+8 in active_support_digest.rb: `hash_digest_class` /
+    // MEASURED 1256 with the grouped aggregates' Hashes (`group_sum`, `group_sum_integer`, `group_count_of`): each
+    // files its rows under a group key, which is whatever the grouped column holds, as `group_count`'s is (+3 in
+    // active_record/relation.rb). The ceiling is the measure.
+    // MEASURED 1258 merging the two above.
+    // MEASURED 1259 with a windowed distinct grouped count counting its keys through `group_count_of` (+1, there too).
+    // MEASURED 1276 with `increment` / `decrement` and their bang forms (+17, in active_record/connection.rb): a column
+    // named at run time holds an Integer, a Float or a decimal, and the amount added is any of them, so the sum, the
+    // difference handed to `update_counters` and what that writes stay untyped. The ceiling is the measure.
+    // 1277 with `update_all` refusing an empty argument: it takes a Hash, an Array or SQL, and asks each `empty?`.
+    // MEASURED 1345 with `lower::core_ext_calls`' helpers (+68, in active_support_ext.rb): `in_groups_of`, `split`,
+    // `extract!` and the others hold elements of any class, as `index_by` and `excluding` beside them do. No strict
+    // target loads the file.
+    // MEASURED 1353 with `ActiveSupport::Digest` (+8 in active_support_digest.rb: `hash_digest_class` /
     // `hash_digest_class=` hold and call the configurable digest class).
-    const CEILING: usize = 1263;
+    const CEILING: usize = 1353;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

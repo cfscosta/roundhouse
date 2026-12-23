@@ -42,6 +42,7 @@ pub(crate) fn preloaded_constant(name: &str) -> bool {
 }
 
 mod rack_mini_profiler;
+mod paper_trail;
 mod rails_pulse;
 mod sitemap_generator;
 
@@ -55,6 +56,7 @@ pub(crate) struct GemPackage {
 }
 
 pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
+    paper_trail::PACKAGE,
     rack_mini_profiler::PACKAGE,
     rails_pulse::PACKAGE,
     sitemap_generator::PACKAGE,
@@ -114,7 +116,6 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "rest-client",
     "elastic_apm",
     "onelogin/ruby-saml",
-    "rails_pulse",
     "marcel",
 ];
 
@@ -128,7 +129,6 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str)] = &[
     ("marcel", "Marcel"),
     // Not every tree: the gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
     ("sitemap_generator", "SitemapGenerator"),
-    ("rails_pulse", "RailsPulse"),
 ];
 
 /// Whether the compiler's own tables have a Ruby-family tree declare or
@@ -146,7 +146,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 34] = [
+    const RUNTIME_GEMS: [(Marker, &str); 33] = [
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -228,6 +228,8 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
                 "ActionView::ViewHelpers.sanitize(",
                 "ActionView::ViewHelpers.strip_tags(",
                 "ActionView::ViewHelpers.auto_link(",
+                "Rails::HTML::Sanitizer::VERSION",
+                "Loofah::VERSION",
             ]),
             "rails-html-sanitizer",
         ),
@@ -280,9 +282,6 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // moderator: the real gem on this lane, its package
         // (`GEM_PACKAGES`) on spinel.
         (Marker::Constant("Rack::MiniProfiler"), "rack-mini-profiler"),
-        // Rails Pulse remote-mode telemetry: the real gem on ruby/jruby,
-        // its package (`GEM_PACKAGES`) on spinel.
-        (Marker::Constant("RailsPulse"), "rails_pulse"),
         // The compiled `config/sitemap.rb` (`ingest::sitemap_config`) reopens its Interpreter: the real gem on this
         // lane, its package (`GEM_PACKAGES`) on spinel.
         (Marker::Constant("SitemapGenerator"), "sitemap_generator"),
@@ -846,6 +845,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("yaml", GemFate::Stdlib),
     ("zlib", GemFate::Stdlib),
     // ── Modeled (each row names where) ───────────────────────────
+    ("activerecord-import", GemFate::Modeled), // lower/activerecord_import + runtime/gems/activerecord_import: import/import!/bulk_import/bulk_import! over records, hashes and rows (not recursive, synchronize, returning, validate_with_context, track_validation_failures, batch_progress); ruby family and spinel
     ("acts_as_tenant", GemFate::Modeled), // ingest/acts_as_tenant: acts_as_tenant -> belongs_to + dynamic default_scope + create stamp; validates_uniqueness_to_tenant; ActsAsTenant as CurrentAttributes (current_tenant, with_tenant, without_tenant); set_current_tenant_through_filter (not has_global_records/through/polymorphic/require_tenant/subdomain/immutability)
     ("acts_as_votable", GemFate::Modeled), // ingest/acts_as_votable: ActsAsVotable::Vote on `votes`; acts_as_votable/acts_as_voter macros -> votes_for/votes + vote_by/liked_by/unvote_by/update_cached_votes (not vote_up_for/get_voted/association extensions)
     // Not Modeled: the catalog types Addressable::URI, but no tree has a body for it, so it runs as the gem itself.
@@ -875,7 +875,10 @@ const FATES: &[(&str, GemFate)] = &[
     ("multi_json", GemFate::Modeled), // ingest/multi_json + lower/oj: on the oj adapter, dump on ruby, jruby and spinel; load, other adapters and every other target refused
     ("nokogiri", GemFate::Modeled),    // catalog/gems: Nokogiri
     ("oj", GemFate::Modeled),          // ingest/oj + lower/oj: under Oj.mimic_JSON, load/generate on ruby, jruby and spinel; dump and every other target refused
+    ("kt-paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine with ImageMagick styles; not S3 storage, processors or command options of the app's own, or expiring S3 URLs, each reported
+    ("paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine with ImageMagick styles; not S3 storage, processors or command options of the app's own, or expiring S3 URLs, each reported
     ("pagy", GemFate::Modeled),        // registry/controllers + analyze/body/pagy + runtime action_controller/pagy.rb: pagy(scope[, limit: n]) offset paginator, Pagy#series_nav/info_tag/readers (English); before 43, pagy9.rb: pagy/pagy_array(limit:, page:, items:), readers, series, vars[k], pagy_url_for, the overflow/array extras; other paginators/options/helpers refused
+    ("paper_trail", GemFate::Modeled), // runtime/gems/paper_trail: pure-Ruby config/request/has_paper_trail/VersionConcern package on Ruby, JRuby and Spinel
     ("pdf-reader", GemFate::Modeled),  // catalog/gems: PDF::Reader
     ("phlex", GemFate::Modeled), // ingest/phlex: never compiled from source; a component is refused until it is lowered
     ("phlex-rails", GemFate::Modeled), // as phlex
