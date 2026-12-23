@@ -2002,29 +2002,13 @@ if defined?(ActiveSupport::Notifications)
       # `keys`, iteration, equality, JSON serialization, and frozen-payload safety).
       class LazySqlPayload < Hash
         HASH_STORE = Hash.instance_method(:[]=)
-        HASH_FETCH = Hash.instance_method(:[])
-        HASH_KEY = Hash.instance_method(:key?)
         HASH_TO_H = Hash.instance_method(:to_h)
         HASH_EACH = Hash.instance_method(:each)
         HASH_EACH_VALUE = Hash.instance_method(:each_value)
 
-        def self.from_hash_mutable(hash, raw_sql = nil)
-          out = new(raw_sql || HASH_FETCH.bind_call(hash, :sql))
-          if hash.is_a?(LazySqlPayload)
-            hash.instance_variable_get(:@__rh_raw_sql).tap { |r| out.instance_variable_set(:@__rh_raw_sql, r) unless r.nil? }
-            HASH_EACH.bind_call(hash) { |k, v| HASH_STORE.bind_call(out, k, v) }
-            out.instance_variable_set(:@__rh_binds_pending, hash.instance_variable_get(:@__rh_binds_pending))
-            out.instance_variable_set(:@__rh_sql_pending, hash.instance_variable_get(:@__rh_sql_pending))
-            out.instance_variable_set(:@__rh_sql_wc_cols, hash.instance_variable_get(:@__rh_sql_wc_cols))
-            out.instance_variable_set(:@__rh_sql_wc_tbl, hash.instance_variable_get(:@__rh_sql_wc_tbl))
-          else
-            hash.each { |k, v| out[k] = v }
-          end
-          out
-        end
-
         def self.from_hash(hash, raw_sql = nil)
-          out = from_hash_mutable(hash, raw_sql)
+          out = new(raw_sql || hash[:sql])
+          hash.each { |k, v| out[k] = v }
           out.freeze if hash.frozen?
           out
         end
@@ -2033,74 +2017,34 @@ if defined?(ActiveSupport::Notifications)
           super()
           @__rh_raw_sql = raw_sql
           @__rh_binds_pending = true
-          @__rh_sql_pending = false
-          @__rh_sql_wc_cols = nil
-          @__rh_sql_wc_tbl = nil
         end
 
         def initialize_copy(orig)
           super
           @__rh_raw_sql = orig.instance_variable_get(:@__rh_raw_sql)
           @__rh_binds_pending = orig.instance_variable_get(:@__rh_binds_pending)
-          @__rh_sql_pending = orig.instance_variable_get(:@__rh_sql_pending)
-          @__rh_sql_wc_cols = orig.instance_variable_get(:@__rh_sql_wc_cols)
-          @__rh_sql_wc_tbl = orig.instance_variable_get(:@__rh_sql_wc_tbl)
         end
-
-        def __rh_defer_sql_normalization(wc_cols, wc_tbl)
-          return self if frozen?
-          raw = @__rh_raw_sql || super_fetch_sql
-          return self unless raw.is_a?(String)
-          @__rh_raw_sql = raw
-          @__rh_sql_wc_cols = wc_cols
-          @__rh_sql_wc_tbl = wc_tbl
-          @__rh_sql_pending = true
-          self
-        end
-
-        def __rh_pending?
-          @__rh_binds_pending || @__rh_sql_pending
-        end
-        private :__rh_pending?
 
         def __rh_compute_binds
           ActiveSupport::Notifications.sql_binds_for(@__rh_raw_sql || super_fetch_sql)
         end
         private :__rh_compute_binds
 
-        def __rh_compute_sql
-          raw = @__rh_raw_sql || super_fetch_sql
-          if ActiveSupport::Notifications.respond_to?(:_rh_normalize_notification_sql)
-            ActiveSupport::Notifications._rh_normalize_notification_sql(raw, @__rh_sql_wc_cols, @__rh_sql_wc_tbl)
-          else
-            raw
-          end
-        end
-        private :__rh_compute_sql
-
         def super_fetch_sql
-          HASH_FETCH.bind_call(self, :sql)
+          Hash.instance_method(:[]).bind_call(self, :sql)
         end
         private :super_fetch_sql
 
         def __rh_materialize_hash
-          return self unless __rh_pending?
-          binds_val = @__rh_binds_pending ? __rh_compute_binds : nil
-          sql_val = @__rh_sql_pending ? __rh_compute_sql : nil
+          return self unless @__rh_binds_pending
+          val = __rh_compute_binds
           if frozen?
             out = HASH_TO_H.bind_call(self)
-            out[:binds] = binds_val if @__rh_binds_pending
-            out[:sql] = sql_val if @__rh_sql_pending
+            out[:binds] = val
             out
           else
-            if @__rh_binds_pending
-              @__rh_binds_pending = false
-              HASH_STORE.bind_call(self, :binds, binds_val)
-            end
-            if @__rh_sql_pending
-              @__rh_sql_pending = false
-              HASH_STORE.bind_call(self, :sql, sql_val)
-            end
+            @__rh_binds_pending = false
+            HASH_STORE.bind_call(self, :binds, val)
             self
           end
         end
@@ -2114,13 +2058,6 @@ if defined?(ActiveSupport::Notifications)
               HASH_STORE.bind_call(self, :binds, val)
             end
             return val
-          elsif key == :sql && @__rh_sql_pending
-            val = __rh_compute_sql
-            unless frozen?
-              @__rh_sql_pending = false
-              HASH_STORE.bind_call(self, :sql, val)
-            end
-            return val
           end
           super
         end
@@ -2128,10 +2065,6 @@ if defined?(ActiveSupport::Notifications)
         def []=(key, val)
           return super if frozen?
           @__rh_binds_pending = false if key == :binds
-          if key == :sql
-            @__rh_sql_pending = false
-            @__rh_raw_sql = val if @__rh_raw_sql.nil?
-          end
           super
         end
         alias store []=
@@ -2142,25 +2075,18 @@ if defined?(ActiveSupport::Notifications)
             val = __rh_compute_binds
             @__rh_binds_pending = false
             return val
-          elsif key == :sql && @__rh_sql_pending
-            return super if frozen?
-            val = __rh_compute_sql
-            @__rh_sql_pending = false
-            super
-            return val
           end
           super
         end
 
         def fetch(key, *args, &block)
           return self[:binds] if key == :binds && @__rh_binds_pending
-          return self[:sql] if key == :sql && @__rh_sql_pending
           super
         end
 
         def dig(key, *rest)
-          if (key == :binds && @__rh_binds_pending) || (key == :sql && @__rh_sql_pending)
-            val = self[key]
+          if key == :binds && @__rh_binds_pending
+            val = self[:binds]
             return rest.empty? ? val : (val.nil? ? nil : val.dig(*rest))
           end
           super
@@ -2187,40 +2113,37 @@ if defined?(ActiveSupport::Notifications)
         end
 
         def slice(*ks)
-          return super unless (@__rh_binds_pending && ks.include?(:binds)) || (@__rh_sql_pending && ks.include?(:sql))
+          return super unless @__rh_binds_pending && ks.include?(:binds)
           __rh_materialize_hash.slice(*ks)
         end
 
         def except(*ks)
-          return super unless __rh_pending?
-          if (!@__rh_binds_pending || ks.include?(:binds)) && (!@__rh_sql_pending || ks.include?(:sql))
-            return Hash.instance_method(:except).bind_call(self, *ks)
-          end
+          return super unless @__rh_binds_pending
+          return Hash.instance_method(:except).bind_call(self, *ks) if ks.include?(:binds)
           __rh_materialize_hash.except(*ks)
         end
 
         def values_at(*ks)
-          return super unless (@__rh_binds_pending && ks.include?(:binds)) || (@__rh_sql_pending && ks.include?(:sql))
+          return super unless @__rh_binds_pending && ks.include?(:binds)
           __rh_materialize_hash.values_at(*ks)
         end
 
         def fetch_values(*ks, &block)
-          return super unless (@__rh_binds_pending && ks.include?(:binds)) || (@__rh_sql_pending && ks.include?(:sql))
+          return super unless @__rh_binds_pending && ks.include?(:binds)
           __rh_materialize_hash.fetch_values(*ks, &block)
         end
 
         def assoc(key)
           return [:binds, self[:binds]] if key == :binds && @__rh_binds_pending
-          return [:sql, self[:sql]] if key == :sql && @__rh_sql_pending
           super
         end
 
         def values
-          __rh_pending? ? __rh_materialize_hash.values : super
+          @__rh_binds_pending ? __rh_materialize_hash.values : super
         end
 
         def each(&block)
-          return super unless __rh_pending?
+          return super unless @__rh_binds_pending
           HASH_EACH.bind_call(__rh_materialize_hash, &block)
         end
         alias each_pair each
@@ -2233,12 +2156,12 @@ if defined?(ActiveSupport::Notifications)
         end
 
         def each_value(&block)
-          return super unless __rh_pending?
+          return super unless @__rh_binds_pending
           HASH_EACH_VALUE.bind_call(__rh_materialize_hash, &block)
         end
 
         def merge(*others, &block)
-          return super unless __rh_pending?
+          return super unless @__rh_binds_pending
           return __rh_materialize_hash.merge(*others, &block) if block
           out = dup
           others.each do |other|
@@ -2248,19 +2171,19 @@ if defined?(ActiveSupport::Notifications)
         end
 
         def select(&block)
-          __rh_pending? ? __rh_materialize_hash.select(&block) : super
+          @__rh_binds_pending ? __rh_materialize_hash.select(&block) : super
         end
 
         def reject(&block)
-          __rh_pending? ? __rh_materialize_hash.reject(&block) : super
+          @__rh_binds_pending ? __rh_materialize_hash.reject(&block) : super
         end
 
         def transform_values(&block)
-          __rh_pending? ? __rh_materialize_hash.transform_values(&block) : super
+          @__rh_binds_pending ? __rh_materialize_hash.transform_values(&block) : super
         end
 
         def transform_keys(&block)
-          __rh_pending? ? __rh_materialize_hash.transform_keys(&block) : super
+          @__rh_binds_pending ? __rh_materialize_hash.transform_keys(&block) : super
         end
 
         def to_h(&block)
@@ -2269,19 +2192,19 @@ if defined?(ActiveSupport::Notifications)
         end
 
         def to_hash
-          __rh_pending? ? to_h : self
+          @__rh_binds_pending ? to_h : self
         end
 
         def ==(other)
-          __rh_pending? ? to_h == other : super
+          @__rh_binds_pending ? to_h == other : super
         end
 
         def eql?(other)
-          __rh_pending? ? to_h.eql?(other) : super
+          @__rh_binds_pending ? to_h.eql?(other) : super
         end
 
         def inspect
-          __rh_pending? ? to_h.inspect : super
+          @__rh_binds_pending ? to_h.inspect : super
         end
         alias to_s inspect
 

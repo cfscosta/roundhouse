@@ -769,6 +769,17 @@ module ActiveRecord
       return hit unless hit.nil?
       specs = _rh_hydrate_specs
       pk = primary_key.to_s
+      api_writers = nil
+      if respond_to?(:schema_attribute_api_names)
+        api_names = schema_attribute_api_names
+        if api_names && !api_names.empty?
+          api_writers = {}
+          api_names.each do |a|
+            w = :"#{a}="
+            api_writers[a.to_s] = w if method_defined?(w)
+          end
+        end
+      end
       # Last column wins for duplicate names, matching `SqliteAdapter.each_row`.
       last_col_idx = {}
       i = 0
@@ -779,13 +790,18 @@ module ActiveRecord
       end
       col_ops = []
       alias_ops = []
+      declared_ops = []
       present = {}
       last_col_idx.each do |col_name, idx|
         if (spec = specs[col_name])
           present[col_name] = true
           col_ops << [idx, spec[0], spec[1]].freeze
         else
-          alias_ops << [idx, col_name.freeze, types ? types[idx] : nil].freeze
+          col_type = types ? types[idx] : nil
+          if api_writers && (writer = api_writers[col_name])
+            declared_ops << [idx, writer, col_type].freeze
+          end
+          alias_ops << [idx, col_name.freeze, col_type].freeze
         end
       end
       missing = []
@@ -794,7 +810,12 @@ module ActiveRecord
         missing << c unless present.key?(s) || s == pk
       end
       unloaded = missing.empty? ? nil : missing.freeze
-      plan = [col_ops.freeze, alias_ops.empty? ? nil : alias_ops.freeze, unloaded].freeze
+      plan = [
+        col_ops.freeze,
+        alias_ops.empty? ? nil : alias_ops.freeze,
+        unloaded,
+        declared_ops.empty? ? nil : declared_ops.freeze
+      ].freeze
       cache.clear if cache.size >= 64
       cache[key] = plan
     end
@@ -806,6 +827,7 @@ module ActiveRecord
       col_ops = plan[0]
       alias_ops = plan[1]
       unloaded = plan[2]
+      declared_ops = plan[3]
       rec.instance_variable_set(:@__unloaded_columns, unloaded) unless unloaded.nil?
       i = 0
       n = col_ops.length
@@ -849,10 +871,19 @@ module ActiveRecord
         m = alias_ops.length
         while j < m
           aop = alias_ops[j]
-          aliases[aop[1]] = Db._row_value(raw[aop[0]], aop[2])
+          aliases[aop[1]] = ::Db._row_value(raw[aop[0]], aop[2])
           j += 1
         end
         rec.instance_variable_set(:@__selected_aliases, aliases)
+      end
+      if declared_ops
+        k = 0
+        dn = declared_ops.length
+        while k < dn
+          dop = declared_ops[k]
+          rec.send(dop[1], ::Db._row_value(raw[dop[0]], dop[2]))
+          k += 1
+        end
       end
       if track_dirty
         if respond_to?(:_rh_lazy_dirty_eligible?) && _rh_lazy_dirty_eligible?
@@ -1791,31 +1822,15 @@ if defined?(ActiveSupport::Notifications)
           qn = Thread.current[:__rh_sql_query_name]
           qn && qn != "SQL" ? qn : nil
         end
-        wc_cols = Thread.current[:__rh_sql_wildcard_cols]
-        wc_tbl = Thread.current[:__rh_sql_wildcard_table]
-        if defined?(ActiveSupport::Notifications::LazySqlPayload)
-          if payload.is_a?(ActiveSupport::Notifications::LazySqlPayload) && !payload.frozen?
-            payload[:name] = new_name if new_name
-            payload.__rh_defer_sql_normalization(wc_cols, wc_tbl)
-          elsif payload.key?(:sql) || new_name
-            was_frozen = payload.frozen?
-            lazy = ActiveSupport::Notifications::LazySqlPayload.from_hash_mutable(payload)
-            lazy[:name] = new_name if new_name
-            lazy.__rh_defer_sql_normalization(wc_cols, wc_tbl)
-            lazy.freeze if was_frozen
-            payload = lazy
+        orig_sql = payload[:sql]
+        norm_sql = orig_sql ? _rh_normalize_notification_sql(orig_sql) : nil
+        if new_name || (norm_sql && !norm_sql.equal?(orig_sql))
+          payload = payload.dup
+          if !payload.is_a?(ActiveSupport::Notifications::LazySqlPayload) && !payload.key?(:binds) && orig_sql && respond_to?(:sql_binds_for)
+            payload[:binds] = sql_binds_for(orig_sql)
           end
-        else
-          orig_sql = payload[:sql]
-          norm_sql = orig_sql ? _rh_normalize_notification_sql(orig_sql, wc_cols, wc_tbl) : nil
-          if new_name || (norm_sql && !norm_sql.equal?(orig_sql))
-            payload = payload.dup
-            if !payload.key?(:binds) && orig_sql && respond_to?(:sql_binds_for)
-              payload[:binds] = sql_binds_for(orig_sql)
-            end
-            payload[:name] = new_name if new_name
-            payload[:sql] = norm_sql if norm_sql && !norm_sql.equal?(orig_sql)
-          end
+          payload[:name] = new_name if new_name
+          payload[:sql] = norm_sql if norm_sql && !norm_sql.equal?(orig_sql)
         end
       end
       super(name, started, finished, payload)

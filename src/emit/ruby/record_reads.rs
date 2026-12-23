@@ -710,13 +710,20 @@ fn models_eligible_for_lazy_dirty(lcs: &[LibraryClass], library: &[LibraryClass]
         return models;
     }
     let blocks_lazy = |c: &LibraryClass| {
-        c.methods.iter().any(|m| {
-            m.receiver == MethodReceiver::Instance
-                && match m.name.as_str() {
-                    "_typed_store_stored" => true,
-                    "attributes" | "_attributes_snapshot" => !m.name_span.is_synthetic(),
-                    _ => false,
-                }
+        c.methods.iter().any(|m| match m.receiver {
+            MethodReceiver::Instance => match m.name.as_str() {
+                "_typed_store_stored" => true,
+                "attributes" | "_attributes_snapshot" => !m.name_span.is_synthetic(),
+                _ => false,
+            },
+            // A callable virtual-attribute default (`def self.__default_<attr>`)
+            // can yield record-specific values; reconstructing another instance
+            // for the Dirty baseline would re-evaluate it. Constant literal
+            // defaults remain safe.
+            MethodReceiver::Class => {
+                m.name.as_str().starts_with("__default_")
+                    && !matches!(&*m.body.node, ExprNode::Lit { .. })
+            }
         }) || c.unknown_calls.iter().any(|u| {
             unknown_call_mentions(u, "attributes")
                 || unknown_call_mentions(u, "_attributes_snapshot")

@@ -1,6 +1,10 @@
 //! CRuby hydration, lazy Dirty baseline, partial SELECT, JSON::Coder, SQL join splitting,
 //! deferred SQL payload normalization, and UTC zone fast-path regressions.
 
+#[path = "support/prerequisite.rs"]
+#[allow(dead_code)]
+mod prerequisite;
+
 #[path = "support/emit_and_run.rs"]
 #[allow(dead_code)]
 mod emit_and_run;
@@ -48,6 +52,16 @@ end
 const NOTE: &str = r#"class Note < ApplicationRecord
   belongs_to :folder, optional: true, counter_cache: true
   normalizes :code, with: ->(v) { v.strip.downcase }
+  attribute :comments_total, :integer
+end
+"#;
+
+const STAMPED: &str = r#"class Stamped < ApplicationRecord
+  self.table_name = "hooks"
+  def self.next_stamp
+    @seq = (@seq || 0) + 1
+  end
+  attribute :stamp, :integer, default: -> { Stamped.next_stamp }
 end
 "#;
 
@@ -111,6 +125,7 @@ fn app() -> emit_and_run::Overlay {
         )
         .write("app/models/folder.rb", FOLDER)
         .write("app/models/note.rb", NOTE)
+        .write("app/models/stamped.rb", STAMPED)
         .write("app/models/hook.rb", HOOK)
         .write("app/models/custom_init_base.rb", CUSTOM_INIT_BASE)
         .write("app/models/custom_init.rb", CUSTOM_INIT)
@@ -213,6 +228,12 @@ car = Car.create!(make: "Honda")
 v = Vehicle.find(car.id)
 raise "STI subclass hydration broken: #{v.class}" unless v.is_a?(Car)
 
+# Callable virtual-attribute default stays unchanged on Dirty checks.
+sh = Hook.create!(label: "stamped")
+st = Stamped.find(sh.id)
+_ = st.stamp
+raise "callable default made untouched record dirty: #{st.changes.inspect}" if st.changed?
+
 # Pluck decoding by Symbol works cleanly.
 plucked = Note.where(id: n1.id).pluck(:meta, :tags)
 raise "pluck decode failed: #{plucked.inspect}" unless plucked == [[{ "a" => 99 }, ["x", "y", "w"]]]
@@ -276,9 +297,10 @@ r2.body = "Temp"
 r2.restore_attributes([:body])
 raise "r2 :body should be unloaded again" if r2.has_attribute?(:body)
 
-# SQL aliases work through _hydrate_selected_all.
-aliased = Note.select("notes.id, notes.title, LENGTH(notes.title) AS title_len").order(:id).first
+# SQL aliases work through _hydrate_selected_all, including declared attributes with casting writers.
+aliased = Note.select("notes.id, notes.title, LENGTH(notes.title) AS title_len, '007' AS comments_total").order(:id).first
 raise "alias reader mismatch: #{aliased.title_len.inspect}" unless aliased.title_len == 6 && aliased[:title_len] == 6 && aliased.has_attribute?(:title_len)
+raise "declared attribute cast mismatch: #{[aliased.comments_total, aliased[:comments_total]].inspect}" unless aliased.comments_total == 7 && aliased[:comments_total] == 7
 
 # QueryCache replay works with _hydrate_selected_all.
 ActiveRecord::Base.cache do
@@ -314,6 +336,16 @@ raise "json NaN must encode as null" unless parsed["nan"].nil?
 raise "json Infinity must encode as null" unless parsed["inf"].nil?
 raise "json nested record mismatch: #{parsed['nested'].inspect}" unless parsed["nested"][0]["custom"]["code"] == "j1"
 
+# Key context uses to_s (not as_json), and String subclasses honor custom as_json.
+key_obj = Object.new
+key_obj.define_singleton_method(:to_s) { "key_name" }
+key_obj.define_singleton_method(:as_json) { |_opts = nil| "wrong_key" }
+custom_str_cls = Class.new(String) do
+  def as_json(_opts = nil) = "display:#{self}"
+end
+encoded_sub = ActionController::JsonRender.encode({ key_obj => custom_str_cls.new("raw") })
+raise "JSON::Coder key/String-subclass mismatch: #{encoded_sub}" unless encoded_sub == '{"key_name":"display:raw"}'
+
 # 2. split_join_clauses fast path parity (simple, chained, comments, strings, parens, unclosed).
 rel = Note.all
 cases = [
@@ -340,28 +372,27 @@ cases.each do |sql, want|
   raise "split_join_clauses mismatch for #{sql.inspect}: got #{got.inspect}, want #{want.inspect}" unless got == want
 end
 
-# 3. Deferred SQL normalization in LazySqlPayload (including frozen payloads).
+# 3. Normalized SQL in LazySqlPayload is visible through to_a, **payload, and [] (including frozen payloads).
 captured = []
 sub = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
   captured << payload
 end
 begin
-  Note.where(code: "j1").to_a
+  Note.count
 ensure
   ActiveSupport::Notifications.unsubscribe(sub)
 end
 raise "no sql.active_record notification captured" if captured.empty?
 payload = captured.last
 raise "payload should be LazySqlPayload" unless payload.is_a?(ActiveSupport::Notifications::LazySqlPayload)
-# Name/cached reads do not force SQL normalization.
-_ = payload[:name]
-_ = payload[:cached]
-raise "sql was normalized eagerly" if payload.instance_variable_get(:@__rh_defer_sql_normalization) == false
-# Freezing before reading :sql/:binds still works cleanly.
+# Native Hash conversions before any indexed read must see the same normalized SQL as payload[:sql].
+from_to_a = Hash[payload.to_a][:sql]
+from_splat = (lambda { |**kw| kw[:sql] }).call(**payload)
 payload.freeze
 sql_val = payload[:sql]
 binds_val = payload[:binds]
-raise "frozen payload :sql invalid: #{sql_val.inspect}" unless sql_val.is_a?(String) && sql_val.include?("SELECT")
+raise "to_a SQL mismatch: #{from_to_a.inspect} vs #{sql_val.inspect}" unless from_to_a == sql_val && sql_val.include?("SELECT")
+raise "**payload SQL mismatch: #{from_splat.inspect} vs #{sql_val.inspect}" unless from_splat == sql_val
 raise "frozen payload :binds invalid: #{binds_val.inspect}" unless binds_val.is_a?(Array)
 
 # 4. UTC fast path in ActiveSupport.present_db / present_in_zone.
@@ -389,4 +420,71 @@ puts "ok"
 "##,
         )
         .assert_passes();
+}
+
+#[test]
+fn normalizes_hydration_and_dirty_match_rails() {
+    let contract = r##"
+n1 = Note.create!(code: "  AB-1  ", title: "First")
+exec_sql("INSERT INTO notes (code, title, pinned, score, created_at, updated_at) VALUES ('  RAW-2  ', 'Second', 0, 1.25, '2026-01-01 00:00:00', '2026-01-01 00:00:00')")
+raw_note = Note.where(title: "Second").first
+fetched_code = raw_note.code
+fetched_changed = raw_note.changed?
+raw_note.code = "  CLEAN-2  "
+assigned_code = raw_note.code
+changes_before_save = raw_note.changes["code"]
+raw_note.save!
+saved_change = raw_note.saved_changes["code"]
+reloaded_code = Note.find(raw_note.id).code
+puts [n1.code, fetched_code, fetched_changed, assigned_code, changes_before_save, saved_change, reloaded_code].inspect
+"##;
+
+    let emitted = app().run_ruby(&format!("def exec_sql(sql) = Db.exec(sql)\n{contract}"));
+    emitted.assert_passes();
+    let emitted_line = emitted.stdout.lines().last().unwrap_or("").trim().to_string();
+
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/rails_oracle.rb");
+    let rails_script = format!(
+        r#"
+require {helper:?}
+unless RailsOracle.available?("activerecord", sqlite3: ">= 2.9")
+  puts "skip: Rails oracle and sqlite3 are unavailable"
+  exit
+end
+RailsOracle.activate("activerecord", sqlite3: ">= 2.9")
+require "active_record"
+ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:")
+ActiveRecord::Schema.verbose = false
+ActiveRecord::Schema.define do
+  create_table "notes", force: :cascade do |t|
+    t.integer "folder_id"
+    t.string "code", null: false
+    t.string "title", null: false
+    t.text "body"
+    t.boolean "pinned", default: false, null: false
+    t.float "score", default: 0.0, null: false
+    t.json "meta"
+    t.string "tags"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+  end
+end
+class Note < ActiveRecord::Base
+  normalizes :code, with: ->(v) {{ v.strip.downcase }}
+end
+def exec_sql(sql)
+  ActiveRecord::Base.connection.execute(sql)
+end
+{contract}
+"#
+    );
+    let out = emit_and_run::ruby().args(["-e", &rails_script]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let rails_stdout = String::from_utf8_lossy(&out.stdout);
+    if rails_stdout.contains("skip:") {
+        prerequisite::missing(rails_stdout.trim());
+        return;
+    }
+    let rails_line = rails_stdout.lines().last().unwrap_or("").trim();
+    assert_eq!(emitted_line, rails_line, "emitted vs native Rails normalizes hydration parity");
 }

@@ -21,14 +21,16 @@ module ActionController
       # Single-pass C encoder for plain Hash/Array/String/Integer/Float/Symbol/
       # bool/nil payloads that also handles Time and custom as_json leaves
       # without raising JSON::GeneratorError or cloning parent Hashes.
-      FAST_CODER = ::JSON::Coder.new do |obj|
+      FAST_CODER = ::JSON::Coder.new do |obj, is_key = false|
+        next obj.to_s if is_key
         case obj
         when ::Time
           obj.respond_to?(:as_json) ? obj.as_json : obj.iso8601(3)
         when ::Hash, ::Array
           jsonify_structural(obj)
         when ::String
-          ::String.new(obj)
+          val = obj.respond_to?(:as_json) ? obj.as_json : obj
+          val.is_a?(::String) ? ::String.new(val) : jsonify_structural(val)
         when ::Float
           obj.finite? ? obj : nil
         else
