@@ -1968,6 +1968,25 @@ fn turbo_stream_collection_fragment(
     Some(out)
 }
 
+/// A frame's arguments, its options' values with them: a route helper there takes the record's id as anywhere else.
+fn frame_args(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
+    args.iter()
+        .map(|a| match &*a.node {
+            ExprNode::Hash { entries, kwargs } => Expr {
+                node: Box::new(ExprNode::Hash {
+                    entries: entries
+                        .iter()
+                        .map(|(k, v)| (k.clone(), rewrite_helpers_in_expr(v, ctx)))
+                        .collect(),
+                    kwargs: *kwargs,
+                }),
+                ..a.clone()
+            },
+            _ => rewrite_helpers_in_expr(a, ctx),
+        })
+        .collect()
+}
+
 /// `turbo_frame_tag <ids…>[, opts][ do … end]` → the `<turbo-frame …>`
 /// element, the walked block body, and the closing tag — the same
 /// open/walk/close splice `emit_tag_builder_inline` does, against the
@@ -1985,13 +2004,7 @@ fn turbo_stream_collection_fragment(
 /// `turbo_frames::frame_open_parts`), which leaves the call to the
 /// generic paths below rather than inventing an id.
 fn emit_turbo_frame_tag(args: &[Expr], block: Option<&Expr>, ctx: &ViewCtx) -> Option<Vec<Expr>> {
-    let args: Vec<Expr> = args
-        .iter()
-        .map(|a| match &*a.node {
-            ExprNode::Hash { .. } => a.clone(),
-            _ => rewrite_helpers_in_expr(a, ctx),
-        })
-        .collect();
+    let args = frame_args(args, ctx);
     let is_record = |e: &Expr| super::turbo_frames::names_a_record(e, &ctx.model_singulars);
     let parts = super::turbo_frames::frame_open_parts(&args, &is_record)?;
     let mut out = vec![accumulator_append_call(
@@ -2022,22 +2035,7 @@ fn emit_turbo_frame_tag_value(e: &Expr, ctx: &ViewCtx) -> Option<(Vec<Expr>, Exp
     if method.as_str() != "turbo_frame_tag" || ctx.is_local("turbo_frame_tag") {
         return None;
     }
-    let rewritten_args: Vec<Expr> = args
-        .iter()
-        .map(|a| match &*a.node {
-            ExprNode::Hash { entries, kwargs } => Expr {
-                node: Box::new(ExprNode::Hash {
-                    entries: entries
-                        .iter()
-                        .map(|(k, v)| (k.clone(), rewrite_helpers_in_expr(v, ctx)))
-                        .collect(),
-                    kwargs: *kwargs,
-                }),
-                ..a.clone()
-            },
-            _ => rewrite_helpers_in_expr(a, ctx),
-        })
-        .collect();
+    let rewritten_args = frame_args(args, ctx);
     let is_record = |arg: &Expr| super::turbo_frames::names_a_record(arg, &ctx.model_singulars);
     let parts = super::turbo_frames::frame_open_parts(&rewritten_args, &is_record)?;
     if let Some(ExprNode::Lambda { params, extra_params, body, .. }) = block.as_ref().map(|b| &*b.node) {
@@ -3262,6 +3260,7 @@ mod tests {
             hidden_autocomplete: false,
             nested_attributes: Default::default(),
             form_with_entry: false,
+            dynamic_form_fields: false,
             app_has_custom_any: false,
             app_has_own_blank: false,
             ground_blank_calls: false,

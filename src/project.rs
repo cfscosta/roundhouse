@@ -13762,6 +13762,13 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
             active_record.push_str("require_relative \"gems/paperclip/storing\"\n");
         }
     }
+    if app.paperclip_stores {
+        let (_, public) = files
+            .iter_mut()
+            .find(|(p, _)| p == "runtime/public_files.rb")
+            .ok_or("spinel tree has no runtime/public_files.rb to serve a stored file from")?;
+        public.push_str("\nActionController::PublicFiles.watch!\n");
+    }
     if !app.paperclip_stores {
         files.retain(|(p, _)| !p.starts_with("runtime/gems/paperclip/storing."));
     }
