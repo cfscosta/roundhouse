@@ -4,7 +4,7 @@ use super::paperclip_app::{SCRIPT, app};
 
 #[test]
 fn an_attachment_is_read_as_the_gem_reads_it() {
-    app().run_ruby(SCRIPT).assert_runs_reporting("storing, processing and deleting its file is not modeled");
+    app().run_ruby(SCRIPT).assert_runs_reporting("storing its file under `storage:` is not modeled");
 }
 
 /// The reader is there; what would store a file is still an error, on the declaration and where it is called.
@@ -13,13 +13,9 @@ fn what_the_runtime_does_not_do_stays_reported() {
     let runner = "class Runner\n  def show\n    Pic.create!.photo.url(:thumb)\n  end\n\n  def again\n    Pic.create!.photo.reprocess!\n  end\nend\n";
     let errors = app().write("app/models/runner.rb", runner).check_errors();
     let of = |text: &str| errors.iter().filter(|e| e.contains(text)).count();
-    assert_eq!(of("storing, processing and deleting its file is not modeled"), 6, "{errors:#?}");
+    assert_eq!(of("storing its file under `storage:` is not modeled"), 1, "{errors:#?}");
     assert_eq!(of("reprocess! lacks a shared runtime"), 1, "{errors:#?}");
-    assert_eq!(errors.len(), 7, "{errors:#?}");
-
-    let store = "class Runner\n  def store(file)\n    pic = Pic.create!\n    pic.photo = file\n  end\nend\n";
-    let (_, errors) = app().write("app/models/runner.rb", store).emit(roundhouse::project::BuildTarget::Ruby);
-    assert!(errors.iter().any(|e| e.contains("has_attached_file")), "{errors:#?}");
+    assert_eq!(errors.len(), 2, "{errors:#?}");
 }
 
 /// A local assigned twice has no one value to write into the reader: the declaration keeps the error it had.
@@ -63,7 +59,7 @@ fn a_view_asks_the_attachment_whether_it_is_there() {
         )
         .write("test/controllers/pics_controller_test.rb", VIEW_TEST)
         .run_test("test/controllers/pics_controller_test.rb")
-        .assert_runs_reporting("storing, processing and deleting its file is not modeled");
+        .assert_passes();
 }
 
 /// A setting that reads a local of its file has nothing to read at boot.
@@ -94,5 +90,5 @@ fn a_roda_tree_keeps_the_declarations_to_convert() {
     for kept in ["# ROUNDHOUSE-TODO: unconverted: has_attached_file", "# ROUNDHOUSE-TODO: unconverted: validates_attachment_size", "# ROUNDHOUSE-TODO: unconverted: do_not_validate_attachment_file_type", "def photo?", "def to_param"] {
         assert!(upload.contains(kept), "{kept}: {upload}");
     }
-    assert!(!upload.contains("Paperclip::"), "{upload}");
+    assert!(!upload.contains("Paperclip::") && !upload.contains("def photo=") && !upload.contains("_photo_file"), "{upload}");
 }

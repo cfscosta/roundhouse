@@ -771,6 +771,111 @@ module ActiveSupport
     list.map { |element| element[keys[0]] }
   end
 
+  # The receiver-first forms of ActiveSupport's Array, String, Hash and Integer methods (`lower::core_ext_calls`).
+  def self.array_from(list, position)
+    list[position, list.length] || []
+  end
+
+  def self.array_to(list, position)
+    return list.take(position + 1) if position >= 0
+
+    list[0..position] || []
+  end
+
+  def self.in_groups_of(list, number, fill_with = nil)
+    raise ArgumentError, "Group size must be a positive integer, was #{number.inspect}" if number.to_i <= 0
+
+    # `to_a` here and below: the list may be a Relation, which Rails has delegate these to its records.
+    padded = list.to_a.dup
+    unless fill_with == false
+      while padded.length % number != 0
+        padded << fill_with
+      end
+    end
+    groups = padded.each_slice(number).to_a
+    return groups unless block_given?
+
+    groups.each { |group| yield group }
+    padded
+  end
+
+  def self.in_groups(list, number, fill_with = nil)
+    list = list.to_a
+    division = list.length / number
+    modulo = list.length % number
+    groups = []
+    start = 0
+    number.times do |index|
+      length = division + (modulo > 0 && modulo > index ? 1 : 0)
+      group = list[start, length] || []
+      group << fill_with if fill_with != false && modulo > 0 && length == division
+      groups << group
+      start = start + length
+    end
+    groups.each { |group| yield group } if block_given?
+    groups
+  end
+
+  def self.array_split(list, value = nil)
+    array_split_by(list) { |element| element == value }
+  end
+
+  def self.array_split_by(list)
+    groups = []
+    group = []
+    # Not the list itself: the block may change it, and Rails walks a copy.
+    list.to_a.dup.each do |element|
+      if yield element
+        groups << group
+        group = []
+      else
+        group << element
+      end
+    end
+    groups << group
+  end
+
+  def self.array_extract!(list)
+    extracted = []
+    list.reject! do |element|
+      taken = yield element
+      extracted << element if taken
+      taken
+    end
+    extracted
+  end
+
+  def self.in_order_of(list, series, filter)
+    return list.sort_by { |element| series.index(yield(element)) || series.length } unless filter
+
+    groups = list.group_by { |element| yield element }
+    ordered = []
+    series.each { |value| ordered.concat(groups[value] || []) }
+    ordered
+  end
+
+  def self.string_from(text, position)
+    text[position, text.length]
+  end
+
+  def self.string_to(text, position)
+    position = position + text.length if position < 0
+    text[0, position + 1] || +""
+  end
+
+  def self.hash_slice!(hash, keys)
+    omitted = hash.except(*keys)
+    kept = hash.slice(*keys)
+    # Not `replace`: it takes the default of the Hash it is given.
+    hash.clear
+    kept.each { |key, value| hash[key] = value }
+    omitted
+  end
+
+  def self.multiple_of?(number, divisor)
+    divisor == 0 ? number == 0 : number % divisor == 0
+  end
+
   # AS `Enumerable#many?`: the materialized no-block form is a length
   # check; the block form counts matches and stops at the second hit.
   # Another core_ext reopen the transpiled runtimes cannot host — same

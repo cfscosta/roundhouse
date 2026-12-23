@@ -1925,6 +1925,19 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         .get_mut(&ClassId(Symbol::from("File")))
         .expect("File registered above")
         .parent = Some(ClassId(Symbol::from("IO")));
+    // Not under File: a Tempfile delegates to one, and `is_a?(File)` is false.
+    register_stdlib_class(classes, "Tempfile", &[
+        ("new", class("Tempfile")), ("create", Ty::Untyped), ("open", Ty::Untyped),
+    ], &[
+        ("path", Ty::Str), ("to_path", Ty::Str),
+        ("size", Ty::Int), ("length", Ty::Int),
+        ("read", Ty::Str), ("write", Ty::Int),
+        ("puts", Ty::Nil), ("print", Ty::Nil), ("<<", Ty::Untyped),
+        ("rewind", Ty::Int), ("flush", Ty::Untyped), ("binmode", Ty::Untyped),
+        ("close", Ty::Nil), ("close!", Ty::Nil), ("closed?", Ty::Bool),
+        ("unlink", Ty::Untyped), ("delete", Ty::Untyped),
+        ("open", Ty::Untyped), ("fileno", Ty::Int),
+    ]);
     // `require "pty"`. `PTY.spawn`'s return is a send special case: its
     // block form answers nil; block yields are typed in `block_params_for`.
     register_stdlib_class(classes, "PTY", &[], &[]);

@@ -215,6 +215,7 @@ if [ -n "$dump" ]; then
 fi
 echo run >> "$RUNS"
 [ -f "$(dirname "$entry")/refuse" ] && { echo refused >&2; exit 1; }
+[ -f "$(dirname "$entry")/slow" ] && { echo $$ > "$RUNS.pid"; exec sleep 60; }
 mkdir -p "$(dirname "$out")"
 cat "$entry" "$(dirname "$entry")/lib.rb" > "$out"
 echo compiled
@@ -336,6 +337,36 @@ echo "wrote $out" >&2
         self.assertEqual((refused.returncode, refused.stderr), (1, "refused\n"))
         self.build()
         self.assertEqual(self.runs(), 2)
+
+    def test_a_signal_to_the_wrapper_stops_the_compile(self):
+        (self.app / "bin" / "slow").write_text("")
+        env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith(("SPINEL_", "RH_SPINEL_"))},
+            "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}",
+            "SPINEL_SLOTS_REAL": str(self.real),
+            "SPINEL_SLOTS_DIR": str(self.tmp / "slots"),
+            "RUNS": str(self.tmp / "runs"),
+            "RH_SPINEL_OBJECTS_TOOL": str(ROOT / "scripts/ci-spinel-objects.py"),
+            "RH_SPINEL_OBJECTS": str(self.tmp / "store"),
+            "RH_SPINEL_OBJECTS_KEY": "rev-a image",
+        }
+        wrapper = subprocess.Popen(
+            ["sh", str(ROOT / "scripts/spinel-slots"), self.entry, "--strict-require", "-I", str(self.app), "-o", str(self.out)],
+            cwd=self.app, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        started = self.tmp / "runs.pid"
+        deadline = time.time() + 20
+        while not (started.is_file() and started.read_text().strip()) and time.time() < deadline:
+            time.sleep(0.05)
+        compiler = int(started.read_text())
+        wrapper.terminate()
+        wrapper.communicate(timeout=20)
+        self.assertEqual(wrapper.returncode, 128 + 15)
+        with self.assertRaises(ProcessLookupError, msg="the compile outlived the wrapper"):
+            for _ in range(100):
+                os.kill(compiler, 0)
+                time.sleep(0.05)
+        self.assertFalse((self.tmp / "store").is_dir() and any((p / "contract").is_file() for p in (self.tmp / "store").iterdir()))
 
     def test_without_the_store_every_compile_runs(self):
         self.build(store=False)
