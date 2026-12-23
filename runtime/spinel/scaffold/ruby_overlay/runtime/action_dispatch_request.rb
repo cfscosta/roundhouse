@@ -248,6 +248,11 @@ module ActionDispatch
       Mime::Type.lookup_by_extension(@format.to_s) || Mime::Type.new("text/html", :html)
     end
 
+    def content_type
+      raw = @env["CONTENT_TYPE"]
+      raw.nil? || raw.to_s.empty? ? nil : raw.to_s
+    end
+
     def raw_host_with_port
       forwarded = forwarded_authority
       return forwarded unless forwarded.empty?
