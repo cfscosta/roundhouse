@@ -9,7 +9,7 @@ use crate::expr::{Expr, ExprNode};
 
 pub(super) fn apply(app: &mut App, target: BuildTarget) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
-    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) || !app.controllers.iter().any(|c| c.csp_header) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Roda | BuildTarget::Futamura) || !app.controllers.iter().any(|c| c.csp_header) {
         return diags;
     }
     // Not dropped in silence: the responses would be less restricted than the app says.
