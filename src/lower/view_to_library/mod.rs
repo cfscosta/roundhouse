@@ -835,7 +835,13 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     // callers bind provided keyword locals by name, omitted ones default.
     // Not the declared form local of a bound partial: its `f.*` calls inline at compile time, and a caller has no builder to pass.
     let strict_without_form = view.strict_locals.as_ref().map(|sl| {
-        sl.iter().filter(|p| form_binding.is_none_or(|b| b.builder.is_some() || p.name.as_str() != b.form_local)).cloned().collect::<Vec<Param>>()
+        let mut sl = sl.iter().filter(|p| form_binding.is_none_or(|b| b.builder.is_some() || p.name.as_str() != b.form_local)).cloned().collect::<Vec<Param>>();
+        // The captured body a block render passes (`YIELD_BODY`), as the callers' contract has it.
+        let takes_body = view_key.as_ref().and_then(|k| lx.strict_locals.get(k)).is_some_and(|d| d.iter().any(|p| p.name.as_str() == YIELD_BODY));
+        if takes_body && !sl.is_empty() && !sl.iter().any(|p| p.name.as_str() == YIELD_BODY) {
+            sl.push(Param::keyword(Symbol::from(YIELD_BODY), Some(nil_lit())));
+        }
+        sl
     });
     if let Some(sl) = strict_without_form.as_ref().filter(|sl| is_partial && !sl.is_empty()) {
         use crate::ty::{FnTy, Param as TyParam, ParamKind, Ty};
@@ -891,6 +897,8 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                 name: p.name.clone(),
                 ty: if is_bool_default {
                     Ty::Bool.into()
+                } else if p.name.as_str() == YIELD_BODY {
+                    Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }.into()
                 } else {
                     declared_local_ty(view, p.name.as_str(), &known_models, lx.app).into()
                 },
@@ -3356,13 +3364,15 @@ pub(crate) fn render_locals_keys(
                 }
             }
         }
-        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node {
+        if let ExprNode::Send { recv: None, method, args, block, .. } = &*e.node {
             if (method.as_str() == "render" || method.as_str() == "render_to_string")
                 && !args.is_empty()
             {
+                // A block render hands a partial that keeps its record its body by name (`YIELD_BODY`).
+                let block_key = block.is_some().then(|| YIELD_BODY.to_string());
                 if let ExprNode::Hash { entries, kwargs: true } = &*args[0].node {
                     let mut partial: Option<String> = None;
-                    let mut keys: Vec<String> = Vec::new();
+                    let mut keys: Vec<String> = block_key.into_iter().collect();
                     for (k, v) in entries {
                         let key = match &*k.node {
                             ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
@@ -3409,7 +3419,7 @@ pub(crate) fn render_locals_keys(
                     // out of the def signature, so the partial's body
                     // read them as unbound frees (lobsters inbox
                     // partials — an AOT compile stop).
-                    let mut keys: Vec<String> = Vec::new();
+                    let mut keys: Vec<String> = block_key.into_iter().collect();
                     if let Some(h) = args.get(1) {
                         if let ExprNode::Hash { entries, kwargs: true } = &*h.node {
                             for (lk, _) in entries {
@@ -4874,10 +4884,23 @@ pub(crate) fn dynamic_partial_pools(
 /// look up whether the target declares strict locals, which closure
 /// ivars to suppress, and which names it binds by keyword. Consumers
 /// skip index 0 (the positional record) when binding keywords.
+/// The local a block render hands a partial its captured body in, when
+/// the partial's record slot holds its record (it reads it, or declares
+/// strict locals): a keyword of a strict-locals partial that yields
+/// (`strict_locals_by_key`), else a `locals:` key of each block render
+/// (`render_locals_keys`). Its `yield` reads it (`partial::emit_yield`).
+pub(crate) const YIELD_BODY: &str = "yield_body";
+
 fn strict_locals_by_key(views: &[View], library_classes: &[crate::dialect::LibraryClass]) -> crate::det::HashMap<ViewKey, Vec<Param>> {
     let stems = PartialStems::of(views);
     let bindings = partial_form_bindings(views, library_classes);
-    let mut out = crate::det::HashMap::default();
+    let mut out: crate::det::HashMap<ViewKey, Vec<Param>> = crate::det::HashMap::default();
+    // Any format that yields gives every format the keyword: a caller binds it by the shared key.
+    let yielding: crate::det::HashSet<ViewKey> = views
+        .iter()
+        .filter(|v| v.strict_locals.is_some() && yields_body(&v.body))
+        .filter_map(|v| view_key_of(v, &stems))
+        .collect();
     for v in views {
         let Some(sl) = v.strict_locals.as_ref() else { continue };
         let Some(key) = view_key_of(v, &stems) else { continue };
@@ -4886,6 +4909,11 @@ fn strict_locals_by_key(views: &[View], library_classes: &[crate::dialect::Libra
         // Not an empty contract: the definition skips strict lowering for one, and a caller reading it as strict would bind nothing.
         if !declared.is_empty() {
             out.insert(key, declared);
+        }
+    }
+    for (key, declared) in out.iter_mut() {
+        if yielding.contains(key) && !declared.iter().any(|p| p.name.as_str() == YIELD_BODY) {
+            declared.push(Param::keyword(Symbol::from(YIELD_BODY), Some(nil_lit())));
         }
     }
     out
@@ -4905,19 +4933,21 @@ pub(crate) fn yields_body(e: &Expr) -> bool {
 /// A partial body that yields and never reads its record local `record`:
 /// the record slot can carry the yielded markup.
 pub(crate) fn carries_yield(body: &Expr, record: &str) -> bool {
-    fn reads(e: &Expr, name: &str) -> bool {
-        // `local_assigns[:name]` reads it too: this runs on the raw body,
-        // before `rewrite_local_assigns_to_locals`.
-        let hit = match &*e.node {
-            ExprNode::Var { name: n, .. } => n.as_str() == name,
-            ExprNode::Send { recv: None, method, args, .. } => method.as_str() == name && args.is_empty(),
-            _ => false,
-        } || local_assigns_key(e).is_some_and(|key| key == name);
-        let mut found = hit;
-        e.node.for_each_child(&mut |c| found = found || reads(c, name));
-        found
-    }
-    !record.is_empty() && yields_body(body) && !reads(body, record)
+    !record.is_empty() && yields_body(body) && !reads_local(body, record)
+}
+
+/// Whether a raw view body reads the local `name`: bare, as a call with
+/// no arguments, or as `local_assigns[:name]` (this runs before
+/// `rewrite_local_assigns_to_locals`).
+pub(crate) fn reads_local(e: &Expr, name: &str) -> bool {
+    let hit = match &*e.node {
+        ExprNode::Var { name: n, .. } => n.as_str() == name,
+        ExprNode::Send { recv: None, method, args, .. } => method.as_str() == name && args.is_empty(),
+        _ => false,
+    } || local_assigns_key(e).is_some_and(|key| key == name);
+    let mut found = hit;
+    e.node.for_each_child(&mut |c| found = found || reads_local(c, name));
+    found
 }
 
 /// The partials that carry their yielded markup in the record slot,

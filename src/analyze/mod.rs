@@ -5553,6 +5553,28 @@ impl Analyzer {
             }
             self.body_typer().analyze_expr(&mut view.body, &view_ctx);
         };
+        // A local a render passes is that local, even where no site types
+        // it: Rails mixes the view context's readers beneath a template's
+        // locals. Left unbound, a partial's `request` typed as the helper's
+        // `ActionDispatch::Request`, and the rounds below handed that on as
+        // a known type whenever one partial forwarded `request:` to another.
+        // Bound untyped until a call site types it.
+        {
+            let mut passed: HashMap<Symbol, HashMap<Symbol, Ty>> = HashMap::default();
+            for view in app.views.iter() {
+                extract_partial_render_sites(&view.body, &view.name, &mut passed, &mut Vec::new());
+            }
+            for (partial, locals) in passed {
+                if !is_partial_view_name(&partial) {
+                    continue;
+                }
+                for local in locals.into_keys() {
+                    if matches!(local.as_str(), "request" | "params" | "session" | "cookies" | "flash" | "controller") {
+                        partial_locals_by_name.entry(partial.clone()).or_default().entry(local).or_insert(Ty::Untyped);
+                    }
+                }
+            }
+        }
         // Each partial types against the registry and the seeds above alone, so the partials are typed side by side.
         let mut partials: Vec<&mut crate::dialect::View> = app.views.iter_mut().filter(|view| is_partial_view_name(&view.name)).collect();
         parallel::map(&mut partials, |view| type_partial(view, &partial_locals_by_name));
@@ -5615,7 +5637,6 @@ impl Analyzer {
                 type_partial(view, &partial_locals_by_name)
             });
         }
-
         // Record the render-site local types on the App. They already
         // seeded each partial's body typing above; persisting them is
         // what lets the view LOWERER stamp the same fact into the
