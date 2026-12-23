@@ -72,7 +72,10 @@ fn opens_one_of(text: &str, names: &HashSet<&str>) -> bool {
             let path = text[at + keyword.len()..].trim_start();
             let end = path.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':')).unwrap_or(path.len());
             // Not compared where the name goes on past ASCII: which characters Ruby takes there is its own to say.
-            path[end..].starts_with(|c: char| !c.is_ascii()) || names.contains(last_segment(&path[..end]))
+            // Nor past a comment or a continued line, which may stand between the word and the name.
+            path[end..].starts_with(|c: char| !c.is_ascii())
+                || path.starts_with(['#', '\\'])
+                || names.contains(last_segment(&path[..end]))
         })
     })
 }
@@ -502,6 +505,8 @@ mod tests {
         assert!(super::opens_one_of("class Page\nend\n", &names));
         assert!(super::opens_one_of("  class ::Admin::Page < Base\n", &names));
         assert!(super::opens_one_of("module\n  Page\n", &names));
+        assert!(super::opens_one_of("module # note\n  Page\n", &names));
+        assert!(super::opens_one_of("module \\\n  Page\n", &names));
         assert!(!super::opens_one_of("class PageList\n  Page.new\nend\n", &names));
     }
 }
