@@ -2704,6 +2704,17 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/rust_toolchain-real_blog_begin_rescue_runs.json" \
             --select rust_toolchain::real_blog_begin_rescue_runs
+      - name: cargo test --test rust_toolchain save_fills_the_timestamps
+        if: ${{ !cancelled() && matrix.target == 'rust' }}
+        env:
+          # One target for every emitted project these steps build, so the dependency graph compiles once.
+          CARGO_BUILD_TARGET_DIR: ${{ runner.temp }}/emitted-rust-target
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/rust_toolchain-save_fills_the_timestamps.json" \
+            --select rust_toolchain::save_fills_the_timestamps
       - name: cargo test --test rust_toolchain real_blog_rescue_from_runs
         if: ${{ !cancelled() && matrix.target == 'rust' }}
         env:
