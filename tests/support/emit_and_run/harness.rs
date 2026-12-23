@@ -253,7 +253,7 @@ impl Overlay {
     /// Compile the unchanged Spinel output and run its native binary.
     /// The consumer boots libraries, not the HTTP server or a database.
     pub fn run_spinel(self, script: &str) -> Run {
-        self.run_spinel_with_flags(script, &[])
+        self.run_spinel_with_flags(script, &[], &[])
     }
 
     /// `run_spinel` with a database: before the script's first line,
@@ -268,7 +268,7 @@ impl Overlay {
         let script = format!(
             "Db.configure(\":memory:\")\nSchema.statements.each {{ |sql| Db.exec(sql) }}\nActiveRecord.adapter = SqliteAdapter\n{script}"
         );
-        self.run_spinel_with_flags(&script, &[])
+        self.run_spinel_with_flags(&script, &[], &[])
     }
 
     /// [`Overlay::run_spinel_with_db`] with more environment for the native consumer, as [`Overlay::run_spinel_env`].
@@ -286,19 +286,14 @@ impl Overlay {
         self.run_spinel(script)
     }
 
-    /// [`Overlay::run_spinel`] with more environment for the native consumer (`RAILS_ENV`, a port it reads): its own
-    /// build, not a bundle's, whose shared run takes no environment of its own.
+    /// [`Overlay::run_spinel`] with more environment for the native consumer (`RAILS_ENV`, a port it reads).
     #[allow(dead_code)]
     pub fn run_spinel_env(self, script: &str, env: &[(&str, &str)]) -> Run {
-        let script = &to_completion(script);
-        let flags = self.rbs_flags();
-        let (emitted, errors) = self.emit_tree(BuildTarget::Spinel);
-        std::fs::write(emitted.join("contract.rb"), format!("require_relative \"boot\"\n{script}"))
-            .expect("write native consumer");
-        compile_and_run_contract_env(emitted, errors, flags, env).expecting_completion()
+        self.run_spinel_with_flags(script, &[], env)
     }
 
-    fn run_spinel_with_flags(self, script: &str, extra: &[&str]) -> Run {
+    // `env` is not in the bundle's key: only the run reads it, so two runs that differ in it alone share one binary.
+    fn run_spinel_with_flags(self, script: &str, extra: &[&str], env: &[(&str, &str)]) -> Run {
         let flags: Vec<&str> = self.rbs_flags().iter().chain(extra).copied().collect();
         let flags = flags.as_slice();
         // Before the bundle's key: a recorded case and its lookup hash the same script.
@@ -309,7 +304,7 @@ impl Overlay {
             panic!("spinel bundle collect: recorded, not run");
         }
         // Not the bundled run's failure as the test's: another case's edits ride in that build, so it is judged again alone.
-        let shared = if self.observe_boot { None } else { bundle::run_shared(&self, script, flags).filter(|run| run.success) };
+        let shared = if self.observe_boot { None } else { bundle::run_shared(&self, script, flags, env).filter(|run| run.success) };
         // Nor the bundle's errors as the case's: the group is checked merged, where another case's
         // added method can answer a call this one leaves unresolved. A case with errors of its own
         // runs alone, so its `Run` carries them and the program is its own.
@@ -320,7 +315,7 @@ impl Overlay {
         }
         std::fs::write(emitted.join("contract.rb"), format!("require_relative \"boot\"\n{script}"))
             .expect("write native consumer");
-        compile_and_run_contract(emitted, errors, flags).expecting_completion()
+        compile_and_run_contract_env(emitted, errors, flags, env).expecting_completion()
     }
 
     /// `run_spinel` through the `roundhouse` binary, which boots the app's CRuby tree to observe what a gem does to
@@ -453,16 +448,24 @@ fn compile_and_run_contract_env(emitted: PathBuf, errors: Vec<String>, flags: &[
     let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
     let command = std::iter::once(compiler.as_str()).chain(flags.iter().copied())
         .chain(["contract.rb", "-o", "contract"]).collect::<Vec<_>>().join(" ");
-    let compiled = Command::new(&compiler).args(flags).args(["contract.rb", "-o", "contract"])
-        .current_dir(&emitted).output().expect("spawn spinel");
+    let compiled = objects::compile(&emitted, &compiler, flags).expect("spawn spinel");
     std::fs::write(emitted.join("compile.stdout"), &compiled.stdout).expect("write compile stdout");
     std::fs::write(emitted.join("compile.stderr"), &compiled.stderr).expect("write compile stderr");
     if !compiled.status.success() {
         return Run::new(command, emitted, errors, compiled);
     }
     // As `run_ruby`'s script, the consumer runs as a test does.
-    let output = Command::new(emitted.join("contract")).current_dir(&emitted).env("RAILS_ENV", "test")
-        .envs(env.iter().copied()).output().expect("run native consumer");
+    // Not one spawn: a binary taken from the store was just copied, as `bundle::run_shared`'s is, and another test thread's fork can still hold it open for writing.
+    let output = (0..100)
+        .find_map(|_| match Command::new(emitted.join("contract")).current_dir(&emitted).env("RAILS_ENV", "test").envs(env.iter().copied()).output() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                None
+            }
+            result => Some(result),
+        })
+        .expect("native consumer stayed busy")
+        .expect("run native consumer");
     Run::new(format!("{command} && ./contract"), emitted, errors, output)
 }
 
@@ -518,9 +521,37 @@ impl Overlay {
         (emitted, errors)
     }
 
+    // Not a name of this process where binaries are kept between runs: a build through spin names its sources by where
+    // they stand (`__FILE__`, raise frames), so only a tree in the same place can take the binary an earlier run kept.
+    fn scratch(&self) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        if std::env::var_os("RH_SPINEL_OBJECTS").is_none() {
+            return scratch_dir();
+        }
+        let mut h = Sha256::new();
+        let mut field = |bytes: &[u8]| {
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        };
+        // Not an empty app's own scratch base: it is another directory each time, and holds nothing.
+        field(if self.scratch_base { &b"<empty>"[..] } else { self.base.as_os_str().as_encoded_bytes() });
+        field(&[self.observe_boot as u8, self.rbs as u8]);
+        for edit in &self.edits {
+            match edit {
+                Edit::Write { path, content } => [b"w" as &[u8], path.as_bytes(), content.as_slice()].iter().for_each(|part| field(part)),
+                Edit::Replace { path, find, replace } => {
+                    [b"r" as &[u8], path.as_bytes(), find.as_bytes(), replace.as_bytes()].iter().for_each(|part| field(part))
+                }
+                Edit::Remove { path } => [b"d" as &[u8], path.as_bytes()].iter().for_each(|part| field(part)),
+            }
+        }
+        let name: String = h.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect();
+        scratch::dir_named("roundhouse-emit-and-run", &name)
+    }
+
     /// Copy the fixture and apply the edits: the scratch dir and the app in it.
     fn materialize(self) -> (PathBuf, PathBuf) {
-        let scratch = scratch_dir();
+        let scratch = self.scratch();
         let source = scratch.join("app");
         copy_tree(&self.base, &source);
         if self.scratch_base {
@@ -676,7 +707,7 @@ impl Overlay {
             && roundhouse::emit::audit::gates(target)
         {
             let models = app.models.iter().map(|m| m.name.0.as_str()).collect();
-            emit_diags.extend(roundhouse::emit::audit::audit(&rendered, files, &models, &app.sources));
+            emit_diags.extend(roundhouse::emit::audit::errors(&rendered, files, &models, &app.sources));
         }
         roundhouse::source_gem_shake::demote_unreached_gem_errors(&app, &mut emit_diags);
         errors.extend(emit_diags.into_iter().filter(|d| d.severity == Severity::Error));
@@ -905,6 +936,15 @@ pub fn native_seen(dir: &Path) -> (bool, Option<PathBuf>) {
 pub fn ruby() -> Command {
     static CHECKED: std::sync::Once = std::sync::Once::new();
     CHECKED.call_once(|| {
+        // Not once per process alone: nextest gives each of thousands of tests its own.
+        let checked = std::env::var_os("NEXTEST_RUN_ID").map(|run| {
+            let mut name = std::ffi::OsString::from("roundhouse-ruby-has-sqlite3-");
+            name.push(run);
+            std::env::temp_dir().join(name)
+        });
+        if checked.as_ref().is_some_and(|mark| mark.exists()) {
+            return;
+        }
         let ok = Command::new("ruby")
             .args(["-rsqlite3", "-e", "1"])
             .output()
@@ -913,6 +953,9 @@ pub fn ruby() -> Command {
             ok,
             "emit-and-run needs `ruby` with the sqlite3 gem on PATH:\n\n    gem install sqlite3\n"
         );
+        if let Some(mark) = checked {
+            let _ = std::fs::write(mark, "");
+        }
     });
     Command::new("ruby")
 }
@@ -936,6 +979,230 @@ fn copy_tree(src: &Path, dst: &Path) {
         }
     } else {
         std::fs::copy(src, dst).expect("copy file");
+    }
+}
+
+// Not a compile per run: on a pinned Spinel, an emitted tree that did not change compiles to the binary it did before.
+pub mod objects {
+    use sha2::{Digest, Sha256};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    const OUTPUTS: [&str; 3] = ["contract", "compile.stdout", "compile.stderr"];
+
+    pub fn compile(emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<Output> {
+        let test = std::thread::current();
+        compile_for(&[test.name().unwrap_or_default()], emitted, compiler, flags)
+    }
+
+    pub fn compile_for(tests: &[&str], emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<Output> {
+        let store = std::env::var_os("RH_SPINEL_OBJECTS").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+        let toolchain = std::env::var("RH_SPINEL_OBJECTS_KEY").unwrap_or_default();
+        // Not a store without the toolchain's name: the tree alone would answer for any compiler.
+        assert!(store.is_none() || !toolchain.trim().is_empty(), "RH_SPINEL_OBJECTS needs RH_SPINEL_OBJECTS_KEY, what the build depends on outside the tree");
+        let (output, reused) = compile_or_reuse(store.as_deref(), &toolchain, emitted, compiler, flags)?;
+        if reused {
+            note_reused(tests);
+        }
+        Ok(output)
+    }
+
+    // Not left to the seconds alone: a reused build's are near zero, and the lane plans the next compile from them (`merge_timings`).
+    fn note_reused(tests: &[&str]) {
+        use std::io::Write;
+        let Some(mut path) = std::env::var_os("CI_SPINEL_TIMINGS_OUT").filter(|out| !out.is_empty()) else { return };
+        path.push(".reused");
+        let lines: String = tests.iter().map(|test| format!("{test}\n")).collect();
+        let _ = Path::new(&path).parent().map_or(Ok(()), std::fs::create_dir_all);
+        // Not a line at a time: tests in other processes append to the file too.
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.as_bytes()));
+    }
+
+    pub fn compile_in(store: Option<&Path>, toolchain: &str, emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<Output> {
+        compile_or_reuse(store, toolchain, emitted, compiler, flags).map(|(output, _)| output)
+    }
+
+    fn compile_or_reuse(store: Option<&Path>, toolchain: &str, emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<(Output, bool)> {
+        let run = || Command::new(compiler).args(flags).args(["contract.rb", "-o", "contract"]).current_dir(emitted).output();
+        let Some(store) = store else { return run().map(|output| (output, false)) };
+        let (key, listing) = key_and_listing(toolchain, emitted, compiler, flags)?;
+        let entry = store.join(&key);
+        mark(store, "used", &key);
+        if let Some(output) = restore(&entry, emitted) {
+            eprintln!("spinel objects: reused {key}");
+            return Ok((output, true));
+        }
+        let output = run()?;
+        // Not a failed compile: a compiler the runner killed for memory exits as a refusal does, and would be kept as one.
+        if output.status.success() && save(store, &entry, emitted, &output, &listing).is_ok() {
+            mark(store, "new", &key);
+        }
+        Ok((output, false))
+    }
+
+    pub fn key(toolchain: &str, emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<String> {
+        key_and_listing(toolchain, emitted, compiler, flags).map(|(key, _)| key)
+    }
+
+    fn hex(digest: &[u8]) -> String {
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn field(h: &mut Sha256, bytes: &[u8]) {
+        // Not the bytes alone: without its length a field's end could move into the next one.
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    }
+
+    fn file(h: &mut Sha256, listing: &mut String, name: &str, path: &Path) -> std::io::Result<()> {
+        let bytes = std::fs::read(path)?;
+        field(h, name.as_bytes());
+        field(h, &bytes);
+        listing.push_str(&format!("{}  {name}\n", hex(&Sha256::digest(&bytes))));
+        Ok(())
+    }
+
+    fn walk(root: &Path, at: &Path, keep: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        let mut entries = std::fs::read_dir(at)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            if at == root && OUTPUTS.iter().any(|name| entry.file_name() == *name) {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, keep, out)?;
+            } else if keep(&path) {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    fn load_graph(emitted: &Path, compiler: &str, flags: &[&str]) -> Option<(String, Vec<(String, PathBuf)>)> {
+        let output = Command::new(compiler).args(flags).args(["--dump-load-graph", "contract.rb"]).current_dir(emitted).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let root = std::fs::canonicalize(emitted).ok()?;
+        let mut files = Vec::new();
+        let mut graph = String::new();
+        for line in String::from_utf8(output.stdout).ok()?.lines() {
+            let mut words = line.splitn(3, ' ');
+            if let (Some("file"), Some(index), Some(path)) = (words.next(), words.next(), words.next()) {
+                let path = PathBuf::from(path);
+                // Not the path as printed: the tree's own place differs with every run, and a compiler file's does not.
+                let name = match std::fs::canonicalize(&path).ok().and_then(|p| p.strip_prefix(&root).ok().map(Path::to_path_buf)) {
+                    Some(inside) => inside.to_string_lossy().into_owned(),
+                    None => path.to_string_lossy().into_owned(),
+                };
+                graph.push_str(&format!("file {index} {name}\n"));
+                files.push((name, path));
+            } else {
+                graph.push_str(line);
+                graph.push('\n');
+            }
+        }
+        // Not an empty graph as an answer: a compiler that prints none would name every tree alike.
+        (!files.is_empty()).then_some((graph, files))
+    }
+
+    // Not the key alone: when a tree that should not have changed compiles again, the listing kept beside each binary says which file did.
+    fn key_and_listing(toolchain: &str, emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<(String, String)> {
+        let mut h = Sha256::new();
+        let mut listing = format!("toolchain  {toolchain}\nflags  {}\n", flags.join(" "));
+        field(&mut h, toolchain.as_bytes());
+        field(&mut h, &(flags.len() as u64).to_le_bytes());
+        for flag in flags {
+            field(&mut h, flag.as_bytes());
+        }
+        // Not the files alone: the compiler reads its switches (SPINEL_CLS_FLOW, SPINEL_STRICT_REQUIRE, ...) and cc its flags from the environment.
+        // Not the slots' own: where the wrapper keeps its locks and how many it has change no binary.
+        let mut switches: Vec<(String, String)> = std::env::vars()
+            .filter(|(name, _)| {
+                (name.starts_with("SPINEL_") || name.starts_with("SP_") || ["CC", "CFLAGS", "CPPFLAGS", "LDFLAGS"].contains(&name.as_str()))
+                    && !["SPINEL_SLOTS", "SPINEL_SLOTS_DIR", "SPINEL_SLOTS_REAL"].contains(&name.as_str())
+            })
+            .collect();
+        switches.sort();
+        for (name, value) in &switches {
+            field(&mut h, name.as_bytes());
+            field(&mut h, value.as_bytes());
+            // Not the value: the listing is uploaded and kept, and a switch could one day hold what should not be.
+            listing.push_str(&format!("{}  env {name}\n", hex(&Sha256::digest(value.as_bytes()))));
+        }
+        // Not every file of the tree: test/test_helper.rb is in each one and in no contract, and a change to it compiled all of them again.
+        match load_graph(emitted, compiler, flags) {
+            Some((graph, files)) => {
+                listing.push_str("inputs  the load graph\n");
+                field(&mut h, b"graph");
+                // Not the files alone: a require that names no file yet reads another program once the file is there.
+                field(&mut h, graph.as_bytes());
+                for (name, path) in &files {
+                    file(&mut h, &mut listing, name, path)?;
+                }
+                // Not the loaded files' sidecars alone: --rbs reads the directory, and which signatures it takes is the compiler's to say.
+                // Not the caller's flags alone: the slots wrapper adds its own (SPINEL_SLOTS_FLAGS) to every compile.
+                let wrapped = std::env::var("SPINEL_SLOTS_FLAGS").unwrap_or_default();
+                if flags.contains(&"--rbs") || wrapped.split_whitespace().any(|flag| flag == "--rbs") {
+                    let mut signatures = Vec::new();
+                    walk(emitted, emitted, &|path| path.extension().is_some_and(|e| e == "rbs"), &mut signatures)?;
+                    for path in signatures {
+                        file(&mut h, &mut listing, &path.strip_prefix(emitted).unwrap_or(&path).to_string_lossy(), &path)?;
+                    }
+                }
+            }
+            None => {
+                listing.push_str("inputs  the whole tree\n");
+                field(&mut h, b"tree");
+                let mut all = Vec::new();
+                walk(emitted, emitted, &|_| true, &mut all)?;
+                for path in all {
+                    file(&mut h, &mut listing, &path.strip_prefix(emitted).unwrap_or(&path).to_string_lossy(), &path)?;
+                }
+            }
+        }
+        Ok((hex(&h.finalize()), listing))
+    }
+
+    // Not on a host without Unix modes and exit statuses: there every compile runs, as without a store.
+    #[cfg(not(unix))]
+    fn restore(_entry: &Path, _emitted: &Path) -> Option<Output> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn restore(entry: &Path, emitted: &Path) -> Option<Output> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::ExitStatusExt;
+        let stdout = std::fs::read(entry.join("compile.stdout")).ok()?;
+        let stderr = std::fs::read(entry.join("compile.stderr")).ok()?;
+        let binary = emitted.join("contract");
+        std::fs::copy(entry.join("contract"), &binary).ok()?;
+        // Not the kept file's mode: the shards' binaries reach the store through an artifact, whose upload drops the executable bit.
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).ok()?;
+        Some(Output { status: std::process::ExitStatus::from_raw(0), stdout, stderr })
+    }
+
+    fn save(store: &Path, entry: &Path, emitted: &Path, output: &Output, listing: &str) -> std::io::Result<()> {
+        // Not written in place: another test compiling the same tree would read a binary half copied.
+        let partial = store.join(format!(".partial-{}-{}", std::process::id(), entry.file_name().unwrap_or_default().to_string_lossy()));
+        std::fs::create_dir_all(&partial)?;
+        let written = std::fs::copy(emitted.join("contract"), partial.join("contract"))
+            .and_then(|_| std::fs::write(partial.join("compile.stdout"), &output.stdout))
+            .and_then(|_| std::fs::write(partial.join("compile.stderr"), &output.stderr))
+            .and_then(|_| std::fs::write(partial.join("listing.txt"), listing))
+            .and_then(|_| std::fs::rename(&partial, entry));
+        if written.is_err() {
+            let _ = std::fs::remove_dir_all(&partial);
+        }
+        // Not an error when the entry is there: the other test's binary is this tree's too.
+        if entry.join("contract").is_file() { Ok(()) } else { written }
+    }
+
+    fn mark(store: &Path, what: &str, key: &str) {
+        let dir = store.join(format!(".{what}"));
+        let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(key), ""));
     }
 }
 
@@ -1060,15 +1327,10 @@ pub mod bundle {
         let mut added: BTreeMap<(String, String), String> = BTreeMap::new();
         let mut out = Vec::new();
         for case in cases {
-            let mut own: BTreeMap<&str, &[u8]> = BTreeMap::new();
             for edit in &case.edits {
                 match edit {
                     Edit::Write { path, content } => {
                         if removed.contains(path.as_str()) || files.contains_key(path.as_str()) {
-                            return None;
-                        }
-                        // Not merged with the case's own earlier write: in its own build the later one replaces it.
-                        if own.insert(path.as_str(), content.as_slice()).is_some_and(|before| before != content.as_slice()) {
                             return None;
                         }
                         match written.get_mut(path.as_str()) {
@@ -1250,17 +1512,21 @@ pub mod bundle {
                 Edit::Remove { path } => serde_json::json!({"remove": path}),
             })
             .collect();
+        let test = std::thread::current().name().map(String::from);
         // The test's name, so the bundle's compile seconds can be charged to it (#1781).
         let case = serde_json::json!({
             "key": key,
-            "test": std::thread::current().name(),
+            "test": test,
             "base": base_tag(overlay),
             "flags": flags,
             "script": script,
             "edits": edits,
         });
         std::fs::create_dir_all(dir).expect("bundle collect dir");
-        std::fs::write(dir.join(format!("{key}.json")), case.to_string()).expect("write bundle case");
+        // Not the key alone: two tests of one app and script overwrote each other, and the one lost compiled the app again alone.
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        test.hash(&mut h);
+        std::fs::write(dir.join(format!("{key}-{:016x}.json", h.finish())), case.to_string()).expect("write bundle case");
     }
 
     // Not read once per process: the suite starts while the bundle still builds, so a case's file appears later.
@@ -1284,14 +1550,14 @@ pub mod bundle {
     }
 
     // Not the group's tree itself: a contract may write into its tree, and tests run in parallel.
-    pub fn run_shared(overlay: &Overlay, script: &str, flags: &[&str]) -> Option<Run> {
+    pub fn run_shared(overlay: &Overlay, script: &str, flags: &[&str], env: &[(&str, &str)]) -> Option<Run> {
         let dir = PathBuf::from(std::env::var_os("RH_SPINEL_BUNDLE")?);
         let (group, case) = shared_case(&dir, &key(overlay, script, flags)?)?;
         let emitted = scratch_dir().join("emitted");
         copy_tree(&dir.join(&group), &emitted);
         // Not one spawn: another test thread's fork can still hold the copied binary open for writing, and Linux refuses to run it then.
         let output = (0..100)
-            .find_map(|_| match Command::new(emitted.join("contract")).arg(case.to_string()).current_dir(&emitted).env("RAILS_ENV", "test").output() {
+            .find_map(|_| match Command::new(emitted.join("contract")).arg(case.to_string()).current_dir(&emitted).env("RAILS_ENV", "test").envs(env.iter().copied()).output() {
                 Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     None
@@ -1306,7 +1572,8 @@ pub mod bundle {
 
     struct Case {
         key: String,
-        test: Option<String>,
+        /// Every test that compiles this app with this script.
+        tests: Vec<String>,
         base: PathBuf,
         flags: Vec<String>,
         script: String,
@@ -1330,12 +1597,35 @@ pub mod bundle {
             .collect::<Option<Vec<_>>>()?;
         Some(Case {
             key: v["key"].as_str()?.into(),
-            test: v["test"].as_str().map(String::from),
+            tests: v["test"].as_str().map(String::from).into_iter().collect(),
             base: PathBuf::from(v["base"].as_str()?),
             flags: v["flags"].as_array()?.iter().filter_map(|f| f.as_str().map(String::from)).collect(),
             script: v["script"].as_str()?.into(),
-            edits,
+            edits: folded(edits),
         })
+    }
+
+    // Not left as an edit of the case's own file: `merged_edits` composes edits of the app's files only, so each such case compiled alone.
+    fn folded(edits: Vec<Edit>) -> Vec<Edit> {
+        let mut out: Vec<Edit> = Vec::new();
+        for edit in edits {
+            let (Edit::Write { path, .. } | Edit::Replace { path, .. } | Edit::Remove { path }) = &edit;
+            // Not the last write alone: a removal or an edit of the app's own file may stand between.
+            let own = out
+                .iter_mut()
+                .rev()
+                .find(|e| matches!(e, Edit::Write { path: p, .. } | Edit::Replace { path: p, .. } | Edit::Remove { path: p } if p == path))
+                .and_then(|e| if let Edit::Write { content, .. } = e { Some(content) } else { None });
+            match (&edit, own) {
+                (Edit::Write { content, .. }, Some(own)) => *own = content.clone(),
+                (Edit::Replace { find, replace, .. }, Some(own)) => match std::str::from_utf8(own) {
+                    Ok(text) if text.matches(find.as_str()).count() == 1 => *own = text.replacen(find.as_str(), replace, 1).into_bytes(),
+                    _ => out.push(edit),
+                },
+                _ => out.push(edit),
+            }
+        }
+        out
     }
 
     enum Built {
@@ -1414,7 +1704,9 @@ pub mod bundle {
         }
         let compiled = std::fs::write(emitted.join("contract.rb"), contract).ok().and_then(|()| {
             let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
-            Command::new(&compiler).args(&cases[0].flags).args(["contract.rb", "-o", "contract"]).current_dir(&emitted).output().ok()
+            let flags: Vec<&str> = cases[0].flags.iter().map(String::as_str).collect();
+            let tests: Vec<&str> = cases.iter().flat_map(|case| &case.tests).map(String::as_str).collect();
+            super::objects::compile_for(&tests, &emitted, &compiler, &flags).ok()
         });
         let Some(compiled) = compiled else {
             remove_scratch(&emitted);
@@ -1539,10 +1831,9 @@ pub mod bundle {
     // in well under a second, so without this its recorded seconds hide what its shard paid (#1781).
     fn charge(cases: &[&Case], elapsed: f64, seconds: &Seconds, out: &Path) {
         let mut s = seconds.lock().unwrap();
-        for case in cases {
-            if let Some(test) = &case.test {
-                *s.entry(test.clone()).or_default() += elapsed / cases.len() as f64;
-            }
+        let tests: Vec<&String> = cases.iter().flat_map(|case| &case.tests).collect();
+        for test in &tests {
+            *s.entry(test.to_string()).or_default() += elapsed / tests.len() as f64;
         }
         // Not only once all are built: a suite ends, and is charged its share, while other groups still build.
         write_atomic(&out.join("seconds.json"), serde_json::to_string(&*s).unwrap().as_bytes());
@@ -1569,7 +1860,7 @@ pub mod bundle {
         manifest: &std::sync::Mutex<BTreeMap<String, (String, usize)>>,
         seconds: &Seconds,
     ) {
-        if cases.len() < 2 {
+        if !shares(&cases) {
             settle(out, &cases, None);
             return;
         }
@@ -1582,6 +1873,11 @@ pub mod bundle {
             build(&cases)
         };
         charge(&cases, start.elapsed().as_secs_f64(), seconds, out);
+        // Not taken apart: one app alone has nothing beside it, and would be built again without end.
+        if cases.len() == 1 && !matches!(built, Built::Tree(_)) {
+            settle(out, &cases, None);
+            return;
+        }
         if let Built::EmitErrors = built {
             // Not halved: a case with errors of its own fails every half it is in, and each failed half took the cases beside it alone.
             let isolating = std::time::Instant::now();
@@ -1639,12 +1935,24 @@ pub mod bundle {
         let mut cases: Vec<Case> = std::fs::read_dir(collected)
             .map(|d| d.filter_map(|e| read_case(&e.ok()?.path())).collect())
             .unwrap_or_default();
-        cases.sort_by(|a, b| a.key.cmp(&b.key));
+        cases.sort_by(|a, b| (&a.key, &a.tests).cmp(&(&b.key, &b.tests)));
+        cases.dedup_by(|next, case| {
+            let same = next.key == case.key;
+            if same {
+                case.tests.append(&mut next.tests);
+            }
+            same
+        });
         cases
     }
 
+    // Not the cases alone: one app that two tests run is worth a shared build of its own.
+    fn shares(chunk: &[&Case]) -> bool {
+        chunk.len() > 1 || chunk.iter().any(|case| case.tests.len() > 1)
+    }
+
     /// The cases that may share one build, at most `GROUP` each.
-    fn chunks(cases: &[Case]) -> Vec<Vec<&Case>> {
+    fn chunks<'a>(cases: impl IntoIterator<Item = &'a Case>) -> Vec<Vec<&'a Case>> {
         // Not apart on their edits to the app's files: a test that fails beside a shared build runs again alone
         // (`scripts/ci-plan.py run-tests`), and `merged_edits` refuses what does not compose.
         let mut groups: BTreeMap<(PathBuf, Vec<String>), Vec<&Case>> = BTreeMap::new();
@@ -1678,10 +1986,37 @@ pub mod bundle {
         let cases = read_cases(collected);
         let units: Vec<Vec<String>> = chunks(&cases)
             .into_iter()
-            .filter(|chunk| chunk.len() > 1)
-            .map(|chunk| chunk.iter().filter_map(|c| c.test.clone()).collect())
+            .filter(|chunk| shares(chunk))
+            .map(|chunk| chunk.iter().flat_map(|c| c.tests.clone()).collect())
             .collect();
         std::fs::write(out, serde_json::to_string(&units).unwrap()).expect("write bundle plan");
+        let groups: Vec<Vec<&str>> =
+            chunks(&cases).into_iter().filter(|chunk| shares(chunk)).map(|chunk| chunk.iter().map(|c| c.key.as_str()).collect()).collect();
+        std::fs::write(groups_path(out), serde_json::to_string(&groups).unwrap()).expect("write bundle groups");
+    }
+
+    pub fn groups_path(plan: &Path) -> PathBuf {
+        plan.with_file_name("bundle-groups.json")
+    }
+
+    // Not `chunks` over a shard's own cases: which cases share a shard moves with their recorded seconds, and the same
+    // code then built other groups, other trees, and nothing an earlier run compiled (`objects`).
+    fn planned_chunks<'a>(cases: &'a [Case], groups: &[Vec<String>]) -> Vec<Vec<&'a Case>> {
+        let by_key: BTreeMap<&str, &Case> = cases.iter().map(|c| (c.key.as_str(), c)).collect();
+        let mut out = Vec::new();
+        let mut taken = std::collections::HashSet::new();
+        for group in groups {
+            // Not a group with a case of another shard's: its tree would be neither the plan's nor this shard's own.
+            let Some(chunk) = group.iter().map(|key| by_key.get(key.as_str()).copied()).collect::<Option<Vec<_>>>() else { continue };
+            taken.extend(chunk.iter().map(|c| c.key.as_str()));
+            out.push(chunk);
+        }
+        out.extend(chunks(cases.iter().filter(|c| !taken.contains(c.key.as_str()))));
+        out
+    }
+
+    pub fn planned_keys(collected: &Path, groups: &[Vec<String>]) -> Vec<Vec<String>> {
+        planned_chunks(&read_cases(collected), groups).into_iter().map(|chunk| chunk.iter().map(|c| c.key.clone()).collect()).collect()
     }
 
     pub fn build_all(collected: &Path, out: &Path) {
@@ -1689,9 +2024,13 @@ pub mod bundle {
         std::fs::create_dir_all(out).expect("bundle out dir");
         let manifest = std::sync::Mutex::new(BTreeMap::new());
         let seconds = std::sync::Mutex::new(BTreeMap::new());
-        let chunks = chunks(&cases);
+        let groups: Vec<Vec<String>> = std::env::var_os("RH_SPINEL_BUNDLE_GROUPS")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        let chunks = planned_chunks(&cases, &groups);
         std::fs::create_dir_all(out.join("done")).expect("bundle done dir");
-        let pending: Vec<&str> = chunks.iter().filter(|c| c.len() > 1).flatten().map(|c| c.key.as_str()).collect();
+        let pending: Vec<&str> = chunks.iter().filter(|c| shares(c)).flatten().map(|c| c.key.as_str()).collect();
         write_atomic(&out.join("pending.json"), serde_json::to_string(&pending).unwrap().as_bytes());
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get());
         let next = std::sync::atomic::AtomicUsize::new(0);

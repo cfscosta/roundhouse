@@ -87,6 +87,17 @@ fn inflector_pluralize_lives_in_runtime_rust() {
 }
 
 #[test]
+fn a_regexp_is_the_regex_crates_type_in_rust() {
+    let ruby = "module Probe\n  def self.pattern\n    /\\A\\w+\\z/\n  end\n\n  def self.same(re)\n    re\n  end\nend\n";
+    let rbs = "module Probe\n  def self.pattern: () -> Regexp\n  def self.same: (Regexp re) -> Regexp\nend\n";
+    let methods = parse_methods_with_rbs(ruby, rbs).expect("parse");
+    let emitted: Vec<String> = methods.iter().map(roundhouse::emit::rust::emit_method).collect();
+    assert!(emitted[0].starts_with("pub fn pattern() -> regex::Regex {"), "{}", emitted[0]);
+    assert!(emitted[0].contains(r#"Regex::new("\\A\\w+\\z")"#), "{}", emitted[0]);
+    assert!(emitted[1].starts_with("pub fn same(re: &regex::Regex) -> regex::Regex"), "{}", emitted[1]);
+}
+
+#[test]
 fn active_support_squish_bang_emits_for_rust() {
     let methods = load_typed("active_support_ext");
     let method = methods
@@ -1600,7 +1611,16 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1276 with `increment` / `decrement` and their bang forms (+17, in active_record/connection.rb): a column
     // named at run time holds an Integer, a Float or a decimal, and the amount added is any of them, so the sum, the
     // difference handed to `update_counters` and what that writes stay untyped. The ceiling is the measure.
-    const CEILING: usize = 1276;
+    // 1277 with `update_all` refusing an empty argument: it takes a Hash, an Array or SQL, and asks each `empty?`.
+    // MEASURED 1345 with `lower::core_ext_calls`' helpers (+68, in active_support_ext.rb): `in_groups_of`, `split`,
+    // `extract!` and the others hold elements of any class, as `index_by` and `excluding` beside them do. No strict
+    // target loads the file.
+    // MEASURED 1353 with `ActiveSupport::Digest` (+8 in active_support_digest.rb: `hash_digest_class` /
+    // `hash_digest_class=` hold and call the configurable digest class).
+    // MEASURED 1360 with `pick`, `indent`, `advance_time` and the quarter and weekday readers (active_support_ext.rb).
+    // MEASURED 1378 with `Params.indifferent_merge` and its siblings (+18, in params.rb): Parameters hold values of any
+    // class, under a String or a Symbol, as `indifferent_read` beside them reads. The ceiling is the measure.
+    const CEILING: usize = 1378;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

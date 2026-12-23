@@ -116,7 +116,7 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
   def slice: (*(String | Symbol)) -> {owner}
 "#);
     for method in ["key?", "has_key?", "include?"] {
-        if spec.lookup_methods.contains(&Symbol::from(method)) {
+        if spec.preserve_nil_index || spec.lookup_methods.contains(&Symbol::from(method)) {
             source.push_str(&format!(r#"
   def {method}(key)
     self.__rh_values.key?(key.to_s)
@@ -124,6 +124,33 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
 "#));
             signatures.push_str(&format!("  def {method}: (String | Symbol) -> bool\n"));
         }
+    }
+    if spec.lookup_methods.contains(&Symbol::from("[]=")) {
+        source.push_str(r#"
+  def []=(key, value)
+    values = self.__rh_values
+    values[key.to_s] = value
+    self.__rh_permitted_values = values
+    value
+  end
+"#);
+        signatures.push_str("  def []=: (String | Symbol, untyped) -> untyped\n");
+    }
+    if spec.lookup_methods.contains(&Symbol::from("values_at")) {
+        source.push_str(r#"
+  def values_at(*keys)
+    keys.map { |key| self[key] }
+  end
+"#);
+        signatures.push_str("  def values_at: (*(String | Symbol)) -> Array[Roundhouse::ParamValue]\n");
+    }
+    if spec.preserve_nil_index {
+        source.push_str(r#"
+  def empty?
+    self.__rh_values.empty?
+  end
+"#);
+        signatures.push_str("  def empty?: () -> bool\n");
     }
     if spec.lookup_methods.contains(&Symbol::from("delete")) {
         source.push_str(r#"
@@ -136,7 +163,7 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
 "#);
         signatures.push_str("  def delete: (String | Symbol) -> Roundhouse::ParamValue\n");
     }
-    if spec.wants_except {
+    if spec.wants_except || spec.preserve_nil_index {
         source.push_str(&format!(r#"
   def except(*keys)
     values = self.__rh_values.dup
@@ -221,7 +248,7 @@ end
         .into_iter().flat_map(|class| class.methods)
         .map(|mut method| {
             method.enclosing_class = Some(spec.class_id.0.clone());
-            if method.name.as_str() == "delete" {
+            if matches!(method.name.as_str(), "delete" | "[]=") {
                 method.mutates_self = true;
             }
             if method.receiver == MethodReceiver::Instance && method.name.as_str() == "initialize" {

@@ -82,7 +82,12 @@ CI files, Cargo manifests, `src/project.rs`, and unknown changed inputs do
 inputs keep Spinel too). Apply `ci:full` when a workflow edit must prove
 `compare-extra` / `smoke` steps. Changes only to CI contract tests retain
 the Ruby floor. Analyzer/lowerer changes do not automatically select every
-target. CLI help and other `src/bin/roundhouse.rs` edits stay on the Ruby
+target. A pull request that changes `runtime/ruby/` or `src/lower/` does run
+`strict-compile` (required): real-blog is emitted for Rust, Swift and Elixir and
+compiled, without the HTTP comparison or framework suites, and Rust is
+left out where the required `compare` already builds it (`compare-extra` is
+advisory, so its targets are not). Pushes to main and focus labels do not
+select it. CLI help and other `src/bin/roundhouse.rs` edits stay on the Ruby
 floor.
 The planner diffs the PR merge tree (or the PR head) against its base,
 includes both sides of a rename, and does not expand to extra SDKs when
@@ -183,9 +188,9 @@ this at the organization Actions policy). Workflow edits cannot remove that
 prompt.
 
 Pushes to canonical `main` run the Ruby floor plus any **path-owned**
-lanes (including Spinel when the diff owns it) and cancel a superseded SHA
-on the same ref. They do **not** force the full Spinel suite, Crystal, Go,
-Swift, Kotlin, C#, Elixir, Python, Rust, TypeScript, WASM, or the
+lanes (including Spinel when the diff owns it). A run that has started
+finishes; see below for a push that arrives meanwhile. They do **not** force
+the full Spinel suite, Crystal, Go, Swift, Kotlin, C#, Elixir, Python, Rust, TypeScript, WASM, or the
 extra-language smoke matrix. Broad Spinel and extra-target red are
 follow-up work on the three-hour scheduled Full validation cycle, not a
 merge gate for later unrelated Ruby PRs. That schedule remains the
@@ -235,6 +240,81 @@ takes `ci:spinel` or `ci:gems`, so its own run is the check. A PR that
 changes the roll (`spinel-roll.yml`, `scripts/ci-spinel-roll*`) runs it as
 a dry run: nothing is pushed and no issue is touched.
 
+### Spinel binaries kept between runs
+
+On one Spinel revision, an emitted tree that did not change compiles to the
+binary it did before. The `spinel-toolchain` and `spinel-framework` shards keep each binary under
+a name made of the Spinel revision, the runner image, the compiler flags, the
+compiler's switches in the environment, and every file the contract loads,
+and take it instead of compiling when that name is already there (`objects`
+in `tests/support/emit_and_run/harness.rs`). What a contract loads is the
+compiler's own answer (`spinel --dump-load-graph`), with the signatures of
+the tree added under `--rbs`; a file in the tree that no contract loads, as
+`test/test_helper.rb`, changes no name. When the compiler gives no load
+graph, the name is made of every file of the tree. The
+test still runs each time: what is skipped is its compile, which is most of
+its seconds.
+
+`spinel-objects` gathers what the shards compiled into one store per Spinel
+revision, of at most 300 binaries, and drops those used longest ago. A pull
+request reads the store `main` saved and saves beside it only what it
+compiled itself (`ci-spinel-objects.py add`, `merge --base`), so a second
+push that leaves a test's tree as it was takes the first push's binary. It
+does not save a whole store of its own: one is several hundred megabytes,
+and a few open pull requests' stores at once took the repository's cache
+past its 10 GB, where GitHub drops caches that runs still read. Only a
+compile that succeeded is kept. Full validation has a store of its own: its
+trees hold the whole blog's boot.
+
+What makes a tree change is then only the change under test. Two things
+that used to change it with every run are fixed: the real-blog fixture's
+migrations carry fixed versions instead of the second they were generated
+(`scripts/create-blog`), and each shard builds the shared groups the plan
+made instead of grouping its own cases. Beside each binary the store keeps
+`listing.txt`, the hash of each input its name is made of (the loaded files
+and signatures, or every file of the tree when there was no load graph), so
+a test that compiles again when it should not shows which input changed.
+
+The repository's caches share 10 GB, and what was read longest ago is dropped
+first, so a store is kept only while runs read it. `spinel-build` keeps its
+compiler cache once per Spinel revision for the same reason: one per run was
+4.5 GB of the 10, and every other cache was dropped within the hour.
+
+`spinel-framework` keeps its binaries the same way, in a store of its own.
+
+A build through `spin build` or `spin test`, and a suite that calls the
+compiler itself with a full path, is kept where the compiler is called, in
+the slots wrapper (`scripts/spinel-slots`, `ci-spinel-objects.py take` and
+`keep`). Such a build names its sources by where they stand (`__FILE__`,
+raise frames), so its binary is only for a tree in the same place: the name
+holds the directory, and the harness puts a test's tree in a directory named
+for its inputs when the store is on (`scratch::dir_named`), not for the
+process. A command the wrapper does not know the outputs of (a flag outside
+its list, no `-o`) compiles as before. A roll's second run on the pinned revision compiles
+without the store, which holds the candidate's binaries.
+
+### The C compiler in the Spinel lanes
+
+`spinel-toolchain` and `spinel-framework` compile the C that Spinel
+generates with clang (`--cc=clang`), not with the runner's `cc`, which is
+gcc. Two reasons, both measured (#3048):
+
+- **Time.** At the `-O0` these lanes use, clang compiles real-blog's 30 MB
+  of C in 18 s and 0.7 GB where gcc takes 48 s and 1.7 GB. Over a whole
+  toolchain run that compiles everything, that is 15% less CPU.
+- **Memory.** The aasm test generates 230 MB of C. gcc needs more than the
+  13 GB one compile may take (and no gcc setting changed that); clang holds
+  7.9 GB, so the test can pass here at all.
+
+What this gives up: these lanes no longer run binaries gcc built. Spinel's
+own default on Linux is still `cc`, so a fault that shows only in gcc's
+output is for Spinel's CI to find, not this one. `CI_SPINEL_CC` puts
+`spinel-framework`'s compiles back on another compiler (empty for the
+runner's own); in `spinel-toolchain` it is the `--cc` in
+`SPINEL_SLOTS_FLAGS`. A `spin build` inside `spinel-framework` does not go
+through that lane's shim and stays on the runner's `cc`, as it stays on
+`-O2`.
+
 ## Request full, Spinel, focus, or fresh validation
 
 - **Extra-language fix rounds:** apply one or more focus labels (`ci:swift`,
@@ -267,14 +347,18 @@ a dry run: nothing is pushed and no issue is touched.
   `ci:full` and names the commit in the plan's reasons. Only a whole line
   counts, so prose that names the marker does not trigger it. Pull requests
   ignore the marker and keep the maintainer-applied label. A later push
-  still cancels the run, and plans from its own commits only.
+  replaces the run if it is still waiting to start, and plans from its own
+  commits only.
 - **Manual full validation:** Actions → **Full validation** → **Run workflow**.
   Leave `publish` unchecked. This executes freshly on the chosen ref; a
   branch-head dispatch is not a substitute for a PR merge-tree check.
 
-Superseded PR runs cancel. Push-to-main runs also cancel a superseded SHA;
-the scheduled full-ci lock does not. Neither dependency-cache hits nor
-restored fixture source are test results; check the job summary for any
+Superseded PR runs cancel. A push-to-main run finishes once it has started;
+a push that arrives meanwhile waits, and a later one replaces it. The replaced
+push gets no run of its own, and the later run plans from its own commits only,
+so the path-owned lanes of the replaced one rest on its PR's checks and on
+Full validation. The scheduled full-ci lock does not cancel either.
+Neither dependency-cache hits nor restored fixture source are test results; check the job summary for any
 explicitly reused execution evidence. The compact and summary gates run only
 when `plan` succeeded and the workflow has not been cancelled. Their explicit
 `!cancelled()` status check overrides GitHub's implicit `success()`, so skipped

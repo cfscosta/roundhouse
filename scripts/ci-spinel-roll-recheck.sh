@@ -58,6 +58,8 @@ run_on() {
   (
     export PATH="$path" SPINEL_SLOTS_REAL="$dist/spinel-real" CI_SPINEL_TIMINGS_OUT="$out/$kind-$shard-$revision.jsonl"
     unset RH_SPINEL_BUNDLE RH_SPINEL_BUNDLE_COLLECT RH_SPINEL_BUNDLE_OUT
+    # Not the job's store on the pin: its binaries are named for the candidate's compiler.
+    [ "$revision" = candidate ] || unset RH_SPINEL_OBJECTS RH_SPINEL_OBJECTS_KEY
     echo "spinel is $(command -v spinel), and compiles with $SPINEL_SLOTS_REAL"
     if [ "$kind" = toolchain ]; then
       export CI_SPINEL_DEADLINE=$(( $(date +%s) + $(budget) ))

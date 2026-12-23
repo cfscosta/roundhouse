@@ -1317,6 +1317,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             isolated_prefixes.extend(super::model::ingest_isolated_namespace_prefixes(&source, &entry.display().to_string()));
             class_prefixes.extend(super::model::ingest_class_table_prefixes(&source, &entry.display().to_string()));
             model_bases.record(&source, &mut base_pairs);
+            model_bases.record_tableless(&source);
             if sub != "lib" || !ignored_lib_file(&entry) {
                 enum_constants.record(&source, &entry.display().to_string());
                 enum_input_files.insert(entry);
@@ -1581,22 +1582,16 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             // validations and scopes — replayed by the ruby emitter,
             // dropped by a strict target.
             //
-            // So is a gem's own ActiveModel class (`include
-            // ActiveModel::Validations` with no superclass): no runtime
-            // port defines the module to include, and the gem's
-            // validations compile as a model's do, and so do an app `lib/`
-            // class's of its own (maybe's `Money`); one under a framework
-            // namespace keeps `lower::active_model_model`'s treatment (it
-            // may reopen a framework class).
+            // So is a tableless model (`include ActiveModel::Model` or
+            // `Validations`, no superclass): no runtime port defines the
+            // module to include, and a form object's validations compile
+            // the same in `app/services` as in `app/models`.
             //
             // Only an explicit `Model` classification routes this way.
             // `None` — a file with no class, a bare module — stays a
             // library class here, unlike under `app/models` where the
             // directory itself is the app saying what the file is.
-            if super::library_class::has_active_record_base(&source, &model_bases)
-                || (gem_libs.iter().any(|lib| entry.starts_with(lib)) && super::library_class::is_tableless_active_model(&source))
-                || (sub == "lib" && super::library_class::is_app_tableless_active_model(&source))
-            {
+            if classify_class_file(&source, &model_bases) == Some(ClassKind::Model) {
                 match ingest_model_with_enum_constants(
                     &source, &path_str, &app.schema, &table_prefixes, &base_prefixes, &enum_constants,
                     &model_bases,
@@ -1604,65 +1599,81 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     Ok(Some(model)) => {
                         let outer = model.name.clone();
                         app.models.push(model);
+                        if !gem_libs.iter().any(|lib| entry.starts_with(lib)) {
+                            boot_required_gem_files(vfs, &mut app, &gem_libs, &source, &path_str);
+                        }
                         let mut beside_names: Vec<crate::ident::ClassId> = Vec::new();
                         // A gem's file runs more than its declaration when
                         // it loads: a require written below the class runs
                         // after it (`file_program`), a model's file as any.
-                        // An app `lib/` model file (maybe's `Money`) keeps
-                        // the declarations beside it too.
-                        if gem_libs.iter().any(|lib| entry.starts_with(lib)) || sub == "lib" {
-                            let mut carried: crate::det::HashSet<String> = Default::default();
-                            carried.insert(outer.0.as_str().to_string());
-                            if let Ok(nested) = ingest_nested_library_classes(&source, &path_str, outer.0.as_str()) {
-                                carried.extend(nested_under(&source, &outer, nested).iter().map(|c| c.name.0.as_str().to_string()));
-                            }
-                            // A declaration beside the model (`Helpers`
-                            // beside `Node` in `module Tessera`) is the
-                            // file's too, a library class as it was
-                            // before the file became a model's, held and
-                            // registered as one. A refused alias in it
-                            // takes the file's program out with it, as
-                            // the program would name the refused class.
-                            let (beside, aliases) = super::inherited_alias::capturing(|| {
+                        // Any file keeps the declarations beside its model
+                        // (maybe's `lib/money.rb`, a service's result class
+                        // above the form it answers).
+                        let runs_program = gem_libs.iter().any(|lib| entry.starts_with(lib)) || sub == "lib";
+                        let mut carried: crate::det::HashSet<String> = Default::default();
+                        carried.insert(outer.0.as_str().to_string());
+                        if let Ok(nested) = ingest_nested_library_classes(&source, &path_str, outer.0.as_str()) {
+                            carried.extend(nested_under(&source, &outer, nested).iter().map(|c| c.name.0.as_str().to_string()));
+                        }
+                        // A declaration beside the model (`Helpers`
+                        // beside `Node` in `module Tessera`) is the
+                        // file's too, a library class as it was
+                        // before the file became a model's, held and
+                        // registered as one. A refused alias in it
+                        // takes the file's program out with it, as
+                        // the program would name the refused class.
+                        let (beside, aliases) = super::inherited_alias::capturing(|| {
+                            if gem_libs.iter().any(|lib| entry.starts_with(lib)) {
                                 super::library_class::ingest_library_classes_beside(&source, &path_str, outer.0.as_str())
-                            });
-                            match beside {
-                                Ok(beside) if !beside.is_empty() => {
-                                    carried.extend(beside.iter().map(|c| c.name.0.as_str().to_string()));
-                                    beside_names = beside.iter().map(|c| c.name.clone()).collect();
-                                    let conditional: crate::det::HashSet<&crate::ident::ClassId> = beside
-                                        .iter()
-                                        .flat_map(|c| c.conditional_definitions.iter().flat_map(|d| d.declared_names()))
-                                        .collect();
-                                    let unconditional =
-                                        beside_names.iter().filter(|name| !conditional.contains(name)).cloned().collect();
-                                    app.library_class_files.push((path_str.clone(), unconditional));
-                                    let start = app.library_classes.len();
-                                    app.library_classes.extend(beside);
-                                    if !aliases.is_empty() {
-                                        held_aliases.push(super::inherited_alias::Held {
-                                            path: path_str.clone(),
-                                            classes: start..app.library_classes.len(),
-                                            spans: aliases,
-                                        });
-                                    }
+                                    .map(|classes| (classes, Vec::new()))
+                            } else {
+                                super::library_class::ingest_app_file_beside(&source, &path_str, outer.0.as_str())
+                            }
+                        });
+                        let beside = beside.map(|(classes, constants)| {
+                            if let Some(model) = app.models.last_mut() {
+                                model.body.splice(0..0, constants.into_iter().map(|(name, value)| file_constant_item(name, value)));
+                            }
+                            classes
+                        });
+                        match beside {
+                            Ok(beside) if !beside.is_empty() => {
+                                carried.extend(beside.iter().map(|c| c.name.0.as_str().to_string()));
+                                beside_names = beside.iter().map(|c| c.name.clone()).collect();
+                                let conditional: crate::det::HashSet<&crate::ident::ClassId> = beside
+                                    .iter()
+                                    .flat_map(|c| c.conditional_definitions.iter().flat_map(|d| d.declared_names()))
+                                    .collect();
+                                let unconditional =
+                                    beside_names.iter().filter(|name| !conditional.contains(name)).cloned().collect();
+                                app.library_class_files.push((path_str.clone(), unconditional));
+                                let start = app.library_classes.len();
+                                app.library_classes.extend(beside);
+                                if !aliases.is_empty() {
+                                    held_aliases.push(super::inherited_alias::Held {
+                                        path: path_str.clone(),
+                                        classes: start..app.library_classes.len(),
+                                        spans: aliases,
+                                    });
                                 }
-                                Ok(_) => {}
-                                Err(err) => record_library_ingest_failure(&mut app, &path_str, &err),
                             }
-                            let list_dir = |dir: &Path| -> Vec<(String, bool)> {
-                                vfs.read_dir(dir)
-                                    .map(|entries| {
-                                        entries
-                                            .into_iter()
-                                            .filter_map(|e| Some((e.file_name()?.to_str()?.to_string(), vfs.is_dir(&e))))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
-                            };
-                            if let Some(program) = super::file_program::file_program(&source, &path_str, &carried, &list_dir) {
-                                app.file_programs.push(program);
-                            }
+                            Ok(_) => {}
+                            Err(err) => record_library_ingest_failure(&mut app, &path_str, &err),
+                        }
+                        let list_dir = |dir: &Path| -> Vec<(String, bool)> {
+                            vfs.read_dir(dir)
+                                .map(|entries| {
+                                    entries
+                                        .into_iter()
+                                        .filter_map(|e| Some((e.file_name()?.to_str()?.to_string(), vfs.is_dir(&e))))
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        if runs_program
+                            && let Some(program) = super::file_program::file_program(&source, &path_str, &carried, &list_dir)
+                        {
+                            app.file_programs.push(program);
                         }
                         // Classes nested in the model's body are classes
                         // of their own, exactly as under `app/models` —
@@ -1735,17 +1746,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     // A gem's file runs more than its declarations when it
                     // loads (`file_program`).
                     if !gem_libs.iter().any(|lib| entry.starts_with(lib)) {
-                        // An app file loads at boot; the gem files it
-                        // requires load with it.
-                        for feature in super::file_program::literal_requires(&source, &path_str) {
-                            let file = if feature.ends_with(".rb") { feature } else { format!("{feature}.rb") };
-                            let found = gem_libs.iter().map(|lib| lib.join(&file)).find(|path| vfs.exists(path));
-                            if let Some(found) = found.map(|f| f.display().to_string()) {
-                                if !app.boot_gem_entries.contains(&found) {
-                                    app.boot_gem_entries.push(found);
-                                }
-                            }
-                        }
+                        boot_required_gem_files(vfs, &mut app, &gem_libs, &source, &path_str);
                     }
                     // Not a gem's `lib/` alone: its `app/` holds them too (devise's `if defined?(ActionMailer)
                     // class Devise::Mailer …`), which no program loads but Rails' autoload.
@@ -1877,9 +1878,11 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     Ok(mut classes) => {
                         append_marker_concerns(&mut classes, &source, &path_str);
                         if is_helper_module {
-                            app.helper_modules.extend(classes.iter().map(|lc| lc.name.clone()));
+                            app.helper_modules.extend(
+                                classes.iter().filter(|lc| lc.is_module).map(|lc| lc.name.clone()),
+                            );
                         }
-                        for lc in classes.iter().filter(|_| is_helper_module) {
+                        for lc in classes.iter().filter(|lc| is_helper_module && lc.is_module) {
                             // Rails resolves a helper's `include`d
                             // modules into the same view surface —
                             // lobsters' ApplicationHelper includes
@@ -3023,6 +3026,36 @@ end
     }
     app.views.extend(view_lookup.select(&app, dir, &walked, &ingested));
 
+    // Synthesize turbo-rails' built-in `layouts/turbo_rails/frame.html.erb`
+    // when a controller declares `layout "turbo_rails/frame"` and the host app
+    // does not supply its own override.
+    let uses_turbo_frame_layout = app.controllers.iter().any(|c| {
+        matches!(
+            &c.layout,
+            crate::dialect::LayoutDecl::Declared(call)
+                if matches!(
+                    &call.value,
+                    crate::dialect::LayoutValue::Name { name } if name.as_str() == "turbo_rails/frame"
+                )
+        )
+    });
+    if uses_turbo_frame_layout
+        && !app
+            .views
+            .iter()
+            .any(|v| v.name.as_str() == "layouts/turbo_rails/frame" && v.format.as_str() == "html")
+    {
+        const TURBO_FRAME_LAYOUT: &str = "<html>\n  <head>\n    <%= csrf_meta_tags %>\n    <%= yield :head %>\n  </head>\n  <body>\n    <%= yield %>\n  </body>\n</html>\n";
+        if let Some(view) = unwrap_or_record(ingest_template(
+            TURBO_FRAME_LAYOUT,
+            Path::new("layouts/turbo_rails/frame.html.erb"),
+            "app/views/layouts/turbo_rails/frame.html.erb",
+            ViewEngine::Erb.compile_fn(),
+        ))? {
+            app.views.push(view);
+        }
+    }
+
     // Shared test-support modules — `test/test_helpers/*.rb`, mixed
     // into every test case by the app's own `test/test_helper.rb`
     // (`include SessionTestHelper, MentionTestHelper, TurboTestHelper`).
@@ -4011,6 +4044,7 @@ end
                 matches!(item, crate::dialect::ModelBodyItem::Validation { span, .. } if *span == diagnostic.span)))
     });
     super::acts_as_votable::expand_acts_as_votable(&mut app)?;
+    super::paperclip::expand(&mut app, vfs, dir);
     // After the splice: `include Discard::Model` can arrive through a concern.
     super::discard::expand_discard_models(&mut app)?;
     // After the splice (a concern's `included do` can write it), before a concern's own `to_param` is copied in.
@@ -4070,7 +4104,7 @@ end
     // the controller that called it directly.
     super::allow_browser::lower_allow_browser(&mut app);
     super::controller_csp::expand(&mut app);
-    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores, &const_resolver.for_sources(&sources), &sources);
+    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores.clone(), &const_resolver.for_sources(&sources), &sources);
     // The concern that wraps the pagy gem's `pagy` in a bounds check.
     super::pagy::lower_pagy(&mut app)?;
     super::invisible_captcha::lower_invisible_captcha(&mut app);
@@ -4096,6 +4130,7 @@ end
     app.source_index_required = !app.sources.is_empty();
     drop(sources);
     carry_included_block_includes_into_controllers(&mut app);
+    carry_included_block_layouts_into_controllers(&mut app);
     refuse_unread_concern_filters(&app)?;
     drop_modelled_included_hooks(&mut app);
     let splice_resolver = const_resolver.for_sources(&app.sources);
@@ -4114,6 +4149,10 @@ end
     super::class_attribute::expand(&mut app, &concern_class_method_spans, &framework_shadow_scopes);
     super::controller_class_methods::splice(&mut app, &concern_class_method_spans);
     expand_class_body_macros(&mut app)?;
+    // Re-run rate_limit lowering for any `rate_limit(...)` calls produced by expanded controller concern macros.
+    let macro_sources = std::mem::take(&mut app.sources);
+    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores, &splice_resolver, &macro_sources);
+    app.sources = macro_sources;
     // After the splice: a guard constant may live on an ancestor or arrive with a concern.
     super::caches_page::expand(&mut app);
     // After the splice and the macros: a concern's action, or one a macro synthesizes, gates its permit too.
@@ -4130,6 +4169,7 @@ end
     dedup_repeated_filters(&mut app);
     // After everything that consumes a class-body call: what is still
     // an unrecognized macro is reported, not dropped in silence.
+    refuse_unread_filter_guards(&app)?;
     report_unrecognized_controller_macros(&app);
     // After every library class exists: the additions name constants
     // (campfire's `ContentFilters::EDITOR_FORMATTING_ATTRIBUTES`) that
@@ -4175,6 +4215,7 @@ end
     gap_acceptance_on_undeclared(&mut app);
     define_confirmation_accessors(&mut app);
     crate::lower::for_each_hook_body(&mut app, &mut drop_discarded_permits);
+    super::model::type_alias_methods(&mut app);
     super::built_send::devirtualize(&mut app);
     super::built_send::devirtualize_param_sends(&mut app);
     record_mixin_sends(&mut app);
@@ -4968,7 +5009,12 @@ fn record_mixin_sends(app: &mut App) {
         walk(&view.body, &mut library_sends);
     }
     for module in &app.test_modules {
-        module.setup.iter().chain(module.tests.iter().map(|t| &t.body)).for_each(|e| walk(e, &mut library_sends));
+        module
+            .setup
+            .iter()
+            .chain(module.constants.iter().map(|(_, v)| v))
+            .chain(module.tests.iter().map(|t| &t.body))
+            .for_each(|e| walk(e, &mut library_sends));
         module.helpers.iter().for_each(|m| walk_method(m, &mut library_sends));
     }
     let mut found: Vec<Vec<crate::ident::Symbol>> = Vec::new();
@@ -6862,6 +6908,113 @@ fn carry_included_block_includes_into_controllers(app: &mut App) {
                 pieces.push(piece);
             }
             *args = pieces.into_iter().rev().flatten().collect();
+        }
+    }
+}
+
+/// Copy `layout(...)` declarations from a concern's `included do ... end`
+/// block onto controllers that include the concern (directly or transitively
+/// through `carry_included_block_includes_into_controllers`) when the
+/// controller itself inherits its layout.
+fn carry_included_block_layouts_into_controllers(app: &mut App) {
+    use crate::dialect::{ControllerBodyItem, LayoutCall, LayoutDecl, LayoutValue, ModelBodyItem};
+    use crate::expr::{Expr, ExprNode, Literal};
+    use crate::ident::{ClassId, Symbol};
+
+    fn parse_scope_list(expr: &Expr) -> Option<Vec<Symbol>> {
+        match &*expr.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(vec![value.clone()]),
+            ExprNode::Lit { value: Literal::Str { value } } => Some(vec![Symbol::from(value.as_str())]),
+            ExprNode::Array { elements, .. } => {
+                let mut out = Vec::with_capacity(elements.len());
+                for el in elements {
+                    match &*el.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => out.push(value.clone()),
+                        ExprNode::Lit { value: Literal::Str { value } } => out.push(Symbol::from(value.as_str())),
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_layout_expr(expr: &Expr) -> Option<LayoutCall> {
+        let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
+            return None;
+        };
+        if method.as_str() != "layout" || args.is_empty() {
+            return None;
+        }
+        let value = match &*args[0].node {
+            ExprNode::Lit { value: Literal::Sym { value } } => LayoutValue::Method { name: value.clone() },
+            ExprNode::Lit { value: Literal::Str { value } } => LayoutValue::Name { name: Symbol::from(value.as_str()) },
+            ExprNode::Lit { value: Literal::Bool { value: false } } => LayoutValue::None,
+            ExprNode::Lit { value: Literal::Nil } => LayoutValue::Default,
+            _ => LayoutValue::Computed,
+        };
+        let mut only: Vec<Symbol> = Vec::new();
+        let mut except: Vec<Symbol> = Vec::new();
+        let mut only_present = false;
+        for arg in &args[1..] {
+            let ExprNode::Hash { entries, .. } = &*arg.node else { continue };
+            for (k, v) in entries {
+                let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { continue };
+                match key.as_str() {
+                    "only" => {
+                        only = parse_scope_list(v)?;
+                        only_present = true;
+                    }
+                    "except" => {
+                        except = parse_scope_list(v)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(LayoutCall { value, only, except, only_present, span: expr.span })
+    }
+
+    let concern_layouts: HashMap<ClassId, LayoutCall> = app
+        .concern_model_items
+        .iter()
+        .filter_map(|(module, items)| {
+            let layout = items.iter().filter_map(|item| match item {
+                ModelBodyItem::Unknown { expr, .. } => parse_layout_expr(expr),
+                _ => None,
+            }).last()?;
+            Some((module.clone(), layout))
+        })
+        .collect();
+    if concern_layouts.is_empty() {
+        return;
+    }
+
+    for controller in &mut app.controllers {
+        if !controller.layout.is_inherit() {
+            continue;
+        }
+        let mut found: Option<LayoutCall> = None;
+        for item in &controller.body {
+            let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
+            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            if method.as_str() != "include" {
+                continue;
+            }
+            // Ruby runs `include A, B` right-to-left (`B.included`, then `A.included`),
+            // while a later `include` statement runs after an earlier one.
+            for arg in args.iter().rev() {
+                if let ExprNode::Const { path } = &*arg.node {
+                    let id = crate::analyze::mixin_path_id(path);
+                    if let Some(layout) = concern_layouts.get(&id) {
+                        found = Some(layout.clone());
+                    }
+                }
+            }
+        }
+        if let Some(layout) = found {
+            controller.layout = LayoutDecl::Declared(layout);
         }
     }
 }
@@ -9361,6 +9514,23 @@ pub(crate) fn csp_block_is_recognized(blk: &crate::expr::Expr) -> bool {
     }
 }
 
+fn refuse_unread_filter_guards(app: &App) -> super::IngestResult<()> {
+    let mut reported = crate::det::HashSet::default();
+    for controller in &app.controllers {
+        for item in &controller.body {
+            let crate::ControllerBodyItem::Filter { filter, .. } = item else { continue };
+            if !filter.unread_guard || !reported.insert(filter.target_span) {
+                continue;
+            }
+            let file = crate::ide::source(app, filter.target_span.file)
+                .map(|s| s.path.clone())
+                .unwrap_or_else(|| controller.name.0.as_str().to_string());
+            survey::continue_or_fail(super::controller::unread_filter_gap(&file, filter))?;
+        }
+    }
+    Ok(())
+}
+
 /// A receiverless, blockless call left in a controller's class body
 /// after every consumer has run is a macro roundhouse does not
 /// recognize — `rate_limit`, say. Its effect (a guard, a filter, a
@@ -9663,6 +9833,16 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
         }
     }
 
+    let mut module_constants: HashMap<ClassId, crate::det::HashSet<crate::Symbol>> = HashMap::default();
+    for lc in &app.library_classes {
+        if !lc.constants.is_empty() {
+            let entry = module_constants.entry(lc.name.clone()).or_default();
+            for (cname, _) in &lc.constants {
+                entry.insert(cname.clone());
+            }
+        }
+    }
+
     for controller in &mut app.controllers {
         let includes = &surfaces.controllers[&controller.name].direct_includes;
         if includes.is_empty() {
@@ -9777,7 +9957,8 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
             }
             // A keyword shape that can't be bound (see `substitute_params`) refuses the macro, like any other
             // statement that isn't filter DSL.
-            let Some(body) = substitute_params(macro_def, args) else {
+            let module_consts = module_constants.get(&module).map(|owned| (&module, owned));
+            let Some(body) = substitute_params(macro_def, args, module_consts) else {
                 survey::record(&IngestError::Unsupported {
                     file: format!("{}", controller.name.0.as_str()),
                     message: format!(
@@ -9793,6 +9974,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
                 &body,
                 &module,
                 &macros,
+                module_consts,
                 &shadowed_macros,
                 &mut Vec::new(),
             )
@@ -9942,6 +10124,7 @@ fn expand_nested_filter_macros(
     body: &crate::expr::Expr,
     module: &crate::ident::ClassId,
     macros: &HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>>,
+    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
     shadowed: &crate::det::HashSet<crate::ident::Symbol>,
     stack: &mut Vec<crate::ident::Symbol>,
 ) -> Option<crate::expr::Expr> {
@@ -9953,6 +10136,7 @@ fn expand_nested_filter_macros(
         body: &Expr,
         module: &crate::ident::ClassId,
         macros: &HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>>,
+        module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
         shadowed: &crate::det::HashSet<crate::ident::Symbol>,
         stack: &mut Vec<crate::ident::Symbol>,
         remaining: &mut usize,
@@ -9987,12 +10171,12 @@ fn expand_nested_filter_macros(
                 return None;
             }
             stack.push(method.clone());
-            let Some(nested) = substitute_params(def, args) else {
+            let Some(nested) = substitute_params(def, args, module_consts) else {
                 stack.pop();
                 return None;
             };
             let expanded =
-                expand_statements(&nested, module, macros, shadowed, stack, remaining);
+                expand_statements(&nested, module, macros, module_consts, shadowed, stack, remaining);
             stack.pop();
             out.extend(expanded?);
         }
@@ -10000,7 +10184,7 @@ fn expand_nested_filter_macros(
     }
 
     let mut remaining = MAX_EXPANSION_STATEMENTS;
-    let exprs = expand_statements(body, module, macros, shadowed, stack, &mut remaining)?;
+    let exprs = expand_statements(body, module, macros, module_consts, shadowed, stack, &mut remaining)?;
     Some(Expr::new(body.span, ExprNode::Seq { exprs }))
 }
 
@@ -10146,6 +10330,7 @@ fn method_stores_keyword_rest(method: &crate::dialect::MethodDef) -> bool {
 fn substitute_params(
     macro_def: &crate::dialect::MethodDef,
     args: &[crate::expr::Expr],
+    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
 ) -> Option<crate::expr::Expr> {
     use crate::expr::ExprNode;
 
@@ -10159,12 +10344,26 @@ fn substitute_params(
         expr.node.for_each_child_mut(&mut |child| replace(child, bindings));
     }
 
+    let qualify_default = |default: &crate::expr::Expr| -> crate::expr::Expr {
+        let mut expr = default.clone();
+        if let Some((module, owned)) = module_consts {
+            qualify_macro_module_consts(&mut expr, module, owned);
+        }
+        expr
+    };
+
     let span = macro_def.body.span;
     // `options = actions.extract_options!` on the `*actions` parameter:
     // the trailing Hash of the call is the options, everything before it
     // the actions. Bound here because after substitution the receiver is
     // an Array literal and `actions` below must not still hold the Hash.
     let mut body = macro_def.body.clone();
+    // Qualify bare constants owned by the concern module in the macro's own
+    // body BEFORE substituting call-site arguments, so a caller-supplied
+    // constant with the same name keeps resolving in the caller's scope.
+    if let Some((module, owned)) = module_consts {
+        qualify_macro_module_consts(&mut body, module, owned);
+    }
     let mut extracted: Vec<(crate::ident::Symbol, crate::expr::Expr)> = Vec::new();
     if let (ExprNode::Seq { exprs }, Some((rest_index, rest))) = (
         &mut *body.node,
@@ -10247,7 +10446,7 @@ fn substitute_params(
         !extracted.iter().any(|(n, _)| n == &p.name) && ((p.keyword && !p.rest) || p.from_keyword)
     });
     let mut bindings: Vec<(crate::ident::Symbol, crate::expr::Expr)> = if has_named_keyword {
-        bind_params_by_name(macro_def, args, &extracted, span)?
+        bind_params_by_name(macro_def, args, &extracted, span, module_consts)?
     } else {
         macro_def
             .params
@@ -10262,7 +10461,7 @@ fn substitute_params(
                         ExprNode::KeywordSplat { value } => value.clone(),
                         _ => a.clone(),
                     },
-                    None if p.default.is_some() => p.default.clone().expect("checked"),
+                    None if p.default.is_some() => qualify_default(p.default.as_ref().expect("checked")),
                     // `p.rest` alone doesn't say which: `library_class`'s
                     // `body_forwards_rest` keeps a literally-forwarded
                     // `**kwrest` as `Param::keyword(name, None); p.rest =
@@ -10367,8 +10566,17 @@ fn bind_params_by_name(
     args: &[crate::expr::Expr],
     extracted: &[(crate::ident::Symbol, crate::expr::Expr)],
     span: crate::span::Span,
+    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
 ) -> Option<Vec<(crate::ident::Symbol, crate::expr::Expr)>> {
     use crate::expr::{Expr, ExprNode, Literal};
+
+    let qualify_default = |default: &Expr| -> Expr {
+        let mut expr = default.clone();
+        if let Some((module, owned)) = module_consts {
+            qualify_macro_module_consts(&mut expr, module, owned);
+        }
+        expr
+    };
 
     let remaining: Vec<&crate::dialect::Param> = macro_def
         .params
@@ -10429,7 +10637,7 @@ fn bind_params_by_name(
                 positional_bindings.push((p.name.clone(), for_leading_and_rest[cursor].clone()));
                 cursor += 1;
             } else if let Some(default) = &p.default {
-                positional_bindings.push((p.name.clone(), default.clone()));
+                positional_bindings.push((p.name.clone(), qualify_default(default)));
             } else {
                 return None; // a required positional the call doesn't supply
             }
@@ -10452,7 +10660,7 @@ fn bind_params_by_name(
                 positional_bindings.push((p.name.clone(), positional_args[cursor].clone()));
                 cursor += 1;
             } else if let Some(default) = &p.default {
-                positional_bindings.push((p.name.clone(), default.clone()));
+                positional_bindings.push((p.name.clone(), qualify_default(default)));
             } else {
                 return None; // a required positional the call doesn't supply
             }
@@ -10515,7 +10723,7 @@ fn bind_params_by_name(
                 keyword_bindings.push((p.name.clone(), v.clone()));
             }
             None => match &p.default {
-                Some(default) => keyword_bindings.push((p.name.clone(), default.clone())),
+                Some(default) => keyword_bindings.push((p.name.clone(), qualify_default(default))),
                 None => return None, // a required keyword the call omits
             },
         }
@@ -11311,6 +11519,11 @@ fn expand_macro_filters(
             };
             &substituted
         };
+        // A conditional filter whose predicate folded to false (`after_action :x if false`)
+        // reduces to `nil` — a no-op statement inside the macro body.
+        if matches!(&*candidate.node, ExprNode::Lit { value: crate::expr::Literal::Nil }) {
+            continue;
+        }
         if let Some(filters) = filter_from_send(candidate, module) {
             out.extend(filters.into_iter().map(MacroFilterItem::Filter));
             seen_filter = true;
@@ -11367,9 +11580,60 @@ fn expand_macro_filters(
             seen_filter = true;
             continue;
         }
+        // `rate_limit(...)` expanded from a concern macro (e.g. `ConnectorBinaryDownload#limit_binary_downloads`):
+        // fold literal string interpolations (`"#{name}_ip"` -> `"sap_ip"`) before handing it to `lower_rate_limit`.
+        // Constants owned by `module` were already qualified before parameter substitution so caller arguments stay intact.
+        if matches!(
+            &*candidate.node,
+            ExprNode::Send { recv: None, method, block: None, .. } if method.as_str() == "rate_limit"
+        ) {
+            let mut expanded_rate_limit = candidate.clone();
+            fold_macro_string_interps(&mut expanded_rate_limit);
+            out.push(MacroFilterItem::Block(expanded_rate_limit));
+            seen_filter = true;
+            continue;
+        }
         return Err(MacroExpansionRefusal::NotFilterDsl);
     }
     if out.is_empty() { Err(MacroExpansionRefusal::NotFilterDsl) } else { Ok(out) }
+}
+
+fn fold_macro_string_interps(expr: &mut crate::expr::Expr) {
+    use crate::expr::{ExprNode, InterpPart, Literal};
+    expr.node.for_each_child_mut(&mut fold_macro_string_interps);
+    if let ExprNode::StringInterp { parts } = &*expr.node {
+        let mut out = String::new();
+        for part in parts {
+            match part {
+                InterpPart::Text { value } => out.push_str(value),
+                InterpPart::Expr { expr: inner } => match &*inner.node {
+                    ExprNode::Lit { value: Literal::Str { value } } => out.push_str(value),
+                    ExprNode::Lit { value: Literal::Sym { value } } => out.push_str(value.as_str()),
+                    ExprNode::Lit { value: Literal::Int { value } } => out.push_str(&value.to_string()),
+                    _ => return,
+                },
+            }
+        }
+        *expr.node = ExprNode::Lit { value: Literal::Str { value: out } };
+    }
+}
+
+fn qualify_macro_module_consts(
+    expr: &mut crate::expr::Expr,
+    module: &ClassId,
+    owned: &crate::det::HashSet<crate::Symbol>,
+) {
+    use crate::expr::ExprNode;
+    expr.node.for_each_child_mut(&mut |c| qualify_macro_module_consts(c, module, owned));
+    if let ExprNode::Const { path } = &mut *expr.node
+        && path.len() == 1
+        && owned.contains(&path[0])
+    {
+        let mut qualified: Vec<crate::Symbol> =
+            module.0.as_str().split("::").map(crate::Symbol::from).collect();
+        qualified.push(path[0].clone());
+        *path = qualified;
+    }
 }
 
 /// Replace every `Var` read in `expr` naming one of `by_name`'s locals,
@@ -11754,9 +12018,6 @@ fn block_filter_from_macro_stmt(stmt: &crate::expr::Expr) -> Option<crate::expr:
     //   * if/unless: a Symbol literal, or exactly the lambda shapes
     //     `ir_lambda_body` reads (`-> { … }` / `lambda { … }` /
     //     `proc { … }`).
-    // `lambda_filter_target` itself keeps its existing loose parsing —
-    // that's the pre-existing gap for a HAND-WRITTEN
-    // `before_action(if: 'cond') { … }`, a separate issue.
     for a in args {
         let unwrapped = match &*a.node {
             ExprNode::KeywordSplat { value } => value,
@@ -13496,7 +13757,7 @@ fn record_library_ingest_failure(app: &mut App, path: &str, err: &IngestError) {
 /// in a model is top-level, though only this walk reaches it). The
 /// generated base of a kept `class X < Struct.new(...)` or `class X < Data.define(...)` is kept with it,
 /// whatever its name.
-fn nested_under(
+pub(super) fn nested_under(
     source: &[u8],
     outer: &crate::ident::ClassId,
     classes: Vec<crate::dialect::LibraryClass>,
@@ -13862,6 +14123,30 @@ fn required_ignored_lib_files<V: Vfs + ?Sized>(
     }
     out.sort();
     out
+}
+
+/// An app file loads at boot; the gem files it requires load with it.
+fn boot_required_gem_files<V: Vfs + ?Sized>(vfs: &V, app: &mut App, gem_libs: &[PathBuf], source: &[u8], path: &str) {
+    for feature in super::file_program::literal_requires(source, path) {
+        let file = if feature.ends_with(".rb") { feature } else { format!("{feature}.rb") };
+        let found = gem_libs.iter().map(|lib| lib.join(&file)).find(|path| vfs.exists(path));
+        if let Some(found) = found.map(|f| f.display().to_string())
+            && !app.boot_gem_entries.contains(&found)
+        {
+            app.boot_gem_entries.push(found);
+        }
+    }
+}
+
+/// A constant written at file level, as the first of a model's body.
+fn file_constant_item(name: crate::ident::Symbol, value: crate::expr::Expr) -> crate::dialect::ModelBodyItem {
+    let span = value.span;
+    let target = crate::expr::LValue::Const { path: vec![name].into() };
+    crate::dialect::ModelBodyItem::Unknown {
+        expr: crate::expr::Expr::new(span, crate::expr::ExprNode::Assign { target, value }),
+        leading_comments: Vec::new(),
+        leading_blank_line: false,
+    }
 }
 
 /// The gem-source files the boot loads (`App::boot_gem_entries`), in
@@ -15693,7 +15978,11 @@ fn synthesize_rails_health_controller(app: &mut crate::App) {
     let routed = crate::lower::routes::flatten_routes_reachable(app)
         .iter()
         .any(|r| r.controller.0.as_str() == RAILS_HEALTH_CONTROLLER);
-    if !routed || app.controllers.iter().any(|c| c.name.0.as_str() == RAILS_HEALTH_CONTROLLER) {
+    let inherited = app
+        .controllers
+        .iter()
+        .any(|c| c.parent.as_ref().is_some_and(|p| p.0.as_str() == RAILS_HEALTH_CONTROLLER));
+    if (!routed && !inherited) || app.controllers.iter().any(|c| c.name.0.as_str() == RAILS_HEALTH_CONTROLLER) {
         return;
     }
     // The JSON arm is Rails' `render json: { status: "up", timestamp:
@@ -16280,14 +16569,24 @@ fn content_helper_attribute_additions<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app:
 /// Sanitize-on-render consults this list, so the additions must land in
 /// the emitted runtime (unlike the prior storage-only path).
 fn content_helper_tag_additions<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &App) -> Vec<String> {
-    content_helper_allow_list_additions(
+    let mut out = content_helper_allow_list_additions(
         vfs,
         dir,
         app,
         "allowed_tags=",
         &["allowed_tags", "sanitizer_allowed_tags"],
         "allowed_tags",
-    )
+    );
+    // The `lexxy` gem's `lexxy.sanitization` initializer (engine.rb) appends
+    // these tags alongside `content_helper_attribute_additions`'s attributes.
+    if app.gem_lock.as_ref().is_some_and(|l| l.has("lexxy")) {
+        for n in ["video", "audio", "source", "embed", "table", "tbody", "tr", "th", "td"] {
+            if !out.iter().any(|x| x == n) {
+                out.push(n.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn append_marker_concerns(
@@ -19637,6 +19936,11 @@ fn test_case_helpers(
             for lc in reopened.iter().rev().filter(|lc| lc.name.0.as_str().trim_start_matches("::") == name) {
                 let mut lc = lc.clone();
                 lc.methods.retain(|m| !shadowed.contains(&m.name));
+                for m in &mut lc.methods {
+                    if should_restore_helper_keywords(&m.params) {
+                        restore_source_keywords(&mut m.params);
+                    }
+                }
                 out.push(lc);
             }
             current = match bases.iter().find(|b| b.name.0.as_str() == name) {
@@ -19656,9 +19960,54 @@ fn test_case_helpers(
     }
     out.extend(shared.iter().cloned().map(|mut lc| {
         lc.methods.retain(|m| !shadowed.contains(&m.name));
+        for m in &mut lc.methods {
+            if should_restore_helper_keywords(&m.params) {
+                restore_source_keywords(&mut m.params);
+            }
+        }
         lc
     }));
     out
+}
+
+/// True when a test helper's flattened keyword parameters must stay Ruby
+/// keywords: either the signature also carries `*rest` / `**kwrest`, or a
+/// non-last optional keyword has a non-context-free default (like
+/// `expires: 2.hours.from_now`) that `helper_kwargs::respell` cannot inline
+/// when a caller skips that keyword.
+fn should_restore_helper_keywords(params: &[crate::dialect::Param]) -> bool {
+    if params.iter().any(|p| p.from_kwrest || p.rest) {
+        return true;
+    }
+    let kw_indices: Vec<usize> = params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.from_keyword.then_some(i))
+        .collect();
+    if kw_indices.len() < 2 {
+        return false;
+    }
+    let last_kw = *kw_indices.last().unwrap();
+    kw_indices.into_iter().any(|i| {
+        i < last_kw
+            && params[i]
+                .default
+                .as_ref()
+                .is_some_and(|d| !is_context_free_helper_default(d))
+    })
+}
+
+fn is_context_free_helper_default(e: &crate::expr::Expr) -> bool {
+    match &*e.node {
+        crate::expr::ExprNode::Lit { .. } | crate::expr::ExprNode::Const { .. } => true,
+        crate::expr::ExprNode::Array { elements, .. } => {
+            elements.iter().all(is_context_free_helper_default)
+        }
+        crate::expr::ExprNode::Hash { entries, .. } => entries
+            .iter()
+            .all(|(k, v)| is_context_free_helper_default(k) && is_context_free_helper_default(v)),
+        _ => false,
+    }
 }
 
 fn ingest_test_helper_modules<V: Vfs + ?Sized>(

@@ -284,6 +284,21 @@ module ActionDispatch
       Mime::Type.new("text/html", :html)
     end
 
+    # Rack's `request.media_type`: the Content-Type without parameters, downcased, or nil when absent.
+    def media_type
+      raw = @env["CONTENT_TYPE"]
+      return nil if raw.nil?
+      mt = raw.to_s.split(";", 2)[0].to_s.strip.downcase
+      mt.empty? ? nil : mt
+    end
+
+    # Rails' `request.content_mime_type`: `Mime::Type` for `media_type`, or nil when absent.
+    def content_mime_type
+      mt = media_type
+      return nil if mt.nil?
+      Mime::Type.lookup(mt)
+    end
+
     # The body the transport (or the test harness) hands over is a
     # String; what a controller reads back is the IO over it. A fresh
     # write drops the old cursor, so a body assigned twice — the
@@ -466,9 +481,12 @@ module ActionDispatch
       name.split(".")
     end
 
+    # The header first: most requests have none, and a page asks for its host once per absolute URL. The peer's address is
+    # parsed only for a header it could vouch for, and an untrusted peer's header is not read.
     def forwarded_authority
-      return "" unless trusted_forwarded_peer?
-      forwarded = @env.fetch("HTTP_X_FORWARDED_HOST", "").to_s.split(",").last.to_s.strip
+      forwarded = @env.fetch("HTTP_X_FORWARDED_HOST", "").to_s
+      return "" if forwarded.empty? || !trusted_forwarded_peer?
+      forwarded = forwarded.split(",").last.to_s.strip
       return "" unless host_authority?(forwarded)
       forwarded
     end

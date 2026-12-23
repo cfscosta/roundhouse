@@ -118,8 +118,8 @@ module ActiveRecord
 
   class Relation
     def lock: (?(bool | String)? locking) -> Relation
-    def create_or_find_by: (Hash[Symbol, untyped] conditions) -> Base
-    def create_or_find_by!: (Hash[Symbol, untyped] conditions) -> Base
+    def create_or_find_by: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
+    def create_or_find_by!: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
   end
 
   class Base
@@ -230,8 +230,8 @@ module ActiveRecord
     def self.find_or_initialize_by: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
     def self.find_or_create_by: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
     def self.find_or_create_by!: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
-    def self.create_or_find_by: (Hash[Symbol, untyped] conditions) -> Base
-    def self.create_or_find_by!: (Hash[Symbol, untyped] conditions) -> Base
+    def self.create_or_find_by: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
+    def self.create_or_find_by!: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
     def self.sole: () -> Base
     def self.delete_by: (Hash[Symbol, untyped] | String conditions) -> Integer
     def self.destroy_by: (Hash[Symbol, untyped] | String conditions) -> Array[Base]
@@ -364,6 +364,8 @@ module ActiveRecord
     def _merge_target: (Array[Base] rows, Array[Base]? held) -> Array[Base]
     def _take_unchanged_attributes: (Base row) -> Base
     def _columns_to_write: () -> Array[String]
+    def _writes_named_columns?: () -> bool
+    def _forget_forced_change: (String key) -> void
     def attribute_was: (String name) -> untyped
     def attribute_change: (Symbol | String name) -> untyped
     def attribute_before_last_save: (Symbol | String name) -> untyped
@@ -372,7 +374,8 @@ module ActiveRecord
     def clear_attribute_change: (String name) -> nil
     def clear_attribute_changes: (Array[String | Symbol] names) -> nil
     def restore_attribute!: (String name) -> nil
-    def restore_attributes: () -> Array[String]
+    def restore_attributes: (?Array[String | Symbol]? attributes) -> Array[String | Symbol]
+    def _restore_attribute_and_unloaded: (String name) -> nil
   end
 end
 

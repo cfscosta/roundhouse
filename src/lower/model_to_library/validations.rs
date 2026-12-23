@@ -37,6 +37,7 @@ pub(super) fn push_validate_method(
     // added beside `validate`, which calls them.
     let mut probes: Vec<MethodDef> = Vec::new();
     let mut uniqueness_cond_idx: usize = 0;
+    let imported = model.imported_by_gem && runtime_relation == super::RuntimeRelation::Present;
     let store_attrs: crate::det::HashSet<Symbol> = crate::lower::typed_store::typed_store_decls(&model.body)
         .into_iter()
         .flat_map(|(_, attrs)| attrs.into_iter().map(|a| a.name))
@@ -127,10 +128,22 @@ pub(super) fn push_validate_method(
                                 parenthesized: false,
                             },
                         );
-                        vec![if_with_nil_else(
+                        let check = if_with_nil_else(
                             send(reader, "nil?", vec![]),
                             errors_push(v.attribute.as_str(), msgs.error(v.attribute.as_str(), "blank", &Default::default())),
-                        )]
+                        );
+                        let key = model.associations().find_map(|a| match a {
+                            Association::BelongsTo { name, foreign_key, .. } if name == &v.attribute => Some(foreign_key),
+                            _ => None,
+                        });
+                        vec![match key.filter(|_| imported) {
+                            Some(key) => while_importing(
+                                "_import_validating?",
+                                if_with_nil_else(unset_key(key, table), errors_push(key.as_str(), msgs.error(key.as_str(), "blank", &Default::default()))),
+                                check,
+                            ),
+                            None => check,
+                        }]
                     } else if is_collection && matches!(rule, ValidationRule::Presence) {
                         let reader = Expr::new(
                             Span::synthetic(),
@@ -150,6 +163,13 @@ pub(super) fn push_validate_method(
                         vec![if_with_nil_else(
                             attachment_blank_cond(model, &v.attribute, kind),
                             errors_push(v.attribute.as_str(), msgs.error(v.attribute.as_str(), "blank", &Default::default())),
+                        )]
+                    } else if matches!(rule, ValidationRule::Presence | ValidationRule::Absence) && crate::ingest::paperclip::reads(model, &v.attribute) {
+                        // Paperclip's reader answers an object with a file or without: Rails asks it `blank?`.
+                        let (asks, kind) = if matches!(rule, ValidationRule::Presence) { ("blank?", "blank") } else { ("present?", "present") };
+                        vec![if_with_nil_else(
+                            send(self_call(v.attribute.clone()), asks, vec![]),
+                            errors_push(v.attribute.as_str(), msgs.error(v.attribute.as_str(), kind, &Default::default())),
                         )]
                     } else if matches!(rule, ValidationRule::Acceptance { .. })
                         && super::markers::synthesized_boolean_attribute(model, &v.attribute)
@@ -173,9 +193,10 @@ pub(super) fn push_validate_method(
                                 if conditions.is_some() {
                                     uniqueness_cond_idx += 1;
                                 }
-                                vec![inline_uniqueness_check(
-                                    msgs, model, primary_key, &v.attribute, scope, *case_sensitive, *allow_nil, *allow_blank, conditions.as_ref(), uniqueness_cond_idx,
-                                )]
+                                let check = inline_uniqueness_check(
+                                    msgs, model, table, primary_key, &v.attribute, scope, *case_sensitive, *allow_nil, *allow_blank, conditions.as_ref(), uniqueness_cond_idx,
+                                );
+                                vec![if imported { while_importing("_import_skips_uniqueness?", nil(), check) } else { check }]
                             }
                             super::RuntimeRelation::Absent => {
                                 match if conditions.is_some() {
@@ -299,6 +320,11 @@ pub(super) fn push_validate_method(
                     };
                     let mut check =
                         inline_belongs_to_check(model_msgs, name, foreign_key, held.as_ref(), source);
+                    let by_key = imported.then(|| {
+                        let mut message = model_msgs.error(foreign_key.as_str(), "required", &Default::default());
+                        message.kind = "blank".to_string();
+                        if_with_nil_else(unset_key(foreign_key, table), errors_push(foreign_key.as_str(), message))
+                    });
                     // `accepts_nested_attributes_for` (`ingest::nested_attributes`)
                     // builds the record before the save, which writes its id:
                     // Rails checks the object it built, so a pending one passes,
@@ -309,6 +335,9 @@ pub(super) fn push_validate_method(
                         && super::model_defines_instance_method(model, &marked)
                     {
                         check = fail_when_marked(check, marked);
+                    }
+                    if let Some(by_key) = by_key {
+                        check = while_importing("_import_validating?", by_key, check);
                     }
                     check.inherit_span(span);
                     stmts.push(check);
@@ -482,20 +511,82 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
             names.push(name.clone());
         }
     }
+    // Track effective (final) visibility per `foo=` setter: a later public
+    // definition overrides an earlier private one, and vice versa.
+    let mut effective_vis: crate::det::HashMap<Symbol, crate::dialect::MethodVisibility> =
+        crate::det::HashMap::default();
+    for m in methods.iter() {
+        if m.receiver == MethodReceiver::Instance
+            && let Some(stem) = m.name.as_str().strip_suffix('=')
+        {
+            effective_vis.insert(Symbol::from(stem), m.visibility);
+        }
+    }
+    for item in &model.body {
+        if let crate::dialect::ModelBodyItem::Method { method, .. } = item
+            && method.receiver == MethodReceiver::Instance
+            && let Some(stem) = method.name.as_str().strip_suffix('=')
+        {
+            effective_vis.insert(Symbol::from(stem), method.visibility);
+        }
+    }
+    let is_public_writer = |sym: &Symbol| -> bool {
+        effective_vis
+            .get(sym)
+            .is_none_or(|vis| *vis == crate::dialect::MethodVisibility::Public)
+    };
+    // Custom public 1-arg `def foo=` setters on the model body must be invoked
+    // through `self.foo = ...` during `initialize` (matching `active_model_model`)
+    // rather than bypassing them with direct `@foo = ...` ivar assignment.
+    let mut custom_writers: Vec<Symbol> = Vec::new();
+    for item in &model.body {
+        let crate::dialect::ModelBodyItem::Method { method, .. } = item else { continue };
+        if method.receiver != MethodReceiver::Instance
+            || method.visibility != crate::dialect::MethodVisibility::Public
+            || method.params.len() != 1
+        {
+            continue;
+        }
+        let Some(stem) = method.name.as_str().strip_suffix('=') else { continue };
+        let mut chars = stem.chars();
+        if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let sym = Symbol::from(stem);
+        if is_public_writer(&sym) && !custom_writers.contains(&sym) {
+            custom_writers.push(sym);
+        }
+    }
+    for name in &custom_writers {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
     if !defines_initialize && !names.is_empty() {
         // ONE definition of what the module's constructor is — the
         // library-class twin (`lower::active_model_model`) covers the
         // classes ingest cannot classify as tableless models (campfire's
         // `ActionText::Attachment::OpengraphEmbed`, which lives in `lib/`),
         // and the two must not drift into two constructors.
-        let defaulted: Vec<Symbol> =
+        let mut only_when_given: Vec<Symbol> =
             super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
+        let mut through_writers = attribute_api.clone();
+        for name in &custom_writers {
+            if !through_writers.contains(name) {
+                through_writers.push(name.clone());
+            }
+            if !only_when_given.contains(name) {
+                only_when_given.push(name.clone());
+            }
+        }
         methods.push(crate::lower::active_model_model::attributes_initialize(
             &model.name,
             model.span,
             &names,
-            &attribute_api,
-            &defaulted,
+            &through_writers,
+            &only_when_given,
         ));
     }
     // `ActiveModel::AttributeAssignment#assign_attributes`: synthesize even
@@ -503,30 +594,6 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
     // writers (`attr_accessor`, `attr_writer`, `attribute`, and public 1-arg
     // `def foo=`) — never `attr_reader`-only attributes or private setters.
     if !defines_assign_attributes {
-        // Track effective (final) visibility per `foo=` setter: a later public
-        // definition overrides an earlier private one, and vice versa.
-        let mut effective_vis: crate::det::HashMap<Symbol, crate::dialect::MethodVisibility> =
-            crate::det::HashMap::default();
-        for m in methods.iter() {
-            if m.receiver == MethodReceiver::Instance
-                && let Some(stem) = m.name.as_str().strip_suffix('=')
-            {
-                effective_vis.insert(Symbol::from(stem), m.visibility);
-            }
-        }
-        for item in &model.body {
-            if let crate::dialect::ModelBodyItem::Method { method, .. } = item
-                && method.receiver == MethodReceiver::Instance
-                && let Some(stem) = method.name.as_str().strip_suffix('=')
-            {
-                effective_vis.insert(Symbol::from(stem), method.visibility);
-            }
-        }
-        let is_public_writer = |sym: &Symbol| -> bool {
-            effective_vis
-                .get(sym)
-                .is_none_or(|vis| *vis == crate::dialect::MethodVisibility::Public)
-        };
         let mut assignable: Vec<Symbol> = Vec::new();
         for name in super::markers::attr_declared(model, false) {
             if is_public_writer(&name) && !assignable.contains(&name) {
@@ -538,24 +605,9 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
                 assignable.push(name.clone());
             }
         }
-        for item in &model.body {
-            let crate::dialect::ModelBodyItem::Method { method, .. } = item else { continue };
-            if method.receiver != MethodReceiver::Instance
-                || method.visibility != crate::dialect::MethodVisibility::Public
-                || method.params.len() != 1
-            {
-                continue;
-            }
-            let Some(stem) = method.name.as_str().strip_suffix('=') else { continue };
-            let mut chars = stem.chars();
-            if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                continue;
-            }
-            let sym = Symbol::from(stem);
-            if is_public_writer(&sym) && !assignable.contains(&sym) {
-                assignable.push(sym);
+        for name in &custom_writers {
+            if !assignable.contains(name) {
+                assignable.push(name.clone());
             }
         }
         if !assignable.is_empty() || model.parent.is_none() {
@@ -585,15 +637,15 @@ fn includes_active_model(model: &Model, modules: &[&str]) -> bool {
 
 /// `include ActiveModel::Validations` or `include ActiveModel::Model`
 /// (which includes it) in the class body.
-fn includes_active_model_validations(model: &Model) -> bool {
-    includes_active_model(model, &["Validations", "Model"])
+pub(crate) fn includes_active_model_validations(model: &Model) -> bool {
+    includes_active_model(model, crate::dialect::ACTIVE_MODEL_VALIDATIONS)
 }
 
 /// `include ActiveModel::Model` in the class body. The narrower
 /// `ActiveModel::Validations` brings `valid?`/`errors` and no
 /// constructor, so the two are not interchangeable here.
 pub(super) fn includes_active_model_model(model: &Model) -> bool {
-    includes_active_model(model, &["Model"])
+    includes_active_model(model, crate::dialect::ACTIVE_MODEL_CONSTRUCTOR)
 }
 
 /// `before_validation :sanitize_fields` in the model body. Only the
@@ -704,8 +756,6 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             block_param: None,
         });
     }
-    // Rails' `validate!`: `valid? || raise ActiveModel::ValidationError`, whose message joins the full messages.
-    // Not a `def self.validate!`: the instance method is what Rails defines, and the class-side one leaves it.
     let defines_instance = |name: &str| {
         model.body.iter().any(|item| matches!(
             item,
@@ -713,6 +763,45 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
                 if method.name.as_str() == name && method.receiver == MethodReceiver::Instance
         ))
     };
+    if !defines_instance("invalid?") {
+        let valid_call = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("valid?"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let body = Expr::new(
+            span,
+            ExprNode::If {
+                cond: valid_call,
+                then_branch: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }),
+                else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }),
+            },
+        );
+        methods.push(MethodDef {
+            visibility: crate::dialect::MethodVisibility::Public,
+            unsupported_formals: None,
+            has_anonymous_block: false,
+            name_span: crate::span::Span::synthetic(),
+            name: Symbol::from("invalid?"),
+            receiver: MethodReceiver::Instance,
+            params: Vec::new(),
+            body,
+            signature: Some(fn_sig(vec![], Ty::Bool)),
+            effects: EffectSet::default(),
+            enclosing_class: Some(model.name.0.clone()),
+            kind: AccessorKind::Method,
+            is_async: false,
+            mutates_self: true,
+            block_param: None,
+        });
+    }
+    // Rails' `validate!`: `valid? || raise ActiveModel::ValidationError`, whose message joins the full messages.
+    // Not a `def self.validate!`: the instance method is what Rails defines, and the class-side one leaves it.
     if !defines_instance("validate!") {
         let send = |recv: Option<Expr>, method: &str, args: Vec<Expr>| {
             Expr::new(span, ExprNode::Send { recv, method: Symbol::from(method), args, block: None, parenthesized: true })
@@ -1076,9 +1165,21 @@ fn with_bool(e: Expr) -> Expr {
     crate::lower::typing::with_ty(e, Ty::Bool)
 }
 
+fn has_covering_unique_index(table: Option<&crate::schema::Table>, cols: &[Symbol]) -> bool {
+    let Some(table) = table else { return false };
+    table.indexes.iter().any(|idx| {
+        idx.unique
+            && idx.predicate.is_none()
+            && idx.expression.is_none()
+            && !idx.columns.is_empty()
+            && idx.columns.iter().all(|c| cols.contains(c))
+    })
+}
+
 fn inline_uniqueness_check(
     msgs: Messages,
     model: &Model,
+    table: Option<&crate::schema::Table>,
     primary_key: &Symbol,
     attr: &Symbol,
     scope: &[Symbol],
@@ -1153,6 +1254,7 @@ fn inline_uniqueness_check(
         )
     };
     relation = send(relation, "not", vec![hash(primary_key.as_str(), ivar(primary_key))]);
+    let mut dirty_cols: Vec<Symbol> = vec![column.clone()];
     for name in scope {
         let columns: Vec<Symbol> = match model.associations().find(|a| {
             matches!(a, Association::BelongsTo { name: n, .. } if n == name)
@@ -1167,6 +1269,9 @@ fn inline_uniqueness_check(
             _ => vec![query_column(model, name.as_str())],
         };
         for column in columns {
+            if !dirty_cols.contains(&column) {
+                dirty_cols.push(column.clone());
+            }
             relation = send(relation, "where", vec![hash(column.as_str(), ivar(&column))]);
         }
     }
@@ -1237,9 +1342,27 @@ fn inline_uniqueness_check(
             None => check,
         };
     }
+    // Match Rails 8.1's uniqueness skip optimization: on a persisted record
+    // without `conditions:`, skip the uniqueness query only when a covering
+    // non-partial unique index enforces the columns, the check is
+    // case-sensitive, no validated/scope value is nil (SQL NULLs don't
+    // collide in unique indexes), and none of the validated/scope columns
+    // changed since load/last save.
     let mut taken = send(relation, "exists?", vec![]);
     if let Some(guard) = skip_guard {
         taken = bool_op(BoolOpKind::And, guard, taken);
+    }
+    if case_sensitive && has_covering_unique_index(table, &dirty_cols) {
+        let mut dirty_guard = send(super::self_ref(), "new_record?", vec![]);
+        for col in &dirty_cols {
+            let col_lit = Expr::new(
+                Span::synthetic(),
+                ExprNode::Lit { value: Literal::Str { value: col.as_str().to_string() } },
+            );
+            dirty_guard = bool_op(BoolOpKind::Or, dirty_guard, send(ivar(col), "nil?", vec![]));
+            dirty_guard = bool_op(BoolOpKind::Or, dirty_guard, send(super::self_ref(), "attribute_changed?", vec![col_lit]));
+        }
+        taken = bool_op(BoolOpKind::And, dirty_guard, taken);
     }
     if_with_nil_else(taken, push_err)
 }
@@ -1717,6 +1840,37 @@ fn rewrite_uniqueness_conditions(
     let mut out = body.clone();
     walk(&mut out, renames, Some(rel_var));
     out
+}
+
+/// `check`, or `importing` while activerecord-import validates the record (`runtime/gems/activerecord_import/activerecord_import.rb`): the
+/// gem swaps an association's presence for its key's, and drops uniqueness.
+fn while_importing(asks: &str, importing: Expr, check: Expr) -> Expr {
+    let cond = crate::lower::typing::with_ty(self_call(Symbol::from(asks)), Ty::Bool);
+    Expr::new(Span::synthetic(), ExprNode::If { cond, then_branch: importing, else_branch: check })
+}
+
+fn nil() -> Expr {
+    Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
+}
+
+/// The key slot holds none: nil, or the 0 a NOT NULL one starts from. Not the 0 of a nullable key, which was assigned.
+fn unset_key(key: &Symbol, table: Option<&crate::schema::Table>) -> Expr {
+    let column = table.and_then(|t| t.columns.iter().find(|c| c.name == *key));
+    let held = column.filter(|c| c.unset_until_assigned).map(super::schema::col_storage_name);
+    match held {
+        // Not after the nullable arm: a held key counts as nullable, and Spinel's reader answers its 0.
+        Some(storage) => send(ivar(&storage), "nil?", vec![]),
+        // Rails' presence of the key: a blank String is none.
+        None if column.is_some_and(|c| matches!(super::ty_of_column(&c.col_type), Ty::Str)) => {
+            let stripped = send(send(ivar(key), "to_s", vec![]), "strip", vec![]);
+            bool_op(BoolOpKind::Or, send(ivar(key), "nil?", vec![]), send(stripped, "empty?", vec![]))
+        }
+        None if column.is_some_and(|c| c.nullable) => send(ivar(key), "nil?", vec![]),
+        None => {
+            let zero = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 0 } });
+            bool_op(BoolOpKind::Or, send(ivar(key), "nil?", vec![]), send(ivar(key), "==", vec![zero]))
+        }
+    }
 }
 
 /// What a required `belongs_to`'s presence check can read.

@@ -258,6 +258,10 @@ pub struct LowerControllerOptions<'a> {
     /// `Roundhouse::ParamValue` members read by `Params.nested` (ruby
     /// family); elsewhere they are dropped with a warning.
     pub carry_nested_params: bool,
+    /// On CRuby/JRuby, preserve `nil` for unprovided keys on typed `<X>Params`
+    /// classes (`[]`, `to_h`, `key?`/`has_key?`/`include?`, `empty?`) and keep
+    /// `params[:field]` bracket reads instead of rewriting them to `params.field`.
+    pub preserve_nil_params_index: bool,
     /// The selected Db shim supports typed positional binds for read predicates.
     pub param_binds: bool,
     /// App `Schema` — enables the Arel SQL-chain lowering pass.
@@ -344,6 +348,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
     let LowerControllerOptions {
         ruby_read_values,
         carry_nested_params,
+        preserve_nil_params_index,
         param_binds,
         schema,
         views,
@@ -380,6 +385,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
         self::params::collect_specs_with_strict_expect(controllers, format_breadth.json_any);
     params_specs.mark_file_fields(models);
     params_specs.carry_nested(carry_nested_params, true);
+    params_specs.set_preserve_nil_index(preserve_nil_params_index);
     self::typed_update::mark_model_resources(&mut params_specs, models, schema);
     let params_lcs = self::params::synthesize_params_classes(&params_specs);
     // What `@parent.<assoc>.build` / `.find` expand to: the same
@@ -641,7 +647,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             // pass and do not consume each other's newly-stamped types,
             // so they share one follow-up type when any of them fires.
             let bracket_rewritten = self::params::rewrite_typed_bracket_to_field_in_place(
-                &mut method.body, &permitted_fields,
+                &mut method.body, &permitted_fields, preserve_nil_params_index,
             );
             let mut rewritten = bracket_rewritten;
             rewritten |= self::broadcasts::rewrite_broadcast_to_in_place(
@@ -1388,10 +1394,52 @@ fn build_methods(
     // filter falls through to the preamble, which emits them in
     // declaration order.
     //
+    // Actions this controller reaches only through its parent. Rails
+    // dispatches them; the `case` in `synthesize_process_action` has to
+    // carry an arm or they fall off the end and answer 200. Nearest
+    // ancestor wins, and anything this controller defines itself (public
+    // OR private — a private override is still the method Ruby finds)
+    // is not inherited.
+    let own_names: crate::det::HashSet<Symbol> =
+        controller.actions().map(|a| a.name.clone()).collect();
+    // The ROUTES decide, not visibility. "Public" in this IR means
+    // "declared above the `private` marker", and lobsters'
+    // ApplicationController declares `authenticate_user`,
+    // `require_logged_in_user` and a dozen other FILTER TARGETS that
+    // way — gating on visibility put a dispatch arm for every one of
+    // them into 25 controllers. An action is what the router can send
+    // here; anything else is a method that happens to be public.
+    //
+    // `routed` is this controller's routed action names, already
+    // plumbed here for the format dispatch. `None` means the caller had
+    // no route table, and then nothing is inherited — declining is the
+    // previous behavior, and guessing without the router is what put
+    // `when :authenticate_user` in 25 files.
+    let mut inherited: Vec<Symbol> = Vec::new();
+    if let Some(routed) = routed {
+        let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        for ancestor in ancestor_chain(controller, all_controllers).iter().rev() {
+            let (ancestor_pubs, _) = split_public_private_actions(ancestor);
+            for a in ancestor_pubs {
+                if !routed.contains(&a.name)
+                    || own_names.contains(&a.name)
+                    || !seen.insert(a.name.clone())
+                {
+                    continue;
+                }
+                inherited.push(a.name.clone());
+            }
+        }
+    }
+    inherited.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
     // Nor in a controller another controller inherits from: the subclass
     // inherits the action with the filter already spliced in, runs the
     // same filter again from its own chain, and the splice is the parent's
     // target even where the subclass overrides it (#2688).
+    // Nor in a controller that dispatches inherited actions: inlining only
+    // reaches own `publics`, so an inherited action (such as `HealthController
+    // < Rails::HealthController` inheriting `#show`) would miss own filters.
     let has_descendants = all_controllers
         .iter()
         .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
@@ -1416,6 +1464,7 @@ fn build_methods(
     let inlining_ordered = own_filter_inlining_is_ordered(controller, &privs)
         && !has_descendants
         && !pa_hooked
+        && inherited.is_empty()
         && !spliced_halt_meets_an_after_filter(controller, all_controllers, &privs);
     let own_skipped = own_skipped_before_targets(controller);
     // `before_action :only_by_admins` that says no through
@@ -1495,45 +1544,6 @@ fn build_methods(
         })
         .cloned()
         .collect();
-
-    // Actions this controller reaches only through its parent. Rails
-    // dispatches them; the `case` in `synthesize_process_action` has to
-    // carry an arm or they fall off the end and answer 200. Nearest
-    // ancestor wins, and anything this controller defines itself (public
-    // OR private — a private override is still the method Ruby finds)
-    // is not inherited.
-    let own_names: crate::det::HashSet<Symbol> =
-        controller.actions().map(|a| a.name.clone()).collect();
-    // The ROUTES decide, not visibility. "Public" in this IR means
-    // "declared above the `private` marker", and lobsters'
-    // ApplicationController declares `authenticate_user`,
-    // `require_logged_in_user` and a dozen other FILTER TARGETS that
-    // way — gating on visibility put a dispatch arm for every one of
-    // them into 25 controllers. An action is what the router can send
-    // here; anything else is a method that happens to be public.
-    //
-    // `routed` is this controller's routed action names, already
-    // plumbed here for the format dispatch. `None` means the caller had
-    // no route table, and then nothing is inherited — declining is the
-    // previous behavior, and guessing without the router is what put
-    // `when :authenticate_user` in 25 files.
-    let mut inherited: Vec<Symbol> = Vec::new();
-    if let Some(routed) = routed {
-        let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
-        for ancestor in ancestor_chain(controller, all_controllers).iter().rev() {
-            let (ancestor_pubs, _) = split_public_private_actions(ancestor);
-            for a in ancestor_pubs {
-                if !routed.contains(&a.name)
-                    || own_names.contains(&a.name)
-                    || !seen.insert(a.name.clone())
-                {
-                    continue;
-                }
-                inherited.push(a.name.clone());
-            }
-        }
-    }
-    inherited.sort_by(|a, b| a.as_str().cmp(b.as_str()));
 
     // Routed actions nothing defines: no public method on this
     // controller or an ancestor (a template-only action already has a
@@ -2315,25 +2325,23 @@ fn filter_is_guarded(f: &Filter) -> bool {
         || f.unless_cond_expr.is_some()
 }
 
-/// The condition under which a guarded skip skips: its `if:` and the
-/// negation of its `unless:`, in either spelling, and-ed. `None` for an
-/// unguarded skip.
+/// The condition under which a guarded skip skips: its `if:` or the
+/// negation of its `unless:`, in either spelling, since Rails appends each
+/// to the opposite option of the callback. `None` for an unguarded skip.
 fn skip_condition(skip: &Filter) -> Option<Expr> {
     let syn = |node: ExprNode| Expr::new(crate::span::Span::synthetic(), node);
     let predicate = |name: &Symbol| syn(ExprNode::Send { recv: None, method: name.clone(), args: vec![], block: None, parenthesized: false });
     let not = |e: Expr| syn(ExprNode::Send { recv: Some(e), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false });
     let parts: Vec<Expr> = [
         skip.if_cond.as_ref().map(predicate),
-        skip.unless_cond.as_ref().map(|c| not(predicate(c))),
         skip.if_cond_expr.clone(),
+        skip.unless_cond.as_ref().map(|c| not(predicate(c))),
         skip.unless_cond_expr.clone().map(not),
     ]
     .into_iter()
     .flatten()
     .collect();
-    parts.into_iter().reduce(|l, r| {
-        syn(ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: crate::expr::BoolOpSurface::Symbol, left: l, right: r })
-    })
+    parts.into_iter().reduce(or_expr)
 }
 
 fn or_expr(left: Expr, right: Expr) -> Expr {
@@ -4698,12 +4706,15 @@ fn lower_action_body(
     let html_exists = view_ivars.contains_key(&(module_key.clone(), action_name.to_string()));
     let base = if !is_public {
         unwrapped
-    } else if defer_implicit_render || responds_via_helper {
+    } else if defer_implicit_render {
         // Always guarded — see `synthesize_deferred_implicit_render`.
-        // Two reasons to want that: the tail is about to move to the
-        // dispatcher because something else (a subclass past `super`) may
-        // respond, or a private helper in this body already has.
+        // The tail is about to move to the dispatcher because something else
+        // (a subclass past `super`) may respond.
         synthesize_deferred_implicit_render(
+            &unwrapped, action_name, variants, any_template_exists, html_exists, format_breadth.negotiates,
+        )
+    } else if responds_via_helper {
+        crate::lower::controller::body::synthesize_guarded_implicit_render(
             &unwrapped, action_name, variants, any_template_exists, html_exists, format_breadth.negotiates,
         )
     } else {

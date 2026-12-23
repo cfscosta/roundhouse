@@ -172,6 +172,23 @@ module ActionView
       tokens.uniq.join(" ")
     end
 
+    def self.token_list(*args)
+      class_names(*args)
+    end
+
+    # turbo-rails `Turbo::Frames::FrameRequest` helpers exposed to views and helpers.
+    def self.turbo_frame_request_id
+      request = ActionController::Current.request
+      return nil if request.nil?
+      request.headers["Turbo-Frame"]
+    end
+
+    def self.turbo_frame_request?
+      id = turbo_frame_request_id
+      return false if id.nil?
+      !id.to_s.strip.empty?
+    end
+
     def self.number_helper_for_template(method, value, options = {})
       ActionView::Helpers::NumberHelper.template_number_helper(method, value, options)
     end
@@ -263,6 +280,54 @@ module ActionView
         radio_button_tag_3(name, value, args[0])
       else
         radio_button_tag_4(name, value, args[0], args[1])
+      end
+    end
+
+    def self.check_box_tag_build(name, value, is_checked, opts)
+      name_s = name.to_s
+      attrs = {}
+      attrs[:type] = "checkbox"
+      attrs[:name] = name_s unless name.nil?
+      attrs[:id] = sanitize_to_id(name_s)
+      attrs[:value] = value.to_s unless value.nil?
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          attrs[k.to_sym] = v
+        end
+      end
+      attrs[:checked] = "checked" if is_checked
+      "<input#{render_attrs(attrs)}>"
+    end
+
+    # Bare `check_box_tag name[, value[, checked]][, opts]` — Rails'
+    # `FormTagHelper#check_box_tag` for helper bodies and dynamic calls.
+    def self.check_box_tag(name, *args)
+      if args.length > 3
+        raise ArgumentError, "wrong number of arguments (given #{args.length + 1}, expected 1..4)"
+      end
+      if args.length == 0
+        check_box_tag_build(name, "1", false, nil)
+      elsif args.length == 1
+        a0 = args[0]
+        if a0.is_a?(Hash)
+          check_box_tag_build(name, "1", false, a0)
+        else
+          check_box_tag_build(name, a0, false, nil)
+        end
+      elsif args.length == 2
+        a0 = args[0]
+        a1 = args[1]
+        if a1.is_a?(Hash)
+          check_box_tag_build(name, a0, false, a1)
+        else
+          check_box_tag_build(name, a0, !attr_falsy?(a1), nil)
+        end
+      else
+        a0 = args[0]
+        a1 = args[1]
+        a2 = args[2]
+        is_checked = !attr_falsy?(a1)
+        check_box_tag_build(name, a0, is_checked, a2.is_a?(Hash) ? a2 : nil)
       end
     end
 

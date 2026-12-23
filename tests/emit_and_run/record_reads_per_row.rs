@@ -1,4 +1,4 @@
-//! What a page asks of Active Record again and again while it reads its rows costs no object it throws away.
+//! What a page asks again and again while it reads and shows its rows costs no object it throws away.
 //! Campfire's room page shows 40 messages, and asked for each of these at least 40 times.
 //!
 //! Each test counts the objects of one such question, then holds the answers to what they were.
@@ -15,6 +15,7 @@ const SCHEMA: &str = r#"ActiveRecord::Schema[8.1].define(version: 1) do
     t.integer "room_id"
     t.string "title"
     t.integer "points", default: 0
+    t.integer "state", default: 0, null: false
     t.datetime "sent_at"
   end
 
@@ -58,12 +59,19 @@ end
 
 const MESSAGE: &str = r#"class Message < ApplicationRecord
   belongs_to :room
+  enum :state, { fresh: 0, seen: 1 }, default: :fresh
   attribute :draft, :boolean, default: false
   alias_attribute :headline, :title
 end
 "#;
 
-const PIN: &str = "class Pin < ApplicationRecord\n  belongs_to :room\n  default_scope { where(hidden: false) }\nend\n";
+/// A model may have a `Symbol` of its own.
+const PIN: &str = r#"class Pin < ApplicationRecord
+  Symbol = "pushpin"
+  belongs_to :room
+  default_scope { where(hidden: false) }
+end
+"#;
 
 /// The batch loaders are emitted for an app that has an `includes` in its own source.
 const CONTROLLER: &str = r#"class RoomsController < ApplicationController
@@ -104,7 +112,7 @@ Pin.create!(room_id: ROOM.id, title: "seen")
 Pin.create!(room_id: ROOM.id, title: "unseen", hidden: true)
 "##;
 
-fn run(script: &str) {
+fn app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write("db/schema.rb", SCHEMA)
         .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :rooms, only: %i[index]\nend\n")
@@ -116,8 +124,14 @@ fn run(script: &str) {
         .write("app/models/pin.rb", PIN)
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::API\nend\n")
         .write("app/controllers/rooms_controller.rb", CONTROLLER)
-        .run_ruby(&format!("{SETUP}\n{script}\nraise WRONG.join(\"\\n\") unless WRONG.empty?\n"))
-        .assert_passes();
+}
+
+fn run(script: &str) {
+    run_in(app(), script);
+}
+
+fn run_in(app: emit_and_run::Overlay, script: &str) {
+    app.run_ruby(&format!("{SETUP}\n{script}\nraise WRONG.join(\"\\n\") unless WRONG.empty?\n")).assert_passes();
 }
 
 /// Every has_many read asks its model for a default scope.
@@ -149,8 +163,8 @@ some = Message.select(:id, :title).order(:id).first
 check("a row of two columns", [some.has_attribute?(:title), some.has_attribute?(:room_id), some.has_attribute?(:id)], [true, false, true])
 check("each class its own columns",
       [Message.column_names, Pin.column_names, Room.column_names, Rooms::Open.column_names],
-      [%w[id room_id title points sent_at], %w[id room_id title hidden], %w[id name type], %w[id name type]])
-check("each class's lists", [Message, Pin, Room, Rooms::Open].map { |m| [m.schema_columns, m.schema_attribute_api_names] }, [[%i[id room_id title points sent_at], [:draft]], [%i[id room_id title hidden], []], [%i[id name type], []], [%i[id name type], []]])
+      [%w[id room_id title points state sent_at], %w[id room_id title hidden], %w[id name type], %w[id name type]])
+check("each class's lists", [Message, Pin, Room, Rooms::Open].map { |m| [m.schema_columns, m.schema_attribute_api_names] }, [[%i[id room_id title points state sent_at], [:draft]], [%i[id room_id title hidden], []], [%i[id name type], []], [%i[id name type], []]])
 check("writing in the lists", [error_of { Message.schema_columns << :mine }, error_of { Pin.schema_attribute_api_names << :mine }], [FrozenError, FrozenError])
 check("the owner each row holds", [ROOM.reload.messages.to_a, ROOM.late.to_a].map { |rows| rows.map { |m| m.room.equal?(ROOM) } }, [[true] * 3, [true] * 3])
 "##);
@@ -172,6 +186,8 @@ open = Rooms::Open.create!(name: "hall")
 check("a model with its own reader", [open[:name], open["name"], open[:asked], open["asked"]], ["hall", "hall", :asked, "asked"])
 hall = Rooms::Hall.create!(name: "north")
 check("and one below it", [hall[:name], hall[:door], hall["door"], hall[:asked], hall["asked"]], ["north", "shut", "shut", :asked, "asked"])
+pin = Pin.first
+check("a model with a Symbol of its own", [pin[:title], pin["title"], Pin::Symbol], ["seen", "seen", "pushpin"])
 check("the owner a preload finds", Message.includes(:room).order(:id).map { |m| m.room.name }, %w[lobby lobby lobby])
 some = Message.select(:id, :title).order(:id).first
 check("a column the select left out", [error_of { some[:points] }, error_of { some["points"] }],
@@ -244,5 +260,122 @@ loaded = many.new("Message", 1, "files")
 rows = [:a, :b]
 loaded._preload_rows(rows)
 check("a preloaded proxy", [loaded.attachments.equal?(rows), loaded.loaded?, loaded.map(&:to_s), many.new("Message", nil, "files").to_a], [true, true, %w[a b], []])
+"##);
+}
+
+/// Dirty compares a loaded row with what it was loaded with: `attributes`, a new Hash at each call.
+#[test]
+fn a_loaded_row_keeps_the_hash_it_built_as_its_baseline() {
+    run(r##"
+100.times { |i| Message.create!(room_id: ROOM.id, title: "m#{i}", points: i) }
+hashes = lambda do |limit|
+  Message.order(:id).limit(limit).to_a
+  GC.start
+  GC.disable
+  before = ObjectSpace.count_objects[:T_HASH]
+  Message.order(:id).limit(limit).to_a
+  ObjectSpace.count_objects[:T_HASH] - before
+ensure
+  GC.enable
+end
+check("Hashes per loaded row", (hashes.(101) - hashes.(1)) / 100.0, 1.0)
+row = Message.order(:id).first
+row.attributes["title"] = "mine"
+check("after the app wrote in what `attributes` answered", [row.changed?, row.title, row.attributes["title"]], [false, "one", "one"])
+row.title = "uno"
+check("a change", [row.changed?, row.changes], [true, { "title" => %w[one uno] }])
+row.save!
+check("the change saved", [row.changed?, row.saved_changes, row.attribute_previously_was("title"), Message.find(row.id).title], [false, { "title" => %w[one uno] }, "one", "uno"])
+row.title = "due"
+check("a change taken back by reload", [row.reload.title, row.changed?], ["uno", false])
+found = Room.find(Rooms::Open.create!(name: "north").id)
+found.name = "south"
+check("a subclass's row, loaded by its parent", [found.class, found.changes, found.save, Room.find(found.id).name], [Rooms::Open, { "name" => %w[north south] }, true, "south"])
+"##);
+}
+
+const TRACED: &str = r#"module Traced
+  extend ActiveSupport::Concern
+
+  def attributes
+    (@seen ||= {}).merge!(super)
+  end
+end
+"#;
+
+/// A subclass's row is loaded by its parent's factory. This one's `attributes` answers a Hash it keeps, and changes at
+/// the next call: with that Hash as the baseline no change would be seen, and `save` would write nothing.
+const KEPT: &str = r##"
+kept = Rooms::Annex.create!(name: "east", type: "Rooms::Annex")
+found = Room.find(kept.id)
+check("the Hash a subclass answers", found.attributes.equal?(found.attributes), true)
+found.name = "west"
+check("a change there", [found.class, found.changed?, found.save, Room.find(kept.id).name], [Rooms::Annex, true, true, "west"])
+"##;
+
+fn annex(body: &str) -> emit_and_run::Overlay {
+    app().write("app/models/rooms/annex.rb", &format!("class Rooms::Annex < Rooms::Open\n{body}end\n"))
+}
+
+#[test]
+fn a_subclass_that_answers_attributes_leaves_each_row_its_copy() {
+    run_in(annex("  def attributes\n    (@seen ||= {}).merge!(super)\n  end\n"), KEPT);
+    run_in(annex("  define_method(:attributes) { (@seen ||= {}).merge!(super()) }\n"), KEPT);
+}
+
+/// The same from a module, which a subclass includes and a model puts before itself.
+#[test]
+fn a_module_that_answers_attributes_leaves_each_row_its_copy() {
+    let app = annex("  include Traced\n")
+        .write("app/models/concerns/traced.rb", TRACED)
+        .edit("app/models/message.rb", "  belongs_to :room\n", "  prepend Traced\n\n  belongs_to :room\n");
+    let before_itself = r##"
+row = Message.order(:id).first
+check("the Hash a model answers", row.attributes.equal?(row.attributes), true)
+row.title = "uno"
+check("a change there too", [row.changed?, row.save, Message.find(row.id).title], [true, true, "uno"])
+"##;
+    run_in(app, &format!("{KEPT}{before_itself}"));
+}
+
+/// A snapshot the app's base class answers is every model's, though each has an `attributes` of its own.
+#[test]
+fn a_parent_that_answers_the_snapshot_leaves_each_row_its_copy() {
+    let app = app().edit(
+        "app/models/application_record.rb",
+        "  primary_abstract_class\n",
+        "  primary_abstract_class\n\n  def _attributes_snapshot = super.merge(\"seen\" => \"by the app\")\n",
+    );
+    run_in(app, r##"
+row = Message.order(:id).first
+check("the baseline", row.instance_variable_get(:@__last_saved_attributes)["seen"], "by the app")
+"##);
+}
+
+/// A relation builds its lists before any scope is asked for, whatever the app names one.
+#[test]
+fn a_scope_named_as_the_list_setup_was_leaves_a_relation_whole() {
+    let app = app().edit(
+        "app/models/message.rb",
+        "  belongs_to :room\n",
+        "  belongs_to :room\n\n  scope :start_lists, -> { where(title: \"two\") }\n",
+    );
+    run_in(app, r##"
+check("every row", Message.order(:id).map(&:title), %w[one two three])
+check("the scope", Message.where(room_id: ROOM.id).start_lists.map(&:title), %w[two])
+"##);
+}
+
+/// `allow_browser` and a page's platform checks ask for the browser's name many times a request.
+#[test]
+fn a_gecko_browsers_name_is_looked_for_once() {
+    run(r##"
+require File.expand_path("runtime/user_agent")
+gecko = ->(products) { UserAgent.parse("Mozilla/5.0 (X11; Linux x86_64; rv:126.0) Gecko/20100101 #{products}".strip) }
+firefox, unnamed = gecko.("Firefox/126.0"), gecko.("")
+check("objects to ask for a browser", [objects { firefox.browser }, objects { unnamed.browser }], [0.0, 0.0])
+check("each browser", ["Firefox/126.0", "Firefox/68.0 PaleMoon/28.1", "Camino/2.0", "Iceweasel/38.0", "Firefox/2.0 SeaMonkey/2.0", "Epiphany/3.0"].map { |p| gecko.(p).browser },
+      ["Firefox", "PaleMoon", "Camino", "Iceweasel", "Firefox", "Mozilla"])
+check("one of another family", UserAgent.parse("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36").browser, "Chrome")
 "##);
 }

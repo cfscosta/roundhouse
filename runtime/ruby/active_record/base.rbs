@@ -112,6 +112,7 @@ module ActiveRecord
 
   class Base
     def self.sanitize_sql_like: (String value, ?String escape_character) -> String
+    def self.suppressing_turbo_broadcasts?: () -> bool
     def self.like_escapes_doubled: (String value, String escape_character) -> String
     def self.like_wildcards_marked: (String source, String escape_character) -> String
     def self.like_replacement: (String source, Integer index, String escape_character) -> String
@@ -235,7 +236,7 @@ module ActiveRecord
     def attribute_will_change!: (Symbol | String name) -> nil
     def clear_attribute_change: (String name) -> nil
     def restore_attribute!: (String name) -> nil
-    def restore_attributes: () -> Array[String]
+    def restore_attributes: (?Array[String | Symbol]? attributes) -> Array[String | Symbol]
     def id_previously_changed?: () -> bool
     def previously_new_record?: () -> bool
 

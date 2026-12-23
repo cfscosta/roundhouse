@@ -26,6 +26,7 @@ pub(crate) mod class_paths;
 pub(crate) mod expr;
 mod inverse_seating;
 mod library;
+pub(crate) use library::{is_view_helper_element, is_view_helper_markup};
 mod par_render;
 pub(crate) use library::install_lookup_indexes;
 pub(crate) use library::app_presents_time_zoned;
@@ -347,7 +348,7 @@ fn lowered_model_lcs_with_param_binds(
     }
     apply_model_lowering(&mut lcs, app);
     if cruby {
-        record_reads::apply(&mut lcs);
+        record_reads::apply(&mut lcs, &app.library_classes);
     }
     (lcs, params_specs)
 }
@@ -436,6 +437,9 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut Vec<LibraryClass>, app: &App) {
     // N+1 lazy reads. Runs last so nothing reprocesses the synthesized
     // bodies (no-op unless the app mentions includes).
     library::apply_preload_lowering(&mut lcs, app);
+    if !expr::spinel_app_emit_enabled() {
+        library::apply_missing_join_lowering(&mut lcs, app);
+    }
     // Runtime association join resolution: per-model `self._join_tail(assoc)`
     // from `scope_chain::build_assoc_registry`, so dynamic relations (e.g.
     // `accessible_boards.joins(:cards)`) resolve the exact same join SQL as
@@ -612,17 +616,18 @@ pub fn emit_lowered_controllers(app: &App) -> Vec<EmittedFile> {
     emit_lowered_controllers_with_param_binds(
         app,
         crate::build_target::BuildTarget::Ruby.param_binds_enabled(None),
+        app.native_object_extend,
     )
 }
 
-fn emit_lowered_controllers_with_param_binds(app: &App, param_binds: bool) -> Vec<EmittedFile> {
+fn emit_lowered_controllers_with_param_binds(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
     // RSS_ONLY: the spinel tree compiles these, so the inline-json arms
     // stay out — they reference the CRuby-overlay JsonRender and don't
     // type under the AOT compile (CI caught `render(JsonRender.encode
     // (...))` as sp_RbVal-vs-char* in articles_controller). The rss arm
     // reaches only the emitted `Views::<X>.rss` template and the shared
     // `Rails.cache.fetch_str`, both of which this tree already carries.
-    let mut lcs = lower_controllers_for_spinel(app, FormatBreadth::RSS_ONLY, param_binds);
+    let mut lcs = lower_controllers_for_spinel(app, FormatBreadth::RSS_ONLY, param_binds, cruby);
     library::apply_scope_lowering(&mut lcs, app);
     library::apply_helper_lowering(&mut lcs, app);
     // A record handed to a path helper becomes its slug here, not
@@ -697,7 +702,7 @@ fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bo
         cloned
     });
     let controllers_slice = lowered_controllers.as_deref().unwrap_or(&app.controllers);
-    let mut lcs = lower_controllers_for_spinel_slice(app, controllers_slice, FormatBreadth::FULL, param_binds);
+    let mut lcs = lower_controllers_for_spinel_slice(app, controllers_slice, FormatBreadth::FULL, param_binds, true);
     library::apply_scope_lowering(&mut lcs, app);
     library::apply_helper_lowering(&mut lcs, app);
     // A record handed to a path helper becomes its slug here, not
@@ -722,8 +727,13 @@ fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bo
 /// controller lowerer's registry as extras — the Arel pass needs
 /// them to resolve `Article.includes(...).order(...)` chain
 /// receivers to a TableRef.
-fn lower_controllers_for_spinel(app: &App, format_breadth: FormatBreadth, param_binds: bool) -> Vec<LibraryClass> {
-    lower_controllers_for_spinel_slice(app, &app.controllers, format_breadth, param_binds)
+fn lower_controllers_for_spinel(
+    app: &App,
+    format_breadth: FormatBreadth,
+    param_binds: bool,
+    cruby: bool,
+) -> Vec<LibraryClass> {
+    lower_controllers_for_spinel_slice(app, &app.controllers, format_breadth, param_binds, cruby)
 }
 
 fn lower_controllers_for_spinel_slice(
@@ -731,6 +741,7 @@ fn lower_controllers_for_spinel_slice(
     controllers: &[crate::dialect::Controller],
     format_breadth: FormatBreadth,
     param_binds: bool,
+    cruby: bool,
 ) -> Vec<LibraryClass> {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let finder_classes = crate::analyze::source_finder_classes(app, &resolver);
@@ -766,6 +777,7 @@ fn lower_controllers_for_spinel_slice(
         crate::lower::controller_to_library::LowerControllerOptions {
             ruby_read_values: true,
             carry_nested_params: true,
+            preserve_nil_params_index: cruby || app.native_object_extend,
             param_binds,
             schema: Some(&app.schema),
             views: &app.views,
@@ -1287,7 +1299,7 @@ fn visit_view_literals(
 /// The html view classes `emit_lowered_views` writes, paired with their
 /// views, before rendering. Shared with `emit::futamura::routes`.
 pub(crate) fn lowered_view_lcs(app: &App) -> (Vec<&crate::dialect::View>, Vec<LibraryClass>) {
-    let (html_views, mut lcs) = lowered_view_lcs_pre_helper(app);
+    let (html_views, mut lcs) = lowered_view_lcs_pre_helper(app, app.native_object_extend);
     library::apply_helper_lowering(&mut lcs, app);
     finish_lowered_view_lcs(&mut lcs, app);
     (html_views, lcs)
@@ -1298,13 +1310,16 @@ pub(crate) fn lowered_view_lcs(app: &App) -> (Vec<&crate::dialect::View>, Vec<Li
 /// can run that one pass ONCE over the html AND jbuilder `LibraryClass`es
 /// together (see its doc comment) while every other pass — before and
 /// after — stays exactly where it was, per format.
-fn lowered_view_lcs_pre_helper(app: &App) -> (Vec<&crate::dialect::View>, Vec<LibraryClass>) {
+fn lowered_view_lcs_pre_helper(app: &App, cruby: bool) -> (Vec<&crate::dialect::View>, Vec<LibraryClass>) {
     // Lower every view through ONE per-app context, then run the
     // Ruby-family passes over the whole group at once — per-view pass
     // application rebuilt the scope/assoc/helper registries for every
     // template, which is quadratic in app size (the mastodon playground
     // transpile blew its budget on it).
-    let vctx = crate::lower::ViewLowerCtx::new(app).observe_form_with_entry();
+    let vctx = crate::lower::ViewLowerCtx::new(app)
+        .observe_form_with_entry()
+        .ground_blank_calls()
+        .with_dynamic_form_fields(cruby || app.native_object_extend);
     let html_views: Vec<&crate::dialect::View> = app
         .views
         .iter()
@@ -1443,8 +1458,8 @@ fn emit_jbuilder_view_files(
 /// apart for each format's own remaining passes) gives the dedupe the
 /// cross-format visibility it needs, exactly as combining jbuilder's
 /// own per-view slices did for the jbuilder-jbuilder case.
-pub(crate) fn emit_lowered_views_and_jbuilder(app: &App) -> Vec<EmittedFile> {
-    let (html_views, mut html_lcs) = lowered_view_lcs_pre_helper(app);
+pub(crate) fn emit_lowered_views_and_jbuilder(app: &App, cruby: bool) -> Vec<EmittedFile> {
+    let (html_views, mut html_lcs) = lowered_view_lcs_pre_helper(app, cruby);
     // Not in `lowered_view_lcs_pre_helper`: the views-only entry points serve harnesses that load the views without ActiveSupport::Notifications, which only a whole tree ships.
     crate::lower::view_instrumentation::apply(&html_views, &mut html_lcs, app);
     let (jbuilder_views, jbuilder_lcs) = jbuilder_view_lcs_pre_helper(app);
@@ -1597,13 +1612,15 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     if let Some(f) = library::emit_relation_scope_delegates(app) {
         files.push(f);
     }
-    files.extend(emit_lowered_controllers_with_param_binds(app, param_binds));
+    files.extend(emit_lowered_controllers_with_param_binds(app, param_binds, cruby));
     // One combined call, not `emit_lowered_views` then
     // `emit_lowered_jbuilder_views` separately (roundhouse #1034,
     // CodeRabbit): see `emit_lowered_views_and_jbuilder`'s doc comment
     // for why the two formats' hoisted helper constants must share one
     // `apply_helper_lowering` pass when they land in the same app.
-    files.extend(emit_lowered_views_and_jbuilder(app));
+    files.extend(crate::lower::view_to_library::with_lazy_layout_body(cruby, || {
+        emit_lowered_views_and_jbuilder(app, cruby)
+    }));
 
     // RouteHelpers — `app/route_helpers.rb` with `def self.<x>_path(args)`
     // per named route. Generated from `app.routes`; supersedes the
@@ -1797,7 +1814,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
         // as the Ruby family's jbuilder `_url` does (see the pass).
         let test_modules =
             crate::lower::test_module_to_library::ruby_family_absolute_test_urls(&app.test_modules);
-        let mut test_lowered = crate::lower::test_module_to_library::lower_test_modules_with_inner_opts(
+        let mut test_lowered = crate::lower::test_module_to_library::lower_test_modules_with_inner_full(
             &test_modules,
             &app.fixtures,
             &app.models,
@@ -1805,6 +1822,8 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             &crate::lower::routes::ruby_family_helper_id_segments(app),
             &crate::lower::routes::direct_helper_names(app),
             true,
+            cruby,
+            app.native_object_extend,
         );
         // The url-rewritten copy of every test module is lowering input
         // only. It is as large as the lowered classes, so free it before
@@ -2004,6 +2023,27 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 ));
             }
             let test_rb_path = out_path.clone();
+            // When the test class declares both `def self.foo` helpers and
+            // class-body constants (e.g. `VSP = elf.freeze`), emit the class
+            // helpers BEFORE the constants so constant initializers can call
+            // them at load time.
+            let class_helpers: Vec<crate::dialect::MethodDef> = if !lowered.constants.is_empty()
+                && lc_for_emit.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class)
+            {
+                let mut cls = Vec::new();
+                let mut rest = Vec::new();
+                for m in std::mem::take(&mut lc_for_emit.methods) {
+                    if m.receiver == crate::dialect::MethodReceiver::Class {
+                        cls.push(m);
+                    } else {
+                        rest.push(m);
+                    }
+                }
+                lc_for_emit.methods = rest;
+                cls
+            } else {
+                Vec::new()
+            };
             let mut emitted = library::emit_library_class_decl_with_synthesized(
                 &lc_for_emit,
                 app,
@@ -2101,6 +2141,46 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             let mut consts_block = String::new();
             let mut consts_ref_nested = false;
             if !lowered.constants.is_empty() {
+                if !class_helpers.is_empty() {
+                    let mut helper_lc = lc_for_emit.clone();
+                    helper_lc.methods = class_helpers.clone();
+                    helper_lc.includes.clear();
+                    helper_lc.include_statements.clear();
+                    helper_lc.constants.clear();
+                    let helper_emitted = library::emit_library_class_decl_with_synthesized(
+                        &helper_lc,
+                        app,
+                        test_rb_path.clone(),
+                        &fixture_siblings,
+                    );
+                    let stripped = strip_require_headers(&helper_emitted.content);
+                    let lines: Vec<&str> = stripped.trim_end().lines().collect();
+                    let start = lines
+                        .iter()
+                        .position(|l| {
+                            let t = l.trim_start();
+                            !t.is_empty() && !t.starts_with('#')
+                        })
+                        .unwrap_or(0);
+                    let open_count = lines[start..]
+                        .iter()
+                        .take_while(|line| {
+                            let t = line.trim_start();
+                            t.starts_with("module ") || t.starts_with("class ")
+                        })
+                        .count();
+                    let body_start = start + open_count;
+                    let body_end = lines.len().saturating_sub(open_count);
+                    let extra_indent = "  ".repeat(open_count.saturating_sub(1));
+                    if open_count > 0 && body_start < body_end {
+                        for line in &lines[body_start..body_end] {
+                            let dedented = line.strip_prefix(extra_indent.as_str()).unwrap_or(line);
+                            consts_block.push_str(dedented);
+                            consts_block.push('\n');
+                        }
+                        consts_block.push('\n');
+                    }
+                }
                 for (name, value) in &lowered.constants {
                     let value_s = expr::with_emitted_file(&test_rb_path, || {
                         super::ruby::expr::emit_expr(value)
@@ -2114,19 +2194,20 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 }
                 consts_block.push('\n');
             }
+            let leaf = class_name.rsplit("::").next().unwrap_or(class_name);
             if consts_ref_nested {
                 if !consts_block.is_empty() {
-                    emitted.content = splice_after_class_header(&emitted.content, &consts_block);
+                    emitted.content = splice_after_class_header(&emitted.content, &consts_block, leaf);
                 }
                 if !nested_block.is_empty() {
-                    emitted.content = splice_after_class_header(&emitted.content, &nested_block);
+                    emitted.content = splice_after_class_header(&emitted.content, &nested_block, leaf);
                 }
             } else {
                 if !nested_block.is_empty() {
-                    emitted.content = splice_after_class_header(&emitted.content, &nested_block);
+                    emitted.content = splice_after_class_header(&emitted.content, &nested_block, leaf);
                 }
                 if !consts_block.is_empty() {
-                    emitted.content = splice_after_class_header(&emitted.content, &consts_block);
+                    emitted.content = splice_after_class_header(&emitted.content, &consts_block, leaf);
                 }
             }
             // Splice top-level companions ahead of the main class body
@@ -2229,6 +2310,9 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             // methods' (untyped, () -> void) signatures plus any
             // inferred helpers. No preamble / autorun shim — RBS is
             // pure type info, the runtime bootstrap doesn't apply.
+            if !class_helpers.is_empty() {
+                lc_for_emit.methods.extend(class_helpers);
+            }
             files.push(library::emit_rbs_sidecar(&lc_for_emit, &rbs_path));
         }
     }
@@ -2730,12 +2814,23 @@ fn strip_require_headers(content: &str) -> String {
 /// has its header indented under the module, so the match is on the
 /// trimmed line and the block takes the header's indentation. `block`'s
 /// lines arrive at two spaces — the body indent of a top-level class.
-fn splice_after_class_header(content: &str, block: &str) -> String {
+fn splice_after_class_header(content: &str, block: &str, leaf_name: &str) -> String {
     let mut out = String::with_capacity(content.len() + block.len());
     let mut done = false;
+    let target = format!("class {leaf_name}");
+    let has_leaf = content.lines().any(|l| {
+        let t = l.trim_start();
+        t == target || t.starts_with(&format!("{target} ")) || t.starts_with(&format!("{target}<"))
+    });
     for line in content.split_inclusive('\n') {
         out.push_str(line);
-        if !done && line.trim_start().starts_with("class ") {
+        let t = line.trim_start();
+        let matches_header = if has_leaf {
+            t.trim_end() == target || t.starts_with(&format!("{target} ")) || t.starts_with(&format!("{target}<"))
+        } else {
+            t.starts_with("class ")
+        };
+        if !done && matches_header {
             let indent = &line[..line.len() - line.trim_start().len()];
             for b in block.split_inclusive('\n') {
                 if b.trim().is_empty() {

@@ -39,10 +39,11 @@ pub(super) fn push_dom_prefix_method(methods: &mut Vec<MethodDef>, model: &Model
     }
     // Rails' `param_key` for a namespaced model joins the segments with
     // `_` (`Admin::Widget` -> `admin_widget`), never `admin::widget`.
-    let prefix = model
-        .name
-        .0
-        .as_str()
+    // Honor an explicit `def self.model_name; ActiveModel::Name.new(self, nil, "..."); end`
+    // override (form objects like `LoopForm` answering as `"Loop"`).
+    let model_name_str = crate::app::explicit_model_name_of_methods(model.methods())
+        .unwrap_or(model.name.0.as_str());
+    let prefix = model_name_str
         .split("::")
         .map(crate::naming::snake_case)
         .collect::<Vec<_>>()
@@ -454,6 +455,12 @@ pub(super) fn accessor_names_at(model: &Model, args: &[Expr], item_idx: usize) -
         }
     }
     names
+}
+
+/// The names one `attr_accessor` / `attr_reader` / `attr_writer` call
+/// declares, splat included (resolving constants across the full model body).
+pub(crate) fn accessor_names(model: &Model, args: &[Expr]) -> Vec<Symbol> {
+    accessor_names_at(model, args, model.body.len())
 }
 
 /// Instance method names (readers and/or `=` writers) declared by the single

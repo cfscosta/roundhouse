@@ -3267,6 +3267,8 @@ pub(crate) fn is_pending_change_spelling(name: &str) -> bool {
         || (name.starts_with("restore_") && name.ends_with('!'))
         || name.ends_with("_will_change!")
         || name.ends_with("_change")
+        || name.ends_with("_change_to_be_saved")
+        || name.ends_with("_previous_change")
         || name.ends_with("_in_database")
         || name.starts_with("saved_change_to_")
         || name.ends_with("_before_last_save")
@@ -3289,6 +3291,8 @@ fn pending_change_methods(col: &Column) -> Vec<(Symbol, &'static str, Ty)> {
         // `<col>_change`, `<col>_in_database`, `saved_change_to_<col>` and `<col>_before_last_save`: the pair pending,
         // the stored value, the last save's pair and the value before it.
         (Symbol::from(format!("{n}_change")), "attribute_change", Ty::Untyped),
+        (Symbol::from(format!("{n}_change_to_be_saved")), "attribute_change", Ty::Untyped),
+        (Symbol::from(format!("{n}_previous_change")), "saved_change_to_attribute", Ty::Untyped),
         (Symbol::from(format!("{n}_in_database")), "attribute_in_database", Ty::Untyped),
         (Symbol::from(format!("saved_change_to_{n}")), "saved_change_to_attribute", Ty::Untyped),
         // ActiveModel::Dirty's name for that same pair.
@@ -5191,10 +5195,11 @@ fn synth_index_read(owner: &ClassId, table: &Table, model: &Model, runtime_relat
     // `synth_index_read`'s bug when its permit list has no scalar keys
     // (`tests/params_all_non_scalar_keys.rs`). Same `Ty::Untyped`
     // signature either way.
-    // #1556 retains selected aliases during instantiate. Read that same
-    // row for a non-column key; calling the named reader here would let
+    // #1556 retains selected aliases during instantiate (and the CRuby overlay
+    // retains any dynamically selected alias beyond schema columns). Read that
+    // same row for a non-column key; calling the named reader here would let
     // an application method shadow the selected attribute, unlike Rails.
-    if ruby_family && !model.select_aliases.is_empty() && !arms.is_empty() {
+    if ruby_family && !arms.is_empty() {
         let selected = || Expr::new(Span::synthetic(), ExprNode::Ivar { name: Symbol::from("__selected_aliases") });
         arms.push(crate::expr::Arm {
             pattern: crate::expr::Pattern::Wildcard,
@@ -7380,6 +7385,44 @@ fn synth_update_hash(
     };
 
     let mut stmts: Vec<Expr> = Vec::new();
+    let assoc_names: std::collections::BTreeSet<Symbol> = model
+        .associations()
+        .into_iter()
+        .filter_map(|a| match a {
+            Association::BelongsTo { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let column_names: std::collections::BTreeSet<Symbol> =
+        table.columns.iter().map(|c| c.name.clone()).collect();
+    let ruby_belongs_to_writers: Vec<(Symbol, Symbol)> =
+        if runtime_relation == super::RuntimeRelation::Present {
+            model
+                .associations()
+                .into_iter()
+                .filter_map(|assoc| {
+                    let Association::BelongsTo { name, foreign_key, polymorphic, polymorphic_targets, .. } = assoc else {
+                        return None;
+                    };
+                    if column_names.contains(name) {
+                        return None;
+                    }
+                    let writer = Symbol::from(format!("{}=", name.as_str()));
+                    let has_writer = if *polymorphic {
+                        !polymorphic_targets.is_empty()
+                            || super::associations::model_defines_instance_method(model, &writer)
+                    } else {
+                        table.columns.iter().any(|c| &c.name == foreign_key)
+                            || super::associations::model_defines_instance_method(model, &writer)
+                    };
+                    has_writer.then(|| (name.clone(), writer))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let ordered_dispatch = !ruby_belongs_to_writers.is_empty();
+    let mut ordered_arms: Vec<crate::expr::Arm> = Vec::new();
 
     for col in &table.columns {
         if col.name.as_str() == "id" {
@@ -7447,22 +7490,14 @@ fn synth_update_hash(
             },
         );
 
-        stmts.push(when_present(&col.name, raw_assign));
-        if column.is_temporal() {
+        let normalize_assign = if column.is_temporal() {
             // Normalize a native `Time` into the raw ISO-text slot
             // through the slot's formatter, the same funnel
             // `synth_initialize` uses. `update! last_active_at:
             // Time.now` is the campfire shape, and without this the slot
             // keeps a Time whose `to_s` is not Rails' storage form.
-            //
-            // A SIBLING statement, not nested inside the `key?` guard.
-            // Its own nil check already subsumes the key check — an
-            // absent key reads nil — and flat statements are what every
-            // other synthesizer here emits. Nesting an `If` in
-            // then-position is a shape the python emitter renders on one
-            // line (`if a: if b: …`), which is a syntax error.
             let normalized = column.format_cast(lookup(&col.name)).expect("temporal format");
-            let normalize_assign = Expr::new(
+            Some(Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
                     recv: Some(self_ref()),
@@ -7471,57 +7506,88 @@ fn synth_update_hash(
                     block: None,
                     parenthesized: false,
                 },
-            );
-            // Guarded by `attrs.key?`, the PATCH test the slot write
-            // above uses — NOT a nil test on the value. It used to be
-            // `!Cast(attrs[:col], slot).nil?` (a raw `nil?` on an untyped
-            // hash value is a rust gap), and on the ruby family a Cast to
-            // a String slot renders `.to_s`, which is never nil: every
-            // `update!(status: …)` ran `format_db_time(nil)` into the
-            // NOT NULL `created_at` and wrote it back EMPTY. Found by
-            // once-campfire-rust's model scenario
-            // (scripts/campfire-db-differential): every user a ban, an
-            // unban or a deactivation touched lost its created_at.
-            stmts.push(when_present(&col.name, normalize_assign));
+            ))
+        } else {
+            None
+        };
+
+        if ordered_dispatch {
+            let body = match normalize_assign {
+                Some(norm) => seq(vec![raw_assign, norm]),
+                None => raw_assign,
+            };
+            ordered_arms.push(crate::expr::Arm {
+                pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: col.name.clone() } },
+                guard: None,
+                body,
+            });
+        } else {
+            stmts.push(when_present(&col.name, raw_assign));
+            if let Some(norm) = normalize_assign {
+                // A SIBLING statement, not nested inside the `key?` guard.
+                // Nesting an `If` in then-position is a shape the python
+                // emitter renders on one line (`if a: if b: …`), which is a
+                // syntax error.
+                stmts.push(when_present(&col.name, norm));
+            }
         }
     }
 
-    // Association-object keys (`membership.update!(room: other_room)`)
-    // are DELIBERATELY not assignable here — the name is claimed so it
-    // can't fall through to the virtual-writer loop, and nothing is
-    // emitted for it.
-    //
-    // `synth_initialize` does support them, reading `attrs[:room].id`
-    // through a `Cast` to the target class. That only compiles because
-    // rust routes the constructor through a let-binding path that
-    // strips the statement: an attrs Hash is `HashMap<String,
-    // serde_json::Value>` on every strict target, and a model instance
-    // cannot be a `serde_json::Value`. Emitting it from an ordinary
-    // method makes the impossibility a compile error instead of a
-    // silently-dropped statement.
-    //
-    // THE COST WAS NOT NIL, and this note used to say it was: the key
-    // was SILENTLY DROPPED. campfire's `rooms(:designers).update!
-    // creator: users(:jz)` wrote nothing, `can_administer?` stayed
-    // false, and the test read as a permissions failure with nothing
-    // pointing at mass assignment.
-    //
-    // `lower::assoc_attr_key` closes it at the CALL SITE — the one
-    // place the record is still a typed expression rather than a hash
-    // value — rewriting the key to the foreign-key column and the value
-    // to its `id`, so what arrives here is an Integer and goes through
-    // the column loop above. Giving the attrs Hash a value type that
-    // can carry a record is still the deeper fix, and still a change to
-    // the whole mass-assignment seam (initialize included) rather than
-    // to `update` alone.
-    let assoc_names: std::collections::BTreeSet<Symbol> = model
-        .associations()
-        .into_iter()
-        .filter_map(|a| match a {
-            Association::BelongsTo { name, .. } => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
+    // Association-object keys (`membership.update!(room: other_room)`):
+    // on strict targets (`RuntimeRelation::Absent`) the attrs Hash is
+    // `HashMap<String, serde_json::Value>` and cannot carry a record
+    // instance, so `lower::assoc_attr_key` rewrites call sites and the
+    // key is claimed here to keep it out of the virtual-writer loop.
+    // On the Ruby family (`RuntimeRelation::Present`), `attrs` is a
+    // plain Ruby Hash that CAN hold records (including through dynamic
+    // `**{ vm: vm }.merge(...)` splats call-site rewriting cannot see),
+    // so dispatch column and `belongs_to` keys together in `attrs`
+    // iteration order so `{ vm: a, vm_id: b.id }` preserves the later
+    // key's value just like Rails' `assign_attributes`.
+    if ordered_dispatch {
+        for (name, writer) in ruby_belongs_to_writers {
+            let assign = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(self_ref()),
+                    method: writer,
+                    args: vec![lookup(&name)],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            ordered_arms.push(crate::expr::Arm {
+                pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: name } },
+                guard: None,
+                body: assign,
+            });
+        }
+        let key = Symbol::from("__rh_attr_key");
+        let key_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: key.clone() });
+        let case = Expr::new(Span::synthetic(), ExprNode::Case { scrutinee: key_ref, arms: ordered_arms });
+        let block = Expr::new(
+            Span::synthetic(),
+            ExprNode::Lambda {
+                params: vec![key],
+                rest_param: None,
+                extra_params: Vec::new(),
+                block_param: None,
+                block_locals: Vec::new(),
+                body: case,
+                block_style: Default::default(),
+            },
+        );
+        stmts.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(var_ref(attrs.clone())),
+                method: Symbol::from("each_key"),
+                args: Vec::new(),
+                block: Some(block),
+                parenthesized: false,
+            },
+        ));
+    }
 
     // Everything else the model can be assigned through: `attr_accessor`
     // / `attr_writer` virtuals, `typed_store` attrs, the Attributes API,

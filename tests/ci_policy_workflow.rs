@@ -43,6 +43,7 @@ fn speculative_fanout_retains_selection_and_real_prerequisites() {
         ("compare-ruby-next", "[generate-fixture, plan, unit-build]"),
         ("compare", "[generate-fixture, plan, unit-build]"),
         ("compare-extra", "[generate-fixture, plan, unit-build]"),
+        ("strict-compile", "[generate-fixture, plan, unit-build]"),
     ] {
         assert_eq!(
             jobs[name]["needs"],
@@ -61,6 +62,7 @@ fn speculative_fanout_retains_selection_and_real_prerequisites() {
         "compare-ruby",
         "compare-ruby-next",
         "compare-jruby",
+        "strict-compile",
     ] {
         assert_eq!(
             jobs[name]["if"].as_str(),
@@ -359,6 +361,30 @@ fn writebook_conformance_pins_its_app_its_floor_and_its_page() {
 /// for `bin/rh transpile`) to run a few seconds of tests. They now run those
 /// gates from unit-build's archive and emit with build-roundhouse's binary.
 #[test]
+fn every_job_that_takes_the_unit_bundle_tries_a_stalled_download_again() {
+    let ci: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(".github/workflows/ci.yml").unwrap()).unwrap();
+    let source = "${{ needs.unit-build.outputs.unit-test-artifact-id }}";
+    let mut jobs = 0;
+    for (name, job) in ci["jobs"].as_mapping().unwrap() {
+        let Some(steps) = job["steps"].as_sequence() else { continue };
+        let takes: Vec<_> = steps.iter().filter(|step| step["with"]["artifact-ids"].as_str() == Some(source)).collect();
+        if takes.is_empty() {
+            continue;
+        }
+        jobs += 1;
+        assert_eq!(takes.len(), 2, "{name:?}");
+        assert_eq!(takes[0]["with"], takes[1]["with"], "{name:?}");
+        assert_eq!(takes[0]["continue-on-error"].as_bool(), Some(true), "{name:?}: the second attempt decides");
+        assert!(takes[0]["timeout-minutes"].as_u64().unwrap() < 10, "{name:?}");
+        assert_eq!(takes[1]["if"].as_str(), Some("${{ steps.unit-test-bundle.outcome != 'success' }}"), "{name:?}");
+        assert!(takes[1].get("continue-on-error").is_none(), "{name:?}: no tests without the bundle");
+        assert_eq!(takes[0]["id"].as_str(), Some("unit-test-bundle"), "{name:?}");
+    }
+    assert_eq!(jobs, 7);
+}
+
+#[test]
 fn cruby_compare_jobs_run_archived_gates_and_do_not_rebuild_roundhouse() {
     let ci: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(&fs::read_to_string(".github/workflows/ci.yml").unwrap()).unwrap();
@@ -587,6 +613,7 @@ fn routing_and_required_results_reject_false_green() {
         "tests/ci_archive_evidence_test.py",
         "tests/ci_site_test.py",
         "tests/ci_spinel_roll_test.py",
+        "tests/ci_spinel_objects_test.py",
     ] {
         let result = std::process::Command::new("python3")
             .args(["-B", test, "-v"])
@@ -1080,7 +1107,13 @@ fn framework_loop_stops_a_slow_suite_and_compiles_at_its_opt_level() {
     executable(&stubs.join("slow"), "#!/bin/sh\nsleep 60\n".to_string());
     executable(&stubs.join("quick"), "#!/bin/sh\necho quick-output\nspinel app.rb -o app\n".to_string());
 
-    for (opt, expected) in [(Some("0"), "-O0 app.rb -o app\n"), (Some("2"), "-O2 app.rb -o app\n"), (None, "app.rb -o app\n")] {
+    for (opt, cc, expected) in [
+        (Some("0"), None, "-O0 --cc=clang app.rb -o app\n"),
+        (Some("2"), None, "-O2 --cc=clang app.rb -o app\n"),
+        (Some("0"), Some(""), "-O0 app.rb -o app\n"),
+        (Some("0"), Some("gcc-15"), "-O0 --cc=gcc-15 app.rb -o app\n"),
+        (None, None, "app.rb -o app\n"),
+    ] {
         let log = root.join("run.log");
         fs::write(&log, "").unwrap();
         let timings = root.join("timings.jsonl");
@@ -1095,7 +1128,11 @@ fn framework_loop_stops_a_slow_suite_and_compiles_at_its_opt_level() {
             .env("CI_SPINEL_TIMINGS_OUT", &timings)
             .env("CI_SPINEL_FRAMEWORK_BUDGET", "3")
             .env("CI_SPINEL_OPT", opt.unwrap_or(""))
+            .env_remove("CI_SPINEL_CC")
             .env("PATH", format!("{}:{}", root.display(), std::env::var("PATH").unwrap()));
+        if let Some(cc) = cc {
+            command.env("CI_SPINEL_CC", cc);
+        }
         let start = std::time::Instant::now();
         let result = command.output().unwrap();
         assert!(start.elapsed().as_secs() < 30, "the budget did not stop the suite: {result:?}");
@@ -1633,6 +1670,17 @@ fn only_the_roll_follows_spinel_master_and_only_its_last_job_may_write() {
     assert_eq!(
         ci_jobs["spinel-build-baseline"]["env"]["SPINEL_REVISION"].as_str(),
         Some("${{ inputs.spinel_baseline }}")
+    );
+    let compiler_cache = ci_jobs["spinel-build"]["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Restore Spinel compiler cache"))
+        .unwrap();
+    assert_eq!(
+        compiler_cache["with"]["key"].as_str(),
+        Some("spinel-sccache-${{ runner.os }}-${{ runner.arch }}-${{ env.SPINEL_REVISION }}"),
+        "one compiler cache per Spinel revision, saved once: a key per run filled the repository's cache"
     );
     for job in [
         "spinel-build-baseline",

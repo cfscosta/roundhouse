@@ -463,6 +463,17 @@ fn emit_form_inline(
                 *mp_val = var_ref.clone();
             }
         }
+        if !entries.iter().any(|(k, _)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "allow_method_names_outside_object")
+        }) {
+            entries.push((
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from("allow_method_names_outside_object") } },
+                ),
+                Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),
+            ));
+        }
         let options = Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: false });
         Expr::new(
             Span::synthetic(),
@@ -733,13 +744,7 @@ fn bind_form_options_if_needed(
     }
 
     fn rewrite_opt(e: &Expr, ctx: &ViewCtx) -> Expr {
-        super::predicates::rewrite_predicates(
-            &rewrite_helpers_in_expr(e, ctx),
-            &ctx.nullable_locals,
-            &ctx.reference_reads,
-            &ctx.nilable_scalar_reads,
-            ctx.app_has_custom_any,
-        )
+        super::predicates::rewrite_predicates_in(&rewrite_helpers_in_expr(e, ctx), ctx)
     }
     fn bind_val(
         e: Expr,
@@ -848,13 +853,9 @@ fn emit_open_form_tag_led(
     lead: &[(Expr, Expr)],
 ) {
     let multipart = match multipart {
-        MultipartAttr::Dynamic(cond) => MultipartAttr::Dynamic(super::predicates::rewrite_predicates(
-            &rewrite_helpers_in_expr(&cond, ctx),
-            &ctx.nullable_locals,
-            &ctx.reference_reads,
-            &ctx.nilable_scalar_reads,
-            ctx.app_has_custom_any,
-        )),
+        MultipartAttr::Dynamic(cond) => MultipartAttr::Dynamic(
+            super::predicates::rewrite_predicates_in(&rewrite_helpers_in_expr(&cond, ctx), ctx),
+        ),
         other => other,
     };
     let mut parts: Vec<InterpPart> = vec![InterpPart::Text { value: "<form".to_string() }];
@@ -1049,11 +1050,12 @@ pub(super) fn emit_tag_builder_inline(
         }
     }
 
+    let tag_name = element.replace('_', "-");
     let mut out: Vec<Expr> = Vec::new();
-    out.push(emit_open_builder_tag(element, &opts, ctx));
+    out.push(emit_open_builder_tag(&tag_name, &opts, ctx));
     let inner_ctx = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
     out.extend(walk_body(body, &inner_ctx));
-    out.push(accumulator_append_call(lit_str(format!("</{element}>")), ctx));
+    out.push(accumulator_append_call(lit_str(format!("</{tag_name}>")), ctx));
     out
 }
 
@@ -1092,8 +1094,9 @@ pub(super) fn emit_tag_builder_void_or_content(
         }
     }
 
-    let mut out: Vec<Expr> = vec![emit_open_builder_tag(element, &opts, ctx)];
-    if is_void_element(element) {
+    let tag_name = element.replace('_', "-");
+    let mut out: Vec<Expr> = vec![emit_open_builder_tag(&tag_name, &opts, ctx)];
+    if is_void_element(&tag_name) {
         return out;
     }
     if let Some(c) = content {
@@ -1106,7 +1109,7 @@ pub(super) fn emit_tag_builder_void_or_content(
         };
         out.push(accumulator_append_call(written, ctx));
     }
-    out.push(accumulator_append_call(lit_str(format!("</{element}>")), ctx));
+    out.push(accumulator_append_call(lit_str(format!("</{tag_name}>")), ctx));
     out
 }
 
@@ -2540,6 +2543,7 @@ mod tests {
             form_records: Vec::new(),
             nullable_locals: Default::default(),
             reference_reads: Default::default(),
+            model_classes: Default::default(),
             reference_targets: Default::default(),
             nested_record_classes: Default::default(),
             nilable_scalar_reads: Default::default(),
@@ -2568,7 +2572,10 @@ mod tests {
             hidden_autocomplete: false,
             nested_attributes: Default::default(),
             form_with_entry: true,
+            dynamic_form_fields: false,
             app_has_custom_any: false,
+            app_has_own_blank: false,
+            ground_blank_calls: false,
             model_param_keys: Default::default(),
             stylesheets: Vec::new(),
             lexxy: false,

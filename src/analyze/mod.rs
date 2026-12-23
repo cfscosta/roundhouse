@@ -226,6 +226,11 @@ pub struct Analyzer {
     session_key_types: HashMap<String, Ty>,
     /// [`App::ractor_lowered`].
     ractor_lowered: bool,
+    /// [`App::native_object_extend`]: CRuby/JRuby runtime defines `Object#as_json`.
+    native_object_extend: bool,
+    /// Whether any source class/module/model defines an explicit `def as_json`
+    /// instance method (distinct from ActiveRecord's synthesized `as_json`).
+    app_defines_as_json: bool,
     /// Registered Data factories that use the generated initializer, so
     /// `.new` call-site types do not manufacture a source `initialize`.
     data_factories_without_custom_initialize: HashSet<ClassId>,
@@ -332,6 +337,7 @@ impl Analyzer {
         // runtime's generator: a call it leaves as written must not type.
         let token_generators = crate::lower::secure_token::rails_generator_classes(app);
 
+        let activerecord_import = if crate::lower::activerecord_import::locked(app) { registry::ar::activerecord_import_methods() } else { Vec::new() };
         for model in &app.models {
             let self_ty = Ty::Class { id: model.name.clone(), args: vec![].into() };
             let array_of_self =
@@ -440,6 +446,9 @@ impl Analyzer {
             // Inherited from Base in a routed app (below); a view's call on the connection class resolves here.
             for (method, ty) in ROUTED_SCOPE_METHODS.iter().filter(|_| app.database_routes.is_some()) {
                 cls.class_methods.insert(Symbol::from(*method), ty.clone());
+            }
+            for (method, ty) in &activerecord_import {
+                cls.class_methods.insert(method.clone(), ty.clone());
             }
             cls.class_methods.insert(Symbol::from("current_transaction"), registry::ar::transaction_ty());
             cls.class_methods.insert(Symbol::from("connection"), registry::ar::connection_ty());
@@ -604,6 +613,8 @@ impl Analyzer {
                 } else {
                     ty.clone()
                 };
+                // What `super` in an overriding accessor calls (`column_accessors::rewrite_super`).
+                cls.instance_methods.entry(Symbol::from(format!("_read_{n}_raw"))).or_insert(reader_ty.clone());
                 cls.instance_methods.insert(name.clone(), reader_ty);
                 if model.enums.contains_key(name) {
                     // What was assigned, in any form the writer takes, or the stored value.
@@ -644,7 +655,13 @@ impl Analyzer {
                     t => Ty::Union { variants: vec![t.clone(), Ty::Nil].into() },
                 };
                 let read_ty = cls.instance_methods.get(name).cloned().unwrap_or_else(|| ty.clone());
-                for (affix, read) in [("_change", Ty::Untyped), ("_in_database", read_ty.clone()), ("_before_last_save", nilable(&read_ty))] {
+                for (affix, read) in [
+                    ("_change", Ty::Untyped),
+                    ("_change_to_be_saved", Ty::Untyped),
+                    ("_previous_change", Ty::Untyped),
+                    ("_in_database", read_ty.clone()),
+                    ("_before_last_save", nilable(&read_ty)),
+                ] {
                     cls.instance_methods.entry(Symbol::from(format!("{n}{affix}"))).or_insert(read);
                 }
                 cls.instance_methods.entry(Symbol::from(format!("saved_change_to_{n}"))).or_insert(Ty::Untyped);
@@ -994,7 +1011,7 @@ impl Analyzer {
                 ("saved_change_to_attribute?", Ty::Bool),
                 ("saved_change_to_attribute", Ty::Untyped),
                 ("will_save_change_to_attribute?", Ty::Bool),
-                ("restore_attributes", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+                ("restore_attributes", Ty::Array { elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Sym].into() }) }),
                 ("previously_new_record?", Ty::Bool),
                 // Turbo::Broadcastable, which turbo-rails mixes into
                 // `ActiveRecord::Base` — so every model answers these,
@@ -1232,6 +1249,15 @@ impl Analyzer {
         }
         registry::ar::register_action_text(&mut classes);
         registry::ar::register_action_cable(&mut classes);
+        if crate::ingest::paperclip::used(app) {
+            registry::ar::register_paperclip(&mut classes, app.paperclip_stores);
+        }
+        if crate::lower::aws_s3::locked(app) {
+            registry::ar::register_aws_s3(&mut classes);
+        }
+        if crate::lower::activerecord_import::locked(app) {
+            registry::ar::register_activerecord_import(&mut classes);
+        }
         if app.gem_lock.as_ref().is_some_and(|lock| lock.has("sentry-ruby")) {
             registry::ar::register_sentry(&mut classes);
         }
@@ -1618,6 +1644,20 @@ impl Analyzer {
             relation_params: relation_params::relation_params(app),
             session_key_types: HashMap::default(),
             ractor_lowered: app.ractor_lowered,
+            native_object_extend: app.native_object_extend,
+            app_defines_as_json: app.library_classes.iter().any(|lc| {
+                lc.methods.iter().any(|m| {
+                    m.receiver == MethodReceiver::Instance
+                        && m.name.as_str() == "as_json"
+                        && !m.name_span.is_synthetic()
+                })
+            }) || app.models.iter().any(|model| {
+                model.methods().any(|m| {
+                    m.receiver == MethodReceiver::Instance
+                        && m.name.as_str() == "as_json"
+                        && !m.name_span.is_synthetic()
+                })
+            }),
             data_factories_without_custom_initialize,
             view_seeds: None,
             callers_by_target: HashMap::default(),
@@ -1659,7 +1699,7 @@ impl Analyzer {
             .with_open_classes(&self.open_classes)
             .with_typed_constants(&self.typed_constants)
             .with_data_factories(&self.data_factories);
-        let typer = typer.with_class_factories(&self.class_factories).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_ractor_lowered(self.ractor_lowered);
+        let typer = typer.with_class_factories(&self.class_factories).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json);
         if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer }
     }
 
@@ -2645,7 +2685,8 @@ impl Analyzer {
             let owner = if lc.is_file_constants() { ClassId(Symbol::from("Object")) } else { lc.name.clone() };
             for (name, value) in &lc.constants {
                 let self_ty = Ty::Class { id: owner.clone(), args: vec![].into() };
-                entries.push((self_ty, name.clone(), declaration_id(name, value), value.clone(), true));
+                let id = declaration_id(name, value);
+                entries.push((self_ty, name.clone(), id, value.clone(), true));
             }
         }
         // `setup do |t| LABEL = t.option(…) end` in a class body
@@ -2776,7 +2817,7 @@ impl Analyzer {
                 .with_i18n(&self.i18n, &self.helper_modules)
                 .with_typed_constants(&resolved)
                 .with_data_factories(&self.data_factories);
-            let typer = typer.with_class_factories(&self.class_factories).with_ractor_lowered(self.ractor_lowered);
+            let typer = typer.with_class_factories(&self.class_factories).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json);
             let typer = if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer };
             for (self_ty, name, id, value, production) in entries.iter_mut() {
                 let ctx = Ctx {
@@ -3067,6 +3108,17 @@ impl Analyzer {
             for name in collect_attr_accessor_names(&model.body) {
                 class_ivars.entry(name).or_insert(Ty::Untyped);
             }
+            // A tableless model's `errors` fills `@errors`, which no source
+            // line writes: unseeded, a read of it was nil alone, and
+            // `@errors.blank?` folded to true. A form's subclass carries the
+            // parent's `include` (`inherit_tableless_parents`).
+            let tableless = !self.classes.get(&model.name).is_some_and(|cls| cls.active_record_model)
+                && crate::lower::model_to_library::validations::includes_active_model_validations(model);
+            if tableless {
+                class_ivars.entry(Symbol::from("errors")).or_insert(Ty::Union {
+                    variants: vec![Ty::Class { id: ClassId(Symbol::from("ActiveModel::Errors")), args: vec![].into() }, Ty::Nil].into(),
+                });
+            }
 
             // Phase 0: type the model's `Unknown` body items so the
             // RHS of in-class constant assignments (`FLAGGABLE_DAYS = 7`,
@@ -3157,6 +3209,13 @@ impl Analyzer {
                 // Re-seed ctx with discovered ivars alongside @attributes.
                 // Memoizing ivars become `Union<T, Nil>` to reflect that
                 // the read can be nil before the first assignment.
+                // The framework fills `@errors` for the reader it supplies, which a model's own does not use.
+                // One that forwards to the inherited reader (`def errors; super; end`) answers the same state.
+                let defines_own_errors = model.methods().any(|m| {
+                    m.receiver == crate::dialect::MethodReceiver::Instance
+                        && m.name.as_str() == "errors"
+                        && !expr_calls_super(&m.body)
+                });
                 let mut reseeded = class_ivars;
                 let initialized = ivars_initialized_by(model.methods());
                 for (name, ty) in flow_ivars {
@@ -3166,6 +3225,12 @@ impl Analyzer {
                         ty
                     } else {
                         crate::analyze::body::union_of(ty, Ty::Nil)
+                    };
+                    // The app's own `@errors = nil` adds to what `errors` fills, and does not replace it.
+                    let framework = reseeded.get(&name).filter(|_| tableless && !defines_own_errors && name.as_str() == "errors").cloned();
+                    let union_ty = match framework {
+                        Some(seed) => crate::analyze::body::union_of(seed, union_ty),
+                        None => union_ty,
                     };
                     reseeded.insert(name, union_ty);
                 }
@@ -6635,7 +6700,10 @@ impl Analyzer {
                 let folded = self.concern_folded.entry(id.clone()).or_default();
                 let cls = self.classes.entry(id.clone()).or_default();
                 for (name, ty) in inst {
-                    if cls.class_methods.contains_key(&name) && !folded.1.contains(&name) {
+                    // Not over an entry but the gem's `import`, which is `ActiveRecord::Base`'s: an extension is nearer.
+                    let gem_seed = !cls.source_class_methods.contains(&name)
+                        && cls.class_methods.get(&name).is_some_and(|ty| crate::lower::activerecord_import::is_seed(&name, ty));
+                    if cls.class_methods.contains_key(&name) && !folded.1.contains(&name) && !gem_seed {
                         continue;
                     }
                     cls.class_methods.insert(name.clone(), ty);
@@ -14821,7 +14889,7 @@ impl Analyzer {
     /// is measured on a copy. Destructured without `..`, so a new field has
     /// to be listed here; `Copy` fields own no heap.
     pub fn census_drop(self) -> HashMap<ClassId, ClassInfo> {
-        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _ } = self;
+        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _ } = self;
         let mut freed: Vec<(&str, i64)> = vec![
             ("classes (kept)", crate::memory_census::live_delta(|| classes.clone())),
             ("module_self_types", crate::memory_census::freed_by(|| drop(module_self_types))),

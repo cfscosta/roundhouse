@@ -33,7 +33,12 @@ require "erb"
 # its bundled `packages/bigdecimal`, required per file by the BUNDLED
 # table in src/project.rs.
 require "bigdecimal"
-require "rubygems/package"
+# Not required here: few apps reach either, and together they are a tenth of the boot.
+Gem.autoload :Package, "rubygems/package"
+# stdlib Bundler (without `bundler/setup`, so `$LOAD_PATH` and Gemfile state are
+# untouched): app code that spawns external tools (e.g. git hooks) calls
+# `Bundler.unbundled_env` / `Bundler.with_unbundled_env` directly.
+autoload :Bundler, "bundler"
 
 require_relative "runtime/sqlite_adapter"
 # Db primitive surface — backs the lowerer-emitted `_adapter_*`
@@ -119,6 +124,8 @@ require_relative "runtime/active_support_gzip"
 # reopen above; it now takes the same lowered call every other
 # ruby-family target does, so the two stay one behaviour.
 require_relative "runtime/active_support_ext"
+# ActiveSupport's methods on a receiver the lowering left alone, over the functions just loaded.
+require_relative "runtime/active_support_core_ext_cruby"
 require_relative "runtime/active_support_calendar"
 require_relative "runtime/active_model_validator"
 require_relative "runtime/active_model_name"
@@ -155,6 +162,9 @@ require_relative "runtime/response_headers_cruby"
 require_relative "runtime/response_header_names_cruby"
 # Signed cookies verified once per value per thread, not per request.
 require_relative "runtime/message_verifier_cruby"
+require_relative "runtime/active_support_message_verifier_cruby"
+# Not beside runtime/global_id_locator: `GlobalID::Verifier` is a subclass of the verifier above.
+require_relative "runtime/global_id_cruby"
 # A fresh request id written as one String (after runtime/action_dispatch, which defines RequestId).
 require_relative "runtime/request_id_cruby"
 # `allow_browser`'s verdict once per User-Agent per thread, not per request.
@@ -241,6 +251,7 @@ require_relative "runtime/header_names_cruby"
 require_relative "runtime/rack_static_cruby"
 require_relative "runtime/action_controller_session"
 require_relative "runtime/action_controller_json_render"
+require_relative "runtime/action_controller_json_render_cruby"
 require_relative "runtime/typed_store"
 # has_json (ActiveModel::SchematizedJson) virtual-attribute seam — the
 # JSON sibling of the line above. After runtime/json_builder, whose
@@ -376,6 +387,9 @@ require_relative "runtime/action_controller_page_caching"
 require_relative "runtime/solid_queue"
 require_relative "runtime/solid_queue_standin"
 require_relative "runtime/solid_queue_runner"
+if defined?(ActiveJob::SolidQueueRetryState) && defined?(ActiveJob::Base) && ActiveJob::Base.respond_to?(:execute)
+  ActiveJob::Base.singleton_class.prepend(ActiveJob::SolidQueueRetryState) unless ActiveJob::Base.singleton_class.ancestors.include?(ActiveJob::SolidQueueRetryState)
+end
 require_relative "runtime/integration_session_cruby"
 # Rails 8.1.4's full ActionController::Head options hash is a Ruby-family
 # feature; strict non-Ruby targets keep the bounded shared implementation.
@@ -384,6 +398,7 @@ require_relative "runtime/action_controller_head"
 require_relative "runtime/action_controller_endpoint"
 require_relative "runtime/action_controller_render"
 require_relative "runtime/action_controller_render_cruby"
+require_relative "runtime/action_controller_turbo_stream_cruby"
 # Rails' FlashHash keeps any key; the shared Flash keeps notice/alert, which every target can type.
 require_relative "runtime/flash_any_key"
 require_relative "runtime/active_record_attribute_keys"
@@ -437,6 +452,7 @@ end
 # between them count on this line having run before any dispatch.
 require_relative "app/models"
 require_relative "app/views"
+ActionView::ViewDynamicRender.install_on(Views) if defined?(Views)
 # In Rails, helper modules included into a view context can dynamically invoke
 # route helpers (e.g. `public_send("#{prefix}_memory_#{tab}_path", ...)`).
 # Delegate unknown `*_path` / `*_url` singleton calls on app helper modules to
@@ -492,6 +508,22 @@ if defined?(RouteHelpers)
       mod.extend(rh_helper_routes)
     rescue FrozenError
       nil
+    end
+  end
+end
+
+# Rails Active Record Encryption ENV configuration (`ACTIVE_RECORD_ENCRYPTION_*`):
+# matches Rails' `config/application.rb` / Railtie mapping so fresh processes
+# booted via `bin/rails runner` observe ENV-supplied encryption keys.
+if defined?(ActiveRecord::Encryption) && ActiveRecord::Encryption.respond_to?(:config)
+  {
+    primary_key: "ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY",
+    deterministic_key: "ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY",
+    key_derivation_salt: "ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT"
+  }.each do |prop, env_key|
+    val = ENV[env_key]
+    if val && !val.empty?
+      ActiveRecord::Encryption.config[prop] = val
     end
   end
 end

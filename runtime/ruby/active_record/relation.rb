@@ -178,23 +178,15 @@ module ActiveRecord
     def initialize(model, scoped = true)
       @model = model
       @table = model._table_sql
-      @wheres = []
-      @joins = []
-      @orders = []
+      _start_lists
       # Rails' `reordering_value`: set by `reorder`, so a merge of this
       # relation replaces the receiver's ordering instead of extending it.
       @reordering = false
-      @groups = []
-      @havings = []
       @select_sql = nil
       @distinct = false
       @optimizer_hints = ""
-      # `annotate`'s comments, as given (Rails' `annotate_values`).
-      @annotations = []
       @limit = nil
       @offset = nil
-      @includes = []
-      @references = []
       @skip_preloading = false
       # Rails' NullRelation flag: `Model.none` and `where(id: [])` must not
       # hit the database. Chain methods call `unload_records`, which keeps
@@ -204,33 +196,15 @@ module ActiveRecord
       @none = false
       @records = nil
       @scope_attributes = {}
-      @where_cols = []
-      # Parallel to `@wheres`: true when that clause forced NullRelation
-      # (`none` / empty IN). Unscope clears `@null` only when none remain —
-      # never by scanning SQL text (a value like title "1=0" must not stick).
-      @where_null = []
       @opaque_wheres = false
-      @hash_columns = []
       @from = nil
       # The name a relation given to `from` goes by there (`from(rel, :recent)`).
       @from_name = nil
-      @ctes = []
       # `readonly`: every record this relation loads is read-only.
       @readonly = false
       # `lock`'s clause (`FOR UPDATE`), after the LIMIT/OFFSET; "" for
       # none, and on SQLite, which takes none (connection.rb's `lock`).
       @lock_clause = ""
-      # Which of the lists below `spawn` left shared with another relation
-      # (see `spawn`): the where clauses (with their columns and null
-      # flags), joins, orders, groups, havings, CTEs, includes, references.
-      @shared_wheres = false
-      @shared_joins = false
-      @shared_orders = false
-      @shared_groups = false
-      @shared_havings = false
-      @shared_ctes = false
-      @shared_includes = false
-      @shared_references = false
       @friendly = false
       # The record whose has_many this relation was built off, and the
       # association's name (`_inversed_from`); nil for any other relation.
@@ -246,6 +220,40 @@ module ActiveRecord
         scope.copy_query_state_to(self)
         @inherited_scope = true
       end
+    end
+
+    # The empty lists a new relation starts from, each its own. The CRuby
+    # and JRuby trees start every relation from one empty list instead
+    # (active_record_relation_ext.rb).
+    def _start_lists
+      @wheres = []
+      @where_cols = []
+      # Parallel to `@wheres`: true when that clause forced NullRelation
+      # (`none` / empty IN). Unscope clears `@null` only when none remain —
+      # never by scanning SQL text (a value like title "1=0" must not stick).
+      @where_null = []
+      @joins = []
+      @orders = []
+      @groups = []
+      @havings = []
+      @ctes = []
+      @includes = []
+      @references = []
+      # `annotate`'s comments, as given (Rails' `annotate_values`).
+      @annotations = []
+      @hash_columns = []
+      # Which of these lists `spawn` left shared with another relation
+      # (see `spawn`): the where clauses (with their columns and null
+      # flags), joins, orders, groups, havings, CTEs, includes, references.
+      @shared_wheres = false
+      @shared_joins = false
+      @shared_orders = false
+      @shared_groups = false
+      @shared_havings = false
+      @shared_ctes = false
+      @shared_includes = false
+      @shared_references = false
+      nil
     end
 
     # The innermost `scoping { … }` relation of exactly this model on
@@ -1655,11 +1663,113 @@ module ActiveRecord
     def joins_with_kind!(kind, spec)
       unload_records
       frag = join_fragment_for(kind, spec)
-      unless join_already_present?(frag)
-        own_joins
-        @joins << frag
-      end
+      append_join_clauses!(frag)
       self
+    end
+
+    # Split multi-hop SQL join strings (e.g. "INNER JOIN a ON ... INNER JOIN b ON ...")
+    # into individual clauses before deduplicating, so combining `joins(:a)` and
+    # `joins(a: :b)` never repeats `INNER JOIN a ON ...` (which SQLite rejects as
+    # ambiguous column references).
+    def append_join_clauses!(frag)
+      clauses = split_join_clauses(frag)
+      clauses.each do |clause|
+        unless join_already_present?(clause)
+          own_joins
+          @joins << clause
+        end
+      end
+      nil
+    end
+
+    def split_join_clauses(frag)
+      markers = [" INNER JOIN ", " LEFT OUTER JOIN ", " LEFT JOIN ", " RIGHT OUTER JOIN ", " CROSS JOIN "]
+      out = []
+      n = frag.length
+      start = 0
+      i = 0
+      in_single = false
+      in_double = false
+      in_line_comment = false
+      in_block_comment = false
+      paren_depth = 0
+      while i < n
+        ch = frag[i].to_s
+        nxt = (i + 1 < n) ? frag[i + 1].to_s : ""
+        if in_line_comment
+          in_line_comment = false if ch == "\n"
+          i += 1
+        elsif in_block_comment
+          if ch == "*" && nxt == "/"
+            in_block_comment = false
+            i += 2
+          else
+            i += 1
+          end
+        elsif in_single
+          if ch == "'" && nxt == "'"
+            i += 2
+          elsif ch == "'"
+            in_single = false
+            i += 1
+          else
+            i += 1
+          end
+        elsif in_double
+          if ch == "\"" && nxt == "\""
+            i += 2
+          elsif ch == "\""
+            in_double = false
+            i += 1
+          else
+            i += 1
+          end
+        elsif ch == "-" && nxt == "-"
+          in_line_comment = true
+          i += 2
+        elsif ch == "/" && nxt == "*"
+          in_block_comment = true
+          i += 2
+        elsif ch == "'"
+          in_single = true
+          i += 1
+        elsif ch == "\""
+          in_double = true
+          i += 1
+        elsif ch == "("
+          paren_depth += 1
+          i += 1
+        elsif ch == ")"
+          paren_depth -= 1 if paren_depth > 0
+          i += 1
+        else
+          matched = false
+          if i > start && paren_depth == 0
+            markers.each do |marker|
+              if frag[i, marker.length] == marker
+                raw_piece = frag[start, i - start].to_s
+                piece = raw_piece.strip
+                if !piece.empty?
+                  out << (raw_piece.include?("--") ? "#{piece}\n" : piece)
+                end
+                start = i + 1
+                i += marker.length
+                matched = true
+                break
+              end
+            end
+          end
+          i += 1 unless matched
+        end
+      end
+      if start < n
+        raw_tail = frag[start, n - start].to_s
+        tail = raw_tail.strip
+        if !tail.empty?
+          out << (raw_tail.include?("--") ? "#{tail}\n" : tail)
+        end
+      end
+      out
     end
 
     def normalize_join_kind(frag)
@@ -1731,19 +1841,31 @@ module ActiveRecord
     # the query. Raise instead.
     def select(*specs)
       raise ArgumentError, "select: no columns (a block form reached the projection)" if specs.empty?
-      spawn.select_specs!(specs)
+      spawn.append_select_specs!(specs)
+    end
+
+    def append_select_specs!(specs)
+      unload_records
+      joined = format_select_specs(specs)
+      @select_sql = @select_sql.nil? ? joined : "#{@select_sql}, #{joined}"
+      self
     end
 
     def select_specs!(specs)
       unload_records
+      @select_sql = format_select_specs(specs)
+      self
+    end
+
+    def format_select_specs(specs)
       owner = from_names_table? ? "#{quoted_table}." : ""
       cols = []
       specs.each do |spec|
         cols << (spec.is_a?(Symbol) ? "#{owner}#{ActiveRecord.adapter.quote_column_name(spec.to_s)}" : spec.to_s)
       end
-      @select_sql = cols.join(", ")
-      self
+      cols.join(", ")
     end
+    private :format_select_specs
 
     # Rails' `reselect(*args)`: the projection replaced by these columns
     # (query_methods.rb `reselect!` assigns `select_values`).
@@ -1900,8 +2022,8 @@ module ActiveRecord
       nil
     end
 
-    # `merge(other)` — fold another relation's WHEREs and ORDER BY in.
-    # v1 handles the common case (merging a same-table scope's conditions).
+    # `merge(other)` — fold another relation's WHEREs, the other clauses
+    # that select rows (`merge_row_selection!`) and its ORDER BY in.
     def merge(other)
       spawn.merge!(other)
     end
@@ -1919,10 +2041,46 @@ module ActiveRecord
       # What a record built through the other one starts with, for a relation on the same table.
       @scope_attributes = @scope_attributes.merge(other.scope_attributes) if other.table_sql == @table
       merge_reference_names!(other)
+      merge_row_selection!(other)
       merge_orders!(other)
+      other_select = other.select_sql_value
+      unless other_select.nil?
+        @select_sql = @select_sql.nil? ? other_select : "#{@select_sql}, #{other_select}"
+      end
       mark_null! if other.null_relation?
       @none = true if other.explicit_none?
       self
+    end
+
+    def merge_row_selection!(other)
+      other.join_clauses.each do |j|
+        unless join_already_present?(j)
+          own_joins
+          @joins << j
+        end
+      end
+      other.group_clauses.each do |g|
+        unless @groups.include?(g)
+          own_groups
+          @groups << g
+        end
+      end
+      other.having_clauses.each do |h|
+        unless @havings.include?(h)
+          own_havings
+          @havings << h
+        end
+      end
+      other.cte_clauses.each do |c|
+        unless @ctes.include?(c)
+          own_ctes
+          @ctes << c
+        end
+      end
+      @distinct = true if other.distinct_value
+      @limit = other.limit_value unless other.limit_value.nil?
+      @offset = other.offset_value unless other.offset_value.nil?
+      nil
     end
 
     # Rails' `Merger#merge_multi_values`: the other relation's orderings
@@ -2033,6 +2191,26 @@ module ActiveRecord
 
     def having_clauses
       @havings
+    end
+
+    def join_clauses
+      @joins
+    end
+
+    def group_clauses
+      @groups
+    end
+
+    def cte_clauses
+      @ctes
+    end
+
+    def distinct_value
+      @distinct
+    end
+
+    def select_sql_value
+      @select_sql
     end
 
     # `rel.arel` — the relation reified as its SELECT text, for the
@@ -2304,7 +2482,7 @@ module ActiveRecord
       return "0" if @null
       unless has_column
         cols = @distinct ? "#{@table}.#{@model.primary_key}" : "1 AS __rh_cache_one"
-        scoped = select(cols)
+        scoped = reselect(cols)
         sql = "SELECT COUNT(*) AS n FROM (#{scoped.bound_sql}) AS __rh_cache_window"
         rows = ActiveRecord.adapter.select_rows(sql)
         return "0" if rows.length == 0
@@ -2313,7 +2491,7 @@ module ActiveRecord
       quoted = ActiveRecord.adapter.quote_column_name(timestamp_column)
       ts_select = "#{@table}.#{quoted} AS __rh_cache_ts"
       ts_select = "#{@table}.#{@model.primary_key}, #{ts_select}" if @distinct
-      scoped = select(ts_select)
+      scoped = reselect(ts_select)
       sql = "SELECT COUNT(*) AS n, MAX(__rh_cache_ts) AS maxts FROM (#{scoped.bound_sql}) AS __rh_cache_window"
       rows = ActiveRecord.adapter.select_rows(sql)
       return "0" if rows.length == 0
@@ -2391,12 +2569,20 @@ module ActiveRecord
     # Recorded `includes` run here unless `skip_preloading!` is set.
     def load_records
       return [] if @null
-      records = if @select_sql.nil?
+      records = if @select_sql.nil? && @from.nil?
         @model._hydrate_all(select_sql_with(@model._columns_sql))
       else
+        sql = if @select_sql.nil? && !from_names_table?
+          if rendered_joins.length > 0 || from_contains_join?
+            raise(ArgumentError.new("from(...) without select(...) cannot project wildcard columns over joins when FROM does not name #{@table}"))
+          end
+          select_sql_with("*")
+        else
+          bound_sql
+        end
         hydrated = []
         adapter = ActiveRecord.adapter
-        adapter.each_row(bound_sql) { |row| hydrated << @model.instantiate(row) }
+        adapter.each_row(sql) { |row| hydrated << @model.instantiate(row) }
         hydrated
       end
       if @includes.length > 0 && !@skip_preloading && records.length > 0
@@ -3199,17 +3385,25 @@ module ActiveRecord
       # Grouped extrema answer a Hash (possibly empty); ungrouped null is nil.
       return {} if @null && @groups.length > 0
       return nil if @null
-      column = expr.to_s.to_sym
-      raise ArgumentError, "unknown aggregate column: #{expr}" unless @model.schema_columns.include?(column)
-      return grouped_extreme(column.to_s, function) if @groups.length > 0
-      projection = "#{function}(#{aggregate_column(column.to_s)}) AS value"
+      raw = expr.to_s
+      if raw.include?(".")
+        col_ident = sql_ident(raw)
+        return grouped_extreme(col_ident, function) if @groups.length > 0
+        projection = "#{function}(#{quote_qualified_ident(col_ident)}) AS value"
+      else
+        column = raw.to_sym
+        raise ArgumentError, "unknown aggregate column: #{expr}" unless @model.schema_columns.include?(column)
+        return grouped_extreme(column.to_s, function) if @groups.length > 0
+        projection = "#{function}(#{aggregate_column(column.to_s)}) AS value"
+      end
       projection = "#{@select_sql}, #{projection}" if @havings.length > 0 && !@select_sql.nil?
-      scoped = select(projection)
+      scoped = reselect(projection)
       scoped.clear_ordering
       rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
       return nil if rows.length == 0
       value = rows[0]["value"]
-      cast_schema_value(value, column)
+      cast_col = extreme_cast_column(raw)
+      cast_col.nil? ? value : cast_schema_value(value, cast_col)
     end
     private :extreme
 
@@ -3224,11 +3418,13 @@ module ActiveRecord
         names << name
         selects << "#{group} AS #{name}"
       end
-      selects << "#{function}(#{aggregate_column(column)}) AS value"
+      col_sql = column.include?(".") ? quote_qualified_ident(column) : aggregate_column(column)
+      selects << "#{function}(#{col_sql}) AS value"
       selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
-      scoped = select(selects.join(", "))
+      scoped = reselect(selects.join(", "))
       scoped.clear_ordering
       rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
+      cast_col = extreme_cast_column(column)
       grouped = {}
       rows.each do |row|
         key_values = []
@@ -3239,11 +3435,25 @@ module ActiveRecord
           key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
         end
         key = names.length == 1 ? key_values[0] : key_values
-        grouped[key] = cast_schema_value(row["value"], column.to_sym)
+        grouped[key] = cast_col.nil? ? row["value"] : cast_schema_value(row["value"], cast_col)
       end
       grouped
     end
     private :grouped_extreme
+
+    def extreme_cast_column(column)
+      if column.include?(".")
+        parts = column.split(".", 2)
+        table_name = @model.table_name.to_s
+        return nil unless parts[0] == @table || parts[0] == table_name
+        sym = parts[1].to_sym
+        @model.schema_columns.include?(sym) ? sym : nil
+      else
+        sym = column.to_sym
+        @model.schema_columns.include?(sym) ? sym : nil
+      end
+    end
+    private :extreme_cast_column
 
     # Recover a model-column group key only from a bare or explicitly
     # model-qualified identifier. Arbitrary SQL and joined-table columns
@@ -3413,7 +3623,12 @@ module ActiveRecord
     end
 
     def group_count_of(column)
-      return group_count if column.is_a?(Symbol) && column.to_s == "all"
+      if column.is_a?(Symbol) && column.to_s == "all"
+        # Rails counts DISTINCT primary key for `distinct.count(:all)` even when
+        # `select(...)` is present (`SELECT COUNT(DISTINCT "t"."id")`).
+        return group_count_of(primary_key.to_sym) if @distinct
+        return group_count
+      end
       h = {}
       return h if @null
       ActiveRecord.adapter.select_rows(grouped_aggregate_sql("COUNT", column)).each do |row|
@@ -3611,8 +3826,14 @@ module ActiveRecord
     # Rails contract: no callbacks, no per-row loads, returns the
     # affected-row count.
     def delete_all
+      # Not `@null`: Rails answers 0 early only for `none`, so `distinct.where(id: []).delete_all` still raises.
+      return 0 if @none
+      unsupported = []
+      unsupported << "distinct" if @distinct
+      unsupported << "with" if @ctes.length > 0
+      raise ActiveRecordError, "delete_all doesn't support #{unsupported.join(", ")}" if unsupported.length > 0
       return 0 if @null
-      sql = "DELETE FROM #{@table}#{scoped_write_where}"
+      sql = "DELETE FROM #{@table}#{scoped_write_where(true)}"
       ActiveRecord.adapter.execute_ddl(sql)
       ActiveRecord.adapter.changes
     end
@@ -3667,6 +3888,7 @@ module ActiveRecord
     # `sanitize_sql_for_assignment` writes it: `?` (an Array as its list)
     # or `:name` from a Hash. Returns the affected-row count.
     def update_all(updates)
+      raise ArgumentError, "Empty list of attributes to change" if updates.respond_to?(:empty?) && updates.empty?
       return 0 if @null
       set_sql = if updates.is_a?(Array)
         # The binds `where` substitutes: positional `?` (an Array bind as
@@ -3687,13 +3909,18 @@ module ActiveRecord
           end
           parts.push("#{key} = #{written}")
         end
+        # Only for the Hash form, as in Rails: SQL text is written as given.
+        lock = @model._lock_column
+        unless lock == "" || updates.key?(lock.to_sym) || updates.key?(lock)
+          parts.push(@model._lock_bump_sql)
+        end
         parts.join(", ")
       else
         updates.to_s
       end
       # Quote raw metadata, not `_table_sql`, which may already be quoted.
       table = ActiveRecord.adapter.quote_column_name(@model.table_name)
-      sql = "UPDATE #{table} SET #{set_sql}#{scoped_write_where}"
+      sql = "UPDATE #{table} SET #{set_sql}#{scoped_write_where(false)}"
       ActiveRecord.adapter.execute_ddl(sql)
       ActiveRecord.adapter.changes
     end
@@ -3712,6 +3939,7 @@ module ActiveRecord
       parts.push("updated_at = #{now}") if @model.schema_columns.include?(:updated_at)
       parts.push("#{name} = #{now}") unless name.nil?
       return 0 if parts.empty?
+      parts.push(@model._lock_bump_sql) unless @model._lock_column == ""
       update_all(parts.join(", "))
     end
 
@@ -3749,22 +3977,27 @@ module ActiveRecord
     # Returns "" for the unscoped case so an unconditional `delete_all`
     # still emits a bare `DELETE FROM <table>` — Rails' truncate-shaped
     # statement, not a subquery over every row.
-    def scoped_write_where
+    def scoped_write_where(group_joined)
       windowed = @orders.length > 0 || !@limit.nil? || !@offset.nil?
       # Not `@joins` alone: an `includes` a condition or `references` names joins too, as a read renders it.
       joined = rendered_joins.length > 0
-      return "" if @wheres.length == 0 && !joined && !windowed
-      if !joined && !windowed
+      # Not either one alone: Rails' `has_group_by_and_having?` ignores a GROUP BY or a HAVING without the other.
+      grouped = @groups.length > 0 && @havings.length > 0
+      return "" if @wheres.length == 0 && !joined && !windowed && !grouped
+      if !joined && !windowed && !grouped
         return " WHERE #{@wheres.join(" AND ")}"
       end
       primary_key = @model.primary_key
       if windowed && joined
-        inner = append_window(append_join_where("SELECT #{@model._columns_sql} FROM #{@table}"))
+        inner = append_window(append_group_having(append_join_where("SELECT #{@model._columns_sql} FROM #{@table}")))
         return " WHERE #{primary_key} IN (SELECT #{primary_key} FROM (#{inner}) AS __rh_window)"
       end
       key = "#{@table}.#{primary_key}"
       key = "#{key} AS #{primary_key}" if windowed
-      inner = append_window(append_join_where("SELECT #{key} FROM #{@table}"))
+      inner = append_join_where("SELECT #{key} FROM #{@table}")
+      # Not for every statement: Rails writes a joined UPDATE as `UPDATE … FROM`, which drops a lone GROUP BY; its DELETE keeps it.
+      inner = append_group_having(inner) if grouped || windowed || group_joined
+      inner = append_window(inner)
       " WHERE #{primary_key} IN (#{inner})"
     end
 
@@ -4596,6 +4829,42 @@ module ActiveRecord
           end
           at = src.index(name, at + 1)
         end
+      end
+      false
+    end
+
+    # Whether a raw `@from` clause itself introduces a top-level JOIN outside
+    # any parenthesized subquery (e.g. `"(SELECT ...) AS recent INNER JOIN labels ..."`),
+    # where `SELECT *` would mix columns from joined tables.
+    def from_contains_join?
+      raw = @from
+      return false if raw.nil?
+      src = raw.downcase
+      depth = 0
+      in_single = false
+      in_double = false
+      i = 0
+      len = src.length
+      while i < len
+        ch = src[i].to_s
+        if in_single
+          in_single = false if ch == "'"
+        elsif in_double
+          in_double = false if ch == "\""
+        elsif ch == "'"
+          in_single = true
+        elsif ch == "\""
+          in_double = true
+        elsif ch == "("
+          depth += 1
+        elsif ch == ")"
+          depth -= 1 if depth > 0
+        elsif depth == 0 && ch == "j" && src[i, 4] == "join"
+          left_ok = i == 0 || !word_char?(src[i - 1].to_s)
+          right_ok = i + 4 >= len || !word_char?(src[i + 4].to_s)
+          return true if left_ok && right_ok
+        end
+        i += 1
       end
       false
     end
