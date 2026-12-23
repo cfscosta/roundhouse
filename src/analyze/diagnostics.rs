@@ -989,7 +989,7 @@ fn unlowered_turbo_refresh_tags(app: &App) -> Vec<Diagnostic> {
 /// `sanitize: false` in a template (`lower::view::simple_format_form`
 /// gives the reason), and every call in a library class, which nothing
 /// lowers (an `include ActionView::Helpers::TextHelper` there doesn't
-/// define it, #1824). No runtime defines the bare call, so it is refused
+/// define it, #1824) outside an app helper. No runtime defines the bare call, so it is refused
 /// rather than reaching the emit. The app's own `simple_format` is a call
 /// like any other.
 fn unlowered_simple_format(app: &App) -> Vec<Diagnostic> {
@@ -1021,7 +1021,8 @@ fn unlowered_simple_format(app: &App) -> Vec<Diagnostic> {
     for view in &app.views {
         visit(&view.body, Some(app.unreachable_views.contains(&view.name)), &mut out);
     }
-    for lc in &app.library_classes {
+    // An app helper's runs on CRuby and JRuby (`ViewHelpers.simple_format_text`).
+    for lc in app.library_classes.iter().filter(|lc| !(app.native_object_extend && app.helper_modules.contains(&lc.name))) {
         for method in &lc.methods {
             visit(&method.body, None, &mut out);
         }
