@@ -572,11 +572,33 @@ fn validates_macro_ok(call: &CallNode<'_>, plan: &Plan<'_>, loop_params: &[&str]
                 self.ok = false;
                 return;
             }
+            struct ControlFlowCheck {
+                ok: bool,
+            }
+            impl<'pr> ruby_prism::Visit<'pr> for ControlFlowCheck {
+                fn visit_return_node(&mut self, _: &ruby_prism::ReturnNode<'pr>) {
+                    self.ok = false;
+                }
+                fn visit_next_node(&mut self, _: &ruby_prism::NextNode<'pr>) {
+                    self.ok = false;
+                }
+                fn visit_break_node(&mut self, _: &ruby_prism::BreakNode<'pr>) {
+                    self.ok = false;
+                }
+                fn visit_redo_node(&mut self, _: &ruby_prism::RedoNode<'pr>) {
+                    self.ok = false;
+                }
+                fn visit_retry_node(&mut self, _: &ruby_prism::RetryNode<'pr>) {
+                    self.ok = false;
+                }
+            }
             let mut check = BodyCheck { depth: 0, loops: 0, loop_params: self.loop_params, ok: true };
+            let mut cf_check = ControlFlowCheck { ok: true };
             if let Some(body) = node.body() {
                 ruby_prism::Visit::visit(&mut check, &body);
+                ruby_prism::Visit::visit(&mut cf_check, &body);
             }
-            if !check.ok {
+            if !check.ok || !cf_check.ok {
                 self.ok = false;
             }
         }

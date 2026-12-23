@@ -581,7 +581,10 @@ impl EnumConstants {
         }
         let table = self.owner_consts.get(owner)?.as_ref()?;
         let immutable = table.integers.contains_key(member)
-            || table.frozen_lists.contains(member)
+            || (table.frozen_lists.contains(member)
+                && table.lists.get(member).is_some_and(|elems| {
+                    elems.iter().all(|lit| !matches!(lit, crate::expr::Literal::Str { .. }))
+                }))
             || table.frozen_hash_keys.contains(member)
             || table.ranges.contains_key(member)
             || table.scalars.get(member).is_some_and(|v| {

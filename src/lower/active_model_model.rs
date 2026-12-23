@@ -84,7 +84,7 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
         let (writers, custom_setters) = attribute_writers(&lc.methods);
         let owner = lc.name.clone();
         if !defines(lc, "initialize") {
-            lc.methods.push(attributes_initialize(&owner, Span::synthetic(), &writers, &custom_setters, &[]));
+            lc.methods.push(attributes_initialize(&owner, Span::synthetic(), &writers, &custom_setters, &custom_setters));
         }
         if !defines(lc, "assign_attributes") {
             lc.methods.push(attributes_assign_attributes(&owner, Span::synthetic(), &writers));

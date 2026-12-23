@@ -4050,6 +4050,7 @@ impl ClassConsts {
                     }
                     if table.frozen_lists.contains(&member)
                         && let Some(value) = table.lists.get(&member)
+                        && value.iter().all(|lit| !matches!(lit, Literal::Str { .. }))
                     {
                         self.lists.insert(key.clone(), value.clone());
                         self.frozen_lists.insert(key.clone());

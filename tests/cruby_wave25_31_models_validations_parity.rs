@@ -19,7 +19,9 @@ fn cruby_models_validations_ingest_and_object_extend_parity() {
   create_table :authors do |t|
     t.string :name
     t.string :slug
+    t.string :handle
     t.string :tier
+    t.index :slug, unique: true
   end
   create_table :profiles do |t|
     t.integer :author_id
@@ -57,6 +59,7 @@ end
   has_one :profile, inverse_of: :author
 
   validates :slug, uniqueness: true
+  validates :handle, uniqueness: true, allow_nil: true
   validates :tier, inclusion: { in: TierCatalog::TIERS }, allow_nil: true
   validates :name, length: { maximum: TierCatalog::MAX_NAME_LEN }
 
@@ -94,12 +97,13 @@ end
   include ActiveModel::Attributes
 
   attribute :email, :string
-  attr_reader :normalized_code
+  attr_reader :normalized_code, :code_assigned
 
   validates :email, presence: true
 
   def code=(val)
-    @normalized_code = val.to_s.strip.upcase
+    @code_assigned = true
+    @normalized_code = val.nil? ? nil : val.strip.upcase
   end
 end
 "#,
@@ -150,6 +154,14 @@ class ModelsValidationsParityTest < ActiveSupport::TestCase
   end
 
   test "ActiveModel#invalid? and custom 1-arg writer in initialize" do
+    omitted = SignupForm.new(email: "a@b.com")
+    assert_not omitted.invalid?
+    assert_nil omitted.code_assigned
+
+    explicit_nil = SignupForm.new(email: "a@b.com", code: nil)
+    assert explicit_nil.code_assigned
+    assert_nil explicit_nil.normalized_code
+
     form = SignupForm.new(email: "", code: "  ab-12 ")
     assert form.invalid?
     assert_equal "AB-12", form.normalized_code
@@ -159,8 +171,8 @@ class ModelsValidationsParityTest < ActiveSupport::TestCase
     assert_equal "OK", valid_form.normalized_code
   end
 
-  test "uniqueness skips redundant EXISTS query when persisted record column is unchanged" do
-    author = Author.create!(name: "Grace", slug: "grace", tier: "free")
+  test "uniqueness skips EXISTS only with covering unique index and keeps query without one" do
+    author = Author.create!(name: "Grace", slug: "grace", handle: "ghopper", tier: "free")
     queries = []
     sub = ActiveSupport::Notifications.subscribe("sql.active_record") do |_n, _s, _f, _id, payload|
       queries << payload[:sql].to_s
@@ -171,7 +183,8 @@ class ModelsValidationsParityTest < ActiveSupport::TestCase
     ensure
       ActiveSupport::Notifications.unsubscribe(sub)
     end
-    assert queries.none? { |sql| sql.include?("SELECT 1") && sql.include?("slug") }, "unexpected uniqueness query: #{queries.inspect}"
+    assert queries.none? { |sql| sql.include?("SELECT 1") && sql.include?("slug") }, "unexpected indexed uniqueness query: #{queries.inspect}"
+    assert queries.any? { |sql| sql.include?("SELECT 1") && sql.include?("handle") }, "expected unindexed uniqueness query: #{queries.inspect}"
   end
 
   test "anonymous Class.new(Superclass) hoisted in tests" do

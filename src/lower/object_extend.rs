@@ -1871,10 +1871,23 @@ fn hoist_anonymous_classes(
         absolute: &HashSet<String>,
         n: &mut u32,
     ) {
-        if let Some((parent, parent_span, methods)) = class_new_methods(expr) {
+        if let Some((parent, parent_span, methods)) = class_new_methods(expr)
+            && parent.as_ref().is_none_or(|p| {
+                let first_seg = p.0.as_str().split("::").next().unwrap_or("");
+                !inner.iter().any(|lc| lc.name == *p || lc.name.0.as_str() == first_seg)
+                    && !home_constants.iter().any(|c| c.as_str() == first_seg)
+            })
+        {
+            let owner_tag: String = home
+                .0
+                .as_str()
+                .replace("::", "__")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
             let name = loop {
                 *n += 1;
-                let candidate = format!("RhAnonClass{n}");
+                let candidate = format!("RhAnon_{owner_tag}_Class{n}");
                 if !inner.iter().any(|lc| lc.name.0.as_str() == candidate)
                     && !classes.contains(&candidate)
                 {

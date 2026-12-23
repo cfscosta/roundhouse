@@ -194,7 +194,7 @@ pub(super) fn push_validate_method(
                                     uniqueness_cond_idx += 1;
                                 }
                                 let check = inline_uniqueness_check(
-                                    msgs, model, primary_key, &v.attribute, scope, *case_sensitive, *allow_nil, *allow_blank, conditions.as_ref(), uniqueness_cond_idx,
+                                    msgs, model, table, primary_key, &v.attribute, scope, *case_sensitive, *allow_nil, *allow_blank, conditions.as_ref(), uniqueness_cond_idx,
                                 );
                                 vec![if imported { while_importing("_import_skips_uniqueness?", nil(), check) } else { check }]
                             }
@@ -570,12 +570,15 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
         // classes ingest cannot classify as tableless models (campfire's
         // `ActionText::Attachment::OpengraphEmbed`, which lives in `lib/`),
         // and the two must not drift into two constructors.
-        let defaulted: Vec<Symbol> =
+        let mut only_when_given: Vec<Symbol> =
             super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
         let mut through_writers = attribute_api.clone();
         for name in &custom_writers {
             if !through_writers.contains(name) {
                 through_writers.push(name.clone());
+            }
+            if !only_when_given.contains(name) {
+                only_when_given.push(name.clone());
             }
         }
         methods.push(crate::lower::active_model_model::attributes_initialize(
@@ -583,7 +586,7 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
             model.span,
             &names,
             &through_writers,
-            &defaulted,
+            &only_when_given,
         ));
     }
     // `ActiveModel::AttributeAssignment#assign_attributes`: synthesize even
@@ -1162,9 +1165,21 @@ fn with_bool(e: Expr) -> Expr {
     crate::lower::typing::with_ty(e, Ty::Bool)
 }
 
+fn has_covering_unique_index(table: Option<&crate::schema::Table>, cols: &[Symbol]) -> bool {
+    let Some(table) = table else { return false };
+    table.indexes.iter().any(|idx| {
+        idx.unique
+            && idx.predicate.is_none()
+            && idx.expression.is_none()
+            && !idx.columns.is_empty()
+            && idx.columns.iter().all(|c| cols.contains(c))
+    })
+}
+
 fn inline_uniqueness_check(
     msgs: Messages,
     model: &Model,
+    table: Option<&crate::schema::Table>,
     primary_key: &Symbol,
     attr: &Symbol,
     scope: &[Symbol],
@@ -1327,25 +1342,28 @@ fn inline_uniqueness_check(
             None => check,
         };
     }
-    // Match Rails 8's `UniquenessValidator#validation_needed?`: on a persisted
-    // record without `conditions:`, skip the uniqueness query when neither the
-    // validated column nor any scope column changed since load/last save.
-    let dirty_guard = {
-        let mut g = send(super::self_ref(), "new_record?", vec![]);
+    // Match Rails 8.1's uniqueness skip optimization: on a persisted record
+    // without `conditions:`, skip the uniqueness query only when a covering
+    // non-partial unique index enforces the columns, the check is
+    // case-sensitive, no validated/scope value is nil (SQL NULLs don't
+    // collide in unique indexes), and none of the validated/scope columns
+    // changed since load/last save.
+    let mut taken = send(relation, "exists?", vec![]);
+    if let Some(guard) = skip_guard {
+        taken = bool_op(BoolOpKind::And, guard, taken);
+    }
+    if case_sensitive && has_covering_unique_index(table, &dirty_cols) {
+        let mut dirty_guard = send(super::self_ref(), "new_record?", vec![]);
         for col in &dirty_cols {
             let col_lit = Expr::new(
                 Span::synthetic(),
                 ExprNode::Lit { value: Literal::Str { value: col.as_str().to_string() } },
             );
-            g = bool_op(BoolOpKind::Or, g, send(super::self_ref(), "attribute_changed?", vec![col_lit]));
+            dirty_guard = bool_op(BoolOpKind::Or, dirty_guard, send(ivar(col), "nil?", vec![]));
+            dirty_guard = bool_op(BoolOpKind::Or, dirty_guard, send(super::self_ref(), "attribute_changed?", vec![col_lit]));
         }
-        g
-    };
-    let mut taken = send(relation, "exists?", vec![]);
-    if let Some(guard) = skip_guard {
-        taken = bool_op(BoolOpKind::And, guard, taken);
+        taken = bool_op(BoolOpKind::And, dirty_guard, taken);
     }
-    taken = bool_op(BoolOpKind::And, dirty_guard, taken);
     if_with_nil_else(taken, push_err)
 }
 
