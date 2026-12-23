@@ -117,6 +117,7 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "rest-client",
     "elastic_apm",
     "onelogin/ruby-saml",
+    "marcel",
 ];
 
 /// Requires in `GEM_REQUIRES` a tree loads only when the app has the gem,
@@ -142,6 +143,7 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str, &str)] = &[
     ("net/http/persistent", "Net::HTTP::Persistent", "net-http-persistent"),
     ("web-push", "WebPush", "web-push"),
     ("zip", "Zip", "rubyzip"),
+    ("marcel", "Marcel", "marcel"),
     ("faraday", "Faraday", "faraday"),
     // Not their own constants: `request :retry` names none.
     ("faraday/multipart", "Faraday", "faraday-multipart"),
@@ -175,7 +177,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 32] = [
+    const RUNTIME_GEMS: [(Marker, &str); 33] = [
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -317,6 +319,10 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // RestClient, the same way.
         (Marker::Constant("RestClient"), "rest-client"),
         (Marker::Constant("ElasticAPM"), "elastic-apm"),
+        // ActiveStorage's MIME detector (`Marcel::MimeType.for`): real gem on
+        // the Ruby family; stub façade on Spinel so direct `gem "marcel"` apps
+        // auto-source the pure-Ruby gem (like `rotp`).
+        (Marker::Constant("Marcel"), "marcel"),
         // SAML 2.0 SP (`OneLogin::RubySaml::*`): real `ruby-saml` gem on the
         // Ruby family, pure-Ruby port over OpenSSL + Zlib on Spinel.
         (Marker::Constant("OneLogin"), "ruby-saml"),
@@ -896,6 +902,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("jwt", GemFate::Modeled),         // catalog/gems: JWT; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
     ("kaminari", GemFate::Modeled),    // Relation#page / per / paginate
     ("mail", GemFate::Modeled),        // catalog/gems: Mail::Address; ActionMailer
+    ("marcel", GemFate::Modeled),      // catalog/gems: Marcel::MimeType (ActiveStorage MIME detector)
     ("mocha", GemFate::Modeled),       // lower/mocha bridge
     ("multi_json", GemFate::Modeled), // ingest/multi_json + lower/oj: on the oj adapter, dump on ruby, jruby and spinel; load, other adapters and every other target refused
     ("nokogiri", GemFate::Modeled),    // catalog/gems: Nokogiri
@@ -1269,6 +1276,7 @@ pub fn namespace_of(gem: &str) -> String {
         ("http", "HTTP"),
         ("i18n", "I18n"),
         ("jwt", "JWT"),
+        ("marcel", "Marcel"),
         ("mcp", "MCP"),
         ("mini_magick", "MiniMagick"),
         ("net-http-persistent", "Net"),

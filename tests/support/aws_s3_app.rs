@@ -24,6 +24,13 @@ pub(crate) fn app() -> emit_and_run::Overlay {
     bucket.object(key).put(body: text, content_type: "text/plain", metadata: { "who" => "me" })
   end
 
+  def put_file(key, text)
+    file = Tempfile.new("part")
+    file.write(text)
+    file.flush
+    bucket.object(key).upload_file(file.path)
+  end
+
   def read(key)
     bucket.object(key).get.body.read
   rescue Aws::S3::Errors::NoSuchKey => e
@@ -115,6 +122,9 @@ end
 store = FileKeeper.new(port)
 store.put("dir/a b.txt", "abc")
 check "read back", store.read("dir/a b.txt"), "abc"
+big = "0123456789abcdef" * 131_073
+store.put_file("big", big)
+check "a file sent as it is read", kept.delete("/b/big") == big, true
 check "the path as sent", kept.keys, ["/b/dir/a%20b.txt"]
 check "what a HEAD tells", store.told("dir/a b.txt"), ["text/plain", 3, "me"]
 check "there and not", [store.there?("dir/a b.txt"), store.there?("no")], [true, false]

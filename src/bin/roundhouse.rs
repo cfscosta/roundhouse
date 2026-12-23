@@ -850,7 +850,7 @@ fn transpile(
     // They never became `EmittedFile`s (that type's content is a
     // `String`), so before this they were dropped without a word.
     let assets = project::write_binary_assets(&app.binary_assets, &files, out)?;
-    if matches!(target, BuildTarget::Futamura | BuildTarget::Ruby) {
+    if matches!(target, BuildTarget::Futamura | BuildTarget::Ruby | BuildTarget::Jruby) {
         project::copy_exec_bits(input, &files, out)?;
     }
     eprintln!(

@@ -178,7 +178,9 @@ module Aws
         names.each do |name|
           raise ArgumentError, "missing required parameter params[:#{name}]" if options[name].nil?
         end
-        raise ArgumentError, ":key must not be blank" if names.include?(:key) && options[:key].to_s == ""
+        [:bucket, :key].each do |name|
+          raise ArgumentError, ":#{name} must not be blank" if names.include?(name) && options[name].to_s.strip == ""
+        end
         nil
       end
 
@@ -224,7 +226,7 @@ module Aws
         Client.check("put_object", options, WRITE + [:body])
         Client.required(options, PLACE)
         headers = { "content-type" => "application/octet-stream" }.merge(_headers(options))
-        _call("PUT", options, "", headers, _bytes(options[:body]))
+        _call("PUT", options, "", headers, _body(options[:body]))
       end
 
       def get_object(options)
@@ -357,21 +359,23 @@ module Aws
         out
       end
 
-      def _bytes(body)
+      # A file is read as it is sent, never held whole.
+      def _body(body)
         return "" if body.nil?
-        return body if body.is_a?(String)
-        body.rewind
+        return body if body.is_a?(String) || body.respond_to?(:size)
         body.read.to_s
       end
 
       def _call(http_method, options, query, headers, body)
         _check
+        content_sha256 = Signer.sha256_of(body)
         attempt = 1
         while true
-          response = _send(http_method, options, query, headers, body)
+          response = _send(http_method, options, query, headers, body, content_sha256)
           status = response.code.to_i
-          # A copy that fails once under way has answered 200 by then.
-          status = 500 if status == 200 && headers.key?("x-amz-copy-source") && response.body.to_s.include?("<Error>")
+          # A copy that fails once under way has answered 200 by then, and an answer cut short tells nothing.
+          in_xml = headers.key?("x-amz-copy-source") || query.include?("list-type=2")
+          status = 500 if status == 200 && in_xml && (response.body.to_s.include?("<Error>") || !response.body.to_s.match?(/<\w/))
           break if status < 500 || attempt >= ATTEMPTS
           sleep(rand * (2**(attempt - 1)))
           attempt += 1
@@ -380,7 +384,7 @@ module Aws
         if status >= 300
           code = Client.tag(said, "Code")
           # A HEAD has no body to tell more.
-          code = { 403 => "Forbidden", 404 => "NotFound" }[status] || "Http#{status}Error" if code == ""
+          code = { 403 => "Forbidden", 404 => "NotFound", 500 => "InternalError" }[status] || "Http#{status}Error" if code == ""
           message = Client.tag(said, "Message")
           Errors.raise_for(code, message == "" ? "Aws::S3::Errors::#{code}" : message)
         end
@@ -389,10 +393,10 @@ module Aws
         Output.new(found, said)
       end
 
-      def _send(http_method, options, query, headers, body)
+      def _send(http_method, options, query, headers, body, content_sha256)
         scheme, host, path = _place(options[:bucket], options[:key])
         path = "/" if path == ""
-        signed = @signer.sign(http_method, host, path, query, headers, Signer.sha256(body), Time.now)
+        signed = @signer.sign(http_method, host, path, query, headers, content_sha256, Time.now)
         uri = URI.parse("#{scheme}://#{host}#{path}")
         http = Net::HTTP.new(uri.host, uri.port)
         http.use_ssl = scheme == "https"
@@ -406,7 +410,13 @@ module Aws
         signed.each { |name, value| request[name] = value }
         # Net::HTTP would ask for a compressed answer, and hide its length.
         request["accept-encoding"] = "identity"
-        request.body = body if http_method == "PUT"
+        if http_method == "PUT" && body.is_a?(String)
+          request.body = body
+        elsif http_method == "PUT"
+          body.rewind
+          request["content-length"] = body.size.to_s
+          request.body_stream = body
+        end
         http.request(request)
       end
     end
@@ -469,8 +479,11 @@ module Aws
       end
 
       def upload_file(source, options = {})
-        body = source.respond_to?(:read) ? source : File.binread(source.to_s)
-        @client.put_object(_here(options).merge({ body: body }))
+        if source.respond_to?(:read)
+          put(options.merge({ body: source }))
+        else
+          File.open(source.to_s, "rb") { |file| put(options.merge({ body: file })) }
+        end
         true
       end
 
@@ -499,7 +512,7 @@ module Aws
         return @client.copy_object(_here(options).merge({ copy_source: source })) if source.is_a?(String)
         from = source.is_a?(Object) ? { bucket: source.bucket_name, key: source.key } : source
         rest = from.reject { |name, _value| name == :bucket || name == :key }
-        @client.copy_object(_here(rest.merge(options)).merge({ copy_source: _source(from[:bucket], from[:key]) }))
+        @client.copy_object(_here(options.merge(rest)).merge({ copy_source: _source(from[:bucket], from[:key]) }))
       end
 
       def move_to(target, options = {})

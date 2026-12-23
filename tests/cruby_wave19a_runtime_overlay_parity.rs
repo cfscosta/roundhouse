@@ -167,7 +167,7 @@ inv = Article.new
 inv.valid?
 raise "ErrorMessages#attribute_names failed: #{inv.errors.attribute_names.inspect}" unless inv.errors.attribute_names.include?(:title)
 gid = a1.to_global_id
-raise "to_global_id failed: #{gid}" unless gid.to_s.end_with?("/Article/#{a1.id}") && gid.model_id == a1.id
+raise "to_global_id failed: #{gid}" unless gid.to_s.end_with?("/Article/#{a1.id}") && gid.model_id == a1.id.to_s
 
 # 6. ActiveStorage::Blob#update! and ActionText::Attachable.from_attachable_sgid / from_node
 ActiveRecord::Base.connection.execute(<<~SQL)
