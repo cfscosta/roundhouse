@@ -49,7 +49,6 @@ use crate::span::Span;
 use crate::ty::{FnTy, Ty};
 use crate::lower::controller::body::{
     has_toplevel_terminal, synthesize_deferred_implicit_render,
-    synthesize_guarded_implicit_render,
     unwrap_respond_to_with_format_dispatch, FormatBreadth,
 };
 
@@ -4711,9 +4710,7 @@ fn lower_action_body(
             &unwrapped, action_name, variants, any_template_exists, html_exists, format_breadth.negotiates,
         )
     } else if responds_via_helper {
-        // Stays in the action body, so early `return`s also need the
-        // `performed?`-guarded default render before returning.
-        synthesize_guarded_implicit_render(
+        crate::lower::controller::body::synthesize_guarded_implicit_render(
             &unwrapped, action_name, variants, any_template_exists, html_exists, format_breadth.negotiates,
         )
     } else {

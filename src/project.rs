@@ -2658,6 +2658,24 @@ fn emits_namespaced_controllers(target: BuildTarget) -> bool {
     matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel)
 }
 
+/// A model with a `lock_version` on a target whose runtime does not compare it: its saves would overwrite each other.
+fn report_optimistic_locking(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    for model in &app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        if let Some(column) = crate::lower::model_to_library::adapter_emit::locking::lock_column(&app.models, model, table) {
+            emit::diagnostics::report_unsupported(
+                model.span,
+                target.as_str(),
+                "optimistic locking",
+                format!("`{}` locks on `{}`, which the {} runtime does not compare", model.name.0.as_str(), column.name.as_str(), target.as_str()),
+            );
+        }
+    }
+}
+
 /// The gem's bulk insert on a target whose runtime has none.
 fn report_activerecord_import(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
@@ -4510,6 +4528,7 @@ fn target_files_inner(
     report_config_for(app, target);
     report_i18n_table_sites(app, target);
     report_controller_content_type_writers(app, target);
+    report_optimistic_locking(app, target);
     report_activerecord_import(app, target);
     report_controller_layouts(app, target);
     // Snapshot the optional measurement override at the target boundary. The
@@ -6583,10 +6602,13 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    // paper_trail hooks deeply into ActiveRecord internals; ship Roundhouse's
+    // pure-Ruby `runtime/gems/paper_trail` package on Ruby/JRuby trees.
+    apply_ruby_gem_package(&mut files, app, "paper_trail")?;
     // rails_pulse is a Rails Engine gem (its entry file requires ActiveSupport::Concern
     // and Railties, which the standalone Ruby/JRuby tree does not load). Ship
     // Roundhouse's pure-Ruby `runtime/gems/rails_pulse` package instead.
-    apply_ruby_rails_pulse_package(&mut files, app)?;
+    apply_ruby_gem_package(&mut files, app, "rails_pulse")?;
     // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
     // tests (`require Rails.root.join("db/migrate/...")`) can load and
     // execute them against `ActiveRecord::Migration` at runtime.
@@ -9435,6 +9457,7 @@ fn apply_views_aggregator(files: &mut [(String, String)]) {
          # Each file pulls its own dependencies, so the order here is only\n\
          # for legibility (partials first).\n",
     );
+    let has_views = !views.is_empty();
     for path in views {
         // `app/views/x/y.rb` -> require_relative "views/x/y" (relative to
         // `app/views.rb`, whose directory is `app/`).
@@ -9444,6 +9467,11 @@ fn apply_views_aggregator(files: &mut [(String, String)]) {
             .strip_suffix(".rb")
             .unwrap_or(path);
         writeln!(body, "require_relative {anchor:?}").unwrap();
+    }
+    if has_views {
+        body.push_str(
+            "\nActionView::ViewDynamicDispatch.install_on(Views) if defined?(Views) && defined?(ActionView::ViewDynamicDispatch)\n",
+        );
     }
 
     for (path, content) in files.iter_mut() {
@@ -10206,6 +10234,41 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         writeln!(body, "require_relative {anchor:?}").unwrap();
     }
 
+    let helper_index_owners: std::collections::BTreeSet<_> = app
+        .helper_method_index
+        .values()
+        .filter(|owner| !app.controllers.iter().any(|c| &c.name == *owner))
+        .collect();
+    let helper_consts: Vec<String> = app
+        .library_classes
+        .iter()
+        .filter(|lc| lc.is_module && (app.helper_modules.contains(&lc.name) || helper_index_owners.contains(&lc.name)))
+        .map(|lc| lc.name.0.as_str().to_string())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let helper_method_owners: Vec<(String, String)> = app
+        .helper_method_index
+        .iter()
+        .filter(|(_, owner)| !app.controllers.iter().any(|c| &c.name == *owner))
+        .map(|(method, owner)| (method.as_str().to_string(), owner.0.as_str().to_string()))
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_iter()
+        .collect();
+    if !helper_consts.is_empty() || !helper_method_owners.is_empty() {
+        body.push_str(
+            "\nif defined?(ActionController::Base) && ActionController::Base.respond_to?(:register_helpers)\n  ActionController::Base.register_helpers(*[\n",
+        );
+        for name in &helper_consts {
+            writeln!(body, "    ({name} if defined?({name})),").unwrap();
+        }
+        body.push_str("  ].compact, method_owners: {\n");
+        for (method, owner) in &helper_method_owners {
+            writeln!(body, "    {method:?} => ({owner} if defined?({owner})),").unwrap();
+        }
+        body.push_str("  })\nend\n");
+    }
+
     if let Some((_, content)) = files.iter_mut().find(|(p, _)| p == "app/models.rb") {
         *content = body;
     } else {
@@ -10705,6 +10768,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "Arel::Nodes::Ascending",
     "Arel::Nodes::Descending",
     "Arel::Nodes::Predicate",
+    "Arel::Nodes::Grouping",
     "ActiveModel::UnknownAttributeError",
     // `runtime/ruby/active_record/connection_not_established.rb`,
     // `encryption_errors.rb` and `stale_object_error.rb`. A rescue of
@@ -10784,6 +10848,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
                 | "Arel::Nodes::Ascending"
                 | "Arel::Nodes::Descending"
                 | "Arel::Nodes::Predicate"
+                | "Arel::Nodes::Grouping"
         ) {
             return Some("ruby_family_runtime_constant");
         }
@@ -11524,16 +11589,38 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("Zlib::{flag} is a bundled zlib constant, which the {target} runtime does not supply"),
             );
         }
-        if !matches!(target, "jruby" | "spinel")
-            && let crate::expr::ExprNode::Const { path } = &*expr.node
-            && path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).eq(["Nokogiri", "VERSION"])
-        {
-            emit::diagnostics::report_unsupported(
-                expr.span,
-                target,
-                "bundled_constant",
-                format!("Nokogiri::VERSION is a nokogiri gem constant, which the {target} runtime does not supply"),
-            );
+        // Gem VERSION strings: `Nokogiri::VERSION` is present on Ruby, JRuby,
+        // and Spinel (`spinel-nokogiri`), while `Loofah::VERSION` and
+        // `Rails::HTML::Sanitizer::VERSION` exist only on Ruby/JRuby.
+        if let crate::expr::ExprNode::Const { path } = &*expr.node {
+            let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect();
+            match segs.as_slice() {
+                ["Nokogiri", "VERSION"] if !matches!(target, "jruby" | "spinel") => {
+                    emit::diagnostics::report_unsupported(
+                        expr.span,
+                        target,
+                        "bundled_constant",
+                        format!("Nokogiri::VERSION is a gem version constant, which the {target} runtime does not supply"),
+                    );
+                }
+                ["Loofah", "VERSION"] if target != "jruby" => {
+                    emit::diagnostics::report_unsupported(
+                        expr.span,
+                        target,
+                        "bundled_constant",
+                        format!("Loofah::VERSION is a gem version constant, which the {target} runtime does not supply"),
+                    );
+                }
+                ["Rails", "HTML", "Sanitizer", "VERSION"] if target != "jruby" => {
+                    emit::diagnostics::report_unsupported(
+                        expr.span,
+                        target,
+                        "bundled_constant",
+                        format!("Rails::HTML::Sanitizer::VERSION is a gem version constant, which the {target} runtime does not supply"),
+                    );
+                }
+                _ => {}
+            }
         }
         // A Hash value, so the class/module gate does not see it either.
         if !matches!(target, "jruby" | "spinel")
@@ -12171,13 +12258,13 @@ fn apply_gem_packages(files: &mut Vec<(String, String)>, app: &App) -> Result<()
     Ok(())
 }
 
-/// Ship Roundhouse's pure-Ruby `rails_pulse` remote-mode package on Ruby/JRuby
-/// trees when the app loads `rails_pulse`: the upstream gem is a Rails Engine
-/// requiring `ActiveSupport::Concern` and `Rails::Engine` at require time.
-fn apply_ruby_rails_pulse_package(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+/// Ship one of Roundhouse's pure-Ruby gem packages (`paper_trail`,
+/// `rails_pulse`) on Ruby/JRuby trees when the app loads that gem: these
+/// upstream gems require Rails internals the standalone runtime does not load.
+fn apply_ruby_gem_package(files: &mut Vec<(String, String)>, app: &App, gem_name: &str) -> Result<(), String> {
     const ANCHOR: &str = "require_relative \"runtime/gem_facades\"\n";
     let Some(lock) = app.gem_lock.as_ref() else { return Ok(()) };
-    let Some(package) = crate::gems::GEM_PACKAGES.iter().find(|p| p.gem == "rails_pulse") else {
+    let Some(package) = crate::gems::GEM_PACKAGES.iter().find(|p| p.gem == gem_name) else {
         return Ok(());
     };
     if !package_loads(lock, package) {
@@ -12203,10 +12290,10 @@ fn apply_ruby_rails_pulse_package(files: &mut Vec<(String, String)>, app: &App) 
         .iter_mut()
         .rev()
         .find(|(p, _)| p == "boot.rb")
-        .ok_or("apply_ruby_rails_pulse_package: no boot.rb")?;
+        .ok_or_else(|| format!("apply_ruby_gem_package({gem_name}): no boot.rb"))?;
     let at = boot
         .find(ANCHOR)
-        .ok_or("apply_ruby_rails_pulse_package: boot.rb lost its runtime/gem_facades require")?
+        .ok_or_else(|| format!("apply_ruby_gem_package({gem_name}): boot.rb lost its runtime/gem_facades require"))?
         + ANCHOR.len();
     boot.insert_str(at, &boot_lines);
     Ok(())

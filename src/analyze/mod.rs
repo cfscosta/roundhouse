@@ -226,7 +226,8 @@ pub struct Analyzer {
     session_key_types: HashMap<String, Ty>,
     /// [`App::ractor_lowered`].
     ractor_lowered: bool,
-    /// True when any app model or library class defines an instance `as_json`.
+    /// Whether any source class/module/model defines an explicit `def as_json`
+    /// instance method (distinct from ActiveRecord's synthesized `as_json`).
     app_defines_as_json: bool,
     /// Registered Data factories that use the generated initializer, so
     /// `.new` call-site types do not manufacture a source `initialize`.
@@ -1636,10 +1637,18 @@ impl Analyzer {
             relation_params: relation_params::relation_params(app),
             session_key_types: HashMap::default(),
             ractor_lowered: app.ractor_lowered,
-            app_defines_as_json: app.models.iter().any(|m| {
-                m.methods().any(|md| md.receiver == crate::dialect::MethodReceiver::Instance && md.name.as_str() == "as_json")
-            }) || app.library_classes.iter().any(|lc| {
-                lc.methods.iter().any(|md| md.receiver == crate::dialect::MethodReceiver::Instance && md.name.as_str() == "as_json")
+            app_defines_as_json: app.library_classes.iter().any(|lc| {
+                lc.methods.iter().any(|m| {
+                    m.receiver == MethodReceiver::Instance
+                        && m.name.as_str() == "as_json"
+                        && !m.name_span.is_synthetic()
+                })
+            }) || app.models.iter().any(|model| {
+                model.methods().any(|m| {
+                    m.receiver == MethodReceiver::Instance
+                        && m.name.as_str() == "as_json"
+                        && !m.name_span.is_synthetic()
+                })
             }),
             data_factories_without_custom_initialize,
             view_seeds: None,
@@ -2668,7 +2677,8 @@ impl Analyzer {
             let owner = if lc.is_file_constants() { ClassId(Symbol::from("Object")) } else { lc.name.clone() };
             for (name, value) in &lc.constants {
                 let self_ty = Ty::Class { id: owner.clone(), args: vec![].into() };
-                entries.push((self_ty, name.clone(), declaration_id(name, value), value.clone(), true));
+                let id = declaration_id(name, value);
+                entries.push((self_ty, name.clone(), id, value.clone(), true));
             }
         }
         // `setup do |t| LABEL = t.option(…) end` in a class body

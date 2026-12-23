@@ -688,12 +688,23 @@ jobs:
           gem install --no-document sorbet-runtime -v 0.5.11934
           # Digest::BLAKE3, which the digest Ruby bundles (3.2.1) lacks (tests/binary_digest.rs).
           gem install --no-document digest -v 3.3.0
-      - name: Download current-run test bundle
+      # Not left to the job's own limit: this 1 GB download, 107 s at the longest of 583, once hung until unit was stopped at 40 minutes.
+      - &unit-test-bundle
+        name: Download current-run test bundle
+        id: unit-test-bundle
+        continue-on-error: true
+        timeout-minutes: 4
         uses: actions/download-artifact@v8
-        with:
+        with: &unit-test-bundle-source
           artifact-ids: ${{ needs.unit-build.outputs.unit-test-artifact-id }}
           merge-multiple: true
           path: ${{ runner.temp }}/unit-tests
+      - &unit-test-bundle-again
+        name: Download current-run test bundle again
+        if: ${{ steps.unit-test-bundle.outcome != 'success' }}
+        timeout-minutes: 8
+        uses: actions/download-artifact@v8
+        with: *unit-test-bundle-source
       - name: Validate coverage and run this test partition
         env:
           # A test that skips passes, and nextest keeps a passing test's output to itself:
@@ -2539,12 +2550,8 @@ jobs:
           name: real-blog-fixture
       - name: Extract fixture
         run: tar -xzf real-blog.tar.gz
-      - name: Download current-run test bundle
-        uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.unit-build.outputs.unit-test-artifact-id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/unit-tests
+      - *unit-test-bundle
+      - *unit-test-bundle-again
       - name: Refresh apt index
         if: matrix.target == 'crystal'
         run: sudo apt-get update -qq
@@ -3209,12 +3216,8 @@ jobs:
           name: roundhouse-debug-bin
           path: roundhouse-debug-bin
       - *stage-roundhouse-debug-bin
-      - name: Download current-run test bundle
-        uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.unit-build.outputs.unit-test-artifact-id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/unit-tests
+      - *unit-test-bundle
+      - *unit-test-bundle-again
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: ${{ env.MRI_RUBY }}
@@ -3268,12 +3271,8 @@ jobs:
           name: real-blog-fixture
       - name: Extract fixture
         run: tar -xzf real-blog.tar.gz
-      - name: Download current-run test bundle
-        uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.unit-build.outputs.unit-test-artifact-id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/unit-tests
+      - *unit-test-bundle
+      - *unit-test-bundle-again
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: ${{ env.MRI_RUBY_NEXT }}
@@ -3324,12 +3323,8 @@ jobs:
           name: roundhouse-debug-bin
           path: roundhouse-debug-bin
       - *stage-roundhouse-debug-bin
-      - name: Download current-run test bundle
-        uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.unit-build.outputs.unit-test-artifact-id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/unit-tests
+      - *unit-test-bundle
+      - *unit-test-bundle-again
       # JRuby 10 requires Java 21+ (it refuses to boot on older JDKs).
       # setup-ruby provisions JRuby but not the JDK, so pin Java first.
       - uses: actions/setup-java@v6

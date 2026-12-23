@@ -294,7 +294,8 @@ module ActiveRecord
       end
       return " ON CONFLICT #{target}DO NOTHING" if sets.empty?
       target = "(#{primary_key}) " if target == ""
-      sets << "\"lock_version\"=#{table_name}.\"lock_version\"+1" if !columns.is_a?(String) && schema_columns.include?(:lock_version)
+      lock = _lock_column
+      sets << "\"#{lock}\"=#{table_name}.\"#{lock}\"+1" unless columns.is_a?(String) || lock == ""
       where = condition == "" ? "" : " WHERE #{condition}"
       " ON CONFLICT #{target}DO UPDATE SET #{sets.join(",")}#{where}"
     end

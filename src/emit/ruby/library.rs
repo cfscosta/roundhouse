@@ -7369,6 +7369,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                     &private_helper_methods,
                     &route_helpers,
                     &url_helper_classes,
+                    &controller_names,
                     rewrite_request,
                     &own_methods,
                     &own_params,
@@ -7386,6 +7387,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 &private_helper_methods,
                 &route_helpers,
                 &url_helper_classes,
+                &controller_names,
                 rewrite_request,
                 &own_methods,
                 &own_params,
@@ -8205,6 +8207,8 @@ fn is_framework_view_helper(name: &str) -> bool {
             // file. campfire's quick-boost forms carry the emoji this
             // way, one per reaction on every message.
             | "hidden_field_tag"
+            | "check_box_tag"
+            | "radio_button_tag"
             | "text_field_tag"
             | "password_field_tag"
             | "file_field_tag"
@@ -8795,6 +8799,30 @@ fn ground_helper_super(body: &mut Expr, name: &Symbol, params: &[crate::dialect:
     walk(body, name, params, simple);
 }
 
+/// `<AppController>.helpers` — e.g. `ApplicationController.helpers` or a
+/// subclass controller in `app.controllers`. Excludes `ActionController::Base`
+/// (which in Rails carries framework helpers only, without `app/helpers/*`)
+/// and non-controller classes whose names happen to end in `Controller`.
+fn is_app_controller_dot_helpers(
+    node: &ExprNode,
+    controller_names: &crate::det::HashSet<&ClassId>,
+) -> bool {
+    if let ExprNode::Send { recv: Some(r), method, args, block, .. } = node {
+        if method.as_str() == "helpers" && args.is_empty() && block.is_none() {
+            if let ExprNode::Const { path } = &*r.node {
+                let joined: String = path
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                return controller_names.contains(&ClassId(Symbol::from(joined)));
+            }
+        }
+    }
+    false
+}
+
 /// `<Const ending in Base>.helpers` — the Rails idiom
 /// `ActionController::Base.helpers.image_path(...)` used to reach view
 /// helpers from a model. Collapses to the ViewHelpers module so the
@@ -9000,12 +9028,30 @@ fn rewrite_helper_calls(
     private_helpers: &crate::det::HashSet<(ClassId, Symbol)>,
     route_helpers: &crate::det::HashSet<Symbol>,
     url_helper_classes: &crate::det::HashSet<Symbol>,
+    controller_names: &crate::det::HashSet<&ClassId>,
     rewrite_request: bool,
     own_methods: &crate::det::HashSet<Symbol>,
     own_params: &crate::det::HashSet<Symbol>,
     view_visible: &std::collections::BTreeSet<Symbol>,
     view_context: &crate::det::HashSet<Symbol>,
 ) {
+    // `<AppController>.helpers.<app_helper>(…)` (e.g.
+    // `ApplicationController.helpers.step_duration(seconds)`): rewrite the
+    // receiver directly to the defining app helper module. Saved references
+    // (`h = ApplicationController.helpers`) fall through to the runtime
+    // `ApplicationController.helpers` proxy on CRuby, which dispatches via
+    // the same `helper_method_index`. `ActionController::Base.helpers` is
+    // deliberately left to Case 1 (`ActionView::ViewHelpers`) to match Rails.
+    if let ExprNode::Send { recv: Some(r), method, .. } = &mut *expr.node {
+        if is_app_controller_dot_helpers(&r.node, controller_names) {
+            if let Some(module) = index.get(method) {
+                *r.node = ExprNode::Const {
+                    path: module.0.as_str().split("::").map(Symbol::from).collect(),
+                };
+            }
+        }
+    }
+
     expr.node.for_each_child_mut(&mut |c| {
         rewrite_helper_calls(
             c,
@@ -9013,6 +9059,7 @@ fn rewrite_helper_calls(
             private_helpers,
             route_helpers,
             url_helper_classes,
+            controller_names,
             rewrite_request,
             own_methods,
             own_params,
