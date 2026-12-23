@@ -13,9 +13,9 @@ fn what_the_runtime_does_not_do_stays_reported() {
     let runner = "class Runner\n  def show\n    Pic.create!.photo.url(:thumb)\n  end\n\n  def again\n    Pic.create!.photo.reprocess!\n  end\nend\n";
     let errors = app().write("app/models/runner.rb", runner).check_errors();
     let of = |text: &str| errors.iter().filter(|e| e.contains(text)).count();
-    assert_eq!(of("storing, processing and deleting its file is not modeled"), 3, "{errors:#?}");
+    assert_eq!(of("storing, processing and deleting its file is not modeled"), 6, "{errors:#?}");
     assert_eq!(of("reprocess! lacks a shared runtime"), 1, "{errors:#?}");
-    assert_eq!(errors.len(), 4, "{errors:#?}");
+    assert_eq!(errors.len(), 7, "{errors:#?}");
 
     let store = "class Runner\n  def store(file)\n    pic = Pic.create!\n    pic.photo = file\n  end\nend\n";
     let (_, errors) = app().write("app/models/runner.rb", store).emit(roundhouse::project::BuildTarget::Ruby);
@@ -72,4 +72,27 @@ fn a_default_that_reads_a_local_is_reported() {
     let config = "module Shop\n  class Application < Rails::Application\n    enabled = true\n    if enabled\n      config.paperclip_defaults = { default_url: \"/x.png\" }\n    end\n  end\nend\n";
     let errors = app().write("config/application.rb", config).check_errors();
     assert!(errors.iter().any(|e| e.contains("config/application.rb reads a local variable")), "{errors:#?}");
+}
+
+/// A `return` would leave the written method, and a form not modeled keeps its error whole.
+#[test]
+fn a_condition_that_returns_is_not_taken() {
+    let errors = app()
+        .write("app/models/pic.rb", "class Pic < ApplicationRecord\n  has_attached_file :photo\n  validates_attachment_size :photo, less_than: 4, if: -> { return true }\n  validates_attachment_presence :photo, if: -> { next true }\nend\n")
+        .check_errors();
+    for refused in ["validates_attachment_size", "validates_attachment_presence"] {
+        assert!(errors.iter().any(|e| e.contains(refused)), "{refused}: {errors:#?}");
+    }
+}
+
+/// Roda's tree has neither the gem nor its runtime: each declaration stays for a person to convert, as it was written.
+#[test]
+fn a_roda_tree_keeps_the_declarations_to_convert() {
+    let model = "class Upload < ApplicationRecord\n  has_attached_file :photo\n  to_param :photo_file_name\n  validates_attachment_size :photo, less_than: 40\n  do_not_validate_attachment_file_type :photo\n\n  def photo?\n    true\n  end\nend\n";
+    let (emitted, _) = app().write("app/models/upload.rb", model).emit(roundhouse::project::BuildTarget::Roda);
+    let upload = std::fs::read_to_string(emitted.join("models/upload.rb")).unwrap();
+    for kept in ["# ROUNDHOUSE-TODO: unconverted: has_attached_file", "# ROUNDHOUSE-TODO: unconverted: validates_attachment_size", "# ROUNDHOUSE-TODO: unconverted: do_not_validate_attachment_file_type", "def photo?", "def to_param"] {
+        assert!(upload.contains(kept), "{kept}: {upload}");
+    }
+    assert!(!upload.contains("Paperclip::"), "{upload}");
 }
