@@ -192,6 +192,14 @@ permitted = p_obj.permit(:x)
 raise "expected permitted" unless permitted.permitted?
 raise "expected to_h" unless permitted.to_h == { "x" => "1" }
 raise "expected as_json" unless p_obj.as_json == { "x" => "1", "nested" => { "y" => "2" } }
+begin
+  ActionController::Parameters.new(name: "Ada").permit(:name).merge(ActionController::Parameters.new(admin: true))
+  raise "an unpermitted operand was merged as permitted"
+rescue RuntimeError => e
+  raise unless e.message.include?("unpermitted")
+end
+both = ActionController::Parameters.new(name: "Ada").permit(:name).merge(ActionController::Parameters.new(age: 3).permit(:age)).to_h
+raise "permitted operands #{both.inspect}" unless both == { "name" => "Ada", "age" => 3 }
 merged = ActionController::Parameters.new(name: "Ada").permit(:name).merge(active: true)
 raise "expected merge to keep permitted" unless merged.permitted? && merged.to_h == { "name" => "Ada", "active" => true }
 nested_arr = ActionController::Parameters.new(items: [{ name: "A", admin: true }]).permit(items: [:name]).to_h
