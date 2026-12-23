@@ -498,6 +498,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
+                        ctx.app_has_custom_any,
                     ),
                     then_branch,
                     else_branch,
@@ -973,7 +974,17 @@ fn link_to_wrapper_parts(
     string_ok: bool,
 ) -> Option<(Vec<InterpPart>, Vec<InterpPart>)> {
     let url_expr = emit_url_arg(url, ctx, string_ok)?;
-    Some(link_to_wrapper_markup(url_expr, hash_entries(opts)))
+    let entries = hash_entries(opts)
+        .into_iter()
+        .map(|(k, v)| {
+            if matches!(&*k.node, ExprNode::KeywordSplat { .. }) {
+                (k, rewrite_helpers_in_expr(&v, ctx))
+            } else {
+                (k, v)
+            }
+        })
+        .collect();
+    Some(link_to_wrapper_markup(url_expr, entries))
 }
 
 /// The `<a …>` … `</a>` markup, with the URL already resolved —
@@ -1298,10 +1309,17 @@ fn hash_entries(opts: Option<&Expr>) -> Vec<(Expr, Expr)> {
     let Some(o) = opts else {
         return Vec::new();
     };
-    let ExprNode::Hash { entries, .. } = &*o.node else {
-        return Vec::new();
-    };
-    entries.clone()
+    match &*o.node {
+        ExprNode::Hash { entries, .. } => entries.clone(),
+        ExprNode::KeywordSplat { value } => vec![(o.clone(), value.clone())],
+        _ if (o.decisions & crate::expr::ERASED_KEYWORD_SPLAT) != 0 => {
+            vec![(
+                Expr::new(o.span, ExprNode::KeywordSplat { value: o.clone() }),
+                o.clone(),
+            )]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// `RouteHelpers.<model>_path(record.<param>)` for a record whose TYPE
@@ -1478,23 +1496,31 @@ fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
         // The local already holds the url — read it.
         ViewUrlArg::LocalUrl { name } => Some(var_ref(Symbol::from(name))),
         ViewUrlArg::PathHelper { name, args } => {
-            let route_args = rewrite_path_args(name, args, ctx);
-            Some(route_helpers_call(name, route_args))
+            Some(emit_route_helper_path_call(name, args, ctx))
         }
         ViewUrlArg::RecordRef { name } => {
             let singular = singularize(name);
+            let helper = format!("{singular}_path");
             // The NAME is the convention; when it names no route
             // (lobsters' `link_to recipient.username, recipient` over
             // `mod_mail.recipients`), the analyzer's type for the local
             // names the one Rails' polymorphic_path would pick. The
             // record rides whole, like the association-reader arm above.
-            if !ctx.route_helper_arity.contains_key(format!("{singular}_path").as_str()) {
+            if !ctx.route_helper_arity.contains_key(helper.as_str()) {
                 if let Some(crate::ty::Ty::Class { id, .. }) =
                     url.ty.as_ref().map(crate::ty::Ty::peel_nilable)
                 {
                     if let Some(call) = typed_record_path(ctx, id.0.as_str(), url) {
                         return Some(call);
                     }
+                }
+                // When the route table is populated and neither a route helper
+                // nor a model matches this local name (e.g. `each do |_, label, path|
+                // link_to label, path`), the local holds a URL string directly.
+                // Gate on `string_ok` so a label with side effects evaluates before
+                // the URL local through the runtime helper.
+                if !ctx.route_helper_arity.is_empty() && !ctx.model_singulars.contains(&singular) {
+                    return string_ok.then(|| var_ref(Symbol::from(name)));
                 }
             }
             let param = if ctx.slug_models.contains(&singular) { "to_param" } else { "id" };
@@ -1507,7 +1533,7 @@ fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
             );
             Some(super::member_path_call(
                 ctx,
-                &format!("{singular}_path"),
+                &helper,
                 id_expr,
             ))
         }
@@ -1669,6 +1695,95 @@ fn nested_element_parts(kind: &NestedUrlElement<'_>) -> (String, Expr) {
 /// assigns (`<% rec = @article %>`) is typed as the record. Not for a
 /// helper whose body the app wrote, an app helper of the name or a
 /// `direct` route, which reads the record.
+/// Split a route helper's positional arguments into required path segments and
+/// an optional trailing runtime options Hash (`settings_tags_path(back)` with
+/// arity 0, or `properties_settings_tag_path(@entry.name, back)` with arity 1),
+/// matching `controller_to_library::rewrites::route_helper_query_splat_index`.
+pub(super) fn split_route_helper_query_arg<'a>(
+    name: &str,
+    args: &'a [Expr],
+    ctx: &ViewCtx,
+) -> (&'a [Expr], Option<&'a Expr>) {
+    if ctx.app_helper_names.contains(name) || ctx.direct_route_helpers.contains(name) {
+        return (args, None);
+    }
+    let path_name = if let Some(stem) = name.strip_suffix("_url") {
+        format!("{stem}_path")
+    } else {
+        name.to_string()
+    };
+    let Some(&required_arity) = ctx.route_helper_arity.get(&path_name) else {
+        return (args, None);
+    };
+    let max_arity = ctx
+        .route_helper_max_arity
+        .get(&path_name)
+        .copied()
+        .unwrap_or(required_arity);
+    if let Some(last) = args.last() {
+        let is_non_kw_literal = matches!(
+            &*last.node,
+            ExprNode::Hash { kwargs: true, .. } | ExprNode::Lit { .. } | ExprNode::Splat { .. }
+        );
+        if args.len() == max_arity + 1 && !is_non_kw_literal {
+            let query = match &*last.node {
+                ExprNode::KeywordSplat { value } => value,
+                _ => last,
+            };
+            return (&args[..max_arity], Some(query));
+        }
+        // When a route has optional positional segments (`top(/:length)`), a
+        // trailing scalar/untyped argument fills the optional segment rather
+        // than being split as a query Hash; only split an explicit Hash value
+        // or keyword splat.
+        if args.len() > required_arity && args.len() <= max_arity {
+            if let ExprNode::KeywordSplat { value } = &*last.node {
+                return (&args[..args.len() - 1], Some(value));
+            }
+            let is_hash_value = !matches!(&*last.node, ExprNode::Hash { kwargs: true, .. })
+                && (matches!(&*last.node, ExprNode::Hash { kwargs: false, .. })
+                    || last
+                        .ty
+                        .as_ref()
+                        .map(Ty::peel_nilable)
+                        .is_some_and(|ty| matches!(ty, Ty::Hash { .. } | Ty::Record { .. })));
+            if is_hash_value {
+                return (&args[..args.len() - 1], Some(last));
+            }
+        }
+    }
+    (args, None)
+}
+
+pub(super) fn route_query_suffix_arg(extra: &Expr, ctx: &ViewCtx) -> Expr {
+    let inner = match &*extra.node {
+        ExprNode::KeywordSplat { value } => value,
+        _ => extra,
+    };
+    let mut arg = rewrite_helpers_in_expr(inner, ctx);
+    // `RouteHelpers.query_suffix(hash)` takes the query Hash positionally;
+    // clear `ERASED_KEYWORD_SPLAT` so Ruby emit does not re-splat `**{}`
+    // into 0 positional arguments.
+    arg.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+    arg
+}
+
+pub(super) fn emit_route_helper_path_call(name: &str, args: &[Expr], ctx: &ViewCtx) -> Expr {
+    let (seg_args, trailing_query) = split_route_helper_query_arg(name, args, ctx);
+    let route_args = rewrite_path_args(name, seg_args, ctx);
+    let base = route_helpers_call(name, route_args);
+    match trailing_query {
+        Some(extra) => send(
+            Some(base),
+            "+",
+            vec![route_helpers_call("query_suffix", vec![route_query_suffix_arg(extra, ctx)])],
+            None,
+            false,
+        ),
+        None => base,
+    }
+}
+
 pub(super) fn rewrite_path_args(helper: &str, args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
     if ctx.direct_route_helpers.contains(helper) {
         return args.to_vec();
@@ -1718,6 +1833,12 @@ fn project_path_arg(arg: &Expr, resource: &str, ctx: &ViewCtx, param: &str, type
     };
     match local_name {
         Some(name) => {
+            // An ivar the controller typed as a String (or scalar) is not a
+            // model record even when its name matches a model (`@tag` as a
+            // tag-name String when model `Tag` exists).
+            if ctx.str_ivars.contains(name.as_str()) {
+                return arg.clone();
+            }
             if ctx.non_model_locals.iter().any(|l| l == name.as_str()) {
                 return match super::walker::record_segment_method(arg, ctx) {
                     Some(method) => send(Some(var_ref(name)), method, Vec::new(), None, false),

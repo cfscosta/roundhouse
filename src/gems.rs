@@ -116,7 +116,6 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "rest-client",
     "elastic_apm",
     "onelogin/ruby-saml",
-    "rails_pulse",
 ];
 
 /// Requires in `GEM_REQUIRES` a tree loads only when `app/` names the
@@ -128,7 +127,6 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str)] = &[
     ("rest-client", "RestClient"), ("elastic_apm", "ElasticAPM"),
     // Not every tree: the gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
     ("sitemap_generator", "SitemapGenerator"),
-    ("rails_pulse", "RailsPulse"),
 ];
 
 /// Whether the compiler's own tables have a Ruby-family tree declare or
@@ -146,7 +144,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 33] = [
+    const RUNTIME_GEMS: [(Marker, &str); 32] = [
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -282,9 +280,6 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // moderator: the real gem on this lane, its package
         // (`GEM_PACKAGES`) on spinel.
         (Marker::Constant("Rack::MiniProfiler"), "rack-mini-profiler"),
-        // Rails Pulse remote-mode telemetry: the real gem on ruby/jruby,
-        // its package (`GEM_PACKAGES`) on spinel.
-        (Marker::Constant("RailsPulse"), "rails_pulse"),
         // The compiled `config/sitemap.rb` (`ingest::sitemap_config`) reopens its Interpreter: the real gem on this
         // lane, its package (`GEM_PACKAGES`) on spinel.
         (Marker::Constant("SitemapGenerator"), "sitemap_generator"),
@@ -844,6 +839,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("yaml", GemFate::Stdlib),
     ("zlib", GemFate::Stdlib),
     // ── Modeled (each row names where) ───────────────────────────
+    ("activerecord-import", GemFate::Modeled), // lower/activerecord_import + runtime/gems/activerecord_import: import/import!/bulk_import/bulk_import! over records, hashes and rows (not recursive, synchronize, returning, validate_with_context, track_validation_failures, batch_progress); ruby family and spinel
     ("acts_as_tenant", GemFate::Modeled), // ingest/acts_as_tenant: acts_as_tenant -> belongs_to + dynamic default_scope + create stamp; validates_uniqueness_to_tenant; ActsAsTenant as CurrentAttributes (current_tenant, with_tenant, without_tenant); set_current_tenant_through_filter (not has_global_records/through/polymorphic/require_tenant/subdomain/immutability)
     ("acts_as_votable", GemFate::Modeled), // ingest/acts_as_votable: ActsAsVotable::Vote on `votes`; acts_as_votable/acts_as_voter macros -> votes_for/votes + vote_by/liked_by/unvote_by/update_cached_votes (not vote_up_for/get_voted/association extensions)
     // Not Modeled: the catalog types Addressable::URI, but no tree has a body for it, so it runs as the gem itself.

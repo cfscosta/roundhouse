@@ -204,13 +204,106 @@ fn destructure_target(
 fn reject_reordered_rewrite(mw: &ruby_prism::MultiWriteNode<'_>, file: &str) -> IngestResult<()> {
     let lefts: Vec<Node<'_>> = mw.lefts().iter().collect();
     let rights: Vec<Node<'_>> = mw.rights().iter().collect();
-    reject_reordered_slots(&lefts, mw.rest(), &rights, file)
+    reject_reordered_slots(&lefts, mw.rest(), &rights, file, false)
 }
 
-fn reject_reordered_multi_target(mt: &ruby_prism::MultiTargetNode<'_>, file: &str) -> IngestResult<()> {
+fn reject_reordered_multi_target(
+    mt: &ruby_prism::MultiTargetNode<'_>,
+    file: &str,
+    ignore_underscore: bool,
+) -> IngestResult<()> {
     let lefts: Vec<Node<'_>> = mt.lefts().iter().collect();
     let rights: Vec<Node<'_>> = mt.rights().iter().collect();
-    reject_reordered_slots(&lefts, mt.rest(), &rights, file)
+    reject_reordered_slots(&lefts, mt.rest(), &rights, file, ignore_underscore)
+}
+
+fn expr_reads_var(expr: &Expr, target: &str) -> bool {
+    let mut found = false;
+    fn walk(e: &Expr, target: &str, found: &mut bool) {
+        if *found {
+            return;
+        }
+        match &*e.node {
+            ExprNode::Var { name, .. } if name.as_str() == target => {
+                *found = true;
+                return;
+            }
+            ExprNode::OpAssign { target: crate::expr::LValue::Var { name, .. }, .. }
+                if name.as_str() == target =>
+            {
+                *found = true;
+                return;
+            }
+            ExprNode::Defined { operand } => {
+                walk(operand, target, found);
+                return;
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, target, found));
+    }
+    walk(expr, target, &mut found);
+    found
+}
+
+fn params_defaults_read_var(pn: &ruby_prism::ParametersNode<'_>, target: &str) -> bool {
+    struct Reader<'a> {
+        target: &'a str,
+        found: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Reader<'_> {
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            if constant_id_str(&node.name()) == self.target {
+                self.found = true;
+            }
+        }
+        fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
+            if constant_id_str(&node.name()) == self.target {
+                self.found = true;
+            }
+            ruby_prism::visit_local_variable_operator_write_node(self, node);
+        }
+        fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            if constant_id_str(&node.name()) == self.target {
+                self.found = true;
+            }
+            ruby_prism::visit_local_variable_or_write_node(self, node);
+        }
+        fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            if constant_id_str(&node.name()) == self.target {
+                self.found = true;
+            }
+            ruby_prism::visit_local_variable_and_write_node(self, node);
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if node.receiver().is_none()
+                && node.arguments().is_none()
+                && node.block().is_none()
+                && constant_id_str(&node.name()) == self.target
+            {
+                self.found = true;
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    let mut reader = Reader { target, found: false };
+    for opt in pn.optionals().iter() {
+        if let Some(opt) = opt.as_optional_parameter_node() {
+            ruby_prism::Visit::visit(&mut reader, &opt.value());
+            if reader.found {
+                return true;
+            }
+        }
+    }
+    for kw in pn.keywords().iter() {
+        if let Some(kw) = kw.as_optional_keyword_parameter_node() {
+            ruby_prism::Visit::visit(&mut reader, &kw.value());
+            if reader.found {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn reject_reordered_slots<'pr>(
@@ -218,6 +311,7 @@ fn reject_reordered_slots<'pr>(
     rest: Option<Node<'pr>>,
     rights: &[Node<'pr>],
     file: &str,
+    ignore_underscore: bool,
 ) -> IngestResult<()> {
     fn name_of(node: &Node<'_>) -> Option<String> {
         if let Some(t) = node.as_local_variable_target_node() {
@@ -327,7 +421,10 @@ fn reject_reordered_slots<'pr>(
     let last = |writes: &[(String, usize)], name: &str| {
         writes.iter().rev().find(|(n, _)| n == name).map(|(_, at)| *at)
     };
-    if ruby.iter().any(|(name, _)| last(&ruby, name) != last(&ours, name)) {
+    if ruby
+        .iter()
+        .any(|(name, _)| !(ignore_underscore && name == "_") && last(&ruby, name) != last(&ours, name))
+    {
         return Err(IngestError::Unsupported {
             file: file.into(),
             message: "nested multi-write that writes one variable twice out of source order is not modeled".into(),
@@ -4025,9 +4122,12 @@ fn ingest_call_block(
                 {
                     if let Some(blk) = call.block() {
                         if let Some(b) = blk.as_block_node() {
-                            let mut lambda = ingest_block_node_as_lambda(&b, file, true)?;
-                            if constant_id_str(&call.name()) == "lambda" {
+                            let is_lambda = constant_id_str(&call.name()) == "lambda";
+                            let mut lambda = ingest_block_node_as_lambda(&b, file, true, false)?;
+                            if is_lambda {
                                 lambda.set_hint(Some(crate::expr::IrHint::StrictLambdaBlock));
+                            } else {
+                                mark_block_that_takes_a_row_apart(&mut lambda, enclosing_method, &b);
                             }
                             return Ok(Some(lambda));
                         }
@@ -4043,7 +4143,7 @@ fn ingest_call_block(
                 refuse_block_capture(lam.parameters(), file)?;
                 let extra_params = block_extra_params(lam.parameters(), file)?;
                 let params = block_param_names(lam.parameters());
-                let mut rest_param = lambda_rest_param(lam.parameters());
+                let mut rest_param = block_rest_param(lam.parameters());
                 let body = unless_shadowed(lam.parameters(), || ingest_block_body(|| lam.parameters(), lam.body(), &mut rest_param, file))?;
                 let block_style = block_style_from_opening(lam.opening_loc().as_slice());
                 let mut lambda = Expr::new(
@@ -4104,7 +4204,27 @@ fn ingest_call_block(
         enclosing_method,
         "define_method" | "define_singleton_method" | "lambda" | "proc"
     );
-    Ok(Some(ingest_block_node_as_lambda(&b, file, keeps_block)?))
+    let keeps_anonymous_rest = enclosing_method == "lambda";
+    let mut block = ingest_block_node_as_lambda(&b, file, keeps_block, keeps_anonymous_rest)?;
+    mark_block_that_takes_a_row_apart(&mut block, enclosing_method, &b);
+    Ok(Some(block))
+}
+
+/// `rows.map { |id, *| … }` and `{ |id,| … }` bind the first of each row,
+/// `{ |id| … }` the row. The unnamed rest is not in the `Lambda`; beside a
+/// lone parameter it is what takes the row apart, so there a hint keeps it.
+/// Only for the methods that yield an element of a list: what another does
+/// with such a block may go by its arity.
+fn mark_block_that_takes_a_row_apart(block: &mut Expr, method: &str, source: &ruby_prism::BlockNode<'_>) {
+    let lone = matches!(&*block.node, ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, .. }
+        if params.len() == 1 && extra_params.is_empty());
+    let unnamed_rest = source
+        .parameters()
+        .and_then(|node| node.as_block_parameters_node()?.parameters())
+        .is_some_and(|pn| pn.rest().is_some() && pn.posts().iter().next().is_none() && pn.block().is_none());
+    if lone && unnamed_rest && crate::expr::ROW_YIELDING_METHODS.contains(&method) {
+        block.set_hint(Some(crate::expr::IrHint::TakesRowApart));
+    }
 }
 
 /// Ingest a literal block's params/body into a `Lambda` `Expr`. Shared
@@ -4112,14 +4232,23 @@ fn ingest_call_block(
 /// `&proc { ... }`/`&lambda { ... }` block-argument desugar, which
 /// hands this the same `BlockNode` shape one level deeper (inside the
 /// `proc`/`lambda` call's own block).
-fn ingest_block_node_as_lambda(b: &ruby_prism::BlockNode<'_>, file: &str, keeps_block: bool) -> IngestResult<Expr> {
+fn ingest_block_node_as_lambda(
+    b: &ruby_prism::BlockNode<'_>,
+    file: &str,
+    keeps_block: bool,
+    keeps_anonymous_rest: bool,
+) -> IngestResult<Expr> {
     let block_param = if keeps_block { named_block_param(b.parameters()) } else { None };
     if block_param.is_none() {
         refuse_block_capture(b.parameters(), file)?;
     }
     let extra_params = block_extra_params(b.parameters(), file)?;
     let params = block_param_names(b.parameters());
-    let mut rest_param = block_rest_param(b.parameters());
+    let mut rest_param = if keeps_anonymous_rest {
+        lambda_rest_param(b.parameters())
+    } else {
+        block_rest_param(b.parameters())
+    };
     let body = unless_shadowed(b.parameters(), || ingest_block_body(|| b.parameters(), b.body(), &mut rest_param, file))?;
     let block_style = block_style_from_opening(b.opening_loc().as_slice());
     Ok(Expr::new(
@@ -4578,6 +4707,7 @@ fn destructure_block_params(params_node: Option<Node<'_>>, body: Expr, file: &st
     else {
         return Ok(body);
     };
+    let ignore_underscore = !expr_reads_var(&body, "_") && !params_defaults_read_var(&pn, "_");
     let mut prelude: Vec<Expr> = Vec::new();
     for req in pn.requireds().iter() {
         let Some(mt) = req.as_multi_target_node() else { continue };
@@ -4589,7 +4719,7 @@ fn destructure_block_params(params_node: Option<Node<'_>>, body: Expr, file: &st
         };
         let tmp = nested_temp(&req, span);
         let read = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: tmp });
-        reject_reordered_multi_target(&mt, file)?;
+        reject_reordered_multi_target(&mt, file, ignore_underscore)?;
         prelude.extend(destructure_target(&mt, read, span, file)?);
     }
     if prelude.is_empty() {
@@ -4740,6 +4870,7 @@ pub(super) fn destructure_method_params(
     body: Expr,
     file: &str,
 ) -> IngestResult<Expr> {
+    let ignore_underscore = !expr_reads_var(&body, "_") && !params_defaults_read_var(&pn, "_");
     let mut prelude: Vec<Expr> = Vec::new();
     for req in pn.requireds().iter().chain(pn.posts().iter()) {
         let Some(mt) = req.as_multi_target_node() else { continue };
@@ -4751,7 +4882,7 @@ pub(super) fn destructure_method_params(
         };
         let tmp = nested_temp(&req, span);
         let read = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: tmp });
-        reject_reordered_multi_target(&mt, file)?;
+        reject_reordered_multi_target(&mt, file, ignore_underscore)?;
         prelude.extend(destructure_target(&mt, read, span, file)?);
     }
     if prelude.is_empty() {

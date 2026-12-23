@@ -65,6 +65,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
         include_statements: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
@@ -259,6 +260,7 @@ fn boot_configured(target: &str) -> bool {
         || normalized.starts_with("Rails.application.config.active_record.encryption[")
         || normalized == "ActiveSupport::Notifications.subscribe"
         || normalized == "ActiveSupport::Notifications.monotonic_subscribe"
+        || normalized == "GlobalID::Locator.use"
     {
         return true;
     }

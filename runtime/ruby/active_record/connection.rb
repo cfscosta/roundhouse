@@ -735,20 +735,27 @@ module ActiveRecord
       rel.lock_clause!(clause)
     end
 
-    def create_or_find_by(conditions)
+    def create_or_find_by(conditions, &block)
       created = build(conditions)
       begin
-        model.transaction(requires_new: true) { created.save }
+        model.transaction(requires_new: true) do
+          yield created if block_given?
+          # Not left to `save`'s own answer: a record that is not saved takes back what the block wrote.
+          raise ActiveRecord::Rollback unless created.save
+        end
       rescue ActiveRecord::RecordNotUnique
         return find_by!(conditions)
       end
       created
     end
 
-    def create_or_find_by!(conditions)
+    def create_or_find_by!(conditions, &block)
       created = build(conditions)
       begin
-        model.transaction(requires_new: true) { created.save! }
+        model.transaction(requires_new: true) do
+          yield created if block_given?
+          created.save!
+        end
       rescue ActiveRecord::RecordNotUnique
         return find_by!(conditions)
       end
@@ -900,6 +907,13 @@ module ActiveRecord
     # (Relation#integer_query_limit). Schema-generated models list theirs.
     def self.schema_integer_query_limits
       {}
+    end
+
+    # The model a condition under another name (`where(comments: { … })`)
+    # is on (Relation#column_predicate). Models with associations list
+    # theirs.
+    def self._condition_model(_name)
+      nil
     end
 
     # The PostgreSQL uuid columns whose query values cast as Rails' uuid
@@ -1498,6 +1512,7 @@ module ActiveRecord
     # after the lock is held, so it reads what the holder committed.
     # SQLite keeps base.rb's behaviour (`_lock_row` does nothing there).
     def lock!(lock = nil)
+      return self unless persisted?
       _lock_row(lock)
       reload
     end
@@ -1553,10 +1568,13 @@ module ActiveRecord
     def self.update_counters(id, counters)
       parts = []
       counters.each do |col, delta|
-        parts.push("#{col} = COALESCE(#{col}, 0) + #{delta.to_i}")
+        name = ActiveRecord.adapter.quote_column_name(col.to_s)
+        # Not `to_i` for every delta: a decimal column's 0.5 would add nothing.
+        amount = delta.is_a?(Integer) || delta.is_a?(String) ? delta.to_i : delta.to_f
+        parts.push("#{name} = COALESCE(#{name}, 0) + #{amount}")
       end
       key = ActiveRecord.adapter.quote_column_name(primary_key.to_s)
-      sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{key} = #{ActiveRecord.adapter.escape_value(id)}"
+      sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{key} = #{ActiveRecord.adapter.escape_value(_cast_primary_key(id))}"
       ActiveRecord.adapter.execute_ddl(sql)
       ActiveRecord.adapter.changes
     end
@@ -1864,6 +1882,44 @@ module ActiveRecord
       true
     end
 
+    # Rails' mark an autosaving association reads (`ingest::nested_attributes`): the owner's save destroys the record.
+    # Alone it changes nothing, as in Rails, and `reload` takes it off.
+    def mark_for_destruction
+      @__marked_for_destruction = true
+    end
+
+    def marked_for_destruction?
+      @__marked_for_destruction == true
+    end
+
+    # Rails' `increment` / `decrement`: the attribute alone, a nil one counted from 0.
+    def increment(attribute, by = 1)
+      name = self.class._resolve_attribute_alias(attribute.to_s).to_sym
+      self[name] = (self[name] || 0) + by
+      self
+    end
+
+    def decrement(attribute, by = 1)
+      increment(attribute, -by)
+    end
+
+    # Rails' `increment!`: the row's own value moves by the difference, so another writer's count is kept, with no
+    # validation, callback or timestamp. Not with `touch:` here, which writes timestamps as well.
+    def increment!(attribute, by = 1, touch: nil)
+      raise NotImplementedError, "increment!'s touch: is not supported here" if touch
+      raise ActiveRecordError, "cannot update a new record" if new_record?
+      _raise_readonly_record_error if readonly?
+      name = self.class._resolve_attribute_alias(attribute.to_s)
+      increment(name, by)
+      self.class.update_counters(_primary_key_value, { name.to_sym => self[name.to_sym] - (attribute_in_database(name) || 0) })
+      clear_attribute_change(name)
+      self
+    end
+
+    def decrement!(attribute, by = 1, touch: nil)
+      increment!(attribute, -by, touch: touch)
+    end
+
     # `record.update_columns(a: 1, b: 2)` — several attributes at once,
     # the same way: no validations, no callbacks, no timestamps unless
     # Rails 8's `touch:` option is passed (`touch: true`, `touch: :col`,
@@ -2032,11 +2088,11 @@ module ActiveRecord
     end
 
     def self.create_or_find_by(conditions)
-      ActiveRecord::Relation.new(self).create_or_find_by(conditions.to_h)
+      ActiveRecord::Relation.new(self).create_or_find_by(conditions.to_h) { |record| yield record if block_given? }
     end
 
     def self.create_or_find_by!(conditions)
-      ActiveRecord::Relation.new(self).create_or_find_by!(conditions.to_h)
+      ActiveRecord::Relation.new(self).create_or_find_by!(conditions.to_h) { |record| yield record if block_given? }
     end
 
     # `Model.find_sole_by(attrs)` — Rails' `where(attrs).sole`; see
@@ -2093,10 +2149,34 @@ module ActiveRecord
       ActiveRecord::Relation.new(self, false)
     end
 
+    NO_DEFAULT_SCOPE_WHERE = {}.freeze
+
     # The conditions of the model's `default_scope { where(…) }`, which
     # `Relation#initialize` adds; a scoped model's emit overrides this.
+    # One Hash for every model with none: each has_many read asks
+    # (`_read_through_relation?`), and so does `apply_default_scope!`.
     def self._default_scope_where
-      {}
+      NO_DEFAULT_SCOPE_WHERE
+    end
+
+    # Whether the model has default scopes that build on a relation
+    # (`default_scope { where("…") }`), and what they make of one, each run
+    # on what the one before it answered. A scoped model's emit overrides
+    # both.
+    def self._default_scoped?
+      false
+    end
+
+    def self._apply_default_scopes(relation)
+      relation
+    end
+
+    # The default scope as the end of a join's ON clause (`" AND …"`, or
+    # nothing), for a scope whose values are read as the query is built:
+    # Rails' association join narrows by it too, and not by a current scope
+    # (`Song.where(…).scoping { … }`).
+    def self._default_scope_join_sql
+      ActiveRecord::Relation.new(self).drop_inherited_scope!.join_scope_sql
     end
 
     # Whether a class-level read has to go through the Relation, the one
@@ -2104,7 +2184,7 @@ module ActiveRecord
     # and a current scope (`rel.scoping { … }` of this model), as every
     # Rails class-level query starts from `all`.
     def self._read_through_relation?
-      !_default_scope_where.empty? || !ActiveRecord::Relation.current_scope_for(self).nil?
+      _default_scoped? || !_default_scope_where.empty? || !ActiveRecord::Relation.current_scope_for(self).nil?
     end
 
     # A scoped model is read only through its Relation: these class
@@ -2426,10 +2506,37 @@ module ActiveRecord
     end
 
     # One value of a bulk write as SQL: an Array through `encode_written`
-    # first, every value through the adapter's quoting.
+    # first, a String through the column's type, every value through the
+    # adapter's quoting.
     def self._written_sql(column, value)
       value = encode_written(column, value) if value.is_a?(Array)
+      return _written_text_sql(column.to_sym, value) if value.is_a?(String)
       ActiveRecord.adapter.escape_value(value)
+    end
+
+    # What was sent (`update_all(article_id: params[:to])`) as Rails casts
+    # it for an enum, a boolean or an integer column: "2-a-slug" is 2, "a"
+    # is 0 and a blank nil. One the column can't hold is left for the
+    # database to refuse. A text for an enum that stores text is written as
+    # given: it may be the stored one already, which `lower::enum_symbols`
+    # writes for a literal label.
+    def self._written_text_sql(column, text)
+      adapter = ActiveRecord.adapter
+      if schema_enum_columns.include?(column)
+        # A mapping that stores text writes the text as given: a literal
+        # label is already its stored value here (`lower::enum_symbols`
+        # writes that for a raw write), and reading it as a label again
+        # casts it twice — to nil, so `NULL`, where the stored text is
+        # another label's name.
+        return adapter.escape_value(text) unless schema_column_types[column] == :integer
+        return adapter.escape_value(_enum_where_value(column.to_s, text))
+      end
+      return adapter.escape_value(ActiveSupport.cast_boolean(text)) if schema_boolean_columns.include?(column)
+      return adapter.escape_value(text) unless schema_integer_query_limits.key?(column)
+      cast = IntegerKeyCast.parse(text)
+      return adapter.escape_value(cast.value) if cast.valid
+      return adapter.escape_value(nil) if ActiveSupport.blank?(text)
+      text.to_i == 0 ? adapter.escape_value(0) : adapter.escape_value(text)
     end
 
     # Not in base.rb: a block here would put one on every strict target's runtime.
@@ -3143,6 +3250,7 @@ module ActiveRecord
     end
 
     def _note_reloaded
+      @__marked_for_destruction = false
       _note_hydrated
       @saved_changes = nil
       @id_previously_changed = false

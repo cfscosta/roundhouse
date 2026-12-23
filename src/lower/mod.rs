@@ -96,6 +96,7 @@ pub mod stub_const;
 pub mod webmock;
 pub mod global_id_locate;
 pub mod record_snapshot;
+pub mod activerecord_import;
 pub mod record_clone;
 pub mod array_ordinal;
 pub mod each_with_index;
@@ -114,6 +115,7 @@ pub mod errors_index;
 pub mod job_class_side;
 pub mod transaction_after_commit;
 pub mod module_mattr_storage;
+pub mod counter_cache_target;
 pub mod job_payload;
 mod recurring_tasks;
 pub mod sidekiq_native;
@@ -142,7 +144,9 @@ pub mod primary_key_send;
 pub(crate) mod active_record_instance_methods;
 pub(crate) mod active_support_instance_methods;
 pub mod route_param_recall;
+pub mod expect_a_value;
 pub mod expect_string_key;
+pub(crate) mod forgery_strategy;
 pub mod defined_ivar_memo;
 pub mod defined_const_fold;
 mod diverging_args;
@@ -926,7 +930,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("params_residue");
     params_permit::apply_params_permit_lowering(app);
     ran!("params_permit");
-    controller_to_library::params::lower_value_reads(app);
+    controller_to_library::params::lower_value_reads(
+        app,
+        matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
+    );
     ran!("params_value_reads");
     diags.extend(indifferent_access::apply_indifferent_access_lowering(app));
     ran!("indifferent_access");
@@ -972,7 +979,12 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("active_model_name");
     route_param_recall::apply_route_param_recall(app);
     ran!("route_param_recall");
-    expect_string_key::apply_expect_string_keys(app);
+    // The other runtimes have no `ParameterMissing` to answer with.
+    if matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel) {
+        expect_a_value::apply_expected_values(app);
+    } else {
+        expect_string_key::apply_expect_string_keys(app);
+    }
     ran!("expect_string_key");
     diags.extend(crate::timings::phase("post-analyze: blank", || {
         blank::apply_blank_lowering_for(app, target)
@@ -993,7 +1005,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     stub_const::apply_stub_const_lowering(app);
     ran!("stub_const");
     crate::timings::phase("post-analyze: fused context rewrites", || {
-        fused::apply_fused_context_rewrites(app, matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel));
+        fused::apply_fused_context_rewrites(
+            app,
+            matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel),
+            matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
+        );
     });
     ran!("time_current");
     ran!("webmock");
@@ -1002,6 +1018,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("try_guard");
     record_snapshot::apply_record_snapshot_lowering(app);
     record_clone::mark_cloned_models(app);
+    activerecord_import::mark_imported_models(app);
     ran!("record_snapshot");
     method_missing_calls::apply_method_missing_calls(app, registry, target);
     dynamic_try::apply_dynamic_try(app, registry, target);
@@ -1331,6 +1348,9 @@ pub(crate) fn for_each_test_body(
     for tm in &mut app.test_modules {
         if let Some(setup) = &mut tm.setup {
             f(setup);
+        }
+        for (_, value) in &mut tm.constants {
+            f(value);
         }
         for t in &mut tm.tests {
             f(&mut t.body);
@@ -2084,6 +2104,7 @@ pub fn module_funcs_to_library_class(
         include_statements: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
