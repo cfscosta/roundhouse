@@ -67,7 +67,8 @@ pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
 /// variants never emits this call.
 pub(crate) const VARIATION_MARKER: &str = "ActiveStorage::Variation.new(";
 
-/// The gems every ruby-family tree guarded-requires, written once.
+/// The gems a ruby-family tree guarded-requires, written once. All but
+/// the runtime's own two wait for the app to have them (`DEMAND_REQUIRES`).
 ///
 /// Under Rails, Bundler auto-requires these; the transpiled tree loads
 /// them so app classes that reach gem constants at LOAD time (lobsters'
@@ -118,15 +119,45 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "onelogin/ruby-saml",
 ];
 
-/// Requires in `GEM_REQUIRES` a tree loads only when `app/` names the
-/// constant: (require, constant). Loading rest-client pulls in
-/// http-cookie, whose circular require warns under `-w` in every app
-/// that has the gem installed, used or not.
-pub(crate) const DEMAND_REQUIRES: &[(&str, &str)] = &[
-    ("faye/websocket", "Faye"), ("eventmachine", "EventMachine"),
-    ("rest-client", "RestClient"), ("elastic_apm", "ElasticAPM"),
-    // Not every tree: the gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
-    ("sitemap_generator", "SitemapGenerator"),
+/// Requires in `GEM_REQUIRES` a tree loads only when the app has the gem,
+/// as Bundler does: (require, constant, gem). The app has it when its
+/// Gemfile declares it or its own code names the constant.
+///
+/// Not every one that is installed: with all of them on the machine, the
+/// blog spent more of its boot loading gems it has no use for than on
+/// everything else. `nokogiri` and `rails-html-sanitizer` are not here,
+/// since the runtime names them itself.
+pub(crate) const DEMAND_REQUIRES: &[(&str, &str, &str)] = &[
+    ("bcrypt", "BCrypt", "bcrypt"),
+    ("htmlentities", "HTMLEntities", "htmlentities"),
+    ("rotp", "ROTP", "rotp"),
+    ("markly", "Markly", "markly"),
+    ("commonmarker", "Commonmarker", "commonmarker"),
+    ("parslet", "Parslet", "parslet"),
+    ("typeid", "TypeID", "typeid"),
+    ("rqrcode", "RQRCode", "rqrcode"),
+    ("rqrcode_core", "RQRCodeCore", "rqrcode_core"),
+    ("SVG/Graph/TimeSeries", "SVG", "svg-graph"),
+    ("sentry-ruby", "Sentry", "sentry-ruby"),
+    ("net/http/persistent", "Net::HTTP::Persistent", "net-http-persistent"),
+    ("web-push", "WebPush", "web-push"),
+    ("zip", "Zip", "rubyzip"),
+    ("faraday", "Faraday", "faraday"),
+    // Not their own constants: `request :retry` names none.
+    ("faraday/multipart", "Faraday", "faraday-multipart"),
+    ("faraday/retry", "Faraday", "faraday-retry"),
+    ("retryable", "Retryable", "retryable"),
+    ("jwt", "JWT", "jwt"),
+    ("webauthn", "WebAuthn", "webauthn"),
+    ("mini_profiler", "Rack::MiniProfiler", "rack-mini-profiler"),
+    ("onelogin/ruby-saml", "OneLogin", "ruby-saml"),
+    ("faye/websocket", "Faye", "faye-websocket"),
+    ("eventmachine", "EventMachine", "eventmachine"),
+    // http-cookie, which it loads, has a circular require that warns under `-w`.
+    ("rest-client", "RestClient", "rest-client"),
+    ("elastic_apm", "ElasticAPM", "elastic-apm"),
+    // The gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
+    ("sitemap_generator", "SitemapGenerator", "sitemap_generator"),
 ];
 
 /// Whether the compiler's own tables have a Ruby-family tree declare or
@@ -868,8 +899,8 @@ const FATES: &[(&str, GemFate)] = &[
     ("multi_json", GemFate::Modeled), // ingest/multi_json + lower/oj: on the oj adapter, dump on ruby, jruby and spinel; load, other adapters and every other target refused
     ("nokogiri", GemFate::Modeled),    // catalog/gems: Nokogiri
     ("oj", GemFate::Modeled),          // ingest/oj + lower/oj: under Oj.mimic_JSON, load/generate on ruby, jruby and spinel; dump and every other target refused
-    ("kt-paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs) and config.paperclip_defaults; not assignment, processing, storage, validators or expiring S3 URLs, each reported
-    ("paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs) and config.paperclip_defaults; not assignment, processing, storage, validators or expiring S3 URLs, each reported
+    ("kt-paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine with ImageMagick styles; not S3 storage, processors or command options of the app's own, or expiring S3 URLs, each reported
+    ("paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine with ImageMagick styles; not S3 storage, processors or command options of the app's own, or expiring S3 URLs, each reported
     ("pagy", GemFate::Modeled),        // registry/controllers + analyze/body/pagy + runtime action_controller/pagy.rb: pagy(scope[, limit: n]) offset paginator, Pagy#series_nav/info_tag/readers (English); before 43, pagy9.rb: pagy/pagy_array(limit:, page:, items:), readers, series, vars[k], pagy_url_for, the overflow/array extras; other paginators/options/helpers refused
     ("paper_trail", GemFate::Modeled), // runtime/gems/paper_trail: pure-Ruby config/request/has_paper_trail/VersionConcern package on Ruby, JRuby and Spinel
     ("pdf-reader", GemFate::Modeled),  // catalog/gems: PDF::Reader

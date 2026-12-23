@@ -298,6 +298,10 @@ mod interpolated_constantize;
 mod built_predicate_send_app;
 #[path = "spinel_toolchain/built_predicate_send.rs"]
 mod built_predicate_send;
+#[path = "support/built_accessor_send_app.rs"]
+mod built_accessor_send_app;
+#[path = "spinel_toolchain/built_accessor_send.rs"]
+mod built_accessor_send;
 #[path = "spinel_toolchain/index_with.rs"]
 mod index_with;
 #[path = "support/redirect_back_host_app.rs"]
@@ -432,6 +436,10 @@ mod sqlite3_batch_transaction_contract;
 mod sqlite3_batch_transaction;
 #[path = "support/update_all_sql_literal.rs"]
 mod update_all_sql_literal_contract;
+#[path = "support/bulk_write_row_selection_app.rs"]
+mod bulk_write_row_selection_app;
+#[path = "spinel_toolchain/bulk_write_row_selection.rs"]
+mod bulk_write_row_selection;
 #[path = "spinel_toolchain/update_all_sql_literal.rs"]
 mod update_all_sql_literal;
 #[path = "support/campfire_caches.rs"]
@@ -1307,6 +1315,10 @@ mod errors_message;
 mod paperclip_app;
 #[path = "spinel_toolchain/paperclip.rs"]
 mod paperclip;
+#[path = "support/paperclip_store_app.rs"]
+mod paperclip_store_app;
+#[path = "spinel_toolchain/paperclip_store.rs"]
+mod paperclip_store;
 #[path = "spinel_toolchain/count_column.rs"]
 mod count_column;
 #[path = "support/optimistic_locking_app.rs"]
