@@ -446,6 +446,7 @@ module Db
 
   def self.transaction_open?
     conn = current_dbh
+    return false unless conn && !conn.closed?
     conn.transaction_active? && conn.instance_variable_get(:@rh_snapshot) != :open
   end
 
