@@ -137,9 +137,9 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shares_attributes_with_clones: bool,
     /// activerecord-import's `import` is called on this model (or on one of its STI relatives). Stamped by
-    /// `lower::bulk_import` after analysis; the Ruby-family model lowering reads it.
+    /// `lower::activerecord_import` after analysis; the Ruby-family model lowering reads it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub bulk_imported: bool,
+    pub imported_by_gem: bool,
     /// Rails runs this model's transaction callbacks in reverse declared order: the app's `config.load_defaults` is
     /// before 7.1, or it sets `active_record.run_after_transaction_callbacks_in_order_defined = false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

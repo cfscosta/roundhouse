@@ -1608,7 +1608,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
             out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what} is not modeled; the emitted app paginates without it")));
         }
     }
-    out.extend(crate::lower::bulk_import::refusals(app));
+    out.extend(crate::lower::activerecord_import::refusals(app));
     out.extend(app.gem_middleware_refusals.iter().cloned());
     out.extend(app.included_hoist_conflicts.iter().cloned());
     out.extend(app.superclass_refusals.iter().cloned());

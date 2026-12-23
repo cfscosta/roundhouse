@@ -1,4 +1,4 @@
-//! activerecord-import's `Model.import` / `import!` (`runtime/ruby/active_record/import.rb`).
+//! activerecord-import's `Model.import` / `import!` (`runtime/gems/activerecord_import/activerecord_import.rb`).
 //!
 //! The runtime needs three things only the lowering knows: how a save writes each column, which columns are generated,
 //! and which checks of `validate` query. This pass marks the models an app imports (their STI relatives too), so the
@@ -32,7 +32,7 @@ pub fn is_import(expr: &Expr) -> bool {
 
 /// Whether the app calls it at all: the runtime file rides the tree only then.
 pub fn called(app: &App) -> bool {
-    app.models.iter().any(|m| m.bulk_imported)
+    app.models.iter().any(|m| m.imported_by_gem)
 }
 
 pub fn mark_imported_models(app: &mut App) {
@@ -82,7 +82,7 @@ pub fn mark_imported_models(app: &mut App) {
         }
     }
     for m in &mut app.models {
-        m.bulk_imported = all || receivers.contains(&m.name);
+        m.imported_by_gem = all || receivers.contains(&m.name);
     }
 }
 

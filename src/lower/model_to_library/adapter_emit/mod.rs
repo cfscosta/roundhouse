@@ -50,7 +50,7 @@ use crate::ty::Ty;
 use super::{fn_sig, ty_of_column};
 
 mod exists;
-mod import;
+mod activerecord_import;
 use exists::{synth_adapter_any, synth_adapter_exists_by_id};
 pub(super) mod uniqueness;
 
@@ -81,8 +81,8 @@ pub(super) fn push_adapter_methods(
     }
     methods.push(synth_adapter_reload(model, table, param_binds));
     methods.push(synth_columns_sql(owner, table));
-    if model.bulk_imported && writes_supplied_keys {
-        import::push_import_methods(methods, model, table);
+    if model.imported_by_gem && writes_supplied_keys {
+        activerecord_import::push_import_methods(methods, model, table);
     }
     methods.push(synth_hydrate_all(owner));
 }

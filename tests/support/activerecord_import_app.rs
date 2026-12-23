@@ -1,4 +1,4 @@
-//! The app and scripts `emit_and_run::bulk_import` and its Spinel lane share. Every expected answer is
+//! The app and scripts `emit_and_run::activerecord_import` and its Spinel lane share. Every expected answer is
 //! activerecord-import 2.3.0's own, from the same questions put to it over Active Record 8.1 on SQLite.
 
 use super::emit_and_run;
@@ -37,6 +37,10 @@ pub(crate) fn app() -> emit_and_run::Overlay {
     t.string "name"
     t.string "state"
   end
+  create_table "fish", force: :cascade do |t|
+    t.string "name"
+    t.datetime "updated_at"
+  end
 end
 "#,
         )
@@ -44,7 +48,8 @@ end
         .write("app/models/pet.rb", "class Pet < ApplicationRecord\nend\n")
         .write("app/models/dog.rb", "class Dog < Pet\nend\n")
         .write("app/models/cat.rb", "class Cat < ApplicationRecord\n  default_scope { where(state: \"live\") }\nend\n")
-        .write("app/models/loader.rb", "class Loader\n  def self.pets\n    Dog.import([{ name: \"h\" }], { validate: false })\n    Dog.import([:name], [[\"r\"]])\n    Pet.import([Dog.new(name: \"q\")])\n    Pet.import([:name], [Dog.new(name: \"pl\")])\n    Cat.import([{ name: \"c\" }])\n    Cat.import([{ name: \"cs\", state: \"dead\" }])\n  end\nend\n")
+        .write("app/models/fish.rb", "class Fish < ApplicationRecord\n  default_scope { where(updated_at: nil) }\n  before_validation { self.name = \"v-#{name}\" }\n\n  def self.import(text)\n    \"own #{text}\"\n  end\nend\n")
+        .write("app/models/loader.rb", "class Loader\n  def self.no_such_column\n    Tag.import([:team_id, :zip], [[1, \"x\"]], validate: false)\n  rescue ActiveRecord::Import::MissingColumnError => e\n    e.message\n  end\n\n  def self.pets\n    Dog.import([{ name: \"h\" }], { validate: false })\n    Fish.bulk_import([:name], [[\"z\"]], validate: false)\n    Fish.unscoped.delete_all\n    Dog.import([:name], [[\"r\"]])\n    Pet.import([Dog.new(name: \"q\")])\n    Pet.import([:name], [Dog.new(name: \"pl\")])\n    Cat.import([{ name: \"c\" }])\n    Cat.import([{ name: \"cs\", state: \"dead\" }])\n  end\nend\n")
         .write(
             "app/models/tag.rb",
             r#"class Tag < ApplicationRecord
@@ -164,15 +169,13 @@ rescue ArgumentError => e
   e.message.lines.first.strip
 end
 check "keys differ", extra, "Hash key mismatch."
-column = begin
-  Tag.import([:team_id, :zip], [[1, "x"]], validate: false)
-  "nothing"
-rescue ActiveRecord::Import::MissingColumnError => e
-  e.message
-end
-check "no such column", column, "Missing column for value <zip> at index 1"
+check "no such column", Loader.no_such_column, "Missing column for value <zip> at index 1"
 
 Loader.pets
 check "a subclass's type", Pet.order(:id).map { |pet| [pet.name, pet[:type]] }, [["h", "Dog"], ["r", "Dog"], ["q", "Dog"], ["pl", nil]]
+Fish.bulk_import([:name], [["r"]])
+Fish.bulk_import([Fish.new(name: "m")])
+check "a row as given, a record as validated", Fish.unscoped.order(:id).map { |f| [f.name, f.updated_at.nil?] }, [["r", false], ["v-m", false]]
+check "the model's own import", Fish.import("t"), "own t"
 check "a default scope's columns", Cat.unscoped.order(:id).map { |cat| [cat.name, cat.state] }, [["c", "live"], ["cs", "dead"]]
 "##;

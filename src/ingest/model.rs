@@ -717,7 +717,7 @@ pub(super) fn ingest_model_with_enum_constants(
             shadows
         },
         shares_attributes_with_clones: false,
-        bulk_imported: false,
+        imported_by_gem: false,
         commit_callbacks_reversed: false,
         singleton_coders: Vec::new(),
         span: Span {

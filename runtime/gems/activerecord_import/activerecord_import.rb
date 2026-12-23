@@ -1,10 +1,13 @@
 # frozen_string_literal: true
-# activerecord-import 2.x's `Model.import` / `import!` (aliased `bulk_import` / `bulk_import!`): one INSERT for many
-# records, hashes or rows. Shipped only for an app that calls it with the gem locked (`project::apply_import_demand`).
+# The activerecord-import gem (2.x): `Model.import` / `import!`, which it also names `bulk_import` / `bulk_import!`, one
+# INSERT for many records, hashes or rows. Not Active Record's own bulk writes (`insert_all`, `upsert_all`), which are
+# in active_record/connection.rb and share nothing with it but the escapes. Shipped only for an app that locks the gem
+# and calls it (`project::apply_activerecord_import_demand`).
 #
 # No save, create or commit callback runs. Validation (on unless `validate: false`) runs the validation callbacks, skips
 # uniqueness, and reads a required `belongs_to` off its key alone. PostgreSQL answers the ids and marks each record
-# saved; SQLite does neither. Options beyond those named below are reported at compile time (`lower::bulk_import`).
+# saved; SQLite does neither. Options beyond those named below are reported at compile time
+# (`lower::activerecord_import`).
 module ActiveRecord
   module Import
     class MissingColumnError < StandardError
@@ -30,7 +33,7 @@ module ActiveRecord
   end
 
   class Base
-    def self.import(columns_or_rows, rows = nil, validate: true, validate_uniqueness: false, raise_error: false, all_or_none: false, timestamps: true, batch_size: nil, on_duplicate_key_update: nil, on_duplicate_key_ignore: nil, ignore: nil)
+    def self.bulk_import(columns_or_rows, rows = nil, validate: true, validate_uniqueness: false, raise_error: false, all_or_none: false, timestamps: true, batch_size: nil, on_duplicate_key_update: nil, on_duplicate_key_ignore: nil, ignore: nil)
       raise ArgumentError, "Invalid arguments!" unless columns_or_rows.is_a?(Array)
       given = rows.nil? ? columns_or_rows : rows
       return Import::Result.new([], 0, []) if given.empty?
@@ -60,15 +63,20 @@ module ActiveRecord
       failed = []
       written = []
       tuples = []
-      all_names = names + (_import_implied_columns + stamps).reject { |c| names.include?(c) }
+      all_names = names.dup
+      # Not for whole records, which name every column already.
+      implied = from_records && listed.nil? ? [] : _import_implied_columns
+      (implied + stamps).each { |c| all_names << c unless all_names.include?(c) }
       records.each do |record|
         record._load_import_keys if from_records && Db.adapter_name == "postgresql"
+        # Before the callbacks of the validation: the gem writes a row as given, and a record as they leave it.
+        tuple = from_records ? "" : _import_tuple(record, all_names, names, stamps, now)
         if validate && !record._valid_for_import?(validate_uniqueness)
           raise RecordInvalid, record if raise_error
           failed << record
         else
           written << record
-          tuples << _import_tuple(record, all_names, names, stamps, now)
+          tuples << (from_records ? _import_tuple(record, all_names, names, stamps, now) : tuple)
         end
       end
 
@@ -89,16 +97,17 @@ module ActiveRecord
     end
 
     # The gem forces both `validate` and `raise_error`, whatever was given.
-    def self.import!(columns_or_rows, rows = nil, validate: true, validate_uniqueness: false, raise_error: true, all_or_none: false, timestamps: true, batch_size: nil, on_duplicate_key_update: nil, on_duplicate_key_ignore: nil, ignore: nil)
-      import(columns_or_rows, rows, validate: true, validate_uniqueness: validate_uniqueness, raise_error: true, all_or_none: all_or_none, timestamps: timestamps, batch_size: batch_size, on_duplicate_key_update: on_duplicate_key_update, on_duplicate_key_ignore: on_duplicate_key_ignore, ignore: ignore)
-    end
-
-    def self.bulk_import(columns_or_rows, rows = nil, validate: true, validate_uniqueness: false, raise_error: false, all_or_none: false, timestamps: true, batch_size: nil, on_duplicate_key_update: nil, on_duplicate_key_ignore: nil, ignore: nil)
-      import(columns_or_rows, rows, validate: validate, validate_uniqueness: validate_uniqueness, raise_error: raise_error, all_or_none: all_or_none, timestamps: timestamps, batch_size: batch_size, on_duplicate_key_update: on_duplicate_key_update, on_duplicate_key_ignore: on_duplicate_key_ignore, ignore: ignore)
-    end
-
     def self.bulk_import!(columns_or_rows, rows = nil, validate: true, validate_uniqueness: false, raise_error: true, all_or_none: false, timestamps: true, batch_size: nil, on_duplicate_key_update: nil, on_duplicate_key_ignore: nil, ignore: nil)
-      import!(columns_or_rows, rows, validate_uniqueness: validate_uniqueness, all_or_none: all_or_none, timestamps: timestamps, batch_size: batch_size, on_duplicate_key_update: on_duplicate_key_update, on_duplicate_key_ignore: on_duplicate_key_ignore, ignore: ignore)
+      bulk_import(columns_or_rows, rows, validate: true, validate_uniqueness: validate_uniqueness, raise_error: true, all_or_none: all_or_none, timestamps: timestamps, batch_size: batch_size, on_duplicate_key_update: on_duplicate_key_update, on_duplicate_key_ignore: on_duplicate_key_ignore, ignore: ignore)
+    end
+
+    # Not the other way round: a model's own `import` is often written over `bulk_import`.
+    def self.import(columns_or_rows, rows = nil, validate: true, validate_uniqueness: false, raise_error: false, all_or_none: false, timestamps: true, batch_size: nil, on_duplicate_key_update: nil, on_duplicate_key_ignore: nil, ignore: nil)
+      bulk_import(columns_or_rows, rows, validate: validate, validate_uniqueness: validate_uniqueness, raise_error: raise_error, all_or_none: all_or_none, timestamps: timestamps, batch_size: batch_size, on_duplicate_key_update: on_duplicate_key_update, on_duplicate_key_ignore: on_duplicate_key_ignore, ignore: ignore)
+    end
+
+    def self.import!(columns_or_rows, rows = nil, validate: true, validate_uniqueness: false, raise_error: true, all_or_none: false, timestamps: true, batch_size: nil, on_duplicate_key_update: nil, on_duplicate_key_ignore: nil, ignore: nil)
+      bulk_import!(columns_or_rows, rows, validate: true, validate_uniqueness: validate_uniqueness, raise_error: true, all_or_none: all_or_none, timestamps: timestamps, batch_size: batch_size, on_duplicate_key_update: on_duplicate_key_update, on_duplicate_key_ignore: on_duplicate_key_ignore, ignore: ignore)
     end
 
     # The columns an INSERT may name: the table's, less the generated ones. The lowering overrides it.
@@ -272,8 +281,8 @@ module ActiveRecord
     end
 
     # What the generated `validate` asks before a uniqueness query and a required `belongs_to`'s.
-    def _bulk_importing?
-      @__bulk_importing ? true : false
+    def _import_validating?
+      @__import_validating ? true : false
     end
 
     def _import_skips_uniqueness?
@@ -286,11 +295,11 @@ module ActiveRecord
       @error_details = []
       return true if _halted_by_abort { before_validation }
       begin
-        @__bulk_importing = true
+        @__import_validating = true
         @__import_skips_uniqueness = !validate_uniqueness
         validate
       ensure
-        @__bulk_importing = false
+        @__import_validating = false
         @__import_skips_uniqueness = false
       end
       after_validation

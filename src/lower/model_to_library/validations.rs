@@ -37,7 +37,7 @@ pub(super) fn push_validate_method(
     // added beside `validate`, which calls them.
     let mut probes: Vec<MethodDef> = Vec::new();
     let mut uniqueness_cond_idx: usize = 0;
-    let imported = model.bulk_imported && runtime_relation == super::RuntimeRelation::Present;
+    let imported = model.imported_by_gem && runtime_relation == super::RuntimeRelation::Present;
     let store_attrs: crate::det::HashSet<Symbol> = crate::lower::typed_store::typed_store_decls(&model.body)
         .into_iter()
         .flat_map(|(_, attrs)| attrs.into_iter().map(|a| a.name))
@@ -138,7 +138,7 @@ pub(super) fn push_validate_method(
                         });
                         vec![match key.filter(|_| imported) {
                             Some(key) => while_importing(
-                                "_bulk_importing?",
+                                "_import_validating?",
                                 if_with_nil_else(unset_key(key, None), errors_push(key.as_str(), msgs.error(key.as_str(), "blank", &Default::default()))),
                                 check,
                             ),
@@ -330,7 +330,7 @@ pub(super) fn push_validate_method(
                         check = fail_when_marked(check, marked);
                     }
                     if let Some(by_key) = by_key {
-                        check = while_importing("_bulk_importing?", by_key, check);
+                        check = while_importing("_import_validating?", by_key, check);
                     }
                     check.inherit_span(span);
                     stmts.push(check);
@@ -1741,7 +1741,7 @@ fn rewrite_uniqueness_conditions(
     out
 }
 
-/// `check`, or `importing` while activerecord-import validates the record (`runtime/ruby/active_record/import.rb`): the
+/// `check`, or `importing` while activerecord-import validates the record (`runtime/gems/activerecord_import/activerecord_import.rb`): the
 /// gem swaps an association's presence for its key's, and drops uniqueness.
 fn while_importing(asks: &str, importing: Expr, check: Expr) -> Expr {
     let cond = crate::lower::typing::with_ty(self_call(Symbol::from(asks)), Ty::Bool);
