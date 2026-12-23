@@ -1808,7 +1808,7 @@ module ActiveSupport
   unless defined?(ActiveSupport::Digest)
     # Rails' `ActiveSupport::Digest` (activesupport/lib/active_support/digest.rb):
     # short 32-hex-char SHA-256 digest used for cache keys and view digests.
-    module Digest
+    class Digest
       class << self
         attr_writer :hash_digest_class
 
@@ -1824,6 +1824,11 @@ module ActiveSupport
           digest.hexdigest[0, 32]
         end
       end
+    end
+  end
+  unless ActiveSupport::Digest.respond_to?(:hexdigest_from_digest)
+    ActiveSupport::Digest.define_singleton_method(:hexdigest_from_digest) do |digest|
+      digest.hexdigest[0, 32]
     end
   end
 end
