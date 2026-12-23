@@ -60,6 +60,7 @@ pub use as_json_writer::WRITER_METHOD as JSON_WRITER_METHOD;
 mod as_json_value;
 pub mod active_model_model;
 pub mod encrypts;
+pub(crate) mod core_ext_calls;
 pub mod enumerable_ext;
 mod fused;
 pub mod time_calendar;
