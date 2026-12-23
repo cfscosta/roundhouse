@@ -3433,7 +3433,12 @@ module ActiveRecord
     end
 
     def group_count_of(column)
-      return group_count if column.is_a?(Symbol) && column.to_s == "all"
+      if column.is_a?(Symbol) && column.to_s == "all"
+        # Rails counts DISTINCT primary key for `distinct.count(:all)` even when
+        # `select(...)` is present (`SELECT COUNT(DISTINCT "t"."id")`).
+        return group_count_of(primary_key.to_sym) if @distinct
+        return group_count
+      end
       h = {}
       return h if @null
       ActiveRecord.adapter.select_rows(grouped_aggregate_sql("COUNT", column)).each do |row|

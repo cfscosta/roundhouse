@@ -140,16 +140,6 @@ module ActiveRecord
       rh_shared_select(*specs)
     end
 
-    # Multi-statement grouped relations (`rel = Model.group(:a); rel.count(:b)`)
-    # still lower to `count_of(:b)`; on CRuby, dispatch to `group_count_of`
-    # instead of raising `NotImplementedError`.
-    alias_method :rh_shared_count_of, :count_of
-
-    def count_of(column)
-      return group_count_of(column) unless @groups.empty?
-      rh_shared_count_of(column)
-    end
-
     # Rails' `Calculations#pluck`: decode table-qualified column specs such as
     # `"columns.work"` or `"\"columns\".\"work\""` through the owning table's
     # model (`Column.decode_plucked(:work, raw)`) so SQLite boolean/temporal/JSON

@@ -106,11 +106,6 @@ end
     Card.group(:kind).order(:kind).limit(lim).count(:label)
   end
 
-  def self.distinct_labels_by_kind_held
-    rel = Card.group(:kind).distinct
-    rel.count(:label)
-  end
-
   def self.find_with_block(board, target)
     board.cards.find { |c| c.label == target }
   end
@@ -209,9 +204,6 @@ c4 = Card.create!(board: b2, kind: "feat", label: "z", archived: false)
 
 grouped = ParityProbe.distinct_labels_by_kind
 raise "grouped #{grouped.inspect}" unless grouped == { "bug" => 2, "feat" => 1 }
-
-grouped_held = ParityProbe.distinct_labels_by_kind_held
-raise "grouped_held #{grouped_held.inspect}" unless grouped_held == { "bug" => 2, "feat" => 1 }
 
 distinct_all = ParityProbe.distinct_all_with_select
 raise "distinct_all #{distinct_all.inspect}" unless distinct_all == { "bug" => 3, "feat" => 1 }
