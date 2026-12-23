@@ -13655,6 +13655,12 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
             .find(|(p, _)| p == "runtime/active_record.rb")
             .ok_or("spinel tree has no runtime/active_record.rb to load a gem's runtime after")?;
         active_record.push_str(&format!("require_relative \"gems/{gem}/{gem}\"\n"));
+        if gem == "paperclip" && app.paperclip_stores {
+            active_record.push_str("require_relative \"gems/paperclip/storing\"\n");
+        }
+    }
+    if !app.paperclip_stores {
+        files.retain(|(p, _)| !p.starts_with("runtime/gems/paperclip/storing."));
     }
     Ok(())
 }

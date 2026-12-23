@@ -1,4 +1,8 @@
 # frozen_string_literal: true
+require "digest"
+require "fileutils"
+require "open3"
+require "stringio"
 # kt-paperclip's writing side for files kept on this machine: `record.photo = file` sets the columns and makes the
 # styles, the save writes them, and a file that was replaced, cleared or destroyed goes with the save or the commit.
 # The bytes are held, not temporary files; ImageMagick's `convert` and `identify` make the styles, as in the gem.
@@ -100,8 +104,14 @@ module Paperclip
       _write("updated_at", now)
       @dirty = true
       @spoofed = _spoofed?(source)
-      _make_styles if @options[:validate_media_type] == false || !@spoofed
       self
+    end
+
+    # Makes the styles, once the record's own checks of the file pass.
+    def process
+      return nil unless dirty? && _queued.key?("original")
+      _make_styles if @options[:validate_media_type] == false || !@spoofed
+      nil
     end
 
     def dirty?
@@ -110,7 +120,7 @@ module Paperclip
 
     # The files go with the next save, the columns now.
     def clear
-      _queue_deletes
+      queue_deletes
       @queued = {}
       @failures = []
       ["file_name", "content_type", "file_size", "fingerprint", "created_at", "updated_at"].each { |column| _write(column, nil) }
@@ -164,7 +174,7 @@ module Paperclip
       @deletes ||= []
     end
 
-    def _queue_deletes
+    def queue_deletes
       return nil if !file? || @options[:preserve_files]
       (["original"] + styles.keys.map { |style| style.to_s }).uniq.each do |style|
         file = path(style).to_s
