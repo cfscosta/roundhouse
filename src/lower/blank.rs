@@ -548,7 +548,7 @@ fn classify(ty: Option<&Ty>, defs: &AppDefinitions) -> Grounding {
             let last = raw.rsplit("::").next().unwrap_or(raw);
             let trimmed = raw.trim_start_matches("::");
             if defs.own_predicate.contains(last)
-                || matches!(trimmed, "ActionText::Content" | "ActionText::RichText" | "ActionText::EncryptedRichText")
+                || matches!(trimmed, "ActionText::Content" | "ActionText::RichText" | "ActionText::EncryptedRichText" | "Paperclip::Attachment")
             {
                 // `ActionText::Content#blank?` and `ActionText::RichText#blank?`
                 // are RUNTIME methods that track plain text / attachments, not
