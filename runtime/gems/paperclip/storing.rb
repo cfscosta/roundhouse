@@ -13,6 +13,9 @@ module Paperclip
   module Errors
     class NotIdentifiedByImageMagickError < Paperclip::Error
     end
+
+    class CommandNotFoundError < Paperclip::Error
+    end
   end
 
   class AdapterRegistry
@@ -86,6 +89,20 @@ module Paperclip
     status.success? ? out : ""
   rescue Errno::ENOENT
     ""
+  end
+
+  # ImageMagick 7 may come without the old names.
+  def self._magick(command, arguments, data)
+    begin
+      return Open3.capture3(*([command] + arguments), stdin_data: data, binmode: true)
+    rescue Errno::ENOENT
+      command = command == "convert" ? "magick" : "magick " + command
+    end
+    begin
+      Open3.capture3(*(command.split(" ") + arguments), stdin_data: data, binmode: true)
+    rescue Errno::ENOENT
+      raise Errors::CommandNotFoundError, "Could not run the `#{command}` command. Please install ImageMagick."
+    end
   end
 
   class Attachment
@@ -200,31 +217,45 @@ module Paperclip
       named.split("/").first != source.content_type.split("/").first
     end
 
+    # `original`'s own style comes first, and the others are made from what it leaves.
     def _make_styles
-      made = {}
-      styles.each do |style, given|
+      names = styles.keys.map { |style| style.to_s }
+      (names.select { |name| name == "original" } + names.reject { |name| name == "original" }).each do |name|
         begin
-          made[style.to_s] = _thumbnail(_queued["original"], given.geometry.to_s, _extension(style.to_s))
+          _queued[name] = _thumbnail(_queued["original"], styles[name.to_sym].geometry.to_s, _extension(name))
         rescue Errors::NotIdentifiedByImageMagickError => e
           @failures << e.message
         end
       end
-      made.each { |style, data| _queued[style] = data }
       nil
     end
 
     def _thumbnail(data, geometry, format)
-      size = Paperclip._run(["identify", "-format", "%wx%h,%[exif:orientation]", "-[0]"], data)
-      raise Errors::NotIdentifiedByImageMagickError, "Could not identify image size" if size == ""
-      Paperclip._run(["convert", "-[0]", "-auto-orient"] + _transformation(size, geometry) + ["#{format}:-"], data)
+      said, _err, status = Paperclip._magick("identify", ["-format", "%wx%h,%[exif:orientation],%m", "-[0]"], data)
+      raise Errors::NotIdentifiedByImageMagickError, "Could not identify image size" if said == "" || !status.success?
+      size, orientation, kind = said.split(",")
+      # Every frame of a GIF that stays one, else the first alone.
+      moving = kind == "GIF" && ["gif", ""].include?(format.downcase)
+      arguments = moving ? ["-", "-coalesce", "-auto-orient"] : ["-[0]", "-auto-orient"]
+      arguments += _transformation(size.to_s, orientation.to_i, geometry)
+      arguments += ["-layers", "optimize"] if moving
+      made, trouble, done = Paperclip._magick("convert", arguments + ["#{format}:-"], data)
+      raise Paperclip::Error, "There was an error processing the thumbnail for #{_read("file_name")}:\n" + trouble unless done.success?
+      made
     end
 
-    # `64x64#` fills the box and cuts what is over; any other geometry is ImageMagick's own.
-    def _transformation(size, geometry)
-      return ["-resize", geometry] unless geometry.end_with?("#")
-      width, height = size.split(",").first.to_s.split("x").map { |side| side.to_f }
-      width, height = height, width if [5, 6, 7, 8].include?(size.split(",")[1].to_i)
-      wide, high = geometry.delete("#").split("x").map { |side| side.to_i }
+    # `64x64#` fills the box and cuts what is over; any other geometry is ImageMagick's own, and none keeps the size.
+    def _transformation(size, orientation, geometry)
+      asked = geometry.strip.match(/\b(\d*)x?(\d*)\b(?:,(\d?))?(@>|>@|[><#@%^!])?/i)
+      return [] if asked.nil?
+      wide = asked[1].to_i
+      high = asked[2].to_i
+      unless geometry.end_with?("#")
+        scale = (wide > 0 ? wide.to_s : "") + (high > 0 ? "x#{high}" : "") + asked[4].to_s
+        return scale == "" ? [] : ["-resize", scale]
+      end
+      width, height = size.split("x").map { |side| side.to_f }
+      width, height = height, width if [5, 6, 7, 8].include?(orientation)
       across = wide / width
       down = high / height
       if down <= across
