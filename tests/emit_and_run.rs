@@ -429,6 +429,10 @@ mod interpolated_constantize_app;
 mod built_predicate_send_app;
 #[path = "emit_and_run/built_predicate_send.rs"]
 mod built_predicate_send;
+#[path = "support/built_accessor_send_app.rs"]
+mod built_accessor_send_app;
+#[path = "emit_and_run/built_accessor_send.rs"]
+mod built_accessor_send;
 #[path = "emit_and_run/time_zone_default.rs"]
 mod time_zone_default;
 #[path = "emit_and_run/form_option_presence.rs"]
@@ -946,6 +950,10 @@ mod validates_symbol_or_conditions;
 mod private_helper_escape;
 #[path = "emit_and_run/data_block_constants.rs"]
 mod data_block_constants;
+#[path = "support/bulk_write_row_selection_app.rs"]
+mod bulk_write_row_selection_app;
+#[path = "emit_and_run/bulk_write_row_selection.rs"]
+mod bulk_write_row_selection;
 #[path = "emit_and_run/has_many_delete_all.rs"]
 mod has_many_delete_all;
 #[path = "emit_and_run/has_many_build_through_local.rs"]
@@ -17148,6 +17156,10 @@ mod pagy9;
 mod paperclip_app;
 #[path = "emit_and_run/paperclip.rs"]
 mod paperclip;
+#[path = "support/paperclip_store_app.rs"]
+mod paperclip_store_app;
+#[path = "emit_and_run/paperclip_store.rs"]
+mod paperclip_store;
 #[path = "support/preload_scope_order_app.rs"]
 mod preload_scope_order_app;
 #[path = "emit_and_run/preload_scope_order.rs"]
@@ -23202,6 +23214,10 @@ mod controller_append_callbacks;
 mod routing_method_boot_state;
 #[path = "emit_and_run/boot_base_mixins.rs"]
 mod boot_base_mixins;
+#[path = "support/core_ext_calls_app.rs"]
+mod core_ext_calls_app;
+#[path = "emit_and_run/core_ext_calls.rs"]
+mod core_ext_calls;
 #[path = "emit_and_run/array_grep_extract_options.rs"]
 mod array_grep_extract_options;
 #[path = "emit_and_run/load_time_string_definer.rs"]

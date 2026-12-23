@@ -614,15 +614,15 @@ fn includes_active_model(model: &Model, modules: &[&str]) -> bool {
 
 /// `include ActiveModel::Validations` or `include ActiveModel::Model`
 /// (which includes it) in the class body.
-fn includes_active_model_validations(model: &Model) -> bool {
-    includes_active_model(model, &["Validations", "Model"])
+pub(crate) fn includes_active_model_validations(model: &Model) -> bool {
+    includes_active_model(model, crate::dialect::ACTIVE_MODEL_VALIDATIONS)
 }
 
 /// `include ActiveModel::Model` in the class body. The narrower
 /// `ActiveModel::Validations` brings `valid?`/`errors` and no
 /// constructor, so the two are not interchangeable here.
 pub(super) fn includes_active_model_model(model: &Model) -> bool {
-    includes_active_model(model, &["Model"])
+    includes_active_model(model, crate::dialect::ACTIVE_MODEL_CONSTRUCTOR)
 }
 
 /// `before_validation :sanitize_fields` in the model body. Only the

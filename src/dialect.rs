@@ -18,6 +18,14 @@ use crate::ident::{ClassId, Symbol, TableRef};
 use crate::span::Span;
 use crate::ty::{FnTy, Row, Ty};
 
+/// The `ActiveModel` modules that bring `valid?`/`errors`: a class with no
+/// superclass that includes one is a tableless model. (`Model` is `API` and
+/// attribute readers by name, and `API` includes `Validations`.)
+pub(crate) const ACTIVE_MODEL_VALIDATIONS: &[&str] = &["Validations", "Model", "API"];
+
+/// Those that bring the attribute-hash constructor too.
+pub(crate) const ACTIVE_MODEL_CONSTRUCTOR: &[&str] = &["Model", "API"];
+
 /// A source comment preserved through the pipeline. We inline comments
 /// on the owning IR node (`leading_comments` / `trailing_comment` fields)
 /// rather than keep a side-table keyed by node identity the way ruby2js
@@ -2064,10 +2072,10 @@ pub struct Filter {
     /// Lambda/proc-form `unless:` guard body, negated at the call site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unless_cond_expr: Option<Expr>,
-    /// An `if:`/`unless:` whose value ingest could not read (an Array, a
-    /// callable object): the filter may not run, but no predicate is
-    /// carried, so the dispatch chain still calls it unguarded. Analysis
-    /// that relies on a filter running treats it as guarded.
+    /// An `if:`/`unless:` whose value ingest could not read (a constant, a
+    /// callable object): an ingest gap, and under survey the dispatch
+    /// chain still calls the filter unguarded. Analysis that relies on a
+    /// filter running treats it as guarded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread_guard: bool,
     /// An options container ingest could not decode completely. It may

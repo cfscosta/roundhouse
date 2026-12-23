@@ -2658,6 +2658,21 @@ fn emits_namespaced_controllers(target: BuildTarget) -> bool {
     matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel)
 }
 
+/// An attachment on a target whose tree has no such runtime. Not Roda, whose tree keeps the declaration to convert.
+fn report_paperclip(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Roda) {
+        return;
+    }
+    for span in crate::ingest::paperclip::attachments(app) {
+        emit::diagnostics::report_unsupported(
+            span,
+            target.as_str(),
+            "has_attached_file",
+            format!("kt-paperclip's attachments are the Ruby-family runtime's; the {} runtime ships none", target.as_str()),
+        );
+    }
+}
+
 /// A model with a `lock_version` on a target whose runtime does not compare it: its saves would overwrite each other.
 fn report_optimistic_locking(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
@@ -4530,6 +4545,7 @@ fn target_files_inner(
     report_controller_content_type_writers(app, target);
     report_optimistic_locking(app, target);
     report_activerecord_import(app, target);
+    report_paperclip(app, target);
     report_controller_layouts(app, target);
     // Snapshot the optional measurement override at the target boundary. The
     // lowerers receive a value; they never consult process-global environment.
@@ -11002,6 +11018,19 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "cast_string"),
     // `lower::enumerable_ext`'s `extract_options!`, beside it in `active_support_ext.rb`.
     ("ActiveSupport", "extract_options!"),
+    // `lower::core_ext_calls`' helpers, in the same file.
+    ("ActiveSupport", "array_from"),
+    ("ActiveSupport", "array_to"),
+    ("ActiveSupport", "in_groups"),
+    ("ActiveSupport", "in_groups_of"),
+    ("ActiveSupport", "array_split"),
+    ("ActiveSupport", "array_split_by"),
+    ("ActiveSupport", "array_extract!"),
+    ("ActiveSupport", "string_from"),
+    ("ActiveSupport", "string_to"),
+    ("ActiveSupport", "multiple_of?"),
+    ("ActiveSupport", "hash_slice!"),
+    ("ActiveSupport", "in_order_of"),
     // The deprecator's stderr line, beside it in `active_support_ext.rb`.
     ("ActiveSupport", "deprecation_line"),
     ("ActiveSupport", "cast_integer"),
@@ -13742,6 +13771,19 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
             .find(|(p, _)| p == "runtime/active_record.rb")
             .ok_or("spinel tree has no runtime/active_record.rb to load a gem's runtime after")?;
         active_record.push_str(&format!("require_relative \"gems/{gem}/{gem}\"\n"));
+        if gem == "paperclip" && app.paperclip_stores {
+            active_record.push_str("require_relative \"gems/paperclip/storing\"\n");
+        }
+    }
+    if app.paperclip_stores {
+        let (_, public) = files
+            .iter_mut()
+            .find(|(p, _)| p == "runtime/public_files.rb")
+            .ok_or("spinel tree has no runtime/public_files.rb to serve a stored file from")?;
+        public.push_str("\nActionController::PublicFiles.watch!\n");
+    }
+    if !app.paperclip_stores {
+        files.retain(|(p, _)| !p.starts_with("runtime/gems/paperclip/storing."));
     }
     Ok(())
 }

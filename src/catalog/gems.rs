@@ -330,6 +330,14 @@ pub const GEM_CATALOG: &[GemClass] = &[
         ],
         instance_methods: &[],
     },
+    // Nokogiri's HTML parser: `Nokogiri::HTML.parse(html)` and
+    // `Nokogiri::HTML.fragment(html)`, the module's own methods (the same as
+    // `HTML5`'s below), the parsed tree unmodeled.
+    GemClass {
+        name: "Nokogiri::HTML",
+        class_methods: &[("parse", GemTy::Untyped), ("fragment", GemTy::Untyped)],
+        instance_methods: &[],
+    },
     // Nokogiri's HTML5 parser (gumbo, vendored by the gem and carried by
     // spinel-nokogiri): `Nokogiri::HTML5.fragment(html)` and the module's
     // Document/DocumentFragment classes. The parsed tree stays unmodeled,

@@ -4408,6 +4408,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // `MessageVerifier` the mint runs through.
     let _span = crate::timings::begin("scope lowering: preload");
     let attachable = crate::lower::attachable::attachable_models(app);
+    let by_content_type: crate::det::HashSet<ClassId> = crate::lower::attachable::attachable_partial_bindings(app)
+        .into_iter()
+        .filter(|binding| binding.content_type.is_some())
+        .map(|binding| binding.class)
+        .collect();
     // Per-class lookups by name, indexed once: a scan of `app.models`
     // (and, for the STI walk below, of `app.library_classes`) per class
     // made this pass quadratic in the class count. First entry wins, as
@@ -4421,6 +4426,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         library_parent.entry(&other.name).or_insert(other.parent.as_ref());
     }
     for lc in lcs.iter_mut() {
+        // A model that binds a content type, with a superclass or without one: a tableless form object
+        // (campfire's `OpengraphEmbed`) has none, and the partial still reads the Attachment's `caption` off it.
+        if by_content_type.contains(&lc.name) && model_named.contains_key(&lc.name) {
+            crate::lower::attachable::push_attachment_delegation(&mut lc.methods, &lc.name.clone());
+        }
         if lc.parent.is_some()
             && let Some(model) = model_named.get(&lc.name).copied()
         {

@@ -527,6 +527,7 @@ module RoundhouseAfterTeardown
   def teardown
     super
   ensure
+    ActiveJob::PERFORMED_CRUBY.clear if defined?(ActiveJob::PERFORMED_CRUBY)
     @html_document = nil
     @__select_root = nil
     ActiveJob::PERFORMED_CRUBY.clear if defined?(ActiveJob::PERFORMED_CRUBY)
@@ -553,6 +554,120 @@ module RoundhouseAfterTeardown
     raise Minitest::Assertion, (msg || "expected #{expected.join(', ')} to be raised, but nothing was raised")
   end
   alias assert_raise assert_raises
+end
+
+# CRuby `ActiveJob::TestHelper#enqueued_jobs` / `#performed_jobs` /
+# `#clear_performed_jobs`: exposes each held job with both symbol keys
+# (`:job`, `:args`, `:at` — Rails' TestAdapter) and string keys
+# (`"job_class"`, `"arguments"`, `"at"` — serialized job hash shape),
+# extracting the arguments captured in the held lambda's binding.
+module ActiveJob
+  PERFORMED_CRUBY = []
+
+  class << self
+    def __rh_cruby_job_entry(name, at, work)
+      klass = begin
+        Object.const_get(name)
+      rescue NameError
+        name
+      end
+      args = __rh_extract_held_args(klass, work)
+      scheduled = at && at > 0.0 ? at : nil
+      {
+        job: klass,
+        "job_class" => name,
+        args: args,
+        "arguments" => args,
+        at: scheduled,
+        "at" => scheduled
+      }
+    end
+
+    def __rh_extract_held_args(klass, work)
+      return [] unless work.respond_to?(:binding)
+      b = work.binding
+      if klass.is_a?(Class) && klass.respond_to?(:perform_later)
+        pos = []
+        kwargs = {}
+        klass.method(:perform_later).parameters.each do |kind, pname|
+          next unless pname && b.local_variable_defined?(pname)
+          case kind
+          when :req, :opt
+            pos << b.local_variable_get(pname)
+          when :rest
+            pos.concat(Array(b.local_variable_get(pname)))
+          when :keyreq, :key
+            kwargs[pname] = b.local_variable_get(pname)
+          when :keyrest
+            extra = b.local_variable_get(pname)
+            kwargs.merge!(extra) if extra.is_a?(Hash)
+          end
+        end
+        pos << kwargs unless kwargs.empty?
+        pos
+      else
+        b.local_variables.map { |pname| b.local_variable_get(pname) }
+      end
+    rescue StandardError
+      []
+    end
+
+    alias_method :__rh_shared_perform_held, :perform_held
+
+    def perform_held(only)
+      ran = 0
+      i = 0
+      limit = HELD.length
+      @__rh_in_perform_held = true
+      begin
+        while i < limit && i < HELD.length
+          if only.empty? || only.include?(HELD_NAMES[i])
+            name = HELD_NAMES[i]
+            at = HELD_AT[i]
+            work = HELD[i]
+            entry = __rh_cruby_job_entry(name, at, work)
+            HELD.delete_at(i)
+            HELD_NAMES.delete_at(i)
+            HELD_AT.delete_at(i)
+            limit -= 1
+            work.call
+            PERFORMED_CRUBY << entry
+            ran += 1
+          else
+            i += 1
+          end
+        end
+      ensure
+        @__rh_in_perform_held = false
+      end
+      ran
+    end
+  end
+
+  module TestHelper
+    def enqueued_jobs
+      entries = []
+      i = 0
+      while i < ActiveJob::HELD_NAMES.length
+        entries << ActiveJob.__rh_cruby_job_entry(
+          ActiveJob::HELD_NAMES[i],
+          ActiveJob::HELD_AT[i],
+          ActiveJob::HELD[i]
+        )
+        i += 1
+      end
+      entries
+    end
+
+    def performed_jobs
+      ActiveJob::PERFORMED_CRUBY.dup
+    end
+
+    def clear_performed_jobs
+      ActiveJob::PERFORMED_CRUBY.clear
+      nil
+    end
+  end
 end
 
 class TestBase
@@ -826,7 +941,24 @@ if defined?(ActiveJob)
     TEST_PERFORMED = [] unless const_defined?(:TEST_PERFORMED, false)
 
     def self.record_performed(job_name)
-      TEST_PERFORMED_LOCK.synchronize { TEST_PERFORMED << job_name }
+      TEST_PERFORMED_LOCK.synchronize do
+        TEST_PERFORMED << job_name
+        unless @__rh_in_perform_held || enqueue_only
+          klass = begin
+            Object.const_get(job_name)
+          rescue NameError
+            job_name
+          end
+          PERFORMED_CRUBY << {
+            job: klass,
+            "job_class" => job_name,
+            args: [],
+            "arguments" => [],
+            at: nil,
+            "at" => nil
+          }
+        end
+      end
       nil
     end
 
