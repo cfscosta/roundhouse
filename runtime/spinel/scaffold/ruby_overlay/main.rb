@@ -538,6 +538,8 @@ module Main
   # response the middleware answers itself (rack-attack's 429) carries
   # X-Request-Id and X-Runtime as in Rails.
   def self.run_rack(env)
+    prev_executor_depth = Thread.current[:__rh_executor_depth] || 0
+    Thread.current[:__rh_executor_depth] = prev_executor_depth + 1
     started = ActionDispatch::Runtime.clock_time
     env["action_dispatch.request_id"] = ActionDispatch::RequestId.make(env["HTTP_X_REQUEST_ID"].to_s)
     # Not restored in dispatch_core alone: Rails' session middleware sits above Warden's, which reads `rack.session`.
@@ -551,7 +553,8 @@ module Main
     headers["x-runtime"] = ActionDispatch::Runtime.header_value(started) unless headers.key?("x-runtime")
     [status, headers, body]
   ensure
-    ActiveSupport.reset_current_attributes!
+    Thread.current[:__rh_executor_depth] = prev_executor_depth
+    ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
   end
 
   # SIGNED — see the spinel main.rb twin: `roundhouse.session.in` is the
