@@ -16278,28 +16278,20 @@ fn bundled_libraries() -> impl Iterator<Item = (&'static str, &'static str)> {
     BUNDLED.into_iter().chain(crate::gems::PRELOADED.iter().map(|(feature, namespace, _)| (*namespace, *feature)))
 }
 
-/// Those of `names` whose first word (`Gem` of `Gem::Package`) `src` holds, in a comment or a string too.
-fn words_among<'n>(src: &str, names: &[&'n str]) -> Vec<&'n str> {
-    let ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
-    let bytes = src.as_bytes();
-    let mut found: Vec<&'n str> = Vec::new();
-    let mut at = 0;
-    while at < bytes.len() {
-        if !ident(&bytes[at]) {
-            at += 1;
-            continue;
+/// The [`bundled_libraries`] constants that `src` holds, in a comment or a string too.
+fn bundled_constants_in(src: &str) -> Vec<&'static str> {
+    static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let mut names: Vec<&str> = bundled_libraries().map(|(konst, _)| konst).collect();
+        // Not in the table's order: `Monitor` before `MonitorMixin` would answer for both.
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        let names: Vec<String> = names.into_iter().map(regex::escape).collect();
+        regex::Regex::new(&names.join("|")).expect("literal names")
+    });
+    let mut found: Vec<&'static str> = Vec::new();
+    for held in NAMES.find_iter(src) {
+        if !found.contains(&held.as_str()) {
+            found.extend(bundled_libraries().map(|(konst, _)| konst).find(|konst| *konst == held.as_str()));
         }
-        let end = bytes[at..].iter().position(|b| !ident(b)).map_or(bytes.len(), |n| at + n);
-        if bytes[at].is_ascii_uppercase() {
-            let word = &src[at..end];
-            let named = |name: &str| name.strip_prefix(word).is_some_and(|rest| !rest.as_bytes().first().is_some_and(ident));
-            for name in names {
-                if named(name) && !found.contains(name) {
-                    found.push(name);
-                }
-            }
-        }
-        at = end;
     }
     found
 }
@@ -16318,13 +16310,12 @@ fn words_among<'n>(src: &str, names: &[&'n str]) -> Vec<&'n str> {
 /// `require "stringio"` mask a missing one in `app/models/story.rb`.)
 fn bundled_require_gaps(files: &[(String, String)]) -> Vec<(usize, String)> {
     let mut gaps = Vec::new();
-    let libraries: Vec<&str> = bundled_libraries().map(|(konst, _)| konst).collect();
     // Not a search of the tree per library: the runtime is megabytes, and few files name any of them.
     let named: Vec<(usize, Vec<&str>)> = files
         .iter()
         .enumerate()
         .filter(|(_, (path, _))| path.ends_with(".rb"))
-        .map(|(i, (_, content))| (i, words_among(content, &libraries)))
+        .map(|(i, (_, content))| (i, bundled_constants_in(content)))
         .filter(|(_, words)| !words.is_empty())
         .collect();
     for (konst, feature) in bundled_libraries() {
@@ -19533,14 +19524,14 @@ mod tests {
     }
 
     #[test]
-    fn words_among_finds_whole_words_wherever_they_stand() {
-        let names = ["Set", "JSON", "CSV"];
-        assert_eq!(words_among("x = Set.new # JSON\nSettings CSVFile MyCSV a_CSV\n", &names), ["Set", "JSON"]);
-        assert_eq!(words_among("::CSV", &names), ["CSV"]);
-        assert_eq!(words_among("Dir.mktmpdir", &["Dir.mktmpdir", "Directory"]), ["Dir.mktmpdir"]);
-        for (konst, _) in bundled_libraries() {
-            assert_eq!(words_among(&format!("  x = {konst}\n"), &[konst]), [konst]);
+    fn bundled_constants_in_finds_each_name_beside_the_others() {
+        let names: Vec<&str> = bundled_libraries().map(|(konst, _)| konst).collect();
+        for konst in &names {
+            assert_eq!(bundled_constants_in(&format!("  x = {konst}\n")), [*konst]);
         }
+        let all = bundled_constants_in(&names.join(" "));
+        assert!(names.iter().all(|konst| all.contains(konst)), "{all:?}");
+        assert!(bundled_constants_in("class Article; end\n").is_empty());
     }
 
     #[test]
