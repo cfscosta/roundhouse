@@ -24,6 +24,7 @@ module ActiveRecord
     def self._import_columns: () -> Array[String]
     def self._import_implied_columns: () -> Array[String]
     def self._import_scope_columns: () -> Array[String]
+    def self._import_scope_values: () -> Array[untyped]
     def self._import_uuid_key?: () -> bool
     def self._check_import_columns: (Array[String] names) -> void
     def self._check_import_row: (untyped row, Array[String] names, bool extra_keys) -> void
@@ -34,6 +35,7 @@ module ActiveRecord
     def self._import_row_values: (untyped row, Array[String] keys, Array[String] names, Array[String] stamps, String now) -> Array[String]
     def self._import_filled_sql: (String column, String sql, Array[String] stamps, String now) -> String
     def self._import_given_sql: (String column, untyped value) -> String
+    def self._import_class_sql: (String column) -> String
     def self._import_implied_sql: (Array[String] implied, Array[String] stamps, String now) -> String
     def self._import_key_sql: () -> String
     def self._import_stamp_sql: (String column, String now) -> String

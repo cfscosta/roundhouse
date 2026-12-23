@@ -122,11 +122,16 @@ module ActiveRecord
 
     # Columns a write fills though nobody named them: an STI subclass's `type` and what the `default_scope` sets.
     def self._import_implied_columns
-      _import_scope_columns + (_sti_type_names.empty? ? [] : ["type"])
+      scoped = _import_scope_columns
+      _sti_type_names.empty? || scoped.include?("type") ? scoped : scoped + ["type"]
     end
 
     # The columns the model's `default_scope` gives a value. The lowering overrides it.
     def self._import_scope_columns
+      []
+    end
+
+    def self._import_scope_values
       []
     end
 
@@ -200,15 +205,25 @@ module ActiveRecord
     def self._import_given_sql(column, value)
       return "NULL" if value.nil?
       name = column.to_sym
+      # Not `_written_sql`, which takes a text enum's String for the stored value: here it may be the label.
+      return ActiveRecord.adapter.escape_value(_enum_where_value(column, value)) if schema_enum_columns.include?(name)
       type = schema_column_types[name]
       json = type == :json || type == :jsonb || schema_json_coder_columns.include?(name)
       return ActiveRecord.adapter.escape_value(JSON.generate(value)) if json
       _written_sql(name, value.is_a?(Symbol) ? value.to_s : value)
     end
 
+    # Not read off a new record, whose `after_initialize` would run with nothing assigned.
     def self._import_implied_sql(implied, stamps, now)
-      fresh = new
-      implied.map { |c| ",#{_import_filled_sql(c, fresh._import_value_sql(c), stamps, now)}" }.join
+      written = +""
+      implied.each { |c| written << "," << _import_filled_sql(c, _import_class_sql(c), stamps, now) }
+      written
+    end
+
+    def self._import_class_sql(column)
+      at = _import_scope_columns.index(column)
+      return _import_given_sql(column, _import_scope_values[at]) unless at.nil?
+      _import_given_sql("type", name.to_s)
     end
 
     # Not NULL on PostgreSQL, which takes it as the value; `DEFAULT` is the sequence's next.

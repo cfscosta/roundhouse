@@ -18,6 +18,10 @@ pub(super) fn push_import_methods(methods: &mut Vec<MethodDef>, model: &Model, t
     if let Some(pairs) = crate::lower::default_scope::static_default_scope(model) {
         let names = list(pairs.iter().map(|(c, _)| c).collect());
         methods.push(method(owner, "_import_scope_columns", MethodReceiver::Class, vec![], names, strings.clone()));
+        let any = Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) };
+        let values = pairs.into_iter().map(|(_, value)| Expr::new(Span::synthetic(), ExprNode::Lit { value })).collect();
+        let values = with_ty(Expr::new(Span::synthetic(), ExprNode::Array { elements: values, style: crate::expr::ArrayStyle::Brackets }), any.clone());
+        methods.push(method(owner, "_import_scope_values", MethodReceiver::Class, vec![], values, any));
     } else if crate::lower::default_scope::default_scope(model).is_some() {
         // Rows whose type the compile-time check (`lower::activerecord_import`) could not see: refused when they come.
         let message = format!("{}: importing rows of a model with a computed default_scope is not supported", owner.0.as_str());
