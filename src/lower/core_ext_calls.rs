@@ -88,14 +88,10 @@ fn ground_call(expr: &mut Expr) -> bool {
     }) else {
         return false;
     };
-    // Not any argument: a scope chain is typed as an Array of its model, and its `from(subquery)` is SQL.
-    let of_records = matches!(ty, Some(Ty::Array { elem }) if matches!(&**elem, Ty::Class { .. }));
-    let position = |arg: &Expr| match arg.ty.as_ref() {
-        Some(Ty::Int) => true,
-        Some(Ty::Untyped) => !of_records,
-        _ => false,
-    };
-    if !plain(args) || (matches!(call.name, "from" | "to") && !position(&args[0])) {
+    if !plain(args) {
+        return false;
+    }
+    if call.receiver == Receiver::Array && !recv.as_ref().is_some_and(|r| array_answer(r, method, args, block.is_some()).is_some()) {
         return false;
     }
     let receiver = recv.replace(support).expect("matched Some");
@@ -130,39 +126,100 @@ fn ground_hash_slice_bang(expr: &mut Expr) -> bool {
     true
 }
 
-/// `list.minimum(:price)` → `ActiveSupport.minimum(list, :price) { |e| e.price }`. The key goes twice: the block
-/// spares Spinel a call by name, and the runtime hands the name to a Relation, which answers in SQL.
+/// `list.minimum(:price)` → `list.map { |e| e.price }.min`, and `in_order_of` with the same block.
 fn ground_by_key(expr: &mut Expr) -> bool {
     let (span, support) = (expr.span, active_support(expr));
-    let ExprNode::Send { recv: recv @ Some(_), method, args, block, parenthesized } = &mut *expr.node else { return false };
-    if block.is_some() || !matches!(recv.as_ref().and_then(|r| r.ty.as_ref()), Some(Ty::Array { .. })) {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else { return false };
+    if array_answer(recv, method, args, false).is_none() {
         return false;
     }
     let key = match args.first().map(|k| &*k.node) {
         Some(ExprNode::Lit { value: Literal::Sym { value } }) => value.clone(),
         _ => return false,
     };
-    let filter = match (method.as_str(), args.len()) {
-        ("minimum" | "maximum", 1) => None,
-        ("in_order_of", 2) if plain(args) => Some(Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } })),
-        ("in_order_of", 3) => {
-            let Some(filter) = filter_option(&args[2]) else { return false };
-            args.pop();
-            Some(filter)
+    let element = Symbol::from("__core_ext_elem");
+    let read = Expr::new(span, ExprNode::Var { id: VarId(0), name: element.clone() });
+    let send = |recv: Expr, method: &str, args: Vec<Expr>, block: Option<Expr>| {
+        let parenthesized = !args.is_empty();
+        Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block, parenthesized })
+    };
+    let block = Expr::new(span, ExprNode::Lambda {
+        params: vec![element], rest_param: None, extra_params: Vec::new(), block_param: None, block_locals: Vec::new(),
+        body: send(read, key.as_str(), Vec::new(), None), block_style: Default::default(),
+    });
+    let mut grounded = match (method.as_str(), args.as_slice()) {
+        ("minimum" | "maximum", [_]) => {
+            let mut values = send(recv.clone(), "map", Vec::new(), Some(block));
+            values.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) });
+            send(values, if method.as_str() == "minimum" { "min" } else { "max" }, Vec::new(), None)
+        }
+        ("in_order_of", [_, series]) if plain(args) => {
+            let filter = Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } });
+            send(support, "in_order_of", vec![recv.clone(), series.clone(), filter], Some(block))
+        }
+        ("in_order_of", [_, series, options]) => {
+            let Some(filter) = filter_option(options) else { return false };
+            send(support, "in_order_of", vec![recv.clone(), series.clone(), filter], Some(block))
         }
         _ => return false,
     };
-    args.extend(filter);
-    let element = Symbol::from("__core_ext_elem");
-    let read = Expr::new(span, ExprNode::Var { id: VarId(0), name: element.clone() });
-    let body = Expr::new(span, ExprNode::Send { recv: Some(read), method: key, args: Vec::new(), block: None, parenthesized: false });
-    *block = Some(Expr::new(span, ExprNode::Lambda {
-        params: vec![element], rest_param: None, extra_params: Vec::new(), block_param: None, block_locals: Vec::new(), body, block_style: Default::default(),
-    }));
-    let receiver = recv.replace(support).expect("matched Some");
-    args.insert(0, receiver);
-    *parenthesized = true;
+    grounded.ty = expr.ty.clone();
+    *expr = grounded;
     true
+}
+
+/// The type of a call on an Array that this pass or `array_ordinal` rewrites, for the analyzer. Not typed by name in
+/// its Array table: a call left as written has no runtime, and a type there would take its error away.
+pub(crate) fn array_answer(recv: &Expr, method: &Symbol, args: &[Expr], has_block: bool) -> Option<Ty> {
+    if let Some(Ty::Tuple { elems }) = &recv.ty {
+        let back = match method.as_str() {
+            "second_to_last" => 2,
+            "third_to_last" => 3,
+            _ => return None,
+        };
+        return elems.len().checked_sub(back).filter(|_| args.is_empty() && !has_block).map(|index| elems[index].clone());
+    }
+    let Some(Ty::Array { elem }) = &recv.ty else { return None };
+    let same = || Ty::Array { elem: elem.clone() };
+    let by_symbol = || matches!(args.first().map(|k| &*k.node), Some(ExprNode::Lit { value: Literal::Sym { .. } }));
+    match (method.as_str(), args) {
+        // An Integer is no `from(subquery)`, so the scope chain it may be called on does not matter.
+        ("from" | "to", [position]) if !has_block && (matches!(position.ty, Some(Ty::Int)) || is_in_memory_array(recv)) => Some(same()),
+        _ if !is_in_memory_array(recv) => None,
+        ("extract!", []) if has_block => Some(same()),
+        ("minimum" | "maximum", [_]) if !has_block && by_symbol() => Some(Ty::Untyped),
+        ("in_order_of", [_, _]) if !has_block && by_symbol() && plain(args) => Some(same()),
+        ("in_order_of", [_, _, options]) if !has_block && by_symbol() && filter_option(options).is_some() => Some(same()),
+        ("second_to_last" | "third_to_last" | "forty_two", []) if !has_block => {
+            Some(Ty::Union { variants: vec![(**elem).clone(), Ty::Nil].into() })
+        }
+        _ => None,
+    }
+}
+
+/// An Array the program holds, not a query typed as one: a scope chain has the type `Array[Model]`, and rewriting
+/// its `minimum` would take the call from the SQL lowering. An Array of anything but records is never a query.
+fn is_in_memory_array(expr: &Expr) -> bool {
+    let Some(Ty::Array { elem }) = &expr.ty else { return false };
+    if !may_be_records(elem) {
+        return true;
+    }
+    match &*expr.node {
+        ExprNode::Array { .. } => true,
+        ExprNode::Send { method, block: Some(_), .. } => {
+            matches!(method.as_str(), "select" | "filter" | "find_all" | "reject" | "sort_by" | "map" | "flat_map" | "filter_map")
+        }
+        ExprNode::Send { method, block: None, .. } => matches!(method.as_str(), "to_a" | "to_ary" | "sort" | "compact" | "flatten"),
+        _ => false,
+    }
+}
+
+fn may_be_records(elem: &Ty) -> bool {
+    match elem {
+        Ty::Class { .. } | Ty::Untyped | Ty::Var { .. } => true,
+        Ty::Union { variants } => variants.iter().any(may_be_records),
+        _ => false,
+    }
 }
 
 /// The value of a lone `filter:` keyword.

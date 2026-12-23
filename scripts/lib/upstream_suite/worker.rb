@@ -60,8 +60,9 @@ end
 
 def upstream_suite_run(stage, file, replaced, result)
   path = File.join(stage, file)
-  suite_root = file[%r{\A(?:.*?/)??(?:test|spec)(?=/)}]
-  $LOAD_PATH.unshift(File.dirname(path), *(File.join(stage, suite_root) if suite_root))
+  folders = File.dirname(file).split("/")
+  roots = folders.each_index.select { |i| %w[test spec].include?(folders[i]) }.map { |i| File.join(stage, *folders[0..i]) }
+  $LOAD_PATH.unshift(File.dirname(path), *roots.reverse)
   load path
   results = upstream_suite_results
   # Not one spelling: Rails' gems drop the underscore of their require path, and view_component keeps it.

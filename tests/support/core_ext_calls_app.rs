@@ -46,6 +46,28 @@ const MODEL: &str = r##"
     ]
   end
 
+  def self.core_ext_edges
+    changed = [1, 2, 3]
+    split = changed.split { |n| changed.clear if n == 1; n == 2 }
+    partial = [1, 2, 3]
+    begin
+      partial.extract! { |n| raise ArgumentError, "stop" if n == 2; n == 1 }
+    rescue ArgumentError
+      partial << 9
+    end
+    options = Hash.new(7)
+    options[:a] = 1
+    options[:b] = 2
+    options.slice!(:b, :a)
+    flat = [1, 2, 3].in_groups_of(2) { |group| group }
+    [split, partial, options.keys, options[:missing], flat, { "a" => 1 }.map { |pair| pair.second_to_last }]
+  end
+
+  def self.core_ext_records
+    rows = order(:title)
+    [rows.to_a.minimum(:title), rows.to_a.in_order_of(:title, %w[c a]).map(&:title), rows.to_a.second_to_last.title]
+  end
+
   def self.core_ext_from(source)
     from(source).count
   end
@@ -71,6 +93,10 @@ raise "message" unless Article.core_ext_group_size_error == "Group size must be 
 raise Article.core_ext_scope_extremes.inspect unless Article.core_ext_scope_extremes == ["a", "b"]
 got = Article.core_ext_record_groups
 raise got.inspect unless got == [[["a", "b"], ["c"]], [["a"], ["b"]], [["a"], ["c"]]]
+got = Article.core_ext_edges
+raise got.inspect unless got == [[[1], [3]], [2, 3, 9], [:b, :a], 7, [1, 2, 3, nil], ["a"]]
+got = Article.core_ext_records
+raise got.inspect unless got == ["a", ["c", "a"], "b"]
 raise "from" unless Article.core_ext_from("articles") == 3
 puts "core ext calls passed"
 "##;

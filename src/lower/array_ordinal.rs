@@ -62,15 +62,28 @@ pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
     let Some((_, index)) = ORDINALS.iter().find(|(name, _)| *name == method.as_str()) else {
         return false;
     };
+    // Relation answers these itself, in the query's order, where it answers `second` as an index read of its rows.
+    if matches!(method.as_str(), "second_to_last" | "third_to_last" | "forty_two")
+        && matches!(&recv.ty, Some(Ty::Array { .. }))
+        && super::core_ext_calls::array_answer(recv, method, &[], false).is_none()
+    {
+        return false;
+    }
+    let mut index = *index;
+    if let Some(Ty::Tuple { elems }) = &recv.ty
+        && index < 0
+    {
+        index += elems.len() as i64;
+    }
     // A tuple's index past its end is nil in Ruby and doesn't exist on a
     // strict target, so only an index inside it is read.
     match &recv.ty {
         Some(Ty::Array { .. }) => {}
-        Some(Ty::Tuple { elems }) if usize::try_from(*index).is_ok_and(|i| i < elems.len()) => {}
+        Some(Ty::Tuple { elems }) if usize::try_from(index).is_ok_and(|i| i < elems.len()) => {}
         _ => return false,
     }
     let span = expr.span;
-    let mut idx = Expr::new(span, ExprNode::Lit { value: Literal::Int { value: *index } });
+    let mut idx = Expr::new(span, ExprNode::Lit { value: Literal::Int { value: index } });
     idx.ty = Some(Ty::Int);
     *method = Symbol::from("[]");
     let ExprNode::Send { args, .. } = &mut *expr.node else { return false };

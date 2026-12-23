@@ -4462,7 +4462,7 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         // neighbours in every way that matters here: an index read that
         // can miss. See `Array#third` in the CRuby overlay's
         // active_support_core_ext.rb.
-        "first" | "last" | "second" | "third" | "fourth" | "fifth" | "forty_two" | "second_to_last" | "third_to_last" => Ty::Union {
+        "first" | "last" | "second" | "third" | "fourth" | "fifth" => Ty::Union {
             variants: vec![elem.clone(), Ty::Nil].into(),
         },
         "[]" => Ty::Union {
@@ -4511,13 +4511,12 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         // ActiveSupport's `extract_options!` (`lower::enumerable_ext`): the trailing Hash it removes, or a new one.
         "extract_options!" => Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) },
         // ActiveSupport's groupings (`lower::core_ext_calls`). Not the element's own type: a short group is filled with nil or the argument.
+        // With a block it answers the padded list, not the groups.
+        "in_groups_of" if block_ret.is_some() => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
         "in_groups" | "in_groups_of" => {
             Ty::Array { elem: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }) }
         }
         "split" => Ty::Array { elem: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(elem.clone()) }) },
-        "minimum" | "maximum" => Ty::Untyped,
-        "from" | "to" | "in_order_of" => Ty::Array { elem: std::sync::Arc::new(elem.clone()) },
-        "extract!" if block_ret.is_some() => Ty::Array { elem: std::sync::Arc::new(elem.clone()) },
         "each" | "reverse_each" | "select" | "filter" | "find_all" | "reject" | "shuffle"
         | "sort" | "sort_by" | "reverse" | "compact" | "uniq"
         // `drop`/`take` (and their block forms) return a same-element

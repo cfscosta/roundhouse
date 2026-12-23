@@ -4083,6 +4083,12 @@ impl<'a> BodyTyper<'a> {
                     self.dispatch_on(recv_ty.as_ref(), method, block_ret.as_ref(), args, instance_receiver
                         || (receiver_is_instance && matches!(recv_ty.as_ref(), Some(Ty::Union { .. }))))
                 });
+                if matches!(dispatched, Ty::Var { .. })
+                    && let Some(r) = recv.as_ref()
+                    && let Some(answer) = crate::lower::core_ext_calls::array_answer(r, method, args, block.is_some())
+                {
+                    dispatched = answer;
+                }
                 if let Some(rel) = self.coerced_operator(recv_ty.as_ref(), method, args) {
                     dispatched = rel;
                 }

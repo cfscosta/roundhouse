@@ -10949,8 +10949,6 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "string_to"),
     ("ActiveSupport", "multiple_of?"),
     ("ActiveSupport", "hash_slice!"),
-    ("ActiveSupport", "minimum"),
-    ("ActiveSupport", "maximum"),
     ("ActiveSupport", "in_order_of"),
     // The deprecator's stderr line, beside it in `active_support_ext.rb`.
     ("ActiveSupport", "deprecation_line"),

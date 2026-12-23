@@ -814,7 +814,8 @@ module ActiveSupport
   def self.array_split_by(list)
     groups = []
     group = []
-    list.to_a.each do |element|
+    # Not the list itself: the block may change it, and Rails walks a copy.
+    list.to_a.dup.each do |element|
       if yield element
         groups << group
         group = []
@@ -827,29 +828,15 @@ module ActiveSupport
 
   def self.array_extract!(list)
     extracted = []
-    kept = []
-    list.each { |element| (yield(element) ? extracted : kept) << element }
-    list.replace(kept)
+    list.reject! do |element|
+      taken = yield element
+      extracted << element if taken
+      taken
+    end
     extracted
   end
 
-  # Not `map` for a Relation: its own `minimum` and `maximum` are SQL.
-  def self.minimum(list, key)
-    return list.minimum(key) if list.is_a?(ActiveRecord::Relation)
-
-    list.map { |element| yield element }.min
-  end
-
-  def self.maximum(list, key)
-    return list.maximum(key) if list.is_a?(ActiveRecord::Relation)
-
-    list.map { |element| yield element }.max
-  end
-
-  def self.in_order_of(list, key, series, filter)
-    # Not sorted here: Rails' is a WHERE and an ORDER BY, and answers a Relation. This runtime's Relation has none.
-    raise NotImplementedError, "in_order_of(#{key.inspect}) on a Relation is not implemented" if list.is_a?(ActiveRecord::Relation)
-
+  def self.in_order_of(list, series, filter)
     return list.sort_by { |element| series.index(yield(element)) || series.length } unless filter
 
     groups = list.group_by { |element| yield element }
@@ -869,7 +856,10 @@ module ActiveSupport
 
   def self.hash_slice!(hash, keys)
     omitted = hash.except(*keys)
-    omitted.each_key { |key| hash.delete(key) }
+    kept = hash.slice(*keys)
+    # Not `replace`: it takes the default of the Hash it is given.
+    hash.clear
+    kept.each { |key, value| hash[key] = value }
     omitted
   end
 
