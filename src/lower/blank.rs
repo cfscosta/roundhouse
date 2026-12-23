@@ -765,8 +765,11 @@ pub(crate) fn is_effect_free_reader(e: &Expr) -> bool {
         | ExprNode::Ivar { .. }
         | ExprNode::SelfRef
         | ExprNode::Const { .. } => true,
-        ExprNode::Send { recv, args, block: None, .. } if args.is_empty() => {
-            recv.as_ref().map_or(true, is_effect_free_reader)
+        // `reload` hits the database and mutates the receiver's attributes in
+        // place, so re-evaluating `record.reload` would discard writes or run
+        // extra queries (e.g. `record.reload.update!(a: 1, b: 2)`).
+        ExprNode::Send { recv, args, block: None, method, .. } if args.is_empty() => {
+            method.as_str() != "reload" && recv.as_ref().map_or(true, is_effect_free_reader)
         }
         // Indexed reads (`params[:preview]`, `cookies[COOKIE]`) are
         // reads all the same — pure receiver + pure index re-evaluate
@@ -1135,6 +1138,37 @@ fn try_rewrite(
             Pred::Presence => nullable(non_nil_ty(&r)),
         };
         *expr = runtime_predicate(span, r, pred, ret);
+        expr.leading_blank_line = leading_blank_line;
+        return true;
+    }
+    // A `.reload` call on an effect-free reader (`record.reload.present?`):
+    // `is_effect_free_reader` excludes `reload` so multi-occurrence rewrites
+    // never re-run it, but for a non-nil `NeverBlank` model predicate we can
+    // still evaluate `reload` exactly once and lower via `nil?` (`!r.nil?` /
+    // `r.nil?`) without dropping the reload or falling back to dynamic dispatch
+    // that strict targets cannot compile.
+    let is_reload_on_pure = {
+        let ExprNode::Send { recv: Some(r), .. } = &*expr.node else { unreachable!() };
+        matches!(
+            &*r.node,
+            ExprNode::Send { recv, method, args, block: None, .. }
+                if method.as_str() == "reload"
+                    && args.is_empty()
+                    && recv.as_ref().map_or(true, is_effect_free_reader)
+        )
+    };
+    if needs_pure
+        && !pure_recv
+        && is_reload_on_pure
+        && matches!(grounding, NeverBlank { nilable: false })
+        && matches!(pred, Pred::Blank | Pred::Present)
+    {
+        let span = expr.span;
+        let leading_blank_line = expr.leading_blank_line;
+        let old = std::mem::replace(&mut *expr.node, ExprNode::SelfRef);
+        let ExprNode::Send { recv: Some(r), .. } = old else { unreachable!() };
+        *expr = rewrite_never_blank(span, r, pred, true);
+        expr.span = span;
         expr.leading_blank_line = leading_blank_line;
         return true;
     }
