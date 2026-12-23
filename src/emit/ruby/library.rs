@@ -14452,6 +14452,8 @@ fn emit_library_class_decl_inner(
                 || (call.decisions & crate::expr::BODY_STATEMENT != 0 && super::expr::carries_body_statements())
                 || inherited_class_method_call(app, classes, lc, call))
                 && !call.span.is_synthetic()
+                && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
+                && !is_local_only_visibility_marker(lc, call)
         })
         .collect();
     // Kept out of `replayed_in_place`: that list is what turns on

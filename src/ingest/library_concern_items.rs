@@ -53,7 +53,12 @@ pub(super) fn splice(
     for i in 0..app.library_classes.len() {
         let lc = &app.library_classes[i];
         // Not into a module: a concern included by a concern runs its block on that one's includers.
+        // Still drain transient local-only visibility markers captured during library ingest so
+        // they cannot be marked as body statements or replayed on helper modules whose instance
+        // methods are promoted to module functions.
         if lc.is_module {
+            let LibraryClass { methods, unknown_calls, .. } = &mut app.library_classes[i];
+            unknown_calls.retain(|c| !is_local_only_marker(c, methods));
             continue;
         }
         // An `include` in the block mixes into the includer, and the module
@@ -365,48 +370,6 @@ pub(super) fn splice(
         // hook visibility markers OR an earlier opening of the same class
         // carried visibility overrides (so `class Tool; public :token; end`
         // overrides an earlier opening's concern-hidden method).
-        let is_direct_named_marker_ir = |expr: &Expr| -> bool {
-            matches!(
-                &*expr.node,
-                ExprNode::Send { recv: None, method, args, block: None, .. }
-                    if matches!(
-                        method.as_str(),
-                        "public" | "protected" | "private" | "private_class_method" | "public_class_method"
-                    ) && !args.is_empty()
-                        && args.iter().all(|a| matches!(
-                            &*a.node,
-                            ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }
-                        ))
-            )
-        };
-        let is_local_only_marker = |expr: &Expr, methods: &[MethodDef]| -> bool {
-            if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0
-                || expr.span.is_synthetic()
-                || !is_direct_named_marker_ir(expr)
-            {
-                return false;
-            }
-            let ExprNode::Send { method, args, .. } = &*expr.node else { return false };
-            let side = if method.as_str().ends_with("_class_method") {
-                MethodReceiver::Class
-            } else {
-                MethodReceiver::Instance
-            };
-            args.iter().all(|a| {
-                let target_name = match &*a.node {
-                    ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
-                    ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
-                    _ => return false,
-                };
-                methods.iter().any(|m| {
-                    m.receiver == side
-                        && m.name.as_str() == target_name
-                        && !m.name_span.is_synthetic()
-                        && m.name_span.file == expr.span.file
-                        && m.name_span.start < expr.span.start
-                })
-            })
-        };
         let mut local_markers: Vec<Expr> = Vec::new();
         let methods_snapshot = &lc.methods;
         lc.unknown_calls.retain(|c| {
@@ -931,4 +894,48 @@ fn inherited_modules(
     }
     expand_module_deps(app, hook_include_hops, &mut out);
     out
+}
+
+fn is_direct_named_marker_ir(expr: &Expr) -> bool {
+    matches!(
+        &*expr.node,
+        ExprNode::Send { recv: None, method, args, block: None, .. }
+            if matches!(
+                method.as_str(),
+                "public" | "protected" | "private" | "private_class_method" | "public_class_method"
+            ) && !args.is_empty()
+                && args.iter().all(|a| matches!(
+                    &*a.node,
+                    ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }
+                ))
+    )
+}
+
+fn is_local_only_marker(expr: &Expr, methods: &[MethodDef]) -> bool {
+    if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0
+        || expr.span.is_synthetic()
+        || !is_direct_named_marker_ir(expr)
+    {
+        return false;
+    }
+    let ExprNode::Send { method, args, .. } = &*expr.node else { return false };
+    let side = if method.as_str().ends_with("_class_method") {
+        MethodReceiver::Class
+    } else {
+        MethodReceiver::Instance
+    };
+    args.iter().all(|a| {
+        let target_name = match &*a.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+            ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+            _ => return false,
+        };
+        methods.iter().any(|m| {
+            m.receiver == side
+                && m.name.as_str() == target_name
+                && !m.name_span.is_synthetic()
+                && m.name_span.file == expr.span.file
+                && m.name_span.start < expr.span.start
+        })
+    })
 }

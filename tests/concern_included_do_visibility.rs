@@ -1298,3 +1298,83 @@ end
         "[16] AliasRedefBeforeHideModel must emit token as private:\n{redef_before_rb}"
     );
 }
+
+#[test]
+fn helper_module_local_private_marker_not_replayed_as_body_statement() {
+    let app = ingest_app_from_tree(tree(&[
+        ("db/schema.rb", SCHEMA),
+        (
+            "app/helpers/format_helper.rb",
+            r#"module FormatHelper
+  def formatted_label(text)
+    wrap_label(text)
+  end
+
+  def wrap_label(text)
+    "[#{text}]"
+  end
+  private :wrap_label
+end
+"#,
+        ),
+        (
+            "app/models/concerns/hide_missing.rb",
+            r#"module HideMissing
+  extend ActiveSupport::Concern
+
+  included do
+    private :uncarried_method
+  end
+end
+"#,
+        ),
+        (
+            "app/models/plain_target.rb",
+            r#"class PlainTarget
+  include HideMissing
+
+  def ok
+    "ok"
+  end
+end
+"#,
+        ),
+    ]))
+    .expect("app ingests");
+
+    let files = roundhouse::project::target_files(&app, std::path::Path::new("."), roundhouse::project::BuildTarget::Ruby)
+        .expect("ruby target emits");
+    let helper_rb = files
+        .iter()
+        .find(|(p, _)| p.ends_with("format_helper.rb"))
+        .map(|(_, c)| c.as_str())
+        .expect("emitted format_helper.rb");
+
+    assert!(
+        helper_rb.contains("private_class_method :wrap_label"),
+        "helper module must keep private_class_method on promoted helper:\n{helper_rb}"
+    );
+    assert!(
+        !helper_rb.lines().any(|l| l.trim() == "private :wrap_label"),
+        "local visibility marker must not be replayed as instance `private :wrap_label` on a promoted helper module:\n{helper_rb}"
+    );
+
+    let target_rb = files
+        .iter()
+        .find(|(p, _)| p.ends_with("plain_target.rb"))
+        .map(|(_, c)| c.as_str())
+        .expect("emitted plain_target.rb");
+    assert!(
+        !target_rb.contains("uncarried_method"),
+        "INHERITED_VISIBILITY marker naming an uncarried method must not be replayed as a body statement:\n{target_rb}"
+    );
+
+    let status = std::process::Command::new("ruby")
+        .arg("-e")
+        .arg(format!(
+            "{helper_rb}\nraise unless FormatHelper.formatted_label('hi') == '[hi]'\nbegin\n  FormatHelper.wrap_label('hi')\n  raise 'expected NoMethodError'\nrescue NoMethodError\nend\n"
+        ))
+        .status()
+        .expect("run ruby");
+    assert!(status.success(), "emitted FormatHelper must load and enforce private_class_method in Ruby:\n{helper_rb}");
+}
