@@ -41,6 +41,11 @@ const VIEW: &str = r##"[0]<%= tag.div data: { c: [1, 2] } %>
 [35]<%= tag.div { "a" "b" } %>
 [36]<%= tag.div { "#{@article.title}?" } %>
 [37]<%= tag.div(data: { a: [1] }) { @article.title.upcase } %>
+<%= form_with(url: "/x") do |f| %>
+[38]<%= f.button(type: "button") { "<x>" } %>
+[39]<%= f.label(:title, class: "k") { "<L>" } %>
+[40]<%= f.text_field :q, data: { a: [1], b: { c: 1 } } %>
+<% end %>
 "##;
 
 const WANT: &str = r##"[0]<div data-c="[1,2]"></div>
@@ -82,6 +87,9 @@ x</textarea>
 [35]<div>ab</div>
 [36]<div>&lt;i&gt;abc&lt;/i&gt;?</div>
 [37]<div data-a="[1]">&lt;I&gt;ABC&lt;/I&gt;</div>
+[38]<button name="button" type="button">&lt;x&gt;</button>
+[39]<label class="k" for="title">&lt;L&gt;</label>
+[40]<input data-a="[1]" data-b="{&quot;c&quot;:1}" type="text" name="q" id="q" />
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
@@ -91,6 +99,7 @@ pub fn app() -> emit_and_run::Overlay {
 pub fn script() -> String {
     format!(
         "page = Views::Articles.show(Article.new(title: \"<i>abc</i>\", body: \"A body long enough.\"))\nwant = {WANT:?}\n\
+         page = page[0...page.index(\"<form\")] + page[page.index(\"[38]\")...page.index(\"</form>\")]\n\
          page.lines.zip(want.lines).each {{ |got, line| raise \"want #{{line}}got  #{{got}}\" unless got == line }}\n\
          raise \"size\" unless page.lines.size == want.lines.size\nputs \"data attributes passed\"\n"
     )

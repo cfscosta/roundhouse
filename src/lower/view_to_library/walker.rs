@@ -3130,8 +3130,10 @@ fn value_block_as_template(shown: &Expr, ctx: &ViewCtx) -> Option<Expr> {
     let builder = matches!(recv.as_ref().map(|r| &*r.node),
         Some(ExprNode::Send { recv: None, method, args, block: None, .. }) if method.as_str() == "tag" && args.is_empty() && !ctx.is_local("tag"));
     let name = if builder { "tag" } else { method.as_str() };
-    let helper = builder || recv.is_none() && matches!(name, "content_tag" | "button_tag" | "label_tag");
-    if !helper || ctx.app_helper_names.contains(name) || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
+    let form = matches!(method.as_str(), "button" | "label")
+        && matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::Var { name, .. }) if ctx.form_records.iter().any(|b| b.form_param == name.as_str()));
+    let helper = builder || form || recv.is_none() && matches!(name, "content_tag" | "button_tag" | "label_tag");
+    if !helper || !form && ctx.app_helper_names.contains(name) || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
         return None;
     }
     let ExprNode::Lambda { body, .. } = &*block.node else { return None };
