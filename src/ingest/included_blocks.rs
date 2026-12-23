@@ -746,7 +746,8 @@ pub(super) fn finish(app: &mut App, carried: &Carried) {
     let mut reported: HashSet<Span> = HashSet::default();
     let mut kept: Vec<Span> = Vec::new();
     for Left { span, line, class, include } in &carried.left {
-        if *include || carried.rails.contains(class) {
+        // `carry` asked before a configured parent is folded (`Devise::Mailer < Devise.parent_mailer`).
+        if *include || carried.rails.contains(class) || on_rails(app, class) {
             kept.push(*span);
             continue;
         }
