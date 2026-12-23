@@ -238,7 +238,7 @@ a dry run: nothing is pushed and no issue is touched.
 ### Spinel binaries kept between runs
 
 On one Spinel revision, an emitted tree that did not change compiles to the
-binary it did before. The `spinel-toolchain` shards keep each binary under
+binary it did before. The `spinel-toolchain` and `spinel-framework` shards keep each binary under
 a name made of the Spinel revision, the runner image, the compiler flags, the
 compiler's switches in the environment, and every file the contract loads,
 and take it instead of compiling when that name is already there (`objects`
@@ -271,8 +271,10 @@ first, so a store is kept only while runs read it. `spinel-build` keeps its
 compiler cache once per Spinel revision for the same reason: one per run was
 4.5 GB of the 10, and every other cache was dropped within the hour.
 
-Not covered yet: `spinel-framework`, and the tests that build through `spin
-build` or `spin test`. A roll's second run on the pinned revision compiles
+`spinel-framework` keeps its binaries the same way, in a store of its own.
+
+Not covered yet: the tests that build through `spin build` or `spin test`,
+and the suites that call the compiler themselves. A roll's second run on the pinned revision compiles
 without the store, which holds the candidate's binaries.
 
 ## Request full, Spinel, focus, or fresh validation
