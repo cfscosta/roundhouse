@@ -133,6 +133,17 @@ class SurfguardTest < Minitest::Test
     assert_equal [], Surfguard.resolve_public_ips("169.254.169.254")
   end
 
+  # A CIDR string names a network, not a destination, so the port refuses
+  # all of them. Not in CASES: this rule is the port's own.
+  def test_a_network_is_not_a_public_address
+    %w[0.0.0.0/0 8.8.8.8/0 127.0.0.1/1 10.0.0.0/4 8.8.8.8/24 ::/0 ::1/0 2606:4700::/32].each do |text|
+      assert Surfguard.blocked_address?(text), text
+      assert_equal [], Surfguard.resolve_public_ips(text), text
+    end
+    refute Surfguard.blocked_address?("8.8.8.8/32")
+    refute Surfguard.blocked_address?("2606:4700:4700::1111/128")
+  end
+
   # The ordering rule `resolve_public_ips` implements — IPv4 ahead of
   # IPv6 — over the two families' predicates. A NAME would exercise it
   # end to end, but nothing here has a resolver to answer one
