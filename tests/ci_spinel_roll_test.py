@@ -477,6 +477,92 @@ class FrameworkSecondRun(unittest.TestCase):
             self.assertEqual(len(verdict["undetermined"]), 2)
 
 
+class Advance(unittest.TestCase):
+    PINNED, CANDIDATE = "a" * 40, "b" * 40
+
+    def roll(self, directory, issues=(), pinned=None, **env):
+        directory = Path(directory)
+        quiet = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "commit.gpgsign", "GIT_CONFIG_VALUE_0": "false"}
+
+        def git(*args, cwd):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=cwd, env=quiet, check=True, capture_output=True)
+
+        origin, work = directory / "origin.git", directory / "work"
+        if not origin.exists():
+            git("init", "-q", "--bare", "-b", "main", str(origin), cwd=directory)
+            git("clone", "-q", str(origin), str(work), cwd=directory)
+            (work / ".github").mkdir()
+            (work / ".github/spinel-revision").write_text((pinned or self.PINNED) + "\n")
+            git("add", ".", cwd=work)
+            git("commit", "-q", "-m", "pin", cwd=work)
+            git("push", "-q", "origin", "HEAD:main", cwd=work)
+            (directory / "bin").mkdir()
+            # Not the real client: `issue list` answers what `--jq` would print, and every other call is only recorded.
+            executable(
+                directory / "bin/gh",
+                f'#!/bin/sh\nif [ "$1 $2" = "issue list" ]; then cat "{directory}/issues"; else echo "$@" >> "{directory}/gh.log"; fi\n',
+            )
+        (directory / "issues").write_text("".join(f"{number}\n" for number in issues))
+        (directory / "gh.log").write_text("")
+        done = subprocess.run(
+            ["bash", str(ROOT / "scripts/ci-spinel-roll-advance.sh")],
+            cwd=work,
+            env={
+                **quiet,
+                "PATH": f"{directory / 'bin'}:{os.environ['PATH']}",
+                "BASELINE": self.PINNED,
+                "CANDIDATE": self.CANDIDATE,
+                "RUN_URL": "https://example.com/run",
+                "WRITE": "true",
+                **env,
+            },
+            capture_output=True,
+            text=True,
+        )
+        calls = (directory / "gh.log").read_text().splitlines()
+        log = subprocess.run(["git", "log", "--format=%s%n%b", "main"], cwd=origin, capture_output=True, text=True).stdout
+        pin = subprocess.run(["git", "show", "main:.github/spinel-revision"], cwd=origin, capture_output=True, text=True).stdout.strip()
+        return done, calls, pin, log
+
+    def test_a_roll_that_holds_writes_one_issue_and_closes_the_others(self):
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, pin, _ = self.roll(directory)
+            self.assertEqual(done.returncode, 1)
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "create"]])
+            self.assertEqual(pin, self.PINNED)
+            done, calls, _, _ = self.roll(directory, issues=[3010, 3006])
+            self.assertEqual(done.returncode, 1)
+            self.assertEqual([call.split()[:3] for call in calls], [["issue", "edit", "3006"], ["issue", "close", "3010"]])
+
+    def test_a_roll_that_advances_pushes_the_pin_and_closes_every_issue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, pin, log = self.roll(directory, issues=[3006, 3010], ADVANCE="true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(pin, self.CANDIDATE)
+            self.assertIn(f"Roll Spinel to {self.CANDIDATE[:12]}", log)
+            self.assertIn("https://example.com/run", log)
+            self.assertEqual([call.split()[:3] for call in calls], [["issue", "close", "3006"], ["issue", "close", "3010"]])
+            # A rerun after the push went through still has the issues to close, and no second commit to make.
+            done, calls, pin, again = self.roll(directory, issues=[3006], ADVANCE="true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual([call.split()[:3] for call in calls], [["issue", "close", "3006"]])
+            self.assertEqual(again, log)
+
+    def test_a_pin_moved_during_the_roll_is_left_with_its_issues(self):
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, pin, log = self.roll(directory, issues=[3006], pinned="c" * 40, ADVANCE="true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(pin, "c" * 40)
+            self.assertEqual(calls, [])
+            self.assertNotIn("Roll Spinel", log)
+
+    def test_a_dry_run_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, pin, _ = self.roll(directory, issues=[3006], ADVANCE="true", WRITE="false")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual((calls, pin), ([], self.PINNED))
+
+
 class WorkCount(unittest.TestCase):
     """ci-spinel-roll-work.sh with a git, make and setarch that only lay out files, and a counting compiler that prints a count."""
 

@@ -156,8 +156,7 @@ module Paperclip
       queue_deletes
       @queued = {}
       @failures = []
-      # `created_at` stays, as the gem leaves it.
-      ["file_name", "content_type", "file_size", "fingerprint", "updated_at"].each { |column| _write(column, nil) }
+      @spoofed = false
       nil
     end
 
@@ -183,11 +182,7 @@ module Paperclip
     def flush_deletes
       _deletes.uniq.each do |file|
         File.delete(file) if File.exist?(file)
-        folder = File.dirname(file)
-        while Dir.exist?(folder) && Dir.empty?(folder)
-          Dir.rmdir(folder)
-          folder = File.dirname(folder)
-        end
+        _prune(File.dirname(file))
       end
       @deletes = []
       nil
@@ -218,12 +213,27 @@ module Paperclip
       @deletes ||= []
     end
 
+    # The record's columns go at once, but `created_at`, for a destroy too: a rolled back one leaves them empty.
     def queue_deletes
-      return nil if !file? || @options[:preserve_files]
-      (["original"] + styles.keys.map { |style| style.to_s }).uniq.each do |style|
-        file = path(style).to_s
-        _deletes << file if File.exist?(file)
+      return nil unless file?
+      unless @options[:preserve_files]
+        (["original"] + styles.keys.map { |style| style.to_s }).uniq.each do |style|
+          file = path(style).to_s
+          _deletes << file if File.exist?(file)
+        end
       end
+      ["file_name", "content_type", "file_size", "fingerprint", "updated_at"].each { |column| _write(column, nil) }
+      nil
+    end
+
+    # Folders above a deleted file, as far as they are empty and may be removed: what stays is no failure.
+    def _prune(folder)
+      while Dir.exist?(folder) && Dir.empty?(folder)
+        Dir.rmdir(folder)
+        folder = File.dirname(folder)
+      end
+      nil
+    rescue SystemCallError
       nil
     end
 
