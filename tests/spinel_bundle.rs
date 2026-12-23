@@ -212,6 +212,31 @@ fn a_case_that_edits_a_file_it_wrote_shares_a_build_as_if_it_wrote_the_result() 
 }
 
 #[test]
+fn tests_of_one_app_and_script_are_each_planned_and_share_its_build() {
+    let dir = std::env::temp_dir().join(format!("rh-bundle-one-app-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let collected = dir.join("collected");
+    // As two tests collect it: each on a thread of its own name.
+    for test in ["one", "two"] {
+        let dir = collected.clone();
+        std::thread::Builder::new()
+            .name(test.into())
+            .spawn(move || emit_and_run::bundle::record(&dir, &emit_and_run::empty_app(), "puts 1", &[]))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    assert_eq!(std::fs::read_dir(&collected).unwrap().count(), 2);
+    let out = dir.join("bundle-plan.json");
+    emit_and_run::bundle::plan(&collected, &out);
+    let read = |path: &std::path::Path| -> Vec<Vec<String>> { serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap() };
+    assert_eq!(read(&out), vec![vec!["one", "two"]]);
+    // One case, though: the build holds the app once.
+    assert_eq!(read(&emit_and_run::bundle::groups_path(&out)).concat().len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_shard_builds_the_groups_the_plan_made_not_ones_of_its_own_cases() {
     let dir = std::env::temp_dir().join(format!("rh-bundle-groups-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -4200,11 +4200,13 @@ fn ingest_call_block(
     // `define_method(name) { |*args, &block| … }` and `lambda`/`proc` literals
     // keep their named `&block` parameter so block forwarding works identically
     // to stabby `->(name, &block) { … }`.
+    // `lambda`, `define_method`, and `define_singleton_method` enforce method arity on their block, so an anonymous
+    // rest (`|*|`) must be preserved as a rest parameter rather than dropped to 0-arg arity.
     let keeps_block = matches!(
         enclosing_method,
         "define_method" | "define_singleton_method" | "lambda" | "proc"
     );
-    let keeps_anonymous_rest = enclosing_method == "lambda";
+    let keeps_anonymous_rest = matches!(enclosing_method, "lambda" | "define_method" | "define_singleton_method");
     let mut block = ingest_block_node_as_lambda(&b, file, keeps_block, keeps_anonymous_rest)?;
     mark_block_that_takes_a_row_apart(&mut block, enclosing_method, &b);
     Ok(Some(block))
@@ -4245,7 +4247,7 @@ fn ingest_block_node_as_lambda(
     let extra_params = block_extra_params(b.parameters(), file)?;
     let params = block_param_names(b.parameters());
     let mut rest_param = if keeps_anonymous_rest {
-        lambda_rest_param(b.parameters())
+        lambda_rest_param_for(b.parameters(), b.body().as_ref())
     } else {
         block_rest_param(b.parameters())
     };
@@ -4928,13 +4930,32 @@ fn block_rest_param(params_node: Option<Node<'_>>) -> Option<Symbol> {
 /// arguments (given 2, expected 0)" when a caller passed any. It is named
 /// `__rest`, as `desugar_post_params` names it for `->(*, payload)`.
 fn lambda_rest_param(params_node: Option<Node<'_>>) -> Option<Symbol> {
+    lambda_rest_param_for(params_node, None)
+}
+
+fn lambda_rest_param_for(params_node: Option<Node<'_>>, body_node: Option<&Node<'_>>) -> Option<Symbol> {
     let anonymous = params_node
         .as_ref()
         .and_then(|node| node.as_block_parameters_node())
         .and_then(|bpn| bpn.parameters())
         .and_then(|pn| pn.rest())
         .is_some_and(|rest| rest.as_rest_parameter_node().is_some_and(|rp| rp.name().is_none()));
-    block_rest_param(params_node).or_else(|| anonymous.then(|| Symbol::from("__rest")))
+    block_rest_param(params_node).or_else(|| {
+        if !anonymous {
+            return None;
+        }
+        let mut candidate = String::from("__rest");
+        let mut idx = 1usize;
+        let has_word = |haystack: &[u8], needle: &str| {
+            let text = String::from_utf8_lossy(haystack);
+            text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == needle)
+        };
+        while body_node.is_some_and(|n| has_word(n.location().as_slice(), &candidate)) {
+            candidate = format!("__rest_{idx}");
+            idx += 1;
+        }
+        Some(Symbol::from(candidate.as_str()))
+    })
 }
 
 /// The parameters AFTER a block's or lambda's rest (`|*, payload|`,

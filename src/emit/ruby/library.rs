@@ -7369,6 +7369,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                     &private_helper_methods,
                     &route_helpers,
                     &url_helper_classes,
+                    &controller_names,
                     rewrite_request,
                     &own_methods,
                     &own_params,
@@ -7386,6 +7387,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 &private_helper_methods,
                 &route_helpers,
                 &url_helper_classes,
+                &controller_names,
                 rewrite_request,
                 &own_methods,
                 &own_params,
@@ -8205,6 +8207,8 @@ fn is_framework_view_helper(name: &str) -> bool {
             // file. campfire's quick-boost forms carry the emoji this
             // way, one per reaction on every message.
             | "hidden_field_tag"
+            | "check_box_tag"
+            | "radio_button_tag"
             | "text_field_tag"
             | "password_field_tag"
             | "file_field_tag"
@@ -8795,6 +8799,30 @@ fn ground_helper_super(body: &mut Expr, name: &Symbol, params: &[crate::dialect:
     walk(body, name, params, simple);
 }
 
+/// `<AppController>.helpers` — e.g. `ApplicationController.helpers` or a
+/// subclass controller in `app.controllers`. Excludes `ActionController::Base`
+/// (which in Rails carries framework helpers only, without `app/helpers/*`)
+/// and non-controller classes whose names happen to end in `Controller`.
+fn is_app_controller_dot_helpers(
+    node: &ExprNode,
+    controller_names: &crate::det::HashSet<&ClassId>,
+) -> bool {
+    if let ExprNode::Send { recv: Some(r), method, args, block, .. } = node {
+        if method.as_str() == "helpers" && args.is_empty() && block.is_none() {
+            if let ExprNode::Const { path } = &*r.node {
+                let joined: String = path
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                return controller_names.contains(&ClassId(Symbol::from(joined)));
+            }
+        }
+    }
+    false
+}
+
 /// `<Const ending in Base>.helpers` — the Rails idiom
 /// `ActionController::Base.helpers.image_path(...)` used to reach view
 /// helpers from a model. Collapses to the ViewHelpers module so the
@@ -9000,12 +9028,30 @@ fn rewrite_helper_calls(
     private_helpers: &crate::det::HashSet<(ClassId, Symbol)>,
     route_helpers: &crate::det::HashSet<Symbol>,
     url_helper_classes: &crate::det::HashSet<Symbol>,
+    controller_names: &crate::det::HashSet<&ClassId>,
     rewrite_request: bool,
     own_methods: &crate::det::HashSet<Symbol>,
     own_params: &crate::det::HashSet<Symbol>,
     view_visible: &std::collections::BTreeSet<Symbol>,
     view_context: &crate::det::HashSet<Symbol>,
 ) {
+    // `<AppController>.helpers.<app_helper>(…)` (e.g.
+    // `ApplicationController.helpers.step_duration(seconds)`): rewrite the
+    // receiver directly to the defining app helper module. Saved references
+    // (`h = ApplicationController.helpers`) fall through to the runtime
+    // `ApplicationController.helpers` proxy on CRuby, which dispatches via
+    // the same `helper_method_index`. `ActionController::Base.helpers` is
+    // deliberately left to Case 1 (`ActionView::ViewHelpers`) to match Rails.
+    if let ExprNode::Send { recv: Some(r), method, .. } = &mut *expr.node {
+        if is_app_controller_dot_helpers(&r.node, controller_names) {
+            if let Some(module) = index.get(method) {
+                *r.node = ExprNode::Const {
+                    path: module.0.as_str().split("::").map(Symbol::from).collect(),
+                };
+            }
+        }
+    }
+
     expr.node.for_each_child_mut(&mut |c| {
         rewrite_helper_calls(
             c,
@@ -9013,6 +9059,7 @@ fn rewrite_helper_calls(
             private_helpers,
             route_helpers,
             url_helper_classes,
+            controller_names,
             rewrite_request,
             own_methods,
             own_params,
@@ -11668,6 +11715,40 @@ fn rewrite_route_params(expr: &mut Expr, sig: &mut RecordSignals<'_>) {
         // This stayed invisible for as long as `@id` was boxed — a poly
         // interpolates into a path either way. Pinning it (da9c5d89) is
         // what made the contradiction reachable.
+        // When a text route segment (`wants_str_here`) matched a model ONLY by
+        // Signal (3)'s bare-name heuristic (`@tag` / `tag` matching a `Tag`
+        // model, with no positive model type or local-record provenance), a
+        // runtime String such as `@tag = Card.normalize_tag(params[:tag])` can
+        // occupy that name. Route it through `ActiveSupport.to_param(arg)` so
+        // records still answer `to_param` (`id.to_s` or custom slug) while
+        // plain Strings pass through without calling `.id`.
+        let is_bare_name_record_guess = |e: &Expr| -> bool {
+            !matches!(e.ty.as_ref().map(crate::ty::Ty::peel_nilable), Some(crate::ty::Ty::Class { id, .. }) if sig.all_models.contains(id.0.as_str()))
+                && match &*e.node {
+                    ExprNode::Ivar { .. } => true,
+                    ExprNode::Var { name, .. } => !sig.local_records.contains_key(name.as_str()),
+                    _ => false,
+                }
+        };
+        let name_guess_only =
+            super::expr::carries_body_statements() && wants_str_here && is_bare_name_record_guess(arg);
+        if name_guess_only {
+            let span = arg.span;
+            let inner = std::mem::replace(arg, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+            let mut to_param = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
+                    method: Symbol::from("to_param"),
+                    args: vec![inner],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            to_param.ty = Some(crate::ty::Ty::Str);
+            *arg = to_param;
+            continue;
+        }
         project_record_arg(arg, &model, sig, wants_str_here);
     }
     // A POSITIONAL empty hash (`new_mod_reparent_path({}, id: …)`) is
@@ -11693,7 +11774,56 @@ fn rewrite_route_params(expr: &mut Expr, sig: &mut RecordSignals<'_>) {
             if let ExprNode::Hash { entries, kwargs: true } = &mut *last.node {
                 for (k, v) in entries.iter_mut() {
                     if let Some(model) = arg_record_model(v, sig) {
-                        project_record_arg(v, &model, sig, false);
+                        let key_expects_int = matches!(
+                            &*k.node,
+                            ExprNode::Lit { value: crate::expr::Literal::Sym { value } }
+                                if keyword_tys.and_then(|tys| tys.get(value.as_str())).map(Ty::peel_nilable) == Some(&Ty::Int)
+                        );
+                        let name_guess_only = super::expr::carries_body_statements()
+                            && !key_expects_int
+                            && !matches!(v.ty.as_ref().map(crate::ty::Ty::peel_nilable), Some(crate::ty::Ty::Class { id, .. }) if sig.all_models.contains(id.0.as_str()))
+                            && match &*v.node {
+                                ExprNode::Ivar { .. } => true,
+                                ExprNode::Var { name, .. } => !sig.local_records.contains_key(name.as_str()),
+                                _ => false,
+                            };
+                        if name_guess_only {
+                            let span = v.span;
+                            let inner = std::mem::replace(v, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+                            let nil_check = Expr::new(
+                                span,
+                                ExprNode::Send {
+                                    recv: Some(inner.clone()),
+                                    method: Symbol::from("nil?"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                },
+                            );
+                            let mut to_param = Expr::new(
+                                span,
+                                ExprNode::Send {
+                                    recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
+                                    method: Symbol::from("to_param"),
+                                    args: vec![inner],
+                                    block: None,
+                                    parenthesized: true,
+                                },
+                            );
+                            to_param.ty = Some(crate::ty::Ty::Str);
+                            let mut guarded = Expr::new(
+                                span,
+                                ExprNode::If {
+                                    cond: nil_check,
+                                    then_branch: Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }),
+                                    else_branch: to_param,
+                                },
+                            );
+                            guarded.ty = Some(crate::ty::Ty::Union { variants: vec![crate::ty::Ty::Str, crate::ty::Ty::Nil].into() });
+                            *v = guarded;
+                        } else {
+                            project_record_arg(v, &model, sig, false);
+                        }
                     } else {
                         // An `id` / `*_id` key is Integer by name, but the
                         // helper declares it `String?` once a slug record
@@ -16561,7 +16691,41 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
     let mut picked = app_extension_calls(lc, app, classes);
     picked.extend(gem_include_macro_calls(lc));
     picked.extend(lc.unknown_calls.iter().filter(|call| inherited_class_method_call(app, classes, lc, call)));
+    if super::expr::carries_body_statements()
+        && app.queue_adapter.as_deref() != Some("sidekiq")
+        && is_active_job_subclass(lc, classes)
+    {
+        picked.extend(lc.unknown_calls.iter().filter(|call| {
+            matches!(
+                &*call.node,
+                ExprNode::Send { recv: None, method, .. }
+                    if matches!(method.as_str(), "discard_on" | "retry_on")
+            )
+        }));
+    }
     lc.unknown_calls.iter().filter(|call| picked.iter().any(|p| std::ptr::eq(*p, *call))).collect()
+}
+
+fn is_active_job_subclass(lc: &LibraryClass, classes: &[LibraryClass]) -> bool {
+    if lc.is_module {
+        return false;
+    }
+    let mut visited = BTreeSet::new();
+    let mut parent = lc.parent.as_ref().map(|p| p.0.as_str());
+    while let Some(name) = parent {
+        if name == "ActiveJob::Base" {
+            return true;
+        }
+        if !visited.insert(name) {
+            return false;
+        }
+        parent = classes
+            .iter()
+            .find(|c| c.name.0.as_str() == name)
+            .and_then(|c| c.parent.as_ref())
+            .map(|p| p.0.as_str());
+    }
+    false
 }
 
 /// A class-body call of `lc` that isn't written back but that a pass models, so it isn't dropped.

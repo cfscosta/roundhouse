@@ -258,6 +258,10 @@ pub struct LowerControllerOptions<'a> {
     /// `Roundhouse::ParamValue` members read by `Params.nested` (ruby
     /// family); elsewhere they are dropped with a warning.
     pub carry_nested_params: bool,
+    /// On CRuby/JRuby, preserve `nil` for unprovided keys on typed `<X>Params`
+    /// classes (`[]`, `to_h`, `key?`/`has_key?`/`include?`, `empty?`) and keep
+    /// `params[:field]` bracket reads instead of rewriting them to `params.field`.
+    pub preserve_nil_params_index: bool,
     /// The selected Db shim supports typed positional binds for read predicates.
     pub param_binds: bool,
     /// App `Schema` — enables the Arel SQL-chain lowering pass.
@@ -344,6 +348,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
     let LowerControllerOptions {
         ruby_read_values,
         carry_nested_params,
+        preserve_nil_params_index,
         param_binds,
         schema,
         views,
@@ -380,6 +385,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
         self::params::collect_specs_with_strict_expect(controllers, format_breadth.json_any);
     params_specs.mark_file_fields(models);
     params_specs.carry_nested(carry_nested_params, true);
+    params_specs.set_preserve_nil_index(preserve_nil_params_index);
     self::typed_update::mark_model_resources(&mut params_specs, models, schema);
     let params_lcs = self::params::synthesize_params_classes(&params_specs);
     // What `@parent.<assoc>.build` / `.find` expand to: the same
@@ -641,7 +647,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             // pass and do not consume each other's newly-stamped types,
             // so they share one follow-up type when any of them fires.
             let bracket_rewritten = self::params::rewrite_typed_bracket_to_field_in_place(
-                &mut method.body, &permitted_fields,
+                &mut method.body, &permitted_fields, preserve_nil_params_index,
             );
             let mut rewritten = bracket_rewritten;
             rewritten |= self::broadcasts::rewrite_broadcast_to_in_place(
@@ -4702,12 +4708,15 @@ fn lower_action_body(
     let html_exists = view_ivars.contains_key(&(module_key.clone(), action_name.to_string()));
     let base = if !is_public {
         unwrapped
-    } else if defer_implicit_render || responds_via_helper {
+    } else if defer_implicit_render {
         // Always guarded — see `synthesize_deferred_implicit_render`.
-        // Two reasons to want that: the tail is about to move to the
-        // dispatcher because something else (a subclass past `super`) may
-        // respond, or a private helper in this body already has.
+        // The tail is about to move to the dispatcher because something else
+        // (a subclass past `super`) may respond.
         synthesize_deferred_implicit_render(
+            &unwrapped, action_name, variants, any_template_exists, html_exists, format_breadth.negotiates,
+        )
+    } else if responds_via_helper {
+        crate::lower::controller::body::synthesize_guarded_implicit_render(
             &unwrapped, action_name, variants, any_template_exists, html_exists, format_breadth.negotiates,
         )
     } else {

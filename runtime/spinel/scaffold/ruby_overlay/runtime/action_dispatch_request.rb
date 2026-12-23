@@ -248,6 +248,20 @@ module ActionDispatch
       Mime::Type.lookup_by_extension(@format.to_s) || Mime::Type.new("text/html", :html)
     end
 
+    # Rack::Request#media_type & ActionDispatch::Request#content_mime_type.
+    def media_type
+      raw = @env["CONTENT_TYPE"]
+      return nil if raw.nil?
+      mt = raw.to_s.split(";", 2).first.to_s.strip.downcase
+      mt.empty? ? nil : mt
+    end
+
+    def content_mime_type
+      mt = media_type
+      return nil if mt.nil?
+      Mime::Type.lookup(mt)
+    end
+
     def content_type
       raw = @env["CONTENT_TYPE"]
       raw.nil? || raw.to_s.empty? ? nil : raw.to_s
@@ -259,9 +273,12 @@ module ActionDispatch
       @env["HTTP_HOST"] || @env["SERVER_NAME"] || "localhost"
     end
 
+    # The header first: most requests have none, and a page asks for its host once per absolute URL. The peer's address is
+    # parsed only for a header it could vouch for, and an untrusted peer's header is not read.
     def forwarded_authority
-      return "" unless trusted_forwarded_peer?
-      forwarded = @env.fetch("HTTP_X_FORWARDED_HOST", "").to_s.split(",").last.to_s.strip
+      forwarded = @env.fetch("HTTP_X_FORWARDED_HOST", "").to_s
+      return "" if forwarded.empty? || !trusted_forwarded_peer?
+      forwarded = forwarded.split(",").last.to_s.strip
       return "" unless host_authority?(forwarded)
       forwarded
     end

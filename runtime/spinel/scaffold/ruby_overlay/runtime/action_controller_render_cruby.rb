@@ -79,12 +79,16 @@ if defined?(Turbo::StreamsChannel)
       alias_method :__rh_orig_broadcast_render_to, :broadcast_render_to if method_defined?(:broadcast_render_to)
     end
 
-    def broadcast_render_to(stream, partial: nil, locals: {}, **opts)
+    def broadcast_render_to(*streamables, partial: nil, locals: {}, **opts)
         return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
+        parts = streamables.flatten.reject do |streamable|
+          streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
+        end
+        return nil if parts.empty?
         stream_name = if defined?(Turbo::Streams::StreamName) && Turbo::Streams::StreamName.respond_to?(:stream_name_from)
-          Turbo::Streams::StreamName.stream_name_from(stream)
+          Turbo::Streams::StreamName.stream_name_from(parts)
         else
-          stream.to_s
+          parts.map(&:to_s).join(":")
         end
         prev_rendering = Thread.current[:view_broadcast_rendering]
         prev_controller = defined?(ActionController::Current) ? ActionController::Current.controller : nil
@@ -103,7 +107,7 @@ if defined?(Turbo::StreamsChannel)
             ActionController::Current.controller = prev_controller
           end
         end
-        return __rh_orig_broadcast_render_to(stream, partial: partial, locals: locals, **opts) if html.nil? && respond_to?(:__rh_orig_broadcast_render_to, true)
+        return __rh_orig_broadcast_render_to(*streamables, partial: partial, locals: locals, **opts) if html.nil? && respond_to?(:__rh_orig_broadcast_render_to, true)
         return nil if html.nil?
 
         matched = false
@@ -130,9 +134,9 @@ if defined?(Turbo::StreamsChannel)
         nil
       end
 
-      def broadcast_render_later_to(stream, partial: nil, locals: {}, **opts)
+      def broadcast_render_later_to(*streamables, partial: nil, locals: {}, **opts)
         return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
-        broadcast_render_to(stream, partial: partial, locals: locals, **opts)
+        broadcast_render_to(*streamables, partial: partial, locals: locals, **opts)
       end
 
       private

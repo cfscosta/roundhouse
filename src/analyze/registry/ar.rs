@@ -124,6 +124,32 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
 }
 
+/// `Paperclip::Attachment`, for an app with a `has_attached_file`: the surface the shipped runtime declares, so a call
+/// beyond it (`reprocess!`) is an error.
+pub(in crate::analyze) fn register_paperclip(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("../../../runtime/gems/paperclip/paperclip.rbs");
+    let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    // What a written validation asks of the module itself.
+    let module = ClassId(Symbol::from("Paperclip"));
+    if let Some(methods) = parsed.get(&module) {
+        let cls = classes.entry(module).or_default();
+        for name in ["type_among?", "type_allowed?", "type_names", "human_size"].map(Symbol::from) {
+            if let Some(ty) = methods.get(&name) {
+                cls.class_methods.entry(name).or_insert_with(|| ty.clone());
+            }
+        }
+    }
+    let id = ClassId(Symbol::from("Paperclip::Attachment"));
+    let Some(methods) = parsed.get(&id) else { return };
+    let self_ty = Ty::Class { id: id.clone(), args: vec![].into() };
+    let cls = classes.entry(id).or_default();
+    cls.class_methods.entry(Symbol::from("new")).or_insert(self_ty);
+    cls.class_methods.entry(Symbol::from("defaults=")).or_insert(Ty::Untyped);
+    for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_') && !matches!(m.as_str(), "defaults" | "defaults=")) {
+        cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+    }
+}
+
 /// activerecord-import's class methods, which every model answers in an app that locks the gem.
 pub(in crate::analyze) fn activerecord_import_methods() -> Vec<(Symbol, Ty)> {
     let result = Ty::Class { id: ClassId(Symbol::from(crate::lower::activerecord_import::RESULT)), args: vec![].into() };
@@ -213,6 +239,30 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         for m in ["sanitize_sql", "sanitize_sql_array", "sanitize_sql_for_order", "sanitize_sql_like"] {
             base.class_methods.entry(Symbol::from(m)).or_insert(Ty::Str);
         }
+        // PaperTrail runtime package (`runtime/gems/paper_trail`): model-side
+        // macro and config/record handles. Leave `versions` unregistered on
+        // Base so attribution for unmodeled/non-paper-trail models stays intact.
+        base.class_methods
+            .entry(Symbol::from("has_paper_trail"))
+            .or_insert(Ty::Untyped);
+        base.class_methods
+            .entry(Symbol::from("paper_trail_options"))
+            .or_insert(Ty::Hash {
+                key: std::sync::Arc::new(Ty::Sym),
+                value: std::sync::Arc::new(Ty::Untyped),
+            });
+        base.class_methods
+            .entry(Symbol::from("paper_trail"))
+            .or_insert(Ty::Class {
+                id: ClassId(Symbol::from("PaperTrail::ModelConfig")),
+                args: vec![].into(),
+            });
+        base.instance_methods
+            .entry(Symbol::from("paper_trail"))
+            .or_insert(Ty::Class {
+                id: ClassId(Symbol::from("PaperTrail::RecordTrail")),
+                args: vec![].into(),
+            });
         // Association / ActionText macro helpers call these on the
         // literal Base (and on every model via the AR catalog). Seed
         // Base itself so concern bodies typed with `self =
@@ -777,6 +827,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         );
     }
     register_node(classes, "Arel::Nodes::Predicate", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
+    register_node(classes, "Arel::Nodes::Grouping", &[], &[("expr", Ty::Untyped), ("to_s", Ty::Str), ("to_sql", Ty::Str)]);
     register_node(
         classes,
         "Arel::Nodes::Case",

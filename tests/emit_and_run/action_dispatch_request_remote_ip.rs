@@ -88,3 +88,39 @@ puts "overlay ActionDispatch::Request remote_ip passed"
             .contains("overlay ActionDispatch::Request remote_ip passed")
     );
 }
+
+/// Campfire's room page asks for its host eight times, and each answer parsed the address of the peer to decide
+/// whether to believe an `X-Forwarded-Host` that was not there.
+#[test]
+fn a_host_with_no_forwarded_header_parses_no_address() {
+    emit_and_run::real_blog()
+        .run_ruby(HOST)
+        .assert_passes();
+}
+
+const HOST: &str = r##"
+request = ->(peer, forwarded = {}) { ActionDispatch::Request.new({ "HTTP_HOST" => "upstream.test:8080", "REMOTE_ADDR" => peer }.merge(forwarded)) }
+per_call = lambda do |&blk|
+  50.times(&blk)
+  GC.disable
+  before = GC.stat(:total_allocated_objects)
+  500.times(&blk)
+  (GC.stat(:total_allocated_objects) - before).fdiv(500).round(1)
+ensure
+  GC.enable
+end
+made = %w[127.0.0.1 10.0.0.7 203.0.113.5 fe80::1].to_h { |peer| [peer, request.(peer).then { |r| per_call.() { r.host } }] }
+raise "FAILED: objects to ask for the host: #{made}, want 0 for each peer" unless made.values.all?(0.0)
+
+header = ->(value) { { "HTTP_X_FORWARDED_HOST" => value } }
+[
+  ["127.0.0.1", {}, "upstream.test:8080"], ["127.0.0.1", header.(""), "upstream.test:8080"], ["127.0.0.1", header.(nil), "upstream.test:8080"],
+  ["127.0.0.1", header.(" "), "upstream.test:8080"], ["127.0.0.1", header.(","), "upstream.test:8080"], ["127.0.0.1", header.("bad host"), "upstream.test:8080"],
+  ["127.0.0.1", header.("public.test"), "public.test"], ["10.0.0.7", header.("first.test, public.test:444 "), "public.test:444"],
+  ["203.0.113.5", header.("public.test"), "upstream.test:8080"], ["", header.("public.test"), "upstream.test:8080"],
+  ["203.0.113.5", header.((+"\xFF, public.test").force_encoding("UTF-8")), "upstream.test:8080"],
+].each do |peer, forwarded, want|
+  got = request.(peer, forwarded).host
+  raise "FAILED: from #{peer.inspect} with #{forwarded.inspect} the host is #{got.inspect}, want #{want.inspect}" unless got == want
+end
+"##;

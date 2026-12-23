@@ -317,6 +317,12 @@ pub struct ViewLowerCtx<'a> {
     /// See the ViewCtx field of the same name. Off unless the emitter
     /// opts in with [`ViewLowerCtx::observe_form_with_entry`].
     form_with_entry: bool,
+    /// See the ViewCtx field of the same name. On for the Ruby/JRuby
+    /// targets (`app.native_object_extend`), where `ActionView::ViewHelpers`
+    /// can render a form builder field whose field name is computed at
+    /// render time (`form.label "credentials_#{field.key}"`,
+    /// `cred.text_field field.key.to_sym`).
+    dynamic_form_fields: bool,
     app_has_custom_any: bool,
     app_has_own_blank: bool,
     ground_blank_calls: bool,
@@ -432,6 +438,7 @@ impl<'a> ViewLowerCtx<'a> {
             hidden_autocomplete: app.hidden_field_autocomplete,
             nested_attributes: std::rc::Rc::new(crate::lower::view::nested_attribute_associations(app)),
             form_with_entry: false,
+            dynamic_form_fields: app.native_object_extend,
             app_has_custom_any: app_has_custom_any(app),
             app_has_own_blank: app_has_own_blank(app),
             ground_blank_calls: false,
@@ -453,6 +460,11 @@ impl<'a> ViewLowerCtx<'a> {
     /// site, and the strict targets have neither the class nor mocha.
     pub fn observe_form_with_entry(mut self) -> Self {
         self.form_with_entry = true;
+        self
+    }
+
+    pub fn with_dynamic_form_fields(mut self, on: bool) -> Self {
+        self.dynamic_form_fields = on;
         self
     }
 
@@ -978,6 +990,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         hidden_autocomplete: lx.hidden_autocomplete,
         nested_attributes: lx.nested_attributes.clone(),
         form_with_entry: lx.form_with_entry,
+        dynamic_form_fields: lx.dynamic_form_fields,
         app_has_custom_any: lx.app_has_custom_any,
         app_has_own_blank: lx.app_has_own_blank,
         ground_blank_calls: lx.ground_blank_calls,
@@ -5786,79 +5799,172 @@ fn rewrite_lvalue(lv: &LValue, locals: &IvarLocals) -> LValue {
 /// because callers pass it by that name. Every other local is a
 /// positional param named by `safe_local` (`for` → `for_`).
 pub(crate) fn rewrite_local_assigns_to_locals(expr: &mut Expr, keywords: &[&str]) {
-    expr.node
-        .for_each_child_mut(&mut |c| rewrite_local_assigns_to_locals(c, keywords));
-    let param_var = |name: &str, span: Span| {
-        let local = if keywords.contains(&name) {
+    fn collect_local_assigns_and_writes(
+        e: &Expr,
+        la_keys: &mut std::collections::BTreeSet<String>,
+        writes: &mut crate::det::HashSet<String>,
+        all_vars: &mut crate::det::HashSet<String>,
+    ) {
+        if let Some(k) = local_assigns_key(e) {
+            la_keys.insert(k);
+        }
+        match &*e.node {
+            ExprNode::Var { name, .. } => {
+                all_vars.insert(name.as_str().to_string());
+            }
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
+                if let LValue::Var { name, .. } = target {
+                    writes.insert(name.as_str().to_string());
+                    all_vars.insert(name.as_str().to_string());
+                }
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for target in targets {
+                    if let LValue::Var { name, .. } = target {
+                        writes.insert(name.as_str().to_string());
+                        all_vars.insert(name.as_str().to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| collect_local_assigns_and_writes(c, la_keys, writes, all_vars));
+    }
+
+    let mut la_keys = std::collections::BTreeSet::new();
+    let mut writes = crate::det::HashSet::default();
+    let mut all_vars = crate::det::HashSet::default();
+    collect_local_assigns_and_writes(expr, &mut la_keys, &mut writes, &mut all_vars);
+
+    let local_name_for = |name: &str| -> String {
+        if keywords.contains(&name) {
             name.to_string()
         } else {
             crate::naming::safe_local(name)
-        };
-        Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from(local) })
+        }
     };
-    if let Some(read) = classify_local_assigns_read(expr) {
-        let span = expr.span;
-        match read {
-            LocalAssignsRead::Index(name) => {
-                *expr = param_var(&name, span);
-                return;
+
+    // If the template both reads `local_assigns[:x]` and reassigns local `x = ...`
+    // in its body, snapshot the incoming parameter into a collision-free local at
+    // entry so `local_assigns[:x]` keeps reading the caller-supplied value.
+    let mut snapshots: crate::det::HashMap<String, String> = crate::det::HashMap::default();
+    let mut prelude: Vec<Expr> = Vec::new();
+    for key in &la_keys {
+        let param_local = local_name_for(key);
+        if writes.contains(&param_local) {
+            let mut snap = format!("__rh_la_{param_local}");
+            while all_vars.contains(&snap) {
+                snap.push('_');
             }
-            LocalAssignsRead::Key(name) => {
-                let var = param_var(&name, span);
-                let is_nil = Expr::new(
-                    span,
-                    ExprNode::Send {
-                        recv: Some(var),
-                        method: Symbol::from("nil?"),
-                        args: Vec::new(),
-                        block: None,
-                        parenthesized: false,
-                    },
-                );
-                *expr = Expr::new(
-                    span,
-                    ExprNode::Send {
-                        recv: Some(is_nil),
-                        method: Symbol::from("!"),
-                        args: Vec::new(),
-                        block: None,
-                        parenthesized: false,
-                    },
-                );
-                return;
-            }
-            LocalAssignsRead::Fetch(name, default) => {
-                let var = param_var(&name, span);
-                let is_nil = Expr::new(
-                    span,
-                    ExprNode::Send {
-                        recv: Some(var.clone()),
-                        method: Symbol::from("nil?"),
-                        args: Vec::new(),
-                        block: None,
-                        parenthesized: false,
-                    },
-                );
-                *expr = Expr::new(
-                    span,
-                    ExprNode::If {
-                        cond: is_nil,
-                        then_branch: default,
-                        else_branch: var,
-                    },
-                );
-                return;
-            }
+            all_vars.insert(snap.clone());
+            prelude.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: LValue::Var { id: VarId(0), name: Symbol::from(snap.as_str()) },
+                    value: Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Var { id: VarId(0), name: Symbol::from(param_local.as_str()) },
+                    ),
+                },
+            ));
+            snapshots.insert(key.clone(), snap);
         }
     }
-    let reserved_read = match &*expr.node {
-        ExprNode::Var { name, .. } if crate::naming::is_reserved_local(name.as_str()) => {
-            Some(name.as_str().to_string())
+
+    fn walk(expr: &mut Expr, keywords: &[&str], snapshots: &crate::det::HashMap<String, String>) {
+        expr.node
+            .for_each_child_mut(&mut |c| walk(c, keywords, snapshots));
+        let param_var = |name: &str, span: Span, use_snapshot: bool| {
+            let local = if use_snapshot && let Some(snap) = snapshots.get(name) {
+                snap.clone()
+            } else if keywords.contains(&name) {
+                name.to_string()
+            } else {
+                crate::naming::safe_local(name)
+            };
+            Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from(local) })
+        };
+        if let Some(read) = classify_local_assigns_read(expr) {
+            let span = expr.span;
+            match read {
+                LocalAssignsRead::Index(name) => {
+                    *expr = param_var(&name, span, true);
+                    return;
+                }
+                LocalAssignsRead::Key(name) => {
+                    let var = param_var(&name, span, true);
+                    let is_nil = Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(var),
+                            method: Symbol::from("nil?"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    );
+                    *expr = Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(is_nil),
+                            method: Symbol::from("!"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    );
+                    return;
+                }
+                LocalAssignsRead::Fetch(name, default) => {
+                    let var = param_var(&name, span, true);
+                    let is_nil = Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(var.clone()),
+                            method: Symbol::from("nil?"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    );
+                    *expr = Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond: is_nil,
+                            then_branch: default,
+                            else_branch: var,
+                        },
+                    );
+                    return;
+                }
+            }
         }
-        _ => None,
-    };
-    if let Some(name) = reserved_read {
-        *expr = param_var(&name, expr.span);
+        let reserved_read = match &*expr.node {
+            ExprNode::Var { name, .. } if crate::naming::is_reserved_local(name.as_str()) => {
+                Some(name.as_str().to_string())
+            }
+            _ => None,
+        };
+        if let Some(name) = reserved_read {
+            *expr = param_var(&name, expr.span, false);
+        }
+    }
+
+    walk(expr, keywords, &snapshots);
+
+    if !prelude.is_empty() {
+        let original = std::mem::replace(expr, nil_lit());
+        let span = original.span;
+        match *original.node {
+            ExprNode::Seq { exprs } => {
+                prelude.extend(exprs);
+                *expr = Expr::new(span, ExprNode::Seq { exprs: prelude });
+            }
+            _ => {
+                prelude.push(original);
+                *expr = Expr::new(span, ExprNode::Seq { exprs: prelude });
+            }
+        }
     }
 }
 
@@ -6429,6 +6535,9 @@ pub(super) struct ViewCtx {
     /// `ActionView::Base.new.form_with` entry (Ruby family only — see
     /// `form_with::form_with_entry`).
     pub(super) form_with_entry: bool,
+    /// Render form-builder fields with a runtime-computed field name via
+    /// `ActionView::ViewHelpers.form_builder_field` (CRuby/JRuby only).
+    pub(super) dynamic_form_fields: bool,
     /// True when any app class/model/Data defines an instance `def any?`
     /// without defining `def empty?`; keeps untyped `x.any?` calls from
     /// being rewritten to `!x.empty?`.

@@ -3262,6 +3262,7 @@ mod tests {
             hidden_autocomplete: false,
             nested_attributes: Default::default(),
             form_with_entry: false,
+            dynamic_form_fields: false,
             app_has_custom_any: false,
             app_has_own_blank: false,
             ground_blank_calls: false,
