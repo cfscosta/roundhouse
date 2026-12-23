@@ -4847,12 +4847,13 @@ module ActiveRecord
         # runtime dispatch: hash values from untyped scope params can
         # be a record OR a collection, and only the runtime knows.
         # On a uuid column the id casts as any other value there does; an
-        # unsaved record's is nil (`uuid_record_key`), which is `IS NULL`.
+        # unsaved record's is nil (`record_key`), which is `IS NULL`.
         if uuid_query_column?(col)
-          key = uuid_record_key(val)
+          key = record_key(val)
           return key.nil? ? "#{qcol} IS NULL" : uuid_value_predicate(qcol, key)
         end
-        "#{qcol} = #{bind_literal(val._primary_key_value)}"
+        key = record_key(val)
+        key.nil? ? "#{qcol} IS NULL" : "#{qcol} = #{bind_literal(key)}"
       elsif enum_column?(own)
         # An enum label held in a variable (the literal ones were cast
         # when the app was lowered): its stored value, and a label no
@@ -4893,10 +4894,10 @@ module ActiveRecord
     # Range its own arm; one other value is an Equality (`= NULL` when it
     # is no uuid), and several a HomogeneousIn, which drops the values
     # that are no uuid and writes `IN (NULL)` when none is left.
-    # A record's id under a uuid column. An unsaved record has none, which
+    # A record's id. An unsaved record has none, which
     # Rails writes `IS NULL` (alone or as an IN list's nil arm); its
     # emitted id is "", which the cast would drop, so it reads as nil.
-    def uuid_record_key(record)
+    def record_key(record)
       key = record._primary_key_value
       record.new_record? && key.to_s.empty? ? nil : key
     end
@@ -5042,7 +5043,7 @@ module ActiveRecord
     def list_predicate(col, qcol, val)
       uuid = uuid_query_column?(col)
       own = own_column_name(col)
-      ids = val.map { |x| x.is_a?(Base) ? (uuid ? uuid_record_key(x) : x._primary_key_value) : column_bound_value(own, x) }
+      ids = val.map { |x| x.is_a?(Base) ? record_key(x) : column_bound_value(own, x) }
       limit = integer_query_limit(col)
       if ids.empty?
         "1=0"

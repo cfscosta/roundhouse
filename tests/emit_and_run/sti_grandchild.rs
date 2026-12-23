@@ -1,0 +1,102 @@
+//! A subclass of an STI subclass, a model nested in one, and an unsaved record in a hash condition. Expected values
+//! are ActiveRecord 8.1.4's for the same schema and models.
+
+const SCHEMA: &str = r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table "items", force: :cascade do |t|
+    t.string "name"
+    t.string "type"
+  end
+  create_table "item_parts", force: :cascade do |t|
+    t.string "label"
+  end
+  create_table "parts", force: :cascade do |t|
+    t.string "label"
+  end
+  create_table "owners", id: :string, force: :cascade do |t|
+    t.string "label"
+  end
+end
+"#;
+
+fn app() -> super::emit_and_run::Overlay {
+    super::emit_and_run::empty_app()
+        .write("db/schema.rb", SCHEMA)
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+        .write(
+            "app/models/item.rb",
+            "class Item < ApplicationRecord\n  def self.named(value) = where(name: value).map(&:id)\nend\n",
+        )
+        .write("app/models/special.rb", "class Special < Item\nend\n")
+        .write("app/models/premium.rb", "class Premium < Special\nend\n")
+        .write("app/models/premium/seal.rb", "class Premium::Seal < ApplicationRecord\n  self.table_name = \"parts\"\nend\n")
+        .write("app/models/special/part.rb", "class Special::Part < ApplicationRecord\nend\n")
+        .write("app/models/owner.rb", "class Owner < ApplicationRecord\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+}
+
+/// `Premium` ran the constructor it inherits, which wrote "Special" (#2261).
+#[test]
+fn a_subclass_of_a_subclass_stamps_its_own_name() {
+    let run = app().run_ruby(
+        r##"saved = Premium.create!(name: "p")
+got = [
+  Premium.new.type, Special.new.type, Premium.new(type: "Special").type, Premium.new("type" => "Special").type,
+  saved.type, Item.find(saved.id).class.name, Special.create!(name: "s").type, Special.count, Premium.count
+]
+want = ["Premium", "Special", "Special", "Special", "Premium", "Premium", "Special", 2, 1]
+raise "got #{got.inspect}" unless got == want
+got = [Special::Part.table_name, Premium::Seal.table_name]
+raise "tables #{got.inspect}" unless got == ["item_parts", "parts"]
+puts "grandchild passed"
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("grandchild passed"), "{}", run.stdout);
+}
+
+/// An unsaved record's key is nil, so its column `IS NULL`: a String key read as "" (#2277).
+#[test]
+fn an_unsaved_record_in_a_condition_is_null() {
+    let run = app().run_ruby(
+        r##"none = Item.create!(name: nil)
+blank = Item.create!(name: "")
+kept = Item.create!(name: "k1")
+owner = Owner.new
+owner.id = "k1"
+got = [Item.named(Owner.new), Item.named([Owner.new, "k1"]), Item.named(owner), Item.named(blank)]
+want = [[none.id], [none.id, kept.id], [kept.id], []]
+raise "got #{got.inspect}" unless got == want
+puts "unsaved passed"
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("unsaved passed"), "{}", run.stdout);
+}
+
+/// `request.patch?` after a form's `_method` override, as Rack::MethodOverride leaves it (#2028).
+#[test]
+fn an_overridden_verb_is_the_requests() {
+    let run = super::emit_and_run::real_blog()
+        .edit("config/routes.rb", "  root \"articles#index\"\n", "  root \"articles#index\"\n  match \"verb\", to: \"verbs#show\", via: [:post, :patch]\n")
+        .write(
+            "app/controllers/verbs_controller.rb",
+            "class VerbsController < ActionController::Base\n  skip_forgery_protection\n\n  def show\n    render plain: [request.post?, request.patch?, request.request_method].inspect\n  end\nend\n",
+        )
+        .run_ruby(
+            r##"require "stringio"
+def post(body)
+  env = {
+    "REQUEST_METHOD" => "POST", "PATH_INFO" => "/verb", "QUERY_STRING" => "", "HTTP_ACCEPT" => "text/html",
+    "CONTENT_TYPE" => "application/x-www-form-urlencoded", "CONTENT_LENGTH" => body.bytesize.to_s
+  }
+  answer = Main.dispatch_core(env, StringIO.new(body))[1]
+  answer.is_a?(Array) ? answer.join : answer.to_s
+end
+got = [post("a=1"), post("_method=patch")]
+raise "got #{got.inspect}" unless got == ['[true, false, "POST"]', '[false, true, "PATCH"]']
+puts "verb passed"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("verb passed"), "{}", run.stdout);
+}
