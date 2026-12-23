@@ -15,6 +15,7 @@
 # `RouteTable`: a nested `RouteTable` hides the emitted top-level
 # `RouteTable` that `recognize_path` reads.
 require "uri"
+require "openssl"
 
 module ActionController
   # Raised by `recognize_path` for a verb that Rails does not accept.
@@ -31,6 +32,43 @@ module Rails
 
     def routes
       RouteSet
+    end
+
+    # Rails' `ActiveSupport::CachingKeyGenerator` backed by PBKDF2-HMAC-SHA256
+    # over `secret_key_base` (Rails 8.1 default digest and 1000 iterations).
+    # Cached at the class level because `Rails.application` allocates a fresh
+    # `Application` wrapper on each call; secret is snapshotted (`dup.freeze`)
+    # so in-place mutations (`Rails.secret_key_base.replace(...)`) invalidate.
+    def key_generator
+      Rails::Application.cached_key_generator(secret_key_base.to_s)
+    end
+
+    def self.cached_key_generator(secret)
+      if @key_generator.nil? || @key_generator_secret != secret
+        snapshot = secret.dup.freeze
+        @key_generator_secret = snapshot
+        @key_generator = KeyGenerator.new(snapshot)
+      end
+      @key_generator
+    end
+
+    class KeyGenerator
+      def initialize(secret, iterations: 1000)
+        @secret = secret
+        @iterations = iterations
+        @cache = {}
+      end
+
+      def generate_key(salt, key_size = 64)
+        key = [salt.to_s, key_size]
+        @cache[key] ||= OpenSSL::KDF.pbkdf2_hmac(
+          @secret,
+          salt: salt.to_s,
+          iterations: @iterations,
+          length: key_size,
+          hash: "SHA256"
+        )
+      end
     end
 
     # Rack interface (`Puma::Server.new(Rails.application, ...)`): lazily
