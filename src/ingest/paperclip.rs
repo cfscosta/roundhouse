@@ -39,6 +39,32 @@ pub(crate) fn reads(model: &Model, attribute: &Symbol) -> bool {
     model.body.iter().any(|item| matches!(item, ModelBodyItem::Method { method, .. } if method.name.as_str() == options && method.receiver == crate::dialect::MethodReceiver::Class))
 }
 
+/// The attachment and options of a method written here to hold them.
+pub(crate) fn declaration(method: &crate::dialect::MethodDef) -> Option<(&str, &Expr)> {
+    let name = method.name.as_str().strip_prefix('_')?.strip_suffix("_attachment_options")?;
+    match &*method.body.node {
+        ExprNode::OpAssign { value, .. } => Some((name, value)),
+        ExprNode::Seq { exprs } => match exprs.as_slice() {
+            [only] => match &*only.node {
+                ExprNode::OpAssign { value, .. } => Some((name, value)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether the method was written here for one of the model's attachments.
+pub(crate) fn written(model: &Model, method: &crate::dialect::MethodDef) -> bool {
+    let own = method.name.as_str();
+    model.body.iter().any(|item| {
+        let ModelBodyItem::Method { method: holder, .. } = item else { return false };
+        let Some((name, _)) = declaration(holder) else { return false };
+        own == holder.name.as_str() || own.strip_suffix(['?', '=']).unwrap_or(own) == name || own.starts_with(&format!("_validate_{name}_attachment_"))
+    })
+}
+
 pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     if !locked(app) {
         return;

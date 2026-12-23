@@ -73,3 +73,12 @@ fn a_default_that_reads_a_local_is_reported() {
     let errors = app().write("config/application.rb", config).check_errors();
     assert!(errors.iter().any(|e| e.contains("config/application.rb reads a local variable")), "{errors:#?}");
 }
+
+/// Roda's tree has neither the gem nor its runtime: the declaration stays for a person to convert.
+#[test]
+fn a_roda_tree_keeps_the_declaration_to_convert() {
+    let (emitted, _) = app().emit(roundhouse::project::BuildTarget::Roda);
+    let pic = std::fs::read_to_string(emitted.join("models/pic.rb")).unwrap();
+    assert!(pic.contains("# ROUNDHOUSE-TODO: unconverted: has_attached_file :photo, "), "{pic}");
+    assert!(!pic.contains("Paperclip::"), "{pic}");
+}

@@ -551,6 +551,14 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                     scope.name
                 ));
             }
+            // Written for a `has_attached_file`, over a runtime this tree does not ship: the declaration instead, once.
+            ModelBodyItem::Method { method, .. } if crate::ingest::paperclip::written(model, method) => {
+                if let Some((name, options)) = crate::ingest::paperclip::declaration(method) {
+                    for l in format!("has_attached_file :{name}, {}", emit_expr(options)).lines() {
+                        lines.push(format!("  # ROUNDHOUSE-TODO: unconverted: {l}"));
+                    }
+                }
+            }
             ModelBodyItem::Method { method, .. } => {
                 // Plain instance methods carry over verbatim — Sequel
                 // models are ordinary Ruby classes.
