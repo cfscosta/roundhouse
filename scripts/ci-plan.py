@@ -1235,8 +1235,8 @@ def select(
         jobs.append("compare-extra")
     # Not on a push: the scheduled Full validation compiles every target there.
     shared = [path for path in paths if path.startswith(STRICT_COMPILE_INPUTS)] if pull_request else []
-    # A target compare already selected is emitted and built there.
-    strict_compile = [t for t in STRICT_COMPILE_TARGETS if t not in targets] if shared else []
+    # Only what the required compare builds is left out: a target compare-extra selected may fail there and stay green.
+    strict_compile = [t for t in STRICT_COMPILE_TARGETS if t not in compare] if shared else []
     if strict_compile:
         jobs.append("strict-compile")
         reasons.append(f"{shared[0]}: shared by every target, so {', '.join(strict_compile)} must still compile")

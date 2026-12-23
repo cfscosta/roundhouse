@@ -84,8 +84,9 @@ inputs keep Spinel too). Apply `ci:full` when a workflow edit must prove
 the Ruby floor. Analyzer/lowerer changes do not automatically select every
 target. A pull request that changes `runtime/ruby/` or `src/lower/` does run
 `strict-compile` (required): real-blog is emitted for Rust, Swift and Elixir and
-compiled, without the HTTP comparison or framework suites, and a target
-`compare` already builds is left out. Pushes to main and focus labels do not
+compiled, without the HTTP comparison or framework suites, and Rust is
+left out where the required `compare` already builds it (`compare-extra` is
+advisory, so its targets are not). Pushes to main and focus labels do not
 select it. CLI help and other `src/bin/roundhouse.rs` edits stay on the Ruby
 floor.
 The planner diffs the PR merge tree (or the PR head) against its base,

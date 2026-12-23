@@ -303,13 +303,17 @@ class Routing(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertNotIn("strict-compile", ci.select([path], pull_request=True)["jobs"])
 
-    def test_strict_compile_leaves_out_what_compare_already_builds(self):
+    def test_strict_compile_leaves_out_only_what_a_required_job_builds(self):
         plan = ci.select(["src/lower/rails.rs", "src/emit/rust.rs"], pull_request=True)
         self.assertEqual(plan["compare"], ["rust"])
         self.assertEqual(plan["strict_compile"], ["swift", "elixir"])
         full = ci.select(["src/lower/rails.rs"], full=True, pull_request=True)
-        self.assertEqual(full["strict_compile"], [])
-        self.assertNotIn("strict-compile", full["jobs"])
+        self.assertEqual(full["strict_compile"], ["swift", "elixir"])
+        # compare-extra builds Swift and Elixir here, but is advisory.
+        extras = ci.select(["runtime/ruby/action_controller/base.rb"], pull_request=True)
+        self.assertIn("compare-extra", extras["advisory"])
+        self.assertEqual(extras["strict_compile"], ci.STRICT_COMPILE_TARGETS)
+        self.assertIn("strict-compile", extras["required"])
 
     def test_a_failed_strict_compile_fails_the_summary(self):
         plan = ci.select(["src/lower/rails.rs"], pull_request=True)
