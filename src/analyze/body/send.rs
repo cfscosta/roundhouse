@@ -2949,6 +2949,24 @@ impl<'a> BodyTyper<'a> {
                     }
                     if !kernel_class_side && !class_dynamic_finder && let Some(ty) = cls.instance_methods.get(method) {
                         if !controller_writer || instance_receiver {
+                            // `Data#to_h { |k, v| [k2, v2] }` returns a Hash keyed
+                            // by the block's pair, not the no-block Symbol-keyed Hash.
+                            if method.as_str() == "to_h"
+                                && let Some(ret) = block_ret
+                                && cls.parent.as_ref().is_some_and(|p| p.0.as_str() == "Data")
+                                && matches!(ty, Ty::Hash { key, .. } if **key == Ty::Sym)
+                            {
+                                return match to_h_pair_types(ret) {
+                                    Some((k, v)) => Ty::Hash {
+                                        key: std::sync::Arc::new(k),
+                                        value: std::sync::Arc::new(v),
+                                    },
+                                    None => Ty::Hash {
+                                        key: std::sync::Arc::new(Ty::Untyped),
+                                        value: std::sync::Arc::new(Ty::Untyped),
+                                    },
+                                };
+                            }
                             return unwrap_fn_ret(&subst(ty));
                         }
 
