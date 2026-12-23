@@ -1133,6 +1133,12 @@ pub const BOOT_CONFIGURED: &[(&str, &str)] = &[
     ("rails_pulse", "RailsPulse"),
 ];
 
+/// A class of a gem whose whole surface is the runtime under `runtime/gems/`: a method it lacks is an error, not a call
+/// the gem might answer.
+pub fn is_runtime_class(name: &str) -> bool {
+    name == "Paperclip::Attachment" || name.strip_prefix("Aws::S3::").is_some_and(|class| !class.contains("::"))
+}
+
 pub fn fate_of(name: &str) -> GemFate {
     if PRELOADED.iter().any(|(feature, _, _)| *feature == name) {
         return GemFate::Stdlib;
