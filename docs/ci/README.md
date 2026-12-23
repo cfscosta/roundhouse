@@ -239,9 +239,14 @@ a dry run: nothing is pushed and no issue is touched.
 
 On one Spinel revision, an emitted tree that did not change compiles to the
 binary it did before. The `spinel-toolchain` shards keep each binary under
-a name made of the Spinel revision, the runner image, the compiler flags and
-every file of the tree, and take it instead of compiling when that name is
-already there (`objects` in `tests/support/emit_and_run/harness.rs`). The
+a name made of the Spinel revision, the runner image, the compiler flags, the
+compiler's switches in the environment, and every file the contract loads,
+and take it instead of compiling when that name is already there (`objects`
+in `tests/support/emit_and_run/harness.rs`). What a contract loads is the
+compiler's own answer (`spinel --dump-load-graph`), with the signatures of
+the tree added under `--rbs`; a file in the tree that no contract loads, as
+`test/test_helper.rb`, changes no name. When the compiler gives no load
+graph, the name is made of every file of the tree. The
 test still runs each time: what is skipped is its compile, which is most of
 its seconds.
 
