@@ -73,6 +73,31 @@ puts "unsaved passed"
     assert!(run.stdout.contains("unsaved passed"), "{}", run.stdout);
 }
 
+/// `current.update!(…)` over a method that loads the record on each call wrote one record and saved another (#2681).
+#[test]
+fn an_update_on_a_computed_record_is_saved() {
+    let run = super::emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "  validates :title, presence: true\n",
+            "  validates :title, presence: true\n\n  def latest\n    comments.last\n  end\n\n  def rename(name)\n    latest.update!(commenter: name)\n  end\n\n  def soften(text)\n    latest.update(body: text)\n  end\n",
+        )
+        .run_ruby(
+            r##"article = Article.create!(title: "Title", body: "A body long enough")
+Comment.create!(article_id: article.id, commenter: "one", body: "b")
+article = Article.find(article.id)
+answer = article.rename("two")
+soft = article.soften("c")
+stored = Comment.last
+got = [answer.commenter, soft, stored.commenter, stored.body]
+raise "got #{got.inspect}" unless got == ["two", true, "two", "c"]
+puts "computed passed"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("computed passed"), "{}", run.stdout);
+}
+
 /// `request.patch?` after a form's `_method` override, as Rack::MethodOverride leaves it (#2028).
 #[test]
 fn an_overridden_verb_is_the_requests() {
