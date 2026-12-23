@@ -1961,6 +1961,7 @@ pub(crate) fn insert_framework_stubs(
         "content_tag",
         "concat",
         "class_names",
+        "token_list",
     ];
     for name in html_helpers {
         // Loose signature: variadic kwargs (Untyped) → String. The
@@ -2020,6 +2021,14 @@ pub(crate) fn insert_framework_stubs(
             fn_sig(vec![(Symbol::from("name"), Ty::Sym)], option_string.clone()),
         );
     }
+    vh.class_methods.insert(
+        Symbol::from("turbo_frame_request?"),
+        fn_sig(vec![], Ty::Bool),
+    );
+    vh.class_methods.insert(
+        Symbol::from("turbo_frame_request_id"),
+        fn_sig(vec![], option_string.clone()),
+    );
     vh.class_methods.insert(
         Symbol::from("render_yield"),
         fn_sig(vec![(Symbol::from("value"), Ty::Untyped)], Ty::Str),
