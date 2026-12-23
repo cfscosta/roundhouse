@@ -8429,10 +8429,9 @@ fn ingest_included_filter_statement(
     let refusal = |message: String| (module.clone(), file.to_string(), message);
     match super::controller::parse_filter_call(inner, file) {
         Ok(Some(fs)) => filters.extend(fs),
-        // `parse_filter_call` itself only returns `Err` for a
-        // non-literal `only:`/`except:` (refused rather than
-        // silently applied to every action -- that function's
-        // doc comment).
+        // `parse_filter_call` returns `Err` for a scope or condition
+        // it cannot read (refused rather than silently applied to
+        // every action -- that function's doc comment).
         Err(err) => refusals.push(refusal(match err {
             IngestError::Unsupported { message, .. } => message,
             other => other.to_string(),

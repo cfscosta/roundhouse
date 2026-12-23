@@ -298,6 +298,10 @@ mod interpolated_constantize;
 mod built_predicate_send_app;
 #[path = "spinel_toolchain/built_predicate_send.rs"]
 mod built_predicate_send;
+#[path = "support/built_accessor_send_app.rs"]
+mod built_accessor_send_app;
+#[path = "spinel_toolchain/built_accessor_send.rs"]
+mod built_accessor_send;
 #[path = "spinel_toolchain/index_with.rs"]
 mod index_with;
 #[path = "support/redirect_back_host_app.rs"]
