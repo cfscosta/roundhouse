@@ -909,6 +909,20 @@ pub(super) fn unrollable(stmt: &Node<'_>, named: &HashSet<String>) -> bool {
     plan(stmt, "", named, false, false).is_some()
 }
 
+/// Whether `stmt` is written as a loop whose block defines methods
+/// (`X.each { |x| define_method(…) { … } }`), whether or not its
+/// constant resolves: the shape a `Data.define` block admits as a
+/// candidate, before the scopes that unroll it are known.
+pub(super) fn defining_loop_shape(stmt: &Node<'_>) -> bool {
+    let Some(call) = stmt.as_call_node() else { return false };
+    constant_id_str(&call.name()) == "each"
+        && call.arguments().is_none()
+        && call.receiver().is_some()
+        && call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()).is_some_and(|body| {
+            flatten_statements(body).iter().any(|s| s.as_call_node().is_some_and(|c| defining_call(&c, false).is_some()))
+        })
+}
+
 /// The names `private :a, :b`-style markers in `statements` set the
 /// visibility of.
 pub(super) fn named_visibility(statements: &[Node<'_>]) -> HashSet<String> {
