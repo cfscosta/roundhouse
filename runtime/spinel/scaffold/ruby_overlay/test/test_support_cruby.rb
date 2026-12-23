@@ -1485,14 +1485,16 @@ module RoundhouseTestStubWhere
     end
     if sym == :where && is_a?(Class) && defined?(ActiveRecord::Base) && self < ActiveRecord::Base
       if val_or_callable.respond_to?(:call)
+        target_model = self
         inner_callable = val_or_callable
         val_or_callable = lambda do |*a, **kw, &b|
-          prev_in = Thread.current[:__rh_in_where_stub]
-          Thread.current[:__rh_in_where_stub] = true
+          active = (Thread.current[:__rh_in_where_stub] ||= {}.compare_by_identity)
+          prev_in = active[target_model]
+          active[target_model] = true
           begin
             kw.empty? ? inner_callable.call(*a, &b) : inner_callable.call(*a, **kw, &b)
           ensure
-            Thread.current[:__rh_in_where_stub] = prev_in
+            prev_in ? (active[target_model] = prev_in) : active.delete(target_model)
           end
         end
       end
@@ -1513,12 +1515,13 @@ Object.prepend(RoundhouseTestStubWhere) if Object.method_defined?(:stub)
 if defined?(ActiveRecord::Relation)
   module RoundhouseRelationStubWhere
     def where(condition = nil, *args, **kwargs)
-      if !Thread.current[:__rh_in_where_stub] &&
+      active = Thread.current[:__rh_in_where_stub]
+      if !(active && active[@model]) &&
          !RoundhouseTestStubWhere::STUBBED_WHERE.empty? &&
          RoundhouseTestStubWhere::STUBBED_WHERE[@model] &&
          @wheres.empty? && @joins.empty? && @orders.empty? &&
-         @limit.nil? && @offset.nil? && @select_sql.nil? && @group_sql.nil? &&
-         @having.empty? && @from.nil? && !@distinct && !@null
+         @limit.nil? && @offset.nil? && @select_sql.nil? && @groups.empty? &&
+         @havings.empty? && @from.nil? && !@distinct && !@null
         return kwargs.empty? ? @model.where(condition, *args) : (condition.nil? ? @model.where(**kwargs) : @model.where(condition, *args, **kwargs))
       end
       kwargs.empty? ? super(condition, *args) : (condition.nil? ? super(kwargs) : super(condition, *args, kwargs))

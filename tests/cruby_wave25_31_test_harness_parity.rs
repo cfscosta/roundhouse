@@ -173,12 +173,30 @@ class RpcControllerTest < ActionDispatch::IntegrationTest
     assert_equal "draft", seen
 
     # Regression: re-entrant stub calling ActiveRecord::Relation.new(Post).where
-    # inside the stub body does not infinitely recurse.
+    # inside the stub body does not infinitely recurse, fresh Relation.where
+    # routes to the stub using @groups/@havings (no NoMethodError), grouped
+    # relations bypass the stub, and a nested stub on another model still fires.
     calls = 0
     Post.stub(:where, ->(*args, **kw) { calls += 1; ActiveRecord::Relation.new(Post).where(*args, **kw) }) do
       Post.where(status: "draft").to_a
     end
     assert_equal 1, calls
+
+    direct_seen = nil
+    Post.stub(:where, ->(status:) { direct_seen = status; ["direct"] }) do
+      assert_equal ["direct"], ActiveRecord::Relation.new(Post).where(status: "fresh")
+      grouped_rel = ActiveRecord::Relation.new(Post).group(:status).where(status: "grouped")
+      assert_kind_of ActiveRecord::Relation, grouped_rel
+    end
+    assert_equal "fresh", direct_seen
+
+    nested_author = nil
+    Author.stub(:where, ->(name:) { nested_author = name; ["stubbed-author"] }) do
+      Post.stub(:where, ->(*_a, **_kw) { ActiveRecord::Relation.new(Author).where(name: "Grace") }) do
+        assert_equal ["stubbed-author"], ActiveRecord::Relation.new(Post).where(status: "nested")
+      end
+    end
+    assert_equal "Grace", nested_author
   end
 
   test "scoped has_many create! preserves scope attributes and order-only keeps owner cache fresh" do
