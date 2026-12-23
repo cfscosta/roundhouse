@@ -632,6 +632,40 @@ fn rewrite_tag_send(
     if !is_tag_helper(recv) {
         return;
     }
+    if matches!(method.as_str(), "public_send" | "send" | "__send__") {
+        let Some(name_expr) = args.first().cloned() else {
+            return;
+        };
+        let rest = &args[1..];
+        let (content, opts) = match rest.last() {
+            Some(last)
+                if matches!(&*last.node, ExprNode::Hash { .. } | ExprNode::KeywordSplat { .. })
+                    || (last.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0)
+                    || is_kwsplat_merge_chain(last) =>
+            {
+                let mut opt_expr = match &*last.node {
+                    ExprNode::KeywordSplat { value } => value.clone(),
+                    _ => last.clone(),
+                };
+                opt_expr.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+                (rest[..rest.len() - 1].first().cloned(), Some(opt_expr))
+            }
+            Some(first) => (Some(first.clone()), None),
+            None => (None, None),
+        };
+        let block = block.clone();
+        *expr = content_tag_fallback_expr(
+            name_expr,
+            content,
+            opts,
+            block,
+            expr.span,
+            qualify_capture,
+            mark_html_safe,
+            cap_counter,
+        );
+        return;
+    }
     let name = match method.as_str() {
         n if is_html_element(n) => n.to_string(),
         n if is_custom_element(n) => n.replace('_', "-"),
@@ -1513,36 +1547,143 @@ fn content_tag_fallback(
     span: crate::span::Span,
     qualify_capture: bool,
     mark_html_safe: bool,
-    mut cap_counter: Option<&mut usize>,
+    cap_counter: Option<&mut usize>,
 ) -> Expr {
     let mut sym = Expr::new(
         span,
         ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } },
     );
     sym.ty = Some(crate::ty::Ty::Sym);
-    let body = match (block, content) {
+    content_tag_fallback_expr(
+        sym,
+        content,
+        opts,
+        block,
+        span,
+        qualify_capture,
+        mark_html_safe,
+        cap_counter,
+    )
+}
+
+fn is_pure_tag_arg(expr: &Expr) -> bool {
+    matches!(&*expr.node, ExprNode::Lit { .. } | ExprNode::Var { .. })
+}
+
+fn content_tag_fallback_expr(
+    name_expr: Expr,
+    content: Option<Expr>,
+    opts: Option<Expr>,
+    block: Option<Expr>,
+    span: crate::span::Span,
+    qualify_capture: bool,
+    mark_html_safe: bool,
+    mut cap_counter: Option<&mut usize>,
+) -> Expr {
+    let wrap_safe = |call: Expr| if mark_html_safe { html_safe(call, span) } else { call };
+    let mut built = match (block, content) {
         (Some(block), Some(content)) if matches!(&*block.node, ExprNode::Var { .. }) => {
-            let given = Expr::new(span, ExprNode::Send { recv: Some(block.clone()), method: Symbol::from("nil?"), args: vec![], block: None, parenthesized: false });
-            let captured = Expr::new(span, ExprNode::Send {
-                recv: qualify_capture.then(|| {
-                    Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] })
-                }),
-                method: Symbol::from("capture"),
-                args: vec![],
-                block: Some(block),
-                parenthesized: false,
+            // When `block` is a runtime variable (`&block`), select the escaping
+            // `content_tag` helper if `block.nil?` and `content_tag_html` only
+            // when a block is actually captured, evaluating `name_expr` and
+            // `opts` at most once.
+            let mut preamble = Vec::new();
+            let name_ref = if is_pure_tag_arg(&name_expr) {
+                name_expr
+            } else {
+                let sym = Symbol::from("__rh_ct_name");
+                preamble.push(Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: sym.clone() },
+                        value: name_expr,
+                    },
+                ));
+                Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: sym })
+            };
+            let opts_ref = opts.map(|o| {
+                if is_pure_tag_arg(&o) {
+                    o
+                } else {
+                    let sym = Symbol::from("__rh_ct_opts");
+                    preamble.push(Expr::new(
+                        span,
+                        ExprNode::Assign {
+                            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: sym.clone() },
+                            value: o,
+                        },
+                    ));
+                    Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: sym })
+                }
             });
-            Expr::new(span, ExprNode::If { cond: given, then_branch: content, else_branch: captured })
+            let mut nil_args = vec![name_ref.clone(), content];
+            let mut blk_args = vec![
+                name_ref,
+                Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: qualify_capture.then(|| {
+                            Expr::new(
+                                span,
+                                ExprNode::Const {
+                                    path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")],
+                                },
+                            )
+                        }),
+                        method: Symbol::from("capture"),
+                        args: vec![],
+                        block: Some(block.clone()),
+                        parenthesized: false,
+                    },
+                ),
+            ];
+            if let Some(o) = opts_ref {
+                nil_args.push(o.clone());
+                blk_args.push(o);
+            }
+            let given = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(block),
+                    method: Symbol::from("nil?"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let branch = Expr::new(
+                span,
+                ExprNode::If {
+                    cond: given,
+                    then_branch: wrap_safe(view_helpers_call("content_tag", nil_args)),
+                    else_branch: wrap_safe(view_helpers_call("content_tag_html", blk_args)),
+                },
+            );
+            if preamble.is_empty() {
+                branch
+            } else {
+                preamble.push(branch);
+                Expr::new(span, ExprNode::Seq { exprs: preamble })
+            }
         }
-        (Some(block), _) => capture_call_with(block, span, qualify_capture, cap_counter.as_deref_mut()),
-        (None, content) => content.unwrap_or_else(|| lit_str(String::new())),
+        (Some(block), _) => {
+            let mut args = vec![
+                name_expr,
+                capture_call_with(block, span, qualify_capture, cap_counter.as_deref_mut()),
+            ];
+            if let Some(opts) = opts {
+                args.push(opts);
+            }
+            wrap_safe(view_helpers_call("content_tag_html", args))
+        }
+        (None, content) => {
+            let mut args = vec![name_expr, content.unwrap_or_else(|| lit_str(String::new()))];
+            if let Some(opts) = opts {
+                args.push(opts);
+            }
+            wrap_safe(view_helpers_call("content_tag", args))
+        }
     };
-    let mut args = vec![sym, body];
-    if let Some(opts) = opts {
-        args.push(opts);
-    }
-    let call = view_helpers_call("content_tag", args);
-    let mut built = if mark_html_safe { html_safe(call, span) } else { call };
     // QUALIFY HERE, not at the call sites. `view_helpers_call` builds a bare
     // `ViewHelpers.<m>`, and the emitted tree defines the module only as
     // `ActionView::ViewHelpers` — there is no top-level alias. The inline
