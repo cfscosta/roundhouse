@@ -38,7 +38,8 @@ end
         .write("app/models/doc.rb", "class Doc < ApplicationRecord\nend\n")
         .write("app/models/plain.rb", "class Plain < ApplicationRecord\n  self.lock_optimistically = false\nend\n")
         .write("app/models/paper.rb", "class Paper < ApplicationRecord\n  self.locking_column = \"revision\"\nend\n")
-        .write("app/models/loose.rb", "class Loose < Plain\n  self.table_name = \"looses\"\nend\n")
+        .write("app/models/loose.rb", "class Loose < Unlocked\nend\n")
+        .write("app/models/unlocked.rb", "class Unlocked < ApplicationRecord\n  self.abstract_class = true\n  self.lock_optimistically = false\nend\n")
         .write("app/models/note.rb", "class Note < ApplicationRecord\n  self.locking_column = :revision\nend\n")
 }
 

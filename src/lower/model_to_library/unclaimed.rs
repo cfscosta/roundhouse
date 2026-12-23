@@ -367,8 +367,7 @@ fn calls(
         if name == "abstract_class=" && super::markers::is_literal_abstract_class_write(expr) {
             continue;
         }
-        // Not on an abstract class, whose children would not see it.
-        if super::adapter_emit::locking::is_setting(expr) && !super::markers::is_abstract_class(model) {
+        if super::adapter_emit::locking::is_setting(expr) {
             continue;
         }
         // `include Notifications` — a model concern, spliced by the
