@@ -44,6 +44,10 @@ EXTRA_COMPARE_TARGETS = [
     t for t in TARGETS if t not in {"rust", "typescript", "ruby", "jruby"}
 ]
 COMPARE_TARGETS = ["rust", "typescript"]
+# The strict targets whose emitted real-blog a pull request compiles when it changes what every target is
+# emitted from. Not all nine typed or extra languages: each is one more runner on every such pull request.
+STRICT_COMPILE_TARGETS = ["rust", "swift", "elixir"]
+STRICT_COMPILE_INPUTS = ("runtime/ruby/", "src/lower/")
 FLOOR_SMOKE_TARGETS = ["rust", "typescript", "ruby", "jruby"]
 # PR floor: the Ruby shape plus the two pinned apps. Extra languages,
 # Rust/TS compare, WASM, and Spinel are not in this list. Both app lanes
@@ -1018,6 +1022,7 @@ def select(
     focus_compare=(),
     publish=False,
     project_scope=None,
+    pull_request=False,
 ):
     focus_extras = tuple(focus_extras or ())
     focus_compare = tuple(focus_compare or ())
@@ -1228,6 +1233,13 @@ def select(
         jobs.append("compare")
     if extra:
         jobs.append("compare-extra")
+    # Not on a push: the scheduled Full validation compiles every target there.
+    shared = [path for path in paths if path.startswith(STRICT_COMPILE_INPUTS)] if pull_request else []
+    # A target compare already selected is emitted and built there.
+    strict_compile = [t for t in STRICT_COMPILE_TARGETS if t not in targets] if shared else []
+    if strict_compile:
+        jobs.append("strict-compile")
+        reasons.append(f"{shared[0]}: shared by every target, so {', '.join(strict_compile)} must still compile")
     if "jruby" in targets:
         jobs.append("compare-jruby")
     if wasm or "typescript" in targets:
@@ -1272,6 +1284,7 @@ def select(
     )
     # (a shared code-generation path promotes the plan to full here, past the caller's labels)
     plan["full"] = full
+    plan["strict_compile"] = strict_compile
     return plan
 
 
@@ -2010,6 +2023,7 @@ def main():
         focus_compare=focus_compare,
         publish=publish,
         project_scope=project_scope,
+        pull_request=event_name == "pull_request",
     )
     if reason:
         plan["reasons"].append(reason)
@@ -2035,6 +2049,7 @@ def main():
             "jobs": plan["jobs"],
             "extra-compare": plan["extra_compare"],
             "compare": plan["compare"],
+            "strict-compile": plan.get("strict_compile", []),
             "spinel-tests": plan["spinel_tests"],
             "spinel-gems": plan["spinel_gems"],
             "spinel-framework-shards": plan["spinel_framework_shards"],

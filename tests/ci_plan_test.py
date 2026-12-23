@@ -290,6 +290,34 @@ class Routing(unittest.TestCase):
         self.assertNotIn("browser-smoke-typescript", plan["jobs"])
         self.assertNotIn("compare-extra", plan["jobs"])
 
+    def test_a_pull_request_changing_shared_code_compiles_the_strict_targets(self):
+        for path in ["runtime/ruby/active_record.rb", "runtime/ruby/active_record.rbs", "src/lower/rails.rs"]:
+            with self.subTest(path=path):
+                plan = ci.select([path], pull_request=True)
+                self.assertEqual(plan["strict_compile"], ci.STRICT_COMPILE_TARGETS)
+                self.assertIn("strict-compile", plan["required"])
+                push = ci.select([path])
+                self.assertEqual(push["strict_compile"], [])
+                self.assertNotIn("strict-compile", push["jobs"])
+        for path in ["src/analyze/call.rs", "runtime/spinel/net_http.rb", "docs/ci/README.md"]:
+            with self.subTest(path=path):
+                self.assertNotIn("strict-compile", ci.select([path], pull_request=True)["jobs"])
+
+    def test_strict_compile_leaves_out_what_compare_already_builds(self):
+        plan = ci.select(["src/lower/rails.rs", "src/emit/rust.rs"], pull_request=True)
+        self.assertEqual(plan["compare"], ["rust"])
+        self.assertEqual(plan["strict_compile"], ["swift", "elixir"])
+        full = ci.select(["src/lower/rails.rs"], full=True, pull_request=True)
+        self.assertEqual(full["strict_compile"], [])
+        self.assertNotIn("strict-compile", full["jobs"])
+
+    def test_a_failed_strict_compile_fails_the_summary(self):
+        plan = ci.select(["src/lower/rails.rs"], pull_request=True)
+        needs = {job: {"result": "success"} for job in [*plan["jobs"], "plan", "compact-required"]}
+        self.assertEqual(ci.check_results(plan, needs)[0], [])
+        needs["strict-compile"]["result"] = "failure"
+        self.assertTrue(any("strict-compile" in f for f in ci.check_results(plan, needs)[0]))
+
     def test_writebook_inventory_is_not_selected_by_paths_or_full_validation(self):
         for paths, options in [
             (["tests/writebook.rs"], {}),

@@ -82,7 +82,11 @@ CI files, Cargo manifests, `src/project.rs`, and unknown changed inputs do
 inputs keep Spinel too). Apply `ci:full` when a workflow edit must prove
 `compare-extra` / `smoke` steps. Changes only to CI contract tests retain
 the Ruby floor. Analyzer/lowerer changes do not automatically select every
-target. CLI help and other `src/bin/roundhouse.rs` edits stay on the Ruby
+target. A pull request that changes `runtime/ruby/` or `src/lower/` does run
+`strict-compile` (required): real-blog is emitted for Rust, Swift and Elixir and
+compiled, without the HTTP comparison or framework suites, and a target
+`compare` already builds is left out. Pushes to main and focus labels do not
+select it. CLI help and other `src/bin/roundhouse.rs` edits stay on the Ruby
 floor.
 The planner diffs the PR merge tree (or the PR head) against its base,
 includes both sides of a rename, and does not expand to extra SDKs when

@@ -43,6 +43,7 @@ fn speculative_fanout_retains_selection_and_real_prerequisites() {
         ("compare-ruby-next", "[generate-fixture, plan, unit-build]"),
         ("compare", "[generate-fixture, plan, unit-build]"),
         ("compare-extra", "[generate-fixture, plan, unit-build]"),
+        ("strict-compile", "[generate-fixture, plan, unit-build]"),
     ] {
         assert_eq!(
             jobs[name]["needs"],
@@ -61,6 +62,7 @@ fn speculative_fanout_retains_selection_and_real_prerequisites() {
         "compare-ruby",
         "compare-ruby-next",
         "compare-jruby",
+        "strict-compile",
     ] {
         assert_eq!(
             jobs[name]["if"].as_str(),
@@ -379,7 +381,7 @@ fn every_job_that_takes_the_unit_bundle_tries_a_stalled_download_again() {
         assert!(takes[1].get("continue-on-error").is_none(), "{name:?}: no tests without the bundle");
         assert_eq!(takes[0]["id"].as_str(), Some("unit-test-bundle"), "{name:?}");
     }
-    assert_eq!(jobs, 6);
+    assert_eq!(jobs, 7);
 }
 
 #[test]
