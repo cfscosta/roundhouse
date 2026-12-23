@@ -39,10 +39,11 @@ pub(super) fn push_dom_prefix_method(methods: &mut Vec<MethodDef>, model: &Model
     }
     // Rails' `param_key` for a namespaced model joins the segments with
     // `_` (`Admin::Widget` -> `admin_widget`), never `admin::widget`.
-    let prefix = model
-        .name
-        .0
-        .as_str()
+    // Honor an explicit `def self.model_name; ActiveModel::Name.new(self, nil, "..."); end`
+    // override (form objects like `LoopForm` answering as `"Loop"`).
+    let model_name_str = crate::app::explicit_model_name_of_methods(model.methods())
+        .unwrap_or(model.name.0.as_str());
+    let prefix = model_name_str
         .split("::")
         .map(crate::naming::snake_case)
         .collect::<Vec<_>>()
@@ -384,7 +385,7 @@ fn const_symbol_array(model: &Model, path: &[Symbol]) -> Vec<Symbol> {
 /// `ModelBodyItem::Unknown`), so the fold reads the assignment where it
 /// sits. Unexpanded, the class emitted NO accessors at all and every
 /// read of `title` was a NoMethodError.
-pub(super) fn accessor_names(model: &Model, args: &[Expr]) -> Vec<Symbol> {
+pub(crate) fn accessor_names(model: &Model, args: &[Expr]) -> Vec<Symbol> {
     let mut names: Vec<Symbol> = Vec::new();
     for arg in args {
         match &*arg.node {

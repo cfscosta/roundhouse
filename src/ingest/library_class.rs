@@ -533,6 +533,51 @@ pub fn ingest_library_classes_beside(
     ingest_library_classes_impl(source, file, Walk::Beside(model))
 }
 
+/// [`ingest_library_classes_beside`] for an app's own file, with what it
+/// writes at file level: the `Class.new` and `Data.define` classes too, and
+/// the constants the library walk hoists onto the model's class, for the
+/// model's body to take.
+///
+/// That walk reads the model's class as well, to see which class reads which
+/// constant. One it refuses (an alias of a method the model synthesizes)
+/// leaves the declarations out, and a read of them reported.
+pub(super) fn ingest_app_file_beside(
+    source: &[u8],
+    file: &str,
+    model: &str,
+) -> IngestResult<(Vec<LibraryClass>, Vec<(Symbol, Expr)>)> {
+    let beside = ingest_library_classes_beside(source, file, model)?;
+    let result = super::prism::parse_silent(source);
+    let root = result.node();
+    let written: Vec<(u32, u32)> = root
+        .as_program_node()
+        .into_iter()
+        .flat_map(|program| program.statements().body().iter().collect::<Vec<_>>())
+        .filter(|stmt| stmt.as_constant_write_node().is_some() || stmt.as_constant_path_write_node().is_some())
+        .map(|stmt| (stmt.location().start_offset() as u32, stmt.location().end_offset() as u32))
+        .collect();
+    if written.is_empty() {
+        return Ok((beside, Vec::new()));
+    }
+    let (Ok(nested), Ok(mut classes)) =
+        (ingest_nested_library_classes(source, file, model), ingest_app_library_classes(source, file))
+    else {
+        return Ok((beside, Vec::new()));
+    };
+    let hoisted = classes
+        .iter_mut()
+        .filter(|class| class.name.0.as_str() == model)
+        .flat_map(|class| std::mem::take(&mut class.constants))
+        .filter(|(_, value)| written.iter().any(|(start, end)| (*start..*end).contains(&value.span.start)))
+        .collect();
+    // What the model's body nests is the caller's (`nested_under`), as is the model itself.
+    let outer = ClassId(Symbol::from(model));
+    let inside: Vec<ClassId> =
+        super::app::nested_under(source, &outer, nested).into_iter().map(|class| class.name).collect();
+    classes.retain(|class| class.name != outer && !inside.contains(&class.name));
+    Ok((classes, hoisted))
+}
+
 #[derive(Clone, Copy)]
 enum Walk<'a> {
     All,
@@ -1300,6 +1345,40 @@ fn model_value_class_of(statement: &ruby_prism::Node<'_>, enclosing: &[ruby_pris
         return None;
     }
     data_class(statement, Some(owner), file).ok().flatten().map(|class| vec![class])
+}
+
+/// A `X = Struct.new(…) do … end` or `X = Data.define(…) do … end` inside a
+/// test class body: hoisted into `TestModule::inner_classes` under a unique
+/// hoisted name (`hoisted_name`, avoiding collisions with app classes) so
+/// `def` items in the block ingest as methods instead of hitting `NESTED_DEF`.
+pub(super) fn test_value_class_of(
+    statement: &ruby_prism::Node<'_>,
+    hoisted_name: &ClassId,
+    file: &str,
+) -> Option<Vec<LibraryClass>> {
+    let write = statement.as_constant_write_node()?;
+    let value = write.value();
+    if struct_constant_block(statement, &[]) {
+        let spec = struct_constant(statement, &[])?;
+        return file_struct_class_named(hoisted_name.0.as_str().to_string(), spec, file)
+            .ok()
+            .flatten();
+    }
+    let block = data_define_block(&value)?;
+    let on_other = |stmt: &Node<'_>| {
+        stmt.as_def_node()
+            .and_then(|def| def.receiver())
+            .is_some_and(|recv| recv.as_self_node().is_none())
+    };
+    if block.body().map(flatten_statements).unwrap_or_default().iter().any(on_other) {
+        return None;
+    }
+    let mut class = data_class(statement, None, file).ok().flatten()?;
+    class.name = hoisted_name.clone();
+    for m in &mut class.methods {
+        m.enclosing_class = Some(hoisted_name.0.clone());
+    }
+    Some(vec![class])
 }
 
 /// The value classes the model `outer`'s body declares
@@ -7440,7 +7519,7 @@ impl ModelBases {
         // file is not ingested, but Writebook's
         // `lib/rails_ext/action_text_markdown.rb` subclasses the
         // lexical bare `Record` under `module ActionText`. Seeding the
-        // qualified name lets `has_active_record_base` + lexical
+        // qualified name lets `classify_class_file` + lexical
         // resolution classify that class as a model rather than a
         // library class that emits `class Markdown < Record`.
         names.insert("ActionText::Record".to_string());
@@ -7765,86 +7844,13 @@ fn superclass_lookup_scope<'a>(
     }
 }
 
-/// Does this file's first class descend from an ActiveRecord base?
+/// What a file's primary class is, wherever the file lives: a model on the
+/// model path, or a library class. `None` is a file with no class to ask
+/// (a bare constant), which only `app/models` itself says is a model's.
 ///
-/// NARROWER than `classify_class_file`, deliberately. That also
-/// answers `Model` for a superclass-less class that includes
-/// `ActiveModel::Model` — a TABLELESS model, which outside
-/// `app/models` is left as a library class on purpose: a reopen of a
-/// framework class from `lib/` includes things the emit handles its
-/// own way, and routing it to the model path breaks that.
-///
-/// So the rule outside `app/models` is ancestry to ActiveRecord, and
-/// nothing else. Lexical superclass resolution applies: bare `Record`
-/// under `module ActionText` matches the seeded `ActionText::Record`
-/// base (Writebook Markdown).
-pub fn has_active_record_base(source: &[u8], bases: &ModelBases) -> bool {
-    let result = parse(source);
-    let root = result.node();
-    let Some((scope, nesting, class)) = super::util::primary_class_with_nesting(&root) else {
-        return false;
-    };
-    bases
-        .resolve_class_superclass(&scope, &nesting, &class)
-        .is_some_and(|p| bases.contains(&p))
-}
-
-/// A file whose primary class has no superclass and includes
-/// `ActiveModel::Model` or `ActiveModel::Validations`, as
-/// `classify_class_file` reads a tableless model under `app/models`. A
-/// gem's `class Node; include ActiveModel::Validations; validate :check`
-/// carried as a library class emitted the include of a module no runtime
-/// port defines, a NameError as the file loaded.
-pub fn is_tableless_active_model(source: &[u8]) -> bool {
-    let result = parse(source);
-    let root = result.node();
-    let Some((_, class)) = super::util::primary_class_with_scope(&root) else {
-        return false;
-    };
-    class.superclass().is_none() && includes_active_model(&class)
-}
-
-/// `is_tableless_active_model` for an app `lib/` file whose class is the app's own (maybe's `Money`), not one it opens
-/// under a framework namespace (`ActionText::Attachment::OpengraphEmbed`), which `lower::active_model_model` keeps.
-pub fn is_app_tableless_active_model(source: &[u8]) -> bool {
-    let result = parse(source);
-    let root = result.node();
-    let Some((scope, class)) = super::util::primary_class_with_scope(&root) else {
-        return false;
-    };
-    let Some(path) = class_name_path(&class) else { return false };
-    let top = scope.first().or(path.first()).map(String::as_str).unwrap_or("");
-    let framework = matches!(
-        top,
-        "Rails" | "ActiveSupport" | "ActiveRecord" | "ActiveModel" | "ActiveJob" | "ActionPack" | "ActionController"
-            | "ActionDispatch" | "AbstractController" | "ActionView" | "ActionMailer" | "ActionCable" | "ActionText"
-            | "ActiveStorage" | "ActionMailbox"
-    );
-    // Not `ActiveModel::Model` (discourse's `Wizard::StepUpdater`): its own `initialize` and ivars keep
-    // `lower::active_model_model`'s treatment, which the model path would replace.
-    let validations_only = class.body().and_then(|b| b.as_statements_node()).is_some_and(|stmts| {
-        stmts.body().iter().any(|stmt| {
-            stmt.as_call_node().is_some_and(|call| {
-                call.receiver().is_none() && call.name().as_slice() == b"include"
-                    && call.arguments().is_some_and(|args| args.arguments().iter().any(|arg| {
-                        constant_path_of(&arg).is_some_and(|path| path.join("::") == "ActiveModel::Validations")
-                    }))
-            })
-        })
-    });
-    let includes_model = class.body().and_then(|b| b.as_statements_node()).is_some_and(|stmts| {
-        stmts.body().iter().any(|stmt| {
-            stmt.as_call_node().is_some_and(|call| {
-                call.receiver().is_none() && call.name().as_slice() == b"include"
-                    && call.arguments().is_some_and(|args| args.arguments().iter().any(|arg| {
-                        constant_path_of(&arg).is_some_and(|path| path.join("::") == "ActiveModel::Model")
-                    }))
-            })
-        })
-    });
-    !framework && class.superclass().is_none() && validations_only && !includes_model && includes_active_model(&class)
-}
-
+/// One answer for `app/models`, the other `app/` layers, `lib/` and a gem's
+/// `lib/`: Rails asks what a class descends from and includes, not which
+/// directory holds it.
 pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKind> {
     let result = parse(source);
     let root = result.node();
@@ -7931,8 +7937,8 @@ fn includes_active_model(class: &ruby_prism::ClassNode<'_>) -> bool {
         call.arguments().is_some_and(|args| {
             args.arguments().iter().any(|arg| {
                 constant_path_of(&arg).is_some_and(|path| {
-                    path.join("::") == "ActiveModel::Validations"
-                        || path.join("::") == "ActiveModel::Model"
+                    matches!(path.as_slice(), [ns, leaf] if ns == "ActiveModel"
+                        && crate::dialect::ACTIVE_MODEL_VALIDATIONS.contains(&leaf.as_str()))
                 })
             })
         })
@@ -8457,10 +8463,9 @@ fn ingest_included_filter_statement(
     let refusal = |message: String| (module.clone(), file.to_string(), message);
     match super::controller::parse_filter_call(inner, file) {
         Ok(Some(fs)) => filters.extend(fs),
-        // `parse_filter_call` itself only returns `Err` for a
-        // non-literal `only:`/`except:` (refused rather than
-        // silently applied to every action -- that function's
-        // doc comment).
+        // `parse_filter_call` returns `Err` for a scope or condition
+        // it cannot read (refused rather than silently applied to
+        // every action -- that function's doc comment).
         Err(err) => refusals.push(refusal(match err {
             IngestError::Unsupported { message, .. } => message,
             other => other.to_string(),

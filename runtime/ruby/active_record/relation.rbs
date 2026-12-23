@@ -149,6 +149,7 @@ module ActiveRecord
     def from_source: () -> String
     def aggregate_column: (String column) -> String
     def from_names_table?: () -> bool
+    def from_contains_join?: () -> bool
     def word_char?: (String char) -> bool
 
     # The association scope (`where_scope`) and what it presets on a
@@ -283,6 +284,7 @@ module ActiveRecord
     def merge_reference_names!: (Relation other) -> nil
     def merge: (Relation other) -> Relation
     def merge!: (Relation other) -> Relation
+    def merge_row_selection!: (Relation other) -> nil
     def merge_orders!: (Relation other) -> nil
     def merge_through_scope: (Relation? other) -> Relation
     def qualify_order_term: (String term, String table) -> String
@@ -291,6 +293,10 @@ module ActiveRecord
     def reordering?: () -> bool
     def table_sql: () -> String
     def having_clauses: () -> Array[String]
+    def join_clauses: () -> Array[String]
+    def group_clauses: () -> Array[String]
+    def cte_clauses: () -> Array[String]
+    def distinct_value: () -> bool
     def select_sql_value: () -> String?
     def unscope: (?where: Symbol | String | Array[Symbol | String]?) -> Relation
     def unscope!: (?where: Symbol | String | Array[Symbol | String]?) -> Relation
@@ -469,7 +475,7 @@ module ActiveRecord
     def touch_all: (?Symbol? name) -> Integer
     # The WHERE a bulk write takes — a plain clause, or an
     # `IN (SELECT …)` subquery when the scope carries a join.
-    def scoped_write_where: () -> String
+    def scoped_write_where: (bool group_joined) -> String
     # `pluck`/`pick` hand back whatever the COLUMN holds — Integer for an
     # INTEGER column, Float for REAL, String for TEXT, nil for NULL —
     # because they read straight through `select_rows` without a cast.

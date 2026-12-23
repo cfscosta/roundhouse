@@ -4408,6 +4408,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     // `MessageVerifier` the mint runs through.
     let _span = crate::timings::begin("scope lowering: preload");
     let attachable = crate::lower::attachable::attachable_models(app);
+    let by_content_type: crate::det::HashSet<ClassId> = crate::lower::attachable::attachable_partial_bindings(app)
+        .into_iter()
+        .filter(|binding| binding.content_type.is_some())
+        .map(|binding| binding.class)
+        .collect();
     // Per-class lookups by name, indexed once: a scan of `app.models`
     // (and, for the STI walk below, of `app.library_classes`) per class
     // made this pass quadratic in the class count. First entry wins, as
@@ -4421,6 +4426,11 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         library_parent.entry(&other.name).or_insert(other.parent.as_ref());
     }
     for lc in lcs.iter_mut() {
+        // A model that binds a content type, with a superclass or without one: a tableless form object
+        // (campfire's `OpengraphEmbed`) has none, and the partial still reads the Attachment's `caption` off it.
+        if by_content_type.contains(&lc.name) && model_named.contains_key(&lc.name) {
+            crate::lower::attachable::push_attachment_delegation(&mut lc.methods, &lc.name.clone());
+        }
         if lc.parent.is_some()
             && let Some(model) = model_named.get(&lc.name).copied()
         {
@@ -9356,7 +9366,26 @@ fn rewrite_helper_calls(
         }
     }
 
-    // Case 1: collapse `<…Base>.helpers` to the ViewHelpers module constant.
+    // Case 1: collapse `<…Base>.helpers` to the ViewHelpers module constant
+    // (or rewrite `<…Base>.helpers.pluralize(n, w[, p])` to `Inflector.pluralize_formatted[_with]`).
+    if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node
+        && is_base_dot_helpers(&r.node)
+        && method.as_str() == "pluralize"
+        && !index.contains_key(method)
+        && crate::lower::view::pluralize_call_args_valid(args)
+    {
+        let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
+        let ExprNode::Send { mut args, .. } = node else { unreachable!() };
+        let plural = if args.len() == 3 {
+            let raw = args.pop().unwrap();
+            Some(crate::lower::view::extract_pluralize_plural_arg(&raw).expect("validated above").clone())
+        } else {
+            None
+        };
+        let word = args.pop().unwrap();
+        *expr = crate::lower::view::pluralize_helper_call(args.pop().unwrap(), word, plural);
+        return;
+    }
     if is_base_dot_helpers(&expr.node) {
         *expr.node = ExprNode::Const { path: view_helpers_path() };
         return;
@@ -9364,8 +9393,34 @@ fn rewrite_helper_calls(
 
     // Case 1b: a controller's own `helpers.<m>(…)` — Rails' view-context
     // proxy (campfire's `helpers.dom_id(@boost.message, :boosts)`). An
-    // app helper resolves to its module, anything else to ViewHelpers.
+    // app helper resolves to its module, count-labeling `helpers.pluralize`
+    // routes to `Inflector.pluralize_formatted[_with]`, anything else to ViewHelpers.
     if !own_methods.contains(&Symbol::from("helpers")) {
+        let is_helpers_pluralize = matches!(
+            &*expr.node,
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "pluralize"
+                    && !index.contains_key(method)
+                    && crate::lower::view::pluralize_call_args_valid(args)
+                    && matches!(
+                        &*r.node,
+                        ExprNode::Send { recv: None, method: h, args: hargs, block: None, .. }
+                            if h.as_str() == "helpers" && hargs.is_empty()
+                    )
+        );
+        if is_helpers_pluralize {
+            let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
+            let ExprNode::Send { mut args, .. } = node else { unreachable!() };
+            let plural = if args.len() == 3 {
+                let raw = args.pop().unwrap();
+                Some(crate::lower::view::extract_pluralize_plural_arg(&raw).expect("validated above").clone())
+            } else {
+                None
+            };
+            let word = args.pop().unwrap();
+            *expr = crate::lower::view::pluralize_helper_call(args.pop().unwrap(), word, plural);
+            return;
+        }
         if let ExprNode::Send { recv: Some(r), method, .. } = &mut *expr.node {
             let bare_helpers = matches!(&*r.node,
                 ExprNode::Send { recv: None, method: h, args, block: None, .. }

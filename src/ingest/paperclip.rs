@@ -7,8 +7,10 @@
 //!
 //! `config.paperclip_defaults =` in `config/application.rb` and the environment files becomes a boot statement.
 //!
-//! Nothing here stores, processes or deletes a file, so each declaration still carries an error saying so: with it gone,
-//! an app whose uploads do nothing would pass `check`.
+//! A declaration whose files stay on this machine gets the gem's `photo=` and callbacks too
+//! (`runtime/gems/paperclip/storing.rb`). One under an option that runtime does not carry (S3, a processor of the app's
+//! own) can be read and keeps an error saying what is missing: with it gone, an app whose uploads do nothing would pass
+//! `check`.
 
 use std::path::Path;
 
@@ -23,6 +25,8 @@ use super::is_ident;
 
 const GEMS: &[&str] = &["kt-paperclip", "paperclip"];
 const PLACEHOLDER: &str = "__paperclip_declared_options";
+/// In a written `photo=`, where the attachment's own validations go: the gem makes no style of a file they refuse.
+const CHECKS: &str = "__paperclip_checks";
 
 pub(crate) fn locked(app: &App) -> bool {
     app.gem_lock.as_ref().is_some_and(|lock| GEMS.iter().any(|gem| lock.has(gem)))
@@ -30,7 +34,7 @@ pub(crate) fn locked(app: &App) -> bool {
 
 /// Whether the tree ships the runtime: an app with the gem and no attachment has no use for it.
 pub(crate) fn used(app: &App) -> bool {
-    !app.paperclip_attachments.is_empty()
+    app.paperclip_stores || !app.paperclip_attachments.is_empty()
 }
 
 /// Whether `attribute` is the reader written here for a `has_attached_file`, not a column or a method of the model's own.
@@ -61,31 +65,34 @@ pub(crate) fn as_declared(app: &App, model: &Model) -> Option<Model> {
     Some(model)
 }
 
+/// Where each attachment read here is declared.
+pub(crate) fn attachments(app: &App) -> Vec<crate::span::Span> {
+    app.paperclip_sources
+        .iter()
+        .flat_map(|(_, replaced)| replaced)
+        .filter_map(|(declaration, _)| match declaration {
+            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
+                ExprNode::Send { method, .. } if method.as_str() == "has_attached_file" => Some(expr.span),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     if !locked(app) {
         return;
     }
-    let schema = app.schema.clone();
-    let mut declared = Vec::new();
-    for model in &mut app.models {
-        let mut replaced = Vec::new();
-        expand_model(model, &schema, &mut declared, &mut replaced);
-        if !replaced.is_empty() {
-            app.paperclip_sources.push((model.name.clone(), replaced));
-        }
-    }
-    if declared.is_empty() {
-        return;
-    }
-    app.paperclip_attachments = declared;
-    let mut statements = Vec::new();
+    let mut defaults = Vec::new();
+    let mut unread = Vec::new();
     for (path, environment) in config_files(vfs, dir) {
         let Ok(text) = vfs.read_to_string(&path) else { continue };
         let set = match defaults_in(&text) {
             Ok(Some(set)) => set,
             Ok(None) => continue,
             Err(why) => {
-                app.paperclip_attachments.push(Diagnostic::unsupported(
+                unread.push(Diagnostic::unsupported(
                     crate::span::Span::synthetic(),
                     None,
                     "config.paperclip_defaults",
@@ -95,23 +102,155 @@ pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
             }
         };
         // Each environment file runs only in its own, after `application.rb`, whose value it replaces.
-        statements.push(match &environment {
+        let source = match &environment {
             Some(name) => format!("if Rails.env.to_s == {name:?}\n{set}\nend"),
             None => set,
-        });
-    }
-    let mut boot = Vec::new();
-    for source in statements {
+        };
         let result = super::prism::parse_silent(source.as_bytes());
         let root = result.node();
         let Some(program) = root.as_program_node() else { continue };
-        boot.extend(program.statements().body().iter().filter_map(|stmt| super::ingest_expr(&stmt, "<paperclip_defaults>").ok()));
+        defaults.extend(program.statements().body().iter().filter_map(|stmt| super::ingest_expr(&stmt, "<paperclip_defaults>").ok()));
     }
+    let mut unstored = Vec::new();
+    for expr in &defaults {
+        options_beyond_storing(expr, &mut unstored);
+    }
+    let schema = app.schema.clone();
+    let mut declared = Declared::default();
+    for model in &mut app.models {
+        let mut replaced = Vec::new();
+        expand_model(model, &schema, &unstored, &mut declared, &mut replaced);
+        if !replaced.is_empty() {
+            app.paperclip_sources.push((model.name.clone(), replaced));
+        }
+    }
+    if !declared.stores && declared.unstored.is_empty() {
+        return;
+    }
+    app.paperclip_stores = declared.stores;
+    app.paperclip_attachments = declared.unstored;
+    app.paperclip_attachments.extend(unread);
     // Ahead of the initializers, which may read an attachment.
-    app.boot_program.splice(0..0, boot);
+    app.boot_program.splice(0..0, defaults);
 }
 
-fn expand_model(model: &mut Model, schema: &crate::schema::Schema, declared: &mut Vec<Diagnostic>, replaced: &mut Vec<Replaced>) {
+#[derive(Default)]
+struct Declared {
+    /// Some attachment's files are written here, so the storing half ships.
+    stores: bool,
+    /// What each other declaration does not do, as its error.
+    unstored: Vec<Diagnostic>,
+}
+
+/// Each option of one style's own Hash that the storing half does not carry, in a lambda that answers the styles too.
+fn style_options_beyond_storing(styles: &Expr, out: &mut Vec<String>) {
+    if let ExprNode::Const { path } = &*styles.node {
+        out.push(format!("styles held in `{}`", path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")));
+        return;
+    }
+    let ExprNode::Hash { entries, .. } = &*styles.node else {
+        return styles.node.for_each_child(&mut |child| style_options_beyond_storing(child, out));
+    };
+    for (_, style) in entries {
+        if matches!(&*style.node, ExprNode::Const { .. }) {
+            style_options_beyond_storing(style, out);
+        }
+        let ExprNode::Hash { entries: options, .. } = &*style.node else { continue };
+        for (key, _) in options {
+            match &*key.node {
+                ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "geometry" | "format") => {}
+                ExprNode::Lit { value: Literal::Sym { value } } => out.push(format!("a style's `{}:`", value.as_str())),
+                _ => out.push("a style's option whose name is not written out".to_string()),
+            }
+        }
+    }
+}
+
+/// Each option in a Hash of them that the storing half does not carry: another storage, a processor or a command line
+/// of the app's own.
+fn options_beyond_storing(expr: &Expr, out: &mut Vec<String>) {
+    const CARRIED: &[&str] = &[
+        "styles", "path", "url", "default_url", "default_style", "hash_secret", "hash_data", "hash_digest", "use_timestamp", "escape_url",
+        "preserve_files", "keep_old_files", "validate_media_type",
+    ];
+    if let ExprNode::Hash { entries, .. } = &*expr.node {
+        for (key, value) in entries {
+            let ExprNode::Lit { value: Literal::Sym { value: name } } = &*key.node else {
+                out.push("an option whose name is not written out".to_string());
+                continue;
+            };
+            let here = name.as_str() == "storage"
+                && matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "filesystem");
+            if !here && !CARRIED.contains(&name.as_str()) {
+                out.push(format!("`{}:`", name.as_str()));
+            }
+            if name.as_str() == "styles" {
+                style_options_beyond_storing(value, out);
+            }
+        }
+        return;
+    }
+    expr.node.for_each_child(&mut |child| options_beyond_storing(child, out));
+}
+
+/// A Hash written here, or such ones merged: anything else may hold an option no check sees.
+fn written_out(options: &Expr) -> bool {
+    match &*options.node {
+        ExprNode::Hash { .. } => true,
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. } => {
+            matches!(method.as_str(), "merge" | "deep_merge" | "reverse_merge") && written_out(recv) && args.iter().all(written_out)
+        }
+        _ => false,
+    }
+}
+
+/// The value of one literal option.
+fn given<'a>(options: &'a Expr, name: &str) -> Option<&'a Expr> {
+    let ExprNode::Hash { entries, .. } = &*options.node else { return None };
+    entries.iter().find_map(|(key, value)| match &*key.node {
+        ExprNode::Lit { value: Literal::Sym { value: key } } if key.as_str() == name => Some(value),
+        _ => None,
+    })
+}
+
+/// `options` with each constant the model's own body assigns replaced by its value, for the checks alone: the method that
+/// holds the options reads the constant itself.
+fn with_constants_written_out(mut options: Expr, model: &Model) -> Expr {
+    // One assigned twice has no one value to check.
+    fn assigned<'a>(model: &'a Model, path: &[Symbol]) -> Vec<&'a Expr> {
+        let mut values = Vec::new();
+        for item in &model.body {
+            if let ModelBodyItem::Unknown { expr, .. } = item
+                && let ExprNode::Assign { target: LValue::Const { path: to }, value } = &*expr.node
+                && to.as_slice() == path
+            {
+                values.push(value);
+            }
+        }
+        values
+    }
+    fn replace(expr: &mut Expr, model: &Model, depth: usize) {
+        if depth < 8
+            && let ExprNode::Const { path } = &*expr.node
+            && let [value] = assigned(model, path)[..]
+        {
+            *expr = value.clone();
+            return replace(expr, model, depth + 1);
+        }
+        if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node
+            && method.as_str() == "freeze"
+            && args.is_empty()
+        {
+            *expr = recv.clone();
+            return replace(expr, model, depth);
+        }
+        expr.node.for_each_child_mut(&mut |child| replace(child, model, depth));
+    }
+    replace(&mut options, model, 0);
+    options
+}
+
+fn expand_model(model: &mut Model, schema: &crate::schema::Schema, unstored: &[String], declared: &mut Declared, replaced: &mut Vec<Replaced>) {
     let calls: Vec<(usize, String, Option<Expr>, crate::span::Span)> = model
         .body
         .iter()
@@ -136,8 +275,28 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, declared: &mu
             },
             None => Expr::new(span, ExprNode::Hash { entries: Vec::new(), kwargs: false }),
         };
+        let mut beyond = Vec::new();
+        let seen = with_constants_written_out(options.clone(), model);
+        if !written_out(&seen) {
+            beyond.push("options not written out in it".to_string());
+        }
+        options_beyond_storing(&seen, &mut beyond);
+        // A default the declaration gives again is not in force.
+        beyond.extend(unstored.iter().filter(|name| given(&seen, name.trim_matches('`').trim_end_matches(':')).is_none()).cloned());
+        if given(&seen, "storage").is_some_and(|value| matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "filesystem")) {
+            beyond.retain(|name| !name.starts_with("`s3_") && name != "`bucket:`");
+        }
+        let beyond = beyond.into_iter().next();
+        // The gem's callbacks, where the declaration stands: the files go with the save, and with the commit of a destroy.
+        let hooks = format!(
+            "  validate :_validate_{name}_file\n  after_save :_save_{name}_file\n  before_destroy :_let_{name}_file_go\n  after_commit :_delete_{name}_file, on: :destroy\n\n",
+        );
+        let writes = format!(
+            "  def {name}=(upload)\n    self.{name}.stage(upload)\n    {CHECKS}\n    self.{name}.process if errors.empty?\n  end\n\n  def _validate_{name}_file\n    {name}.failures.each {{ |failure| errors.add(:{name}, failure) }}\n  end\n\n  def _save_{name}_file\n    {name}.save\n  end\n\n  def _let_{name}_file_go\n    {name}.queue_deletes\n  end\n\n  def _delete_{name}_file\n    {name}.flush_deletes\n  end\n\n",
+        );
+        let (hooks, writes) = if beyond.is_none() { (hooks, writes) } else { (String::new(), String::new()) };
         let source = format!(
-            "class {class} < ActiveRecord::Base\n  def self._{name}_attachment_options\n    @_{name}_attachment_options ||= {PLACEHOLDER}\n  end\n\n  def {name}\n    @_{name}_attachment ||= Paperclip::Attachment.new({name:?}, self, self.class._{name}_attachment_options)\n  end\n\n  def {name}?\n    {name}.file?\n  end\nend\n",
+            "class {class} < ActiveRecord::Base\n{hooks}{writes}  def self._{name}_attachment_options\n    @_{name}_attachment_options ||= {PLACEHOLDER}\n  end\n\n  def {name}\n    @_{name}_attachment ||= Paperclip::Attachment.new({name:?}, self, self.class._{name}_attachment_options)\n  end\n\n  def {name}?\n    {name}.file?\n  end\nend\n",
             class = model.name.0.as_str(),
         );
         let (parsed, diagnostics) = super::prism::scope(|| super::model::ingest_model(source.as_bytes(), "<paperclip>", schema, &Default::default()));
@@ -150,7 +309,10 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, declared: &mu
         };
         let mut items = Vec::new();
         for mut item in synthesized.body {
-            let ModelBodyItem::Method { method, .. } = &mut item else { continue };
+            let ModelBodyItem::Method { method, .. } = &mut item else {
+                items.push(item);
+                continue;
+            };
             // The gem defines its readers in a module of their own, so the class's method is in front.
             if own(method) {
                 continue;
@@ -159,12 +321,15 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, declared: &mu
             items.push(item);
         }
         additions.push((at, items));
-        declared.push(Diagnostic::unsupported(
-            span,
-            None,
-            "has_attached_file",
-            format!("`{}#{name}` can be read (its URL, path and columns); storing, processing and deleting its file is not modeled", model.name.0.as_str()),
-        ));
+        match beyond {
+            None => declared.stores = true,
+            Some(option) => declared.unstored.push(Diagnostic::unsupported(
+                span,
+                None,
+                "has_attached_file",
+                format!("`{}#{name}` can be read (its URL, path and columns); storing its file under {option} is not modeled", model.name.0.as_str()),
+            )),
+        }
     }
     for (at, items) in additions.into_iter().rev() {
         replaced.push((model.body.splice(at..=at, items.clone()).next().expect("the declaration's item"), items));
@@ -177,6 +342,7 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, declared: &mu
 /// the forms below becomes a `validate` where it stood; any other keeps its error.
 fn expand_validators(model: &mut Model, schema: &crate::schema::Schema, replaced: &mut Vec<Replaced>) {
     let mut additions: Vec<(usize, Vec<ModelBodyItem>)> = Vec::new();
+    let mut checks: Vec<(Symbol, Symbol)> = Vec::new();
     let mut count = 0;
     for (at, item) in model.body.iter().enumerate() {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
@@ -204,7 +370,13 @@ fn expand_validators(model: &mut Model, schema: &crate::schema::Schema, replaced
             for name in &names {
                 count += 1;
                 match validator(model, name.as_str(), kind, options, at, count, schema) {
-                    Some(made) => items.extend(made),
+                    Some(made) => {
+                        checks.extend(made.iter().filter_map(|item| match item {
+                            ModelBodyItem::Method { method, .. } => Some((name.clone(), method.name.clone())),
+                            _ => None,
+                        }));
+                        items.extend(made);
+                    }
                     None => whole = false,
                 }
             }
@@ -215,6 +387,17 @@ fn expand_validators(model: &mut Model, schema: &crate::schema::Schema, replaced
     }
     for (at, items) in additions.into_iter().rev() {
         replaced.push((model.body.splice(at..=at, items.clone()).next().expect("the declaration's item"), items));
+    }
+    for item in model.body.iter_mut().chain(replaced.iter_mut().flat_map(|(_, written)| written)) {
+        let ModelBodyItem::Method { method, .. } = item else { continue };
+        let Some(name) = method.name.as_str().strip_suffix('=').map(Symbol::from) else { continue };
+        let calls = checks
+            .iter()
+            .filter(|(of, _)| *of == name)
+            .map(|(_, check)| Expr::new(method.body.span, ExprNode::Send { recv: None, method: check.clone(), args: vec![], block: None, parenthesized: false }))
+            .collect();
+        let run = Expr::new(method.body.span, ExprNode::Seq { exprs: calls });
+        fill(&mut method.body, CHECKS, &run);
     }
 }
 
@@ -395,7 +578,7 @@ fn condition(value: Expr) -> Option<Expr> {
         ExprNode::Lit { value: Literal::Sym { value: name } } => {
             Some(Expr::new(span, ExprNode::Send { recv: None, method: name.clone(), args: vec![], block: None, parenthesized: false }))
         }
-        ExprNode::Lambda { params, body, .. } if params.len() <= 1 => {
+        ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } if params.len() <= 1 && extra_params.is_empty() => {
             // A `return` or `next` would leave the validation's method, and a block's own name is not the record's.
             fn bars(e: &Expr, param: Option<&Symbol>) -> bool {
                 let mut barred = match &*e.node {

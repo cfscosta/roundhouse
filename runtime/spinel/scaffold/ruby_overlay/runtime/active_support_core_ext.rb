@@ -469,6 +469,7 @@ class String
     base = ascii_only? ? self : gsub(TRANSLITERATE_RE, TRANSLITERATE_MAP)
     base = base.downcase unless preserve_case
     pattern = preserve_case ? /[^a-zA-Z0-9\-_]+/ : /[^a-z0-9\-_]+/
+    return base.gsub(pattern, "") if separator.nil? || separator.empty?
     if separator == "-"
       return base
         .gsub(pattern, "-")
@@ -481,6 +482,18 @@ class String
       .gsub(/#{sep_re}{2,}/, separator)
       .gsub(/\A#{sep_re}|#{sep_re}\z/, "")
   end
+end
+
+module ActiveSupport
+  # Delegate compiler-lowered `ActiveSupport.parameterize(str)` to CRuby's
+  # transliterating `String#parameterize` so accented Latin characters
+  # ("Cópia" -> "copia") match Rails' `ActiveSupport::Inflector.parameterize`.
+  def self.parameterize(str, separator: "-", preserve_case: false)
+    str.to_s.parameterize(separator: separator, preserve_case: preserve_case)
+  end
+end
+
+class String
 
   # ActiveSupport's `String#first`, `last`, `from`, `to` (core_ext/string/access.rb).
   unless method_defined?(:first)
@@ -1173,6 +1186,194 @@ unless ERB::Util.respond_to?(:json_escape)
   module ERB::Util
     def self.json_escape(s)
       ActiveSupport.json_escape(s.to_s)
+    end
+  end
+end
+
+# CRuby `Pathname` parity for `Rails::AppPath` (`Rails.root` / `Rails.root.join(...)`):
+# shared `runtime/ruby/rails.rb` keeps the minimal strict-target subset; on CRuby,
+# delegate standard Pathname metadata/IO/path methods to stdlib `Pathname`.
+require "pathname"
+if defined?(Rails::AppPath)
+  module Rails
+    class AppPath
+      def to_pathname
+        Pathname.new(@base)
+      end
+
+      def mtime
+        File.mtime(@base)
+      end
+
+      def atime
+        File.atime(@base)
+      end
+
+      def ctime
+        File.ctime(@base)
+      end
+
+      def birthtime
+        File.birthtime(@base)
+      end
+
+      def size
+        File.size(@base)
+      end
+
+      def size?
+        File.size?(@base)
+      end
+
+      def stat
+        File.stat(@base)
+      end
+
+      def lstat
+        File.lstat(@base)
+      end
+
+      def empty?
+        to_pathname.empty?
+      end
+
+      def zero?
+        File.zero?(@base)
+      end
+
+      def readable?
+        File.readable?(@base)
+      end
+
+      def writable?
+        File.writable?(@base)
+      end
+
+      def executable?
+        File.executable?(@base)
+      end
+
+      def symlink?
+        File.symlink?(@base)
+      end
+
+      def extname
+        File.extname(@base)
+      end
+
+      def read(*args, **kwargs)
+        args.empty? && kwargs.empty? ? File.read(@base) : File.read(@base, *args, **kwargs)
+      end
+
+      def binread(*args)
+        File.binread(@base, *args)
+      end
+
+      def write(*args, **kwargs)
+        File.write(@base, *args, **kwargs)
+      end
+
+      def binwrite(*args)
+        File.binwrite(@base, *args)
+      end
+
+      def delete
+        to_pathname.delete
+      end
+      alias unlink delete
+
+      def mkpath
+        to_pathname.mkpath
+        self
+      end
+
+      def mkdir(*args)
+        Dir.mkdir(@base, *args)
+      end
+
+      def rmdir
+        Dir.rmdir(@base)
+      end
+
+      def rmtree
+        to_pathname.rmtree
+      end
+
+      def open(*args, **kwargs, &block)
+        File.open(@base, *args, **kwargs, &block)
+      end
+
+      def each_line(*args, **kwargs, &block)
+        File.foreach(@base, *args, **kwargs, &block)
+      end
+
+      def basename(*args)
+        AppPath.new(to_pathname.basename(*args).to_s)
+      end
+
+      def dirname
+        AppPath.new(File.dirname(@base))
+      end
+
+      def parent
+        AppPath.new(to_pathname.parent.to_s)
+      end
+
+      def realpath(basedir = nil)
+        AppPath.new(to_pathname.realpath(basedir).to_s)
+      end
+
+      def realdirpath(basedir = nil)
+        AppPath.new(to_pathname.realdirpath(basedir).to_s)
+      end
+
+      def relative_path_from(other)
+        base = other.is_a?(AppPath) ? other.to_pathname : Pathname.new(other.to_s)
+        AppPath.new(to_pathname.relative_path_from(base).to_s)
+      end
+
+      def sub_ext(ext)
+        AppPath.new(to_pathname.sub_ext(ext).to_s)
+      end
+
+      def sub(*args, &block)
+        AppPath.new(to_pathname.sub(*args, &block).to_s)
+      end
+
+      def cleanpath
+        AppPath.new(to_pathname.cleanpath.to_s)
+      end
+
+      def children(with_directory = true)
+        to_pathname.children(with_directory).map { |p| AppPath.new(p.to_s) }
+      end
+
+      def glob(pattern, *args, &block)
+        if block_given?
+          to_pathname.glob(pattern, *args) { |p| yield AppPath.new(p.to_s) }
+        else
+          to_pathname.glob(pattern, *args).map { |p| AppPath.new(p.to_s) }
+        end
+      end
+
+      def ==(other)
+        return @base == other.to_s if other.is_a?(AppPath) || other.is_a?(Pathname)
+        false
+      end
+
+      def eql?(other)
+        other.is_a?(AppPath) && @base == other.to_s
+      end
+
+      def hash
+        @base.hash
+      end
+
+      def <=>(other)
+        return to_pathname <=> other.to_pathname if other.is_a?(AppPath)
+        return to_pathname <=> other if other.is_a?(Pathname)
+        nil
+      end
     end
   end
 end
@@ -1907,8 +2108,43 @@ if defined?(ActionText::Content)
         end
         out
       end
+
+      # Preserve document order AND duplicate blob citations in `attachable_ids`
+      # on CRuby (the shared runtime dedupes IDs for strict-target `.uniq`),
+      # matching Rails' `ActionText::Content#attachables`.
+      def attachable_ids(model_name)
+        out = []
+        attachments.each do |att|
+          sgid = att.attributes.fetch("sgid", "")
+          if sgid != "" && ActionText::SignedGlobalId.model_of(sgid) == model_name
+            id = ActionText::SignedGlobalId.id_of(sgid)
+            out << id if id != 0
+          end
+        end
+        out
+      end
     end
   end
+end
+
+# CRuby `Rails::Application` Proc parameter filters (e.g.
+# `config.filter_parameters += [->(_key, value) { ... }]`): appended to
+# `config_filter_parameters` via a prepended module so generated subclasses'
+# `def config_filter_parameters` still supply literal filters first.
+if defined?(Rails::Application)
+  module RoundhouseCrubyFilterParameterProcs
+    def add_cruby_filter_parameter_proc(filter_proc)
+      (@__rh_cruby_filter_parameter_procs ||= []) << filter_proc
+      self
+    end
+
+    def config_filter_parameters
+      base = super
+      extras = @__rh_cruby_filter_parameter_procs
+      extras && !extras.empty? ? (base + extras) : base
+    end
+  end
+  Rails::Application.prepend(RoundhouseCrubyFilterParameterProcs)
 end
 
 module ActiveSupport
