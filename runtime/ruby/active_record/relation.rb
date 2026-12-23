@@ -3692,6 +3692,7 @@ module ActiveRecord
     # `sanitize_sql_for_assignment` writes it: `?` (an Array as its list)
     # or `:name` from a Hash. Returns the affected-row count.
     def update_all(updates)
+      raise ArgumentError, "Empty list of attributes to change" if updates.respond_to?(:empty?) && updates.empty?
       return 0 if @null
       set_sql = if updates.is_a?(Array)
         # The binds `where` substitutes: positional `?` (an Array bind as

@@ -1865,6 +1865,7 @@ module ActiveRecord
       _raise_readonly_record_error if readonly?
       _enlist_direct_write
       key = name.to_s
+      _note_lock unless self.class._lock_column == ""
       self[key.to_sym] = value
       @__write_only = [key]
       begin
@@ -1873,7 +1874,7 @@ module ActiveRecord
         @__write_only = nil
       end
       clear_attribute_change(key) unless @__last_saved_attributes.nil?
-      true
+      _direct_write_landed?
     end
 
     # Rails' mark an autosaving association reads (`ingest::nested_attributes`): the owner's save destroys the record.
@@ -1935,6 +1936,7 @@ module ActiveRecord
       has_touch = false
       touch_opt = nil
       columns = self.class.schema_columns
+      _note_lock unless self.class._lock_column == ""
       attributes.each do |name, value|
         key = name.to_s
         canonical = self.class._resolve_attribute_alias(key)
@@ -1987,7 +1989,7 @@ module ActiveRecord
         @__write_only = nil
       end
       names.each { |name| clear_attribute_change(name) } unless @__last_saved_attributes.nil?
-      true
+      _direct_write_landed?
     end
 
     # `record.delete` — the row goes, with no callbacks (Rails'
@@ -3375,6 +3377,12 @@ module ActiveRecord
       else
         forced.push(key) unless forced.include?(key)
       end
+      nil
+    end
+
+    def _forget_forced_change(key)
+      forced = @__forced_changes
+      forced.delete(key) unless forced.nil?
       nil
     end
 

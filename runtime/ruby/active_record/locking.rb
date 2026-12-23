@@ -28,8 +28,8 @@ module ActiveRecord
       return nil if _columns_to_write.empty?
       # Not for `update_columns`, whose WHERE has the version but which neither moves it nor raises, as in Rails.
       if _writes_named_columns?
-        @__lock_was = attribute_in_database(self.class._lock_column)
         _adapter_update_row
+        @__lock_missed = ActiveRecord.adapter.changes == 0
       else
         _move_lock("update") { _adapter_update_row }
       end
@@ -42,6 +42,17 @@ module ActiveRecord
       # A touch leaves the other pending changes pending, but not the version it wrote.
       clear_attribute_change(self.class._lock_column)
       nil
+    end
+
+    # The version a direct write compares: the record's before the call assigns its own columns.
+    def _note_lock
+      @__lock_was = _held_lock
+      @__lock_missed = false
+    end
+
+    # What `update_column` and `update_columns` answer: false where the version had moved, as in Rails.
+    def _direct_write_landed?
+      @__lock_missed ? false : true
     end
 
     # `delete`: the version is in the WHERE, and a row it misses is no error, as in Rails.
@@ -59,8 +70,11 @@ module ActiveRecord
     # The version as the record holds it, which an assignment (a form's hidden field) may have changed: that one is
     # what Rails compares. Put back when the write fails, so the record can be reloaded and tried again.
     def _move_lock(action)
+      column = self.class._lock_column
       was = _held_lock
       @__lock_was = was
+      # Or a stale version assigned alone, one below the saved, would come back to it and leave nothing to write.
+      attribute_will_change!(column)
       _hold_lock((was.nil? ? 0 : was) + 1)
       moved = false
       begin
@@ -68,7 +82,10 @@ module ActiveRecord
         raise StaleObjectError.new(self, action) if ActiveRecord.adapter.changes == 0
         moved = true
       ensure
-        _hold_lock(was) unless moved
+        unless moved
+          _hold_lock(was)
+          _forget_forced_change(column)
+        end
       end
       nil
     end

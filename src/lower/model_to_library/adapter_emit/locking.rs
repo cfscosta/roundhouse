@@ -11,7 +11,8 @@ const WAS: &str = "__lock_was";
 /// The column the model locks on, unless it turns locking off.
 pub(crate) fn lock_column<'a>(model: &Model, table: &'a Table) -> Option<&'a Column> {
     let setting = |name: &str| {
-        model.body.iter().find_map(|item| match item {
+        // The last one written, as each runs in turn.
+        model.body.iter().rev().find_map(|item| match item {
             crate::dialect::ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
                 ExprNode::Send { recv: Some(recv), method, args, .. }
                     if method.as_str() == name && matches!(&*recv.node, ExprNode::SelfRef) =>

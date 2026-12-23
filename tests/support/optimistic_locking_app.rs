@@ -82,6 +82,34 @@ copy = Doc.find(doc.id).dup
 copy.save!
 check "a copy starts over", copy.lock_version, 0
 
+empty = begin
+  Doc.update_all({})
+rescue ArgumentError => e
+  e.message
+end
+check "update_all with nothing", [empty, version.call], ["Empty list of attributes to change", 51]
+kept = Doc.find(doc.id)
+Doc.find(doc.id).update!(n: 9)
+check "update_columns of a stale record", [kept.update_columns(n: 5), kept.update_column(:n, 5), Doc.find(doc.id).n], [false, false, 9]
+back = Doc.find(doc.id)
+back.lock_version = 0
+check "a version assigned before update_columns", [back.update_columns(n: 5), Doc.find(doc.id).n], [false, 9]
+alone = Doc.find(doc.id)
+alone.lock_version -= 1
+check "a stale version and nothing else", stale { alone.save! }, "Attempted to update a stale object: Doc."
+rolled = Doc.find(doc.id)
+Doc.transaction do
+  rolled.update!(n: 6)
+  raise ActiveRecord::Rollback
+end
+check "a rolled back save keeps the version it moved to, as Rails does", stale { rolled.update!(n: 7) }, "Attempted to update a stale object: Doc."
+part = begin
+  Doc.select(:id, :n).find(doc.id).update!(n: 8)
+rescue ActiveModel::MissingAttributeError
+  "missing"
+end
+check "a version that was not loaded", part, "missing"
+
 Plain.create!(n: 1)
 a = Plain.first
 b = Plain.first
