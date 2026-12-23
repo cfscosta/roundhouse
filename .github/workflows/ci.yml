@@ -1194,11 +1194,14 @@ jobs:
           path: ${{ runner.temp }}/spinel-roll
           if-no-files-found: ignore
           retention-days: 3
+      # Not this shard's failure: its tests have their answer, and what is lost is a later run's saved compile.
       - name: Set aside what this shard compiled
         if: ${{ always() }}
+        continue-on-error: true
         run: python3 scripts/ci-spinel-objects.py pack --store "$RUNNER_TEMP/spinel-objects" --out "$RUNNER_TEMP/spinel-objects-new" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: ${{ always() }}
+        continue-on-error: true
         with:
           name: spinel-objects-framework-${{ matrix.shard }}
           path: ${{ runner.temp }}/spinel-objects-new
@@ -2332,11 +2335,14 @@ jobs:
           path: ${{ runner.temp }}/spinel-roll
           if-no-files-found: ignore
           retention-days: 3
+      # Not this shard's failure: its tests have their answer, and what is lost is a later run's saved compile.
       - name: Set aside what this shard compiled
         if: ${{ always() }}
+        continue-on-error: true
         run: python3 scripts/ci-spinel-objects.py pack --store "$RUNNER_TEMP/spinel-objects" --out "$RUNNER_TEMP/spinel-objects-new" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: ${{ always() }}
+        continue-on-error: true
         with:
           name: spinel-objects-toolchain-${{ matrix.shard }}
           path: ${{ runner.temp }}/spinel-objects-new
