@@ -3,6 +3,10 @@
 use super::emit_and_run;
 
 const SEARCH: &str = r#"
+  def self.draft(attributes)
+    attributes.merge(position: 3)[:title]
+  end
+
   def self.search(options)
     forced = options.merge(scope: "forced")
     kept = options.except(:admin)
@@ -23,7 +27,7 @@ fn search() -> emit_and_run::Overlay {
         .edit("config/routes.rb", "  root \"articles#index\"\n", "  root \"articles#index\"\n  get \"search\", to: \"searches#show\"\n")
         .write(
             "app/controllers/searches_controller.rb",
-            "class SearchesController < ApplicationController\n  def show\n    render plain: Article.search(params)\n  end\nend\n",
+            "class SearchesController < ApplicationController\n  def show\n    Article.draft(draft_params) if params[:article]\n    render plain: Article.search(params)\n  end\n\n  private\n\n  def draft_params\n    params.require(:article).permit(:title)\n  end\nend\n",
         )
         .write(
             "test/controllers/searches_controller_test.rb",
@@ -45,7 +49,7 @@ fn a_symbol_names_the_requests_key_on_params_a_model_is_handed() {
 fn a_symbol_names_the_requests_key_on_params_a_model_is_handed_on_spinel() {
     let script = format!(
         "options = {{ \"scope\" => \"published\", \"admin\" => \"1\", \"filter\" => {{ \"state\" => \"open\" }} }}\n\
-         got = Article.search(options)\nraise got unless got == {EXPECTED:?}\nputs \"keys passed\"\n"
+         got = Article.search(options)\nraise got unless got == {EXPECTED:?}\nraise \"draft\" unless Article.draft({{ title: \"T\" }}) == \"T\"\nputs \"keys passed\"\n"
     );
     let run = search().run_spinel(&script);
     run.assert_passes();

@@ -453,16 +453,23 @@ module Params
     held.nil? || held.is_a?(Symbol) ? key : text
   end
 
+  # Not `dup`: a store into it counts as one into the caller's Hash, which Spinel refuses when that one is typed.
+  def self.copied(hash)
+    out = {}
+    hash.each { |key, value| out[key] = value }
+    out
+  end
+
   def self.indifferent_merge(hash, other)
     raise NoMethodError, "undefined method 'merge' for nil" if hash.nil?
-    out = hash.dup
+    out = Params.copied(hash)
     other.each { |key, value| out[Params.held_key(hash, key)] = value }
     out
   end
 
   def self.indifferent_defaults(hash, defaults)
     raise NoMethodError, "undefined method 'reverse_merge' for nil" if hash.nil?
-    out = hash.dup
+    out = Params.copied(hash)
     defaults.each do |key, value|
       held = Params.held_key(hash, key)
       out[held] = value unless hash.key?(held)
@@ -472,7 +479,7 @@ module Params
 
   def self.indifferent_except(hash, keys)
     raise NoMethodError, "undefined method 'except' for nil" if hash.nil?
-    out = hash.dup
+    out = Params.copied(hash)
     keys.each { |key| out.delete(Params.held_key(hash, key)) }
     out
   end
