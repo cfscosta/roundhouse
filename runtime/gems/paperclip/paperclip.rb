@@ -3,6 +3,15 @@
 # and stored attributes. Storing, processing and deleting files are not here, and a call for them is reported at
 # compile time (`ingest::paperclip`). Shipped only for an app with a `has_attached_file`.
 module Paperclip
+  # A validator's `content_type:`: a String is the type, a Regexp matches it.
+  def self.type_among?(type, given)
+    given.any? { |one| one.is_a?(Regexp) ? one.match?(type.to_s) : one.to_s == type.to_s }
+  end
+
+  def self.human_size(size)
+    ActiveSupport::NumberHelper.number_to_human_size(size).to_s
+  end
+
   class Attachment
     DEFAULT_OPTIONS = {
       default_style: :original,

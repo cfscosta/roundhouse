@@ -120,7 +120,7 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, declared: &mu
             if own(method) {
                 continue;
             }
-            fill(&mut method.body, &options);
+            fill(&mut method.body, PLACEHOLDER, &options);
             items.push(item);
         }
         additions.push((at, items));
@@ -134,17 +134,221 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, declared: &mu
     for (at, items) in additions.into_iter().rev() {
         model.body.splice(at..=at, items);
     }
+    expand_validators(model, schema);
 }
 
-fn fill(expr: &mut Expr, options: &Expr) {
-    if matches!(&*expr.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == PLACEHOLDER) {
-        *expr = options.clone();
+/// `validates_attachment_content_type`, `_size` and `_presence`, `validates_attachment` and
+/// `do_not_validate_attachment_file_type`, each for the attachments whose reader is written here. A declaration whole in
+/// the forms below becomes a `validate` where it stood; any other keeps its error.
+fn expand_validators(model: &mut Model, schema: &crate::schema::Schema) {
+    let mut additions: Vec<(usize, Vec<ModelBodyItem>)> = Vec::new();
+    let mut count = 0;
+    for (at, item) in model.body.iter().enumerate() {
+        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
+        let kinds: Option<Vec<(Kind, Vec<(Symbol, Expr)>)>> = match method.as_str() {
+            "do_not_validate_attachment_file_type" => Some(Vec::new()),
+            "validates_attachment_content_type" => options_of(args).map(|o| vec![(Kind::ContentType, o)]),
+            "validates_attachment_size" => options_of(args).map(|o| vec![(Kind::Size, o)]),
+            "validates_attachment_presence" => options_of(args).map(|o| vec![(Kind::Presence, o)]),
+            "validates_attachment" => options_of(args).and_then(combined),
+            _ => continue,
+        };
+        let names: Option<Vec<Symbol>> = args
+            .iter()
+            .filter(|a| !matches!(&*a.node, ExprNode::Hash { .. }))
+            .map(|a| match &*a.node {
+                ExprNode::Lit { value: Literal::Sym { value } } if reads(model, value) => Some(value.clone()),
+                _ => None,
+            })
+            .collect();
+        let (Some(kinds), Some(names)) = (kinds, names) else { continue };
+        let mut items = Vec::new();
+        let mut whole = true;
+        for (kind, options) in &kinds {
+            for name in &names {
+                count += 1;
+                match validator(model, name.as_str(), kind, options, at, count, schema) {
+                    Some(made) => items.extend(made),
+                    None => whole = false,
+                }
+            }
+        }
+        if whole {
+            additions.push((at, items));
+        }
+    }
+    for (at, items) in additions.into_iter().rev() {
+        model.body.splice(at..=at, items);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    ContentType,
+    Presence,
+    Size,
+}
+
+/// The one trailing options Hash with literal names, or none at all.
+fn options_of(args: &[Expr]) -> Option<Vec<(Symbol, Expr)>> {
+    match args.last().map(|a| &*a.node) {
+        Some(ExprNode::Hash { entries, .. }) => entries
+            .iter()
+            .map(|(key, value)| match &*key.node {
+                ExprNode::Lit { value: Literal::Sym { value: name } } => Some((name.clone(), value.clone())),
+                _ => None,
+            })
+            .collect(),
+        _ => Some(Vec::new()),
+    }
+}
+
+/// `validates_attachment :photo, presence: true, content_type: {…}, size: {…}, if: …`, in the order the gem runs them.
+fn combined(options: Vec<(Symbol, Expr)>) -> Option<Vec<(Kind, Vec<(Symbol, Expr)>)>> {
+    let conditions: Vec<_> = options.iter().filter(|(k, _)| matches!(k.as_str(), "if" | "unless")).cloned().collect();
+    let mut out = Vec::new();
+    for (name, kind) in [("content_type", Kind::ContentType), ("presence", Kind::Presence), ("size", Kind::Size)] {
+        let Some((_, value)) = options.iter().find(|(k, _)| k.as_str() == name) else { continue };
+        let mut own = match &*value.node {
+            ExprNode::Lit { value: Literal::Bool { value: true } } => Vec::new(),
+            ExprNode::Hash { .. } => options_of(std::slice::from_ref(value))?,
+            _ => return None,
+        };
+        own.extend(conditions.iter().cloned());
+        out.push((kind, own));
+    }
+    options.iter().all(|(k, _)| matches!(k.as_str(), "content_type" | "presence" | "size" | "if" | "unless")).then_some(out)
+}
+
+/// One `validate` and its method, as Ruby, with each option's expression put in after.
+fn validator(model: &Model, name: &str, kind: &Kind, options: &[(Symbol, Expr)], at: usize, count: usize, schema: &crate::schema::Schema) -> Option<Vec<ModelBodyItem>> {
+    let mut given: Vec<(String, Expr)> = Vec::new();
+    let mut guards = String::new();
+    let mut message = None;
+    let mut checks: Vec<(&str, String)> = Vec::new();
+    for (key, value) in options {
+        let slot = format!("__paperclip_{}_{count}", key.as_str());
+        let value = with_locals_written_out(value.clone(), model, at)?;
+        match (key.as_str(), kind) {
+            ("if" | "unless", _) => {
+                let word = if key.as_str() == "if" { "unless" } else { "if" };
+                guards.push_str(&format!("    return {word} {slot}\n"));
+                given.push((slot, condition(value)?));
+            }
+            ("message", _) => {
+                if !matches!(&*value.node, ExprNode::Lit { value: Literal::Str { .. } }) {
+                    return None;
+                }
+                message = Some(slot.clone());
+                given.push((slot, value));
+            }
+            ("content_type" | "not", Kind::ContentType)
+            | ("less_than" | "less_than_or_equal_to" | "greater_than" | "greater_than_or_equal_to" | "in", Kind::Size) => {
+                // Not a lambda: the gem calls one with the record.
+                if matches!(&*value.node, ExprNode::Lambda { .. }) {
+                    return None;
+                }
+                checks.push((key.as_str(), slot.clone()));
+                given.push((slot, value));
+            }
+            _ => return None,
+        }
+    }
+    let says = |default: &str| message.clone().unwrap_or_else(|| default.to_string());
+    let method = format!("_validate_{name}_attachment_{count}");
+    let body = match kind {
+        Kind::Presence => format!("    errors.add(:{name}, :blank{}) if {name}.blank?\n", message.as_ref().map(|m| format!(", message: {m}")).unwrap_or_default()),
+        Kind::ContentType => {
+            if checks.is_empty() {
+                return None;
+            }
+            let column = format!("{name}_content_type");
+            let bad = checks
+                .iter()
+                .map(|(key, slot)| format!("{}Paperclip.type_among?(value, [{slot}].flatten)", if *key == "not" { "" } else { "!" }))
+                .collect::<Vec<_>>()
+                .join(" || ");
+            let says = says("\"is invalid\"");
+            format!("    value = {column}\n    return if value.nil?\n    if {bad}\n      errors.add(:{column}, :invalid, message: {says})\n      errors.add(:{name}, {says})\n    end\n")
+        }
+        Kind::Size => {
+            if checks.is_empty() {
+                return None;
+            }
+            let column = format!("{name}_file_size");
+            let mut lines = format!("    value = {column}\n    return if value.nil?\n");
+            for (key, slot) in &checks {
+                let mut check = |holds: String, kind: &str, text: String| {
+                    let says = says(&text);
+                    lines.push_str(&format!("    unless {holds}\n      errors.add(:{name}, :{kind}, message: {says})\n      errors.add(:{column}, :{kind}, message: {says})\n    end\n"));
+                };
+                let than = |words: &str| format!("\"must be {words} \" + Paperclip.human_size({slot})");
+                match *key {
+                    "less_than" => check(format!("value < {slot}"), key, than("less than")),
+                    "less_than_or_equal_to" => check(format!("value <= {slot}"), key, than("less than or equal to")),
+                    "greater_than" => check(format!("value > {slot}"), key, than("greater than")),
+                    "greater_than_or_equal_to" => check(format!("value >= {slot}"), key, than("greater than or equal to")),
+                    _ => {
+                        // Two checks in the gem, of which only one can fail.
+                        let text = format!("\"must be in between \" + Paperclip.human_size({slot}.min) + \" and \" + Paperclip.human_size({slot}.max)");
+                        check(format!("value <= {slot}.max && value >= {slot}.min"), "in_between", text);
+                    }
+                }
+            }
+            lines
+        }
+    };
+    let source = format!("class {} < ActiveRecord::Base\n  validate :{method}\n\n  def {method}\n{guards}{body}  end\nend\n", model.name.0.as_str());
+    let (parsed, diagnostics) = super::prism::scope(|| super::model::ingest_model(source.as_bytes(), "<paperclip>", schema, &Default::default()));
+    let mut synthesized = parsed.ok()??;
+    if !diagnostics.is_empty() {
+        return None;
+    }
+    for item in &mut synthesized.body {
+        if let ModelBodyItem::Method { method, .. } = item {
+            for (slot, value) in &given {
+                fill(&mut method.body, slot, value);
+            }
+        }
+    }
+    Some(synthesized.body)
+}
+
+/// `if:`'s value as an expression of the record: a method's name, or a lambda's body with its parameter the record.
+fn condition(value: Expr) -> Option<Expr> {
+    let span = value.span;
+    match &*value.node {
+        ExprNode::Lit { value: Literal::Sym { value: name } } => {
+            Some(Expr::new(span, ExprNode::Send { recv: None, method: name.clone(), args: vec![], block: None, parenthesized: false }))
+        }
+        ExprNode::Lambda { params, body, .. } if params.len() <= 1 => {
+            let mut body = body.clone();
+            if let Some(param) = params.first() {
+                fn record(e: &mut Expr, name: &Symbol) {
+                    if matches!(&*e.node, ExprNode::Var { name: n, .. } if n == name) {
+                        *e.node = ExprNode::SelfRef;
+                        return;
+                    }
+                    e.node.for_each_child_mut(&mut |c| record(c, name));
+                }
+                record(&mut body, param);
+            }
+            Some(body)
+        }
+        _ => None,
+    }
+}
+
+fn fill(expr: &mut Expr, slot: &str, value: &Expr) {
+    if matches!(&*expr.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == slot) {
+        *expr = value.clone();
         if let ExprNode::Hash { kwargs, .. } = &mut *expr.node {
             *kwargs = false;
         }
         return;
     }
-    expr.node.for_each_child_mut(&mut |child| fill(child, options));
+    expr.node.for_each_child_mut(&mut |child| fill(child, slot, value));
 }
 
 /// `options` with every local of the class body it reads replaced by that local's one value, or `None` where a local has
