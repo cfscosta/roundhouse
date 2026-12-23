@@ -2400,22 +2400,50 @@ pub(super) fn expand_enum_decl(
         EnumValidate::No => false,
         EnumValidate::Unsupported => {
             unmodeled(format!(
-                "enum :{column}'s `validate:` with options (allow_nil:) is not modeled; only `validate: true` is"
+                "enum :{column}'s `validate:` with options is not modeled; only `validate: true` and `allow_nil:`/`allow_blank:` are"
             ));
             false
         }
-        EnumValidate::Yes => {
-            let uniform = mapping.as_ref().is_some_and(|m| {
-                m.iter().all(|(_, v)| matches!(v, Literal::Str { .. })) || m.iter().all(|(_, v)| matches!(v, Literal::Int { .. }))
-            });
-            if !uniform {
+        EnumValidate::Yes { allow_nil, allow_blank } => {
+            let all_str = mapping.as_ref().is_some_and(|m| m.iter().all(|(_, v)| matches!(v, Literal::Str { .. })));
+            let all_int = mapping.as_ref().is_some_and(|m| m.iter().all(|(_, v)| matches!(v, Literal::Int { .. })));
+            if (allow_nil || allow_blank) && !all_str {
+                unmodeled(format!(
+                    "enum :{column}'s `validate:` with `allow_nil:`/`allow_blank:` is modeled only for String-valued mappings"
+                ));
+                false
+            } else if !all_str && !all_int {
                 unmodeled(format!("enum :{column}'s `validate: true` is modeled only for String- or Integer-valued mappings"));
                 false
             } else {
+                let col_sym = Symbol::from(column.as_str());
+                // Check the stored slot (`@col`) directly so a non-identity mapping
+                // (`{ open: "O" }`) or custom reader still rejects an unknown value
+                // stored as `"bogus"` (which the label reader would map to `nil`)
+                // while skipping genuinely nil / blank stored values.
+                let skip_method = if allow_blank {
+                    Some("blank?")
+                } else if allow_nil {
+                    Some("nil?")
+                } else {
+                    None
+                };
+                let unless_cond = skip_method.map(|pred| {
+                    Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Send {
+                            recv: Some(Expr::new(Span::synthetic(), ExprNode::Ivar { name: col_sym.clone() })),
+                            method: Symbol::from(pred),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )
+                });
                 items.push(ModelBodyItem::Validation {
                     validation: crate::dialect::Validation {
                         prepend: false,
-                        attribute: Symbol::from(column.as_str()),
+                        attribute: col_sym,
                         // The STORED values: the record holds `"O"` for `open:` in
                         // `{ open: "O" }`, and a kept unknown is its raw text.
                         rules: vec![crate::dialect::ValidationRule::Inclusion {
@@ -2423,7 +2451,7 @@ pub(super) fn expand_enum_decl(
                             range: None,
                         }],
                         if_cond: None,
-                        unless_cond: None,
+                        unless_cond,
                         message: None,
                     },
                     leading_comments: Vec::new(),
@@ -2958,6 +2986,41 @@ impl ConstTaint {
         tainted.extend(element_escapes);
         Self::alias_closure(&mut tainted, &aliases, &derived);
         (tainted, keys)
+    }
+
+    /// Like `scan_keys`, but visits only top-level class-body statements
+    /// outside `def` and `class << self` definitions, returning names whose
+    /// contents or elements could be mutated or escaped during class loading.
+    pub(super) fn scan_top_level(stmts: &[Node<'_>]) -> crate::det::HashSet<String> {
+        let mut scan = ConstTaint {
+            proven_reads: Default::default(),
+            top_level: stmts
+                .iter()
+                .filter(|s| s.as_constant_write_node().is_some() || super::multi_constants::pairs_to_fold(s).is_some())
+                .map(|s| s.location().start_offset())
+                .collect(),
+            top_writes: Default::default(),
+            tainted: Default::default(),
+            rebinding_tainted: Default::default(),
+            aliases: Vec::new(),
+            derived: Vec::new(),
+            snapshot_aliases: Vec::new(),
+            snapshot_derived: Vec::new(),
+            reflected: Default::default(),
+            named_writes: Default::default(),
+            boot_namespaces: None,
+            element_escapes: Default::default(),
+        };
+        for stmt in stmts {
+            if stmt.as_def_node().is_none() && stmt.as_singleton_class_node().is_none() {
+                ruby_prism::Visit::visit(&mut scan, stmt);
+            }
+        }
+        let ConstTaint { top_writes, mut tainted, aliases, derived, element_escapes, .. } = scan;
+        tainted.extend(top_writes.into_iter().filter(|(_, n)| *n > 1).map(|(name, _)| name));
+        tainted.extend(element_escapes);
+        Self::alias_closure(&mut tainted, &aliases, &derived);
+        tainted
     }
 
     /// A whole file, for constants other bodies read: every write but the
@@ -3546,10 +3609,29 @@ pub(super) struct ClassConsts {
     /// are never read. For `inclusion: { in: NAME.keys }` and
     /// `inclusion: { in: NAME }` (`Hash#include?` is `key?`).
     pub(super) hash_keys: crate::det::HashMap<String, Vec<Literal>>,
+    /// `NAME = { K => "a", … }`: folded literal values of an untainted Hash
+    /// constant, for `NAME.values` in `enum` and `inclusion:`.
+    hash_values: crate::det::HashMap<String, Vec<Literal>>,
+    /// `NAME = { "a" => %w[x y], "b" => %w[z] }`: folded flattened literal
+    /// values of an untainted Hash constant, for `NAME.values.flatten`.
+    hash_flat_values: crate::det::HashMap<String, Vec<Literal>>,
+    /// Class-load-time snapshots of Hash keys/values/flattened values and
+    /// lists derived from them (e.g. `KINDS = DEFAULTS.keys.freeze`) for
+    /// `enum` declarations that run synchronously while the class body loads.
+    /// Kept separate from `lists`/`hash_keys` so runtime validation taint
+    /// rules remain unchanged when methods call `.fetch`/`[]` on the Hash.
+    load_hash_keys: crate::det::HashMap<String, Vec<Literal>>,
+    load_hash_values: crate::det::HashMap<String, Vec<Literal>>,
+    load_hash_flat_values: crate::det::HashMap<String, Vec<Literal>>,
+    load_lists: crate::det::HashMap<String, Vec<Literal>>,
     /// Keys of Hash constants whose only local taint is an element read
     /// (`label = H.fetch(k)`). Kept out of `hash_keys` until `import`
     /// confirms app-wide key taint (and reflection / write counts) agrees.
     element_hash_keys: crate::det::HashMap<String, Vec<Literal>>,
+    /// Lists derived directly from an `element_hash_keys` constant's `.keys`
+    /// (`KINDS = DEFAULTS.keys.freeze`), promoted alongside `DEFAULTS` once
+    /// `promote_element_hash_keys` verifies app-wide key safety.
+    element_key_lists: crate::det::HashMap<String, (String, Vec<Literal>)>,
     /// An enum the class body declared so far, by the class method Rails
     /// names after it (`enum :status` → `statuses`): its labels, which
     /// `statuses.keys` answers. The labels, whatever the enum stores: the
@@ -3569,6 +3651,86 @@ pub(super) struct ClassConsts {
 /// The operators [`ClassConsts::int_expr`] folds.
 const INTEGER_OPERATORS: &[&str] = &["+", "-", "*", "**", "-@"];
 
+#[derive(Clone, PartialEq)]
+enum HashKeyTag {
+    Atom(Literal),
+    ConstPath(Vec<String>),
+}
+
+fn hash_key_tag(node: &Node<'_>) -> Option<HashKeyTag> {
+    if let Some(lit) = list_atom(node) {
+        return Some(HashKeyTag::Atom(lit));
+    }
+    if let Some(path) = constant_path_of(node) {
+        return Some(HashKeyTag::ConstPath(path));
+    }
+    None
+}
+
+/// Whether `stmts` contains a top-level call that is not a standard declarative
+/// Rails/Ruby class-body macro (and could therefore invoke a method that mutates
+/// a class constant's inner elements before an `enum` declaration runs).
+fn has_non_declarative_top_level_call(stmts: &[Node<'_>]) -> bool {
+    const DECLARATIVE_MACROS: &[&str] = &[
+        "include", "extend", "prepend",
+        "attr_reader", "attr_writer", "attr_accessor",
+        "cattr_reader", "cattr_writer", "cattr_accessor",
+        "mattr_reader", "mattr_writer", "mattr_accessor",
+        "class_attribute",
+        "belongs_to", "has_many", "has_one", "has_and_belongs_to_many",
+        "has_one_attached", "has_many_attached", "has_rich_text",
+        "has_secure_password", "has_secure_token",
+        "enum", "attribute", "normalizes", "serialize", "store", "store_accessor", "encrypts",
+        "validates", "validate", "validates_presence_of", "validates_uniqueness_of",
+        "validates_length_of", "validates_format_of", "validates_inclusion_of",
+        "validates_exclusion_of", "validates_numericality_of", "validates_acceptance_of",
+        "validates_associated", "validates_with", "with_options",
+        "scope", "default_scope", "delegate", "delegate_missing_to", "alias_attribute", "alias_method",
+        "before_validation", "after_validation", "before_save", "around_save", "after_save",
+        "before_create", "around_create", "after_create", "before_update", "around_update", "after_update",
+        "before_destroy", "around_destroy", "after_destroy", "after_commit", "after_create_commit",
+        "after_update_commit", "after_destroy_commit", "after_save_commit", "after_rollback",
+        "after_initialize", "after_find", "after_touch", "accepts_nested_attributes_for",
+        "broadcasts", "broadcasts_to", "broadcasts_refreshes", "broadcasts_refreshes_to",
+        "public", "protected", "private", "private_constant", "public_constant",
+        "private_class_method", "public_class_method",
+    ];
+    for stmt in stmts {
+        if stmt.as_constant_write_node().is_some()
+            || stmt.as_def_node().is_some()
+            || stmt.as_singleton_class_node().is_some()
+            || stmt.as_class_node().is_some()
+            || stmt.as_module_node().is_some()
+            || stmt.as_alias_method_node().is_some()
+        {
+            continue;
+        }
+        if let Some(call) = stmt.as_call_node() {
+            if call.receiver().is_none()
+                && DECLARATIVE_MACROS.contains(&constant_id_str(&call.name()).as_ref())
+            {
+                continue;
+            }
+            if call.receiver().is_some_and(|r| r.as_self_node().is_some())
+                && matches!(
+                    constant_id_str(&call.name()).as_ref(),
+                    "table_name=" | "primary_key=" | "inheritance_column=" | "ignored_columns=" | "ignored_columns" | "abstract_class=" | "strict_loading_by_default="
+                )
+            {
+                continue;
+            }
+        }
+        if let Some(op) = stmt.as_call_operator_write_node()
+            && op.receiver().is_some_and(|r| r.as_self_node().is_some())
+            && constant_id_str(&op.read_name()) == "ignored_columns"
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 impl ClassConsts {
     pub(super) fn collect(stmts: &[Node<'_>], file: &str) -> Self {
         let mut out = ClassConsts::default();
@@ -3586,11 +3748,20 @@ impl ClassConsts {
         // `NAME << x` leaves no value it could trust. Refusing beats a
         // wrong one: the validation stays the reported gap.
         let (tainted, keys_tainted) = ConstTaint::scan_keys(stmts, Default::default());
+        // For synchronous load-time `enum` folding, scan only class-body
+        // statements outside `def` / `class << self` bodies: a `.fetch` or
+        // `[]` inside a method cannot run before an `enum` declaration executes
+        // unless an unmodeled top-level call invokes it during class loading.
+        let mut load_tainted = ConstTaint::scan_top_level(stmts);
+        load_tainted.extend(keys_tainted.iter().cloned());
+        if has_non_declarative_top_level_call(stmts) {
+            load_tainted.extend(tainted.iter().cloned());
+        }
         self.tainted_names.extend(tainted.iter().cloned());
         for stmt in stmts {
-            self.collect_stmt(stmt, &tainted, &keys_tainted, file);
+            self.collect_stmt_with_load_tainted(stmt, &tainted, &keys_tainted, &load_tainted, file);
             for (name, value) in super::multi_constants::pairs_to_fold(stmt).unwrap_or_default() {
-                self.collect_write(name, value, &tainted, &keys_tainted, file);
+                self.collect_write(name, value, &tainted, &keys_tainted, &load_tainted, file);
             }
         }
     }
@@ -3617,6 +3788,17 @@ impl ClassConsts {
         keys_tainted: &crate::det::HashSet<String>,
         file: &str,
     ) {
+        self.collect_stmt_with_load_tainted(stmt, tainted, keys_tainted, tainted, file);
+    }
+
+    fn collect_stmt_with_load_tainted(
+        &mut self,
+        stmt: &Node<'_>,
+        tainted: &crate::det::HashSet<String>,
+        keys_tainted: &crate::det::HashSet<String>,
+        load_tainted: &crate::det::HashSet<String>,
+        file: &str,
+    ) {
         let defined = if let Some(m) = stmt.as_module_node() {
             Some(m.constant_path())
         } else {
@@ -3633,6 +3815,7 @@ impl ClassConsts {
             cw.value(),
             tainted,
             keys_tainted,
+            load_tainted,
             file,
         );
     }
@@ -3643,18 +3826,35 @@ impl ClassConsts {
         written: Node<'_>,
         tainted: &crate::det::HashSet<String>,
         keys_tainted: &crate::det::HashSet<String>,
+        load_tainted: &crate::det::HashSet<String>,
         file: &str,
     ) {
         self.defined_names.insert(name.clone());
         // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
         let value = make_shareable_value(&written).unwrap_or(written);
+        if !load_tainted.contains(&name) {
+            if let Some(keys) = self.load_hash_keys_of(&value) {
+                self.load_hash_keys.insert(name.clone(), keys);
+            }
+            if let Some(vals) = self.load_hash_values_of(&value) {
+                self.load_hash_values.insert(name.clone(), vals);
+            }
+            if let Some(flat) = self.load_hash_flat_values_of(&value) {
+                self.load_hash_flat_values.insert(name.clone(), flat);
+            }
+            if let Some(list) = self.load_list(&value) {
+                self.load_lists.insert(name.clone(), list);
+            }
+        }
         if tainted.contains(&name) {
             // Only an element left: keep the Hash's keys aside until
             // `import` / `owner_constant_keys` checks app-wide key taint.
-            if !keys_tainted.contains(&name)
-                && let Some(keys) = self.hash_keys_of(&value)
-            {
-                self.element_hash_keys.insert(name, keys);
+            if !keys_tainted.contains(&name) {
+                if let Some(keys) = self.hash_keys_of(&value) {
+                    self.element_hash_keys.insert(name.clone(), keys);
+                } else if let Some((source, keys)) = self.element_keys_list_of(&value) {
+                    self.element_key_lists.insert(name, (source, keys));
+                }
             }
             return;
         }
@@ -3668,6 +3868,8 @@ impl ClassConsts {
         let list = self.list(&value);
         let range = self.range(&value);
         let keys = self.hash_keys_of(&value);
+        let hvals = self.hash_values_of(&value);
+        let hflat = self.hash_flat_values_of(&value);
         let atom = self.atom(&value);
         let scalar = self.scalar(&value);
         let integer = self.int_expr(&value);
@@ -3694,6 +3896,8 @@ impl ClassConsts {
                 self.frozen_lists.insert(name.clone());
             }
             self.lists.insert(name.clone(), list);
+        } else if let Some((source, keys)) = self.element_keys_list_of(&value) {
+            self.element_key_lists.insert(name.clone(), (source, keys));
         } else if Self::is_array_literal_node(&value) {
             self.runtime_array_names.insert(name.clone());
         }
@@ -3705,6 +3909,12 @@ impl ClassConsts {
                 self.frozen_hash_keys.insert(name.clone());
             }
             self.hash_keys.insert(name.clone(), keys);
+        }
+        if let Some(vals) = hvals {
+            self.hash_values.insert(name.clone(), vals);
+        }
+        if let Some(flat) = hflat {
+            self.hash_flat_values.insert(name.clone(), flat);
         }
         if let Some(atom) = atom {
             self.atoms.insert(name.clone(), atom);
@@ -3833,6 +4043,21 @@ impl ClassConsts {
             if method == "keys" && call.arguments().is_none() && call.block().is_none() {
                 return self.hash_keys_of(&call.receiver()?);
             }
+            // `NAME.values` of a folded Hash constant.
+            if method == "values" && call.arguments().is_none() && call.block().is_none() {
+                return self.hash_values_of(&call.receiver()?);
+            }
+            // `NAME.values.flatten` of a folded Hash constant whose values are lists/atoms.
+            if method == "flatten" && call.arguments().is_none() && call.block().is_none() {
+                let recv = call.receiver()?;
+                if let Some(inner) = recv.as_call_node()
+                    && constant_id_str(&inner.name()) == "values"
+                    && inner.arguments().is_none()
+                    && inner.block().is_none()
+                {
+                    return self.hash_flat_values_of(&inner.receiver()?);
+                }
+            }
             // `LIST_A + LIST_B` and `LIST_A.concat(LIST_B)` array concatenation.
             if matches!(method.as_ref(), "+" | "concat") && call.block().is_none() {
                 let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
@@ -3904,6 +4129,194 @@ impl ClassConsts {
             }
         }
         Some(keys)
+    }
+
+    fn hash_values_in(
+        &self,
+        node: &Node<'_>,
+        table: &crate::det::HashMap<String, Vec<Literal>>,
+    ) -> Option<Vec<Literal>> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.hash_values_in(&inner, table);
+        }
+        if let Some(call) = node.as_call_node() {
+            if constant_id_str(&call.name()) == "freeze" && call.arguments().is_none() && call.block().is_none() {
+                return self.hash_values_in(&call.receiver()?, table);
+            }
+            return None;
+        }
+        if let Some(key) = const_key(node) {
+            return table.get(&key).cloned();
+        }
+        let mut seen_keys: Vec<HashKeyTag> = Vec::new();
+        let mut values: Vec<Literal> = Vec::new();
+        for element in node.as_hash_node()?.elements().iter() {
+            let assoc = element.as_assoc_node()?;
+            let key_tag = hash_key_tag(&assoc.key())?;
+            let val = self.atom(&assoc.value())?;
+            if let Some(idx) = seen_keys.iter().position(|k| *k == key_tag) {
+                values[idx] = val;
+            } else {
+                seen_keys.push(key_tag);
+                values.push(val);
+            }
+        }
+        Some(values)
+    }
+
+    fn hash_flat_values_in(
+        &self,
+        node: &Node<'_>,
+        table: &crate::det::HashMap<String, Vec<Literal>>,
+        load_time: bool,
+    ) -> Option<Vec<Literal>> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.hash_flat_values_in(&inner, table, load_time);
+        }
+        if let Some(call) = node.as_call_node() {
+            if constant_id_str(&call.name()) == "freeze" && call.arguments().is_none() && call.block().is_none() {
+                return self.hash_flat_values_in(&call.receiver()?, table, load_time);
+            }
+            return None;
+        }
+        if let Some(key) = const_key(node) {
+            return table.get(&key).cloned();
+        }
+        let mut seen_keys: Vec<HashKeyTag> = Vec::new();
+        let mut groups: Vec<Vec<Literal>> = Vec::new();
+        for element in node.as_hash_node()?.elements().iter() {
+            let assoc = element.as_assoc_node()?;
+            let key_tag = hash_key_tag(&assoc.key())?;
+            let val_node = assoc.value();
+            let group = if load_time {
+                self.load_list(&val_node)
+            } else {
+                self.list(&val_node)
+            }
+            .or_else(|| self.atom(&val_node).map(|lit| vec![lit]))?;
+            if let Some(idx) = seen_keys.iter().position(|k| *k == key_tag) {
+                groups[idx] = group;
+            } else {
+                seen_keys.push(key_tag);
+                groups.push(group);
+            }
+        }
+        Some(groups.into_iter().flatten().collect())
+    }
+
+    fn hash_values_of(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
+        self.hash_values_in(node, &self.hash_values)
+    }
+
+    fn hash_flat_values_of(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
+        self.hash_flat_values_in(node, &self.hash_flat_values, false)
+    }
+
+    fn load_hash_keys_of(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.load_hash_keys_of(&inner);
+        }
+        if let Some(call) = node.as_call_node() {
+            if constant_id_str(&call.name()) == "freeze" && call.arguments().is_none() && call.block().is_none() {
+                return self.load_hash_keys_of(&call.receiver()?);
+            }
+            return self.hash_keys_of(node);
+        }
+        if let Some(key) = const_key(node) {
+            return self.load_hash_keys.get(&key).or_else(|| self.hash_keys.get(&key)).cloned();
+        }
+        self.hash_keys_of(node)
+    }
+
+    fn load_hash_values_of(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
+        self.hash_values_in(node, &self.load_hash_values)
+            .or_else(|| self.hash_values_of(node))
+    }
+
+    fn load_hash_flat_values_of(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
+        self.hash_flat_values_in(node, &self.load_hash_flat_values, true)
+            .or_else(|| self.hash_flat_values_of(node))
+    }
+
+    fn load_list(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.load_list(&inner);
+        }
+        if let Some(call) = node.as_call_node() {
+            let method = constant_id_str(&call.name());
+            if method == "freeze" && call.arguments().is_none() && call.block().is_none() {
+                return self.load_list(&call.receiver()?);
+            }
+            if method == "keys" && call.arguments().is_none() && call.block().is_none() {
+                return self.load_hash_keys_of(&call.receiver()?);
+            }
+            if method == "values" && call.arguments().is_none() && call.block().is_none() {
+                return self.load_hash_values_of(&call.receiver()?);
+            }
+            if method == "flatten" && call.arguments().is_none() && call.block().is_none() {
+                let recv = call.receiver()?;
+                if let Some(inner) = recv.as_call_node()
+                    && constant_id_str(&inner.name()) == "values"
+                    && inner.arguments().is_none()
+                    && inner.block().is_none()
+                {
+                    return self.load_hash_flat_values_of(&inner.receiver()?);
+                }
+            }
+            if matches!(method.as_ref(), "+" | "concat") && call.block().is_none() {
+                let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
+                if args.is_empty() {
+                    return None;
+                }
+                let mut left = self.load_list(&call.receiver()?)?;
+                for rhs in &args {
+                    left.extend(self.load_list(rhs)?);
+                }
+                return Some(left);
+            }
+            return None;
+        }
+        if let Some(key) = const_key(node) {
+            return self.load_lists.get(&key).or_else(|| self.lists.get(&key)).cloned();
+        }
+        let mut out = Vec::new();
+        for el in node.as_array_node()?.elements().iter() {
+            if let Some(splat) = el.as_splat_node() {
+                out.extend(self.load_list(&splat.expression()?)?);
+            } else {
+                out.push(self.atom(&el)?);
+            }
+        }
+        Some(out)
+    }
+
+    fn element_keys_list_of(&self, node: &Node<'_>) -> Option<(String, Vec<Literal>)> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.element_keys_list_of(&inner);
+        }
+        let call = node.as_call_node()?;
+        let method = constant_id_str(&call.name());
+        if method == "freeze" && call.arguments().is_none() && call.block().is_none() {
+            return self.element_keys_list_of(&call.receiver()?);
+        }
+        if method == "keys" && call.arguments().is_none() && call.block().is_none() {
+            let key = const_key(&call.receiver()?)?;
+            let keys = self.element_hash_keys.get(&key)?;
+            return Some((key, keys.clone()));
+        }
+        None
+    }
+
+    fn enum_load_labels(&self, node: &Node<'_>) -> Option<Vec<String>> {
+        self.load_list(node)
+            .or_else(|| self.list(node))?
+            .into_iter()
+            .map(|lit| match lit {
+                Literal::Str { value } => Some(value),
+                Literal::Sym { value } => Some(value.as_str().to_string()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Record whether the class sits directly at the top level, the
@@ -4069,6 +4482,14 @@ impl ClassConsts {
                 && Some(owner.as_str()) == own
             {
                 self.hash_keys.insert(name.clone(), keys.clone());
+            }
+        }
+        for (name, (source, keys)) in &self.element_key_lists {
+            if self.lists.contains_key(name) {
+                continue;
+            }
+            if self.hash_keys.contains_key(source) {
+                self.lists.insert(name.clone(), keys.clone());
             }
         }
     }
@@ -4632,11 +5053,14 @@ fn enum_label_values(
     }
     let Some(call) = node.as_call_node() else { return Ok(None) };
     let Some(recv) = call.receiver() else { return Ok(None) };
-    // The labels a derived mapping starts from: a literal array, or a
-    // class-body constant naming one.
-    let labels = || match recv.as_constant_read_node() {
-        Some(cr) => consts.labels.get(constant_id_str(&cr.name())).cloned(),
-        None => label_list(&recv).or_else(|| resolve_constant(&recv).map(|pairs| pairs.into_iter().map(|(label, _)| label).collect())),
+    // The labels a derived mapping starts from: a literal array, a
+    // class-body constant naming one, or a folded Hash `.keys`/`.values`/
+    // `.values.flatten` expression.
+    let labels = || {
+        consts.enum_load_labels(&recv).or_else(|| match recv.as_constant_read_node() {
+            Some(cr) => consts.labels.get(constant_id_str(&cr.name())).cloned(),
+            None => label_list(&recv).or_else(|| resolve_constant(&recv).map(|pairs| pairs.into_iter().map(|(label, _)| label).collect())),
+        })
     };
     let identity = |labels: Vec<String>| {
         labels
@@ -4661,10 +5085,10 @@ fn enum_label_values(
                 return Ok(None);
             }
             let Some(source) = map.receiver() else { return Ok(None) };
-            let labels = match source.as_constant_read_node() {
+            let labels = consts.enum_load_labels(&source).or_else(|| match source.as_constant_read_node() {
                 Some(cr) => consts.labels.get(constant_id_str(&cr.name())).cloned(),
                 None => label_list(&source).or_else(|| resolve_constant(&source).map(|pairs| pairs.into_iter().map(|(label, _)| label).collect())),
-            };
+            });
             Ok(labels.map(identity))
         }
         // Another owner's mapping: `Gadget.statuses`, `.keys`, `.merge`.
@@ -4865,12 +5289,12 @@ fn enum_bool_option(elements: &ruby_prism::NodeList<'_>, name: &str, default: bo
 }
 
 /// Rails 7.1's `validate:` on `enum`: absent or false is `No`, `true`
-/// is `Yes`, and anything else (`validate: { allow_nil: true }`, a
-/// computed value) is `Unsupported`.
+/// or a literal option hash with `allow_nil:`/`allow_blank:` is `Yes`,
+/// and any other option or computed value is `Unsupported`.
 #[derive(Clone, Copy, PartialEq)]
 enum EnumValidate {
     No,
-    Yes,
+    Yes { allow_nil: bool, allow_blank: bool },
     Unsupported,
 }
 
@@ -4884,9 +5308,45 @@ fn enum_validate_option(elements: &ruby_prism::NodeList<'_>) -> EnumValidate {
         }
         let value = assoc.value();
         found = if value.as_true_node().is_some() {
-            EnumValidate::Yes
+            EnumValidate::Yes { allow_nil: false, allow_blank: false }
         } else if value.as_false_node().is_some() || value.as_nil_node().is_some() {
             EnumValidate::No
+        } else if let Some(hash) = value.as_hash_node() {
+            let mut allow_nil = false;
+            let mut allow_blank = false;
+            let mut ok = true;
+            for item in hash.elements().iter() {
+                let Some(pair) = item.as_assoc_node() else {
+                    ok = false;
+                    break;
+                };
+                let Some(k) = symbol_value(&pair.key()) else {
+                    ok = false;
+                    break;
+                };
+                let v = pair.value();
+                let flag = if let Some(b) = super::util::bool_value(&v) {
+                    b
+                } else if v.as_nil_node().is_some() {
+                    false
+                } else {
+                    ok = false;
+                    break;
+                };
+                match k.as_str() {
+                    "allow_nil" => allow_nil = flag,
+                    "allow_blank" => allow_blank = flag,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                EnumValidate::Yes { allow_nil, allow_blank }
+            } else {
+                EnumValidate::Unsupported
+            }
         } else {
             EnumValidate::Unsupported
         };
