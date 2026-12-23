@@ -715,12 +715,7 @@ fn rewrite(expr: &mut Expr, lists: &HelperLists) {
             }
         }
         ("permit", keys) if nested && !keys.is_empty() => match filter_names(keys) {
-            // The all-Symbol spelling, as main lowers it.
-            Some(names) if keys.iter().all(|k| sym_name(k).is_some()) => {
-                Some(send(expr.span, Some(r.clone()), "slice", names.into_iter().map(|n| str_lit(expr.span, n)).collect()))
-            }
-            // A String or Array-literal filter (`permit("a")`, `permit(%w[a b])`) keeps only scalar values, as Rails'
-            // scalar filter does, with the scalar filter an element's `permit` lowers to: a Hash or an Array is dropped.
+            // Not `slice`, which keeps the Hash or the Array a request puts under a name listed as a scalar (#2254).
             Some(names) => Some(allowed_scalars(expr.span, r, names)),
             // maybe's `params.fetch(:q, {}).permit(:search, accounts: [])`: the nested filters a request's own permit takes.
             None => filtered_call(expr),
