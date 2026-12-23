@@ -744,13 +744,7 @@ fn bind_form_options_if_needed(
     }
 
     fn rewrite_opt(e: &Expr, ctx: &ViewCtx) -> Expr {
-        super::predicates::rewrite_predicates(
-            &rewrite_helpers_in_expr(e, ctx),
-            &ctx.nullable_locals,
-            &ctx.reference_reads,
-            &ctx.nilable_scalar_reads,
-            ctx.app_has_custom_any,
-        )
+        super::predicates::rewrite_predicates_in(&rewrite_helpers_in_expr(e, ctx), ctx)
     }
     fn bind_val(
         e: Expr,
@@ -859,13 +853,9 @@ fn emit_open_form_tag_led(
     lead: &[(Expr, Expr)],
 ) {
     let multipart = match multipart {
-        MultipartAttr::Dynamic(cond) => MultipartAttr::Dynamic(super::predicates::rewrite_predicates(
-            &rewrite_helpers_in_expr(&cond, ctx),
-            &ctx.nullable_locals,
-            &ctx.reference_reads,
-            &ctx.nilable_scalar_reads,
-            ctx.app_has_custom_any,
-        )),
+        MultipartAttr::Dynamic(cond) => MultipartAttr::Dynamic(
+            super::predicates::rewrite_predicates_in(&rewrite_helpers_in_expr(&cond, ctx), ctx),
+        ),
         other => other,
     };
     let mut parts: Vec<InterpPart> = vec![InterpPart::Text { value: "<form".to_string() }];
@@ -2553,6 +2543,7 @@ mod tests {
             form_records: Vec::new(),
             nullable_locals: Default::default(),
             reference_reads: Default::default(),
+            model_classes: Default::default(),
             reference_targets: Default::default(),
             nested_record_classes: Default::default(),
             nilable_scalar_reads: Default::default(),

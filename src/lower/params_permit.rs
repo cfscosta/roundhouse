@@ -314,6 +314,18 @@ fn may_be_parameters(ty: Option<&Ty>) -> bool {
     holds_parameters(ty) && ty.is_some_and(all_hash_or_params)
 }
 
+/// A String-keyed request-params Hash (`ActionController::Base#params`,
+/// `ActionDispatch::Request#params`) or a union holding one. A Symbol read or
+/// delete on a variable typed as such lowers through `Params.indifferent_*`,
+/// which accepts both Symbol and String keys cleanly.
+fn holds_request_params_hash(ty: Option<&Ty>) -> bool {
+    match ty {
+        Some(Ty::Hash { key, value }) => **key == Ty::Str && is_param_value(Some(value)),
+        Some(Ty::Union { variants }) => variants.iter().any(|v| holds_request_params_hash(Some(v))),
+        _ => false,
+    }
+}
+
 /// A request's own params, read through `params` (Warden's strategies' `request.params`), which Rails reads by a
 /// Symbol as by its String. Not any `Hash[String, …]` a variable holds: a permitted Symbol-keyed Hash reaches those too.
 fn is_request_params_read(e: &Expr) -> bool {
@@ -1219,7 +1231,12 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
     };
     let symbol_read = matches!(method.as_str(), "[]" | "delete")
         && matches!(args.as_slice(), [k] if may_be_sym_key(k));
-    if value_holder && (may_be_parameters(r.ty.as_ref()) || (symbol_read && holds_parameters(r.ty.as_ref()))) && !is_parameters(r.ty.as_ref()) {
+    if value_holder
+        && (may_be_parameters(r.ty.as_ref())
+            || (symbol_read
+                && (holds_parameters(r.ty.as_ref()) || holds_request_params_hash(r.ty.as_ref()))))
+        && !is_parameters(r.ty.as_ref())
+    {
         // Not a literal String or non-Symbol scalar key, which reads alike either way.
         if matches!(method.as_str(), "[]" | "delete") && let [key] = args.as_slice() && may_be_sym_key(key) {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });

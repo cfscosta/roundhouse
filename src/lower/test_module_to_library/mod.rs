@@ -176,13 +176,15 @@ pub fn lower_test_modules_with_inner_opts(
         direct_helpers,
         ruby_family,
         false,
+        false,
     )
 }
 
 /// `lower_test_modules_with_inner_opts`, with `cruby` distinguishing CRuby
 /// (`--target ruby`) from Spinel: preserves scoped `has_many` `.create`/`.create!`
 /// chains on the association proxy and raises `Minitest::Assertion` from
-/// inlined assertions and `flunk`.
+/// inlined assertions and `flunk`, and `native_object_extend` enabling native
+/// `Object#extend` lowering.
 pub fn lower_test_modules_with_inner_full(
     test_modules: &[TestModule],
     fixtures: &[Fixture],
@@ -192,6 +194,7 @@ pub fn lower_test_modules_with_inner_full(
     direct_helpers: &crate::det::HashSet<String>,
     ruby_family: bool,
     cruby: bool,
+    native_object_extend: bool,
 ) -> Vec<LoweredTestModule> {
     let mut classes: HashMap<ClassId, ClassInfo> = HashMap::default();
     for (id, info) in extras {
@@ -518,7 +521,7 @@ pub fn lower_test_modules_with_inner_full(
             // `squish` on a typed String receiver — type-directed for
             // the same reason, and after the ordinal rewrite for no
             // reason but that the two are one re-type apart.
-            ordinal |= crate::lower::enumerable_ext::rewrite_body(&mut method.body);
+            ordinal |= crate::lower::enumerable_ext::rewrite_body_opts(&mut method.body, native_object_extend);
             ordinal |= crate::lower::group_count::rewrite_body(&mut method.body);
             if ordinal {
                 crate::lower::typing::type_method_body(method, &classes, &ivars);
