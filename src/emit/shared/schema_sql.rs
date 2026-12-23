@@ -1124,13 +1124,13 @@ pub(crate) fn schema_expression_supported(sql: &str, table: Option<&Table>, dial
     // Skip quoted data and comments; recognize quoted function names too.
     let tokens = regex::Regex::new(r#"'(?:''|[^'])*'|--[^\n]*|/\*[\s\S]*?\*/|"((?:""|[^"])*)"((?:\s|/\*[\s\S]*?\*/|--[^\n]*\n)*\()?|([a-zA-Z_][a-zA-Z0-9_]*)(?:\s|/\*[\s\S]*?\*/|--[^\n]*\n)*\("#).unwrap();
     !tokens.captures_iter(sql).filter_map(|c| c.get(3).or_else(|| c.get(2).and(c.get(1)))).any(|name| {
-        ["printf", "hex", "randomblob", "json_valid", "substr"].iter().any(|f| name.as_str().eq_ignore_ascii_case(f))
+        ["printf", "hex", "randomblob", "json_valid", "substr", "strftime"].iter().any(|f| name.as_str().eq_ignore_ascii_case(f))
     })
 }
 
 fn sqlite_expression(predicate: &str, table: Option<&Table>) -> bool {
     const WORDS: &[&str] = &["AND", "OR", "NOT", "IS", "NULL", "TRUE", "FALSE", "IN", "BETWEEN"];
-    const FUNCTIONS: &[&str] = &["lower", "upper", "length", "coalesce", "nullif", "abs", "printf", "hex", "json_valid", "substr"];
+    const FUNCTIONS: &[&str] = &["lower", "upper", "length", "trim", "ltrim", "rtrim", "coalesce", "nullif", "abs", "printf", "hex", "json_valid", "substr", "strftime"];
     let is_column = |name: &str, quoted: bool| {
         table.is_some_and(|table| table.columns.iter().any(|c| {
             if quoted {
@@ -1228,7 +1228,7 @@ fn sqlite_expression(predicate: &str, table: Option<&Table>) -> bool {
 /// application database is SQLite (`source`; false for any other). Such
 /// text reaches SQLite DDL as written, so SQLite reads there what it read
 /// in the application. Beyond [`sqlite_expression`] this admits `GLOB`,
-/// `LIKE`, `CASE`, `json_type` and `char`. PostgreSQL reads `LIKE` with
+/// `LIKE`, `CASE`, `json_type`, `char` and `instr`. PostgreSQL reads `LIKE` with
 /// case, so no schema that may be another database's gets this reader.
 ///
 /// A word is an operator or a name by where it stands, as in SQLite's
@@ -1247,7 +1247,7 @@ fn sqlite_expression(predicate: &str, table: Option<&Table>) -> bool {
 /// column is refused here; what [`sqlite_expression`] already read of
 /// them (`length(price)`) is unchanged.
 pub(crate) fn sqlite_check_expression(sql: &str, table: &Table, source: crate::schema::generated::GeneratedExpressionDialect) -> bool {
-    const FUNCTIONS: &[&str] = &["LOWER", "UPPER", "LENGTH", "COALESCE", "NULLIF", "ABS", "PRINTF", "HEX", "JSON_VALID", "JSON_TYPE", "CHAR", "SUBSTR"];
+    const FUNCTIONS: &[&str] = &["LOWER", "UPPER", "LENGTH", "TRIM", "LTRIM", "RTRIM", "COALESCE", "NULLIF", "ABS", "PRINTF", "HEX", "JSON_VALID", "JSON_TYPE", "CHAR", "SUBSTR", "INSTR", "STRFTIME"];
     if source != crate::schema::generated::GeneratedExpressionDialect::Sqlite {
         return false;
     }
@@ -1634,7 +1634,7 @@ end
     fn sqlite_check_expression_reads_only_a_sqlite_source() {
         use crate::schema::generated::GeneratedExpressionDialect::{Portable, Postgres, Sqlite};
         let items = table("items", vec![column("code", ColumnType::Text, true, false), column("like", ColumnType::Text, true, false)], vec![]);
-        for sql in ["code = 'a'", "code GLOB 'a*'", "CASE WHEN code = 'a' THEN true END", "like IS NULL", "char(65) = code", "json_type(\"like\") = 'array'"] {
+        for sql in ["code = 'a'", "code GLOB 'a*'", "CASE WHEN code = 'a' THEN true END", "like IS NULL", "char(65) = code", "json_type(\"like\") = 'array'", "length(trim(code)) > 0", "instr(code, char(10)) = 0", "strftime('%Y', code) = '2026'"] {
             assert!(sqlite_check_expression(sql, &items, Sqlite), "{sql}");
             assert!(!sqlite_check_expression(sql, &items, Portable) && !sqlite_check_expression(sql, &items, Postgres), "{sql}");
         }
