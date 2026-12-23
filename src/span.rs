@@ -34,6 +34,12 @@ impl Span {
     pub fn len(&self) -> u32 {
         self.end - self.start
     }
+
+    /// Whether `inner` lies in this span: the same file, both ends included.
+    /// Never for a synthetic `inner`, which has no place.
+    pub fn contains(&self, inner: Span) -> bool {
+        !inner.is_synthetic() && self.file == inner.file && self.start <= inner.start && inner.end <= self.end
+    }
 }
 
 impl Default for Span {

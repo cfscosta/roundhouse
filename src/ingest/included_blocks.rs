@@ -1,0 +1,814 @@
+//! A Concern's `included do … end` on a class that isn't a model or a
+//! controller: ActiveSupport `class_eval`s the block on the includer, so
+//! each block is read again, from its own source, as the class body it is
+//! ([`super::library_class::walk_decl_body`]), and what it declares joins
+//! the includer's. Every later pass (`delegate`, the class macros, the
+//! `class_attribute` expansion, the body statements) then treats it as if
+//! it were written in the class.
+//!
+//! The spans stay the Concern's, so a diagnostic points at the statement.
+//! Where a block runs is recorded beside them ([`crate::App::included_blocks`]),
+//! and the Ruby family orders the class body by it.
+//!
+//! A block's `def`s and `include`s are not taken here: the declaration walk
+//! hoists the first onto the module, and `library_concern_items` carries both.
+
+use std::cmp::Reverse;
+
+use crate::App;
+use crate::app::IncludedBlock;
+use crate::det::{HashMap, HashSet};
+use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, ModelBodyItem};
+use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::ident::{ClassId, Symbol};
+use crate::span::{SourceFile, Span};
+
+use crate::ingest::prism_api::PrismLocation;
+
+use super::library_class::{DeclBody, DeclBodyMode, walk_decl_body};
+
+const THREAD_DECLS: &[&str] = &[
+    "thread_mattr_accessor",
+    "thread_mattr_reader",
+    "thread_mattr_writer",
+    "thread_cattr_accessor",
+    "thread_cattr_reader",
+    "thread_cattr_writer",
+];
+
+/// What the pass did, for [`finish`].
+#[derive(Default)]
+pub(super) struct Carried {
+    /// The Concerns whose blocks ran on each class.
+    ran: HashSet<(ClassId, ClassId)>,
+    /// The statements an includer did not take.
+    left: Vec<Left>,
+    /// The classes a part of Rails is behind, before a pass rewrites that away.
+    rails: HashSet<ClassId>,
+    /// The blocks an includer ran.
+    blocks: HashSet<Span>,
+}
+
+/// A statement of a block that `class` did not take.
+struct Left {
+    span: Span,
+    /// Its first line, for the error.
+    line: String,
+    class: ClassId,
+    /// An `include` of something other than a named module
+    /// (`Rails.application.routes.url_helpers`): the passes that ask what
+    /// the class mixes in read it in the module.
+    include: bool,
+}
+
+/// A stretch of a block, and the module and `included` call it is from.
+struct Part {
+    module: ClassId,
+    call: Span,
+    part: Span,
+}
+
+/// The `included do` calls of `module`, over all its openings.
+fn included_calls<'a>(app: &'a App, module: &'a ClassId) -> impl Iterator<Item = &'a Expr> {
+    app.library_classes.iter().filter(move |c| c.is_module && c.name == *module).flat_map(|c| &c.unknown_calls).filter(|call| block_body(call).is_some())
+}
+
+/// The body of an `included do … end`.
+fn block_body(call: &Expr) -> Option<&Expr> {
+    let ExprNode::Send { recv: None, method, args, block: Some(block), .. } = &*call.node else { return None };
+    if method.as_str() != "included" || !args.is_empty() || call.span.is_synthetic() {
+        return None;
+    }
+    let ExprNode::Lambda { params, body, .. } = &*block.node else { return None };
+    params.is_empty().then_some(body)
+}
+
+fn statements(body: &Expr) -> Vec<&Expr> {
+    match &*body.node {
+        ExprNode::Seq { exprs } => exprs.iter().collect(),
+        // What is left of a block whose statements were all hoisted.
+        ExprNode::Lit { .. } if !refused(body) => Vec::new(),
+        _ => vec![body],
+    }
+}
+
+/// The includes of an opening as Ruby runs their hooks: statement order,
+/// and within `include A, B` the last argument first.
+fn hook_order(lc: &LibraryClass) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..lc.includes.len()).collect();
+    if lc.include_spans.len() == lc.includes.len() {
+        // Only neighbours of one span are one statement; a carried include has another file's offsets.
+        let mut start = 0;
+        while start < order.len() {
+            let end = (start..order.len()).find(|&k| lc.include_spans[k] != lc.include_spans[start]).unwrap_or(order.len());
+            order[start..end].sort_by_key(|k| Reverse(*k));
+            start = end;
+        }
+    }
+    order
+}
+
+/// `module`'s block on an includer, after the Concerns it includes itself,
+/// and split where the block includes another.
+fn run(app: &App, module: &ClassId, seen: &mut HashSet<ClassId>, out: &mut Vec<Part>) {
+    if !seen.insert(module.clone()) {
+        return;
+    }
+    for opening in app.library_classes.iter().filter(|c| c.is_module && c.name == *module) {
+        for k in hook_order(opening) {
+            run(app, &opening.includes[k], seen, out);
+        }
+    }
+    for call in included_calls(app, module) {
+        let mut from = call.span.start;
+        for item in app.concern_model_items.get(module).into_iter().flatten() {
+            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            if method.as_str() != "include" || !call.span.contains(expr.span) {
+                continue;
+            }
+            out.push(Part { module: module.clone(), call: call.span, part: Span { start: from, end: expr.span.start, ..call.span } });
+            from = expr.span.start;
+            for arg in args.iter().rev() {
+                if let ExprNode::Const { path } = &*arg.node {
+                    let name = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+                    run(app, &ClassId(Symbol::from(name)), seen, out);
+                }
+            }
+        }
+        out.push(Part { module: module.clone(), call: call.span, part: Span { start: from, ..call.span } });
+    }
+}
+
+/// The block at `call`, read as `owner`'s class body, with the spans of its `def`s.
+fn read(call: Span, owner: &ClassId, sources: &[SourceFile]) -> Option<(DeclBody, Vec<Span>)> {
+    struct Find<'a> {
+        call: Span,
+        owner: &'a ClassId,
+        path: &'a str,
+        found: Option<(DeclBody, Vec<Span>)>,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Find<'_> {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if self.found.is_none()
+                && node.location().start_offset() == self.call.start as usize
+                && node.location().end_offset() == self.call.end as usize
+                && let Some(block) = node.block().and_then(|b| b.as_block_node())
+            {
+                let defs = block
+                    .body()
+                    .map(super::util::flatten_statements)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|stmt| super::visibility::definition(stmt))
+                    .map(|def| super::util::node_span(&def.as_node(), self.path))
+                    .collect();
+                self.found = walk_decl_body(block.body(), self.owner, self.path, DeclBodyMode::Instance).ok().map(|body| (body, defs));
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    let source = sources.get(call.file.0.checked_sub(1)? as usize)?;
+    // The block was ingested, and reported on, with its module.
+    let (found, _) = super::prism::scope(|| {
+        super::survey::without_recording(|| {
+            let parsed = super::prism::parse_silent(source.text.as_bytes());
+            let mut find = Find { call, owner, path: &source.path, found: None };
+            ruby_prism::Visit::visit(&mut find, &parsed.node());
+            find.found
+        })
+    });
+    found
+}
+
+/// Runs each Concern's block on the classes that include it and have not
+/// run it yet. Called again once every pass that adds an include has run.
+pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::analyze::ConstResolver, carried: &mut Carried) {
+    if !app.library_classes.iter().any(|c| c.is_module && c.unknown_calls.iter().any(|call| block_body(call).is_some())) {
+        return;
+    }
+    let mut defined: HashSet<String> = HashSet::default();
+    let mut constants: HashMap<ClassId, Vec<Symbol>> = HashMap::default();
+    for class in &app.library_classes {
+        defined.insert(class.name.0.as_str().to_string());
+        defined.extend(class.constants.iter().map(|(name, _)| format!("{}::{}", class.name.0.as_str(), name.as_str())));
+        constants.entry(class.name.clone()).or_default().extend(class.constants.iter().map(|(name, _)| name.clone()));
+    }
+    defined.extend(app.models.iter().map(|model| model.name.0.as_str().to_string()));
+
+    // A superclass first: its blocks' attributes are its subclasses' too.
+    let mut order: Vec<usize> = (0..app.library_classes.len()).collect();
+    order.sort_by_cached_key(|i| Line::of(app, &app.library_classes[*i]).ancestors.len());
+    for i in order {
+        let lc = &app.library_classes[i];
+        // Not into a module: a Concern a Concern includes runs its block on that one's includers.
+        if lc.is_module || lc.includes.is_empty() {
+            continue;
+        }
+        let class = lc.name.clone();
+        // Not a module a superclass or an earlier opening includes: the include adds nothing, and runs no hook.
+        let mut seen = super::library_concern_items::inherited_modules(app, lc.parent.as_ref());
+        for opening in app.library_classes[..i].iter().filter(|c| !c.is_module && c.name == class) {
+            seen.extend(opening.includes.iter().cloned());
+        }
+        seen.extend(carried.ran.iter().filter(|(c, _)| *c == class).map(|(_, m)| m.clone()));
+        let file = lc.source_span().map(|s| s.file);
+        let mut at: Option<Span> = None;
+        let mut parts: Vec<(Part, Span)> = Vec::new();
+        for k in hook_order(lc) {
+            // An include another file writes runs after the one before it.
+            if let Some(span) = lc.include_spans.get(k).filter(|s| !s.is_synthetic() && Some(s.file) == file) {
+                at = Some(*span);
+            }
+            let mut ran = Vec::new();
+            run(app, &lc.includes[k], &mut seen, &mut ran);
+            parts.extend(ran.into_iter().map(|part| (part, at.unwrap_or_else(Span::synthetic))));
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        let line = Line::of(app, &app.library_classes[i]);
+        if on_rails(app, &class) {
+            carried.rails.insert(class.clone());
+        }
+        for (Part { module, call, part }, at) in parts {
+            carried.ran.insert((class.clone(), module.clone()));
+            carried.blocks.insert(call);
+            // Read for each includer: a `cattr_*`'s instance accessors name the class.
+            let body = read(call, &class, sources).map(|(mut body, defs)| {
+                super::written_names::resolve_mixins(&mut body.unknown_calls, sources, resolver);
+                let own = constants.get(&module).map_or(&[][..], Vec::as_slice);
+                let methods = body.methods.iter_mut().map(|m| &mut m.body);
+                for expr in methods.chain(&mut body.unknown_calls).chain(&mut body.class_initializers) {
+                    super::hook_class_attribute::qualify_constants(expr, module.0.as_str(), own);
+                    super::app::qualify_carried_constants(expr, module.0.as_str(), &defined);
+                }
+                (body, defs)
+            });
+            let written: Vec<Expr> = included_calls(app, &module)
+                .filter(|c| c.span == call)
+                .filter_map(block_body)
+                .flat_map(statements)
+                .filter(|stmt| part.contains(stmt.span))
+                .cloned()
+                .collect();
+            let taken = match &body {
+                Some((body, defs)) => {
+                    let block = Block { module: &module, part, at, body, defs, written: &written };
+                    Merge { app, i, line: &line, constants: &constants, block, taken: Vec::new() }.run()
+                }
+                None => Vec::new(),
+            };
+            app.included_blocks.entry(class.clone()).or_default().push(IncludedBlock { part, at });
+            carried.left.extend(written.iter().filter(|stmt| !taken.iter().any(|t| stmt.span.contains(*t))).filter_map(|stmt| left(stmt, &class, sources)));
+        }
+    }
+}
+
+/// `stmt`, which nothing took, unless it is no gap: what a hoisted `def`
+/// leaves, or a named module's `include`, which is `library_concern_items`'s.
+fn left(stmt: &Expr, class: &ClassId, sources: &[SourceFile]) -> Option<Left> {
+    let include = match &*stmt.node {
+        // A refused `def` leaves a literal that says so.
+        ExprNode::Lit { .. } if !refused(stmt) => return None,
+        ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "include" => {
+            if args.iter().all(|a| matches!(&*a.node, ExprNode::Const { .. })) {
+                return None;
+            }
+            true
+        }
+        _ => false,
+    };
+    let source = (stmt.span.file.0 as usize).checked_sub(1).and_then(|k| sources.get(k));
+    let written = source.and_then(|s| s.text.get(stmt.span.start as usize..stmt.span.end as usize)).unwrap_or_default();
+    let line = written.lines().next().unwrap_or_default().trim().to_string();
+    Some(Left { span: stmt.span, line, class: class.clone(), include })
+}
+
+/// What the class answers on its class side, and the methods an alias may
+/// name, when a block runs.
+struct Line {
+    /// The class's app superclasses.
+    ancestors: Vec<ClassId>,
+    /// Class-side methods of its superclasses.
+    inherited: HashSet<Symbol>,
+    /// A superclass is a controller or a model: those classes' own passes
+    /// carry a block's declarations.
+    framework: bool,
+}
+
+impl Line {
+    fn of(app: &App, lc: &LibraryClass) -> Self {
+        let mut line = Line { ancestors: Vec::new(), inherited: HashSet::default(), framework: false };
+        let mut next = lc.parent.clone();
+        while let Some(id) = next.take() {
+            let name = id.0.as_str().trim_start_matches("::");
+            if line.ancestors.iter().any(|a| a.0.as_str() == name) || name == lc.name.0.as_str() {
+                break;
+            }
+            line.framework |= matches!(name, "ActionController::Base" | "ActionController::API" | "ActiveRecord::Base")
+                || app.controllers.iter().any(|c| c.name.0.as_str() == name)
+                || app.models.iter().any(|m| m.name.0.as_str() == name);
+            for opening in app.library_classes.iter().filter(|c| !c.is_module && c.name.0.as_str() == name) {
+                line.inherited.extend(class_side(app, opening));
+                next = next.or_else(|| opening.parent.clone());
+            }
+            line.ancestors.push(ClassId(Symbol::from(name)));
+        }
+        line
+    }
+}
+
+/// The class methods a class has: its own, its Concerns' and those of the
+/// modules it extends.
+fn class_side(app: &App, lc: &LibraryClass) -> HashSet<Symbol> {
+    let mut names: HashSet<Symbol> = class_methods(lc).collect();
+    for module in included_modules(app, lc) {
+        for opening in app.library_classes.iter().filter(|c| c.is_module && c.name == module) {
+            names.extend(class_methods(opening));
+        }
+    }
+    for call in &lc.unknown_calls {
+        names.extend(extended_methods(app, call).into_iter().flatten());
+        names.extend(attribute_methods(call));
+    }
+    names
+}
+
+/// The class-side reader and writer of each `class_attribute` `call` declares.
+fn attribute_methods(call: &Expr) -> impl Iterator<Item = Symbol> {
+    let names = super::hook_class_attribute::class_attribute_names(call).unwrap_or_default();
+    names.into_iter().flat_map(|name| [Symbol::from(format!("{}=", name.as_str())), name])
+}
+
+fn class_methods(lc: &LibraryClass) -> impl Iterator<Item = Symbol> {
+    lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.clone())
+}
+
+/// The modules `lc` includes, and theirs, nearest first.
+fn included_modules(app: &App, lc: &LibraryClass) -> Vec<ClassId> {
+    let mut out: Vec<ClassId> = lc.includes.iter().rev().cloned().collect();
+    let mut k = 0;
+    while k < out.len() {
+        let more: Vec<ClassId> =
+            app.library_classes.iter().filter(|c| c.is_module && c.name == out[k]).flat_map(|c| c.includes.iter().rev().cloned()).collect();
+        out.extend(more.into_iter().filter(|m| !out.contains(m)).collect::<Vec<_>>());
+        k += 1;
+    }
+    out
+}
+
+/// The app modules `extend A, B` or `prepend A` names, when all are the app's.
+fn mixed_modules(app: &App, call: &Expr, method: &str) -> Option<Vec<ClassId>> {
+    let ExprNode::Send { recv: None, method: called, args, block: None, .. } = &*call.node else { return None };
+    if called.as_str() != method || args.is_empty() {
+        return None;
+    }
+    args.iter()
+        .map(|arg| {
+            let ExprNode::Const { path } = &*arg.node else { return None };
+            let name = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+            app.library_classes.iter().find(|c| c.is_module && c.name.0.as_str() == name).map(|c| c.name.clone())
+        })
+        .collect()
+}
+
+fn extended_methods(app: &App, call: &Expr) -> Option<Vec<Symbol>> {
+    let modules = mixed_modules(app, call, "extend")?;
+    Some(
+        app.library_classes
+            .iter()
+            .filter(|c| modules.contains(&c.name))
+            .flat_map(|c| c.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.clone()))
+            .collect(),
+    )
+}
+
+/// One stretch of a block, as an includer runs it.
+struct Block<'a> {
+    module: &'a ClassId,
+    part: Span,
+    /// The `include` that runs it.
+    at: Span,
+    /// The whole block, read as the class's body.
+    body: &'a DeclBody,
+    /// The spans of the block's `def`s, which are not taken here.
+    defs: &'a [Span],
+    /// The stretch's statements, as the module holds them.
+    written: &'a [Expr],
+}
+
+/// Gives class `i` what a stretch of a block declares.
+struct Merge<'a> {
+    app: &'a mut App,
+    i: usize,
+    line: &'a Line,
+    constants: &'a HashMap<ClassId, Vec<Symbol>>,
+    block: Block<'a>,
+    /// The span of each statement the class took.
+    taken: Vec<Span>,
+}
+
+impl Merge<'_> {
+    fn run(mut self) -> Vec<Span> {
+        self.accessors();
+        self.accessors_a_def_hides();
+        self.class_variable_seeds();
+        self.visibility_markers();
+        self.statements();
+        self.taken
+    }
+
+    fn class(&self) -> &LibraryClass {
+        &self.app.library_classes[self.i]
+    }
+
+    fn class_mut(&mut self) -> &mut LibraryClass {
+        &mut self.app.library_classes[self.i]
+    }
+
+    /// Whether a block that ran before this one gave the class `span`.
+    fn from_earlier_block(&self, span: Span) -> bool {
+        self.app.block_position(&self.class().name, span).is_some()
+    }
+
+    /// Whether the class itself writes `span` below the `include`.
+    fn written_below(&self, span: Span) -> bool {
+        let at = self.block.at;
+        !at.is_synthetic()
+            && !span.is_synthetic()
+            && span.file == at.file
+            && span.start > at.start
+            && !self.block.part.contains(span)
+            && !self.from_earlier_block(span)
+    }
+
+    fn is_def(&self, m: &MethodDef) -> bool {
+        self.block.defs.iter().any(|d| d.contains(m.name_span))
+    }
+
+    /// Adds `m`, or replaces the class's method of the name when Ruby would.
+    fn give(&mut self, mut m: MethodDef) {
+        m.enclosing_class = self.class().name.0.as_str().rsplit("::").next().map(Symbol::from);
+        let Some(k) = self.class().methods.iter().position(|o| o.name == m.name && o.receiver == m.receiver) else {
+            self.class_mut().methods.push(m);
+            return;
+        };
+        let own = self.class().methods[k].name_span;
+        let at = self.block.at;
+        let stands = if self.block.part.contains(own) {
+            // Of two the block itself defines, the later one.
+            own.start > m.name_span.start
+        } else {
+            // The class's own, written below the `include` or where the order isn't read.
+            (own.is_synthetic() || own.file != at.file || own.start >= at.start) && !self.from_earlier_block(own)
+        };
+        if !stands {
+            self.class_mut().methods[k] = m;
+        }
+    }
+
+    /// The methods the block's `attr_*`, `cattr_*` and `class << self` make.
+    fn accessors(&mut self) {
+        let body = self.block.body;
+        for method in &body.methods {
+            // A class-side accessor on a controller's or model's class is those passes' own.
+            let theirs = self.line.framework && method.receiver == MethodReceiver::Class;
+            if theirs || self.is_def(method) || !self.block.part.contains(method.name_span) {
+                continue;
+            }
+            self.taken.push(method.name_span);
+            self.give(method.clone());
+        }
+    }
+
+    /// The walk keeps a block's `def` over an `attr_*` of the name wherever
+    /// each stands; the later one is the class's.
+    fn accessors_a_def_hides(&mut self) {
+        for stmt in self.block.written {
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*stmt.node else { continue };
+            let (reader, writer) = match method.as_str() {
+                "attr_accessor" => (true, true),
+                "attr_reader" => (true, false),
+                "attr_writer" => (false, true),
+                _ => continue,
+            };
+            for name in args.iter().filter_map(symbol) {
+                let class = self.class().name.clone();
+                let reader = reader.then(|| super::library_class::synth_attr_reader(&class, name, MethodReceiver::Instance));
+                let writer = writer.then(|| super::library_class::synth_attr_writer(&class, name, MethodReceiver::Instance));
+                for mut accessor in reader.into_iter().chain(writer) {
+                    let hidden = self.block.body.methods.iter().any(|m| m.name == accessor.name && m.receiver == accessor.receiver && self.is_def(m));
+                    if hidden {
+                        accessor.name_span = stmt.span;
+                        self.taken.push(stmt.span);
+                        self.give(accessor);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `mattr_*`'s seeds: a synthesized `@@name = …` has no place, so the
+    /// block's first part takes them.
+    fn class_variable_seeds(&mut self) {
+        if self.line.framework {
+            return;
+        }
+        let body = self.block.body;
+        for init in body.class_initializers.iter().filter(|init| init.span.is_synthetic()) {
+            if !self.class().class_ivar_initializers.contains(init) {
+                self.class_mut().class_ivar_initializers.push(init.clone());
+            }
+        }
+    }
+
+    /// `private :a` of the block's own accessors: its effect is on the
+    /// methods already.
+    fn visibility_markers(&mut self) {
+        let of_block = |name: &Symbol| self.block.body.methods.iter().any(|m| m.name == *name);
+        for stmt in self.block.written {
+            if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*stmt.node
+                && matches!(method.as_str(), "private" | "protected" | "public")
+                && args.iter().all(|a| symbol(a).is_some_and(of_block))
+            {
+                self.taken.push(stmt.span);
+            }
+        }
+    }
+
+    /// The statements that run on the class, in order.
+    fn statements(&mut self) {
+        let Block { part, body, written, .. } = self.block;
+        // The walk applies `private_class_method` to the methods it knows, and not to a `class_attribute`'s.
+        let markers = written.iter().filter(|s| matches!(&*s.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "private_class_method"));
+        let mut calls: Vec<&Expr> = body.unknown_calls.iter().filter(|c| part.contains(c.span)).chain(markers).collect();
+        calls.sort_by_key(|c| c.span.start);
+        calls.dedup_by_key(|c| c.span);
+        let mut callable = Callable::of(self);
+        for call in calls {
+            if self.line.framework && !matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if THREAD_DECLS.contains(&method.as_str())) {
+                continue;
+            }
+            if matches!(&*call.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }) {
+                self.taken.push(call.span);
+                self.class_mut().class_ivar_initializers.push(call.clone());
+            } else if let Some((to, from)) = alias_names(call) {
+                let Some(source) = aliased(self.app, self.i, self.line, self.block.at, &from, self.constants) else { continue };
+                let mut copy = super::library_class::copy_aliased_method(&source, to.as_str());
+                copy.name_span = call.span;
+                self.taken.push(call.span);
+                self.give(copy);
+            } else if callable.takes(self.app, call) {
+                self.taken.push(call.span);
+                if !self.class().unknown_calls.contains(call) {
+                    self.class_mut().unknown_calls.push(call.clone());
+                }
+            }
+        }
+    }
+}
+
+/// What the class answers on its class side as the block runs.
+struct Callable {
+    /// The class methods and writers a statement may call.
+    answered: HashSet<Symbol>,
+    /// The class methods the class's Concerns give it.
+    mixed: HashSet<Symbol>,
+    /// Those two modules define. Ruby calls the last one mixed in, and the
+    /// class-method splice keeps the first, so none is called.
+    unsure: HashSet<Symbol>,
+    /// The `class_attribute`s. ActiveSupport keeps one in no ivar, and the
+    /// expansion does: `@unit` is nil in the block, not its value.
+    attributes: Vec<Symbol>,
+}
+
+impl Callable {
+    fn of(merge: &Merge<'_>) -> Self {
+        let (app, lc) = (&*merge.app, merge.class());
+        let module_methods = |module: &ClassId| -> HashSet<Symbol> {
+            app.library_classes.iter().filter(|c| c.is_module && c.name == *module).flat_map(class_methods).collect()
+        };
+        let mut answered = class_side(app, lc);
+        answered.extend(merge.line.inherited.iter().cloned());
+        answered.extend(module_methods(merge.block.module));
+        // One the class writes below the `include` isn't there yet, where a Concern's of the name is.
+        let below = lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class && merge.written_below(m.name_span)).map(|m| m.name.clone());
+        let below = below.chain(lc.unknown_calls.iter().filter(|c| merge.written_below(c.span)).flat_map(attribute_methods));
+        for name in below {
+            answered.remove(&name);
+        }
+
+        let own: HashSet<Symbol> = class_methods(lc).collect();
+        let (mut mixed, mut unsure) = (HashSet::default(), HashSet::default());
+        for name in included_modules(app, lc).iter().flat_map(module_methods) {
+            if !own.contains(&name) && !mixed.insert(name.clone()) {
+                unsure.insert(name);
+            }
+        }
+        let extended = lc.unknown_calls.iter().filter(|c| merge.from_earlier_block(c.span)).filter_map(|c| extended_methods(app, c)).flatten();
+        unsure.extend(extended.filter(|name| mixed.contains(name)));
+        let attributes = lc.unknown_calls.iter().filter_map(super::hook_class_attribute::class_attribute_names).flatten().collect();
+        Callable { answered, mixed, unsure, attributes }
+    }
+
+    /// Whether the class can run `call` as Ruby does. What it defines is
+    /// there for the next one.
+    fn takes(&mut self, app: &App, call: &Expr) -> bool {
+        if !carries(app, call, &mut self.answered)
+            || reads_ivar(call, &self.attributes)
+            || matches!(&*call.node, ExprNode::Send { method, .. } if self.unsure.contains(method))
+        {
+            return false;
+        }
+        self.unsure.extend(extended_methods(app, call).into_iter().flatten().filter(|name| self.mixed.contains(name)));
+        self.attributes.extend(super::hook_class_attribute::class_attribute_names(call).into_iter().flatten());
+        true
+    }
+}
+
+fn reads_ivar(e: &Expr, names: &[Symbol]) -> bool {
+    if let ExprNode::Ivar { name } = &*e.node {
+        return names.iter().any(|n| n.as_str() == name.as_str().trim_start_matches('@'));
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |child| found |= reads_ivar(child, names));
+    found
+}
+
+fn symbol(e: &Expr) -> Option<&Symbol> {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value),
+        _ => None,
+    }
+}
+
+fn alias_names(call: &Expr) -> Option<(Symbol, Symbol)> {
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { return None };
+    let [to, from] = args.as_slice() else { return None };
+    (method.as_str() == "alias_method" && call.decisions & crate::expr::SINGLETON_BODY == 0).then_some(())?;
+    Some((symbol(to)?.clone(), symbol(from)?.clone()))
+}
+
+/// The method `from` names on class `i` when the block runs: the class's
+/// own above the `include`, else its modules', else a superclass's.
+fn aliased(app: &App, i: usize, line: &Line, at: Span, from: &Symbol, constants: &HashMap<ClassId, Vec<Symbol>>) -> Option<MethodDef> {
+    let lc = &app.library_classes[i];
+    let named = |m: &&MethodDef| m.name == *from && m.receiver == MethodReceiver::Instance;
+    let there = |m: &&MethodDef| {
+        m.name_span.file != at.file || m.name_span.start < at.start || app.block_position(&lc.name, m.name_span).is_some()
+    };
+    let own = lc.methods.iter().rev().find(|m| named(m) && there(m)).map(|m| (&lc.name, m));
+    let found = own.or_else(|| {
+        let mut owners = included_modules(app, lc);
+        for ancestor in &line.ancestors {
+            owners.push(ancestor.clone());
+            for opening in app.library_classes.iter().filter(|c| c.name == *ancestor) {
+                owners.extend(included_modules(app, opening));
+            }
+        }
+        owners.into_iter().find_map(|owner| {
+            let opening = app.library_classes.iter().rev().filter(|c| c.name == owner).find_map(|c| c.methods.iter().rev().find(named).map(|m| (&c.name, m)));
+            opening
+        })
+    });
+    let (owner, method) = found?;
+    // `super` in a copy starts from this class, not from the method's owner.
+    if super::app::calls_super(&method.body) {
+        return None;
+    }
+    let mut copy = method.clone();
+    if *owner != lc.name {
+        super::hook_class_attribute::qualify_constants(&mut copy.body, owner.0.as_str(), constants.get(owner).map_or(&[][..], Vec::as_slice));
+    }
+    Some(copy)
+}
+
+/// Whether `call` is a statement the class body's passes answer for. A
+/// declaration adds what it defines on the class side to `answered`.
+fn carries(app: &App, call: &Expr, answered: &mut HashSet<Symbol>) -> bool {
+    if call.decisions & crate::expr::SINGLETON_BODY != 0 {
+        return false;
+    }
+    let on_self = |r: &Expr| matches!(&*r.node, ExprNode::SelfRef);
+    match &*call.node {
+        ExprNode::Send { recv: None, method, args, block, .. } => {
+            let name = method.as_str();
+            let literal = || !args.is_empty() && args.iter().all(|a| symbol(a).is_some());
+            match name {
+                "class_attribute" => {
+                    answered.extend(attribute_methods(call));
+                    super::hook_class_attribute::class_attribute_names(call).is_some()
+                }
+                "extend" => match extended_methods(app, call) {
+                    Some(names) => {
+                        answered.extend(names);
+                        true
+                    }
+                    None => false,
+                },
+                "prepend" => mixed_modules(app, call, "prepend").is_some(),
+                "delegate" => block.is_none(),
+                "private" | "protected" | "public" | "private_class_method" => block.is_none() && literal(),
+                _ if THREAD_DECLS.contains(&name) => literal(),
+                _ => answered.contains(method),
+            }
+        }
+        ExprNode::Send { recv: Some(r), method, .. } if on_self(r) => answered.contains(method),
+        ExprNode::Assign { target: LValue::Attr { recv, name }, .. } | ExprNode::OpAssign { target: LValue::Attr { recv, name }, .. } => {
+            on_self(recv) && answered.contains(&Symbol::from(format!("{}=", name.as_str())))
+        }
+        // `self.mode ||= :live`.
+        ExprNode::BoolOp { right, .. } => carries(app, right, answered),
+        _ => false,
+    }
+}
+
+/// Once every includer has run the blocks: a statement a class did not take
+/// is an error there, naming it, since the class would run without its
+/// effect. Not on a class with a Rails base or mixin, a mailer or an Active
+/// Model class: that part's own pass reads a block's callbacks and
+/// validations. Such a block stays in its module, reported as before when
+/// it is emitted; every other one an includer ran, or whose every statement
+/// went into a model's or a controller's body, has nothing more to say there.
+pub(super) fn finish(app: &mut App, carried: &Carried) {
+    let mut reported: HashSet<Span> = HashSet::default();
+    let mut kept: Vec<Span> = Vec::new();
+    for Left { span, line, class, include } in &carried.left {
+        if *include || carried.rails.contains(class) {
+            kept.push(*span);
+            continue;
+        }
+        if !reported.insert(*span) {
+            continue;
+        }
+        super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+            *span,
+            None,
+            "included block statement",
+            format!(
+                "`{}` in a Concern's `included do` runs on `{}`, which includes it, and is not carried there, so its effect would be missing",
+                line,
+                class.0.as_str()
+            ),
+        ));
+    }
+    let mut hosts: HashSet<ClassId> = HashSet::default();
+    for model in &app.models {
+        hosts.extend(crate::analyze::model_includes(model));
+    }
+    for controller in &app.controllers {
+        hosts.extend(crate::analyze::controller_include_statements(controller).into_iter().flat_map(|(_, group)| group));
+    }
+    let items = &app.concern_model_items;
+    for lc in app.library_classes.iter_mut().filter(|c| c.is_module) {
+        let hosted = hosts.contains(&lc.name);
+        let carried_item = |stmt: &Expr| items.get(&lc.name).into_iter().flatten().any(|item| stmt.span.contains(item.span()));
+        lc.unknown_calls.retain(|call| {
+            block_body(call).is_none()
+                || !(hosted || carried.blocks.contains(&call.span))
+                || (hosted && block_body(call).into_iter().flat_map(statements).any(|s| refused(s) || !(matches!(&*s.node, ExprNode::Lit { .. }) || carried_item(s))))
+                || kept.iter().any(|stmt| call.span.contains(*stmt))
+        });
+    }
+}
+
+/// Whether ingest left a refusal in `e` (a nested `def`), which is
+/// reported from where it stands.
+fn refused(e: &Expr) -> bool {
+    if matches!(e.diagnostic(), Some(crate::diagnostic::DiagnosticKind::Unsupported { .. })) {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |child| found |= refused(child));
+    found
+}
+
+/// Whether `class` descends from, or mixes in, a part of Rails.
+fn on_rails(app: &App, class: &ClassId) -> bool {
+    let rails = |name: &str| {
+        let name = name.trim_start_matches("::");
+        name != "ActiveSupport::Concern" && super::app::FRAMEWORK_ROOTS.contains(&name.split("::").next().unwrap_or(name))
+    };
+    let mut next = Some(class.clone());
+    let mut seen: Vec<ClassId> = Vec::new();
+    while let Some(id) = next.take() {
+        if rails(id.0.as_str())
+            || app.models.iter().any(|m| m.name == id)
+            || app.controllers.iter().any(|c| c.name == id)
+        {
+            return true;
+        }
+        if seen.contains(&id) {
+            return false;
+        }
+        for opening in app.library_classes.iter().filter(|c| !c.is_module && c.name == id) {
+            if included_modules(app, opening).iter().any(|m| rails(m.0.as_str())) {
+                return true;
+            }
+            next = next.or_else(|| opening.parent.clone());
+        }
+        seen.push(id);
+    }
+    false
+}

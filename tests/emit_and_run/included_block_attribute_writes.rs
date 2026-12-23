@@ -68,104 +68,103 @@ fn the_block_is_expanded_for_spinel() {
     assert!(source.contains("def self.unit"), "no reader on the includer:\n{source}");
 }
 
+// The write is carried; the call on another receiver is not, and says so.
 #[test]
-fn a_block_doing_anything_else_is_left_alone() {
-    let (emitted, _errors) = app(OTHER_STATEMENT).emit(BuildTarget::Spinel);
-    let source = std::fs::read_to_string(emitted.join("app/models/listing.rb")).expect("listing.rb emitted");
-    assert!(!source.contains("def self.page_size"), "the block's other statement was dropped:\n{source}");
+fn a_statement_the_block_cannot_carry_is_an_error() {
+    let errors = app(OTHER_STATEMENT).check_errors();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].contains("Registry.note(self)") && errors[0].contains("Listing"), "{errors:#?}");
 }
 
-// Ruby calls the includer's own class method, so the Concern's body says nothing about what the block writes.
-#[test]
-fn an_includer_with_its_own_method_keeps_the_block() {
-    let (emitted, _errors) = app(CONCERN)
-        .write("app/models/listing.rb", "class Listing\n  def self.reset_unit\n    self.unit = \"rows\"\n  end\n\n  include Sized\nend\n")
-        .emit(BuildTarget::Spinel);
-    let source = std::fs::read_to_string(emitted.join("app/models/listing.rb")).expect("listing.rb emitted");
-    assert!(!source.contains("def self.page_size"), "the includer's own method was bypassed:\n{source}");
+/// Runs `listing` with the Concern and asserts what the block leaves in
+/// `[page_size, unit]`, the value ActiveSupport 8.1 gives.
+fn leaves(app: Overlay, page_size: &str, unit: &str) {
+    app.run_ruby(&format!(
+        "got = [Listing.page_size, Listing.unit]\nraise got.inspect unless got == [{page_size}, {unit}]\nputs \"ALL OK\"\n"
+    ))
+    .assert_passes();
 }
 
-// A seed has no order against the others, so a value may not depend on one.
+const ROWED: &str = "module Rowed\n  extend ActiveSupport::Concern\n\n  class_methods do\n    def reset_unit\n      self.unit = \"rows\"\n    end\n  end\nend\n";
+
+// Ruby calls the includer's own class method, when the class has it by the `include`.
 #[test]
-fn a_written_value_that_reads_the_class_keeps_the_block() {
-    for write in ["self.page_size = self.unit", "self.page_size = unit", "self.page_size = @unit"] {
+fn an_includers_own_method_above_the_include_is_the_one_called() {
+    let own = "  def self.reset_unit\n    self.unit = \"rows\"\n  end\n";
+    leaves(app(CONCERN).write("app/models/listing.rb", &format!("class Listing\n{own}\n  include Sized\nend\n")), "50", "\"rows\"");
+}
+
+#[test]
+fn a_written_value_may_read_the_class() {
+    for write in ["self.page_size = self.unit", "self.page_size = unit"] {
         let concern = format!(
             "module Sized\n  extend ActiveSupport::Concern\n\n  included do\n    class_attribute :unit, :page_size\n    self.unit = 7\n    {write}\n  end\nend\n"
         );
-        let (emitted, _errors) = app(&concern).emit(BuildTarget::Spinel);
-        let source = std::fs::read_to_string(emitted.join("app/models/listing.rb")).expect("listing.rb emitted");
-        assert!(!source.contains("def self.page_size"), "{write} was seeded out of order:\n{source}");
+        leaves(app(&concern), "7", "7");
     }
 }
 
-// Seeds run in declaration order, once each, after every declaration. A block that wouldn't run that way stays as written.
+// ActiveSupport keeps the value in no ivar: `@unit` is nil there, and would be 7 here.
 #[test]
-fn writes_a_seed_could_not_reproduce_keep_the_block() {
-    let seeded: Vec<&str> = [
-        ("a shared default", "class_attribute :page_size, :unit, default: 10\n    self.page_size = 20"),
-        ("another attribute's default", "class_attribute :unit\n    class_attribute :page_size, default: Registry.note(1)\n    self.unit = Registry.note(2)"),
-        ("an overwritten write", "class_attribute :page_size\n    self.page_size = Registry.note(1)\n    self.page_size = 5"),
-        ("writes out of declaration order", "class_attribute :page_size, :unit\n    self.unit = Registry.note(1)\n    self.page_size = Registry.note(2)"),
-        ("a write before its declaration", "self.page_size = 7\n    class_attribute :page_size"),
-        ("an attribute declared twice", "class_attribute :page_size\n    class_attribute :page_size\n    self.page_size = Registry.note(1)"),
-    ]
-    .into_iter()
-    .filter(|(_, body)| {
+fn a_written_value_that_reads_the_attributes_ivar_is_an_error() {
+    let concern = "module Sized\n  extend ActiveSupport::Concern\n\n  included do\n    class_attribute :unit, :page_size\n    self.unit = 7\n    self.page_size = @unit\n  end\nend\n";
+    let errors = app(concern).check_errors();
+    assert!(errors.iter().any(|e| e.contains("self.page_size = @unit")), "{errors:#?}");
+}
+
+#[test]
+fn writes_run_in_the_blocks_order() {
+    let registry = "class Registry\n  def self.log\n    @log ||= []\n  end\n\n  def self.note(value)\n    log << value\n    value\n  end\nend\n";
+    for (body, got) in [
+        ("class_attribute :page_size, default: 10\n    class_attribute :unit\n    self.page_size = 20", "[20, nil, []]"),
+        ("class_attribute :unit\n    class_attribute :page_size, default: Registry.note(1)\n    self.unit = Registry.note(2)", "[1, 2, [1, 2]]"),
+        ("class_attribute :page_size, :unit\n    self.page_size = Registry.note(1)\n    self.page_size = 5", "[5, nil, [1]]"),
+        ("class_attribute :page_size, :unit\n    self.unit = Registry.note(1)\n    self.page_size = Registry.note(2)", "[2, 1, [1, 2]]"),
+        ("class_attribute :unit, :page_size\n    class_attribute :page_size\n    self.page_size = Registry.note(1)", "[1, nil, [1]]"),
+    ] {
         let concern = format!("module Sized\n  extend ActiveSupport::Concern\n\n  included do\n    {body}\n  end\nend\n");
-        let (emitted, _errors) = app(&concern).emit(BuildTarget::Spinel);
-        std::fs::read_to_string(emitted.join("app/models/listing.rb")).expect("listing.rb emitted").contains("def self.page_size")
-    })
-    .map(|(what, _)| what)
-    .collect();
-    assert!(seeded.is_empty(), "seeded anyway: {seeded:?}");
+        app(&concern)
+            .write("app/models/registry.rb", registry)
+            .run_ruby(&format!(
+                "got = [Listing.page_size, Listing.unit, Registry.log]\nraise got.inspect unless got == {got}\nputs \"ALL OK\"\n"
+            ))
+            .assert_passes();
+    }
 }
 
-// Another Concern's class method of that name can be the one Ruby calls.
+// NoMethodError in Ruby.
 #[test]
-fn another_concerns_method_of_that_name_keeps_the_block() {
-    let (emitted, _errors) = app(CONCERN)
-        .write(
-            "app/models/rowed.rb",
-            "module Rowed\n  extend ActiveSupport::Concern\n\n  class_methods do\n    def reset_unit\n      self.unit = \"rows\"\n    end\n  end\nend\n",
-        )
-        .write("app/models/listing.rb", "class Listing\n  include Rowed\n  include Sized\nend\n")
-        .emit(BuildTarget::Spinel);
-    let source = std::fs::read_to_string(emitted.join("app/models/listing.rb")).expect("listing.rb emitted");
-    assert!(!source.contains("def self.page_size"), "the other Concern's method was bypassed:\n{source}");
+fn a_write_before_its_declaration_is_an_error() {
+    let concern = "module Sized\n  extend ActiveSupport::Concern\n\n  included do\n    self.page_size = 7\n    class_attribute :page_size\n  end\nend\n";
+    let errors = app(concern).check_errors();
+    assert!(errors.iter().any(|e| e.contains("self.page_size = 7")), "{errors:#?}");
 }
 
+// The Concern's class methods are extended just before its block runs, so they win over what was there.
 #[test]
-fn a_method_reached_through_a_concern_keeps_the_block() {
-    let (emitted, _errors) = app(CONCERN)
-        .write(
-            "app/models/rowed.rb",
-            "module Rowed\n  extend ActiveSupport::Concern\n\n  class_methods do\n    def reset_unit\n      self.unit = \"rows\"\n    end\n  end\nend\n",
-        )
-        .write("app/models/both.rb", "module Both\n  extend ActiveSupport::Concern\n\n  include Rowed\n  include Sized\nend\n")
-        .write("app/models/listing.rb", "class Listing\n  include Both\nend\n")
-        .emit(BuildTarget::Spinel);
-    let source = std::fs::read_to_string(emitted.join("app/models/listing.rb")).expect("listing.rb emitted");
-    assert!(!source.contains("def self.page_size"), "the other Concern's method was bypassed:\n{source}");
+fn the_concerns_own_method_wins_over_an_extended_modules() {
+    let plain = "module Rowed\n  def reset_unit\n    self.unit = \"rows\"\n  end\nend\n";
+    let inherited = "module Rowed\n  include Other\nend\n";
+    let other = plain.replace("Rowed", "Other");
+    for rowed in [plain, inherited] {
+        let app = app(CONCERN)
+            .write("app/models/rowed.rb", rowed)
+            .write("app/models/other.rb", &other)
+            .write("app/models/listing.rb", "class Listing\n  extend Rowed\n  include Sized\nend\n");
+        leaves(app, "50", "\"items\"");
+    }
 }
 
-// An extended module's method of that name can be the one Ruby calls, depending on the order of the extends.
+// Ruby calls the last one included; the copy an includer gets is the first one's.
 #[test]
-fn an_extended_modules_method_of_that_name_keeps_the_block() {
-    let (emitted, _errors) = app(CONCERN)
-        .write("app/models/rowed.rb", "module Rowed\n  def reset_unit\n    self.unit = \"rows\"\n  end\nend\n")
-        .write("app/models/listing.rb", "class Listing\n  extend Rowed\n  include Sized\nend\n")
-        .emit(BuildTarget::Spinel);
-    let source = std::fs::read_to_string(emitted.join("app/models/listing.rb")).expect("listing.rb emitted");
-    assert!(!source.contains("def self.page_size"), "the extended module's method was bypassed:\n{source}");
-}
-
-#[test]
-fn a_method_inherited_by_an_extended_module_keeps_the_block() {
-    let (emitted, _errors) = app(CONCERN)
-        .write("app/models/other.rb", "module Other\n  def reset_unit\n    self.unit = \"rows\"\n  end\nend\n")
-        .write("app/models/rowed.rb", "module Rowed\n  include Other\nend\n")
-        .write("app/models/listing.rb", "class Listing\n  extend Rowed\n  include Sized\nend\n")
-        .emit(BuildTarget::Spinel);
-    let source = std::fs::read_to_string(emitted.join("app/models/listing.rb")).expect("listing.rb emitted");
-    assert!(!source.contains("def self.page_size"), "the inherited method was bypassed:\n{source}");
+fn a_method_two_concerns_define_is_not_called_silently() {
+    let both = "module Both\n  extend ActiveSupport::Concern\n\n  include Rowed\n  include Sized\nend\n";
+    for listing in ["class Listing\n  include Rowed\n  include Sized\nend\n", "class Listing\n  include Both\nend\n"] {
+        let errors = app(CONCERN)
+            .write("app/models/rowed.rb", ROWED)
+            .write("app/models/both.rb", both)
+            .write("app/models/listing.rb", listing)
+            .check_errors();
+        assert!(errors.iter().any(|e| e.contains("`reset_unit`")), "{errors:#?}");
+    }
 }

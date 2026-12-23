@@ -103,6 +103,7 @@ mod controller_class_methods;
 mod controller_delegates;
 mod active_model_super;
 mod queue_adapter_reader;
+mod included_blocks;
 mod library_concern_items;
 mod unreached_gem_modules;
 mod gem_load_program;

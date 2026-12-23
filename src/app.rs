@@ -55,6 +55,24 @@ impl IncluderGuard {
     }
 }
 
+/// A stretch of a Concern's `included do` block, and the `include` that ran
+/// it on the class (synthetic when no statement of the class did).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IncludedBlock {
+    pub part: Span,
+    pub at: Span,
+}
+
+/// Where a statement a Concern's block gave a class runs in its body: at
+/// `offset` in the class's own file, then by block, then by its place in
+/// the block. See [`App::block_position`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BlockPosition {
+    pub offset: u32,
+    pub block: usize,
+    pub within: u32,
+}
+
 /// One item of [`App::concern_guarded_items`]: the guard, the item, and
 /// `at`, the number of the module's unconditional items
 /// (`concern_model_items`) declared before it.
@@ -958,6 +976,12 @@ pub struct App {
     /// name (#2349).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub concern_hook_definers: HashMap<ClassId, Vec<(Option<Symbol>, Span)>>,
+    /// Where each class that isn't a model runs its Concerns' `included do`
+    /// blocks, in run order. What a block gave the class keeps the
+    /// Concern's spans, whose offsets are another file's: anything that
+    /// orders a class body asks [`App::block_position`] first.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub included_blocks: HashMap<ClassId, Vec<IncludedBlock>>,
     /// Instance-method names a concern's `included do` block (re)defines
     /// (`def x`, `alias_method :x, ...`, `define_method`, `attr_*`), keyed by
     /// module. Those statements are not carried as `concern_model_items`, so
@@ -1347,6 +1371,19 @@ pub struct ImportmapPin {
 }
 
 impl App {
+    /// Where `span`, in `class`'s body, runs, when a Concern's `included do`
+    /// gave it to the class; `None` for what the class writes itself, which
+    /// runs at its own offset. Comparing `span.start` across the two compares
+    /// offsets of different files.
+    pub fn block_position(&self, class: &ClassId, span: Span) -> Option<BlockPosition> {
+        let blocks = self.included_blocks.get(class)?;
+        let block = blocks.iter().position(|b| b.part.contains(span))?;
+        let at = blocks[block].at;
+        // No statement of the class ran it (an `on_load` hook): after them all.
+        let offset = if at.is_synthetic() { u32::MAX } else { at.end };
+        Some(BlockPosition { offset, block, within: span.start })
+    }
+
     /// Each of the app's classes and its superclass, a leading `::`
     /// dropped. A subclass of a model with no table of its own is a
     /// library class (chatwoot's `SuperAdmin < User`, campfire's
@@ -1818,6 +1855,7 @@ impl App {
             concern_prepended_items: HashMap::default(),
             concern_hook_aliases: HashMap::default(),
             concern_hook_definers: HashMap::default(),
+            included_blocks: HashMap::default(),
             concern_included_redefs: HashMap::default(),
             validates_with_guards: Vec::new(),
             current_attribute_classes: Vec::new(),

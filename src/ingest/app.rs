@@ -3928,6 +3928,8 @@ end
     // below carry X's own block and class methods there.
     super::included_hook_includes::carry(&mut app);
     super::library_concern_items::splice(&mut app);
+    let mut carried_blocks = super::included_blocks::Carried::default();
+    super::included_blocks::carry(&mut app, &sources, &const_resolver.for_sources(&sources), &mut carried_blocks);
     super::thread_mattr::lower_thread_mattr(&mut app);
     // Alba declarations become ordinary property-reading methods before
     // inference; validate complete original resource bodies, not just IR.
@@ -4009,6 +4011,8 @@ end
     super::channel_callbacks::lower_channel_callbacks(&mut app);
     super::channel_callbacks::lower_channel_names(&mut app);
     super::on_load_reopen::apply_pending(&mut app);
+    // The blocks of what an `on_load` hook or another class's body included since.
+    super::included_blocks::carry(&mut app, &sources, &const_resolver.for_sources(&sources), &mut carried_blocks);
     class_methods_includes(&mut app, &mut concern_class_method_spans);
     splice_concerns_into_models(&mut app, &concern_class_method_spans);
     splice_concern_class_methods_into_includers(&mut app, &concern_class_method_spans);
@@ -4276,6 +4280,7 @@ end
     crate::lower::controller_test_case::prepare(&mut app);
     // Before the body statements, which ask whether a class-side writer
     // the class body writes through is defined.
+    super::included_blocks::finish(&mut app, &carried_blocks);
     super::hook_class_attribute::expand(&mut app);
     super::aliased_includes::resolve(&mut app);
     // Between the two: a class body's `respond_to?(:status=)` asks for the writers just made, and the settled branch's writes join the body statements.
