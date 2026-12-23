@@ -13473,7 +13473,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_spinel_sql_functions(&mut files, app)?;
     apply_pagination_demand(&mut files)?;
     apply_pagy_demand(&mut files, app)?;
-    apply_activerecord_import_demand(&mut files, app)?;
+    apply_gem_runtime_demand(&mut files, app)?;
     apply_pay_demand(&mut files, app)?;
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
@@ -13639,20 +13639,23 @@ fn apply_pagy_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(),
     Ok(())
 }
 
-/// The activerecord-import gem's `Model.import` (`runtime/gems/activerecord_import/`), for an app that calls it. Not one
-/// of `GEM_PACKAGES`: those are Spinel's alone and ship on the lockfile's word, and the Ruby family needs this one too.
-fn apply_activerecord_import_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
-    if !crate::lower::activerecord_import::called(app) {
-        return Ok(());
+/// The gems whose runtime under `runtime/gems/` ships for what the app uses, on the Ruby family and Spinel alike. Not
+/// `GEM_PACKAGES`, which are Spinel's alone and ship on the lockfile's word.
+fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    let gems = [
+        ("activerecord_import", crate::lower::activerecord_import::called(app)),
+        ("paperclip", crate::ingest::paperclip::used(app)),
+    ];
+    for (gem, _) in gems.into_iter().filter(|(_, used)| *used) {
+        let dir = format!("runtime/gems/{gem}");
+        crate::runtime_files::walk_into(&dir, &format!("{dir}/"), files)?;
+        // After Active Record, which each reads or reopens.
+        let (_, active_record) = files
+            .iter_mut()
+            .find(|(p, _)| p == "runtime/active_record.rb")
+            .ok_or("spinel tree has no runtime/active_record.rb to load a gem's runtime after")?;
+        active_record.push_str(&format!("require_relative \"gems/{gem}/{gem}\"\n"));
     }
-    const DIR: &str = "runtime/gems/activerecord_import";
-    crate::runtime_files::walk_into(DIR, &format!("{DIR}/"), files)?;
-    // After Active Record, which it reopens.
-    let (_, active_record) = files
-        .iter_mut()
-        .find(|(p, _)| p == "runtime/active_record.rb")
-        .ok_or("spinel tree has no runtime/active_record.rb to load activerecord-import after")?;
-    active_record.push_str("require_relative \"gems/activerecord_import/activerecord_import\"\n");
     Ok(())
 }
 
