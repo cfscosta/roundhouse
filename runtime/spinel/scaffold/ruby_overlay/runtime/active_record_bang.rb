@@ -570,6 +570,58 @@ module ActiveRecord
       end
     end
 
+    # Schema column defaults read via `PRAGMA table_info` directly on the raw
+    # DB handle (avoiding SQL notification pollution) so newly created records
+    # diff `saved_changes` against the table's defaults, matching Rails'
+    # ActiveRecord::Dirty.
+    def self._rh_column_defaults
+      return @__rh_column_defaults if instance_variable_defined?(:@__rh_column_defaults) && !@__rh_column_defaults.nil?
+      return {} unless respond_to?(:table_name) && table_name && !table_name.empty?
+      return {} unless defined?(Db) && Db.respond_to?(:current_dbh)
+      dbh = Db.current_dbh
+      return {} if dbh.nil?
+
+      quoted = ActiveRecord::Base.connection.quote(table_name.to_s)
+      rows = dbh.execute("PRAGMA table_info(#{quoted})")
+      col_types = respond_to?(:schema_column_types) ? schema_column_types : {}
+      json_cols = respond_to?(:schema_json_coder_columns) ? schema_json_coder_columns : []
+      defaults = {}
+      rows.each do |row|
+        col = row[1].to_s
+        raw = row[4]
+        next if raw.nil?
+        raw_s = raw.to_s.strip
+        next if raw_s.upcase == "NULL"
+        unquoted = if raw_s.length >= 2 && ((raw_s.start_with?("'") && raw_s.end_with?("'")) || (raw_s.start_with?('"') && raw_s.end_with?('"')))
+          raw_s[1..-2].gsub("''", "'")
+        else
+          raw_s
+        end
+        col_sym = col.to_sym
+        ctype = col_types[col_sym]
+        sql_type = row[2].to_s.downcase
+        val = if ctype == :boolean || sql_type.include?("bool")
+          !%w[0 false f off no].include?(unquoted.downcase)
+        elsif ctype == :integer || sql_type.include?("int")
+          unquoted.to_i
+        elsif ctype == :float || ctype == :decimal || sql_type.include?("real") || sql_type.include?("float") || sql_type.include?("dec")
+          unquoted.to_f
+        elsif ctype == :json || json_cols.include?(col_sym) || sql_type.include?("json")
+          begin
+            JSON.parse(unquoted)
+          rescue StandardError
+            unquoted
+          end
+        else
+          unquoted
+        end
+        defaults[col] = val
+      end
+      @__rh_column_defaults = defaults
+    rescue StandardError
+      {}
+    end
+
     # Bulk-insert / upsert SQL serialization: pass Arrays through `encode_written`
     # first (for PG array columns), a String through the column's type as the
     # shared body does, then JSON-encode remaining Hash/Array values (JSON /
@@ -693,6 +745,62 @@ module ActiveRecord
     end
   end
   Base.prepend(UpdateColumnsDynamicFallback)
+
+  # Dynamic selected aliases: `relation.select("cards.*", "#{EXPR} AS alias")`
+  # on a dynamic relation receiver cannot always be harvested statically at
+  # ingest time. Retain the raw row whenever it carries any key beyond the
+  # model's schema columns and expose those aliases through `has_attribute?`,
+  # `[]` (synthesized fallback), `method_missing`, and `respond_to_missing?`.
+  # Also clears retained aliases on `_note_reloaded` and aligns `respond_to?`
+  # for statically synthesized selected-alias readers (`RH_SELECTED_ALIAS_READERS`).
+  module DynamicSelectedAliases
+    def _note_unloaded(row)
+      super
+      @__selected_aliases = nil
+      schema = self.class.schema_columns
+      row.each_key do |k|
+        unless schema.include?(k.to_sym)
+          @__selected_aliases = row
+          break
+        end
+      end
+      nil
+    end
+
+    def _note_reloaded
+      @__selected_aliases = nil
+      super
+    end
+
+    def has_attribute?(name)
+      return true if super
+      selected = @__selected_aliases
+      !selected.nil? && selected.key?(name.to_s)
+    end
+
+    def respond_to?(name, include_all = false)
+      if self.class.respond_to?(:_rh_selected_alias_reader?) &&
+         self.class._rh_selected_alias_reader?(name.to_s)
+        selected = @__selected_aliases
+        return !selected.nil? && selected.key?(name.to_s)
+      end
+      super
+    end
+
+    def method_missing(name, *args, &block)
+      if args.empty? && block.nil?
+        selected = @__selected_aliases
+        return selected[name.to_s] if !selected.nil? && selected.key?(name.to_s)
+      end
+      super
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      selected = @__selected_aliases
+      (!selected.nil? && selected.key?(name.to_s)) || super
+    end
+  end
+  Base.prepend(DynamicSelectedAliases)
 
   # Rails' `ActiveRecord::ConnectionAdapters::DatabaseStatements#delete(sql)`:
   # execute a DELETE statement and return the affected row count.
@@ -1078,6 +1186,17 @@ if defined?(Rails::AppPath)
 end
 
 module ActiveRecord
+  module DirtyCreateDefaultsBaseline
+    def __track_saved_changes(was_new)
+      if was_new && @__last_saved_attributes.nil?
+        defaults = self.class._rh_column_defaults
+        @__last_saved_attributes = defaults unless defaults.empty?
+      end
+      super
+    end
+  end
+  Base.prepend(DirtyCreateDefaultsBaseline)
+
   # CRuby `instantiation.active_record` instrumentation for generated model
   # hydration paths (`_hydrate_all` and direct `from_stmt` readers). Zero
   # allocation when no listener is subscribed to `"instantiation.active_record"`.
@@ -1247,6 +1366,10 @@ module GlobalID
         nil
       end
 
+      def find(_options = {})
+        model_class&.find(GlobalID::Locator.cast_id(@model_id))
+      end
+
       def to_s
         "gid://#{@app}/#{@model_name}/#{@model_id}"
       end
@@ -1340,7 +1463,8 @@ module GlobalID
           return custom.locate(gid, options)
         end
         if only.is_a?(Class)
-          return only.find(cast_id(gid.model_id))
+          # Not `only` for a gid that names its subclass: a subclass with a table of its own has other rows there.
+          return (gid.model_name == only.name ? only : gid.model_class || only).find(cast_id(gid.model_id))
         end
         BaseLocator.new.locate(gid, options)
       end
@@ -1355,7 +1479,8 @@ module GlobalID
           return custom.locate(gid, options)
         end
         if only.is_a?(Class)
-          return only.find(cast_id(gid.model_id))
+          # Not `only` for a gid that names its subclass: a subclass with a table of its own has other rows there.
+          return (gid.model_name == only.name ? only : gid.model_class || only).find(cast_id(gid.model_id))
         end
         BaseLocator.new.locate(gid, options)
       end

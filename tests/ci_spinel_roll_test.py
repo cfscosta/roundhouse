@@ -325,6 +325,7 @@ class SecondRun(unittest.TestCase):
                 'for name; do :; done\n'
                 '[ "$TINY" = 1 ] && name=tiny_api\n'
                 'revision=$(spinel --version) || exit 3\n'
+                f'echo "$revision ${{RH_SPINEL_OBJECTS:-none}}" >> "{tmp}/stores.txt"\n'
                 f'for fail in {fails}; do [ "$fail" = "$revision:$name" ] && exit 1; done\n'
                 "exit 0\n",
             )
@@ -350,6 +351,8 @@ class SecondRun(unittest.TestCase):
                     "CI_SPINEL_ROLL_CANDIDATE": str(candidate),
                     "CI_SPINEL_ROLL_BASELINE": str(baseline),
                     "CI_SPINEL_ROLL_LIMIT": "60",
+                    "RH_SPINEL_OBJECTS": "store",
+                    "RH_SPINEL_OBJECTS_KEY": "candidate image -O0",
                 },
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -358,6 +361,11 @@ class SecondRun(unittest.TestCase):
             self.assertEqual(summary["unsettled"], ["unstarted"])
             again = {r["name"] for r in roll.read_records(out / "toolchain-4-candidate.jsonl", "toolchain")}
             self.assertEqual(again, {"regressed", "flaky", "tiny_api", "unstarted"}, "what the pinned revision fails too is settled")
+            self.assertEqual(
+                set((tmp / "stores.txt").read_text().splitlines()),
+                {"candidate store", "baseline none"},
+                "the job's store holds the candidate's binaries, so the pin compiles its own",
+            )
             on_pin = {r["name"] for r in roll.read_records(out / "toolchain-4-baseline.jsonl", "toolchain")}
             self.assertEqual(on_pin, {"regressed", "shared", "flaky", "tiny_api"}, "what passed on the candidate needs no run on the pin")
             self.assertIn(f"spinel is {tmp}/spinel-roll-work/shim-baseline/spinel, and compiles with {baseline}/spinel-real", result.stdout)

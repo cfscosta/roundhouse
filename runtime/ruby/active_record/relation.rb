@@ -1739,19 +1739,31 @@ module ActiveRecord
     # the query. Raise instead.
     def select(*specs)
       raise ArgumentError, "select: no columns (a block form reached the projection)" if specs.empty?
-      spawn.select_specs!(specs)
+      spawn.append_select_specs!(specs)
+    end
+
+    def append_select_specs!(specs)
+      unload_records
+      joined = format_select_specs(specs)
+      @select_sql = @select_sql.nil? ? joined : "#{@select_sql}, #{joined}"
+      self
     end
 
     def select_specs!(specs)
       unload_records
+      @select_sql = format_select_specs(specs)
+      self
+    end
+
+    def format_select_specs(specs)
       owner = from_names_table? ? "#{quoted_table}." : ""
       cols = []
       specs.each do |spec|
         cols << (spec.is_a?(Symbol) ? "#{owner}#{ActiveRecord.adapter.quote_column_name(spec.to_s)}" : spec.to_s)
       end
-      @select_sql = cols.join(", ")
-      self
+      cols.join(", ")
     end
+    private :format_select_specs
 
     # Rails' `reselect(*args)`: the projection replaced by these columns
     # (query_methods.rb `reselect!` assigns `select_values`).
@@ -1928,6 +1940,10 @@ module ActiveRecord
       @scope_attributes = @scope_attributes.merge(other.scope_attributes) if other.table_sql == @table
       merge_reference_names!(other)
       merge_orders!(other)
+      other_select = other.select_sql_value
+      unless other_select.nil?
+        @select_sql = @select_sql.nil? ? other_select : "#{@select_sql}, #{other_select}"
+      end
       mark_null! if other.null_relation?
       @none = true if other.explicit_none?
       self
@@ -2041,6 +2057,10 @@ module ActiveRecord
 
     def having_clauses
       @havings
+    end
+
+    def select_sql_value
+      @select_sql
     end
 
     # `rel.arel` — the relation reified as its SELECT text, for the
@@ -2312,7 +2332,7 @@ module ActiveRecord
       return "0" if @null
       unless has_column
         cols = @distinct ? "#{@table}.#{@model.primary_key}" : "1 AS __rh_cache_one"
-        scoped = select(cols)
+        scoped = reselect(cols)
         sql = "SELECT COUNT(*) AS n FROM (#{scoped.bound_sql}) AS __rh_cache_window"
         rows = ActiveRecord.adapter.select_rows(sql)
         return "0" if rows.length == 0
@@ -2321,7 +2341,7 @@ module ActiveRecord
       quoted = ActiveRecord.adapter.quote_column_name(timestamp_column)
       ts_select = "#{@table}.#{quoted} AS __rh_cache_ts"
       ts_select = "#{@table}.#{@model.primary_key}, #{ts_select}" if @distinct
-      scoped = select(ts_select)
+      scoped = reselect(ts_select)
       sql = "SELECT COUNT(*) AS n, MAX(__rh_cache_ts) AS maxts FROM (#{scoped.bound_sql}) AS __rh_cache_window"
       rows = ActiveRecord.adapter.select_rows(sql)
       return "0" if rows.length == 0
@@ -3212,7 +3232,7 @@ module ActiveRecord
       return grouped_extreme(column.to_s, function) if @groups.length > 0
       projection = "#{function}(#{aggregate_column(column.to_s)}) AS value"
       projection = "#{@select_sql}, #{projection}" if @havings.length > 0 && !@select_sql.nil?
-      scoped = select(projection)
+      scoped = reselect(projection)
       scoped.clear_ordering
       rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
       return nil if rows.length == 0
@@ -3234,7 +3254,7 @@ module ActiveRecord
       end
       selects << "#{function}(#{aggregate_column(column)}) AS value"
       selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
-      scoped = select(selects.join(", "))
+      scoped = reselect(selects.join(", "))
       scoped.clear_ordering
       rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
       grouped = {}
@@ -3421,7 +3441,12 @@ module ActiveRecord
     end
 
     def group_count_of(column)
-      return group_count if column.is_a?(Symbol) && column.to_s == "all"
+      if column.is_a?(Symbol) && column.to_s == "all"
+        # Rails counts DISTINCT primary key for `distinct.count(:all)` even when
+        # `select(...)` is present (`SELECT COUNT(DISTINCT "t"."id")`).
+        return group_count_of(primary_key.to_sym) if @distinct
+        return group_count
+      end
       h = {}
       return h if @null
       ActiveRecord.adapter.select_rows(grouped_aggregate_sql("COUNT", column)).each do |row|

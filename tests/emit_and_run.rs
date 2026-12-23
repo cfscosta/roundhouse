@@ -21733,6 +21733,10 @@ mod accessor_override;
 mod counter_cache_updates;
 #[path = "emit_and_run/own_presence_method.rs"]
 mod own_presence_method;
+#[path = "emit_and_run/global_id_only.rs"]
+mod global_id_only;
+#[path = "emit_and_run/preloader_scope.rs"]
+mod preloader_scope;
 #[path = "emit_and_run/reset_counters.rs"]
 mod reset_counters;
 #[path = "emit_and_run/console_only_definitions.rs"]

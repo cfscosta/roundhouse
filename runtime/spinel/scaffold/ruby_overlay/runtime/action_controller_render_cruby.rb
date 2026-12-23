@@ -290,15 +290,9 @@ module GlobalID
     end
 
     module CustomLocatorDispatch
-      def use(app, locator = nil, &block)
-        @__rh_custom_locators ||= {}
-        key = app.to_s.downcase
-        @__rh_custom_locators[key] = locator || block
-      end
-
+      # Not a registry of its own: `ActionText::Attachable.locate` and `locators.delete` use `active_record_bang.rb`'s.
       def _rh_custom_locator_for(app_name)
-        return nil unless instance_variable_defined?(:@__rh_custom_locators) && @__rh_custom_locators
-        @__rh_custom_locators[app_name.to_s.downcase]
+        find_locator(app_name)
       end
 
       def _rh_dispatch_custom_locator(app_name, model_name, model_id, options = {})
@@ -345,7 +339,7 @@ module GlobalID
           return nil
         end
         parts = respond_to?(:parts_from) ? parts_from(gid_param) : nil
-        if parts && parts.length >= 3 && parts[1] == only.name
+        if parts && parts.length >= 3 && Array(only).any? { |c| c.name == parts[1] }
           res = _rh_dispatch_custom_locator(parts[0], parts[1], parts[2], options)
           return res unless res.equal?(:__rh_no_custom_locator)
         end

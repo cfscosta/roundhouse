@@ -131,7 +131,11 @@ impl Index {
             let name = String::from_utf8_lossy(def.name().as_slice()).to_string();
             let on_self = singleton || def.receiver().is_some_and(|r| r.as_self_node().is_some());
             let class = self.classes.entry(owner.to_string()).or_default();
-            if name == "method_missing" {
+            // `ActiveRecord::DynamicSelectedAliases#method_missing` serves only
+            // dynamically selected SQL aliases (`@__selected_aliases`), not
+            // arbitrary model methods; leave `ActiveRecord::Base` closed so
+            // missing statically-typed model calls are still caught.
+            if name == "method_missing" && owner != "ActiveRecord::DynamicSelectedAliases" {
                 if on_self { class.open_singleton = true } else { class.open = true }
             }
             if def.body().is_some_and(|b| defines_at_runtime(&b)) {
