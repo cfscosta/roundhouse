@@ -101,18 +101,42 @@ class GlobalIdTest < Minitest::Test
     end
   end
 
-  # `GlobalID.signed` and `GlobalID.param` are what compiled code mints, a String key written as it is.
+  # `GlobalID.signed` and `GlobalID.param` are what compiled code mints.
   def test_tokens_the_shared_runtime_minted_are_still_read
     with_global_id do
       person_class
       GlobalID.app = "app"
-      ["5", "a b", "é", "a@b.com"].each do |key|
+      ["5", "a b", "é", "a@b.com", "a+b", "a%20b", "a/b"].each do |key|
         assert_equal key, GlobalID::Locator.locate_signed(GlobalID.signed("GlobalIdPerson", key, :x), for: :x).id
         assert_equal key, GlobalID::Locator.locate(GlobalID.param("GlobalIdPerson", key)).id
         assert_equal key, GlobalID::Locator.parts_from_signed(GlobalID.signed("GlobalIdPerson", key, :x), :x)[2]
       end
       assert_equal GlobalID.signed("GlobalIdPerson", 5, :x), GlobalIdPerson.new(5).to_sgid(for: :x, expires_in: nil).to_s
       assert_equal GlobalID.param("GlobalIdPerson", 5), GlobalIdPerson.new(5).to_gid_param
+    end
+  end
+
+  def test_a_key_the_shared_runtime_wrote_unescaped_is_still_read
+    with_global_id do
+      person_class
+      GlobalID.app = "app"
+      ["a b", "é", "a@b.com"].each do |key|
+        assert_equal key, GlobalID::Locator.locate(Base64.urlsafe_encode64("gid://app/GlobalIdPerson/#{key}", padding: false)).id
+      end
+    end
+  end
+
+  def test_a_batch_is_indexed_by_the_primary_key
+    with_global_id do
+      person_class.class_eval do
+        def self.find(ids) = ids.map { |code| new(12).tap { |found| found.instance_variable_set(:@code, code) } }
+        def self.primary_key = "code"
+        def _primary_key_value = @code
+        attr_reader :code
+      end
+      GlobalID.app = "app"
+      found = GlobalID::Locator.locate_many([GlobalID.parse("gid://app/GlobalIdPerson/ABC"), GlobalID.parse("gid://app/GlobalIdPerson/XYZ")])
+      assert_equal ["ABC", "XYZ"], found.map(&:code)
     end
   end
 

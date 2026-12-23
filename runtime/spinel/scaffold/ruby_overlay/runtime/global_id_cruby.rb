@@ -195,6 +195,12 @@ class GlobalID
       @deprecator ||= ActiveSupport::Deprecation.new("2.1", "GlobalID")
     end
 
+    # Not the shared one, which writes the key as it is: "a+b" would then be read back as "a b".
+    remove_method :uri if method_defined?(:uri, false)
+    def uri(model_name, id)
+      "gid://#{app}/#{model_name}/#{Array(id).map { |key| CGI.escape(key.to_s) }.join("/")}"
+    end
+
     private
 
     def parse_encoded_gid(gid, options)
@@ -208,7 +214,7 @@ class GlobalID
       nil
     end
 
-    # The gem answers nil here. `GlobalID.uri` writes a String key as it is, so a gid it minted can hold what no URI may.
+    # The gem answers nil here. The shared `GlobalID.uri` wrote a String key as it is, and its tokens are still about.
     def parse_unescaped_key(gid, options)
       parts = %r{\A(gid://[^/]+/[^/?]+/)([^/?]+)(\?.*)?\z}.match(gid.to_s)
       parts && new("#{parts[1]}#{CGI.escape(parts[2])}#{parts[3]}", options)
@@ -351,6 +357,15 @@ class GlobalID
   end
 
   module Locator
+    # The readers compiled for one model take the key from here, and `GlobalID.uri` above escapes it.
+    module UnescapedKey
+      def parts_from_uri(uri)
+        parts = super
+        parts && [parts[0], parts[1], CGI.unescape(parts[2])]
+      end
+    end
+    singleton_class.prepend(UnescapedKey)
+
     class InvalidModelIdError < StandardError; end
     class Error < StandardError; end
     class RecordNotFound < Error; end
@@ -374,13 +389,19 @@ class GlobalID
 
         records = ids_by_model.to_h do |model, ids|
           found = find_records(model, ids, ignore_missing: options[:ignore_missing], includes: options[:includes])
-          [model, found.to_h { |record| [record.id.is_a?(Array) ? record.id.map(&:to_s) : record.id.to_s, record] }]
+          [model, found.to_h { |record| [key_of(record), record] }]
         end
 
         gids.filter_map { |gid| records.dig(gid.model_class, gid.model_id) }
       end
 
       private
+
+      # Not `record.id` on a model: its primary key may be another column, and the gid carries that one.
+      def key_of(record)
+        key = record.respond_to?(:_primary_key_value) ? record._primary_key_value : record.id
+        key.is_a?(Array) ? key.map(&:to_s) : key.to_s
+      end
 
       def find_records(model_class, ids, options)
         model_class = model_class.includes(options[:includes]) if options[:includes]
