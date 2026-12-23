@@ -66,10 +66,10 @@ use crate::ty::Ty;
 /// the statement that would otherwise not compile.
 const ASSIGNERS: &[&str] = &["update", "update!", "assign_attributes"];
 
-/// belongs_to name -> its foreign-key column, when every model
-/// declaring the name agrees on it. A disagreement removes the entry.
-/// The boolean records whether any model declaring it allows NULL (optional: true
-/// or nullable FK column in schema), so untyped values on Ruby/Spinel get a nil guard.
+/// belongs_to name -> (foreign-key column, nullable_fk), when every model
+/// declaring the name agrees on the foreign key. A disagreement removes the entry;
+/// `nullable_fk` is true only when every declaring model allows NULL (`optional: true`
+/// or nullable FK column in schema).
 type BelongsTo = HashMap<Symbol, (Symbol, bool)>;
 
 /// Class-level lookups that take a CONDITION hash. `where` is not here:
@@ -83,7 +83,6 @@ const FINDERS: &[&str] = &["find_by", "find_by!", "exists?"];
 /// Per-model belongs_to name -> (foreign key, nullable_fk), polymorphic ones left out
 /// (their condition needs the type column too).
 type ModelBelongsTo = HashMap<crate::ident::ClassId, HashMap<Symbol, (Symbol, bool)>>;
-
 fn fk_is_nullable(app: &App, model: &crate::dialect::Model, fk: &Symbol, optional: bool) -> bool {
     if optional {
         return true;
@@ -130,8 +129,8 @@ pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Dia
                     Some((existing, _)) if existing != foreign_key => {
                         conflicted.insert(name.clone());
                     }
-                    Some((_, existing_nullable)) => {
-                        *existing_nullable |= nullable;
+                    Some((_, all_nullable)) => {
+                        *all_nullable = *all_nullable && nullable;
                     }
                     None => {
                         table.insert(name.clone(), (foreign_key.clone(), nullable));
@@ -316,7 +315,16 @@ fn rewrite(
         };
         let Some((fk, nullable_fk)) = table.get(key) else { continue };
         if matches!(&*v.node, ExprNode::Lit { value: Literal::Nil }) {
-            diags.push(residue(&*k, key.as_str(), "an explicit nil writes NULL, not an id"));
+            if *nullable_fk {
+                // `record.update!(parent: nil)` on a nullable foreign key writes
+                // SQL NULL directly: rewrite the key to `parent_id` and keep `nil`.
+                let mut new_key =
+                    Expr::new(k.span, ExprNode::Lit { value: Literal::Sym { value: fk.clone() } });
+                new_key.ty = Some(Ty::Sym);
+                *k = new_key;
+            } else {
+                diags.push(residue(&*k, key.as_str(), "an explicit nil is left to the writer"));
+            }
             continue;
         }
         let nilable = matches!(&v.ty, Some(Ty::Union { variants }) if variants.iter().any(|t| matches!(t, Ty::Nil)))
