@@ -38,10 +38,13 @@ module Paperclip
     def _credential: (Symbol key) -> untyped
     def _default_url: () -> String
     def _read: (String attribute) -> untyped
-    def _epoch: (untyped time) -> Integer?
+    def _epoch: (String attribute) -> Integer?
+    def _time: (String attribute) -> untyped
     def _escape: (String url) -> String
     def _interpolate: (String pattern, String style) -> String
     def _token: (String token, String style) -> String
+    def _protocol: (String style) -> String
+    def _aliased_key: (String style) -> String
     def _key: (String style) -> String
     def _basename: () -> String
     def _extension: (String style) -> String

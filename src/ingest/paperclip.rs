@@ -49,9 +49,8 @@ pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     let mut statements = Vec::new();
     for (path, environment) in config_files(vfs, dir) {
         let Ok(text) = vfs.read_to_string(&path) else { continue };
-        for value in defaults_in(&text, &path.display().to_string()) {
+        for set in defaults_in(&text) {
             // Each environment file runs only in its own, after `application.rb`, whose value it replaces.
-            let set = format!("Paperclip::Attachment.defaults = ({value})");
             statements.push(match &environment {
                 Some(name) => format!("if Rails.env.to_s == {name:?}\n  {set}\nend"),
                 None => set,
@@ -145,16 +144,29 @@ fn fill(expr: &mut Expr, options: &Expr) {
 /// `options` with every local of the class body it reads replaced by that local's one value, or `None` where a local has
 /// no single plain assignment above the declaration.
 fn with_locals_written_out(mut options: Expr, model: &Model, at: usize) -> Option<Expr> {
-    fn assigned(model: &Model, at: usize, name: &Symbol) -> Option<Expr> {
-        let mut found = model.body.iter().enumerate().filter_map(|(i, item)| match item {
-            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
-                ExprNode::Assign { target: LValue::Var { name: n, .. }, value } if n == name => Some((i, value.clone())),
-                _ => None,
-            },
-            _ => None,
+    /// How often the class body writes the local, in a condition or a block too.
+    fn writes(expr: &Expr, name: &Symbol) -> usize {
+        let mut count = usize::from(match &*expr.node {
+            ExprNode::Assign { target: LValue::Var { name: n, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name: n, .. }, .. } => n == name,
+            _ => false,
         });
-        let (i, value) = found.next()?;
-        (i < at && found.next().is_none()).then_some(value)
+        expr.node.for_each_child(&mut |child| count += writes(child, name));
+        count
+    }
+    fn assigned(model: &Model, at: usize, name: &Symbol) -> Option<Expr> {
+        let body = || {
+            model.body.iter().enumerate().filter_map(|(i, item)| match item {
+                ModelBodyItem::Unknown { expr, .. } => Some((i, expr)),
+                _ => None,
+            })
+        };
+        if body().map(|(_, expr)| writes(expr, name)).sum::<usize>() != 1 {
+            return None;
+        }
+        body().take_while(|(i, _)| *i < at).find_map(|(_, expr)| match &*expr.node {
+            ExprNode::Assign { target: LValue::Var { name: n, .. }, value } if n == name => Some(value.clone()),
+            _ => None,
+        })
     }
     fn replace(expr: &mut Expr, model: &Model, at: usize, bound: &mut Vec<Symbol>, depth: usize) -> bool {
         if depth > 8 {
@@ -198,10 +210,15 @@ fn config_files<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<(std::path::PathBuf
     out
 }
 
-/// The sources of the values one file gives `config.paperclip_defaults`, in order.
-fn defaults_in(text: &str, file: &str) -> Vec<String> {
+/// Each `config.paperclip_defaults =` of one file as a boot statement, in order, under the conditions it was written in.
+fn defaults_in(text: &str) -> Vec<String> {
     use super::prism_api::PrismLocation;
-    fn walk<'pr>(stmts: Vec<ruby_prism::Node<'pr>>, src: &str, out: &mut Vec<String>) {
+    fn text_of<'a>(node: &ruby_prism::Node<'_>, src: &'a str) -> &'a str {
+        let location = node.location();
+        &src[location.start_offset()..location.end_offset()]
+    }
+    fn walk<'pr>(stmts: Vec<ruby_prism::Node<'pr>>, src: &str, guards: &[String], out: &mut Vec<String>) {
+        let under = |guard: String| guards.iter().cloned().chain([guard]).collect::<Vec<_>>();
         for stmt in stmts {
             let body = stmt
                 .as_class_node()
@@ -213,24 +230,43 @@ fn defaults_in(text: &str, file: &str) -> Vec<String> {
                     call.block()?.as_block_node()?.body()
                 });
             if let Some(body) = body {
-                walk(super::util::flatten_statements(body), src, out);
+                walk(super::util::flatten_statements(body), src, guards, out);
                 continue;
             }
-            let Some(call) = stmt.as_call_node() else { continue };
-            if super::util::constant_id_str(&call.name()) != "paperclip_defaults=" {
+            // `if`, `elsif` and `else`, `unless` and its `else`: each arm under what leads to it.
+            let (condition, holds, arm, rest) = if let Some(cond) = stmt.as_if_node() {
+                (cond.predicate(), true, cond.statements(), cond.subsequent())
+            } else if let Some(cond) = stmt.as_unless_node() {
+                (cond.predicate(), false, cond.statements(), cond.else_clause().map(|e| e.as_node()))
+            } else {
+                let Some(call) = stmt.as_call_node() else { continue };
+                if super::util::constant_id_str(&call.name()) != "paperclip_defaults=" {
+                    continue;
+                }
+                let config = call.receiver().and_then(|r| r.as_call_node()).is_some_and(|c| super::util::constant_id_str(&c.name()) == "config");
+                let Some(value) = call.arguments().and_then(|a| a.arguments().iter().next()).filter(|_| config) else { continue };
+                let set = format!("Paperclip::Attachment.defaults = ({})", text_of(&value, src));
+                out.push(guards.iter().rev().fold(set, |inner, guard| format!("if {guard}\n{inner}\nend")));
                 continue;
+            };
+            let condition = text_of(&condition, src);
+            let (then_guard, else_guard) = (format!("({condition})"), format!("!({condition})"));
+            let (first, second) = if holds { (then_guard, else_guard) } else { (else_guard, then_guard) };
+            if let Some(arm) = arm {
+                walk(arm.body().iter().collect(), src, &under(first), out);
             }
-            let config = call.receiver().and_then(|r| r.as_call_node()).is_some_and(|c| super::util::constant_id_str(&c.name()) == "config");
-            let Some(value) = call.arguments().and_then(|a| a.arguments().iter().next()).filter(|_| config) else { continue };
-            let location = value.location();
-            out.push(src[location.start_offset()..location.end_offset()].to_string());
+            if let Some(rest) = rest {
+                match rest.as_else_node() {
+                    Some(tail) => walk(tail.statements().map(|s| s.body().iter().collect()).unwrap_or_default(), src, &under(second), out),
+                    None => walk(vec![rest], src, &under(second), out),
+                }
+            }
         }
     }
     let parsed = super::prism::parse_silent(text.as_bytes());
     let mut out = Vec::new();
     if let Some(program) = parsed.node().as_program_node() {
-        walk(program.statements().body().iter().collect(), text, &mut out);
+        walk(program.statements().body().iter().collect(), text, &[], &mut out);
     }
-    let _ = file;
     out
 }

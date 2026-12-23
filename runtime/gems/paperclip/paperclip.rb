@@ -103,11 +103,11 @@ module Paperclip
     end
 
     def created_at
-      _epoch(_read("created_at"))
+      _epoch("created_at")
     end
 
     def updated_at
-      _epoch(_read("updated_at"))
+      _epoch("updated_at")
     end
 
     def file?
@@ -197,8 +197,16 @@ module Paperclip
       @instance.class.schema_columns.include?(column) ? @instance[column] : nil
     end
 
-    def _epoch(time)
+    def _epoch(attribute)
+      time = _time(attribute)
       time.nil? ? nil : time.to_i
+    end
+
+    # Not the column's value as it comes: Spinel's indexer answers a datetime's stored text, which is in UTC.
+    def _time(attribute)
+      value = _read(attribute)
+      return nil if value.nil?
+      value.is_a?(String) ? ActiveSupport.parse_db_time(value) : value
     end
 
     def _escape(url)
@@ -218,11 +226,11 @@ module Paperclip
       case token
       when "url" then url(style, timestamp: false, escape: false)
       when "updated_at" then updated_at.to_s
-      when "timestamp" then _read("updated_at").in_time_zone.to_s
+      when "timestamp" then _time("updated_at").in_time_zone.to_s
       when "style" then style
-      when "s3_path_url" then "//#{s3_host_name}/#{bucket_name}/#{_key(style)}"
-      when "s3_domain_url" then "//#{bucket_name}.#{s3_host_name}/#{_key(style)}"
-      when "s3_alias_url" then "//#{s3_host_alias}/#{_key(style)}"
+      when "s3_path_url" then "#{_protocol(style)}//#{s3_host_name}/#{bucket_name}/#{_key(style)}"
+      when "s3_domain_url" then "#{_protocol(style)}//#{bucket_name}.#{s3_host_name}/#{_key(style)}"
+      when "s3_alias_url" then "#{_protocol(style)}//#{s3_host_alias}/#{_aliased_key(style)}"
       when "rails_root" then Rails.root.to_s
       when "rails_env" then Rails.env.to_s
       when "param" then @instance.to_param.to_s
@@ -238,6 +246,16 @@ module Paperclip
       when "attachment" then ActiveSupport::Inflector.pluralize(@name)
       else _key(style)
       end
+    end
+
+    def _protocol(style)
+      given = @options[:s3_protocol]
+      given = given.call(style.to_sym, self) if given.respond_to?(:call)
+      given.to_s.empty? ? "" : "#{given}:"
+    end
+
+    def _aliased_key(style)
+      path(style).to_s.split("/").drop(@options[:s3_prefixes_in_alias] || 0).join("/").sub(%r{\A/}, "")
     end
 
     def _key(style)

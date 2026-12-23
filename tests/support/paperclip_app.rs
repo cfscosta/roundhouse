@@ -15,9 +15,9 @@ pub(crate) fn app() -> emit_and_run::Overlay {
         .write("db/schema.rb", &schema)
         .write(
             "config/application.rb",
-            "require_relative \"boot\"\nrequire \"rails/all\"\nmodule Shop\n  class Application < Rails::Application\n    config.paperclip_defaults = { hash_secret: \"other\", default_url: \"/none.png\" }\n  end\nend\n",
+            "require_relative \"boot\"\nrequire \"rails/all\"\nmodule Shop\n  class Application < Rails::Application\n    config.paperclip_defaults = { hash_secret: \"other\", default_url: \"/none.png\" }\n    unless Rails.env.development?\n      if ENV[\"NO_SUCH_SETTING\"].present?\n        config.paperclip_defaults = { url: \"/unset\" }\n      end\n    end\n  end\nend\n",
         )
-        .write("config/environments/test.rb", "Rails.application.configure do\n  config.paperclip_defaults = { hash_secret: \"s\" }\nend\n")
+        .write("config/environments/test.rb", "Rails.application.configure do\n  if ENV[\"NO_SUCH_SETTING\"]\n    config.paperclip_defaults = { url: \"/unset\" }\n  else\n    config.paperclip_defaults = { hash_secret: \"s\" }\n  end\nend\n")
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write(
             "app/models/pic.rb",
@@ -29,7 +29,7 @@ pub(crate) fn app() -> emit_and_run::Overlay {
         )
         .write(
             "app/models/remote.rb",
-            "class Remote < ApplicationRecord\n  has_attached_file :photo, storage: :s3, bucket: \"b\", s3_host_name: \"h.example.com\", s3_region: \"x\", path: \"k/:id/:style/:filename\"\nend\n",
+            "class Remote < ApplicationRecord\n  has_attached_file :photo, storage: :s3, bucket: \"b\", s3_host_name: \"h.example.com\", s3_region: \"x\", s3_protocol: \"https\", path: \"k/:id/:style/:filename\"\nend\n",
         )
 }
 
@@ -58,5 +58,5 @@ check "a path from the class body's locals", scan.photo.path(:thumb), "/base/pho
 check "the gem's own default, not application.rb's", Scan.create!.photo.url, "/photos/original/missing.png"
 
 remote = Remote.create!(photo_file_name: "写真.png", photo_updated_at: at)
-check "a bucket's URL", remote.photo.url(:thumb), "//h.example.com/b/k/1/thumb/%E5%86%99%E7%9C%9F.png?1767323045"
+check "a bucket's URL", remote.photo.url(:thumb), "https://h.example.com/b/k/1/thumb/%E5%86%99%E7%9C%9F.png?1767323045"
 "##;

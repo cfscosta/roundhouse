@@ -10,14 +10,16 @@ fn an_attachment_is_read_as_the_gem_reads_it() {
 /// The reader is there; what would store a file is still an error, on the declaration and where it is called.
 #[test]
 fn what_the_runtime_does_not_do_stays_reported() {
-    let errors = app()
-        .write("app/models/runner.rb", "class Runner\n  def run(pic, file)\n    pic.photo.url(:thumb)\n    pic.photo = file\n    pic.photo.reprocess!\n  end\n\n  def call(file)\n    run(Pic.first, file)\n  end\nend\n")
-        .check_errors();
+    let runner = "class Runner\n  def show\n    Pic.create!.photo.url(:thumb)\n  end\n\n  def again\n    Pic.create!.photo.reprocess!\n  end\nend\n";
+    let errors = app().write("app/models/runner.rb", runner).check_errors();
     let of = |text: &str| errors.iter().filter(|e| e.contains(text)).count();
     assert_eq!(of("storing, processing and deleting its file is not modeled"), 3, "{errors:#?}");
-    assert_eq!(of("reprocess!"), 1, "{errors:#?}");
-    assert!(of("photo=") >= 1, "{errors:#?}");
-    assert_eq!(of("`url`"), 0, "{errors:#?}");
+    assert_eq!(of("reprocess! lacks a shared runtime"), 1, "{errors:#?}");
+    assert_eq!(errors.len(), 4, "{errors:#?}");
+
+    let store = "class Runner\n  def store(file)\n    pic = Pic.create!\n    pic.photo = file\n  end\nend\n";
+    let (_, errors) = app().write("app/models/runner.rb", store).emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("has_attached_file")), "{errors:#?}");
 }
 
 /// A local assigned twice has no one value to write into the reader: the declaration keeps the error it had.
