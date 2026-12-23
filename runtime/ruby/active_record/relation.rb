@@ -194,6 +194,8 @@ module ActiveRecord
       @null = false
       # `none` itself, apart from the `(1 = 0)` it adds: `unscope(:where)` keeps it, as Rails' NullRelation does.
       @none = false
+      # The list of an owner with no id (`_null_without`), through which nothing is created.
+      @unsaved_owner = false
       @records = nil
       @scope_attributes = {}
       @opaque_wheres = false
@@ -2287,6 +2289,22 @@ module ActiveRecord
     def preloaded(records, loaded)
       @records = records if loaded
       self
+    end
+
+    # An owner's list, just asked `where(key => owner.id)`: with no id it has no
+    # rows (`null_scope?` in Rails), where `key: nil` finds the rows whose key is
+    # NULL. The key is read off this relation, not off the owner again: an owner
+    # that is a call (`Cart.create!.items`) runs once. A key `where` did not
+    # record says nothing of the owner.
+    def _null_without(key)
+      return self unless @scope_attributes.fetch(key, true).nil?
+      @unsaved_owner = true
+      none!
+    end
+
+    # Rails creates nothing through the list of an owner that is not saved.
+    def refuse_unsaved_owner
+      raise RecordNotSaved, "You cannot call create unless the parent is saved" if @unsaved_owner
     end
 
     # A relation built off `owner`'s has_many `name` (`owner.items.where(…)`)
@@ -4566,6 +4584,7 @@ module ActiveRecord
     def find_or_create_by(conditions, &block)
       record = find_by(conditions)
       return record if !record.nil?
+      refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(conditions))
       # Rails' `create(attributes, &block)`: the new record handed to the block before it is saved.
       yield created if block_given?
@@ -4574,12 +4593,14 @@ module ActiveRecord
     end
 
     def create(conditions = {})
+      refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(conditions))
       created.save
       created
     end
 
     def create!(conditions = {})
+      refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(conditions))
       created.save!
       created
@@ -4591,6 +4612,7 @@ module ActiveRecord
     def find_or_create_by!(conditions, &block)
       record = find_by(conditions)
       return record if !record.nil?
+      refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(conditions))
       # Rails' `create(attributes, &block)`: the new record handed to the block before it is saved.
       yield created if block_given?

@@ -230,8 +230,6 @@ fn view_probes_answer_as_actionview_on_ruby() {
 const BUILT_ON_A_LOADED_LIST: &str = "a loaded list answers from the rows it loaded: a record built on it since is not among them";
 const BUILT_AND_QUERIED: &str = "in a concern two models include, and in a body that also builds on a list, chains on one or \
      `includes` it, the list is asked as a query, which has no record built on it";
-const ON_A_NULL_KEY: &str =
-    "an unsaved owner's list is asked as a query on a NULL key, which finds the rows whose key is NULL";
 const UNSAVED_COUNTED: &str =
     "takes in the unsaved records in hand, where ActiveRecord queries a list it has not loaded";
 const FROM_LOADED_ROWS: &str = "answered from the rows a loaded list has in hand, where ActiveRecord queries again";
@@ -262,23 +260,6 @@ const KNOWN_RUBY_ASSOCIATION: &[Known] = &[
     known("assoc:last(2)#concern", BUILT_AND_QUERIED),
     known("assoc:last(2)#inline", BUILT_AND_QUERIED),
     known("assoc:where+last(1)#*", BUILT_AND_QUERIED),
-    known("assoc:count#concern", ON_A_NULL_KEY),
-    known("assoc:count#inline", ON_A_NULL_KEY),
-    known("assoc:exists?#*", ON_A_NULL_KEY),
-    known("assoc:first(2)#concern", ON_A_NULL_KEY),
-    known("assoc:first(2)#inline", ON_A_NULL_KEY),
-    known("assoc:last(1)#concern", ON_A_NULL_KEY),
-    known("assoc:last(1)#inline", ON_A_NULL_KEY),
-    known("assoc:last(2)#concern", ON_A_NULL_KEY),
-    known("assoc:last(2)#inline", ON_A_NULL_KEY),
-    known("assoc:ids#*", ON_A_NULL_KEY),
-    known("assoc:sum(:id)#param", ON_A_NULL_KEY),
-    known("assoc:sum(:id)#concern", ON_A_NULL_KEY),
-    known("assoc:sum(:id)#inline", ON_A_NULL_KEY),
-    known("assoc:where.*#*", ON_A_NULL_KEY),
-    known("assoc:where+last(1)#*", ON_A_NULL_KEY),
-    known("assoc:order.*#*", ON_A_NULL_KEY),
-    known("assoc:limit.*#*", ON_A_NULL_KEY),
     known("assoc:many?#*", UNSAVED_COUNTED),
     known("assoc:pluck#*", UNSAVED_COUNTED),
     known("assoc:sum(:id)#self", SUMMED_IN_HAND),
@@ -293,6 +274,8 @@ const KNOWN_RUBY_ASSOCIATION: &[Known] = &[
 /// then fewer.
 const NOT_KEPT: &str = "a list read once is not kept: unless `includes` loaded it, the next read queries again";
 const READ_BESIDE_BUILT: &str = "a record built on the list settles the answer, and the rows are read all the same";
+const WITHOUT_A_KEY: &str =
+    "an unsaved owner's list answers without a query, where ActiveRecord asks one that finds nothing";
 
 const KNOWN_RUBY_ASSOCIATION_SELECTS: &[Known] = &[
     known("assoc:size#*", NOT_KEPT),
@@ -326,6 +309,8 @@ const KNOWN_RUBY_ASSOCIATION_SELECTS: &[Known] = &[
     known("assoc:sum(:id)#namesake", SUMMED_IN_HAND),
     known("assoc:last#concern", "`last` answers the record built on the list without reading the rows, which ActiveRecord loads"),
     known("assoc:last#inline", "as at `concern`"),
+    known("assoc:exists?#*", WITHOUT_A_KEY),
+    known("assoc:ids#*", WITHOUT_A_KEY),
 ];
 
 #[test]

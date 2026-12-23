@@ -858,7 +858,9 @@ fn untyped_subexpressions_baseline() {
     // +2 on body-error guards so deferred touch flushes run inside a protected inner `ensure`
     // before outer savepoint release / `COMMIT` cleanup.
     // +3 with `restore_attributes` over a declared default (active_record/).
-    const CEILING: usize = 1740;
+    // +1 on the list of an owner with no id (`_null_without` in active_record/relation.rb): its `key` is unseeded here;
+    // relation.rbs types it.
+    const CEILING: usize = 1741;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

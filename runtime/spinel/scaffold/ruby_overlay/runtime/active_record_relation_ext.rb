@@ -646,6 +646,7 @@ module ActiveRecord
     def first_or_create!(attributes = nil, &block)
       record = first
       return record unless record.nil?
+      refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(attributes || {}))
       yield created if block_given?
       created.save!
@@ -1001,6 +1002,7 @@ module ActiveRecord
       if conditions.is_a?(Array)
         return conditions.map { |c| _create_through_assoc(c, bang, &block) }
       end
+      refuse_unsaved_owner
       if @__assoc_owner && @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
         raise ActiveRecord::RecordNotSaved, "You cannot call create unless the parent is saved"
       end

@@ -22,7 +22,7 @@ use crate::ident::{ClassId, Symbol};
 const RELATION_CHAIN: &[&str] = &[
     "where", "not", "rewhere", "unscope", "order", "reorder", "joins", "left_joins", "left_outer_joins",
     "includes", "preload", "eager_load", "references", "limit", "offset", "distinct", "having",
-    "merge", "or", "and", "readonly", "all", "none", "extending", "preloaded", "_inversed_from",
+    "merge", "or", "and", "readonly", "all", "none", "extending", "_null_without", "preloaded", "_inversed_from",
 ];
 
 struct ModelSumInfo {

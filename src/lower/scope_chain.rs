@@ -3967,7 +3967,7 @@ fn is_relation_expr(e: &Expr, ctx: &Ctx, locals: &Locals) -> bool {
             }
             let hop = is_relation_chain_method(name)
                 || crate::catalog::is_relation_context_builder(name)
-                || matches!(name, "where_scope" | "preloaded" | "_inversed_from" | "skip_preloading!" | "page" | "per");
+                || matches!(name, "where_scope" | "_null_without" | "preloaded" | "_inversed_from" | "skip_preloading!" | "page" | "per");
             hop && is_relation_expr(r, ctx, locals)
         }
         _ => false,
@@ -4669,6 +4669,7 @@ fn build_association_seed(
         ExprNode::Send { method, .. } if method.as_str() == "id"
     );
     let guard_sql = format!("{} IS NOT NULL", fk.as_str());
+    let key = syn(span, ExprNode::Lit { value: Literal::Sym { value: fk.clone() } });
     let fk_hash = syn(
         span,
         ExprNode::Hash {
@@ -4708,6 +4709,21 @@ fn build_association_seed(
                         value: Literal::Str { value: guard_sql },
                     },
                 )],
+                block: None,
+                parenthesized: true,
+            },
+        );
+    } else {
+        // An owner not saved yet has no `id`: its list is empty
+        // (`null_scope?` in Rails), where `fk: nil` would find the rows of
+        // nobody. The relation looks at the key it was just given: naming
+        // the owner here would run it once more.
+        seed = syn(
+            span,
+            ExprNode::Send {
+                recv: Some(seed),
+                method: Symbol::from("_null_without"),
+                args: vec![key],
                 block: None,
                 parenthesized: true,
             },
@@ -7164,6 +7180,9 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             _ => None,
                         };
                         if is_scope || is_chain || is_term || assoc_cm.is_some() || extracted.is_some() {
+                            // `foreign_key: :parent` names the other side's association, and `where` asks its column:
+                            // the seed's guard looks for the key under that name.
+                            let fk = ctx.assocs.belongs_to_fk(&target, &fk).cloned().unwrap_or(fk);
                             let seed = build_association_seed(
                                 span, &target, fk, owner_id, type_entry.clone(), ir, aname,
                                 assoc_cm.is_some(), inverse.is_some(),
