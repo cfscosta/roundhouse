@@ -18,6 +18,14 @@ use crate::ident::{ClassId, Symbol, TableRef};
 use crate::span::Span;
 use crate::ty::{FnTy, Row, Ty};
 
+/// The `ActiveModel` modules that bring `valid?`/`errors`: a class with no
+/// superclass that includes one is a tableless model. (`Model` is `API` and
+/// attribute readers by name, and `API` includes `Validations`.)
+pub(crate) const ACTIVE_MODEL_VALIDATIONS: &[&str] = &["Validations", "Model", "API"];
+
+/// Those that bring the attribute-hash constructor too.
+pub(crate) const ACTIVE_MODEL_CONSTRUCTOR: &[&str] = &["Model", "API"];
+
 /// A source comment preserved through the pipeline. We inline comments
 /// on the owning IR node (`leading_comments` / `trailing_comment` fields)
 /// rather than keep a side-table keyed by node identity the way ruby2js
