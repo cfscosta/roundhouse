@@ -16397,6 +16397,24 @@ fn bundled_libraries() -> impl Iterator<Item = (&'static str, &'static str)> {
     BUNDLED.into_iter().chain(crate::gems::PRELOADED.iter().map(|(feature, namespace, _)| (*namespace, *feature)))
 }
 
+/// The [`bundled_libraries`] constants that `src` holds, in a comment or a string too.
+fn bundled_constants_in(src: &str) -> Vec<&'static str> {
+    static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let mut names: Vec<&str> = bundled_libraries().map(|(konst, _)| konst).collect();
+        // Not in the table's order: `Monitor` before `MonitorMixin` would answer for both.
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        let names: Vec<String> = names.into_iter().map(regex::escape).collect();
+        regex::Regex::new(&names.join("|")).expect("literal names")
+    });
+    let mut found: Vec<&'static str> = Vec::new();
+    for held in NAMES.find_iter(src) {
+        if !found.contains(&held.as_str()) {
+            found.extend(bundled_libraries().map(|(konst, _)| konst).find(|konst| *konst == held.as_str()));
+        }
+    }
+    found
+}
+
 /// Every gap in a tree, as `(file index, require line)`. One walk,
 /// read by both the pass that writes the requires and the gate that
 /// checks a tree for missing ones — a second copy is how the rule
@@ -16411,7 +16429,16 @@ fn bundled_libraries() -> impl Iterator<Item = (&'static str, &'static str)> {
 /// `require "stringio"` mask a missing one in `app/models/story.rb`.)
 fn bundled_require_gaps(files: &[(String, String)]) -> Vec<(usize, String)> {
     let mut gaps = Vec::new();
+    // Not a search of the tree per library: the runtime is megabytes, and few files name any of them.
+    let named: Vec<(usize, Vec<&str>)> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, (path, _))| path.ends_with(".rb"))
+        .map(|(i, (_, content))| (i, bundled_constants_in(content)))
+        .filter(|(_, words)| !words.is_empty())
+        .collect();
     for (konst, feature) in bundled_libraries() {
+        let naming = || named.iter().filter(move |(_, words)| words.contains(&konst)).map(|(i, _)| (*i, &files[*i].1));
         let require_line = format!("require {feature:?}");
         // CRuby preloads these libraries, so an app's declaration reopens
         // them. Load each package before that declaration on Spinel too.
@@ -16423,15 +16450,12 @@ fn bundled_require_gaps(files: &[(String, String)]) -> Vec<(usize, String)> {
         // stub table and the socket seam in front of spinel's
         // `packages/net`, keeping the package's classes), and every
         // other file naming the constant still needs the require.
-        if !preloaded && files.iter().any(|(p, c)| {
-            p.ends_with(".rb") && defines_constant(c, konst) && !requires_feature(c, &require_line)
-        }) {
+        if !preloaded && naming().any(|(_, c)| defines_constant(c, konst) && !requires_feature(c, &require_line)) {
             continue;
         }
-        for (i, (path, content)) in files.iter().enumerate() {
-            if path.ends_with(".rb")
+        for (i, content) in naming() {
+            if !requires_feature(content, &require_line)
                 && (names_constant(content, konst) || (preloaded && defines_constant(content, konst)))
-                && !requires_feature(content, &require_line)
                 && !gaps.contains(&(i, require_line.clone()))
             {
                 gaps.push((i, require_line.clone()));
@@ -16481,7 +16505,24 @@ fn write_bundled_requires(files: &mut [(String, String)]) {
     for (i, require_line) in bundled_require_gaps(files) {
         insert_require_line(&mut files[i].1, &require_line);
     }
+    load_decimal_format(files);
     apply_bundled_gem_wiring(files);
+}
+
+/// Load `runtime/active_support_bigdecimal.rb` from the boot of a tree that uses BigDecimal. Not from every boot:
+/// the file would compile the bigdecimal package into an app that has no decimal.
+fn load_decimal_format(files: &mut [(String, String)]) {
+    const FORMAT: &str = "runtime/active_support_bigdecimal";
+    let decimal = files.iter().any(|(path, content)| {
+        path.ends_with(".rb") && *path != format!("{FORMAT}.rb") && content.lines().any(|line| line.trim() == "require \"bigdecimal\"")
+    });
+    let shipped = files.iter().any(|(path, _)| *path == format!("{FORMAT}.rb"));
+    let line = format!("require_relative \"{FORMAT}\"");
+    if let Some((_, boot)) = files.iter_mut().find(|(path, _)| path == "boot.rb").filter(|_| decimal && shipped)
+        && !boot.contains(&line)
+    {
+        insert_require_line(boot, &line);
+    }
 }
 
 /// Write `line` (a `require`) at the top of a Ruby file, after its
@@ -19616,6 +19657,17 @@ mod tests {
         };
         assert!(!test("WebMock.stub_request(:get, \"/\")\n"));
         assert!(test("assert true\n"));
+    }
+
+    #[test]
+    fn bundled_constants_in_finds_each_name_beside_the_others() {
+        let names: Vec<&str> = bundled_libraries().map(|(konst, _)| konst).collect();
+        for konst in &names {
+            assert_eq!(bundled_constants_in(&format!("  x = {konst}\n")), [*konst]);
+        }
+        let all = bundled_constants_in(&names.join(" "));
+        assert!(names.iter().all(|konst| all.contains(konst)), "{all:?}");
+        assert!(bundled_constants_in("class Article; end\n").is_empty());
     }
 
     #[test]

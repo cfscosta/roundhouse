@@ -56,3 +56,16 @@ fn a_gem_only_a_migration_names_is_loaded() {
     );
     assert_eq!(facade_requires(app), ["htmlentities", "nokogiri", "rails-html-sanitizer"]);
 }
+
+#[test]
+fn bundler_and_the_tar_library_load_when_they_are_first_named() {
+    emit_and_run::real_blog()
+        .run_ruby(
+            "loaded = ->(file) { $LOADED_FEATURES.any? { |f| f.end_with?(file) } }\n\
+             raise 'tar' if loaded.('/rubygems/package.rb')\n\
+             raise 'defined' unless defined?(Bundler) && defined?(Gem::Package)\n\
+             raise 'use' unless Bundler.respond_to?(:with_unbundled_env) && Gem::Package::TarWriter.is_a?(Class)\n\
+             raise 'not loaded' unless loaded.('/bundler.rb') && loaded.('/rubygems/package.rb')\n",
+        )
+        .assert_passes();
+}
