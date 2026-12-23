@@ -223,8 +223,10 @@ mod objects {
     use std::path::{Path, PathBuf};
 
     /// A scratch tree and a compiler that counts its runs, refuses a tree holding `refuse`, and copies `contract.rb` to `contract`.
+    /// Asked for its load graph, it names the files `graph` lists beside the tree, or fails when there is no such list.
     struct Fixture {
         root: PathBuf,
+        compiler: PathBuf,
     }
 
     impl Fixture {
@@ -235,12 +237,14 @@ mod objects {
             std::fs::write(root.join("tree/contract.rb"), "puts 1\n").unwrap();
             std::fs::write(root.join("tree/runtime/base.rb"), "class Base; end\n").unwrap();
             let compiler = format!(
-                "#!/bin/sh\necho run >> '{}'\nif [ -f refuse ]; then echo refused >&2; exit 1; fi\ncat contract.rb > contract\nchmod +x contract\necho \"compiled $*\"\n",
-                root.join("runs").display()
+                "#!/bin/sh\nfor arg; do\n  if [ \"$arg\" = --dump-load-graph ]; then\n    [ -f '{graph}' ] || exit 1\n    n=0\n    while read -r name; do echo \"file $n $PWD/$name\"; n=$((n + 1)); done < '{graph}'\n    cat '{sites}' 2> /dev/null\n    exit 0\n  fi\ndone\necho run >> '{runs}'\nif [ -f refuse ]; then echo refused >&2; exit 1; fi\ncat contract.rb > contract\nchmod +x contract\necho \"compiled $*\"\n",
+                graph = root.join("graph").display(),
+                sites = root.join("sites").display(),
+                runs = root.join("runs").display()
             );
             std::fs::write(root.join("spinel"), compiler).unwrap();
             std::fs::set_permissions(root.join("spinel"), std::fs::Permissions::from_mode(0o755)).unwrap();
-            Fixture { root }
+            Fixture { compiler: root.join("spinel"), root }
         }
 
         fn tree(&self) -> PathBuf {
@@ -252,7 +256,15 @@ mod objects {
         }
 
         fn compile(&self, store: Option<&Path>, toolchain: &str, flags: &[&str]) -> std::process::Output {
-            compile_in(store, toolchain, &self.tree(), self.root.join("spinel").to_str().unwrap(), flags).unwrap()
+            compile_in(store, toolchain, &self.tree(), self.compiler(), flags).unwrap()
+        }
+
+        fn compiler(&self) -> &str {
+            self.compiler.to_str().unwrap()
+        }
+
+        fn loads(&self, names: &[&str]) {
+            std::fs::write(self.root.join("graph"), names.iter().map(|n| format!("{n}\n")).collect::<String>()).unwrap();
         }
 
         fn runs(&self) -> usize {
@@ -341,8 +353,69 @@ mod objects {
     #[test]
     fn two_fields_do_not_read_as_one_joined_differently() {
         let f = Fixture::new("fields");
-        assert_ne!(key("rev-a", &f.tree(), &["ab", "c"]).unwrap(), key("rev-a", &f.tree(), &["a", "bc"]).unwrap());
-        assert_ne!(key("rev-a", &f.tree(), &[]).unwrap(), key("rev-ab", &f.tree(), &[]).unwrap());
-        assert_eq!(key("rev-a", &f.tree(), &["x"]).unwrap().len(), 64);
+        let key = |toolchain: &str, flags: &[&str]| key(toolchain, &f.tree(), f.compiler(), flags).unwrap();
+        assert_ne!(key("rev-a", &["ab", "c"]), key("rev-a", &["a", "bc"]));
+        assert_ne!(key("rev-a", &[]), key("rev-ab", &[]));
+        assert_eq!(key("rev-a", &["x"]).len(), 64);
+    }
+
+    #[test]
+    fn a_file_the_contract_does_not_load_leaves_its_binary_in_place() {
+        let f = Fixture::new("graph");
+        let store = f.store();
+        f.loads(&["contract.rb", "runtime/base.rb"]);
+        std::fs::create_dir_all(f.tree().join("test")).unwrap();
+        std::fs::write(f.tree().join("test/test_helper.rb"), "# first\n").unwrap();
+        f.compile(Some(&store), "rev-a", &[]);
+        std::fs::write(f.tree().join("test/test_helper.rb"), "# changed\n").unwrap();
+        std::fs::write(f.tree().join("db_seed.sql"), "INSERT;\n").unwrap();
+        f.compile(Some(&store), "rev-a", &[]);
+        assert_eq!(f.runs(), 1, "neither file is in the load graph");
+        std::fs::write(f.tree().join("runtime/base.rb"), "class Base; def x; end; end\n").unwrap();
+        f.compile(Some(&store), "rev-a", &[]);
+        assert_eq!(f.runs(), 2, "a loaded file changed");
+        let kept = std::fs::read_dir(&store).unwrap().flatten().find(|e| e.path().join("contract").is_file()).unwrap().path();
+        let listing = std::fs::read_to_string(kept.join("listing.txt")).unwrap();
+        assert!(listing.contains("inputs  the load graph\n"), "{listing}");
+        assert!(!listing.contains("test_helper.rb"), "{listing}");
+    }
+
+    #[test]
+    fn a_signature_is_an_input_only_under_rbs() {
+        let f = Fixture::new("rbs");
+        let store = f.store();
+        f.loads(&["contract.rb", "runtime/base.rb"]);
+        std::fs::write(f.tree().join("runtime/base.rbs"), "class Base\nend\n").unwrap();
+        f.compile(Some(&store), "rev-a", &[]);
+        f.compile(Some(&store), "rev-a", &["--rbs", "."]);
+        assert_eq!(f.runs(), 2);
+        std::fs::write(f.tree().join("runtime/base.rbs"), "class Base\n  def x: () -> Integer\nend\n").unwrap();
+        f.compile(Some(&store), "rev-a", &[]);
+        assert_eq!(f.runs(), 2, "without --rbs no signature is read");
+        f.compile(Some(&store), "rev-a", &["--rbs", "."]);
+        assert_eq!(f.runs(), 3, "--rbs reads the directory's signatures");
+    }
+
+    #[test]
+    fn a_require_that_finds_its_file_later_names_another_program() {
+        let f = Fixture::new("sites");
+        f.loads(&["contract.rb", "runtime/base.rb"]);
+        std::fs::write(f.root.join("sites"), "site 0:1 require \"extra\" -> unresolved\n").unwrap();
+        let before = key("rev-a", &f.tree(), f.compiler(), &[]).unwrap();
+        std::fs::write(f.root.join("sites"), "site 0:1 require \"extra\" -> 2\n").unwrap();
+        assert_ne!(before, key("rev-a", &f.tree(), f.compiler(), &[]).unwrap());
+    }
+
+    #[test]
+    fn the_same_tree_in_another_place_has_the_same_name() {
+        let f = Fixture::new("moved");
+        f.loads(&["contract.rb", "runtime/base.rb"]);
+        let here = key("rev-a", &f.tree(), f.compiler(), &[]).unwrap();
+        let there = f.root.join("elsewhere");
+        std::fs::create_dir_all(there.join("runtime")).unwrap();
+        for name in ["contract.rb", "runtime/base.rb"] {
+            std::fs::copy(f.tree().join(name), there.join(name)).unwrap();
+        }
+        assert_eq!(here, key("rev-a", &there, f.compiler(), &[]).unwrap());
     }
 }
