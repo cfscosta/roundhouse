@@ -951,29 +951,56 @@ pub mod objects {
     const OUTPUTS: [&str; 3] = ["contract", "compile.stdout", "compile.stderr"];
 
     pub fn compile(emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<Output> {
+        let test = std::thread::current();
+        compile_for(&[test.name().unwrap_or_default()], emitted, compiler, flags)
+    }
+
+    pub fn compile_for(tests: &[&str], emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<Output> {
         let store = std::env::var_os("RH_SPINEL_OBJECTS").filter(|dir| !dir.is_empty()).map(PathBuf::from);
         let toolchain = std::env::var("RH_SPINEL_OBJECTS_KEY").unwrap_or_default();
         // Not a store without the toolchain's name: the tree alone would answer for any compiler.
         assert!(store.is_none() || !toolchain.trim().is_empty(), "RH_SPINEL_OBJECTS needs RH_SPINEL_OBJECTS_KEY, what the build depends on outside the tree");
-        compile_in(store.as_deref(), &toolchain, emitted, compiler, flags)
+        let (output, reused) = compile_or_reuse(store.as_deref(), &toolchain, emitted, compiler, flags)?;
+        if reused {
+            note_reused(tests);
+        }
+        Ok(output)
+    }
+
+    // Not left to the seconds alone: a reused build's are near zero, and the lane plans the next compile from them (`merge_timings`).
+    fn note_reused(tests: &[&str]) {
+        use std::io::Write;
+        let Some(mut path) = std::env::var_os("CI_SPINEL_TIMINGS_OUT").filter(|out| !out.is_empty()) else { return };
+        path.push(".reused");
+        // Not the tests alone: the framework lane records a suite's seconds under the suite's name, which its executable carries.
+        let exe = std::env::current_exe().ok().and_then(|exe| exe.file_stem().map(|stem| stem.to_string_lossy().into_owned()));
+        let suite = exe.as_deref().and_then(|stem| stem.rsplit_once('-')).map(|(suite, _)| suite);
+        let lines: String = tests.iter().copied().chain(suite).map(|name| format!("{name}\n")).collect();
+        let _ = Path::new(&path).parent().map_or(Ok(()), std::fs::create_dir_all);
+        // Not a line at a time: tests in other processes append to the file too.
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.as_bytes()));
     }
 
     pub fn compile_in(store: Option<&Path>, toolchain: &str, emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<Output> {
+        compile_or_reuse(store, toolchain, emitted, compiler, flags).map(|(output, _)| output)
+    }
+
+    fn compile_or_reuse(store: Option<&Path>, toolchain: &str, emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<(Output, bool)> {
         let run = || Command::new(compiler).args(flags).args(["contract.rb", "-o", "contract"]).current_dir(emitted).output();
-        let Some(store) = store else { return run() };
+        let Some(store) = store else { return run().map(|output| (output, false)) };
         let (key, listing) = key_and_listing(toolchain, emitted, compiler, flags)?;
         let entry = store.join(&key);
         mark(store, "used", &key);
         if let Some(output) = restore(&entry, emitted) {
             eprintln!("spinel objects: reused {key}");
-            return Ok(output);
+            return Ok((output, true));
         }
         let output = run()?;
         // Not a failed compile: a compiler the runner killed for memory exits as a refusal does, and would be kept as one.
         if output.status.success() && save(store, &entry, emitted, &output, &listing).is_ok() {
             mark(store, "new", &key);
         }
-        Ok(output)
+        Ok((output, false))
     }
 
     pub fn key(toolchain: &str, emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<String> {
@@ -1636,7 +1663,8 @@ pub mod bundle {
         let compiled = std::fs::write(emitted.join("contract.rb"), contract).ok().and_then(|()| {
             let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
             let flags: Vec<&str> = cases[0].flags.iter().map(String::as_str).collect();
-            super::objects::compile(&emitted, &compiler, &flags).ok()
+            let tests: Vec<&str> = cases.iter().filter_map(|case| case.test.as_deref()).collect();
+            super::objects::compile_for(&tests, &emitted, &compiler, &flags).ok()
         });
         let Some(compiled) = compiled else {
             remove_scratch(&emitted);

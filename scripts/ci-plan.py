@@ -1433,8 +1433,18 @@ def record_timing(kind, name, seconds, ok, timed_out=False, cpu=None):
             record["timed_out"] = True
         if cpu is not None:
             record["cpu"] = round(cpu, 1)
+        if name in reused_builds(out):
+            record["reused"] = True
         with open(out, "a") as f:
             f.write(json.dumps(record) + "\n")
+
+
+def reused_builds(out):
+    """The tests whose native build came from the store of kept binaries, as the harness lists them beside the records."""
+    try:
+        return set(Path(f"{out}.reused").read_text().splitlines())
+    except (OSError, UnicodeError):
+        return set()
 
 
 def deadline_left():
@@ -1556,11 +1566,12 @@ def merge_timings(previous, records, weight=0.5):
     """Each passing test's seconds averaged into its last value; failures keep the last value.
 
     A stopped test's seconds are a floor: they can raise its value, never lower it, so the slowest runs still count.
+    So are a test's whose build was reused: the next change to its tree compiles it again.
     """
     merged = {kind: dict(previous.get(kind, {})) for kind in SPINEL_TIMING_STORED}
-    def average(kind, name, seconds, timed_out):
+    def average(kind, name, seconds, floor):
         last = merged[kind].get(name)
-        if timed_out and last and seconds <= last:
+        if floor and last and seconds <= last:
             return
         merged[kind][name] = round(last + (seconds - last) * weight) if last else round(seconds)
     for record in records:
@@ -1570,10 +1581,14 @@ def merge_timings(previous, records, weight=0.5):
         timed_out = record.get("timed_out") is True
         if (record.get("ok") is not True and not timed_out) or not positive_seconds(seconds):
             continue
-        average(kind, name, seconds, timed_out)
+        reused = record.get("reused") is True
+        # Not a first value: with none recorded the plan's own table answers, and this would be no compile's seconds.
+        if reused and not merged[kind].get(name):
+            continue
+        average(kind, name, seconds, timed_out or reused)
         # (a stopped test has no CPU seconds: it was killed, not reaped)
         if kind == "toolchain" and record.get("ok") is True and positive_seconds(record.get("cpu")):
-            average(SPINEL_TOOLCHAIN_CPU, name, record["cpu"], False)
+            average(SPINEL_TOOLCHAIN_CPU, name, record["cpu"], reused)
     return {kind: seconds for kind, seconds in merged.items() if seconds or kind in SPINEL_TIMING_KINDS}
 
 
