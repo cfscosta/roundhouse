@@ -141,7 +141,14 @@ class Slots(unittest.TestCase):
             real.chmod(0o755)
             result = subprocess.run(
                 ["sh", str(ROOT / "scripts/spinel-slots"), "contract.rb", "-o", "contract"],
-                env={**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "SPINEL_SLOTS_REAL": str(real), "SPINEL_SLOTS_DIR": str(tmp / "slots"), **env},
+                env={
+                    # Not the caller's slots: an exported SPINEL_SLOTS_KB would be read as the default.
+                    **{k: v for k, v in os.environ.items() if not k.startswith("SPINEL_SLOTS")},
+                    "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}",
+                    "SPINEL_SLOTS_REAL": str(real),
+                    "SPINEL_SLOTS_DIR": str(tmp / "slots"),
+                    **env,
+                },
                 capture_output=True,
                 text=True,
             )
