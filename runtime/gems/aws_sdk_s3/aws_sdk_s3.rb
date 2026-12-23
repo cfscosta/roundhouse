@@ -158,7 +158,7 @@ module Aws
       # Each option that is a header of its own.
       HEADERS = {
         acl: "x-amz-acl", cache_control: "cache-control", content_disposition: "content-disposition",
-        content_encoding: "content-encoding", content_language: "content-language", content_type: "content-type",
+        content_encoding: "content-encoding", content_language: "content-language", content_type: "content-type", expires: "expires",
         metadata_directive: "x-amz-metadata-directive", server_side_encryption: "x-amz-server-side-encryption",
         ssekms_key_id: "x-amz-server-side-encryption-aws-kms-key-id", storage_class: "x-amz-storage-class", tagging: "x-amz-tagging"
       }
@@ -171,7 +171,8 @@ module Aws
       PLACE = [:bucket, :key]
       WRITE = PLACE + [:metadata] + HEADERS.keys
       LIST = [:bucket, :prefix, :delimiter, :max_keys, :start_after, :continuation_token]
-      SIGN = [:expires_in, :response_cache_control, :response_content_disposition, :response_content_encoding, :response_content_language, :response_content_type, :response_expires] + HEADERS.keys
+      ANSWER = [:response_cache_control, :response_content_disposition, :response_content_encoding, :response_content_language, :response_content_type, :response_expires]
+      SIGN = ANSWER + HEADERS.keys + [:expires_in]
 
       # Before anything is sent: without its key, a request for an object is one for the whole bucket.
       def self.required(options, names)
@@ -313,14 +314,22 @@ module Aws
         _check
         signed = {}
         asked = []
-        options.each do |option, value|
-          name = HEADERS[option]
-          if option == :content_type
-            signed["content-type"] = value.to_s
-          elsif option.to_s.start_with?("response_")
+        # Of the request the URL makes: one that writes has headers, and one that reads says how to answer.
+        taken = http_method == "PUT" ? HEADERS.keys - [:metadata_directive] : ANSWER
+        options.each_key do |option|
+          raise ArgumentError, "unexpected value at params[:#{option}]" unless option == :expires_in || taken.include?(option)
+        end
+        taken.each do |option|
+          value = options[option]
+          next if value.nil?
+          name = HEADERS[option].to_s
+          if name == ""
             asked << "#{option.to_s.tr("_", "-")}=#{Signer.escape(value)}"
-          elsif !name.nil?
+          elsif name.start_with?("x-amz-")
             asked << "#{name}=#{Signer.escape(value)}"
+          elsif option != :cache_control
+            # The request made with the URL must carry these; the signature leaves `cache-control` out.
+            signed[name] = option == :expires ? _http_time(value) : value.to_s
           end
         end
         scheme, host, path = _place(bucket, key)
@@ -331,7 +340,7 @@ module Aws
         raise Aws::Errors::MissingCredentialsError, "unable to sign request without credentials set" unless @known
       end
 
-      # A bucket's own host, but in the path where a dot in its name would break the certificate's.
+      # A bucket's own host, but in the path where its name is none for a host, or has a dot, which breaks the certificate's.
       def _place(bucket, key)
         name = bucket.to_s
         rest = key.to_s == "" ? "" : "/" + Signer.escape_path(key.to_s)
@@ -346,7 +355,7 @@ module Aws
           base = uri.path.to_s.chomp("/")
         end
         # Nor before an address, or an endpoint with a path of its own.
-        in_path = @path_style || name.include?(".") || base != "" || host.match?(/\A(\d+\.\d+\.\d+\.\d+|\[.*\])(:\d+)?\z/)
+        in_path = @path_style || !name.match?(/\A[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\z/) || base != "" || host.match?(/\A(\d+\.\d+\.\d+\.\d+|\[.*\])(:\d+)?\z/)
         return [scheme, host, "#{base}/#{name}#{rest}"] if in_path
         [scheme, "#{name}.#{host}", rest]
       end
@@ -354,9 +363,18 @@ module Aws
       def _headers(options)
         out = {}
         HEADERS.each { |option, name| out[name] = options[option].to_s unless options[option].nil? }
+        out["expires"] = _http_time(options[:expires]) unless options[:expires].nil?
         metadata = options[:metadata]
         metadata.each { |name, value| out["x-amz-meta-#{name}"] = value.to_s } unless metadata.nil?
         out
+      end
+
+      # A Time, or seconds or a text that stands for one.
+      def _http_time(given)
+        return given.getutc.httpdate if given.is_a?(Time)
+        given = given.to_s
+        time = given.match?(/\A\d+\z/) ? Time.at(given.to_i) : Time.parse(given)
+        time.getutc.httpdate
       end
 
       # A file is read as it is sent, never held whole.

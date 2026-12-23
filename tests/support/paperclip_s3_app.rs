@@ -20,7 +20,7 @@ pub(crate) fn app() -> emit_and_run::Overlay {
         .write(
             "app/models/doc.rb",
             r#"class Doc < ApplicationRecord
-  has_attached_file :file, path: "k/:id/:style/:filename", s3_permissions: :private, s3_headers: { "Cache-Control" => "max-age=9" }, s3_options: { endpoint: ENV["S3_ENDPOINT"], force_path_style: true }
+  has_attached_file :file, path: "k/:id/:style/:filename", s3_permissions: :private, s3_headers: { "Cache-Control" => "max-age=9", "Expires" => Time.at(1_800_000_000).utc.httpdate }, s3_options: { endpoint: ENV["S3_ENDPOINT"], force_path_style: true }
   do_not_validate_attachment_file_type :file
 
   def self.keep(name, text)
@@ -81,7 +81,7 @@ Thread.new do
       from = headers["x-amz-copy-source"]
       kept[path.to_s] = from.nil? ? body : kept["/" + from].to_s
       kinds[path.to_s] = headers["content-type"].to_s
-      sent[path.to_s] = [headers["x-amz-acl"].to_s, headers["cache-control"].to_s]
+      sent[path.to_s] = [headers["x-amz-acl"].to_s, headers["cache-control"].to_s, headers["expires"].to_s]
       answer = "<CopyObjectResult><ETag>x</ETag></CopyObjectResult>" unless from.nil?
       status = "403" unless headers["authorization"].to_s.start_with?("AWS4-HMAC-SHA256 Credential=AK/")
     elsif verb == "DELETE"
@@ -103,7 +103,7 @@ ENV["S3_ENDPOINT"] = "http://127.0.0.1:#{port}"
 
 doc = Doc.keep("a b.txt", "hello")
 check "kept", kept, { "/b/k/1/original/a_b.txt" => "hello" }
-check "as asked", [kinds["/b/k/1/original/a_b.txt"], sent["/b/k/1/original/a_b.txt"]], ["text/plain", ["private", "max-age=9"]]
+check "as asked", [kinds["/b/k/1/original/a_b.txt"], sent["/b/k/1/original/a_b.txt"]], ["text/plain", ["private", "max-age=9", "Fri, 15 Jan 2027 08:00:00 GMT"]]
 check "its URL", doc.file.url(:original, timestamp: false), "https://h.example.com/b/k/1/original/a_b.txt"
 check "its bytes", Doc.find(doc.id).bytes, "hello"
 check "there", doc.there?, true
