@@ -83,4 +83,16 @@ class ActiveSupportInflectionsTest < Minitest::Test
       assert_equal expected, ActiveSupport::Inflector.ordinalize(number), "ordinalize(#{number})"
     end
   end
+
+  def test_a_strings_singular_follows_every_default_rule
+    {
+      "status" => "status", "statuses" => "status", "people" => "person", "children" => "child", "mice" => "mouse", "movies" => "movie",
+      "oxen" => "ox", "news" => "news", "series" => "series", "aliases" => "alias", "buses" => "bus", "analysis" => "analysis",
+      "matrix" => "matrix", "quizzes" => "quiz", "wolves" => "wolf", "lives" => "life", "shoes" => "shoe", "photo" => "photo",
+      "potatoes" => "potato", "databases" => "database", "axes" => "axis", "addresses" => "address",
+    }.each do |word, singular|
+      assert_equal singular, ActiveSupport::Inflector.singularize(word)
+      assert_equal singular, ActiveSupport.singularize(word)
+    end
+  end
 end

@@ -41,13 +41,13 @@ class Object
   # could not type; a typed Hash/Array is grounded to the same function
   # by `lower::symbolize_keys`.
   def deep_dup
-    ActiveSupport.deep_dup(self)
+    duplicable? ? dup : self
   end
 
   # ActiveSupport's `Object#in?` (core_ext/object/inclusion.rb).
   unless method_defined?(:in?)
     def in?(another_object)
-      another_object.include?(self)
+      another_object.is_a?(Range) ? another_object.cover?(self) : another_object.include?(self)
     rescue NoMethodError
       raise ArgumentError.new("The parameter passed to #in? must respond to #include?")
     end
@@ -374,6 +374,9 @@ class String
   # AS specializes String#blank? to treat whitespace-only as blank.
   def blank?
     empty? || match?(/\A[[:space:]]*\z/)
+  rescue Encoding::CompatibilityError
+    # A UTF-16 or UTF-32 String takes no ASCII pattern.
+    match?(Regexp.new("\\A[[:space:]]*\\z".encode(encoding), Regexp::FIXEDENCODING))
   end
 
   # Rails' non-destructive form returns a squished copy (and marks a SafeString unsafe).
@@ -635,6 +638,7 @@ class Array
   # defines `==`. Recorded rather than worked around: `Base` documents
   # why it defines no equality protocol.
   def without(*values)
+    values.flatten!(1)
     reject { |x| values.include?(x) }
   end
 
@@ -666,12 +670,22 @@ unless Object.method_defined?(:with_options)
       private
 
       def method_missing(method, *arguments, &block)
-        options = arguments.last.respond_to?(:to_hash) ? deep_merge(@options, arguments.pop.to_hash) : @options
+        options =
+          if arguments.size == 1 && arguments.first.is_a?(::Proc)
+            given = arguments.pop
+            # Rails hands a lone lambda on, wrapped to merge what it answers.
+            return @context.__send__(method, ->(*args) { deep_merge(@options, given.call(*args)) }, &block)
+          elsif arguments.last.respond_to?(:to_hash)
+            deep_merge(@options, arguments.pop.to_hash)
+          else
+            @options
+          end
         @context.__send__(method, *arguments, **options, &block)
       end
 
       # Rails' `Hash#deep_merge`, which this runtime does not reopen Hash with.
       def deep_merge(base, other)
+        return base.deep_merge(other) unless base.respond_to?(:merge)
         base.merge(other) { |_, mine, theirs| mine.is_a?(::Hash) && theirs.is_a?(::Hash) ? deep_merge(mine, theirs) : theirs }
       end
 
@@ -685,7 +699,8 @@ end
 # Not for the app's own calls, which the lowering grounds: a gem's file runs this as it loads (Devise's csrf_cleaner).
 # Not over ActiveSupport itself where a framework test loads it beside this file: its `try` is the one.
 unless Object.method_defined?(:try)
-  class Object
+  require "delegate"
+  module ActiveSupport::Tryable
     def try(*args, &block)
       if args.empty? && block
         block.arity.zero? ? instance_eval(&block) : yield(self)
@@ -703,6 +718,15 @@ unless Object.method_defined?(:try)
     end
   end
 
+  class Object
+    include ActiveSupport::Tryable
+  end
+
+  # A BasicObject: without its own, `try` reaches the wrapped object and misses the delegator's methods.
+  class Delegator
+    include ActiveSupport::Tryable
+  end
+
   class NilClass
     def try(*)
       nil
@@ -717,32 +741,54 @@ end
 # ActiveSupport's `Class#class_attribute` (core_ext/class/attribute.rb), for a call the class body does not write
 # itself, which the ingest lowers: a gem's `self.extended(base)` hook's `base.class_attribute :mappings`.
 unless Class.method_defined?(:class_attribute)
-  class Class
-    def class_attribute(*attrs, instance_accessor: true, instance_reader: instance_accessor, instance_writer: instance_accessor, instance_predicate: true, default: nil)
-      attrs.each do |name|
-        ivar = :"@#{name}"
-        singleton_class.send(:redefine_class_attribute, name, default)
-        singleton_class.define_method(:"#{name}=") do |value|
-          singleton_class.send(:redefine_class_attribute, name, value)
-          value
+  module ActiveSupport
+    module ClassAttribute
+      def self.redefine(owner, name, hidden, value)
+        if owner.singleton_class?
+          on_module = owner.attached_object.is_a?(Module)
+          redefine_method(owner, on_module ? hidden : name, private: on_module) { value }
         end
-        singleton_class.define_method(:"#{name}?") { !!public_send(name) } if instance_predicate
-        if instance_reader
-          define_method(name) { instance_variable_defined?(ivar) ? instance_variable_get(ivar) : self.class.public_send(name) }
-          define_method(:"#{name}?") { !!public_send(name) } if instance_predicate
+        redefine_method(owner.singleton_class, hidden, private: true) { value }
+        redefine_method(owner.singleton_class, "#{hidden}=", private: true) do |new_value|
+          if owner.equal?(self)
+            value = new_value
+          else
+            ::ActiveSupport::ClassAttribute.redefine(self, name, hidden, new_value)
+          end
         end
-        define_method(:"#{name}=") { |value| instance_variable_set(ivar, value) } if instance_writer
+      end
+
+      # Not `define_method` over the old one: Ruby warns of each redefinition under -w, as Rails silences it.
+      def self.redefine_method(owner, name, private: false, &block)
+        owner.send(:remove_method, name) if owner.method_defined?(name, false) || owner.private_method_defined?(name, false)
+        owner.define_method(name, &block)
+        owner.send(:private, name) if private
       end
     end
   end
 
-  class Module
-    private
-
-    # Not `define_method` over the old one: Ruby warns of each redefinition under -w, as Rails silences it.
-    def redefine_class_attribute(name, value)
-      remove_method(name) if method_defined?(name, false) || private_method_defined?(name, false)
-      define_method(name) { value }
+  class Class
+    def class_attribute(*attrs, instance_accessor: true, instance_reader: instance_accessor, instance_writer: instance_accessor, instance_predicate: true, default: nil)
+      attrs.each do |name|
+        raise TypeError, "#{name.inspect} is not a symbol nor a string" unless name.is_a?(Symbol) || name.is_a?(String)
+        hidden = :"__class_attr_#{name}"
+        define = ::ActiveSupport::ClassAttribute.method(:redefine_method)
+        ::ActiveSupport::ClassAttribute.redefine(self, name, hidden, default)
+        # `__send__`, not a plain call: the hidden pair is private and read through `self` of a subclass.
+        define.call(singleton_class, name) { __send__(hidden) }
+        define.call(singleton_class, "#{name}=") { |value| __send__(:"#{hidden}=", value); value }
+        define.call(singleton_class, "#{name}?") { !!public_send(name) } if instance_predicate
+        ivar = :"@#{name}"
+        if instance_reader
+          if singleton_class?
+            define.call(self, name) { singleton_class.public_send(name) }
+          else
+            define.call(self, name) { instance_variable_defined?(ivar) ? instance_variable_get(ivar) : self.class.public_send(name) }
+          end
+          define.call(self, "#{name}?") { !!public_send(name) } if instance_predicate
+        end
+        define.call(self, "#{name}=") { |value| instance_variable_set(ivar, value) } if instance_writer
+      end
     end
   end
 end
@@ -814,6 +860,7 @@ class Hash
     end
     alias_method :with_defaults, :reverse_merge
     alias_method :with_defaults!, :reverse_merge!
+    alias_method :reverse_update, :reverse_merge!
   end
 
   unless method_defined?(:deep_merge)
@@ -1022,6 +1069,39 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
         super(convert_key(key))
       end
 
+      def assoc(key)
+        super(convert_key(key))
+      end
+
+      def default(key = (no_key = true))
+        no_key ? super() : super(convert_key(key))
+      end
+
+      def nested_under_indifferent_access
+        self
+      end
+
+      # Not Hash's: that one looks the key up in C, past this class's `[]`.
+      def to_proc = proc { |key| self[key] }
+
+      # Not no-ops: an Integer key is kept as given until one of these.
+      def stringify_keys = transform_keys(&:to_s)
+      def stringify_keys! = transform_keys!(&:to_s)
+      def deep_stringify_keys = deep_transform_keys(&:to_s)
+      def deep_stringify_keys! = deep_transform_keys!(&:to_s)
+
+      def deep_symbolize_keys
+        ActiveSupport.deep_symbolize_keys(to_hash)
+      end
+
+      def deep_transform_keys(&block)
+        ActiveSupport.deep_transform_keys(to_hash, &block).with_indifferent_access
+      end
+
+      def deep_transform_values(&block)
+        ActiveSupport.deep_transform_values(to_hash, &block).with_indifferent_access
+      end
+
       # Rails' `update`: a key already here takes the block's answer for its old and new values.
       def update(*others, &block)
         others.each do |other|
@@ -1074,14 +1154,15 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
       end
 
       # Rails 8.1's: the whole Hash transformed first and then taken in, so keys that trade places keep their values.
-      def transform_keys(mapping = nil, &block)
-        return to_enum(:transform_keys) if mapping.nil? && !block
+      def transform_keys(mapping = (no_mapping = true; nil), &block)
+        return to_enum(:transform_keys) if no_mapping && !block
+        raise TypeError, "no implicit conversion of nil into Hash" if mapping.nil? && !no_mapping
         self.class.new(mapping ? super(mapping, &block) : super(&block))
       end
 
-      def transform_keys!(mapping = nil, &block)
-        return to_enum(:transform_keys!) if mapping.nil? && !block
-        transformed = transform_keys(mapping, &block)
+      def transform_keys!(mapping = (no_mapping = true; nil), &block)
+        return to_enum(:transform_keys!) if no_mapping && !block
+        transformed = no_mapping ? transform_keys(&block) : transform_keys(mapping, &block)
         transformed.default = default
         transformed.default_proc = default_proc if default_proc
         replace(transformed)
@@ -1109,6 +1190,7 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
       def except(*keys)
         self.class.new(super(*keys.map { |key| convert_key(key) }))
       end
+      alias without except
 
       def dup
         self.class.new(self)
@@ -1132,7 +1214,8 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
       def plain(value)
         case value
         when HashWithIndifferentAccess then value.to_hash
-        when Array then value.map { |item| plain(item) }
+        # Not `map`: an Array subclass stays one.
+        when Array then value.dup.tap { |copy| copy.each_index { |i| copy[i] = plain(copy[i]) } }
         else value
         end
       end
@@ -1145,10 +1228,10 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
       def convert_value(value, assignment = false)
         case value
         when HashWithIndifferentAccess then value
-        when Hash then self.class.new(value)
+        when Hash then value.nested_under_indifferent_access
         when Array
-          return value.map { |item| convert_value(item) } unless assignment && !value.frozen?
-          value.each_index { |i| value[i] = convert_value(value[i], true) }
+          value = value.dup unless assignment && !value.frozen?
+          value.each_index { |i| value[i] = convert_value(value[i], assignment) }
           value
         else value
         end
@@ -1160,7 +1243,9 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
     def with_indifferent_access
       ActiveSupport::HashWithIndifferentAccess.new(self)
     end
+    alias nested_under_indifferent_access with_indifferent_access
   end
+  HashWithIndifferentAccess = ActiveSupport::HashWithIndifferentAccess unless defined?(::HashWithIndifferentAccess)
 end
 
 # ActiveSupport's Module#module_parent_name / module_parent / module_parents, as Rails 8.1 defines them (a gem's own
