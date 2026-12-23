@@ -14434,11 +14434,13 @@ fn emit_library_class_decl_inner(
     // class-definition time — unlike body const-refs (request-time), so we
     // require them even when they're same-dir siblings (plain Ruby has no
     // Rails autoload). Resolve through the same model/library_class anchor.
+    let non_include_requires: BTreeSet<String> = requires.iter().cloned().collect();
     let mut nested_include_requires = BTreeSet::new();
     // The include each of those requires is for: one whose module body
     // reads a constant written above its `include` loads where the
     // `include` stands instead (see `late_includes`).
-    let mut nested_require_of: Vec<(ClassId, String)> = Vec::new();
+    let mut include_require_of: Vec<(ClassId, String)> = Vec::new();
+    let mut pinned_include_requires: BTreeSet<String> = BTreeSet::new();
     // When the nested file reopens this class with the header this file
     // writes (the same superclass, from `outer_class_parent`), loading it
     // first declares the same class, so its require stands with the
@@ -14514,7 +14516,13 @@ fn emit_library_class_decl_inner(
         .filter_map(|(cname, _)| lifted_data_factory(lc, cname.as_str(), classes, factories))
         .flat_map(|factory| factory.includes.iter().cloned())
         .collect();
-    for inc in lc.includes.iter().chain(prepends.iter().flatten()).chain(factory_includes.iter()) {
+    for (is_direct_include, inc) in lc
+        .includes
+        .iter()
+        .map(|inc| (true, inc))
+        .chain(prepends.iter().flatten().map(|inc| (false, inc)))
+        .chain(factory_includes.iter().map(|inc| (false, inc)))
+    {
         // SPLIT on `::` — an include's ClassId is one Symbol holding the
         // whole path, and the const resolver keys on the ROOT segment.
         // Unsplit, `Turbo::Streams::StreamName::ClassMethods` was its
@@ -14526,6 +14534,10 @@ fn emit_library_class_decl_inner(
         let synthesized_anchor = synthesized_siblings.iter().find(|(n, _)| n == inc.0.as_str()).map(|(_, a)| a.clone());
         if let Some(anchor) = synthesized_anchor.or_else(|| require_path_for_body_const(&path, app, classes, name)) {
             if anchor != self_anchor {
+                let rel = relpath(&out_dir, &anchor);
+                if is_direct_include {
+                    include_require_of.push((inc.clone(), rel.clone()));
+                }
                 let nested_prefix = format!("{self_anchor}/");
                 if anchor.starts_with(&nested_prefix)
                     && !(reopens_with_own_header && nested_file_loads_nothing_new(inc, &anchor))
@@ -14533,10 +14545,12 @@ fn emit_library_class_decl_inner(
                     // Nested constants such as `Account::Joinable` reopen
                     // their containing class. Load them after that class is
                     // declared, otherwise the nested file runs too early.
-                    nested_include_requires.insert(relpath(&out_dir, &anchor));
-                    nested_require_of.push((inc.clone(), relpath(&out_dir, &anchor)));
+                    nested_include_requires.insert(rel);
                 } else {
-                    requires.push(relpath(&out_dir, &anchor));
+                    if !is_direct_include {
+                        pinned_include_requires.insert(rel.clone());
+                    }
+                    requires.push(rel);
                 }
             }
         }
@@ -14892,8 +14906,21 @@ fn emit_library_class_decl_inner(
     let mut late_includes: Vec<(&ClassId, String)> = Vec::new();
     for (i, inc) in lc.includes.iter().enumerate() {
         let Some(span) = include_span(i, inc) else { continue };
-        let Some((_, require)) = nested_require_of.iter().find(|(of, _)| of == inc) else { continue };
-        if requires.contains(require) || body_requires.contains(require) {
+        let Some((_, require)) = include_require_of.iter().find(|(of, _)| of == inc) else { continue };
+        if non_include_requires.contains(require)
+            || pinned_include_requires.contains(require)
+            || body_requires.contains(require)
+        {
+            continue;
+        }
+        // Keep the top-level require if an earlier include in the same class
+        // also depends on the same file.
+        let needed_earlier = lc.includes.iter().enumerate().any(|(j, other)| {
+            j != i
+                && include_require_of.iter().any(|(of, r)| of == other && r == require)
+                && include_span(j, other).is_none_or(|other_span| other_span.file != span.file || other_span.start < span.start)
+        });
+        if needed_earlier {
             continue;
         }
         // An ordered body writes this include itself, where the source has
@@ -14943,7 +14970,7 @@ fn emit_library_class_decl_inner(
             if ordered_includes.iter().any(|(_, o)| *o == inc) {
                 continue;
             }
-            let require = nested_require_of.iter().find(|(of, _)| of == inc).map(|(_, r)| r.clone());
+            let require = include_require_of.iter().find(|(of, _)| of == inc).map(|(_, r)| r.clone());
             if let Some(require) = require.filter(|r| late_requires.contains(r)) {
                 late_includes.push((inc, require));
             }
@@ -14959,6 +14986,7 @@ fn emit_library_class_decl_inner(
         }
         body.sort_by_key(|(start, _)| *start);
     }
+    requires.retain(|r| !late_requires.contains(r));
     let late_require = |inc: &ClassId| -> BTreeSet<String> {
         late_includes.iter().filter(|(late, _)| *late == inc).map(|(_, r)| r.clone()).collect()
     };
