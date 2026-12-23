@@ -127,6 +127,8 @@ require_relative "runtime/active_support_gzip"
 # reopen above; it now takes the same lowered call every other
 # ruby-family target does, so the two stay one behaviour.
 require_relative "runtime/active_support_ext"
+# ActiveSupport's methods on a receiver the lowering left alone, over the functions just loaded.
+require_relative "runtime/active_support_core_ext_cruby"
 require_relative "runtime/active_support_calendar"
 require_relative "runtime/active_model_validator"
 require_relative "runtime/active_model_name"

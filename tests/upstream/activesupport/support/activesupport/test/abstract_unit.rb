@@ -5,6 +5,9 @@
 # Not something the emitted tree lacks: a compiled app's own `to_d` is lowered, and these files are not compiled.
 require "bigdecimal/util"
 
+# The app's boot sets one. Active Support's own tests run with none, and `Date.tomorrow` is then the machine's.
+ActiveSupport::DEFAULT_ZONE.clear
+
 module ActiveSupport
   remove_const(:TestCase) if const_defined?(:TestCase, false)
 
