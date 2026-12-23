@@ -551,7 +551,7 @@ mod framework_default_tests {
         let config = send(send(rails, "application"), "config");
         let mut read = send(config, "content_security_policy_nonce_generator");
 
-        rewrite_fused(&mut read, &[], false, true, false);
+        rewrite_fused(&mut read, &[], false, true, false, false);
 
         assert!(matches!(&*read.node, ExprNode::Lit { value: Literal::Nil }));
     }

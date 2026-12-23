@@ -788,7 +788,7 @@ mod as_json_tests {
                 parenthesized: false,
             },
         );
-        rewrite_node(&mut call, true, false);
+        rewrite_node(&mut call, true);
         call
     }
 
