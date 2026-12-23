@@ -2048,7 +2048,7 @@ mod tests {
         assert!(whole.len() > 500, "{}", whole.len());
         assert!(hoist::value_types(crate::runtime_files::whole_ruby_sources()) == *runtime_value_types());
         let size = |sources: &mut dyn Iterator<Item = (&'static str, &'static str)>| sources.map(|(_, text)| text.len()).sum::<usize>();
-        assert!(size(&mut crate::runtime_files::ruby_sources()) * 2 < size(&mut crate::runtime_files::whole_ruby_sources()));
+        assert!(size(&mut crate::runtime_files::ruby_sources()) * 4 < size(&mut crate::runtime_files::whole_ruby_sources()));
     }
 
     /// Pins the Rubydex workaround in `answer_file` (Shopify/rubydex#1110); keep it after the workaround is removed.

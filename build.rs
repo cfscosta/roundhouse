@@ -142,16 +142,19 @@ fn embed_runtime_files() {
     std::fs::write(dest.join("runtime_declarations.rs"), declarations).expect("write runtime_declarations.rs");
 }
 
-/// `text` with every multi-line `def` emptied. Goes by layout, an `end` at the
+/// `text` without its comment lines, every multi-line `def` emptied. Goes by layout, an `end` at the
 /// indent of its `def`: `method_bodies_declare_no_constant` holds that to the
 /// parsed original for each runtime file.
 fn without_method_bodies(text: &str) -> String {
     let mut out = String::with_capacity(text.len() / 4);
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
+        let code = line.trim_start();
+        if code.starts_with('#') {
+            continue;
+        }
         out.push_str(line);
         out.push('\n');
-        let code = line.trim_start();
         let Some(signature) = code.strip_prefix("def ") else { continue };
         if is_whole_def(signature) {
             continue;

@@ -10,7 +10,7 @@ static FILES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/runtime_file
 #[cfg(target_arch = "wasm32")]
 static FILES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/runtime_const_sources.rs"));
 
-/// The files of [`ruby_sources`], each multi-line `def` without its body.
+/// The files of [`ruby_sources`], without comment lines and the bodies of multi-line `def`s.
 static DECLARATIONS: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/runtime_declarations.rs"));
 
 /// Directories no walk descends into — the same list the app-directory
