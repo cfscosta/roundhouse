@@ -90,6 +90,10 @@ end
   def titles_joined
     books.sum("") { |book| book.title }
   end
+
+  def limited(limit, count)
+    books.limit(limit).first(count).map(&:title)
+  end
 end
 "##)
         .write("app/models/crate.rb", r##"class Crate < ApplicationRecord
@@ -190,6 +194,13 @@ end
 
   def self.sums(shelf)
     [shelf.pages_from(0), shelf.pages_from(10), shelf.titles_joined]
+  end
+
+  def self.limits(shelf)
+    loaded = Book.order(:id).limit(3)
+    loaded.load
+    [shelf.limited(1, 2), shelf.limited(3, 2), shelf.limited(0, 2), Book.order(:id).limit(1).first(2).map(&:title),
+      loaded.first(2).map(&:title), loaded.first(5).map(&:title), loaded.map(&:title)]
   end
 end
 "##)
@@ -325,4 +336,29 @@ raise "sums #{got.inspect}, Rails [7, 17, \"abc\"]" unless got == [7, 17, "abc"]
 "##,
         )
         .assert_passes();
+}
+
+const LIMITS: &str = r##"shelf = Probe.three
+got = Probe.limits(shelf)
+want = [["a"], ["a", "b"], [], ["a"], ["a", "b"], ["a", "b", "c"], ["a", "b", "c"]]
+raise "limits #{got.inspect}, Rails #{want.inspect}" unless got == want
+log = Db.capture_sql { shelf.limited(3, 2) }
+raise "first(2) of limit(3) reads more than two rows: #{log.inspect}" unless log.length == 1 && log[0].include?("LIMIT 2")
+puts "probe passed"
+"##;
+
+/// The smaller of the two limits counts, and is asked of the table; a loaded relation answers from its rows.
+#[test]
+fn first_n_keeps_within_the_relations_own_limit() {
+    let run = app().run_ruby(LIMITS);
+    run.assert_passes();
+    assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn first_n_keeps_within_the_relations_own_limit_on_spinel() {
+    let run = app().run_spinel_with_db(LIMITS);
+    run.assert_passes();
+    assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
 }

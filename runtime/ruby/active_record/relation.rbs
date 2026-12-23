@@ -203,6 +203,8 @@ module ActiveRecord
     def order_descending?: (String term) -> bool
     def reverse_order_term: (String term) -> String
     def reverse_one_order_term: (String term) -> String
+    def loaded_head: (Array[Base] loaded, Integer n) -> Array[Base]
+    def capped_limit: (Integer? limit, Integer n) -> Integer
     def loaded_tail: (Array[Base] loaded, Integer n) -> Array[Base]
     def loaded_sole_rows: (Array[Base] loaded) -> Array[Base]
     def sole_probe_limit: (Integer? limit) -> Integer

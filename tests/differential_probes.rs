@@ -266,7 +266,6 @@ const KNOWN_RUBY_ASSOCIATION: &[Known] = &[
     known("assoc:sum(:id)#namesake", SUMMED_IN_HAND),
     known("assoc:exists?#*", FROM_LOADED_ROWS),
     known("assoc:order.*#*", FROM_LOADED_ROWS),
-    known("assoc:limit.first(2)#*", "`first(2)` after `limit(1)` puts its own limit in the place of the smaller one"),
 ];
 
 /// Why a right answer takes another number of SELECTs than ActiveRecord's: more,

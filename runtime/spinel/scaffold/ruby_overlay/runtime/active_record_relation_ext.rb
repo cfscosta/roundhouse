@@ -2205,18 +2205,6 @@ module ActiveRecord
   end
   Relation.prepend(RelationAssociationRootCaching)
 
-  # When a `Relation` already holds loaded `@records` (for example after
-  # `inverse_of` seating or preloading), `first_n(n)` slices the loaded rows
-  # without hitting SQL or unloading `@records`, matching `last_n(n)` and
-  # Rails' `Relation#first(n)`.
-  module RelationFirstNLoaded
-    def first_n(n)
-      return @records.first(sql_limit(n)) unless @records.nil?
-      super
-    end
-  end
-  Relation.prepend(RelationFirstNLoaded)
-
   module AutoCachedAssocInvalidation
     def _seat_inverse_has_many(assoc_name, child)
       return nil if child.nil?

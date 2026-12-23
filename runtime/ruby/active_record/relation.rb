@@ -3165,10 +3165,17 @@ module ActiveRecord
     # `first` and `pick` already do — and the one-page load is not
     # left memoized. Otherwise a relation that is paged and then
     # counted carries the page size into the count.
+    #
+    # Loaded: the head of the rows in hand. A smaller `limit` the chain
+    # already has stays (`limit(1).first(2)` is one record).
     def first_n(n)
       n = sql_limit(n)
+      loaded = @records
+      unless loaded.nil?
+        return loaded_head(loaded, n)
+      end
       prior = @limit
-      @limit = n
+      @limit = capped_limit(prior, n)
       rows = to_a
       @limit = prior
       unload_records
@@ -3219,6 +3226,23 @@ module ActiveRecord
         i -= 1
       end
       out
+    end
+
+    # The first n of an already-loaded page.
+    def loaded_head(loaded, n)
+      out = []
+      i = 0
+      while i < n && i < loaded.length
+        out << loaded[i]
+        i += 1
+      end
+      out
+    end
+
+    # `n` rows of a page that already has a limit: the smaller of the two.
+    def capped_limit(limit, n)
+      return n if limit.nil?
+      limit < n ? limit : n
     end
 
     # The last n of an already-loaded page, still in relation order.
