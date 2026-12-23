@@ -93,9 +93,11 @@ pub(in crate::analyze) fn register(
         ] {
             p.instance_methods.insert(Symbol::from(m), Ty::Bool);
         }
-        for m in ["to_h", "to_unsafe_h", "to_hash", "to_unsafe_hash", "to_hwia", "as_json"] {
-            p.instance_methods.insert(Symbol::from(m), hash_str_untyped.clone());
+        let indifferent_params_hash = crate::analyze::indifferent::of(param_value_ty(true));
+        for m in ["to_h", "to_unsafe_h", "to_hash", "to_unsafe_hash", "to_hwia"] {
+            p.instance_methods.insert(Symbol::from(m), indifferent_params_hash.clone());
         }
+        p.instance_methods.insert(Symbol::from("as_json"), hash_str_untyped.clone());
         p.instance_methods.insert(
             Symbol::from("keys"),
             Ty::Array { elem: std::sync::Arc::new(Ty::Str) },
@@ -187,12 +189,14 @@ pub(in crate::analyze) fn register(
     // a template (campfire's `@message_html`).
     app_ctrl.class_methods.insert(Symbol::from("render_to_string"), Ty::Str);
     app_ctrl.class_methods.insert(Symbol::from("redirect_to"), Ty::Nil);
+    app_ctrl.class_methods.insert(Symbol::from("redirect_back"), Ty::Nil);
     app_ctrl.class_methods.insert(Symbol::from("redirect_back_or_to"), Ty::Nil);
     app_ctrl.class_methods.insert(Symbol::from("head"), Ty::Nil);
     // Rails' implicit forgery check — also a known filter target so
     // `filter_targets::framework_methods` keeps it (and analyzer
     // dispatch on a bare call resolves).
     app_ctrl.class_methods.insert(Symbol::from("verify_authenticity_token"), Ty::Nil);
+    app_ctrl.class_methods.insert(Symbol::from("verify_same_origin_request"), Ty::Nil);
     app_ctrl.class_methods.insert(Symbol::from("verified_request?"), Ty::Bool);
     // HTTP cache-control declarations (`expires_in 3.minutes,
     // public: true`) — side-effecting header writes.
@@ -336,6 +340,12 @@ pub(in crate::analyze) fn register(
     for m in ["action_name", "controller_name", "controller_path"] {
         app_ctrl.class_methods.insert(Symbol::from(m), Ty::Str);
     }
+    app_ctrl.class_methods.insert(Symbol::from("turbo_frame_request?"), Ty::Bool);
+    app_ctrl.class_methods.insert(
+        Symbol::from("turbo_frame_request_id"),
+        Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
+    );
+    app_ctrl.class_methods.insert(Symbol::from("default_render"), Ty::Nil);
     // Route URL helpers (controller side — `redirect_to articles_url`).
     for name in route_helper_names {
         app_ctrl
@@ -421,6 +431,16 @@ pub(in crate::analyze) fn register(
         request.instance_methods.insert(Symbol::from("content_length"), Ty::Int);
         // Rails' `request.format` is the negotiated `Mime::Type` (`== :json` holds), as the runtime answers.
         request.instance_methods.insert(Symbol::from("format"), Ty::Class { id: ClassId(Symbol::from("Mime::Type")), args: vec![].into() });
+        request.instance_methods.insert(
+            Symbol::from("content_mime_type"),
+            Ty::Union {
+                variants: vec![
+                    Ty::Class { id: ClassId(Symbol::from("Mime::Type")), args: vec![].into() },
+                    Ty::Nil,
+                ]
+                .into(),
+            },
+        );
         // An empty class is a key two middlewares write differently: no type is its.
         for (key, class) in app.rack_env_writes.iter().filter(|(_, class)| !class.is_empty()) {
             request.env_keys.insert(key.clone(), Ty::Class { id: ClassId(Symbol::from(class.as_str())), args: vec![].into() });

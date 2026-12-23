@@ -447,7 +447,9 @@ module ActiveSupport
   # "ar_messages" or "am_messages" (<scope>.errors.messages.<kind>),
   # "attributes.<attr>" (errors.attributes.<attr>.<kind>) and "messages"
   # (errors.messages.<kind>), each with ".one" / ".other" / ".zero" plural
-  # forms. A String `message` is used as given. The attribute is named by
+  # forms. A String `message` is used as given; `options["message"]` stands
+  # in for all but the model's own text for that attribute, as in Rails.
+  # The attribute is named by
   # the model's translated names (`names`), else humanized. Answers the
   # error's detail; the call site pushes it and its full message onto the
   # record's errors.
@@ -455,6 +457,8 @@ module ActiveSupport
     count = options["count"]
     if kind.nil?
       template = message.to_s
+    elsif options.key?("message")
+      template = error_template(overrides, name + "." + kind, count) || options["message"].to_s
     else
       scoped = overrides["__scope"] == "activemodel" ? "am_messages" : "ar_messages"
       template = error_template(overrides, name + "." + kind, count) ||
@@ -471,14 +475,19 @@ module ActiveSupport
     # winning.
     unless kind.nil?
       values = { "attribute" => human, "model" => names.key?("__model") ? names["__model"].to_s : "" }
+      values["value"] = options["__value"].to_s if options.key?("__value")
       options.each { |key, value| values[key] = value }
       text = interpolate(template, values)
     end
+    # Rails compares an error's options without these.
+    implied = 0
+    implied += 1 if options.key?("message")
+    implied += 1 if options.key?("__value")
     full = text
     unless name == "base"
       full = before + human + between + text + after
     end
-    ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.empty?)
+    ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.length == implied)
   end
 
   # I18n's interpolation, in one pass as its `gsub` makes: each `%{name}`
@@ -762,6 +771,111 @@ module ActiveSupport
     list.map { |element| element[keys[0]] }
   end
 
+  # The receiver-first forms of ActiveSupport's Array, String, Hash and Integer methods (`lower::core_ext_calls`).
+  def self.array_from(list, position)
+    list[position, list.length] || []
+  end
+
+  def self.array_to(list, position)
+    return list.take(position + 1) if position >= 0
+
+    list[0..position] || []
+  end
+
+  def self.in_groups_of(list, number, fill_with = nil)
+    raise ArgumentError, "Group size must be a positive integer, was #{number.inspect}" if number.to_i <= 0
+
+    # `to_a` here and below: the list may be a Relation, which Rails has delegate these to its records.
+    padded = list.to_a.dup
+    unless fill_with == false
+      while padded.length % number != 0
+        padded << fill_with
+      end
+    end
+    groups = padded.each_slice(number).to_a
+    return groups unless block_given?
+
+    groups.each { |group| yield group }
+    padded
+  end
+
+  def self.in_groups(list, number, fill_with = nil)
+    list = list.to_a
+    division = list.length / number
+    modulo = list.length % number
+    groups = []
+    start = 0
+    number.times do |index|
+      length = division + (modulo > 0 && modulo > index ? 1 : 0)
+      group = list[start, length] || []
+      group << fill_with if fill_with != false && modulo > 0 && length == division
+      groups << group
+      start = start + length
+    end
+    groups.each { |group| yield group } if block_given?
+    groups
+  end
+
+  def self.array_split(list, value = nil)
+    array_split_by(list) { |element| element == value }
+  end
+
+  def self.array_split_by(list)
+    groups = []
+    group = []
+    # Not the list itself: the block may change it, and Rails walks a copy.
+    list.to_a.dup.each do |element|
+      if yield element
+        groups << group
+        group = []
+      else
+        group << element
+      end
+    end
+    groups << group
+  end
+
+  def self.array_extract!(list)
+    extracted = []
+    list.reject! do |element|
+      taken = yield element
+      extracted << element if taken
+      taken
+    end
+    extracted
+  end
+
+  def self.in_order_of(list, series, filter)
+    return list.sort_by { |element| series.index(yield(element)) || series.length } unless filter
+
+    groups = list.group_by { |element| yield element }
+    ordered = []
+    series.each { |value| ordered.concat(groups[value] || []) }
+    ordered
+  end
+
+  def self.string_from(text, position)
+    text[position, text.length]
+  end
+
+  def self.string_to(text, position)
+    position = position + text.length if position < 0
+    text[0, position + 1] || +""
+  end
+
+  def self.hash_slice!(hash, keys)
+    omitted = hash.except(*keys)
+    kept = hash.slice(*keys)
+    # Not `replace`: it takes the default of the Hash it is given.
+    hash.clear
+    kept.each { |key, value| hash[key] = value }
+    omitted
+  end
+
+  def self.multiple_of?(number, divisor)
+    divisor == 0 ? number == 0 : number % divisor == 0
+  end
+
   # AS `Enumerable#many?`: the materialized no-block form is a length
   # check; the block form counts matches and stops at the second hit.
   # Another core_ext reopen the transpiled runtimes cannot host — same
@@ -945,6 +1059,32 @@ module ActiveSupport
   def self.stringify_keys(hash)
     out = {}
     hash.each { |k, v| out[k.to_s] = v }
+    out
+  end
+
+  # AS `Hash#extract!(*keys)`: removes each named key the hash holds and
+  # answers those pairs as a new Hash, in the order the keys were passed.
+  # An absent key is skipped, and a repeated one is taken once (it is gone
+  # by the second time). `lower::symbolize_keys` routes the calls here,
+  # including those on a receiver with no static type, so any value
+  # other than a plain Hash (a Hash subclass, a class with its own
+  # `extract!`) is sent its own method, and nil raises NoMethodError.
+  # Not named `extract!`: Spinel then dispatched that fallback call on a
+  # poly receiver back to this module function, with the keys splatted
+  # into its two parameters, and the generated C did not compile.
+  # The class side is asked first (`case`/`when Hash`), so a BasicObject
+  # with its own `extract!` and no `instance_of?` still reaches it.
+  def self.hash_extract!(hash, keys)
+    case hash
+    when Hash
+      return hash.extract!(*keys) unless hash.instance_of?(Hash)
+    else
+      return hash.extract!(*keys)
+    end
+    out = {}
+    keys.each do |key|
+      out[key] = hash.delete(key) if hash.key?(key)
+    end
     out
   end
 
@@ -1721,6 +1861,37 @@ module ActiveSupport
     changed.getlocal
   end
 
+  # `time.change(year:, month:, day:, hour:, min:, sec:, usec:, nsec:)`,
+  # each nil when not given (`lower::time_calendar`). Rails' cascade: a
+  # given hour resets min, sec and the fraction; a given min resets sec
+  # and the fraction; a given sec resets the fraction. A UTC time stays
+  # UTC; one presented in the app's zone is resolved in that zone again,
+  # as a TimeWithZone's `change` is; any other offset is kept fixed, as
+  # Time's is.
+  def self.change_time(time, year, month, day, hour, min, sec, usec, nsec)
+    new_year = year.nil? ? time.year : year
+    new_month = month.nil? ? time.month : month
+    new_day = day.nil? ? time.day : day
+    new_hour = hour.nil? ? time.hour : hour
+    new_min = min.nil? ? (hour.nil? ? time.min : 0) : min
+    new_sec = sec.nil? ? (hour.nil? && min.nil? ? time.sec : 0) : sec
+    raise ArgumentError, "Can't change both :nsec and :usec at the same time" unless nsec.nil? || usec.nil?
+    new_nsec = time.nsec
+    new_nsec = 0 unless hour.nil? && min.nil? && sec.nil?
+    new_nsec = usec * 1000 unless usec.nil?
+    new_nsec = nsec unless nsec.nil?
+    raise ArgumentError, "argument out of range" if new_nsec < 0 || new_nsec >= 1_000_000_000
+    if time.utc?
+      return Time.at(Time.utc(new_year, new_month, new_day, new_hour, new_min, new_sec).to_i, new_nsec, :nsec).getutc
+    end
+    zone = current_zone
+    if !zone.nil? && zone.offset_at(time.to_i) == time.utc_offset
+      return local_time(new_year, new_month, new_day, new_hour, new_min, new_sec, new_nsec)
+    end
+    wall = Time.utc(new_year, new_month, new_day, new_hour, new_min, new_sec).to_i
+    Time.at(wall - time.utc_offset, new_nsec, :nsec).getlocal(time.utc_offset)
+  end
+
   def self.beginning_of_minute(t)
     local_time(t.year, t.month, t.day, t.hour, t.min, 0, 0)
   end
@@ -2187,11 +2358,11 @@ module ActiveSupport
   end
 
   # Not `number.to_s` with commas everywhere: only an all-digit integer part takes them, so `1.0e+20` and `Infinity` pass through.
-  def self.number_delimited(number)
+  def self.number_delimited(number, delimiter = ",", separator = ".")
     text = number.to_s
     dot_at = text.index(".")
     int = dot_at.nil? ? text : text[0, dot_at].to_s
-    rest = dot_at.nil? ? "" : text[dot_at, text.length - dot_at].to_s
+    rest = dot_at.nil? ? "" : text[dot_at + 1, text.length - dot_at - 1].to_s
     sign = int.start_with?("-") ? "-" : ""
     digits = sign == "" ? int : int[1, int.length - 1].to_s
     return text unless digits.match?(/\A\d+\z/)
@@ -2199,11 +2370,12 @@ module ActiveSupport
     i = 0
     n = digits.length
     while i < n
-      out << "," if i > 0 && (n - i) % 3 == 0
+      out << delimiter if i > 0 && (n - i) % 3 == 0
       out << digits[i]
       i = i + 1
     end
-    sign + out + rest
+    frac = dot_at.nil? ? "" : separator + rest
+    sign + out + frac
   end
 
   # bigdecimal/util's `String#to_d` (`BigDecimal.interpret_loosely`): leading whitespace skipped, a sign, then the
@@ -2399,6 +2571,77 @@ module ActiveSupport
     def now
       t = Time.now
       ActiveSupport.present_in_zone(t, @data)
+    end
+
+    # Rails' `TimeZone#at(secs)`: the epoch instant presented in this zone.
+    def at(secs)
+      ActiveSupport.present_in_zone(Time.at(secs), @data)
+    end
+
+    # Rails' `TimeZone#iso8601(str)`: an ISO 8601 date and time read in
+    # THIS zone (auction-rails' `Time.find_zone("UTC").iso8601(local)`),
+    # or at the offset the string gives; a date alone is its midnight.
+    # Anything else raises ArgumentError, as `Date._iso8601` finding no
+    # parts makes Rails do, which a caller's `rescue ArgumentError` reads.
+    def iso8601(str)
+      text = str.to_s
+      # An ordinal date (`2024-060`, Rails' `Date.ordinal` branch) is
+      # the calendar date it names, written out before the parse below.
+      ordinal = /\A(\d{4})-(\d{3})(?=T|Z|[-+]|\z)/.match(text)
+      unless ordinal.nil?
+        year = ordinal[1].to_i
+        yday = ordinal[2].to_i
+        leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        raise ArgumentError, "invalid date" if yday < 1 || yday > (leap ? 366 : 365)
+        day = Time.utc(year, 1, 1) + (yday - 1) * 86400
+        text = format("%04d-%02d-%02d", day.year, day.month, day.day) + text[8, text.length].to_s
+      end
+      m = /\A(\d{4})-(\d\d)-(\d\d)(?:T(\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,9}))?)?)?(Z|[-+]\d\d:?\d\d)?\z/.match(text)
+      raise ArgumentError, "invalid date" if m.nil?
+      y = m[1].to_i
+      mo = m[2].to_i
+      d = m[3].to_i
+      h = m[4].nil? ? 0 : m[4].to_i
+      mi = m[5].nil? ? 0 : m[5].to_i
+      sec = m[6].nil? ? 0 : m[6].to_i
+      nsec = m[7].nil? ? 0 : (m[7].to_s + "000000000")[0, 9].to_i
+      raise ArgumentError, "argument out of range" if mo < 1 || mo > 12 || d < 1 || d > 31 || h > 24 || mi > 59 || sec > 60
+      zone = m[8].to_s
+      epoch = 0
+      if zone.empty?
+        guess = Time.utc(y, mo, d, h, mi, sec).to_i
+        epoch = guess - @data.offset_at(guess - @data.offset_at(guess))
+        if epoch + @data.offset_at(epoch) != guess
+          # A local time a DST gap skips (02:30 on a spring-forward night)
+          # moves forward an hour at a time until it exists, as Rails'
+          # TimeWithZone retries: 03:30, and past a longer gap too.
+          later = guess
+          tries = 0
+          while epoch + @data.offset_at(epoch) != later && tries < 24
+            later += 3600
+            epoch = later - @data.offset_at(later - @data.offset_at(later))
+            tries += 1
+          end
+        else
+          # A local time a fall-back night repeats reads in the DAYLIGHT
+          # period, Rails' default: the earlier instant, if it is one too.
+          [3600, 1800].each do |step|
+            earlier = epoch - step
+            if earlier + @data.offset_at(earlier) == guess
+              epoch = earlier
+              break
+            end
+          end
+        end
+      else
+        epoch = Time.utc(y, mo, d, h, mi, sec).to_i
+        if zone != "Z"
+          digits = zone.delete(":")
+          offset = digits[1, 2].to_i * 3600 + digits[3, 2].to_i * 60
+          epoch = digits[0] == "-" ? epoch + offset : epoch - offset
+        end
+      end
+      ActiveSupport.present_in_zone(Time.at(epoch, nsec, :nsec), @data)
     end
 
     # Rails' `TimeZone#tzinfo` is the zone's TZInfo::Timezone; this

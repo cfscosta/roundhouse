@@ -79,6 +79,26 @@ pub const NATIVE_SCRIPT: &str = "ComponentReport.lines.each { |line| puts line }
 #[allow(dead_code)]
 pub const NATIVE_EXPECTED: &str = "<p class=\"greeting\">Hello, BLOG! (0 articles)</p>\n<div class=\"card card-warm\">\n  <h2>Title &lt;b&gt;</h2>\n  <ul><li>one</li><li>two</li></ul>\n  <div class=\"body\">\n  Body text\n</div>\n  <small>fine <print></small>\n</div>\n";
 
+/// A component collection whose items ask for their iteration. ViewComponent builds every item before it renders one, so
+/// each must keep its own `ActionView::PartialIteration`. Shared by the Ruby and the Spinel lane.
+#[allow(dead_code)]
+pub fn with_collection(overlay: emit_and_run::Overlay) -> emit_and_run::Overlay {
+    overlay
+        .write(
+            "app/components/item_component.rb",
+            "class ItemComponent < ViewComponent::Base\n  with_collection_parameter :item\n  def initialize(item:, item_iteration:)\n    @item = item\n    @item_iteration = item_iteration\n  end\n\n  def call\n    \"#{@item}#{@item_iteration.index}#{@item_iteration.first? ? 'F' : ''}#{@item_iteration.last? ? 'L' : ''} \"\n  end\nend\n",
+        )
+        .write(
+            "app/lib/collection_report.rb",
+            "class CollectionReport\n  def self.line\n    ItemComponent.with_collection([\"a\", \"b\", \"c\"]).render_in(ActionView::Base.new).to_s\n  end\nend\n",
+        )
+}
+
+#[allow(dead_code)]
+pub const COLLECTION_SCRIPT: &str = "puts CollectionReport.line.strip\n";
+#[allow(dead_code)]
+pub const COLLECTION_EXPECTED: &str = "a0F b1 c2L\n";
+
 fn gemfiles(fixture: &std::path::Path) -> (String, String) {
     let lock = std::fs::read_to_string(fixture.join("Gemfile.lock")).unwrap();
     let lock = lock
@@ -131,9 +151,9 @@ pub fn app() -> Option<emit_and_run::Overlay> {
 /// What the gem still does that no tree answers, none of which these renders reach: its previews (a development-only
 /// page of the engine) and test helpers, the engine's Railtie and `Rails::Engine`, the runtime template compiler this
 /// tree replaces (`ActionView::Template`, its `class_eval`s), translations (`I18n` internals, keyword splats through
-/// `super`), collections (`ActionView::PartialIteration`), and method_source's computed requires.
+/// `super`), and method_source's computed requires.
 #[allow(dead_code)]
-pub const KNOWN_GAPS: [&str; 11] = [
+pub const KNOWN_GAPS: [&str; 10] = [
     "@render_args has no known type",
     "@example_name has no known type",
     "@preview has no known type",
@@ -143,7 +163,6 @@ pub const KNOWN_GAPS: [&str; 11] = [
     "railtie middleware not supported (all targets)",
     "constant not supported (all targets): Rails::Engine",
     "constant not supported (all targets): I18n::RESERVED_KEYS",
-    "constant not supported (all targets): ActionView::PartialIteration",
     "file_statement_unsupported not supported (ruby)",
 ];
 
@@ -194,9 +213,10 @@ fn with_ui(overlay: emit_and_run::Overlay) -> emit_and_run::Overlay {
 
 /// What Rails 7.2.2.1 and view_component 3.23.2 render for `UiReport.lines` with the `glyphs` gem loaded, but
 /// for the last line's form: that is the form a view's `button_to … do` renders here (`view_to_library::helpers::
-/// button_to_wrapper_markup`), whose attribute order, void tags and empty token input outside a request are its own.
+/// button_to_wrapper_markup`), whose `<button>` attribute order (`type` first) and empty token input outside a
+/// request are its own.
 #[allow(dead_code)]
-pub const UI_EXPECTED: &str = "<button class=\"btn text-ink\">\n  \n  <span>Save &lt;now&gt;</span>\n</button>\n<button class=\"btn bg-ink text-paper btn-icon\" data-turbo-confirm=\"Sure?\">\n  <svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" class=\"shrink-0 w-4 h-4 fg-ink\"><path d=\"M5 12h14\"></path><path d=\"M12 5v14\"></path></svg>\n  <span>Add</span>\n</button>\n<a class=\"btn bg-ink text-paper btn-icon\" href=\"/home\">\n  <svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" class=\"shrink-0 w-5 h-5\"><path d=\"M5 12h14\"></path></svg>\n  Home\n</a>\n<form action=\"/items/1\" method=\"post\" class=\"button_to\"><input type=\"hidden\" name=\"_method\" value=\"delete\"><button type=\"submit\" class=\"btn bg-ink text-paper\" data-turbo-confirm=\"Gone?\">\n  \n  <span>Drop</span>\n</button><input type=\"hidden\" name=\"authenticity_token\" value=\"\"></form>\n<nav class=\"strip\">\n    <button id=\"a\" type=\"button\" class=\"on\">One &lt;1&gt;</button>\n    <button id=\"b\" type=\"button\" class=\"off\">2 &gt; 1</button>\n    <a class=\"btn text-ink\" href=\"/out\">\n  \n  Out\n</a>\n</nav>\n<section class=\"sheet\" data-controller=\"sheet\" id=\"p1\">\n  <header class=\"panel-head\"><h2>Edit &lt;it&gt;</h2> a and b <button class=\"btn text-ink\">\n  \n  <span>x</span>\n</button></header>\n  <span class=\"tab\">Only</span>\n</section>\n";
+pub const UI_EXPECTED: &str = "<button class=\"btn text-ink\">\n  \n  <span>Save &lt;now&gt;</span>\n</button>\n<button class=\"btn bg-ink text-paper btn-icon\" data-turbo-confirm=\"Sure?\">\n  <svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" class=\"shrink-0 w-4 h-4 fg-ink\"><path d=\"M5 12h14\"></path><path d=\"M12 5v14\"></path></svg>\n  <span>Add</span>\n</button>\n<a class=\"btn bg-ink text-paper btn-icon\" href=\"/home\">\n  <svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" class=\"shrink-0 w-5 h-5\"><path d=\"M5 12h14\"></path></svg>\n  Home\n</a>\n<form class=\"button_to\" method=\"post\" action=\"/items/1\"><input type=\"hidden\" name=\"_method\" value=\"delete\" /><button type=\"submit\" class=\"btn bg-ink text-paper\" data-turbo-confirm=\"Gone?\">\n  \n  <span>Drop</span>\n</button><input type=\"hidden\" name=\"authenticity_token\" value=\"\" /></form>\n<nav class=\"strip\">\n    <button id=\"a\" type=\"button\" class=\"on\">One &lt;1&gt;</button>\n    <button id=\"b\" type=\"button\" class=\"off\">2 &gt; 1</button>\n    <a class=\"btn text-ink\" href=\"/out\">\n  \n  Out\n</a>\n</nav>\n<section class=\"sheet\" data-controller=\"sheet\" id=\"p1\">\n  <header class=\"panel-head\"><h2>Edit &lt;it&gt;</h2> a and b <button class=\"btn text-ink\">\n  \n  <span>x</span>\n</button></header>\n  <span class=\"tab\">Only</span>\n</section>\n";
 
 const GLYPHS_GEMSPEC: &str = "Gem::Specification.new do |s|\n  s.name = \"glyphs\"\n  s.version = \"0.1.0\"\n  s.summary = \"Inline SVG glyphs\"\n  s.authors = [\"roundhouse\"]\n  s.files = Dir[\"lib/**/*.rb\"] + Dir[\"data/*\"]\n  s.add_dependency \"railties\", \">= 4.1.0\"\nend\n";
 

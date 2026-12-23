@@ -404,7 +404,7 @@ class BaseTest < Minitest::Test
     rel = ActiveRecord::Relation.new(Item).where(title: "o'k")
     log = Db.capture_sql { assert_equal ["o'k"], rel.to_a.map(&:title) }
     assert_equal 1, log.length
-    assert_match(/items\."title" = \?/, log[0])
+    assert_match(/"items"\."title" = \?/, log[0])
     refute_match(/o''k/, log[0])
     assert_equal [], ActiveRecord::Relation.new(Item).where(id: -1).to_a
   end
@@ -414,8 +414,8 @@ class BaseTest < Minitest::Test
   def test_hash_condition_values_inline_outside_reads
     rel = ActiveRecord::Relation.new(Item).where(title: "o'k", id: 7)
     [rel.to_sql, rel.count_sql, rel.exists_sql(1), rel.arel.to_sql].each do |sql|
-      assert_match(/items\."title" = 'o''k'/, sql)
-      assert_match(/items\."id" = 7/, sql)
+      assert_match(/"items"\."title" = 'o''k'/, sql)
+      assert_match(/"items"\."id" = 7/, sql)
       refute sql.include?("\x01"), sql.inspect
     end
   end
@@ -502,7 +502,7 @@ class BaseTest < Minitest::Test
 
   def test_relation_exists_sql_selects_one_with_limit
     sql = ActiveRecord::Relation.new(Item).where(title: "A").exists_sql(1)
-    assert_match(/SELECT 1 AS one FROM items/, sql)
+    assert_match(/SELECT 1 AS one FROM "items"/, sql)
     assert_match(/LIMIT 1/, sql)
     refute_match(/COUNT\(\*\)/, sql)
     refute_match(/ORDER BY/, sql)
@@ -670,6 +670,37 @@ class BaseTest < Minitest::Test
     assert_match(/DISTINCT id/, sql)
   end
 
+  # A distinct relation sums each value once, as Rails writes
+  # `SUM(DISTINCT "items"."title")`.
+  def test_distinct_sum_sums_each_value_once
+    ["2", "2", "3"].each { |t| it = Item.new; it.title = t; it.save() }
+    rel = ActiveRecord::Relation.new(Item).distinct
+    log = Db.capture_sql { assert_equal 5, rel.sum_integer(:title) }
+    assert_match(/SUM\(DISTINCT "items"\."title"\)/, log[0])
+    assert_equal 7, ActiveRecord::Relation.new(Item).sum_integer(:title)
+  end
+
+  # The window stays on the aggregate, as Rails writes it: `LIMIT 0`, or
+  # an OFFSET past the one row, sums nothing; a LIMIT of one or more
+  # still sums every row.
+  def test_sum_keeps_the_relations_window
+    ["2", "3"].each { |t| it = Item.new; it.title = t; it.save() }
+    assert_equal 0, ActiveRecord::Relation.new(Item).limit(0).sum_integer(:title)
+    assert_equal 0, ActiveRecord::Relation.new(Item).offset(1).sum_integer(:title)
+    assert_equal 5, ActiveRecord::Relation.new(Item).limit(1).sum_integer(:title)
+    assert_equal 0.0, ActiveRecord::Relation.new(Item).limit(0).sum(:title)
+  end
+
+  # An ordered column is qualified by the table only when the FROM
+  # source is that table: a subquery source has only its own alias.
+  def test_order_hash_over_a_subquery_source_is_not_qualified
+    ["a", "b"].each { |t| it = Item.new; it.title = t; it.save() }
+    rel = ActiveRecord::Relation.new(Item).from("(SELECT * FROM items) AS ranked").select("ranked.*").order(title: :desc)
+    refute_match(/"items"\."title"/, rel.to_sql)
+    assert_equal ["b", "a"], rel.to_a.map(&:title)
+    assert_match(/ORDER BY "items"\."title" DESC/, ActiveRecord::Relation.new(Item).order(title: :desc).to_sql)
+  end
+
   def test_relation_from_joined_distinct_count_qualifies_primary_key
     Db.exec("CREATE TABLE parents (id INTEGER PRIMARY KEY, title TEXT)")
     Db.exec("CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER, title TEXT)")
@@ -701,6 +732,42 @@ class BaseTest < Minitest::Test
     refute got.key?("T1")
     assert_equal 1, got.length
     assert_equal 1, rel.count
+  end
+
+  def test_group_sum_answers_a_hash_per_group
+    3.times { |i| it = Item.new; it.title = "T#{i % 2}"; it.save() }
+    got = ActiveRecord::Relation.new(Item).group("title").group_sum_integer(:id)
+    assert_equal 4, got["T0"]
+    assert_equal 2, got["T1"]
+    halves = ActiveRecord::Relation.new(Item).group("title").group_sum("id * 0.5")
+    assert_equal 2.0, halves["T0"]
+    assert_equal 0, ActiveRecord::Relation.new(Item).none.group("title").group_sum(:id).length
+  end
+
+  def test_group_count_keeps_the_window
+    3.times { |i| it = Item.new; it.title = "T#{i % 2}"; it.save() }
+    rel = ActiveRecord::Relation.new(Item).group("title").order("title DESC").limit(1)
+    assert_equal 1, rel.group_count.length
+    assert_equal 1, rel.group_count["T1"]
+    assert_equal 1, rel.distinct.group_count["T1"]
+    assert_equal 1, rel.distinct.group_count.length
+    assert_equal 2, rel.group_sum_integer(:"items.id")["T1"]
+  end
+
+  def test_grouped_aggregates_answer_to_rails_aliases_in_an_order
+    3.times { |i| it = Item.new; it.title = "T#{i % 2}"; it.save() }
+    grouped = ActiveRecord::Relation.new(Item).group("title")
+    assert_equal ["T0", "T1"], grouped.order("count_all DESC").group_count.keys
+    assert_equal ["T1", "T0"], grouped.order("sum_id_1").group_sum("(id + 1)").keys
+    assert_equal ["T1", "T0"], grouped.distinct.order("title DESC").group_count.keys
+  end
+
+  def test_group_count_of_counts_a_column_per_group
+    3.times { |i| it = Item.new; it.title = "T#{i % 2}"; it.save() }
+    rel = ActiveRecord::Relation.new(Item).group("title").having("COUNT(*) > 1")
+    got = rel.group_count_of(:id)
+    assert_equal 2, got["T0"]
+    assert_equal 1, got.length
   end
 
   def test_group_count_distinct_counts_distinct_ids_per_group

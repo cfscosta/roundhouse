@@ -77,6 +77,33 @@ pub fn content_class() -> ClassId {
     ClassId(Symbol::from("ActionText::Content"))
 }
 
+/// Ivar assignments emitted into `_adapter_reload` to clear each
+/// `has_rich_text` attribute's loaded flag and cached `ActionText::RichText`
+/// record, so `record.reload` re-fetches updated rich-text bodies and embeds
+/// from `action_text_rich_texts` instead of returning stale pre-reload state.
+pub(crate) fn reload_resets(model: &Model) -> Vec<Expr> {
+    let mut out = Vec::new();
+    for (_span, attr) in rich_text_attrs(model) {
+        let cache = Symbol::from(format!("__rich_text_{}", attr.as_str()));
+        let loaded = Symbol::from(format!("__rich_text_{}_loaded", attr.as_str()));
+        out.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Ivar { name: loaded },
+                value: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: false } }),
+            },
+        ));
+        out.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Ivar { name: cache },
+                value: nil_lit(),
+            },
+        ));
+    }
+    out
+}
+
 /// Every `has_rich_text :name` in a model body, in declaration order,
 /// paired with the declaration's span.
 ///
@@ -168,6 +195,7 @@ pub fn synthesize_record_model(app: &mut App) {
             polymorphic_targets: Vec::new(),
             default: None,
             touch: None,
+            counter_cache: None,
             foreign_type: None,
             primary_key: None,
             scope: None,
@@ -204,18 +232,22 @@ pub fn synthesize_record_model(app: &mut App) {
                 hook: crate::dialect::CallbackHook::AfterSave,
                 targets: vec![Symbol::from(SYNC_EMBEDS)],
                 on: None,
+                also_on: Vec::new(),
                 condition: None,
+                prepend: false,
             },
             leading_comments: Vec::new(),
             leading_blank_line: false,
             span: Span::synthetic(),
         });
     }
+    let commit_callbacks_reversed = app.models.iter().any(|m| m.commit_callbacks_reversed);
     app.models.push(Model {
         sti_subclass_names: Vec::new(),
         mixin_sends: Vec::new(),
         select_aliases: Vec::new(),
         refused_class_macros: Vec::new(),
+        declined_encrypts: Vec::new(),
         i18n: Default::default(),
         name: class,
         parent: Some(ClassId(Symbol::from("ApplicationRecord"))),
@@ -227,10 +259,13 @@ pub fn synthesize_record_model(app: &mut App) {
         span: Span::synthetic(),
         enums: indexmap::IndexMap::new(),
         enum_defaults: indexmap::IndexMap::new(),
+        enum_validated: Default::default(),
         attribute_defaults: indexmap::IndexMap::new(),
         class_attr_defaults: indexmap::IndexMap::new(),
         lexical_shadows: Vec::new(),
         shares_attributes_with_clones: false,
+        imported_by_gem: false,
+        commit_callbacks_reversed,
         singleton_coders: Vec::new(),
     });
 }
@@ -744,12 +779,48 @@ fn push_owner_methods(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol
                         right: Expr::new(
                             Span::synthetic(),
                             ExprNode::BoolOp {
-                                op: BoolOpKind::And,
+                                op: BoolOpKind::Or,
                                 surface: BoolOpSurface::default(),
-                                left: eq_zero(no_arg_send(ivar(cache.as_str()), "id")),
-                                right: no_arg_send(
-                                    no_arg_send(ivar(cache.as_str()), "body"),
-                                    "blank?",
+                                left: Expr::new(
+                                    Span::synthetic(),
+                                    ExprNode::BoolOp {
+                                        op: BoolOpKind::And,
+                                        surface: BoolOpSurface::default(),
+                                        left: eq_zero(no_arg_send(ivar(cache.as_str()), "id")),
+                                        right: no_arg_send(
+                                            no_arg_send(ivar(cache.as_str()), "body"),
+                                            "blank?",
+                                        ),
+                                    },
+                                ),
+                                right: Expr::new(
+                                    Span::synthetic(),
+                                    ExprNode::BoolOp {
+                                        op: BoolOpKind::And,
+                                        surface: BoolOpSurface::default(),
+                                        left: Expr::new(
+                                            Span::synthetic(),
+                                            ExprNode::BoolOp {
+                                                op: BoolOpKind::And,
+                                                surface: BoolOpSurface::default(),
+                                                left: no_arg_send(ivar(cache.as_str()), "persisted?"),
+                                                right: Expr::new(
+                                                    Span::synthetic(),
+                                                    ExprNode::Send {
+                                                        recv: Some(no_arg_send(ivar(cache.as_str()), "record_id")),
+                                                        method: Symbol::from("=="),
+                                                        args: vec![ivar("id")],
+                                                        block: None,
+                                                        parenthesized: false,
+                                                    },
+                                                ),
+                                            },
+                                        ),
+                                        right: no_arg_send(
+                                            no_arg_send(ivar(cache.as_str()), "changed?"),
+                                            "!",
+                                        ),
+                                    },
                                 ),
                             },
                         ),

@@ -18,6 +18,14 @@ use crate::ident::{ClassId, Symbol, TableRef};
 use crate::span::Span;
 use crate::ty::{FnTy, Row, Ty};
 
+/// The `ActiveModel` modules that bring `valid?`/`errors`: a class with no
+/// superclass that includes one is a tableless model. (`Model` is `API` and
+/// attribute readers by name, and `API` includes `Validations`.)
+pub(crate) const ACTIVE_MODEL_VALIDATIONS: &[&str] = &["Validations", "Model", "API"];
+
+/// Those that bring the attribute-hash constructor too.
+pub(crate) const ACTIVE_MODEL_CONSTRUCTOR: &[&str] = &["Model", "API"];
+
 /// A source comment preserved through the pipeline. We inline comments
 /// on the owning IR node (`leading_comments` / `trailing_comment` fields)
 /// rather than keep a side-table keyed by node identity the way ruby2js
@@ -102,6 +110,12 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub enum_defaults: IndexMap<Symbol, crate::expr::Literal>,
 
+    /// `enum :status, …, validate: true` (Rails 7.1): the columns whose
+    /// writer keeps an unknown value for the enum's inclusion validation
+    /// to reject, instead of raising ArgumentError.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_validated: Vec<Symbol>,
+
     /// `attribute :column, default: v` over one of the table's own columns:
     /// the value an unset attribute of a new record starts at, which Rails
     /// prefers over the column default (`ingest::column_attribute_defaults`).
@@ -130,6 +144,14 @@ pub struct Model {
     /// attributes). Stamped by `lower::record_clone` after analysis; the Ruby-family model lowering reads it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shares_attributes_with_clones: bool,
+    /// activerecord-import's `import` is called on this model (or on one of its STI relatives). Stamped by
+    /// `lower::activerecord_import` after analysis; the Ruby-family model lowering reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported_by_gem: bool,
+    /// Rails runs this model's transaction callbacks in reverse declared order: the app's `config.load_defaults` is
+    /// before 7.1, or it sets `active_record.run_after_transaction_callbacks_in_order_defined = false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commit_callbacks_reversed: bool,
 
     /// `serialize … coder: Const` paths that resolve to a program class with its own `load` and `dump` (stamped by
     /// `lower::serialize::stamp_singleton_coders` at the end of ingest). Only these are claimed as coder classes.
@@ -157,6 +179,12 @@ pub struct Model {
     /// Spans of the class-body calls `ingest::class_macros` refused and reported itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_class_macros: Vec<crate::span::Span>,
+
+    /// Spans of `encrypts` calls in `body` that `lower::encrypts::stamp_declined_encrypts`
+    /// declined because the model inherits/extends an app-defined `encrypts` or because a
+    /// named column is missing from the table or has an unsupported column type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declined_encrypts: Vec<crate::span::Span>,
 
     /// The catalog entries this model's messages can reach, its i18n
     /// scope and lookup keys; stamped by `i18n::stamp_models`. Default
@@ -466,6 +494,15 @@ impl ModelBodyItem {
     }
 }
 
+/// What `belongs_to :x, counter_cache: …` updates on the parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CounterCache {
+    /// `counter_cache: true` — updates `<table_name>_count` on the parent.
+    Default,
+    /// `counter_cache: :custom_count` — updates the named counter column.
+    Column(Symbol),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Association {
@@ -508,6 +545,11 @@ pub enum Association {
         /// ([[feedback_self_describing_ir]]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         touch: Option<Touch>,
+        /// `belongs_to :board, counter_cache: true` / `:custom_count` — Rails
+        /// increments the parent's counter column on create, decrements on
+        /// destroy, and moves the count on foreign-key update.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counter_cache: Option<CounterCache>,
         /// `belongs_to`/`delegated_type` `foreign_type:` — column that
         /// stores the associated class name. `None` means `<name>_type`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -657,6 +699,17 @@ impl Association {
         }
     }
 
+    /// The model its records are, which a polymorphic `belongs_to` does not name.
+    pub fn target(&self) -> Option<&ClassId> {
+        match self {
+            Association::BelongsTo { polymorphic: true, .. } => None,
+            Association::BelongsTo { target, .. }
+            | Association::HasMany { target, .. }
+            | Association::HasOne { target, .. }
+            | Association::HasAndBelongsToMany { target, .. } => Some(target),
+        }
+    }
+
     /// The declared `primary_key:` option, if any. For `has_one` /
     /// `has_many` it names the OWNER column the foreign key matches;
     /// for `belongs_to` it names the TARGET column the foreign key
@@ -762,9 +815,10 @@ pub enum ValidationRule {
         allow_nil: Option<bool>,
     },
     /// `uniqueness: true` / `{ scope:, case_sensitive:, allow_nil:,
-    /// allow_blank: }`. `scope` holds the names as written; an
+    /// allow_blank:, conditions: }`. `scope` holds the names as written; an
     /// association name resolves to its foreign key when the check is
     /// built. `case_sensitive: false` compares `LOWER(col) = LOWER(value)`.
+    /// `conditions:` runs against the uniqueness relation before `exists?`.
     Uniqueness {
         scope: Vec<Symbol>,
         case_sensitive: bool,
@@ -772,6 +826,8 @@ pub enum ValidationRule {
         allow_nil: bool,
         #[serde(default)]
         allow_blank: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conditions: Option<UniquenessConditions>,
     },
     Length {
         min: Option<u32>,
@@ -803,6 +859,9 @@ pub enum ValidationRule {
         /// so JSON written before this field existed still loads.
         #[serde(default)]
         flags: String,
+        /// `without:` — valid when the value does NOT match `pattern`.
+        #[serde(default)]
+        without: bool,
         /// `allow_nil:` / `allow_blank:`, from the validator's own hash
         /// or the call (the hash wins). `None` is unset: Rails then
         /// matches a nil or blank value's `to_s` like any other.
@@ -824,6 +883,11 @@ pub enum ValidationRule {
         gte: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lte: Option<f64>,
+        /// `equal_to:` / `other_than:`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eq: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        other_than: Option<f64>,
         /// `allow_nil:` / `allow_blank:`, from the validator's own hash
         /// or the call (the hash wins). `None` is unset: Rails then
         /// validates a nil or blank value like any other.
@@ -875,6 +939,16 @@ pub enum ValidationRule {
     },
 }
 
+/// The callable passed to `uniqueness: { conditions: -> { … } }` (or
+/// `->(record) { … }`). Evaluated on the uniqueness check's `Relation`
+/// (with `param`, when given, bound to the record being validated).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UniquenessConditions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<Symbol>,
+    pub body: Expr,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scope {
     pub name: Symbol,
@@ -897,11 +971,19 @@ pub struct Callback {
     /// `parse_callback`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<CallbackOn>,
+    /// The further lifecycles of an `on: [:create, :update]` list, `on` holding its first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_on: Vec<CallbackOn>,
     pub condition: Option<Expr>,
+    /// `prepend: true` — prepends each target to the front of a `before_*`
+    /// callback chain (ahead of `dependent:` destroy hooks and earlier
+    /// callbacks), matching Rails' `set_callback(..., prepend: true)`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prepend: bool,
 }
 
 /// The `on:` restriction on a lifecycle callback declaration.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallbackOn {
     Create,
@@ -935,6 +1017,8 @@ pub enum CallbackHook {
     /// `after_initialize :set_salt` — runs on construction and on load,
     /// the same `def after_initialize` the block form lowers to.
     AfterInitialize,
+    /// `after_touch :note_presence` — runs after `touch` / `touch_later`.
+    AfterTouch,
 }
 
 /// A formal parameter on a `MethodDef`. Carries the parameter name, an
@@ -1264,6 +1348,11 @@ pub struct LibraryClass {
     /// emitter to re-derive it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nullable_columns: Vec<Symbol>,
+    /// Segments of this class's own name that the source never opened as a lexical scope. A compact
+    /// `module Jquery::Rails` goes through `Jquery` and `Rails`, yet its body is inside only `Jquery::Rails`, so
+    /// a bare `Rails` there is the top-level one. Emitters that nest every segment need this to keep that reading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unopened_name_segments: Vec<Symbol>,
     /// Provenance tag for synthesized classes. `None` for source-derived
     /// classes; populated when the lowerer creates per-resource
     /// specializations (e.g. `<Model>Row`, `<Resource>Params`) so future
@@ -1342,6 +1431,16 @@ impl LibraryClass {
         }
     }
 
+    /// The subclass a generated base serves: `X` for the base of a
+    /// `class X < Struct.new(…)` or `class X < Data.define(…)`.
+    pub(crate) fn generated_base_owner(&self) -> Option<&Symbol> {
+        match &self.origin {
+            Some(LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner),
+            Some(LibraryClassOrigin::DataDefine { superclass_of, .. }) => superclass_of.as_ref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn data_class_constant(&self, index: usize) -> bool {
         matches!(&self.origin, Some(LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) if index >= *start)
     }
@@ -1399,6 +1498,9 @@ pub struct RepresentableField {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "template", rename_all = "snake_case")]
 pub enum LibraryClassOrigin {
+    /// The `has_one` builders of a model (ruby family), in the module the model includes first, as Rails'
+    /// GeneratedAssociationMethods: the model's own methods and its concerns override them and reach them by `super`.
+    GeneratedAssociationMethods,
     /// Methods lifted from a constant-assigned `Data.define` block. The call span
     /// links this class to its owner's constant so emission restores the block
     /// without changing its declaration order or lexical scope.
@@ -1488,6 +1590,10 @@ pub enum LibraryClassOrigin {
         span: Span,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class_constant_start: Option<usize>,
+        /// The full path of `X` when this is the generated base of a
+        /// `class X < Data.define(:a, :b)`, as `StructSuperclass`'s `owner`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        superclass_of: Option<Symbol>,
     },
     /// The `Oj` stand-in an app under `Oj.mimic_JSON` reaches (`ingest::oj`).
     Oj,
@@ -1652,6 +1758,33 @@ pub struct Controller {
     /// controller sets one (`ingest::controller_csp`). `process_action` then writes the header after the chain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub csp_header: bool,
+    /// Enclosing lexical module/class nesting from source (`Module.nesting`,
+    /// innermost enclosing namespace first, excluding the controller itself).
+    /// Preserved separately from `name` because `class Admin::WidgetsController`
+    /// and `module Admin; class WidgetsController` have different constant
+    /// lookup rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enclosing_nesting: Vec<String>,
+    /// Source-ordered constant invalidation barriers captured during Prism
+    /// ingest for statements not kept as `ControllerBodyItem::Unknown` (such as
+    /// nested `module`/`class` bodies), replayed by IR passes walking `body`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_const_barriers: Vec<ScopeConstBarrier>,
+}
+
+/// Side-channel constant invalidations from a controller statement that does
+/// not appear as `ControllerBodyItem::Unknown` in `Controller.body`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScopeConstBarrier {
+    pub span: Span,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_names: Vec<Symbol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<Symbol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mutated: Vec<Symbol>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_all: bool,
 }
 
 /// An empty-bodied class beside a controller (`class X < Parent; end`).
@@ -1939,10 +2072,10 @@ pub struct Filter {
     /// Lambda/proc-form `unless:` guard body, negated at the call site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unless_cond_expr: Option<Expr>,
-    /// An `if:`/`unless:` whose value ingest could not read (an Array, a
-    /// callable object): the filter may not run, but no predicate is
-    /// carried, so the dispatch chain still calls it unguarded. Analysis
-    /// that relies on a filter running treats it as guarded.
+    /// An `if:`/`unless:` whose value ingest could not read (a constant, a
+    /// callable object): an ingest gap, and under survey the dispatch
+    /// chain still calls the filter unguarded. Analysis that relies on a
+    /// filter running treats it as guarded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread_guard: bool,
     /// An options container ingest could not decode completely. It may
@@ -2590,12 +2723,39 @@ pub struct TestModule {
     /// import-stripper, so the field is informational only there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub includes: Vec<ClassId>,
+    /// `Model.prepend(Hooks)` in the test class body, Hooks a module of
+    /// `inner_classes` (one the body declared, or the one a block
+    /// callback such as `Model.after_create { … }` became), as (model,
+    /// module, statement) in source order. Ruby runs the statement as the
+    /// class body loads, so the model keeps the module for the rest of
+    /// the run. The ruby-family emit writes it after the hoisted modules;
+    /// a target that cannot reopen a model from a test reports it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prepends: Vec<(ClassId, ClassId, Span)>,
     /// Set when the class derives from a base the emitted tests have no
     /// harness for: that base, resolved (or the class itself, for a
     /// reopen of a class already left out). Its body is not read, and
     /// the app ingest leaves it out with a warning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unharnessed: Option<ClassId>,
+    /// Top-level `load` statements (including `load ... unless defined?(Const)`)
+    /// at file scope outside the test class body — e.g. script tests that load a
+    /// standalone Ruby script before declaring the test class. Replayed at file
+    /// scope on CRuby before the test class body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_level_loads: Vec<Expr>,
+    /// Top-level `require Rails.root.join("db/migrate/...")` /
+    /// `require_relative ".../db/migrate/..."` targets (root-relative
+    /// paths without `.rb`) loaded by this test file. Emitted on CRuby
+    /// where raw `db/migrate/*.rb` files are carried beside the tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_requires: Vec<String>,
+    /// Top-level bare gem/library `require "..."` statements written in this
+    /// test file (e.g. `require "puma"`, `require "puma/server"`), excluding
+    /// test-harness and Rails framework entries. Re-emitted on CRuby when the
+    /// gem is available in the app's bundle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gem_requires: Vec<String>,
 }
 
 impl TestModule {

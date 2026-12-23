@@ -43,6 +43,87 @@ class Object
   def deep_dup
     ActiveSupport.deep_dup(self)
   end
+
+  # ActiveSupport's `Object#in?` (core_ext/object/inclusion.rb).
+  unless method_defined?(:in?)
+    def in?(another_object)
+      another_object.include?(self)
+    rescue NoMethodError
+      raise ArgumentError.new("The parameter passed to #in? must respond to #include?")
+    end
+  end
+end
+
+class Array
+  unless respond_to?(:wrap)
+    def self.wrap(object)
+      if object.nil?
+        []
+      elsif object.respond_to?(:to_ary)
+        object.to_ary || [object]
+      else
+        [object]
+      end
+    end
+  end
+end
+
+class Numeric
+  unless method_defined?(:to_fs)
+    def to_fs(format = :default, options = {})
+      case format
+      when :delimited
+        delimiter = options.fetch(:delimiter, ",")
+        separator = options.fetch(:separator, ".")
+        parts = to_s.split(".", 2)
+        parts[0] = parts[0].gsub(/(\d)(?=(\d{3})+(?!\d))/, "\\1#{delimiter}")
+        parts.join(separator)
+      when :rounded
+        precision = options.fetch(:precision, 3)
+        Kernel.format("%.#{precision}f", to_f)
+      when :percentage
+        precision = options.fetch(:precision, 3)
+        "#{Kernel.format("%.#{precision}f", to_f)}%"
+      else
+        to_s
+      end
+    end
+  end
+end
+
+module ActiveSupport
+  module Inflector
+    unless respond_to?(:transliterate)
+      def self.transliterate(string, replacement = "?")
+        s = string.to_s
+        return s.dup if s.ascii_only?
+        s.gsub(String::TRANSLITERATE_RE, String::TRANSLITERATE_MAP)
+         .gsub(/[^\x00-\x7F]/, replacement.to_s)
+      end
+    end
+  end
+end
+
+if defined?(Rails)
+  module Rails
+    unless respond_to?(:logger=)
+      def self.logger=(value)
+        @logger = value
+      end
+    end
+
+    if defined?(Rails::AppPath)
+      class AppPath
+        unless method_defined?(:each_filename)
+          def each_filename(&block)
+            return enum_for(:each_filename) unless block_given?
+            to_s.split("/").reject(&:empty?).each(&block)
+            nil
+          end
+        end
+      end
+    end
+  end
 end
 
 # `compact_blank` (core_ext/enumerable.rb + core_ext/hash.rb) — the
@@ -64,6 +145,22 @@ module Enumerable
   def compact_blank
     reject(&:blank?)
   end
+
+  def many?(&block)
+    cnt = 0
+    if block
+      any? do |*elements|
+        cnt += 1 if yield(*elements)
+        cnt > 1
+      end
+    else
+      any? { (cnt += 1) > 1 }
+    end
+  end
+
+  def exclude?(object)
+    !include?(object)
+  end
 end
 
 class Hash
@@ -72,6 +169,19 @@ class Hash
   # which is how campfire's `SetCurrentRequest` builds default_url_options.
   def compact_blank
     reject { |_k, v| v.blank? }
+  end
+
+  # ActiveSupport `Hash#except!` (core_ext/hash/except.rb): deletes the given
+  # keys in place and returns self.
+  def except!(*keys)
+    keys.each { |k| delete(k) }
+    self
+  end unless method_defined?(:except!)
+
+  # Rails' `Hash#to_query(namespace = nil)` (core_ext/object/to_query.rb),
+  # delegating to the ruby family's nested/sorted query serializer.
+  def to_query(namespace = nil)
+    ActionView::ViewHelpers.to_query_pairs(self, namespace.nil? ? "" : namespace.to_s)
   end
 end
 
@@ -84,6 +194,18 @@ end
 # carries safety across the value boundaries it can't — a `raw()`
 # label threaded through an app helper's parameter into `link_to`, or
 # a model method that ends in `.html_safe` (lobsters' Hat#to_html_label).
+class Object
+  def html_safe?
+    false
+  end unless method_defined?(:html_safe?)
+end
+
+class Numeric
+  def html_safe?
+    true
+  end
+end
+
 class SafeString < String
   def initialize(value)
     super(value)
@@ -115,13 +237,102 @@ class SafeString < String
 
   # Rails' `SafeBuffer#safe_concat`: appended as it is, the buffer still safe.
   def safe_concat(value)
-    concat(value.to_s)
+    String.instance_method(:concat).bind_call(self, value.to_s)
+  end
+
+  # Rails' `SafeBuffer#<<` / `concat` / `replace` / `insert` / `prepend` / `[]=`:
+  # escape untrusted writes while the buffer is safe, matching `safe_string_spinel.rb`.
+  def <<(other)
+    return super unless html_safe?
+    super(ActionView::ViewHelpers.html_escape(other))
+  end
+
+  def concat(*others)
+    return super unless html_safe?
+    super(*others.map { |o| ActionView::ViewHelpers.html_escape(o) })
+  end
+
+  def replace(other)
+    return super unless html_safe?
+    super(ActionView::ViewHelpers.html_escape(other))
+  end
+
+  def insert(index, other)
+    return super unless html_safe?
+    super(index, ActionView::ViewHelpers.html_escape(other))
+  end
+
+  def prepend(*others)
+    return super unless html_safe?
+    super(*others.map { |o| ActionView::ViewHelpers.html_escape(o) })
+  end
+
+  def []=(*args)
+    return super unless html_safe?
+    val = args.pop
+    super(*args, ActionView::ViewHelpers.html_escape(val))
+  end
+
+  # Rails' SafeBuffer marks itself unsafe on in-place mutations (`UNSAFE_STRING_METHODS`
+  # and `bytesplice`) so untrusted replacements cannot bypass escaping.
+  UNSAFE_STRING_METHODS = %w[
+    capitalize chomp chop delete delete_prefix delete_suffix
+    downcase lstrip next reverse rstrip scrub squeeze strip
+    succ swapcase tr tr_s unicode_normalize upcase
+  ].freeze
+
+  UNSAFE_STRING_METHODS.each do |unsafe_method|
+    next unless String.method_defined?(:"#{unsafe_method}!")
+    define_method(:"#{unsafe_method}!") do |*args|
+      @html_safe = false
+      super(*args)
+    end
+  end
+
+  def bytesplice(*args)
+    @html_safe = false
+    super
+  end
+
+  # Rails' SafeBuffer marks itself unsafe on in-place pattern replacements
+  # while forwarding `$~` to replacement blocks so `$1` and `Regexp.last_match`
+  # match inherited String#sub! / #gsub!.
+  def sub!(*args, &block)
+    @html_safe = false
+    if block
+      super(*args) do |*params|
+        set_block_back_references(block, $~)
+        block.call(*params)
+      end
+    else
+      super
+    end
+  end
+
+  def gsub!(*args, &block)
+    @html_safe = false
+    if block
+      super(*args) do |*params|
+        set_block_back_references(block, $~)
+        block.call(*params)
+      end
+    else
+      super
+    end
   end
 
   # Rails' `SafeBuffer#+`: still safe, the other side escaped unless it is safe too (a builder's `label + text_field`).
   def +(other)
     return String.new(self) + other.to_s unless html_safe?
     SafeString.new(String.new(self) + ActionView::ViewHelpers.html_escape(other))
+  end
+
+  private
+
+  def set_block_back_references(block, match_data)
+    block.binding.eval("proc { |m| $~ = m }").call(match_data)
+  rescue ArgumentError
+    # C-level Proc has no Ruby binding.
   end
 end
 
@@ -133,6 +344,11 @@ class String
   # AS specializes String#blank? to treat whitespace-only as blank.
   def blank?
     empty? || match?(/\A[[:space:]]*\z/)
+  end
+
+  # Rails' non-destructive form returns a squished copy (and marks a SafeString unsafe).
+  def squish
+    dup.squish!
   end
 
   # Rails' destructive form returns the receiver even when unchanged.
@@ -218,27 +434,124 @@ class String
     end
   end
 
-  # AS `parameterize`: downcase, squash non-alphanumerics to the
-  # separator, collapse runs, trim edges. (No transliteration pass —
-  # the corpus titles are ASCII; non-ASCII chars drop like Rails'
-  # post-transliterate "?" placeholders do under gsub.)
-  def parameterize(separator: "-")
-    # Default-separator fast path: literal regexes are compiled once and
-    # cached per call-site, where the general path below rebuilds two
-    # regexes from `Regexp.escape(separator)` on every call. `separator`
-    # is "-" for essentially every caller (Story#title_as_url et al.),
-    # so this halves both the time and the allocations of the hottest
-    # parameterize sites while staying byte-identical.
+  # AS `upcase_first` / `downcase_first` for receivers inference could not
+  # prove a String; typed String calls lower directly to `ActiveSupport.upcase_first`.
+  def upcase_first
+    return +"" if empty?
+    self[0].upcase + self[1..].to_s
+  end
+
+  def downcase_first
+    return +"" if empty?
+    self[0].downcase + self[1..].to_s
+  end
+
+  # AS `parameterize`: transliterate accented Latin characters, downcase (unless
+  # `preserve_case: true`), squash non-alphanumerics to the separator, collapse
+  # runs, and trim edges. Keeps the zero-transliteration ASCII fast path.
+  TRANSLITERATE_MAP = {
+    "À" => "A", "Á" => "A", "Â" => "A", "Ã" => "A", "Ä" => "A", "Å" => "A", "Æ" => "AE",
+    "Ç" => "C", "È" => "E", "É" => "E", "Ê" => "E", "Ë" => "E",
+    "Ì" => "I", "Í" => "I", "Î" => "I", "Ï" => "I", "Ð" => "D", "Ñ" => "N",
+    "Ò" => "O", "Ó" => "O", "Ô" => "O", "Õ" => "O", "Ö" => "O", "Ø" => "O",
+    "Ù" => "U", "Ú" => "U", "Û" => "U", "Ü" => "U", "Ý" => "Y", "Þ" => "Th", "ß" => "ss",
+    "à" => "a", "á" => "a", "â" => "a", "ã" => "a", "ä" => "a", "å" => "a", "æ" => "ae",
+    "ç" => "c", "è" => "e", "é" => "e", "ê" => "e", "ë" => "e",
+    "ì" => "i", "í" => "i", "î" => "i", "ï" => "i", "ð" => "d", "ñ" => "n",
+    "ò" => "o", "ó" => "o", "ô" => "o", "õ" => "o", "ö" => "o", "ø" => "o",
+    "ù" => "u", "ú" => "u", "û" => "u", "ü" => "u", "ý" => "y", "þ" => "th", "ÿ" => "y",
+    "Œ" => "OE", "œ" => "oe", "Š" => "S", "š" => "s", "Ÿ" => "Y", "Ž" => "Z", "ž" => "z",
+    "Ł" => "L", "ł" => "l", "Ń" => "N", "ń" => "n", "Ś" => "S", "ś" => "s", "Ź" => "Z", "ź" => "z", "Ż" => "Z", "ż" => "z"
+  }.freeze
+  TRANSLITERATE_RE = /[#{Regexp.escape(TRANSLITERATE_MAP.keys.join)}]/
+
+  def parameterize(separator: "-", preserve_case: false)
+    base = ascii_only? ? self : gsub(TRANSLITERATE_RE, TRANSLITERATE_MAP)
+    base = base.downcase unless preserve_case
+    pattern = preserve_case ? /[^a-zA-Z0-9\-_]+/ : /[^a-z0-9\-_]+/
     if separator == "-"
-      return downcase
-        .gsub(/[^a-z0-9\-_]+/, "-")
+      return base
+        .gsub(pattern, "-")
         .gsub(/-{2,}/, "-")
         .gsub(/\A-|-\z/, "")
     end
-    downcase
-      .gsub(/[^a-z0-9\-_]+/, separator)
-      .gsub(/#{Regexp.escape(separator)}{2,}/, separator)
-      .gsub(/\A#{Regexp.escape(separator)}|#{Regexp.escape(separator)}\z/, "")
+    sep_re = Regexp.escape(separator)
+    base
+      .gsub(pattern, separator)
+      .gsub(/#{sep_re}{2,}/, separator)
+      .gsub(/\A#{sep_re}|#{sep_re}\z/, "")
+  end
+
+  # ActiveSupport's `String#first`, `last`, `from`, `to` (core_ext/string/access.rb).
+  unless method_defined?(:first)
+    def first(limit = 1)
+      if limit == 0
+        ""
+      elsif limit >= size
+        dup
+      elsif limit < 0
+        raise ArgumentError, "negative limit"
+      else
+        slice(0, limit)
+      end
+    end
+  end
+
+  unless method_defined?(:last)
+    def last(limit = 1)
+      if limit == 0
+        ""
+      elsif limit >= size
+        dup
+      elsif limit < 0
+        raise ArgumentError, "negative limit"
+      else
+        slice(-limit, limit)
+      end
+    end
+  end
+
+  unless method_defined?(:from)
+    def from(position)
+      self[position..-1]
+    end
+  end
+
+  unless method_defined?(:to)
+    def to(position)
+      self[0..position]
+    end
+  end
+end
+
+# ActiveSupport's `Enumerable#index_by` and `Enumerable#index_with`
+# (core_ext/enumerable.rb).
+module Enumerable
+  unless method_defined?(:index_by)
+    def index_by
+      return to_enum(:index_by) { size if respond_to?(:size) } unless block_given?
+      result = {}
+      each { |elem| result[yield(elem)] = elem }
+      result
+    end
+  end
+
+  unless method_defined?(:index_with)
+    INDEX_WITH_DEFAULT = Object.new.freeze
+
+    def index_with(default = INDEX_WITH_DEFAULT)
+      if block_given?
+        result = {}
+        each { |elem| result[elem] = yield(elem) }
+        result
+      elsif !INDEX_WITH_DEFAULT.equal?(default)
+        result = {}
+        each { |elem| result[elem] = default }
+        result
+      else
+        to_enum(:index_with) { size if respond_to?(:size) }
+      end
+    end
   end
 end
 
@@ -431,6 +744,12 @@ class String
     end
   end
 
+  unless method_defined?(:dasherize)
+    def dasherize
+      tr("_", "-")
+    end
+  end
+
   unless method_defined?(:demodulize)
     def demodulize
       (i = rindex("::")) ? self[(i + 2)..] : dup
@@ -497,6 +816,38 @@ class Array
     def extract_options!
       last.is_a?(Hash) && last.extractable_options? ? pop : {}
     end
+  end
+
+  # When an app helper or test passes an already-materialized Array into a
+  # method expecting a Relation that calls `find_each`, iterate cleanly.
+  unless method_defined?(:find_each)
+    def find_each(start: nil, finish: nil, batch_size: 1000, error_on_ignore: nil, order: :asc, &block)
+      return enum_for(:find_each, start: start, finish: finish, batch_size: batch_size, error_on_ignore: error_on_ignore, order: order) unless block_given?
+      each(&block)
+    end
+  end
+end
+
+# ActiveSupport's Numeric byte-size helpers (core_ext/numeric/bytes.rb):
+# `5.megabytes`, `1.megabyte`, `512.kilobytes`, etc.
+class Numeric
+  unless method_defined?(:bytes)
+    def bytes = self
+    alias_method :byte, :bytes
+    def kilobytes = self * 1024
+    alias_method :kilobyte, :kilobytes
+    def megabytes = self * 1024**2
+    alias_method :megabyte, :megabytes
+    def gigabytes = self * 1024**3
+    alias_method :gigabyte, :gigabytes
+    def terabytes = self * 1024**4
+    alias_method :terabyte, :terabytes
+    def petabytes = self * 1024**5
+    alias_method :petabyte, :petabytes
+    def exabytes = self * 1024**6
+    alias_method :exabyte, :exabytes
+    def zettabytes = self * 1024**7
+    alias_method :zettabyte, :zettabytes
   end
 end
 
@@ -757,5 +1108,944 @@ unless ERB::Util.respond_to?(:json_escape)
     def self.json_escape(s)
       ActiveSupport.json_escape(s.to_s)
     end
+  end
+end
+
+# CRuby `Pathname` parity for `Rails::AppPath` (`Rails.root` / `Rails.root.join(...)`):
+# shared `runtime/ruby/rails.rb` keeps the minimal strict-target subset; on CRuby,
+# delegate standard Pathname metadata/IO/path methods to stdlib `Pathname`.
+require "pathname"
+if defined?(Rails::AppPath)
+  module Rails
+    class AppPath
+      def to_pathname
+        Pathname.new(@base)
+      end
+
+      def mtime
+        File.mtime(@base)
+      end
+
+      def atime
+        File.atime(@base)
+      end
+
+      def ctime
+        File.ctime(@base)
+      end
+
+      def birthtime
+        File.birthtime(@base)
+      end
+
+      def size
+        File.size(@base)
+      end
+
+      def size?
+        File.size?(@base)
+      end
+
+      def stat
+        File.stat(@base)
+      end
+
+      def lstat
+        File.lstat(@base)
+      end
+
+      def empty?
+        to_pathname.empty?
+      end
+
+      def zero?
+        File.zero?(@base)
+      end
+
+      def readable?
+        File.readable?(@base)
+      end
+
+      def writable?
+        File.writable?(@base)
+      end
+
+      def executable?
+        File.executable?(@base)
+      end
+
+      def symlink?
+        File.symlink?(@base)
+      end
+
+      def extname
+        File.extname(@base)
+      end
+
+      def read(*args, **kwargs)
+        args.empty? && kwargs.empty? ? File.read(@base) : File.read(@base, *args, **kwargs)
+      end
+
+      def binread(*args)
+        File.binread(@base, *args)
+      end
+
+      def write(*args, **kwargs)
+        File.write(@base, *args, **kwargs)
+      end
+
+      def binwrite(*args)
+        File.binwrite(@base, *args)
+      end
+
+      def delete
+        to_pathname.delete
+      end
+      alias unlink delete
+
+      def mkpath
+        to_pathname.mkpath
+        self
+      end
+
+      def mkdir(*args)
+        Dir.mkdir(@base, *args)
+      end
+
+      def rmdir
+        Dir.rmdir(@base)
+      end
+
+      def rmtree
+        to_pathname.rmtree
+      end
+
+      def open(*args, **kwargs, &block)
+        File.open(@base, *args, **kwargs, &block)
+      end
+
+      def each_line(*args, **kwargs, &block)
+        File.foreach(@base, *args, **kwargs, &block)
+      end
+
+      def basename(*args)
+        AppPath.new(to_pathname.basename(*args).to_s)
+      end
+
+      def dirname
+        AppPath.new(File.dirname(@base))
+      end
+
+      def parent
+        AppPath.new(to_pathname.parent.to_s)
+      end
+
+      def realpath(basedir = nil)
+        AppPath.new(to_pathname.realpath(basedir).to_s)
+      end
+
+      def realdirpath(basedir = nil)
+        AppPath.new(to_pathname.realdirpath(basedir).to_s)
+      end
+
+      def relative_path_from(other)
+        base = other.is_a?(AppPath) ? other.to_pathname : Pathname.new(other.to_s)
+        AppPath.new(to_pathname.relative_path_from(base).to_s)
+      end
+
+      def sub_ext(ext)
+        AppPath.new(to_pathname.sub_ext(ext).to_s)
+      end
+
+      def sub(*args, &block)
+        AppPath.new(to_pathname.sub(*args, &block).to_s)
+      end
+
+      def cleanpath
+        AppPath.new(to_pathname.cleanpath.to_s)
+      end
+
+      def children(with_directory = true)
+        to_pathname.children(with_directory).map { |p| AppPath.new(p.to_s) }
+      end
+
+      def glob(pattern, *args, &block)
+        if block_given?
+          to_pathname.glob(pattern, *args) { |p| yield AppPath.new(p.to_s) }
+        else
+          to_pathname.glob(pattern, *args).map { |p| AppPath.new(p.to_s) }
+        end
+      end
+
+      def ==(other)
+        return @base == other.to_s if other.is_a?(AppPath) || other.is_a?(Pathname)
+        false
+      end
+
+      def eql?(other)
+        other.is_a?(AppPath) && @base == other.to_s
+      end
+
+      def hash
+        @base.hash
+      end
+
+      def <=>(other)
+        return to_pathname <=> other.to_pathname if other.is_a?(AppPath)
+        return to_pathname <=> other if other.is_a?(Pathname)
+        nil
+      end
+    end
+  end
+end
+
+# I18n.transliterate backed by ActiveSupport::Inflector.transliterate
+# (accepting the I18n gem's keyword arguments such as `replacement:` and `locale:`).
+module I18n
+  unless respond_to?(:transliterate)
+    def self.transliterate(string, locale: nil, replacement: nil, **_options)
+      ActiveSupport::Inflector.transliterate(string.to_s, replacement.nil? ? "?" : replacement.to_s)
+    end
+  end
+end
+
+# Rails / i18n `I18n.exists?(key, locale = nil, **options)` (called by gems
+# like `json_schemer` and app code to check whether a translation key exists).
+module I18n
+  unless respond_to?(:exists?)
+    def self.exists?(key, _locale = nil, locale: nil, scope: nil, **_options)
+      target_locale = locale.nil? ? _locale : locale
+      loc = target_locale.nil? ? self.locale.to_s : locale_name(target_locale)
+      scope_str = scope_text(scope)
+      full = normalize_key(scope_str.empty? ? key.to_s : "#{scope_str}.#{key}")
+      leaves = runtime_leaves
+      nodes = runtime_nodes
+      opaque = runtime_opaque
+      runtime_chain(loc).any? do |l|
+        k = "#{l}.#{full}"
+        leaves.key?(k) || nodes.key?(k) || opaque.key?(k)
+      end
+    rescue Errno::ENOENT
+      false
+    end
+  end
+end
+
+# ActiveSupport's `core_ext/object/json.rb`: `#as_json(options = nil)` on Ruby
+# core classes so tests and app code calling `.as_json` on Hashes, Arrays,
+# Times, Dates, or scalars behave as in Rails.
+require "time"
+require "date"
+
+class Object
+  unless method_defined?(:as_json)
+    def as_json(options = nil)
+      if respond_to?(:to_hash)
+        to_hash.as_json(options)
+      else
+        h = {}
+        instance_variables.each { |iv| h[iv.to_s.delete_prefix("@")] = instance_variable_get(iv) }
+        h.as_json(options)
+      end
+    end
+  end
+end
+
+[NilClass, TrueClass, FalseClass, Numeric, String].each do |klass|
+  klass.define_method(:as_json) { |_options = nil| self } unless klass.method_defined?(:as_json, false)
+end
+
+class Symbol
+  unless method_defined?(:as_json, false)
+    def as_json(_options = nil)
+      to_s
+    end
+  end
+end
+
+module Enumerable
+  unless method_defined?(:as_json, false)
+    def as_json(options = nil)
+      to_a.as_json(options)
+    end
+  end
+end
+
+class Array
+  unless method_defined?(:as_json, false)
+    def as_json(options = nil)
+      map { |v| options ? v.as_json(options.dup) : v.as_json }
+    end
+  end
+end
+
+class Hash
+  unless method_defined?(:as_json, false)
+    def as_json(options = nil)
+      subset = if options
+        if (attrs = options[:only])
+          slice(*Array(attrs))
+        elsif (attrs = options[:except])
+          except(*Array(attrs))
+        else
+          self
+        end
+      else
+        self
+      end
+      result = {}
+      subset.each do |k, v|
+        result[k.to_s] = options ? v.as_json(options.dup) : v.as_json
+      end
+      result
+    end
+  end
+end
+
+class Time
+  unless method_defined?(:as_json, false)
+    def as_json(_options = nil)
+      if defined?(ActiveSupport::JSON) && ActiveSupport::JSON.respond_to?(:time_json)
+        ActiveSupport::JSON.time_json(self)
+      else
+        iso8601(3)
+      end
+    end
+  end
+end
+
+class Date
+  unless method_defined?(:as_json, false)
+    def as_json(_options = nil)
+      iso8601
+    end
+  end
+end
+
+# Rails' `ActionController::Parameters` (distinct from `Hash`, as in Rails 5+):
+# tests and app helpers pass `ActionController::Parameters.new(...)` into model
+# sanitizers or strong-parameter boundaries.
+module ActionController
+  unless const_defined?(:Parameters, false)
+    class Parameters
+      def initialize(parameters = {})
+        @parameters = {}
+        (parameters || {}).each do |k, v|
+          @parameters[k.to_s] = convert_value(v)
+        end
+        @permitted = false
+      end
+
+      def permitted?
+        @permitted
+      end
+
+      def permit!
+        @permitted = true
+        @parameters.each_value do |v|
+          v.permit! if v.is_a?(Parameters)
+          v.each { |item| item.permit! if item.is_a?(Parameters) } if v.is_a?(Array)
+        end
+        self
+      end
+
+      def [](key)
+        @parameters[key.to_s]
+      end
+
+      def []=(key, value)
+        @parameters[key.to_s] = convert_value(value)
+      end
+
+      def fetch(key, *args, &block)
+        @parameters.fetch(key.to_s, *args, &block)
+      end
+
+      def dig(*keys)
+        return nil if keys.empty?
+        cur = self[keys.first]
+        keys[1..].each do |k|
+          return nil if cur.nil?
+          cur = cur.is_a?(Parameters) ? cur[k] : (cur.respond_to?(:[]) ? cur[k] : nil)
+        end
+        cur
+      end
+
+      def key?(key)
+        @parameters.key?(key.to_s)
+      end
+      alias has_key? key?
+      alias include? key?
+
+      def keys
+        @parameters.keys
+      end
+
+      def values
+        @parameters.values
+      end
+
+      def empty?
+        @parameters.empty?
+      end
+
+      def blank?
+        @parameters.empty?
+      end
+
+      def present?
+        !blank?
+      end
+
+      def each(&block)
+        return enum_for(:each) unless block
+        @parameters.each(&block)
+        self
+      end
+      alias each_pair each
+
+      def slice(*keys)
+        sub = self.class.new
+        keys.each do |k|
+          ks = k.to_s
+          sub[ks] = @parameters[ks] if @parameters.key?(ks)
+        end
+        sub.permit! if @permitted
+        sub
+      end
+
+      def except(*keys)
+        drop = keys.map(&:to_s)
+        sub = self.class.new(@parameters.reject { |k, _| drop.include?(k) })
+        sub.permit! if @permitted
+        sub
+      end
+
+      def merge(other)
+        # Not `to_unsafe_h` for Parameters: the result keeps this side's permission, so an unpermitted operand has to raise here.
+        other_h = other.to_h
+        sub = self.class.new(@parameters.merge(other_h.transform_keys(&:to_s)))
+        sub.permit! if @permitted
+        sub
+      end
+
+      def require(key)
+        val = self[key]
+        if val.nil? || (val.respond_to?(:empty?) && val.empty?)
+          raise ActionController::ParameterMissing, key if defined?(ActionController::ParameterMissing)
+          raise KeyError, "param is missing or the value is empty: #{key}"
+        end
+        val
+      end
+
+      def permit(*filters)
+        out = {}
+        filters.each do |f|
+          if f.is_a?(Hash)
+            f.each do |k, v|
+              ks = k.to_s
+              next unless @parameters.key?(ks)
+              val = @parameters[ks]
+              if v.is_a?(Array) && v.empty? && val.is_a?(Array)
+                out[ks] = val.select { |item| scalar?(item) }
+              elsif v.is_a?(Array) && val.is_a?(Array)
+                out[ks] = val.filter_map { |item| item.is_a?(Parameters) ? item.permit(*v) : nil }
+              elsif v.is_a?(Array) && val.is_a?(Parameters)
+                out[ks] = val.permit(*v)
+              elsif v.is_a?(Hash) && v.empty? && val.is_a?(Parameters)
+                sub = self.class.new(val.to_unsafe_h)
+                sub.permit!
+                out[ks] = sub
+              elsif v.is_a?(Hash) && val.is_a?(Array)
+                out[ks] = val.filter_map { |item| item.is_a?(Parameters) ? item.permit(v) : nil }
+              elsif v.is_a?(Hash) && val.is_a?(Parameters)
+                out[ks] = val.permit(v)
+              end
+            end
+          else
+            ks = f.to_s
+            out[ks] = @parameters[ks] if @parameters.key?(ks) && scalar?(@parameters[ks])
+          end
+        end
+        res = self.class.new(out)
+        res.permit!
+        res
+      end
+
+      def to_unsafe_h
+        @parameters.transform_values { |v| unwrap_value(v) }
+      end
+      alias to_unsafe_hash to_unsafe_h
+
+      def to_h
+        raise "unable to convert unpermitted parameters to hash" unless @permitted
+        to_unsafe_h
+      end
+      alias to_hash to_h
+
+      def stringify_keys
+        to_unsafe_h
+      end
+
+      def as_json(options = nil)
+        to_unsafe_h.as_json(options)
+      end
+
+      def ==(other)
+        other.is_a?(Parameters) && @permitted == other.permitted? && @parameters == other.instance_variable_get(:@parameters)
+      end
+
+      def inspect
+        "#<ActionController::Parameters #{@parameters.inspect} permitted: #{@permitted}>"
+      end
+
+      private
+
+      def scalar?(v)
+        return true if v.nil? || v.is_a?(String) || v.is_a?(Symbol) || v.is_a?(Numeric) || v == true || v == false
+        return true if v.is_a?(Time) || v.is_a?(IO)
+        return true if defined?(Date) && v.is_a?(Date)
+        return true if defined?(StringIO) && v.is_a?(StringIO)
+        return true if defined?(ActionDispatch::Http::UploadedFile) && v.is_a?(ActionDispatch::Http::UploadedFile)
+        return true if defined?(Rack::Test::UploadedFile) && v.is_a?(Rack::Test::UploadedFile)
+        false
+      end
+
+      def convert_value(v)
+        case v
+        when Hash then self.class.new(v)
+        when Array then v.map { |item| convert_value(item) }
+        else v
+        end
+      end
+
+      def unwrap_value(v)
+        case v
+        when Parameters then v.to_unsafe_h
+        when Array then v.map { |item| unwrap_value(item) }
+        else v
+        end
+      end
+    end
+  end
+end
+
+# Rails 7.1+ `ActiveSupport::BroadcastLogger` subset on `Rails::Logger`:
+# `broadcast_to(*loggers)` and `stop_broadcasting_to(logger)` forward log lines
+# to attached loggers (e.g. StringIO loggers captured in tests).
+if defined?(Rails::Logger)
+  module Rails
+    class Logger
+      def broadcasts
+        @broadcasts ||= []
+      end
+
+      def broadcast_to(*loggers)
+        loggers.flatten.each { |l| broadcasts << l unless l.nil? || broadcasts.include?(l) }
+        self
+      end
+
+      def stop_broadcasting_to(logger)
+        broadcasts.delete(logger)
+        self
+      end
+
+      { debug: 0, info: 1, warn: 2, error: 3, fatal: 4 }.each do |lvl, sev|
+        orig = :"_rh_orig_#{lvl}"
+        next if method_defined?(orig)
+        alias_method orig, lvl
+        define_method(lvl) do |message = nil, &block|
+          self_accepts = lvl != :debug && (@level || 0) <= sev
+          targets = broadcasts.select do |b|
+            b.respond_to?(lvl) && (!b.respond_to?(:level) || !b.level.is_a?(Integer) || b.level <= sev)
+          end
+          return nil unless self_accepts || !targets.empty?
+          msg = message.nil? && block ? block.call : message
+          __send__(orig, msg) if self_accepts
+          targets.each { |b| b.public_send(lvl, msg) }
+          nil
+        end
+      end
+    end
+  end
+end
+
+# On CRuby, JSON request bodies and multipart uploads carry native booleans,
+# numbers, and ActionDispatch::Http::UploadedFile objects alongside Strings.
+# Keep those permitted scalars intact through `provided`, `str`, `scalar`,
+# `permitted`, and `scalar_list` (converting non-file scalars to String where
+# typed *Params factories expect Strings, and preserving UploadedFile objects
+# without `.to_s`-ing them), while keeping multiparameter parts strictly String
+# so unsupported non-String parts stay rejected.
+module Params
+  class << self
+    if method_defined?(:multiparameter_cast)
+      alias_method :__rh_multiparameter_cast, :multiparameter_cast
+
+      def multiparameter_cast(sub, key)
+        names = Params.multiparameter_names(sub, key)
+        return "" if names.any? { |name| !sub.fetch(name, nil).is_a?(String) }
+        __rh_multiparameter_cast(sub, key)
+      end
+    end
+
+    def provided(sub, key)
+      return false unless sub.key?(key)
+      value = sub.fetch(key, nil)
+      !value.nil? && !value.is_a?(Hash) && !value.is_a?(Array)
+    end
+
+    def str(sub, key, fallback)
+      return fallback unless sub.key?(key)
+      value = sub.fetch(key, nil)
+      return fallback if value.nil? || value.is_a?(Hash) || value.is_a?(Array)
+      value.is_a?(String) ? value + "" : value.to_s
+    end
+
+    def scalar(sub, key)
+      cast = Params.multiparameter_cast(sub, key)
+      return cast if cast != ""
+      return "" unless sub.key?(key)
+      value = sub.fetch(key, nil)
+      return "" if value.nil? || value.is_a?(Hash) || value.is_a?(Array)
+      return value if value.respond_to?(:original_filename)
+      value.is_a?(String) ? value + "" : value.to_s
+    end
+
+    def permitted(acc, params, key, name)
+      acc[name] = Params.scalar(params, key) if Params.provided(params, key)
+      acc
+    end
+
+    def scalar_list(sub, key)
+      out = []
+      return out unless Params.scalar_list_provided(sub, key)
+      value = sub.fetch(key, nil)
+      if value.is_a?(Array)
+        value.each do |item|
+          if item.nil?
+            out.push("")
+          elsif item.respond_to?(:original_filename)
+            out.push(item)
+          else
+            out.push(item.to_s)
+          end
+        end
+      end
+      out
+    end
+  end
+end
+
+require "digest"
+module ActiveSupport
+  unless defined?(ActiveSupport::Digest)
+    # Rails' `ActiveSupport::Digest` (activesupport/lib/active_support/digest.rb):
+    # short 32-hex-char SHA-256 digest used for cache keys and view digests.
+    module Digest
+      class << self
+        attr_writer :hash_digest_class
+
+        def hash_digest_class
+          @hash_digest_class ||= ::Digest::SHA256
+        end
+
+        def hexdigest(arg)
+          hash_digest_class.hexdigest(arg.to_s)[0, 32]
+        end
+
+        def hexdigest_from_digest(digest)
+          digest.hexdigest[0, 32]
+        end
+      end
+    end
+  end
+end
+
+# CRuby controller instrumentation for `process_action.action_controller`:
+# populates Rails 8.1's `db_runtime`, `queries_count`, `view_runtime` (only
+# when a view rendered), `status` / `exception`, `Event#cpu_time` and
+# `Event#gc_time`, and calls `controller.send(:append_info_to_payload, payload)`.
+if defined?(ActiveSupport::Notifications)
+  module ActiveSupport
+    module Notifications
+      SqlBind = Struct.new(:name, :value) unless const_defined?(:SqlBind, false)
+
+      def self.sql_binds_for(sql)
+        return [] unless sql.is_a?(String)
+        return [] unless sql.include?("=") || sql.include?("(")
+        stripped = sql.include?("'") ? sql.gsub(/'(?:''|[^'])*'/, "''") : sql
+        binds = []
+        stripped.scan(/\bIN\s*\(\s*(-?\d+(?:\s*,\s*-?\d+)*)\s*\)|=\s*(-?\d+)\b/i) do |in_list, eq_val|
+          if in_list
+            in_list.split(",").each { |n| binds << SqlBind.new(nil, n.strip.to_i) }
+          elsif eq_val
+            binds << SqlBind.new(nil, eq_val.to_i)
+          end
+        end
+        binds
+      end
+
+      class Subscriber
+        def notify(name, start, finish, wall, payload)
+          if name == "sql.active_record" && payload.is_a?(Hash) && !payload.key?(:binds)
+            payload[:binds] = ActiveSupport::Notifications.sql_binds_for(payload[:sql])
+          end
+          if @monotonic
+            @listener.call(name, start, finish, nil, payload)
+          elsif @listener.arity == 1
+            cpu_ms = Thread.current[:active_support_event_cpu_ms] || 0.0
+            gc_ms = Thread.current[:active_support_event_gc_ms] || 0.0
+            @listener.call(Event.new(name, Time.at(wall + start), Time.at(wall + finish), nil, payload, finish - start, cpu_ms, gc_ms))
+          else
+            @listener.call(name, Time.at(wall + start), Time.at(wall + finish), nil, payload)
+          end
+          nil
+        end
+      end
+
+      def self.sql(statement)
+        return nil unless @process_listening || @sql_listening || listening?("sql.active_record")
+        return nil if Thread.current[:active_support_publishing_sql] == true
+        stack = Thread.current[:active_support_process_stack]
+        frame = stack && !stack.empty? ? stack.last : nil
+        frame[:queries] += 1 if frame
+        if @sql_listening || listening?("sql.active_record")
+          Thread.current[:active_support_publishing_sql] = true
+          begin
+            start = monotonic_now
+            finish = monotonic_now
+            frame[:db_ms] += (finish - start) * 1000.0 if frame
+            publish("sql.active_record", start, finish, { sql: statement, name: "SQL" })
+          ensure
+            Thread.current[:active_support_publishing_sql] = false
+          end
+        end
+        nil
+      end
+
+      def self.render_start
+        return 0.0 unless @render_listening || @process_listening
+        depth = Thread.current[:active_support_render_depth]
+        Thread.current[:active_support_render_depth] = (depth.nil? ? 0 : depth) + 1
+        monotonic_now
+      end
+
+      def self.render_finish(name, identifier, started)
+        return nil if started == 0.0
+        depth = Thread.current[:active_support_render_depth]
+        depth = depth.nil? ? 1 : depth
+        Thread.current[:active_support_render_depth] = depth - 1
+        finish = monotonic_now
+        if depth == 1 && @process_listening
+          stack = Thread.current[:active_support_process_stack]
+          if stack && !stack.empty?
+            frame = stack.last
+            frame[:view_ms] += (finish - started) * 1000.0
+            frame[:rendered_view] = true
+          end
+        end
+        return nil unless @render_listening
+        items = Thread.current[:active_support_render_collection_depths]
+        if !items.nil? && !items.empty? && items[items.length - 1] == depth
+          counts = Thread.current[:active_support_render_collection_counts]
+          counts[counts.length - 1] = counts[counts.length - 1] + 1
+          return nil
+        end
+        publish(name, started, finish, { identifier: identifier })
+      end
+
+      def self.start_processing(controller, action, route_pattern = "")
+        Thread.current[:active_support_render_depth] = 0
+        return 0.0 unless @process_listening
+        cpu_start = begin
+          Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID, :float_millisecond)
+        rescue StandardError
+          0.0
+        end
+        gc_start = GC.respond_to?(:total_time) ? (GC.total_time / 1_000_000.0) : 0.0
+        stack = (Thread.current[:active_support_process_stack] ||= [])
+        stack.push({ db_ms: 0.0, queries: 0, view_ms: 0.0, rendered_view: false, cpu_start: cpu_start, gc_start: gc_start })
+        now = monotonic_now
+        payload = route_pattern.empty? ? { controller: controller, action: action } : { controller: controller, action: action, route_pattern: route_pattern }
+        publish("start_processing.action_controller", now, now, payload)
+        now
+      end
+
+      class Event
+        def initialize(name, start, ending, transaction_id, payload, span = nil, cpu_time = 0.0, gc_time = 0.0)
+          @name = name
+          @time = start
+          @end = ending
+          @transaction_id = transaction_id
+          @payload = payload
+          @span = if !span.nil?
+            span.to_f
+          elsif !start.nil? && !ending.nil? && ending.respond_to?(:-)
+            (ending - start).to_f
+          else
+            0.0
+          end
+          @cpu_time = cpu_time
+          @gc_time = gc_time
+        end
+      end
+
+      EXCEPTION_STATUS_CODES = {
+        "ActiveRecord::RecordNotFound" => 404,
+        "ActionController::RoutingError" => 404,
+        "AbstractController::ActionNotFound" => 404,
+        "ActionController::ParameterMissing" => 400,
+        "ActionController::BadRequest" => 400,
+        "ActionController::UnknownFormat" => 406,
+        "ActionController::MissingExactTemplate" => 406,
+        "ActiveRecord::RecordInvalid" => 422,
+        "ActiveRecord::RecordNotSaved" => 422,
+        "ActionController::InvalidAuthenticityToken" => 422,
+        "ActionController::InvalidCrossOriginRequest" => 422,
+        "ActiveRecord::StaleObjectError" => 409
+      }.freeze
+
+      def self.process_action(controller, action, started, controller_obj = nil, exception = nil)
+        return nil if started == 0.0
+        stack = Thread.current[:active_support_process_stack]
+        frame = stack && !stack.empty? ? stack.pop : nil
+        finish = monotonic_now
+        cpu_ms = if frame
+          now_cpu = begin
+            Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID, :float_millisecond)
+          rescue StandardError
+            frame[:cpu_start]
+          end
+          d = now_cpu - frame[:cpu_start]
+          d > 0.0 ? d : 0.0
+        else
+          0.0
+        end
+        gc_ms = if frame && GC.respond_to?(:total_time)
+          d = (GC.total_time / 1_000_000.0) - frame[:gc_start]
+          d > 0.0 ? d : 0.0
+        else
+          0.0
+        end
+        payload = {
+          controller: controller,
+          action: action,
+          db_runtime: frame ? frame[:db_ms] : 0.0,
+          queries_count: frame ? frame[:queries] : 0
+        }
+        payload[:view_runtime] = frame[:view_ms] if frame && frame[:rendered_view]
+        if exception
+          payload[:exception] = [exception.class.name, exception.message]
+          payload[:exception_object] = exception
+          mapped = EXCEPTION_STATUS_CODES[exception.class.name]
+          payload[:status] = mapped if mapped
+        elsif !controller_obj.nil?
+          payload[:status] = controller_obj.status
+        end
+        if !controller_obj.nil? && controller_obj.respond_to?(:append_info_to_payload, true)
+          controller_obj.send(:append_info_to_payload, payload)
+        end
+        prev_cpu = Thread.current[:active_support_event_cpu_ms]
+        prev_gc = Thread.current[:active_support_event_gc_ms]
+        Thread.current[:active_support_event_cpu_ms] = cpu_ms
+        Thread.current[:active_support_event_gc_ms] = gc_ms
+        begin
+          publish("process_action.action_controller", started, finish, payload)
+        ensure
+          Thread.current[:active_support_event_cpu_ms] = prev_cpu
+          Thread.current[:active_support_event_gc_ms] = prev_gc
+        end
+      end
+    end
+  end
+end
+
+# ActiveSupport's `Hash#assert_valid_keys(*valid_keys)` (core_ext/hash/keys.rb).
+class Hash
+  unless method_defined?(:assert_valid_keys)
+    def assert_valid_keys(*valid_keys)
+      valid_keys.flatten!
+      each_key do |k|
+        unless valid_keys.include?(k)
+          raise ArgumentError, "Unknown key: #{k.inspect}. Valid keys are: #{valid_keys.map(&:inspect).join(', ')}"
+        end
+      end
+      self
+    end
+  end
+end
+
+# Rails' `ActionText::Content#attachables`: resolve each `<action-text-attachment>`
+# node back to its attachable record in document order, batching `ActiveStorage::Blob`
+# lookups into a single query.
+if defined?(ActionText::Content)
+  module ActionText
+    class Content
+      def attachables
+        nodes = attachments
+        return [] if nodes.empty?
+
+        pre_resolved = []
+        blob_ids = []
+        nodes.each do |att|
+          built = ActionText::Content.content_type_attachable(att)
+          if !built.nil?
+            pre_resolved << built
+          else
+            pre_resolved << nil
+            if att.resolved_model_name == "ActiveStorage::Blob"
+              id = att.resolved_id
+              blob_ids << id if id && id != 0
+            end
+          end
+        end
+        blob_ids.uniq!
+
+        blobs_by_id = if !blob_ids.empty? && defined?(ActiveStorage::Blob)
+          sql = "SELECT #{ActiveStorage::Blob.columns("b")} FROM active_storage_blobs b WHERE b.id IN (#{blob_ids.map(&:to_i).join(",")})"
+          ActiveRecord.adapter.select_rows(sql).each_with_object({}) do |row, h|
+            blob = ActiveStorage::Blob.from_row(row)
+            h[blob.id] = blob
+          end
+        else
+          {}
+        end
+
+        out = []
+        nodes.each_with_index do |att, idx|
+          rec = pre_resolved[idx]
+          if rec.nil?
+            model_name = att.resolved_model_name
+            rec = if model_name == "ActiveStorage::Blob"
+              blobs_by_id[att.resolved_id] || ActionText::Attachables::MissingAttachable.new(att["sgid"])
+            else
+              att.attachable
+            end
+          end
+          out << rec unless rec.nil?
+        end
+        out
+      end
+    end
+  end
+end
+
+module ActiveSupport
+  # Rails' `ActiveSupport::CurrentAttributes.reset_all`: reset every
+  # thread-local CurrentAttributes instance (stored by `ingest::current_attributes`
+  # under `:__current_attrs_*`) after each request and around each test.
+  def self.reset_current_attributes!
+    thread = Thread.current
+    thread.keys.each do |key|
+      next unless key.to_s.start_with?("__current_attrs_")
+      instance = thread[key]
+      if instance.respond_to?(:reset)
+        instance.reset
+      else
+        thread[key] = nil
+      end
+    end
+    nil
   end
 end

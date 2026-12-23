@@ -168,11 +168,14 @@ fn collect_untyped(e: &Expr, path: &str, out: &mut Vec<String>) {
         ExprNode::Return { value } => {
             collect_untyped(value, &format!("{path}/return.value"), out)
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, block } => {
             if let Some(args) = args {
                 for (i, a) in args.iter().enumerate() {
                     collect_untyped(a, &format!("{path}/super.arg[{i}]"), out);
                 }
+            }
+            if let Some(b) = block {
+                collect_untyped(b, &format!("{path}/super.block"), out);
             }
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
@@ -779,9 +782,77 @@ fn untyped_subexpressions_baseline() {
     // MEASURED 1584 on a rolled-back record's after_rollback (#2701, 1577): `_rolled_back(kind, run_callback, pass)`
     // reads its three unseeded parameters and `_rollback_enlisted` threads the callback's error through the entries
     // (+7); the RBS-paired gate stays fully typed.
-    // MEASURED 1586 on the column dirty affixes: `attribute_change` reads the pending pair's two halves (+2); the
+    // MEASURED 1602 on running each record's after_rollback before any of its entries is restored (1584):
+    // `_rollback_enlisted` groups the entries by record and `_kinds_of`, `_rolled_back(kinds, run_callback)` and
+    // `_restore_kinds` read their unseeded parameters and block locals (+18, in active_record/connection.rb); the
     // RBS-paired gate stays fully typed.
-    const CEILING: usize = 1586;
+    // MEASURED 1614 on keeping the rollback order of each record's first callback-bearing entry and recounting a
+    // migration applied under the write lock (1602): `_rollback_enlisted`'s first pass over the untyped entries (+10,
+    // active_record/connection.rb) and `migrate`'s `applied` from `run_migration` (+2, active_record/migrator.rb); the
+    // RBS-paired gate stays fully typed.
+    // MEASURED 1616 with the column dirty affixes beside them: `attribute_change` reads the pending pair's two halves
+    // (+2); the RBS-paired gate stays fully typed.
+    // MEASURED 1624 on `enum …, validate: true` (1616): `enum_str_kept` / `enum_str_kept_or_nil`, the writers that
+    // keep an unknown value for the inclusion validation, read their unseeded `text`, `labels`, `values` and `attr`
+    // as `enum_str` does (+8, in active_record/base.rb); base.rbs types them for the RBS-paired gate.
+    // MEASURED 1631 on `update_all`'s Array form taking `Relation#substitute_binds` (named and Array binds, as
+    // `where` does) in place of `Base.sanitize_sql_array` (1624): that was the only call seeding
+    // `sanitize_sql_array` / `sanitize_sql`'s parameters, which now read as untyped on this RBS-less probe (+7, in
+    // active_record/connection.rb); the RBS-paired gate stays fully typed.
+    // MEASURED 1633 on `attributes=` beside `assign_attributes` (1631): each hands its unseeded `attributes` to the
+    // shared `_assign_attributes_hash` (+2, in active_record/connection.rb); connection.rbs types them for the
+    // RBS-paired gate.
+    // MEASURED 1645 on a killed thread's transaction rolling back and destroy/touch enlisting ahead of their
+    // after_* callback in a transaction ActiveRecord owns (1633): `transaction`'s ensure asks
+    // `Db.thread_aborting?` (+1), and destroy and touch each read `Db._txn_depth > 0` into `owned` and test it
+    // twice (+11), `Db` results that read as untyped on this RBS-less probe, as the others do (all in
+    // active_record/connection.rb); the RBS-paired gate stays fully typed.
+    // MEASURED 1647 on `sum(:col)` as Rails' SQL SUM (1645): `sum` and the new `sum_integer` share `sum_sql`, which
+    // reads its unseeded `expr` three times where `sum` read it twice, and nothing in the runtime calls
+    // `sum_integer` to seed its own (+2, in active_record/relation.rb); relation.rbs types them for the RBS-paired gate.
+    // MEASURED 1648 with `Model.sum_integer`, the class-level delegate, which hands its unseeded `expr` on as `self.sum`
+    // does (+1, in active_record/connection.rb); connection.rbs types it.
+    // MEASURED 1654 on `validate: true` over an Integer mapping (1645): `enum_int_kept` reads its unseeded `text`, `labels`,
+    // `values`, `texts` and `attr` as `enum_int` does (+9, in active_record/base.rb); base.rbs types them for the RBS-paired
+    // gate.
+    // MEASURED 1657 merging origin/main's sum_sql and sum_integer (+3) with the above.
+    // MEASURED 1662 on `ActiveRecord::Result.inserting` (1657): the inlined `insert_all` hands each given row, an
+    // attribute Hash of mixed values, to its block and keeps the Hash the block answers (+5, in
+    // active_record/connection.rb).
+    // MEASURED 1667 on `from` taking a relation and the subquery's name (1662): `from!` tests its unseeded `source`
+    // for a Relation and reads its SQL and the name, and `Relation#from` and `Base.from` hand the name on (+5, in
+    // active_record/relation.rb and connection.rb); the RBS types them for the RBS-paired gate.
+    // MEASURED 1671 on `select` and `group` asking that source for its own columns (1667): each writes the unseeded
+    // Symbol behind the table's name or behind none (+4, in active_record/relation.rb).
+    // MEASURED 1681 on `merge!` carrying each condition's columns along (1671): it reads its unseeded `other` twice
+    // more, for its columns and whether they are all known, and the clause list and the columns through locals (+10,
+    // in active_record/relation.rb); relation.rbs types them for the RBS-paired gate.
+    // MEASURED 1687 on `merge!` asking whether a clause has any columns (1681): one without makes the relation one
+    // that `unscope(where:)` refuses (+6, there too).
+    // MEASURED 1660 on a `default_scope` applied through its relation (1687): `apply_relation_scopes!` hands
+    // `copy_query_state_to` a Relation, which types that method's parameter and `take_query_scalars`', and reads the
+    // list of `Relation.unscoped_tables`, as `join_scope_sql` does `Relation.inline_sql`'s String, both unseeded here
+    // (-39 together, in active_record/relation.rb); `merge_through_scope`, which keeps the columns of each clause,
+    // reads both lists from its unseeded relation (+12, there too).
+    // MEASURED 1697 on what was sent, cast by the column it goes to (1687): the bulk writes' `_written_text_sql` reads its
+    // unseeded `column` and `text`, `where` asks `boolean_column?` with its unseeded `col`, and `column_predicate` hands
+    // its value on to the model the condition is on (+10, in active_record/connection.rb and relation.rb);
+    // connection.rbs and relation.rbs type them for the RBS-paired gate.
+    // MEASURED 1670 merging the two above.
+    // MEASURED 1673 on `joins_with_kind!` / `join_fragment_for` / `join_already_present?` consulting
+    // `@model._join_tail(spec)` and deduplicating join kinds (+3, in active_record/relation.rb); relation.rbs and
+    // base.rbs type them for the RBS-paired gate.
+    // +15 for the grouped aggregates: `group_sum`, `group_sum_integer`, `group_count_of` and their shared SQL take a
+    // column or an SQL string, which this probe reads without its RBS, as `sum`'s `expr` is read.
+    // MEASURED 1688 merging the two above.
+    // MEASURED 1690 with `increment!` and its kin (+2, in active_record/connection.rb): the attribute's name and the
+    // amount are read here without their RBS.
+    // +9 for appending `select(*specs)` / `append_select_specs!` (switching internal projection helpers to `reselect`
+    // leaves `select` / `append_select_specs!` unseeded in active_record/relation.rb); relation.rbs types them.
+    // +2 on `create_or_find_by` / `create_or_find_by!` yielding to an optional block
+    // (`yield created` in `active_record/connection.rb`); connection.rbs types the block for the RBS-paired gate.
+    // +21 on `merge!` carrying joins, groups, havings, CTEs, distinct, limit and offset (active_record/relation.rb): its `other` is unseeded here; relation.rbs types it.
+    const CEILING: usize = 1722;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

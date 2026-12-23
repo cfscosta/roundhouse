@@ -956,18 +956,18 @@ fn insert_sql(ins: &Insert, schema: &Schema) -> Expr {
     let sql = if ins.assignments.is_empty() {
         lit_str(format!(
             "INSERT INTO {} DEFAULT VALUES",
-            crate::naming::sql_ident(ins.table.0.as_str())
+            crate::naming::quoted_sql_ident(ins.table.0.as_str())
         ))
     } else {
         let cols_csv = ins
             .assignments
             .iter()
-            .map(|a| crate::naming::sql_ident(a.column.as_str()))
+            .map(|a| crate::naming::quoted_sql_ident(a.column.as_str()))
             .collect::<Vec<_>>()
             .join(", ");
         let mut segments = vec![lit_str(format!(
             "INSERT INTO {} ({}) VALUES (",
-            crate::naming::sql_ident(ins.table.0.as_str()),
+            crate::naming::quoted_sql_ident(ins.table.0.as_str()),
             cols_csv
         ))];
         for (idx, a) in ins.assignments.iter().enumerate() {
@@ -986,12 +986,12 @@ fn visit_update(upd: &Update, schema: &Schema) -> Expr {
     let table = lookup_table(schema, &upd.table.0);
     let db = ClassId(Symbol::from(DB_MOD));
 
-    let mut segments: Vec<Expr> = vec![lit_str(format!("UPDATE {} SET ", crate::naming::sql_ident(upd.table.0.as_str())))];
+    let mut segments: Vec<Expr> = vec![lit_str(format!("UPDATE {} SET ", crate::naming::quoted_sql_ident(upd.table.0.as_str())))];
     for (idx, a) in upd.assignments.iter().enumerate() {
         let prefix = if idx == 0 {
-            format!("{} = ", crate::naming::sql_ident(a.column.as_str()))
+            format!("{} = ", crate::naming::quoted_sql_ident(a.column.as_str()))
         } else {
-            format!(", {} = ", crate::naming::sql_ident(a.column.as_str()))
+            format!(", {} = ", crate::naming::quoted_sql_ident(a.column.as_str()))
         };
         segments.push(lit_str(prefix));
         segments.push(escape_value(&db, &a.value));
@@ -1038,7 +1038,7 @@ pub fn visit_partial_update(upd: &Update, schema: &Schema, cols: &Symbol, sets: 
         let column = a.column.as_str();
         let grown = concat_chain(vec![
             sets_ref(),
-            lit_str(format!(", {} = ", crate::naming::sql_ident(column))),
+            lit_str(format!(", {} = ", crate::naming::quoted_sql_ident(column))),
             escape_value(&db, &a.value),
         ]);
         let cols_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: cols.clone() });
@@ -1056,7 +1056,7 @@ pub fn visit_partial_update(upd: &Update, schema: &Schema, cols: &Symbol, sets: 
     let mut list = send_to(sets_ref(), "[]", vec![lit_int(2), rest_len], false);
     list.ty = Some(Ty::Str);
     let mut segments: Vec<Expr> = vec![
-        lit_str(format!("UPDATE {} SET ", crate::naming::sql_ident(upd.table.0.as_str()))),
+        lit_str(format!("UPDATE {} SET ", crate::naming::quoted_sql_ident(upd.table.0.as_str()))),
         list,
     ];
     // Exec path — inline WHERE, as in `visit_update`.
@@ -1288,7 +1288,7 @@ fn push_value_segment(segments: &mut Vec<Expr>, val: &Value, param: bool, binds:
 /// `Db.escape_<ty>(<expr>)` for a Runtime value; literals stringify
 /// inline. Callers that already split literal vs runtime can call
 /// `push_value_segment` instead.
-fn escape_value(db: &ClassId, val: &Value) -> Expr {
+pub(crate) fn escape_value(db: &ClassId, val: &Value) -> Expr {
     match val {
         Value::SqlDefault { expr, ty, sql } => Expr::new(Span::synthetic(), ExprNode::If {
             cond: send_to(expr.clone(), "nil?", vec![], true),
@@ -1769,7 +1769,7 @@ mod tests {
             assert_eq!(method.as_str(), "exec");
             assert!(matches!(args[0].node.as_ref(),
                 ExprNode::Lit { value: Literal::Str { value } }
-                    if value == "INSERT INTO articles DEFAULT VALUES"));
+                    if value == "INSERT INTO \"articles\" DEFAULT VALUES"));
         }
     }
 

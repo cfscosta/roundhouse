@@ -17,6 +17,25 @@ module ActionController
   class Base
     attr_accessor :request
 
+    # Keep `request.format` synchronized with the controller's `request_format`
+    # whenever either `request.format = :sym` (which lowers here) or
+    # `controller.request_format = :sym` runs, so Request readers such as
+    # `request.format.to_sym` and consumers retaining the Request object agree.
+    def request_format=(value)
+      @request_format = value
+      r = request
+      r.format = value unless r.nil?
+      value
+    end
+
+    # Seed the controller's `request_format` without rewriting the retained
+    # `request.format` (used by `Main.run_endpoint`, which maps non-JSON
+    # controller formats to `:html` while the request keeps its incoming format
+    # such as `:xml`, `:rss`, `:js`, or `:turbo_stream`).
+    def assign_request_format(value)
+      @request_format = value
+    end
+
     def request_host_for_redirect
       r = @request
       return "" if r.nil?
@@ -30,6 +49,12 @@ module ActionController
       r = @request
       return "http://" if r.nil?
       r.protocol
+    end
+
+    def turbo_frame_request_id
+      r = @request
+      return nil if r.nil?
+      r.headers["Turbo-Frame"]
     end
 
     def request_for_csrf

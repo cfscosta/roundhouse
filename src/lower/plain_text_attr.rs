@@ -140,6 +140,7 @@ pub fn synthesize_record_model(app: &mut App) {
             polymorphic_targets: Vec::new(),
             default: None,
             touch: None,
+            counter_cache: None,
             foreign_type: None,
             primary_key: None,
             scope: None,
@@ -148,11 +149,13 @@ pub fn synthesize_record_model(app: &mut App) {
         leading_blank_line: false,
         span: Span::synthetic(),
     }];
+    let commit_callbacks_reversed = app.models.iter().any(|m| m.commit_callbacks_reversed);
     app.models.push(Model {
         sti_subclass_names: Vec::new(),
         mixin_sends: Vec::new(),
         select_aliases: Vec::new(),
         refused_class_macros: Vec::new(),
+        declined_encrypts: Vec::new(),
         i18n: Default::default(),
         name: class,
         parent: Some(ClassId(Symbol::from("ApplicationRecord"))),
@@ -164,10 +167,13 @@ pub fn synthesize_record_model(app: &mut App) {
         span: Span::synthetic(),
         enums: indexmap::IndexMap::new(),
         enum_defaults: indexmap::IndexMap::new(),
+        enum_validated: Default::default(),
         attribute_defaults: indexmap::IndexMap::new(),
         class_attr_defaults: indexmap::IndexMap::new(),
         lexical_shadows: Vec::new(),
         shares_attributes_with_clones: false,
+        imported_by_gem: false,
+        commit_callbacks_reversed,
         singleton_coders: Vec::new(),
     });
 }

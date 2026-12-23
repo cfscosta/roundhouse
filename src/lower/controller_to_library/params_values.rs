@@ -15,6 +15,35 @@ const REQUIRE_METHOD: &str = r#"
   end
 "#;
 
+/// `ActionController::Parameters#merge`: a String-keyed Hash combining
+/// the permitted values with `other`, which may be a Hash or another
+/// Params object.
+const MERGE_METHOD: &str = r#"
+  def merge(other)
+    values = {}
+    self.to_h.each do |key, value|
+      values[key.to_s] = value
+    end
+    other.to_h.each do |key, value|
+      values[key.to_s] = value
+    end
+    values
+  end
+"#;
+
+/// [`MERGE_METHOD`] for the record form of the params class.
+pub(super) fn merge_method(spec: &ParamsSpec) -> MethodDef {
+    let owner = spec.class_id.0.as_str();
+    let source = format!("class {owner}{MERGE_METHOD}end\n");
+    let signatures = format!("class {owner}\n  def merge: (untyped) -> Hash[String, untyped]\nend\n");
+    let mut method = crate::runtime_src::parse_library_with_rbs(source.as_bytes(), &signatures, "<params_merge>")
+        .expect("params merge template")
+        .into_iter().flat_map(|class| class.methods)
+        .next().expect("params merge method");
+    method.enclosing_class = Some(spec.class_id.0.clone());
+    method
+}
+
 /// [`REQUIRE_METHOD`] for the record form of the params class, whose
 /// `[]` reads the fields.
 pub(super) fn require_method(spec: &ParamsSpec) -> MethodDef {
@@ -55,6 +84,24 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
   def to_h
     self.__rh_values.dup
   end
+
+  def to_hash
+    self.to_h
+  end
+
+  def slice(*keys)
+    wanted = {{}}
+    i = 0
+    while i < keys.length
+      wanted[keys[i].to_s] = true
+      i = i + 1
+    end
+    values = {{}}
+    self.__rh_values.each do |key, value|
+      values[key] = value if wanted.key?(key)
+    end
+    {owner}.__rh_copy(values)
+  end
 "#);
     let mut signatures = format!(r#"class {owner}
   def initialize: () -> void
@@ -65,9 +112,11 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
   def self.__rh_copy: (Hash[String, Roundhouse::ParamValue]) -> {owner}
   def []: (String | Symbol) -> Roundhouse::ParamValue
   def to_h: () -> Hash[String, Roundhouse::ParamValue]
+  def to_hash: () -> Hash[String, Roundhouse::ParamValue]
+  def slice: (*(String | Symbol)) -> {owner}
 "#);
-    for method in ["key?", "include?"] {
-        if spec.lookup_methods.contains(&Symbol::from(method)) {
+    for method in ["key?", "has_key?", "include?"] {
+        if spec.preserve_nil_index || spec.lookup_methods.contains(&Symbol::from(method)) {
             source.push_str(&format!(r#"
   def {method}(key)
     self.__rh_values.key?(key.to_s)
@@ -75,6 +124,14 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
 "#));
             signatures.push_str(&format!("  def {method}: (String | Symbol) -> bool\n"));
         }
+    }
+    if spec.preserve_nil_index {
+        source.push_str(r#"
+  def empty?
+    self.__rh_values.empty?
+  end
+"#);
+        signatures.push_str("  def empty?: () -> bool\n");
     }
     if spec.lookup_methods.contains(&Symbol::from("delete")) {
         source.push_str(r#"
@@ -87,7 +144,7 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
 "#);
         signatures.push_str("  def delete: (String | Symbol) -> Roundhouse::ParamValue\n");
     }
-    if spec.wants_except {
+    if spec.wants_except || spec.preserve_nil_index {
         source.push_str(&format!(r#"
   def except(*keys)
     values = self.__rh_values.dup
@@ -137,13 +194,35 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
 "#);
         signatures.push_str("  def as_json: () -> Hash[String, Roundhouse::ParamValue]\n");
     }
+    if spec.wants_merge && !spec.fields.iter().any(|f| f.as_str() == "merge") {
+        source.push_str(MERGE_METHOD);
+        signatures.push_str("  def merge: (untyped) -> Hash[String, untyped]\n");
+    }
+    // The receiver of a String inflection grounded on a `[]` read: the
+    // String itself, or the NoMethodError the inflection raises in Rails
+    // on nil (a key the request left out) or another value, named as
+    // Ruby names it (the ParamValue variants; no `value.class`, which a
+    // generated body cannot type).
     source.push_str(r#"
   def self.__rh_param_value(values, key)
     values.fetch(key, nil)
   end
+
+  def self.__rh_string_receiver(value, method)
+    return value if value.is_a?(String)
+    receiver = "nil"
+    receiver = "an instance of Integer" if value.is_a?(Integer)
+    receiver = "an instance of Float" if value.is_a?(Float)
+    receiver = "true" if value == true
+    receiver = "false" if value == false
+    receiver = "an instance of Hash" if value.is_a?(Hash)
+    receiver = "an instance of Array" if value.is_a?(Array)
+    raise NoMethodError, "undefined method '" + method + "' for " + receiver
+  end
 end
 "#);
     signatures.push_str("  def self.__rh_param_value: (Hash[String, Roundhouse::ParamValue], String) -> Roundhouse::ParamValue\n");
+    signatures.push_str("  def self.__rh_string_receiver: (Roundhouse::ParamValue, String) -> String\n");
     signatures.push_str("end\n");
     crate::runtime_src::parse_library_with_rbs(source.as_bytes(), &signatures, "<params_values>")
         .expect("typed permitted values template")

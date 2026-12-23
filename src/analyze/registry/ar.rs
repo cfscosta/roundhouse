@@ -124,6 +124,65 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
 }
 
+/// `Paperclip::Attachment`, for an app with a `has_attached_file`: the surface the shipped runtime declares, so a call
+/// beyond it (`reprocess!`) is an error.
+pub(in crate::analyze) fn register_paperclip(classes: &mut HashMap<ClassId, ClassInfo>, stores: bool) {
+    const RBS: &str = include_str!("../../../runtime/gems/paperclip/paperclip.rbs");
+    let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    // What a written validation asks of the module itself.
+    let module = ClassId(Symbol::from("Paperclip"));
+    if let Some(methods) = parsed.get(&module) {
+        let cls = classes.entry(module).or_default();
+        for name in ["type_among?", "type_allowed?", "type_names", "human_size"].map(Symbol::from) {
+            if let Some(ty) = methods.get(&name) {
+                cls.class_methods.entry(name).or_insert_with(|| ty.clone());
+            }
+        }
+    }
+    let id = ClassId(Symbol::from("Paperclip::Attachment"));
+    let Some(methods) = parsed.get(&id) else { return };
+    let self_ty = Ty::Class { id: id.clone(), args: vec![].into() };
+    let cls = classes.entry(id).or_default();
+    cls.class_methods.entry(Symbol::from("new")).or_insert(self_ty);
+    cls.class_methods.entry(Symbol::from("defaults=")).or_insert(Ty::Untyped);
+    for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_') && !matches!(m.as_str(), "defaults" | "defaults=")) {
+        cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+    }
+    // Shipped only with an attachment whose files are kept here, so a call without one stays an error.
+    if stores
+        && let Ok(parsed) = crate::rbs::parse_app_signatures(include_str!("../../../runtime/gems/paperclip/storing.rbs"))
+        && let Some(methods) = parsed.get(&ClassId(Symbol::from("Paperclip::Attachment")))
+    {
+        for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_')) {
+            cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+        }
+    }
+}
+
+/// activerecord-import's class methods, which every model answers in an app that locks the gem.
+pub(in crate::analyze) fn activerecord_import_methods() -> Vec<(Symbol, Ty)> {
+    let result = Ty::Class { id: ClassId(Symbol::from(crate::lower::activerecord_import::RESULT)), args: vec![].into() };
+    crate::lower::activerecord_import::METHODS.iter().map(|m| (Symbol::from(*m), result.clone())).collect()
+}
+
+/// The same on `ActiveRecord::Base` itself, and the Result's readers.
+pub(in crate::analyze) fn register_activerecord_import(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("../../../runtime/gems/activerecord_import/activerecord_import.rbs");
+    let base = classes.entry(ClassId(Symbol::from("ActiveRecord::Base"))).or_default();
+    for (method, ty) in activerecord_import_methods() {
+        base.class_methods.entry(method).or_insert(ty);
+    }
+    let result = ClassId(Symbol::from(crate::lower::activerecord_import::RESULT));
+    let missing_column = classes.entry(ClassId(Symbol::from("ActiveRecord::Import::MissingColumnError"))).or_default();
+    missing_column.parent = Some(ClassId(Symbol::from("StandardError")));
+    let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    let Some(methods) = parsed.get(&result) else { return };
+    let cls = classes.entry(result).or_default();
+    for (m, ty) in methods {
+        cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+    }
+}
+
 pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_connection_surface(classes);
     register_record_key_surface(classes);
@@ -189,6 +248,30 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         for m in ["sanitize_sql", "sanitize_sql_array", "sanitize_sql_for_order", "sanitize_sql_like"] {
             base.class_methods.entry(Symbol::from(m)).or_insert(Ty::Str);
         }
+        // PaperTrail runtime package (`runtime/gems/paper_trail`): model-side
+        // macro and config/record handles. Leave `versions` unregistered on
+        // Base so attribution for unmodeled/non-paper-trail models stays intact.
+        base.class_methods
+            .entry(Symbol::from("has_paper_trail"))
+            .or_insert(Ty::Untyped);
+        base.class_methods
+            .entry(Symbol::from("paper_trail_options"))
+            .or_insert(Ty::Hash {
+                key: std::sync::Arc::new(Ty::Sym),
+                value: std::sync::Arc::new(Ty::Untyped),
+            });
+        base.class_methods
+            .entry(Symbol::from("paper_trail"))
+            .or_insert(Ty::Class {
+                id: ClassId(Symbol::from("PaperTrail::ModelConfig")),
+                args: vec![].into(),
+            });
+        base.instance_methods
+            .entry(Symbol::from("paper_trail"))
+            .or_insert(Ty::Class {
+                id: ClassId(Symbol::from("PaperTrail::RecordTrail")),
+                args: vec![].into(),
+            });
         // Association / ActionText macro helpers call these on the
         // literal Base (and on every model via the AR catalog). Seed
         // Base itself so concern bodies typed with `self =
@@ -357,6 +440,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("blob", nilable(class_ty(&blob_id))),
             ("filename", nilable(class_ty(&filename_id))),
             ("content_type", nilable_str.clone()),
+            ("download", nilable_str.clone()),
             ("key", Ty::Str),
             ("signed_id", Ty::Str),
             ("byte_size", Ty::Int),
@@ -371,7 +455,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("variant", class_ty(&variant_id)),
             ("representation", class_ty(&variant_id)),
             ("preview", class_ty(&variant_id)),
-            ("url", Ty::Str),
+            ("url", nilable_str.clone()),
+            ("route_url", Ty::Str),
             ("attach_blob", Ty::Nil),
             ("attach", Ty::Nil),
             ("purge", Ty::Nil),
@@ -413,6 +498,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
                 },
             );
             many_row.instance_methods.insert(Symbol::from("url"), Ty::Str);
+            many_row.instance_methods.insert(Symbol::from("route_url"), Ty::Str);
             classes.insert(many_row_id.clone(), many_row);
 
             let many_id = ClassId(Symbol::from("ActiveStorage::AttachedMany"));
@@ -443,13 +529,57 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
                     Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
                 ),
             );
+            let many_row_arr = Ty::Array {
+                elem: std::sync::Arc::new(class_ty(&many_row_id)),
+            };
+            many.instance_methods.insert(
+                Symbol::from("select"),
+                super::block_fn(&class_ty(&many_row_id), many_row_arr.clone()),
+            );
+            many.instance_methods.insert(
+                Symbol::from("reject"),
+                super::block_fn(&class_ty(&many_row_id), many_row_arr.clone()),
+            );
+            many.instance_methods.insert(
+                Symbol::from("find"),
+                super::block_fn(&class_ty(&many_row_id), nilable(class_ty(&many_row_id))),
+            );
+            many.instance_methods.insert(
+                Symbol::from("filter_map"),
+                super::block_fn(
+                    &class_ty(&many_row_id),
+                    Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
+                ),
+            );
             many.instance_methods.insert(Symbol::from("size"), Ty::Int);
+            many.instance_methods.insert(Symbol::from("length"), Ty::Int);
+            many.instance_methods.insert(
+                Symbol::from("count"),
+                super::block_fn(&class_ty(&many_row_id), Ty::Int),
+            );
             many.instance_methods.insert(Symbol::from("empty?"), Ty::Bool);
+            many.instance_methods.insert(
+                Symbol::from("any?"),
+                super::block_fn(&class_ty(&many_row_id), Ty::Bool),
+            );
+            many.instance_methods.insert(Symbol::from("present?"), Ty::Bool);
+            many.instance_methods.insert(Symbol::from("blank?"), Ty::Bool);
+            many.instance_methods.insert(Symbol::from("loaded?"), Ty::Bool);
+            many.instance_methods.insert(Symbol::from("includes"), class_ty(&many_id));
+            many.instance_methods.insert(Symbol::from("preload"), class_ty(&many_id));
+            many.instance_methods.insert(Symbol::from("to_a"), many_row_arr);
+            many.instance_methods.insert(
+                Symbol::from("blobs"),
+                Ty::Array {
+                    elem: std::sync::Arc::new(class_ty(&blob_id)),
+                },
+            );
             many.instance_methods.insert(Symbol::from("attach_blob"), Ty::Nil);
             many.instance_methods.insert(Symbol::from("attach"), Ty::Nil);
             many.instance_methods.insert(Symbol::from("purge"), Ty::Nil);
             many.instance_methods.insert(Symbol::from("purge_later"), Ty::Nil);
             many.instance_methods.insert(Symbol::from("first"), nilable(class_ty(&many_row_id)));
+            many.instance_methods.insert(Symbol::from("last"), nilable(class_ty(&many_row_id)));
             many.instance_methods.insert(Symbol::from("destroy"), Ty::Nil);
             classes.insert(many_id, many);
         }
@@ -461,6 +591,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("filename", class_ty(&filename_id)),
             ("content_type", Ty::Str),
             ("byte_size", Ty::Int),
+            ("checksum", Ty::Str),
             ("metadata", class_ty(&metadata_id)),
             ("signed_id", Ty::Str),
             ("download", Ty::Str),
@@ -474,7 +605,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("audio?", Ty::Bool),
             ("variable?", Ty::Bool),
             ("url", Ty::Str),
-            // Attachment#url and Attached#url call `redirect_url`;
+            // `lower::attached_url`'s String reader, on every `url` shape.
+            ("route_url", Ty::Str),
+            // Attachment#url and Attached#route_url call `redirect_url`;
             // register it beside `url` so synthesized helpers type.
             ("redirect_url", Ty::Str),
             // Action Text's `_blob` partial: a previewable or variable
@@ -525,6 +658,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("key", Ty::Str),
             ("filename", Ty::Str),
             ("url", Ty::Str),
+            ("route_url", Ty::Str),
         ] {
             variant.instance_methods.insert(Symbol::from(m), ty);
         }
@@ -702,6 +836,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         );
     }
     register_node(classes, "Arel::Nodes::Predicate", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
+    register_node(classes, "Arel::Nodes::Grouping", &[], &[("expr", Ty::Untyped), ("to_s", Ty::Str), ("to_sql", Ty::Str)]);
     register_node(
         classes,
         "Arel::Nodes::Case",

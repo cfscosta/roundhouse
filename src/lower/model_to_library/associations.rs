@@ -367,6 +367,11 @@ pub(super) fn push_association_methods(
                                 Some(ThroughWriterJoin::ResolvedPolymorphic(.., type_col, pk)) => Some((type_col, target, pk)),
                                 _ => None,
                             };
+                            if let Some(ids_writer) = through_ids_writer(model, name, target, through_joins, runtime_relation) {
+                                if !methods.iter().any(|m| m.name == ids_writer.name && m.receiver == MethodReceiver::Instance) {
+                                    methods.push(ids_writer);
+                                }
+                            }
                             if !model_defines_instance_method(model, &writer_name)
                                 && !methods.iter().any(|m| {
                                     m.name == writer_name && m.receiver == MethodReceiver::Instance
@@ -605,6 +610,7 @@ pub(super) fn push_association_methods(
                         foreign_key,
                         &owner_key,
                         as_interface.as_ref(),
+                        runtime_relation,
                     ));
                     let call = Expr::new(
                         Span::synthetic(),
@@ -646,9 +652,22 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
         return;
     }
     // In `_association_names`' order: `reflect_on_association` reads each by the name's index.
-    let names: Vec<Expr> = model.associations().map(|a| lit_sym(a.name().clone())).collect();
-    let macros: Vec<Expr> = model
-        .associations()
+    // Keep only the final declaration per association name so redeclared associations match
+    // Rails' `@reflections` and `scope_chain`'s last-wins registry.
+    let all_assocs: Vec<_> = model.associations().collect();
+    let mut last_idx_by_name: crate::det::HashMap<&Symbol, usize> = crate::det::HashMap::default();
+    for (idx, a) in all_assocs.iter().enumerate() {
+        last_idx_by_name.insert(a.name(), idx);
+    }
+    let assocs: Vec<_> = all_assocs
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, a)| last_idx_by_name.get(a.name()) == Some(idx))
+        .map(|(_, a)| a)
+        .collect();
+    let names: Vec<Expr> = assocs.iter().map(|a| lit_sym(a.name().clone())).collect();
+    let macros: Vec<Expr> = assocs
+        .iter()
         .map(|a| {
             lit_sym(Symbol::from(match a {
                 Association::BelongsTo { .. } => "belongs_to",
@@ -658,8 +677,8 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
             }))
         })
         .collect();
-    let foreign_keys: Vec<Expr> = model
-        .associations()
+    let foreign_keys: Vec<Expr> = assocs
+        .iter()
         .map(|a| {
             let key = match a {
                 Association::BelongsTo { foreign_key, .. }
@@ -672,10 +691,56 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
             e
         })
         .collect();
-    let polymorphic: Vec<Expr> = model
-        .associations()
+    let polymorphic: Vec<Expr> = assocs
+        .iter()
         .map(|a| {
             let mut e = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: matches!(a, Association::BelongsTo { polymorphic: true, .. }) } });
+            e.ty = Some(Ty::Bool);
+            e
+        })
+        .collect();
+    let counter_caches: Vec<Expr> = assocs
+        .iter()
+        .map(|a| {
+            let col = match a {
+                Association::BelongsTo { counter_cache: Some(crate::dialect::CounterCache::Default), .. } => {
+                    format!("{}_count", crate::naming::rails_table_name(model.name.0.as_str()))
+                }
+                Association::BelongsTo { counter_cache: Some(crate::dialect::CounterCache::Column(c)), .. } => {
+                    c.as_str().to_string()
+                }
+                _ => String::new(),
+            };
+            let mut e = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: col } });
+            e.ty = Some(Ty::Str);
+            e
+        })
+        .collect();
+    let class_names: Vec<Expr> = assocs
+        .iter()
+        .map(|a| {
+            let cname = match a {
+                Association::BelongsTo { polymorphic: true, .. } => String::new(),
+                Association::BelongsTo { target, .. }
+                | Association::HasMany { target, .. }
+                | Association::HasOne { target, .. }
+                | Association::HasAndBelongsToMany { target, .. } => target.0.as_str().to_string(),
+            };
+            let mut e = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: cname } });
+            e.ty = Some(Ty::Str);
+            e
+        })
+        .collect();
+    let direct_joinable: Vec<Expr> = assocs
+        .iter()
+        .map(|a| {
+            let ok = match a {
+                Association::BelongsTo { polymorphic: false, scope: None, primary_key: None, .. } => true,
+                Association::HasMany { through: None, as_interface: None, scope: None, primary_key: None, .. } => true,
+                Association::HasOne { through: None, as_interface: None, scope: None, primary_key: None, .. } => true,
+                _ => false,
+            };
+            let mut e = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: ok } });
             e.ty = Some(Ty::Bool);
             e
         })
@@ -685,6 +750,9 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
         ("_association_macros", macros, Ty::Sym),
         ("_association_foreign_keys", foreign_keys, Ty::Str),
         ("_association_polymorphic", polymorphic, Ty::Bool),
+        ("_association_counter_caches", counter_caches, Ty::Str),
+        ("_association_class_names", class_names, Ty::Str),
+        ("_association_direct_joinable", direct_joinable, Ty::Bool),
     ] {
         let name = Symbol::from(name);
         if defines(methods, &name) {
@@ -1062,6 +1130,73 @@ fn synth_has_many_reader(
     }
 }
 
+/// The `<singular>_ids` names [`through_ids_writer`] synthesizes for
+/// `model`, for the permit filter's writable surface.
+pub(super) fn through_ids_writer_fields(
+    model: &Model,
+    through_joins: &ThroughJoins,
+    runtime_relation: super::RuntimeRelation,
+) -> Vec<Symbol> {
+    model
+        .associations()
+        .filter_map(|a| match a {
+            Association::HasMany { name, target, through: Some(_), .. } => {
+                through_ids_writer(model, name, target, through_joins, runtime_relation).map(|_| ids_field(name))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn ids_field(name: &Symbol) -> Symbol {
+    Symbol::from(format!("{}_ids", crate::naming::singularize(name.as_str())))
+}
+
+/// `<singular>_ids=(ids)` for a `has_many :through` whose collection
+/// writer is synthesized: Rails' `collection_singular_ids=`, which drops
+/// blank ids (a form's hidden `""`), finds the records in the order the
+/// ids name them, raises RecordNotFound when one is missing, and assigns
+/// the collection through its writer. The Ruby family only: the body
+/// reads the runtime Relation, and elsewhere the field stays without a
+/// writer, which the permit filter reports.
+fn through_ids_writer(
+    model: &Model,
+    name: &Symbol,
+    target: &ClassId,
+    through_joins: &ThroughJoins,
+    runtime_relation: super::RuntimeRelation,
+) -> Option<MethodDef> {
+    if runtime_relation != super::RuntimeRelation::Present || !through_joins.writer(name) {
+        return None;
+    }
+    let field = ids_field(name);
+    let writer = Symbol::from(format!("{}=", field.as_str()));
+    let collection_writer = Symbol::from(format!("{}=", name.as_str()));
+    if model_defines_instance_method(model, &writer) || model_defines_instance_method(model, &collection_writer) {
+        return None;
+    }
+    let target_name = target.0.as_str();
+    let plural = crate::naming::pluralize(target_name.rsplit("::").next().unwrap_or(target_name));
+    let source = format!(
+        "def {field}=(ids)\n  \
+           wanted = ids.to_a.map {{ |id| id.to_s }}.reject {{ |id| id.strip.empty? }}\n  \
+           found = ::{target_name}.where(id: wanted).to_a\n  \
+           records = wanted.map {{ |id| found.find {{ |record| record.id.to_s == id }} }}\n  \
+           if records.include?(nil)\n    \
+             raise ActiveRecord::RecordNotFound, \"Couldn't find all {plural} with 'id': (#{{wanted.join(', ')}}) (found #{{records.compact.uniq.size}} results, but was looking for #{{wanted.uniq.size}}).\"\n  \
+           end\n  \
+           self.{name} = records\n  \
+           nil\n\
+         end\n",
+        field = field.as_str(),
+        name = name.as_str(),
+    );
+    let mut method = crate::runtime_src::parse_methods(&source).ok()?.into_iter().next()?;
+    method.enclosing_class = Some(model.name.0.clone());
+    method.receiver = MethodReceiver::Instance;
+    Some(method)
+}
+
 /// `<singular>_ids` — the id list Rails generates for every has_many
 /// (`room.user_ids` for `has_many :users, through: :memberships`).
 ///
@@ -1082,9 +1217,10 @@ fn synth_has_many_reader(
 /// projected; the alternative is a body that only some targets compile.
 ///
 /// Reader-only. Rails also generates `<singular>_ids=`, which assigns
-/// the collection by id; that is the collection writer's job (see the
-/// `:through` writer above) and it is not synthesized here, so it
-/// stays a NoMethodError rather than a half-writer.
+/// the collection by id: [`through_ids_writer`] writes it for a
+/// `:through` collection whose writer is synthesized, on the Ruby
+/// family; anywhere else it stays a NoMethodError rather than a
+/// half-writer.
 fn synth_has_many_id_reader(owner: &ClassId, name: &Symbol) -> MethodDef {
     let method_name =
         Symbol::from(format!("{}_ids", crate::naming::singularize(name.as_str())));
@@ -1532,6 +1668,7 @@ fn synth_has_one_autosave(
     foreign_key: &Symbol,
     owner_key: &Symbol,
     as_interface: Option<&Symbol>,
+    runtime_relation: super::RuntimeRelation,
 ) -> MethodDef {
     let cache = || Expr::new(Span::synthetic(), ExprNode::Ivar { name: cache_ivar(name) });
     let loaded = Expr::new(Span::synthetic(), ExprNode::Ivar { name: loaded_ivar(name) });
@@ -1603,11 +1740,29 @@ fn synth_has_one_autosave(
             parenthesized: false,
         },
     ));
+    let mut saved = seq(stmts);
+    // Not on a strict target, whose runtime has no mark to read (its use is refused there).
+    if runtime_relation == super::RuntimeRelation::Present {
+        let on_child = |method: &str| {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(cache()), method: Symbol::from(method), args: vec![], block: None, parenthesized: false },
+            )
+        };
+        saved = Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond: on_child("marked_for_destruction?"),
+                then_branch: on_child("destroy"),
+                else_branch: saved,
+            },
+        );
+    }
     let body = Expr::new(
         Span::synthetic(),
         ExprNode::If {
             cond,
-            then_branch: seq(stmts),
+            then_branch: saved,
             else_branch: nil_lit(),
         },
     );

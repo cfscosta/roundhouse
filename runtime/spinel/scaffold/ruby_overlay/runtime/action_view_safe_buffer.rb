@@ -39,6 +39,43 @@ module ActionView
       CGI.escapeHTML(s)
     end
 
+    # CGI.escapeURIComponent is the C-accelerated RFC 3986 percent-encoder
+    # Rails' own ERB::Util.url_encode rides (unreserved A-Za-z0-9._~- kept,
+    # spaces as %20, uppercase %XX). Replaces the shared runtime's byte-by-byte
+    # O(N^2) pure-Ruby loop on CRuby/JRuby. The escaped output is ASCII-only, so
+    # tagging it as UTF-8 matches the shared encoder without copying bytes and
+    # avoids Encoding::CompatibilityError when appended to UTF-8 markup.
+    def self.erb_url_encode(s)
+      CGI.escapeURIComponent(s.to_s).force_encoding(Encoding::UTF_8)
+    end
+
+    # Single-pass C-regexp replacement for `Journey::Router::Utils.escape_segment`:
+    # unreserved bytes plus sub-delims, `:` and `@` stay verbatim, every other
+    # byte is percent-encoded as uppercase `%XX`, returning a UTF-8 String.
+    ESCAPE_SEGMENT_MAP = (0..255).each_with_object({}) do |b, map|
+      unless (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+             b == 45 || b == 46 || b == 95 || b == 126 || b == 33 || b == 36 ||
+             (b >= 38 && b <= 44) || b == 58 || b == 59 || b == 61 || b == 64
+        map[b.chr.b.freeze] = format("%%%02X", b).freeze
+      end
+    end.freeze
+    ESCAPE_SEGMENT_RE = /[^A-Za-z0-9\-._~!$&'()*+,;=:@]/n.freeze
+
+    def self.escape_segment(s)
+      bytes = s.to_s.b
+      out = ESCAPE_SEGMENT_RE.match?(bytes) ? bytes.gsub(ESCAPE_SEGMENT_RE, ESCAPE_SEGMENT_MAP) : bytes
+      out.force_encoding(Encoding::UTF_8)
+    end
+
+    # Rails' `ERB::Util.h` returns a SafeBuffer so appending `h(x)` to a
+    # `SafeString` buffer (`s = "".html_safe; s << h("<b>x</b>")`) escapes once,
+    # while `html_escape` keeps returning a plain String for static template
+    # concatenation.
+    def self.h(value)
+      out = html_escape(value)
+      out.is_a?(SafeString) ? out : SafeString.new(out)
+    end
+
     # `raw(x)` marks — it must return a SafeString (the shared default
     # returns a plain `to_s`) so the mark survives into helpers that
     # escape their text arguments.
@@ -65,6 +102,27 @@ module ActionView
     def self.content_for?(slot)
       !get_slot(slot).strip.empty?
     end
+
+    # FormTagHelper input builders return SafeBuffer in Rails so dynamic calls
+    # (e.g. `<%= send(type, name, value, checked, ...) %>` wrapped in
+    # `html_escape(... .to_s)`) render unescaped HTML.
+    if singleton_class.method_defined?(:check_box_tag)
+      class << self
+        alias_method :__rh_raw_check_box_tag, :check_box_tag
+      end
+      def self.check_box_tag(name, *args)
+        SafeString.new(__rh_raw_check_box_tag(name, *args))
+      end
+    end
+
+    if singleton_class.method_defined?(:radio_button_tag)
+      class << self
+        alias_method :__rh_raw_radio_button_tag, :radio_button_tag
+      end
+      def self.radio_button_tag(name, value, *args)
+        SafeString.new(__rh_raw_radio_button_tag(name, value, *args))
+      end
+    end
   end
 end
 
@@ -83,7 +141,85 @@ end
 # is a CRuby-overlay type. A strict target gets its safe-string story
 # with the rest of them.
 module ActionText
+  if const_defined?(:Fragment)
+    class Fragment
+      # Rails' `ActionText::Fragment#to_html` strips outer whitespace
+      # (`source.to_html.strip`).
+      def to_html
+        to_s.strip
+      end
+    end
+  end
+
+  module ActionTextContentPlainText
+    # Rails' `ActionText::PlainTextConversion`: strip trailing newlines from
+    # text nodes (so inter-element `\n` between `</p>` and `<ul>` or
+    # `<action-text-attachment>` does not double up block spacing), using
+    # Nokogiri when available.
+    def to_plain_text
+      return super unless defined?(::Nokogiri)
+      parser = defined?(::Nokogiri::HTML5) ? ::Nokogiri::HTML5 : ::Nokogiri::HTML4
+      frag = parser.fragment(@html.to_s)
+      ActionText::Content.chomp_newlines(_rh_plain_text_children(frag, []))
+    end
+
+    def _rh_plain_text_children(node, list_stack)
+      out = +""
+      li_index = 0
+      node.children.each do |child|
+        if child.text?
+          out << ActionText::Content.chomp_newlines(child.text)
+        elsif child.element?
+          name = child.name.downcase
+          if name == "script" || name == "style"
+            next
+          elsif name == "br"
+            out << "\n"
+          elsif name == ActionText::Attachment.tag_name
+            attrs = {}
+            child.attribute_nodes.each { |a| attrs[a.name] = a.value }
+            out << ActionText::Attachment.new(attrs).to_plain_text
+          elsif name == "p" || name == "h1"
+            out << ActionText::Content.chomp_newlines(_rh_plain_text_children(child, list_stack)) << "\n\n"
+          elsif name == "div"
+            out << ActionText::Content.chomp_newlines(_rh_plain_text_children(child, list_stack)) << "\n"
+          elsif name == "blockquote"
+            out << ActionText::Content.quote_wrap(ActionText::Content.chomp_newlines(_rh_plain_text_children(child, list_stack)) + "\n\n")
+          elsif name == "figcaption"
+            out << "[" << ActionText::Content.chomp_newlines(_rh_plain_text_children(child, list_stack)) << "]"
+          elsif name == "ul" || name == "ol"
+            nested = !list_stack.empty?
+            list_stack.push(name)
+            begin
+              inner = ActionText::Content.chomp_newlines(_rh_plain_text_children(child, list_stack))
+            ensure
+              list_stack.pop
+            end
+            out << "\n" if nested
+            out << inner << "\n\n"
+          elsif name == "li"
+            li_index += 1
+            depth = list_stack.length
+            bullet = depth > 0 && list_stack[-1] == "ol" ? "#{li_index}." : "•"
+            inner = ActionText::Content.chomp_newlines(_rh_plain_text_children(child, list_stack))
+            out << ActionText::Content.indent(depth) << bullet << " " << inner << "\n"
+          else
+            out << _rh_plain_text_children(child, list_stack)
+          end
+        end
+      end
+      out
+    end
+    private :_rh_plain_text_children
+  end
+
   class Content
+    prepend ActionTextContentPlainText
+
+    def to_html
+      @html.to_s.strip
+    end
+
     def to_s
       SafeString.new(rendered_html)
     end
@@ -109,6 +245,160 @@ module ActionText
     # answers `@html`; this makes the stdlib encoder ask.
     def to_json(*args)
       as_json.to_json(*args)
+    end
+
+    # Match ActionText::PlainTextConversion's handling of inter-block formatting
+    # newlines (e.g. Commonmarker's `<p>...</p>\n<ul>\n<li>um</li>\n</ul>\n`):
+    # skip whitespace-only text nodes containing newlines inside list containers
+    # or immediately after a block-closing newline so list items do not gain
+    # extra blank lines, while preserving preformatted blocks and memoization.
+    if method_defined?(:to_plain_text)
+      alias_method :_shared_to_plain_text, :to_plain_text
+
+      def to_plain_text
+        return @plain_text unless @plain_text.nil?
+        unless @html.include?("\n")
+          @plain_text = _shared_to_plain_text
+          return @plain_text
+        end
+        out = +""
+        names = []
+        starts = []
+        list_names = []
+        list_counts = []
+        skipping = ""
+        skip_depth = 0
+        pre_depth = 0
+        i = 0
+        n = @html.length
+        while i < n
+          c = @html[i, 1].to_s
+          if c == "<" && ActionView::ViewHelpers.tag_open_at?(@html, i)
+            close = @html[i + 1, 1].to_s == "/"
+            name_start = close ? i + 2 : i + 1
+            j = Content.tag_end(@html, i)
+            j = n if j < 0
+            raw = @html[name_start, j - name_start].to_s
+            name = Content.tag_name_of(raw)
+            void = raw[raw.length - 1, 1].to_s == "/"
+            if skipping != ""
+              if close && name == skipping
+                skip_depth -= 1
+                skipping = "" if skip_depth <= 0
+              elsif !close && name == skipping
+                skip_depth += 1
+              end
+            elsif name == "script" || name == "style"
+              unless close || void
+                skipping = name
+                skip_depth = 1
+              end
+            elsif name == "pre"
+              if close
+                pre_depth -= 1 if pre_depth > 0
+              elsif !void
+                pre_depth += 1
+              end
+            elsif name == "br"
+              out << "\n"
+            elsif name == ActionText::Attachment.tag_name
+              unless close
+                out << ActionText::Attachment.new(Content.parse_attributes(raw)).to_plain_text
+                j = Fragment.element_end(@html, i, j, name, raw) - 1
+              end
+            elsif Content.scoped_element(name)
+              if close
+                if !names.empty? && names[-1] == name
+                  start = starts.pop
+                  names.pop
+                  segment = out[start, out.length - start].to_s
+                  if name == "ul" || name == "ol"
+                    list_names.pop
+                    list_counts.pop
+                  end
+                  out = out[0, start].to_s + Content.close_scoped(name, segment, list_names, list_counts)
+                end
+              elsif !void
+                if name == "li" && !list_counts.empty?
+                  list_counts[-1] += 1
+                end
+                if name == "ul" || name == "ol"
+                  list_names << name
+                  list_counts << 0
+                end
+                names << name
+                starts << out.length
+              end
+            end
+            i = j + 1
+          elsif c == "&"
+            stop = Content.entity_end(@html, i)
+            if stop > i
+              out << Content.decode_entity(@html[i, stop - i + 1].to_s) if skipping == ""
+              i = stop + 1
+            else
+              out << c if skipping == ""
+              i += 1
+            end
+          else
+            if skipping == ""
+              start = i
+              i += 1
+              while i < n
+                nc = @html[i, 1].to_s
+                break if nc == "<" || nc == "&"
+                i += 1
+              end
+              chunk = @html[start, i - start].to_s
+              in_list_container = (names[-1] == "ul" || names[-1] == "ol")
+              skip_ws = pre_depth == 0 && chunk.include?("\n") && chunk.match?(/\A[ \t\r\n]+\z/) &&
+                        (in_list_container || out.end_with?("\n"))
+              out << chunk unless skip_ws
+            else
+              i += 1
+            end
+          end
+        end
+        @plain_text = Content.chomp_newlines(out)
+      end
+    end
+  end
+
+  module ContentHelper
+    class << self
+      attr_writer :allowed_tags, :allowed_attributes
+      attr_accessor :scrubber
+    end
+
+    def self.allowed_tags
+      return @allowed_tags unless @allowed_tags.nil?
+      SafeListSanitizer.allowed_tags + [Attachment.tag_name, "figure", "figcaption"] + app_allowed_tags
+    end
+
+    def self.allowed_attributes
+      return @allowed_attributes unless @allowed_attributes.nil?
+      SafeListSanitizer.allowed_attributes + Attachment::ATTRIBUTES + app_allowed_attributes
+    end
+
+    def self.sanitize_action_text_content(html)
+      if @scrubber && defined?(ActionView::ViewHelpers::RH_SAFE_LIST_SANITIZER)
+        ActionView::ViewHelpers::RH_SAFE_LIST_SANITIZER.sanitize(html.to_s, scrubber: @scrubber).to_s
+      else
+        sanitizer.sanitize(html, tags: allowed_tags, attributes: allowed_attributes)
+      end
+    end
+  end
+
+  class SafeListSanitizer
+    if method_defined?(:sanitize)
+      alias_method :_shared_sanitize, :sanitize
+
+      def sanitize(html, tags: nil, attributes: nil, scrubber: nil)
+        if scrubber && defined?(ActionView::ViewHelpers::RH_SAFE_LIST_SANITIZER)
+          return ActionView::ViewHelpers::RH_SAFE_LIST_SANITIZER.sanitize(html.to_s, scrubber: scrubber).to_s
+        end
+        _shared_sanitize(html, tags: tags, attributes: attributes)
+      end
     end
   end
 end

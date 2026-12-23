@@ -20,6 +20,7 @@ mod alba;
 mod built_send;
 mod conditional_permit;
 mod controller_name_constants;
+mod params_filter_constants;
 pub(crate) mod unreachable_views;
 mod locale_templates;
 mod view_paths;
@@ -30,11 +31,13 @@ pub(crate) mod gem_package_settings;
 mod graphql_ruby;
 mod guarded_include;
 mod lock_versions;
+pub(crate) mod paperclip;
 mod ruby_conditions;
 pub(crate) mod validates_with;
 pub(crate) mod enumerable_many;
 pub(crate) mod validate_block;
 pub(crate) mod each_validator;
+pub(crate) mod mail_delivery_classes;
 pub(crate) mod mailer_callbacks;
 pub(crate) mod mailer_defaults;
 pub(crate) mod has_many_hold;
@@ -42,7 +45,9 @@ pub(crate) mod has_one_write;
 pub(crate) mod mailer_helpers;
 pub(crate) mod class_attribute;
 mod class_configuration;
-pub(crate) use concern_accessors::{library_classes_by_name, unconsumed_class_side_hook, LibraryClassesByName};
+pub(crate) use concern_accessors::{
+    library_classes_by_name, unconsumed_class_side_hook_excluding, LibraryClassesByName,
+};
 mod dry_initializer;
 mod dry_struct;
 mod dry_types;
@@ -71,6 +76,7 @@ mod active_model_serializer_08;
 mod class_arg_specialize;
 mod action_cable_config;
 mod recurring_commands;
+pub(crate) mod recurring_schedule;
 mod session_config;
 pub(crate) mod alias_attribute;
 pub(crate) mod database_ownership;
@@ -106,7 +112,7 @@ pub mod allow_browser;
 pub mod app;
 mod concern_accessors;
 pub mod controller;
-mod class_new_factory;
+pub(crate) mod class_new_factory;
 mod data_factory;
 mod file_constant_hoist;
 mod module_factory;
@@ -146,6 +152,7 @@ mod acts_as_votable;
 mod discard;
 mod to_param_macro;
 mod model_callbacks;
+mod multi_constants;
 mod model_delegate;
 pub mod thread_mattr;
 pub mod model;
@@ -207,6 +214,7 @@ pub mod ivar_yield_helpers;
 mod computed_partials;
 mod yield_partials;
 mod form_partial_record;
+mod form_record_lists;
 pub mod time_tag;
 mod visibility;
 
@@ -229,6 +237,7 @@ pub use library_class::{
     ingest_nested_library_classes, ClassKind,
 };
 pub use model::ingest_model;
+pub(crate) use model::scope_tail_to_relation;
 pub use roda_app::{ingest_roda_app_with_vfs, is_roda_app};
 pub use routes::ingest_routes;
 pub use schema::{
@@ -297,6 +306,7 @@ pub(crate) fn rails_application_class() -> crate::dialect::LibraryClass {
         include_statements: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),

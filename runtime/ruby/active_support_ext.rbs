@@ -108,6 +108,18 @@ module ActiveSupport
   def self.assert_valid_keys: (Hash[Symbol, untyped] hash, Array[untyped] valid_keys) -> Hash[Symbol, untyped]
   def self.extract_options!: (untyped list) -> Hash[untyped, untyped]
   def self.pluck: (untyped list, *(Symbol | String | Integer) keys) -> Array[untyped]
+  def self.array_from: (untyped list, Integer position) -> untyped
+  def self.array_to: (untyped list, Integer position) -> untyped
+  def self.in_groups_of: (untyped list, Integer number, ?untyped fill_with) ?{ (untyped) -> untyped } -> untyped
+  def self.in_groups: (untyped list, Integer number, ?untyped fill_with) ?{ (untyped) -> untyped } -> untyped
+  def self.array_split: (untyped list, ?untyped value) -> untyped
+  def self.array_split_by: (untyped list) { (untyped) -> untyped } -> untyped
+  def self.array_extract!: (untyped list) { (untyped) -> untyped } -> untyped
+  def self.in_order_of: (untyped list, untyped series, bool filter) { (untyped) -> untyped } -> untyped
+  def self.string_from: (String text, Integer position) -> String?
+  def self.string_to: (String text, Integer position) -> String
+  def self.hash_slice!: (untyped hash, Array[untyped] keys) -> untyped
+  def self.multiple_of?: (Integer number, Integer divisor) -> bool
   # The lowerer routes Array receivers here, Relation receivers to
   # `size > 1` (campfire `@room.users.many?`), and Array/Relation unions
   # the same way. An Array contract cannot coerce an association into
@@ -117,6 +129,7 @@ module ActiveSupport
   def self.to_sentence: (Array[untyped] list, String words_connector, String two_words_connector, String last_word_connector) -> String
   def self.symbolize_keys: (Hash[String, untyped] hash) -> Hash[Symbol, untyped]
   def self.stringify_keys: (Hash[Symbol, untyped] hash) -> Hash[String, untyped]
+  def self.hash_extract!: (untyped hash, Array[untyped] keys) -> untyped
   def self.deep_stringify_keys: (Hash[untyped, untyped] hash) -> Hash[String, untyped]
   def self.deep_stringify_keys_value: (untyped value) -> untyped
   # Untyped, as `index_by`'s list: a typed Hash argument does not link against `Hash[untyped, untyped]` on Spinel,
@@ -185,6 +198,7 @@ module ActiveSupport
   def self.years_since: (Time t, ?Integer n) -> Time
   def self.years_ago: (Time t, ?Integer n) -> Time
   def self.change_time_usec: (Time time, Integer usec) -> Time
+  def self.change_time: (Time time, Integer? year, Integer? month, Integer? day, Integer? hour, Integer? min, Integer? sec, Integer? usec, Integer? nsec) -> Time
   def self.beginning_of_minute: (Time t) -> Time
   def self.end_of_minute: (Time t) -> Time
   def self.beginning_of_hour: (Time t) -> Time
@@ -239,6 +253,8 @@ module ActiveSupport
     def formatted_offset: () -> String
     def to_s: () -> String
     def now: () -> Time
+    def at: (Integer | Float secs) -> Time
+    def iso8601: (String str) -> Time
     def tzinfo: () -> TimeZoneInfo
   end
   class TimeZoneInfo
@@ -260,7 +276,7 @@ module ActiveSupport
   def self.zone_name: (TimeZone? zone) -> String?
   def self.time_at_epoch: (Integer n) -> Time
   def self.local_time: (Integer y, Integer mo, Integer d, Integer h, Integer mi, Integer s, Integer nsec) -> Time
-  def self.number_delimited: (Integer | Float number) -> String
+  def self.number_delimited: (Integer | Float number, ?String delimiter, ?String separator) -> String
   # underscore / remove / demodulize / singularize / humanize / titleize
   # — declared on active_support_inflections.rbs (Ruby/Spinel scaffold;
   # strict targets literalize controller_name/path instead).

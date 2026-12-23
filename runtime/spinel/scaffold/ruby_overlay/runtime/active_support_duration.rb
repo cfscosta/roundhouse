@@ -31,6 +31,14 @@ module ActiveSupport
       value.is_a?(Duration) ? value.seconds : value
     end
 
+    def self.add(receiver, duration)
+      receiver.is_a?(Time) ? receiver + duration.value : receiver + duration
+    end
+
+    def self.sub(receiver, duration)
+      receiver.is_a?(Time) ? receiver - duration.value : receiver - duration
+    end
+
     def self.seconds(n) = new(n)
     def self.second(n) = new(n)
     def self.minutes(n) = new(n * SECONDS_PER_MINUTE)
@@ -54,10 +62,28 @@ module ActiveSupport
     # `ActiveSupport.now`, not `Time.now` — the runtime's one clock, so
     # `travel_to` in a test moves what `70.days.ago` means. See the
     # TEST CLOCK block in active_support_time_parsing.rb.
-    def ago = ActiveSupport.now - @seconds
-    def until = ActiveSupport.now - @seconds
-    def from_now = ActiveSupport.now + @seconds
-    def since = ActiveSupport.now + @seconds
+    def ago(time = ActiveSupport.now)
+      shift_time(time || ActiveSupport.now, -@seconds)
+    end
+    alias_method :until, :ago
+    alias_method :before, :ago
+
+    def from_now(time = ActiveSupport.now)
+      shift_time(time || ActiveSupport.now, @seconds)
+    end
+    alias_method :since, :from_now
+    alias_method :after, :from_now
+
+    def shift_time(ref, delta_seconds)
+      if defined?(DateTime) && ref.is_a?(DateTime)
+        ref + (delta_seconds.to_r / SECONDS_PER_DAY)
+      elsif defined?(Date) && ref.is_a?(Date)
+        ref.to_time + delta_seconds
+      else
+        ref + delta_seconds
+      end
+    end
+    private :shift_time
 
     def to_i = @seconds.to_i
     def to_f = @seconds.to_f
@@ -76,6 +102,15 @@ module ActiveSupport
     def to_s = @seconds.to_s
     def seconds = @seconds
     def value = @seconds
+
+    def in_milliseconds = @seconds * 1000
+    def in_seconds = @seconds
+    def in_minutes = @seconds / SECONDS_PER_MINUTE.to_f
+    def in_hours = @seconds / SECONDS_PER_HOUR.to_f
+    def in_days = @seconds / SECONDS_PER_DAY.to_f
+    def in_weeks = @seconds / SECONDS_PER_WEEK.to_f
+    def in_months = @seconds / SECONDS_PER_MONTH.to_f
+    def in_years = @seconds / SECONDS_PER_YEAR.to_f
 
     # Rails parity: a Duration IS its seconds count for equality, so
     # `1.year == 31556952` is true and `assert_equal 1.year, n` passes

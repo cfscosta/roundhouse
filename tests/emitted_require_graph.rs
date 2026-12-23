@@ -257,6 +257,7 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
     raise ActionController::ParameterMissing.new("page") if params[:page] == "2"
     raise ActionController::BadRequest.new("bad page") if params[:page] == "3"
     raise ActionController::InvalidAuthenticityToken if params[:page] == "4"
+    raise ActionController::InvalidCrossOriginRequest if params[:page] == "5"
     head :ok
   end
 
@@ -272,12 +273,18 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
     [Arel::Nodes, Arel::Nodes::Node, Arel::Nodes::SqlLiteral, Arel::Nodes::Quoted,
      Arel::Nodes::Not, Arel::Nodes::Case, Arel::Nodes::NamedFunction,
      Arel::Nodes::Ordering, Arel::Nodes::Ascending, Arel::Nodes::Descending, Arel::Nodes::Predicate,
+     Arel::Nodes::Grouping,
      ActiveModel::UnknownAttributeError,
      ActiveRecord::ConnectionFailed, ActiveRecord::ConnectionTimeoutError,
      ActiveRecord::NoDatabaseError,
      ActiveRecord::StaleObjectError,
+     ActiveRecord::Encryption,
+     ActiveRecord::Encryption::Config,
+     ActiveRecord::Encryption::Errors::Base,
      ActiveRecord::Encryption::Errors::Decryption,
      ActiveRecord::Encryption::Errors::Configuration,
+     ActiveRecord::Encryption::Errors::EncryptedContentIntegrity,
+     ActiveRecord::Encryption::Errors::KeyProvider,
      ActiveRecord::Associations::Preloader,
      ActiveRecord::Type::String, ActiveRecord::Type::Integer, ActiveRecord::Type::Value,
      ActiveSupport::IsolatedExecutionState, ActiveSupport::Notifications,
@@ -297,7 +304,7 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      ActiveStorage::Transformers::ImageProcessingTransformer::UnsupportedImageProcessingArgument,
      ActiveJob::EnqueueError, ActiveJob::Continuable,
      ActionDispatch::Http::Parameters::ParseError,
-     ActionView::OutputBuffer, ActionView::LookupContext]
+     ActionView::OutputBuffer, ActionView::LookupContext, ActionView::PartialIteration]
   end
 end
 "#),
@@ -341,8 +348,8 @@ end
             continue;
         }
         if target == BuildTarget::Spinel {
-            assert_eq!(gaps.len(), 5, "{gaps:?}");
-            for name in ["ActiveSupport::ConfigurationFile", "Arel::Nodes::Ordering", "Arel::Nodes::Ascending", "Arel::Nodes::Descending", "Arel::Nodes::Predicate"] {
+            assert_eq!(gaps.len(), 6, "{gaps:?}");
+            for name in ["ActiveSupport::ConfigurationFile", "Arel::Nodes::Ordering", "Arel::Nodes::Ascending", "Arel::Nodes::Descending", "Arel::Nodes::Predicate", "Arel::Nodes::Grouping"] {
                 assert!(gaps.iter().any(|g| g.message.contains(name)), "{name}: {gaps:?}");
             }
             continue;

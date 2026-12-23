@@ -22,7 +22,7 @@ use crate::ty::Ty;
 
 use super::typing::with_ty;
 
-/// How a temporal or JSON column crosses the storage boundary.
+/// How a temporal, JSON, or encrypted column crosses the storage boundary.
 #[derive(Clone, Copy)]
 enum Codec {
     /// `@<col>_raw`. Date and time store ISO text. An interval stores
@@ -33,6 +33,8 @@ enum Codec {
     Temporal { logical: Logical },
     /// Serialized text in `@<col>`. The public value is untyped.
     Json,
+    /// ActiveRecord::Encryption ciphertext envelope in `@<col>`.
+    Encrypted(super::encrypts::EncryptedOpts),
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +105,10 @@ pub struct ColumnSlot<'a> {
     serialized: bool,
     /// `serialize :col, coder: Coder, default: …`: the coder class and the default a new record reads.
     coded: Option<super::serialize::CodedSerializeDecl>,
+    /// `encrypts :col` layered over a serialized/JSON column (`serialize :credentials, coder: JSON`
+    /// + `encrypts :credentials`): the stored text is encrypted JSON, so reads decrypt before
+    /// JSON decode and writes encrypt after JSON dump.
+    encrypted: Option<super::encrypts::EncryptedOpts>,
 }
 
 impl<'a> ColumnSlot<'a> {
@@ -110,10 +116,21 @@ impl<'a> ColumnSlot<'a> {
     /// accessors, so a `json`/`jsonb` type there is not this codec.
     pub fn classify(col: &'a Column, model: &Model) -> Self {
         let coded = super::serialize::coded_serialize_decls(model).into_iter().find(|d| d.column == col.name);
-        let codec = if coded.is_some() { Some(Codec::Json) } else { codec_for(&col.col_type, is_generic_json(col, model)) };
+        let encrypted = if super::encrypts::is_encryptable_column(col) {
+            super::encrypts::encrypts_decls(model).into_iter().find(|d| d.column == col.name).map(|d| d.opts)
+        } else {
+            None
+        };
+        let codec = if coded.is_some() {
+            Some(Codec::Json)
+        } else {
+            codec_for(&col.col_type, is_generic_json(col, model))
+                .or_else(|| encrypted.map(Codec::Encrypted))
+        };
         let store = matches!(codec, Some(Codec::Json)) && super::serialize::json_store_columns(model).contains(&col.name);
         let serialized = matches!(codec, Some(Codec::Json)) && super::serialize::json_serialize_columns(model).contains(&col.name);
-        Self { col, codec, store, serialized, coded }
+        let json_encrypted = if matches!(codec, Some(Codec::Json)) { encrypted } else { None };
+        Self { col, codec, store, serialized, coded, encrypted: json_encrypted }
     }
 
     pub fn is_temporal(&self) -> bool {
@@ -142,6 +159,10 @@ impl<'a> ColumnSlot<'a> {
         self.serialized
     }
 
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self.codec, Some(Codec::Encrypted(_)))
+    }
+
     pub fn storage_name(&self) -> Symbol {
         storage_name(self.col)
     }
@@ -164,26 +185,33 @@ impl<'a> ColumnSlot<'a> {
                 Some((self.temporal_reader(logical), ret))
             }
             Codec::Json => Some((self.json_load(), Ty::Untyped)),
+            Codec::Encrypted(opts) => {
+                let ret = super::model_to_library::ty_of_column_slot(self.col);
+                Some((self.encrypted_load(opts), ret))
+            }
         }
     }
 
     /// `[]` / `read_attribute`, when it is not the storage ivar.
-    /// Timestamps stay on stored text; `date` and JSON return the
-    /// coerced value.
+    /// Timestamps stay on stored text; `date`, JSON, and encrypted columns
+    /// return the coerced value.
     pub fn index_read(&self) -> Option<Expr> {
         match self.codec? {
             Codec::Temporal { logical } if logical.index_reads_logical() => Some(self.temporal_reader(logical)),
             Codec::Json => Some(self.json_load()),
+            Codec::Encrypted(opts) => Some(self.encrypted_load(opts)),
             Codec::Temporal { .. } => None,
         }
     }
 
-    /// `attributes` decodes JSON. Date and timestamp entries stay stored
-    /// text. An interval entry is the duration Rails casts into the hash.
+    /// `attributes` decodes JSON and decrypts encrypted columns. Date and
+    /// timestamp entries stay stored text. An interval entry is the duration
+    /// Rails casts into the hash.
     pub fn attributes_read(&self) -> Option<Expr> {
         match self.codec? {
             // Not the record's held value: `attributes` is the baseline dirty tracking compares against.
             Codec::Json => Some(self.json_load_detached()),
+            Codec::Encrypted(opts) => Some(self.encrypted_load(opts)),
             Codec::Temporal { logical } if logical.attributes_read_logical() => {
                 Some(self.temporal_reader(logical))
             }
@@ -239,6 +267,12 @@ impl<'a> ColumnSlot<'a> {
             return None;
         }
         let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        let wrap_encrypt = |span: Span, dumped: Expr| -> Expr {
+            match self.encrypted {
+                Some(opts) => encrypt_column_call(span, dumped, opts, slot_ty.clone()),
+                None => dumped,
+            }
+        };
         if let Some(coded) = &self.coded {
             // `dump_coded(…).tap { @__<col>_assigned = true; @__<col>_held = nil }`: once the coder has written the
             // value (a raise leaves the record as it was), a new record given one, nil too, no longer takes its
@@ -260,30 +294,67 @@ impl<'a> ColumnSlot<'a> {
                     block_style: crate::expr::BlockStyle::Brace,
                 },
             );
-            let dump = json_column(value.span, "dump_coded", vec![coder_ref(coded), value], slot_ty.clone());
+            let span = value.span;
+            let dump = wrap_encrypt(span, json_column(span, "dump_coded", vec![coder_ref(coded), value], slot_ty.clone()));
             return Some(with_ty(
                 Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(dump), method: Symbol::from("tap"), args: Vec::new(), block: Some(block), parenthesized: false }),
                 slot_ty,
             ));
         }
+        let span = value.span;
         let dump = if self.store { "dump_store" } else { "dump" };
-        Some(json_column(value.span, dump, vec![value], slot_ty))
+        Some(wrap_encrypt(span, json_column(span, dump, vec![value], slot_ty.clone())))
     }
 
-    /// Method hydration calls. JSON skips `dump`. A temporal column
-    /// writes `<col>_raw=` even when the model defines `<col>=`. A
-    /// scalar whose model defines the writer goes through
-    /// `_write_<col>_raw` so the model's method is not the load path.
+    /// `ActiveRecord::Encryption.encrypt_column`, typed as the string slot.
+    /// `None` for every column that is not declared with `encrypts`.
+    pub fn encrypt_value(&self, value: Expr) -> Option<Expr> {
+        let Codec::Encrypted(opts) = self.codec? else {
+            return None;
+        };
+        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        Some(encrypt_column_call(value.span, value, opts, slot_ty))
+    }
+
+    /// Method hydration calls. JSON skips `dump`, encrypted columns skip
+    /// `encrypt_column`. A temporal column writes `<col>_raw=` even when the
+    /// model defines `<col>=`. A scalar whose model defines the writer goes
+    /// through `_write_<col>_raw` so the model's method is not the load path.
     /// Enum columns are decided before this and never reach it.
     pub fn hydration_method(&self, model_defines_writer: bool) -> Symbol {
         match self.codec {
             Some(Codec::Json) => json_hydration_method(self.col),
+            Some(Codec::Encrypted(_)) => encrypted_hydration_method(self.col),
             Some(Codec::Temporal { .. }) => Symbol::from(format!("{}=", self.storage_name().as_str())),
             None if model_defines_writer => {
                 Symbol::from(format!("_write_{}_raw", self.col.name.as_str()))
             }
             None => Symbol::from(format!("{}=", self.col.name.as_str())),
         }
+    }
+
+    fn encrypted_load(&self, opts: super::encrypts::EncryptedOpts) -> Expr {
+        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        let det = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Bool { value: opts.deterministic } }),
+            Ty::Bool,
+        );
+        let support_unencrypted = match opts.support_unencrypted_data {
+            Some(b) => with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Bool { value: b } }),
+                Ty::Bool,
+            ),
+            None => with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Nil }),
+                Ty::Nil,
+            ),
+        };
+        ar_encryption(
+            Span::synthetic(),
+            "decrypt_column",
+            vec![self.stored(), det, support_unencrypted],
+            slot_ty,
+        )
     }
 
     fn temporal_reader(&self, logical: Logical) -> Expr {
@@ -306,26 +377,119 @@ impl<'a> ColumnSlot<'a> {
         with_ty(Expr::new(Span::synthetic(), ExprNode::Ivar { name: held_name(self.col) }), Ty::Union { variants: vec![held_ty(), Ty::Nil].into() })
     }
 
+    fn enc_key_name(&self) -> Symbol {
+        Symbol::from(format!("__enc_key_{}", self.col.name.as_str()))
+    }
+
+    fn enc_plain_name(&self) -> Symbol {
+        Symbol::from(format!("__enc_plain_{}", self.col.name.as_str()))
+    }
+
+    fn enc_key_ivar(&self) -> Expr {
+        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        with_ty(Expr::new(Span::synthetic(), ExprNode::Ivar { name: self.enc_key_name() }), slot_ty)
+    }
+
+    fn enc_plain_ivar(&self) -> Expr {
+        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        with_ty(Expr::new(Span::synthetic(), ExprNode::Ivar { name: self.enc_plain_name() }), slot_ty)
+    }
+
+    fn enc_key_matches(&self) -> Expr {
+        with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(self.enc_key_ivar()),
+                    method: Symbol::from("equal?"),
+                    args: vec![self.stored()],
+                    block: None,
+                    parenthesized: true,
+                },
+            ),
+            Ty::Bool,
+        )
+    }
+
+    fn stored_json(&self) -> Expr {
+        match self.encrypted {
+            Some(opts) => self.encrypted_load(opts),
+            None => self.stored(),
+        }
+    }
+
     fn json_load_detached(&self) -> Expr {
         if let Some(coded) = &self.coded {
-            return json_column(Span::synthetic(), "load_coded", vec![coder_ref(coded), self.stored()], Ty::Untyped);
+            return json_column(Span::synthetic(), "load_coded", vec![coder_ref(coded), self.stored_json()], Ty::Untyped);
         }
         let load = if self.store { "load_store" } else { "load" };
-        json_column(Span::synthetic(), load, vec![self.stored()], Ty::Untyped)
+        json_column(Span::synthetic(), load, vec![self.stored_json()], Ty::Untyped)
     }
 
     /// The record's held value: `(@__<col>_held = RoundhouseJsonColumn.hold(@<col>, @__<col>_held)).value`, so each read
     /// answers the object an earlier one did while the stored text stays the one it was decoded from.
+    /// When `encrypts` also applies, cache the decrypted JSON string keyed by `@<col>` object identity so repeated reads
+    /// and `json_settle` preserve `Held#from.equal?(serialized)` for in-place mutations.
     fn json_load(&self) -> Expr {
+        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        let (prelude, json_src) = if let Some(opts) = self.encrypted {
+            let dec_name = Symbol::from(format!("__enc_dec_{}", self.col.name.as_str()));
+            let dec_var = || with_ty(Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: dec_name.clone() }), slot_ty.clone());
+            let refresh = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Seq {
+                        exprs: vec![
+                            with_ty(
+                                Expr::new(
+                                    Span::synthetic(),
+                                    ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: dec_name.clone() }, value: self.encrypted_load(opts) },
+                                ),
+                                slot_ty.clone(),
+                            ),
+                            with_ty(
+                                Expr::new(
+                                    Span::synthetic(),
+                                    ExprNode::Assign { target: LValue::Ivar { name: self.enc_plain_name() }, value: dec_var() },
+                                ),
+                                slot_ty.clone(),
+                            ),
+                            with_ty(
+                                Expr::new(
+                                    Span::synthetic(),
+                                    ExprNode::Assign { target: LValue::Ivar { name: self.enc_key_name() }, value: self.stored() },
+                                ),
+                                slot_ty.clone(),
+                            ),
+                        ],
+                    },
+                ),
+                slot_ty,
+            );
+            let sync = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond: self.enc_key_matches(),
+                        then_branch: with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Nil }), Ty::Nil),
+                        else_branch: refresh,
+                    },
+                ),
+                Ty::Nil,
+            );
+            (Some(sync), self.enc_plain_ivar())
+        } else {
+            (None, self.stored())
+        };
         let held = match &self.coded {
             Some(coded) => {
-                let mut args = vec![coder_ref(coded), self.stored(), self.held()];
+                let mut args = vec![coder_ref(coded), json_src, self.held()];
                 args.extend(coded_default_args(coded, self.col));
                 json_column(Span::synthetic(), "hold_coded", args, held_ty())
             }
             None => {
                 let hold = if self.store { "hold_store" } else { "hold" };
-                json_column(Span::synthetic(), hold, vec![self.stored(), self.held()], held_ty())
+                json_column(Span::synthetic(), hold, vec![json_src, self.held()], held_ty())
             }
         };
         let assign = with_ty(
@@ -337,7 +501,13 @@ impl<'a> ColumnSlot<'a> {
             Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(read), method: Symbol::from("value"), args: Vec::new(), block: None, parenthesized: false }),
             Ty::Untyped,
         );
-        with_ty(Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![assign, value] }), Ty::Untyped)
+        let mut exprs = Vec::with_capacity(3);
+        if let Some(sync) = prelude {
+            exprs.push(sync);
+        }
+        exprs.push(assign);
+        exprs.push(value);
+        with_ty(Expr::new(Span::synthetic(), ExprNode::Seq { exprs }), Ty::Untyped)
     }
 
     /// `@__<col>_held = nil`, for a reload: the row's NULL is the same `nil` the held value was decoded from, so the
@@ -346,8 +516,14 @@ impl<'a> ColumnSlot<'a> {
         if !self.is_json() {
             return None;
         }
-        let nil = with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Nil }), Ty::Nil);
-        Some(with_ty(Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: held_name(self.col) }, value: nil }), Ty::Nil))
+        let nil = || with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Nil }), Ty::Nil);
+        let reset_held = with_ty(Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: held_name(self.col) }, value: nil() }), Ty::Nil);
+        if self.encrypted.is_some() {
+            let reset_key = with_ty(Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: self.enc_key_name() }, value: nil() }), Ty::Nil);
+            let reset_plain = with_ty(Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: self.enc_plain_name() }, value: nil() }), Ty::Nil);
+            return Some(with_ty(Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![reset_held, reset_key, reset_plain] }), Ty::Nil));
+        }
+        Some(reset_held)
     }
 
     /// `@<col> = RoundhouseJsonColumn.settle(@<col>, @__<col>_held)`: a change made in place on the held value becomes
@@ -356,8 +532,110 @@ impl<'a> ColumnSlot<'a> {
         if !self.is_json() {
             return None;
         }
+        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
+        if let Some(opts) = self.encrypted {
+            let set_name = Symbol::from(format!("__enc_set_{}", self.col.name.as_str()));
+            let set_var = || with_ty(Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: set_name.clone() }), slot_ty.clone());
+            let settled_expr = if let Some(coded) = &self.coded {
+                let mut args = vec![coder_ref(coded), self.enc_plain_ivar(), self.held()];
+                args.extend(coded_default_args(coded, self.col));
+                json_column(Span::synthetic(), "settle_coded", args, slot_ty.clone())
+            } else {
+                let settle = if self.store {
+                    "settle_store"
+                } else if self.serialized {
+                    "settle_serialized"
+                } else {
+                    "settle"
+                };
+                json_column(Span::synthetic(), settle, vec![self.enc_plain_ivar(), self.held()], slot_ty.clone())
+            };
+            let bind_set = with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: set_name.clone() }, value: settled_expr }),
+                slot_ty.clone(),
+            );
+            let changed = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(set_var()),
+                        method: Symbol::from("!="),
+                        args: vec![self.enc_plain_ivar()],
+                        block: None,
+                        parenthesized: false,
+                    },
+                ),
+                Ty::Bool,
+            );
+            let reencrypt = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Seq {
+                        exprs: vec![
+                            with_ty(
+                                Expr::new(
+                                    Span::synthetic(),
+                                    ExprNode::Assign {
+                                        target: LValue::Ivar { name: self.storage_name() },
+                                        value: encrypt_column_call(Span::synthetic(), set_var(), opts, slot_ty.clone()),
+                                    },
+                                ),
+                                slot_ty.clone(),
+                            ),
+                            with_ty(
+                                Expr::new(
+                                    Span::synthetic(),
+                                    ExprNode::Assign { target: LValue::Ivar { name: self.enc_key_name() }, value: self.stored() },
+                                ),
+                                slot_ty.clone(),
+                            ),
+                            with_ty(
+                                Expr::new(
+                                    Span::synthetic(),
+                                    ExprNode::Assign { target: LValue::Ivar { name: self.enc_plain_name() }, value: set_var() },
+                                ),
+                                slot_ty.clone(),
+                            ),
+                        ],
+                    },
+                ),
+                slot_ty,
+            );
+            let inner = with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Seq {
+                        exprs: vec![
+                            bind_set,
+                            with_ty(
+                                Expr::new(
+                                    Span::synthetic(),
+                                    ExprNode::If {
+                                        cond: changed,
+                                        then_branch: reencrypt,
+                                        else_branch: with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Nil }), Ty::Nil),
+                                    },
+                                ),
+                                Ty::Nil,
+                            ),
+                        ],
+                    },
+                ),
+                Ty::Nil,
+            );
+            return Some(with_ty(
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond: self.enc_key_matches(),
+                        then_branch: inner,
+                        else_branch: with_ty(Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Nil }), Ty::Nil),
+                    },
+                ),
+                Ty::Nil,
+            ));
+        }
         if let Some(coded) = &self.coded {
-            let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
             let mut args = vec![coder_ref(coded), self.stored(), self.held()];
             args.extend(coded_default_args(coded, self.col));
             let settled = json_column(Span::synthetic(), "settle_coded", args, slot_ty.clone());
@@ -373,7 +651,6 @@ impl<'a> ColumnSlot<'a> {
         } else {
             "settle"
         };
-        let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
         let settled = json_column(Span::synthetic(), settle, vec![self.stored(), self.held()], slot_ty.clone());
         Some(with_ty(
             Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Ivar { name: self.storage_name() }, value: settled }),
@@ -399,6 +676,81 @@ fn held_ty() -> Ty {
 /// Hydration writer for a JSON column: stored text, no `RoundhouseJsonColumn.dump`.
 pub fn json_hydration_method(col: &Column) -> Symbol {
     Symbol::from(format!("_write_{}_json_raw", col.name.as_str()))
+}
+
+/// Hydration writer for an encrypted column: stored ciphertext, no re-encryption.
+pub fn encrypted_hydration_method(col: &Column) -> Symbol {
+    Symbol::from(format!("_write_{}_encrypted_raw", col.name.as_str()))
+}
+
+/// `ActiveRecord::Encryption.encrypt_column(value, deterministic, downcase, compress, compression_threshold)`
+pub(crate) fn encrypt_column_call(
+    span: Span,
+    value: Expr,
+    opts: super::encrypts::EncryptedOpts,
+    ty: Ty,
+) -> Expr {
+    let lit_bool = |b| with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Bool { value: b } }), Ty::Bool);
+    let lit_int = |n| with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Int { value: n } }), Ty::Int);
+    ar_encryption(
+        span,
+        "encrypt_column",
+        vec![
+            value,
+            lit_bool(opts.deterministic),
+            lit_bool(opts.downcase),
+            lit_bool(opts.compress),
+            lit_int(opts.compression_threshold),
+        ],
+        ty,
+    )
+}
+
+/// `ActiveRecord::Encryption.encrypt_query_values(value, downcase, compress, compression_threshold, support_unencrypted)`
+pub(crate) fn encrypt_query_values_call(
+    span: Span,
+    value: Expr,
+    opts: super::encrypts::EncryptedOpts,
+) -> Expr {
+    let lit_bool = |b| with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Bool { value: b } }), Ty::Bool);
+    let lit_int = |n| with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Int { value: n } }), Ty::Int);
+    let support_unencrypted = match opts.support_unencrypted_data {
+        Some(b) => lit_bool(b),
+        None => with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }), Ty::Nil),
+    };
+    ar_encryption(
+        span,
+        "encrypt_query_values",
+        vec![
+            value,
+            lit_bool(opts.downcase),
+            lit_bool(opts.compress),
+            lit_int(opts.compression_threshold),
+            support_unencrypted,
+        ],
+        Ty::Array { elem: Ty::Str.into() },
+    )
+}
+
+fn ar_encryption(span: Span, method: &str, args: Vec<Expr>, ty: Ty) -> Expr {
+    with_ty(
+        Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    span,
+                    ExprNode::Const {
+                        path: vec![Symbol::from("ActiveRecord"), Symbol::from("Encryption")],
+                    },
+                )),
+                method: Symbol::from(method),
+                args,
+                block: None,
+                parenthesized: true,
+            },
+        ),
+        ty,
+    )
 }
 
 /// The ivar a column is stored in. Temporal text lives at `<col>_raw`,

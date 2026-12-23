@@ -342,6 +342,12 @@ fn rewrite_self_sends(expr: &mut Expr, helpers: &HashMap<Symbol, Vec<Param>>, di
     }
     let Some(params) = helpers.get(method) else { return };
     restore_kwrest_splat(args, params);
+    // Flattened keyword parameters still use the established positional ABI.
+    if params.iter().any(|p| p.from_keyword || p.from_kwrest) && params.iter().all(|p| !p.keyword) {
+        for arg in args.iter_mut() {
+            arg.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+        }
+    }
 }
 
 /// Every instance method an app class declares, plus every controller
@@ -492,7 +498,7 @@ fn restore_kwrest_on_typed_send(expr: &mut Expr, sigs: &Signatures) {
     if expr.decisions & crate::expr::NATIVE_KEYWORD_ARGUMENTS != 0 {
         return;
     }
-    let ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node else {
+    let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node else {
         return;
     };
     let params = match recv.ty.as_ref() {
@@ -505,7 +511,13 @@ fn restore_kwrest_on_typed_send(expr: &mut Expr, sigs: &Signatures) {
         // `**`, where expansion would restate the hash — and a hash
         // passed positionally to such a method is the arity error Ruby 3
         // raises, which the working app cannot contain.
-        _ => unique_instance_params(method, sigs),
+        //
+        // That the receiver is of that class is a guess, though, so only
+        // where the source wrote `**` (`lower::forwarding` marks a call on
+        // such a receiver): beside the app's `def take(**coins)`,
+        // `people.take(1)` is the Array's.
+        _ if written_as_splat(expr, args) => unique_instance_params(method, sigs),
+        _ => None,
     };
     let Some(params) = params else {
         return;
@@ -567,7 +579,8 @@ fn restore_kwrest_splat(args: &mut Vec<Expr>, params: &[Param]) {
     // merge chain ingest desugared it into did (`**payload, badge: b` →
     // `payload.merge({ badge: b })`). Only EXPANSION restates the hash
     // per keyword and needs a pure read.
-    let hash = args.pop().expect("checked above");
+    let mut hash = args.pop().expect("checked above");
+    hash.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
     args.push(Expr::new(
         hash.span,
         ExprNode::KeywordSplat { value: hash },
@@ -767,6 +780,14 @@ fn is_literal(expr: &Expr) -> bool {
         ExprNode::Array { elements, .. } => elements.is_empty(),
         _ => false,
     }
+}
+
+/// Whether the source wrote the last of `call`'s arguments as `**value`:
+/// marked on the call, and on the argument, which stays marked where a
+/// pass writes the call anew.
+fn written_as_splat(call: &Expr, args: &[Expr]) -> bool {
+    crate::expr::ExprCold::of(&call.cold).keyword_splat
+        || args.last().is_some_and(|a| a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0)
 }
 
 /// The parameters of the only app class defining instance method

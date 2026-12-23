@@ -53,7 +53,7 @@ impl ParamsSources {
                 self.reads.get(&(expr.span, name.clone())).cloned().flatten()
             }
             ExprNode::Send { recv: Some(recv), method, block: None, .. }
-                if matches!(method.as_str(), "except" | "compact") =>
+                if matches!(method.as_str(), "except" | "slice" | "compact") =>
                     self.source(recv, specs).filter(|source|
                         matches!(source, Source::Params(_) | Source::Hash)),
             ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
@@ -176,8 +176,43 @@ impl ParamsSources {
                 });
                 None
             }
-            ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. }
-            | ExprNode::MatchPredicate { .. } | ExprNode::MatchRequired { .. } => {
+            ExprNode::OpAssign { target, value, .. } => {
+                match target {
+                    LValue::Attr { recv, .. } => { self.visit(recv, locals, specs); }
+                    LValue::Index { recv, index } => {
+                        self.visit(recv, locals, specs);
+                        self.visit(index, locals, specs);
+                    }
+                    _ => {}
+                }
+                let skipped = locals.clone();
+                self.visit(value, locals, specs);
+                intersect(locals, &skipped);
+                if let LValue::Var { name, .. } = target {
+                    locals.remove(name);
+                }
+                None
+            }
+            ExprNode::MultiAssign { targets, value } => {
+                for target in targets {
+                    match target {
+                        LValue::Attr { recv, .. } => { self.visit(recv, locals, specs); }
+                        LValue::Index { recv, index } => {
+                            self.visit(recv, locals, specs);
+                            self.visit(index, locals, specs);
+                        }
+                        _ => {}
+                    }
+                }
+                self.visit(value, locals, specs);
+                for target in targets {
+                    if let LValue::Var { name, .. } = target {
+                        locals.remove(name);
+                    }
+                }
+                None
+            }
+            ExprNode::MatchPredicate { .. } | ExprNode::MatchRequired { .. } => {
                 expr.node.for_each_child(&mut |child| { self.visit(child, locals, specs); });
                 locals.clear();
                 None
@@ -186,7 +221,7 @@ impl ParamsSources {
                 let receiver = recv.as_ref().and_then(|r| self.visit(r, locals, specs));
                 for arg in args { self.visit(arg, locals, specs); }
                 if let Some(block) = block { self.visit(block, locals, specs); }
-                if block.is_none() && matches!(method.as_str(), "except" | "compact") {
+                if block.is_none() && matches!(method.as_str(), "except" | "slice" | "compact") {
                     receiver.filter(|source| matches!(source, Source::Params(_) | Source::Hash))
                 } else {
                     self.source(expr, specs)

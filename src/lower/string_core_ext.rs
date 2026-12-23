@@ -1,7 +1,8 @@
 //! String core-ext grounding, one table.
 //!
 //! `(name, receiver shape, arity, runtime receiver, runtime name)` for
-//! `humanize`, `titleize`/`titlecase`, `underscore`, `demodulize`,
+//! `humanize`, `titleize`/`titlecase`, `upcase_first`,
+//! `downcase_first`, `underscore`, `demodulize`,
 //! `singularize`, `camelize`/`camelcase`, `classify`, `dasherize`,
 //! `deconstantize`, `foreign_key`, `remove`, `strip_heredoc`,
 //! `ordinalize`, and `parameterize`. The bodies stay in
@@ -119,6 +120,26 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         arity: 0,
         runtime_receiver: &["ActiveSupport"],
         runtime_name: "singularize",
+        site: Site::Fused,
+        stamp_string: true,
+        on_regexp: None,
+    },
+    StringCoreExt {
+        name: "upcase_first",
+        receiver: ReceiverShape::StringOrNil,
+        arity: 0,
+        runtime_receiver: &["ActiveSupport"],
+        runtime_name: "upcase_first",
+        site: Site::Fused,
+        stamp_string: true,
+        on_regexp: None,
+    },
+    StringCoreExt {
+        name: "downcase_first",
+        receiver: ReceiverShape::StringOrNil,
+        arity: 0,
+        runtime_receiver: &["ActiveSupport"],
+        runtime_name: "downcase_first",
         site: Site::Fused,
         stamp_string: true,
         on_regexp: None,
@@ -359,6 +380,17 @@ pub(crate) fn regexp_call_on_ruby_family_only(expr: &Expr) -> Option<&'static st
     args.iter().any(|a| matches!(&a.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Regexp")).then_some(rule.name)
 }
 
+/// Whether [`ground_in_place`] grounds `expr` (a call) once its
+/// receiver is typed `String`: one of the String rows, at its arity.
+pub(crate) fn grounds_on_a_string(expr: &Expr) -> bool {
+    let mut typed = expr.clone();
+    let ExprNode::Send { recv: Some(receiver), .. } = &mut *typed.node else {
+        return false;
+    };
+    receiver.ty = Some(Ty::Str);
+    match_rule(&typed, Site::Fused).is_some()
+}
+
 fn match_rule(expr: &Expr, site: Site) -> Option<Matched> {
     let ExprNode::Send {
         recv: Some(receiver),
@@ -413,6 +445,8 @@ mod tests {
         "demodulize",
         "singularize",
         "titlecase",
+        "upcase_first",
+        "downcase_first",
         "camelize",
         "camelcase",
         "classify",

@@ -64,6 +64,18 @@ mod haml_class_shortcut_merge;
 mod haml_class_shortcut_merge_native;
 #[path = "spinel_toolchain/lobsters_zero.rs"]
 mod lobsters_zero;
+#[path = "support/loaded_framework_branch_app.rs"]
+mod loaded_framework_branch_app;
+#[path = "spinel_toolchain/loaded_framework_branch.rs"]
+mod loaded_framework_branch;
+#[path = "support/alias_delegated_method_app.rs"]
+mod alias_delegated_method_app;
+#[path = "spinel_toolchain/alias_delegated_method.rs"]
+mod alias_delegated_method;
+#[path = "support/class_variable_beside_class_attribute_app.rs"]
+mod class_variable_beside_class_attribute_app;
+#[path = "spinel_toolchain/class_variable_beside_class_attribute.rs"]
+mod class_variable_beside_class_attribute;
 #[path = "support/module_conditional_constant_app.rs"]
 mod module_conditional_constant_app;
 #[path = "spinel_toolchain/module_conditional_constant.rs"]
@@ -174,6 +186,10 @@ mod json_changed_in_place;
 mod webauthn_lib;
 #[path = "spinel_toolchain/webauthn_native.rs"]
 mod webauthn_native;
+#[path = "support/core_ext_calls_app.rs"]
+mod core_ext_calls_app;
+#[path = "spinel_toolchain/core_ext_calls.rs"]
+mod core_ext_calls;
 #[path = "support/view_component_gem.rs"]
 mod view_component_gem;
 #[path = "spinel_toolchain/view_component.rs"]
@@ -186,6 +202,10 @@ mod service_params_class;
 mod class_configuration;
 #[path = "support/class_body_calls.rs"]
 mod class_body_calls_contract;
+#[path = "support/class_new_self_subclass_factory_app.rs"]
+mod class_new_self_subclass_factory_app;
+#[path = "spinel_toolchain/class_new_self_subclass_factory.rs"]
+mod class_new_self_subclass_factory;
 
 #[test]
 #[ignore = "requires the Spinel toolchain"]
@@ -278,6 +298,10 @@ mod interpolated_constantize;
 mod built_predicate_send_app;
 #[path = "spinel_toolchain/built_predicate_send.rs"]
 mod built_predicate_send;
+#[path = "support/built_accessor_send_app.rs"]
+mod built_accessor_send_app;
+#[path = "spinel_toolchain/built_accessor_send.rs"]
+mod built_accessor_send;
 #[path = "spinel_toolchain/index_with.rs"]
 mod index_with;
 #[path = "support/redirect_back_host_app.rs"]
@@ -292,6 +316,10 @@ mod send_data_filename;
 mod vary_accept_contract;
 #[path = "spinel_toolchain/vary_accept.rs"]
 mod vary_accept;
+#[path = "support/respond_to_nested.rs"]
+mod respond_to_nested_contract;
+#[path = "spinel_toolchain/respond_to_nested.rs"]
+mod respond_to_nested;
 #[path = "support/erb_template.rs"]
 mod erb_template_contract;
 #[path = "support/bare_permit.rs"]
@@ -328,6 +356,14 @@ mod action_dispatch_request_put;
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
 mod action_mailer_smtp_app;
+#[path = "spinel_toolchain/after_commit_on_list.rs"]
+mod after_commit_on_list;
+#[path = "support/after_commit_on_list_app.rs"]
+mod after_commit_on_list_app;
+#[path = "spinel_toolchain/attributes_writer.rs"]
+mod attributes_writer;
+#[path = "support/attributes_writer_app.rs"]
+mod attributes_writer_app;
 #[path = "spinel_toolchain/after_rollback.rs"]
 mod after_rollback;
 #[path = "support/after_rollback_app.rs"]
@@ -348,6 +384,10 @@ mod multipart_file_parts;
 mod default_format_dispatch;
 #[path = "spinel_toolchain/route_default_format.rs"]
 mod route_default_format;
+#[path = "support/route_files.rs"]
+mod route_files_contract;
+#[path = "spinel_toolchain/route_files.rs"]
+mod route_files;
 #[path = "support/route_request_defaults.rs"]
 mod route_request_defaults_contract;
 #[path = "spinel_toolchain/route_request_defaults.rs"]
@@ -396,6 +436,10 @@ mod sqlite3_batch_transaction_contract;
 mod sqlite3_batch_transaction;
 #[path = "support/update_all_sql_literal.rs"]
 mod update_all_sql_literal_contract;
+#[path = "support/bulk_write_row_selection_app.rs"]
+mod bulk_write_row_selection_app;
+#[path = "spinel_toolchain/bulk_write_row_selection.rs"]
+mod bulk_write_row_selection;
 #[path = "spinel_toolchain/update_all_sql_literal.rs"]
 mod update_all_sql_literal;
 #[path = "support/campfire_caches.rs"]
@@ -490,6 +534,14 @@ mod gem_reopen_source;
 mod gem_nested_once_contract;
 #[path = "spinel_toolchain/gem_nested_once.rs"]
 mod gem_nested_once;
+#[path = "support/string_in_time_zone_app.rs"]
+mod string_in_time_zone_app;
+#[path = "spinel_toolchain/string_in_time_zone.rs"]
+mod string_in_time_zone;
+#[path = "support/inserted_rows_result_app.rs"]
+mod inserted_rows_result_app;
+#[path = "spinel_toolchain/inserted_rows_result.rs"]
+mod inserted_rows_result;
 #[path = "support/stdlib_singleton.rs"]
 mod stdlib_singleton_contract;
 #[path = "spinel_toolchain/sti_has_many.rs"]
@@ -498,10 +550,22 @@ mod sti_has_many;
 mod sti_has_many_app;
 #[path = "spinel_toolchain/stdlib_singleton.rs"]
 mod stdlib_singleton;
+#[path = "support/format_js_app.rs"]
+mod format_js_app;
+#[path = "spinel_toolchain/format_js.rs"]
+mod format_js;
+#[path = "support/job_literal_defaults_app.rs"]
+mod job_literal_defaults_app;
+#[path = "spinel_toolchain/job_literal_defaults.rs"]
+mod job_literal_defaults;
 #[path = "support/mutable_literals.rs"]
 mod mutable_literals_contract;
 #[path = "spinel_toolchain/mutable_literals.rs"]
 mod mutable_literals;
+#[path = "support/time_select_app.rs"]
+mod time_select_app;
+#[path = "spinel_toolchain/time_select.rs"]
+mod time_select;
 #[path = "support/auto_source_gem.rs"]
 mod auto_source_gem_contract;
 #[path = "spinel_toolchain/auto_source_gem.rs"]
@@ -622,14 +686,17 @@ fn literal_isolated_engine_mount_dispatches_on_native_http() {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn finite_concern_class_configuration_runs_natively() {
-    for (overlay, assertions) in [
-        (class_configuration::overlay(), class_configuration::ASSERTIONS),
-        (class_configuration::empty_overlay(), class_configuration::EMPTY_ASSERTIONS),
-    ] {
-        let run = overlay.run_spinel(assertions);
-        run.assert_passes();
-        assert!(run.stdout.contains("finite class configuration contract passed"));
-    }
+    let run = class_configuration::overlay().run_spinel(class_configuration::ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("finite class configuration contract passed"));
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn an_empty_finite_concern_class_configuration_runs_natively() {
+    let run = class_configuration::empty_overlay().run_spinel(class_configuration::EMPTY_ASSERTIONS);
+    run.assert_passes();
+    assert!(run.stdout.contains("finite class configuration contract passed"));
 }
 
 /// The native half of `emit_and_run::dry_initializer_classes_run_lowered`.
@@ -1178,6 +1245,8 @@ mod qualified_loop_constant;
 mod typeid_port;
 #[path = "spinel_toolchain/form_field_empty_value.rs"]
 mod form_field_empty_value;
+#[path = "spinel_toolchain/form_option_presence.rs"]
+mod form_option_presence;
 #[path = "support/form_field_reader_app.rs"]
 mod form_field_reader_app;
 #[path = "spinel_toolchain/form_field_reader.rs"]
@@ -1222,6 +1291,10 @@ mod ivar_yield_helper;
 mod bare_render_app;
 #[path = "spinel_toolchain/bare_render.rs"]
 mod bare_render;
+#[path = "support/activerecord_import_app.rs"]
+mod activerecord_import_app;
+#[path = "spinel_toolchain/activerecord_import.rs"]
+mod activerecord_import;
 #[path = "support/count_column_app.rs"]
 mod count_column_app;
 #[path = "support/attribute_api_names_app.rs"]
@@ -1234,8 +1307,24 @@ mod has_many_push_answer;
 mod has_many_push_answer_app;
 #[path = "spinel_toolchain/has_many_new_attrs.rs"]
 mod has_many_new_attrs;
+#[path = "support/errors_message_app.rs"]
+mod errors_message_app;
+#[path = "spinel_toolchain/errors_message.rs"]
+mod errors_message;
+#[path = "support/paperclip_app.rs"]
+mod paperclip_app;
+#[path = "spinel_toolchain/paperclip.rs"]
+mod paperclip;
+#[path = "support/paperclip_store_app.rs"]
+mod paperclip_store_app;
+#[path = "spinel_toolchain/paperclip_store.rs"]
+mod paperclip_store;
 #[path = "spinel_toolchain/count_column.rs"]
 mod count_column;
+#[path = "support/optimistic_locking_app.rs"]
+mod optimistic_locking_app;
+#[path = "spinel_toolchain/optimistic_locking.rs"]
+mod optimistic_locking;
 #[path = "spinel_toolchain/attribute_api_attribute_names.rs"]
 mod attribute_api_attribute_names;
 #[path = "support/delegate_block_app.rs"]

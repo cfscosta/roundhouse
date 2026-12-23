@@ -65,6 +65,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
         include_statements: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
@@ -73,8 +74,19 @@ pub(super) fn build<V: Vfs + ?Sized>(
     };
     let no_engines = crate::det::HashSet::default();
     let class_body_reads = class_body_constant_reads(vfs, dir, path_gems);
+    let model_names: crate::det::HashSet<String> = app
+        .models
+        .iter()
+        .map(|m| m.name.0.as_str().trim_start_matches("::").to_string())
+        .collect();
     // Top-level constants an earlier boot statement assigned: this program's own, free to fill.
     let mut defined: crate::det::HashSet<String> = crate::det::HashSet::default();
+    // Rails runs `ActiveSupport::Reloader.to_prepare` callbacks before
+    // `Rails.application.config.to_prepare` callbacks, both after ordinary
+    // initializers complete; keep separate phase queues while preserving
+    // registration order within each phase.
+    let mut deferred_reloader_to_prepare: Vec<Expr> = Vec::new();
+    let mut deferred_config_to_prepare: Vec<Expr> = Vec::new();
     // Rails runs each engine's `load_config_initializers` before the
     // application's, so an engine's statements come first.
     let (host, engines): (Vec<_>, Vec<_>) = initializer_ledger::ledger(vfs, dir, path_gems, &no_engines)
@@ -114,11 +126,24 @@ pub(super) fn build<V: Vfs + ?Sized>(
             // Not past the class-body read check below: a constant the block assigns would run after app/ reads it.
             if !engine
                 && !written_constants(&node).iter().any(|name| class_body_reads.contains(name))
-                && let Some((starts, exprs)) = yielded_self_setup(&node, app, &file_name, &wanted)
             {
-                app.boot_program.extend(exprs);
-                taken.extend(starts.into_iter().map(|inner| (path.clone(), inner)));
-                continue;
+                if let Some((starts, exprs)) = yielded_self_setup(&node, app, &file_name, &wanted)
+                    .or_else(|| rails_encryption_configure(&node, &file_name, &wanted))
+                {
+                    app.boot_program.extend(exprs);
+                    taken.extend(starts.into_iter().map(|inner| (path.clone(), inner)));
+                    continue;
+                }
+                if let Some((phase, starts, exprs)) =
+                    config_to_prepare(&node, &file_name, &wanted, app_namespaces, &model_names, &defined)
+                {
+                    match phase {
+                        ToPreparePhase::Reloader => deferred_reloader_to_prepare.extend(exprs),
+                        ToPreparePhase::Config => deferred_config_to_prepare.extend(exprs),
+                    }
+                    taken.extend(starts.into_iter().map(|inner| (path.clone(), inner)));
+                    continue;
+                }
             }
             if !wanted.iter().any(|(_, s)| *s == start) || is_hook(&node) {
                 continue;
@@ -147,6 +172,24 @@ pub(super) fn build<V: Vfs + ?Sized>(
                     continue;
                 }
             }
+            // Only admit `ActiveSupport::Notifications.subscribe` / `monotonic_subscribe`
+            // when every constant referenced in the subscriber body is known to the
+            // runtime or the app itself (skipping subscribers that name unmodeled gems).
+            if is_notifications_subscribe(&node)
+                && !constant_roots(&node).iter().all(|root| {
+                    app_namespaces.contains(root)
+                        || defined.contains(root)
+                        || matches!(
+                            root.as_str(),
+                            "ActiveSupport" | "Rails" | "ENV" | "Process" | "Time" | "Date" | "DateTime"
+                                | "ActiveRecord" | "ActionController" | "ActionView" | "ActionDispatch"
+                                | "ActionMailer" | "ActiveJob" | "ActiveStorage" | "ActionCable" | "Logger"
+                                | "JSON" | "File" | "Pathname" | "Thread" | "Fiber" | "GC"
+                        )
+                })
+            {
+                continue;
+            }
             // Rails runs initializers before a class body can autoload, but the emitted boot loads app/ first.
             if written_constants(&node).iter().any(|name| class_body_reads.contains(name)) {
                 continue;
@@ -173,18 +216,19 @@ pub(super) fn build<V: Vfs + ?Sized>(
                 if node.as_constant_write_node().is_some() || node.as_constant_path_write_node().is_some() {
                     defined.extend(written_constants(&node));
                 }
-                app.boot_program.push(expr);
+                app.boot_program.push(rewrite_ar_encryption_config(&expr));
             }
             taken.insert((path.clone(), start));
         }
     }
+    app.boot_program.extend(deferred_reloader_to_prepare);
+    app.boot_program.extend(deferred_config_to_prepare);
     if !module.methods.is_empty() {
         app.library_classes.push(module);
     }
     Ok(taken)
 }
 
-/// Whether a ledger target is a statement inside a [`crate::gems::BOOT_CONFIGURED`] gem's `Mod.configure` block.
 /// An ActionMailer delivery setting the runtime's `ActionMailer::Base` answers (runtime/ruby/action_mailer.rb), which
 /// every delivery reads over the environment's config.
 /// Every `ActionMailer` the node names is `ActionMailer::Base` reading a delivery setting the runtime answers
@@ -228,11 +272,38 @@ fn runtime_mailer_setting(target: &str) -> bool {
         .any(|setter| target.strip_prefix("ActionMailer::Base.") == Some(*setter))
 }
 
+/// Whether a ledger target is a boot-configured statement: a [`crate::gems::BOOT_CONFIGURED`]
+/// gem's `Mod.configure` block, `ActiveRecord::Encryption.configure` / `.config.*`,
+/// or `ActiveSupport::Notifications.subscribe` / `.monotonic_subscribe`.
 fn boot_configured(target: &str) -> bool {
+    let normalized = target.trim_start_matches("::");
+    if normalized == "ActiveRecord::Encryption.configure"
+        || normalized.starts_with("ActiveRecord::Encryption.config.")
+        || normalized.starts_with("config.active_record.encryption.")
+        || normalized.starts_with("config.active_record.encryption[")
+        || normalized.starts_with("Rails.application.config.active_record.encryption.")
+        || normalized.starts_with("Rails.application.config.active_record.encryption[")
+        || normalized == "ActiveSupport::Notifications.subscribe"
+        || normalized == "ActiveSupport::Notifications.monotonic_subscribe"
+        || normalized == "GlobalID::Locator.use"
+    {
+        return true;
+    }
     target.strip_prefix("block:").is_some_and(|within| {
         let within = within.trim_start_matches("::");
         crate::gems::BOOT_CONFIGURED.iter().any(|(_, root)| within == format!("{root}.configure"))
     })
+}
+
+fn is_notifications_subscribe(node: &ruby_prism::Node<'_>) -> bool {
+    let Some(call) = node.as_call_node() else { return false };
+    let method = super::util::constant_id_str(&call.name());
+    if !matches!(method, "subscribe" | "monotonic_subscribe") {
+        return false;
+    }
+    call.receiver()
+        .and_then(|r| super::util::constant_path_of(&r))
+        .is_some_and(|p| p.join("::") == "ActiveSupport::Notifications")
 }
 
 /// The statements of `Mod.setup do |config| … end`, the ledger's to take, with `config` read as `Mod`, where the
@@ -301,6 +372,310 @@ fn yielded_self_setup(node: &ruby_prism::Node<'_>, app: &App, file: &str, wanted
         out.push((start, written));
     }
     Some(out.into_iter().unzip())
+}
+
+/// `Rails.application.configure do … end` configuring `config.active_record.encryption`:
+/// Rails evaluates the block with `self = Rails.application`, so `config.active_record.encryption`
+/// writes `ActiveRecord::Encryption.config`. Unwrap the block when every statement inside it is
+/// already boot-safe (`wanted`) and at least one touches `config.active_record.encryption`,
+/// rewriting that chain to `ActiveRecord::Encryption.config` so both CRuby and Spinel run it
+/// directly without `instance_eval`.
+fn rails_encryption_configure(
+    node: &ruby_prism::Node<'_>,
+    file: &str,
+    wanted: &[(String, u32)],
+) -> Option<(Vec<u32>, Vec<crate::expr::Expr>)> {
+    let call = node.as_call_node()?;
+    if call.name().as_slice() != b"configure" || call.arguments().is_some() {
+        return None;
+    }
+    let app_call = call.receiver()?.as_call_node()?;
+    if app_call.name().as_slice() != b"application" || app_call.arguments().is_some() {
+        return None;
+    }
+    let rails_path = super::util::constant_path_of(&app_call.receiver()?)?;
+    if rails_path.as_slice() != ["Rails"] && rails_path.as_slice() != ["", "Rails"] {
+        return None;
+    }
+    let block = call.block()?.as_block_node()?;
+    if block.parameters().is_some() {
+        return None;
+    }
+    let body = block.body()?.as_statements_node()?;
+    let starts: Vec<u32> = body
+        .body()
+        .iter()
+        .map(|stmt| stmt.location().start_offset() as u32)
+        .collect();
+    if starts.is_empty() || !starts.iter().all(|start| wanted.iter().any(|(_, s)| s == start)) {
+        return None;
+    }
+    let (read, _) = super::prism::scope(|| {
+        super::survey::without_recording(|| super::expr::ingest_expr(&body.as_node(), file))
+    });
+    let expr = read.ok()?;
+    let mut touched_encryption = false;
+    let rewritten = rewrite_ar_encryption_config_inner(&expr, &mut touched_encryption);
+    // Not unwrapped to the file's top level: a jump would leave no block, and a bare call there has no application self.
+    if !touched_encryption || leaves_or_needs_application_self(&rewritten, true) {
+        return None;
+    }
+    let exprs = match *rewritten.node {
+        ExprNode::Seq { exprs } => exprs,
+        _ => vec![rewritten],
+    };
+    Some((starts, exprs))
+}
+
+enum ToPreparePhase {
+    Reloader,
+    Config,
+}
+
+/// `Rails.application.config.to_prepare { AppClass.boot_hook }` — app-defined
+/// setup callbacks inside `to_prepare`. Unlike `rails_encryption_configure`,
+/// only statements naming an actual constant from `app_namespaces` (not
+/// undeclared constants or framework mixins) are lifted into `boot_program`,
+/// so `config/initializers.rb` runs them after all classes load.
+fn config_to_prepare(
+    node: &ruby_prism::Node<'_>,
+    file: &str,
+    wanted: &[(String, u32)],
+    app_namespaces: &crate::det::HashSet<String>,
+    model_names: &crate::det::HashSet<String>,
+    defined: &crate::det::HashSet<String>,
+) -> Option<(ToPreparePhase, Vec<u32>, Vec<crate::expr::Expr>)> {
+    let call = node.as_call_node()?;
+    if call.name().as_slice() != b"to_prepare" || call.arguments().is_some() {
+        return None;
+    }
+    let recv = call.receiver()?;
+    let phase = if let Some(cfg_call) = recv.as_call_node() {
+        if cfg_call.arguments().is_some() {
+            return None;
+        } else if cfg_call.name().as_slice() == b"config" {
+            let ok = cfg_call.receiver().and_then(|r| r.as_call_node()).is_some_and(|app_call| {
+                app_call.name().as_slice() == b"application"
+                    && app_call.arguments().is_none()
+                    && app_call.receiver().and_then(|r| super::util::constant_path_of(&r)).is_some_and(|p| {
+                        p.as_slice() == ["Rails"] || p.as_slice() == ["", "Rails"]
+                    })
+            });
+            if !ok {
+                return None;
+            }
+            ToPreparePhase::Config
+        } else if cfg_call.name().as_slice() == b"configuration" {
+            let ok = cfg_call.receiver().and_then(|r| super::util::constant_path_of(&r)).is_some_and(|p| {
+                p.as_slice() == ["Rails"] || p.as_slice() == ["", "Rails"]
+            });
+            if !ok {
+                return None;
+            }
+            ToPreparePhase::Config
+        } else {
+            return None;
+        }
+    } else if super::util::constant_path_of(&recv).is_some_and(|p| {
+        p.as_slice() == ["ActiveSupport", "Reloader"]
+            || p.as_slice() == ["", "ActiveSupport", "Reloader"]
+    }) {
+        ToPreparePhase::Reloader
+    } else {
+        return None;
+    };
+    let block = call.block()?.as_block_node()?;
+    if block.parameters().is_some() {
+        return None;
+    }
+    let body = block.body()?.as_statements_node()?;
+    let mut starts = Vec::new();
+    let mut exprs = Vec::new();
+    // Lift a `to_prepare` block only when every statement inside it is
+    // eligible; skipping an earlier statement (for example a local-variable
+    // assignment) while lifting a later one would leave dangling reads.
+    for stmt in body.body().iter() {
+        let start = stmt.location().start_offset() as u32;
+        if !wanted.iter().any(|(_, s)| *s == start)
+            || stmt.as_def_node().is_some()
+            || is_hook(&stmt)
+            || reshapes_the_program(&stmt, defined)
+        {
+            return None;
+        }
+        // `boot_program` runs in `config/initializers.rb` before `Db.configure`
+        // opens a connection, so leave any `to_prepare` callback that touches
+        // an ActiveRecord model or `ActiveRecord` on the initializer ledger.
+        if references_active_record_model(&stmt, model_names) {
+            return None;
+        }
+        let roots = constant_roots(&stmt);
+        let has_app_const = roots.iter().any(|r| app_namespaces.contains(r));
+        let all_known = !roots.is_empty()
+            && roots.iter().all(|r| {
+                app_namespaces.contains(r)
+                    || defined.contains(r)
+                    || matches!(r.as_str(), "Rails" | "ENV" | "Time" | "Date" | "DateTime" | "GlobalID")
+            });
+        if !has_app_const || !all_known {
+            return None;
+        }
+        let (read, _) = super::prism::scope(|| {
+            super::survey::without_recording(|| super::expr::ingest_expr(&stmt, file))
+        });
+        let Ok(expr) = read else { return None };
+        if leaves_or_needs_application_self(&expr, true) {
+            return None;
+        }
+        starts.push(start);
+        exprs.push(expr);
+    }
+    if exprs.is_empty() {
+        None
+    } else {
+        Some((phase, starts, exprs))
+    }
+}
+
+fn references_active_record_model(
+    node: &ruby_prism::Node<'_>,
+    model_names: &crate::det::HashSet<String>,
+) -> bool {
+    struct Finder<'a> {
+        model_names: &'a crate::det::HashSet<String>,
+        found: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Finder<'_> {
+        fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name());
+            if name == "ActiveRecord" || self.model_names.contains::<str>(name.as_ref()) {
+                self.found = true;
+            }
+        }
+        fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
+            if let Some(parts) = super::util::constant_path_of(&node.as_node()) {
+                let trimmed: Vec<&str> = parts
+                    .iter()
+                    .map(String::as_str)
+                    .skip_while(|s| s.is_empty())
+                    .collect();
+                if trimmed.first().is_some_and(|first| *first == "ActiveRecord") {
+                    self.found = true;
+                } else {
+                    let joined = trimmed.join("::");
+                    if self.model_names.contains(&joined) {
+                        self.found = true;
+                    }
+                }
+            }
+            ruby_prism::visit_constant_path_node(self, node);
+        }
+    }
+    let mut finder = Finder { model_names, found: false };
+    ruby_prism::Visit::visit(&mut finder, node);
+    finder.found
+}
+
+fn leaves_or_needs_application_self(expr: &Expr, outside_blocks: bool) -> bool {
+    let here = match &*expr.node {
+        // Not `return` by the block or loop it sits in: it leaves the method, which the unwrapped file has none of.
+        ExprNode::Return { .. } => true,
+        ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Redo | ExprNode::Retry => outside_blocks,
+        ExprNode::SelfRef | ExprNode::Ivar { .. } => true,
+        ExprNode::Assign { target: crate::expr::LValue::Ivar { .. }, .. }
+        | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { .. }, .. } => true,
+        ExprNode::MultiAssign { targets, .. }
+            if targets.iter().any(|t| matches!(t, crate::expr::LValue::Ivar { .. })) =>
+        {
+            true
+        }
+        ExprNode::Send { recv: None, method, .. } => !matches!(method.as_str(), "config" | "raise" | "require" | "lambda" | "proc"),
+        _ => false,
+    };
+    let outside_blocks = outside_blocks && !matches!(&*expr.node, ExprNode::Lambda { .. } | ExprNode::While { .. });
+    let mut found = here;
+    expr.node.for_each_child(&mut |c| {
+        if !found && leaves_or_needs_application_self(c, outside_blocks) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn is_rails_application_expr(expr: &Expr) -> bool {
+    let ExprNode::Send { recv: Some(rails), method, args, block: None, .. } = &*expr.node else {
+        return false;
+    };
+    if method.as_str() != "application" || !args.is_empty() {
+        return false;
+    }
+    matches!(
+        &*rails.node,
+        ExprNode::Const { path }
+            if matches!(
+                path.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice(),
+                ["Rails"] | ["", "Rails"]
+            )
+    )
+}
+
+fn is_ar_encryption_config_chain(expr: &Expr) -> bool {
+    let ExprNode::Send { recv: Some(ar), method, args, block: None, .. } = &*expr.node else {
+        return false;
+    };
+    if method.as_str() != "encryption" || !args.is_empty() {
+        return false;
+    }
+    let ExprNode::Send { recv: Some(cfg), method: ar_m, args: ar_args, block: None, .. } = &*ar.node else {
+        return false;
+    };
+    if ar_m.as_str() != "active_record" || !ar_args.is_empty() {
+        return false;
+    }
+    let ExprNode::Send { recv: cfg_recv, method: cfg_m, args: cfg_args, block: None, .. } = &*cfg.node else {
+        return false;
+    };
+    if cfg_m.as_str() != "config" || !cfg_args.is_empty() {
+        return false;
+    }
+    cfg_recv.as_ref().is_none_or(is_rails_application_expr)
+}
+
+fn rewrite_ar_encryption_config(expr: &Expr) -> Expr {
+    let mut touched = false;
+    rewrite_ar_encryption_config_inner(expr, &mut touched)
+}
+
+fn rewrite_ar_encryption_config_inner(expr: &Expr, touched: &mut bool) -> Expr {
+    let flag = std::cell::Cell::new(false);
+    let out = crate::lower::controller_to_library::util::map_expr(expr, &|e| {
+        if is_ar_encryption_config_chain(e) {
+            flag.set(true);
+            let mut enc = Expr::new(
+                e.span,
+                ExprNode::Const {
+                    path: vec![Symbol::from("ActiveRecord"), Symbol::from("Encryption")],
+                },
+            );
+            enc.decisions |= crate::expr::GENERATED_CONST_REF;
+            Some(Expr::new(
+                e.span,
+                ExprNode::Send {
+                    recv: Some(enc),
+                    method: Symbol::from("config"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                },
+            ))
+        } else {
+            None
+        }
+    });
+    if flag.get() {
+        *touched = true;
+    }
+    out
 }
 
 /// The constant a ledger target calls or writes: `Rack::Attack` of

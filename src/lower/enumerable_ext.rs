@@ -61,6 +61,9 @@ fn rewrite(expr: &mut Expr) {
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
+    if super::core_ext_calls::rewrite_node(expr) {
+        return true;
+    }
     let span = expr.span;
     // AS `String#first` / `String#last`, before the counted-terminal arm
     // below, which answers every other `first(n)` / `last(n)` receiver.
@@ -243,6 +246,16 @@ pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
         return true;
     }
     if is_relation(receiver.ty.as_ref()) {
+        return false;
+    }
+    // `Model.sole` is `ActiveRecord::FinderMethods#sole` on the model class
+    // (`runtime/ruby/active_record/connection.rb`), not `Enumerable#sole` over
+    // a list. Rewriting a class constant receiver to `ActiveSupport.sole(Model)`
+    // crashes with `undefined method 'length' for class Model`.
+    if method.as_str() == "sole"
+        && (matches!(&*receiver.node, ExprNode::Const { .. })
+            || matches!(receiver.ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == "Class"))
+    {
         return false;
     }
     // `many?` names an `Array` parameter, so only an Array receiver

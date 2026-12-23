@@ -174,6 +174,7 @@ pub(super) fn ingest_model_with_enum_constants(
     let mut body_shadows: Vec<Symbol> = Vec::new();
     let mut enums: IndexMap<Symbol, Vec<(String, Literal)>> = IndexMap::new();
     let mut enum_defaults: IndexMap<Symbol, Literal> = IndexMap::new();
+    let mut enum_validated: Vec<Symbol> = Vec::new();
     let mut class_attr_defaults: IndexMap<Symbol, Expr> = IndexMap::new();
     let mut primary_key: Option<Symbol> = None;
     // A model body's load-time conditional definitions are not carried
@@ -209,13 +210,16 @@ pub(super) fn ingest_model_with_enum_constants(
         // Constants the class body assigns, for `enum :x, CONST` and for
         // labels spelled with a constant (`NAME => NAME`).
         let stmts = flatten_statements(class_body);
-        let mut class_consts = ClassConsts::collect(&stmts, file);
+        let mut class_consts = ClassConsts::default();
         class_consts.set_lexical_scope(
             name_path.len() == 1,
             enum_constants.ancestor_names(class_name.as_str()),
             enum_constants.top_level_names(),
         );
-        class_consts.import(&stmts, enum_constants, &enum_owners);
+        class_consts.import_foreign(&stmts, enum_constants, &enum_owners);
+        class_consts.collect_into(&stmts, file);
+        class_consts.promote_element_hash_keys(enum_constants, &enum_owners);
+        class_consts.import_enum_key_lists(&stmts, enum_constants, &enum_owners);
         let resolve_constant = |node: &Node<'_>| enum_constants.resolve(node, &enum_owners);
         // A spliced hook statement looks constants up from its initializer's
         // top level, as a block's lexical scope does under `class_eval`: none
@@ -252,6 +256,7 @@ pub(super) fn ingest_model_with_enum_constants(
         }
         // The body's own statements, which a `Struct.new(*KEYS)` among them reads.
         let enclosing = class.body().map(flatten_statements).unwrap_or_default();
+        let multi_constants = super::multi_constants::ClassSide::of(&owner, &enclosing);
         let mut walk: Vec<WalkStmt<'_>> = Vec::with_capacity(stmts.len());
         for (at, statement) in stmts.into_iter().enumerate() {
             // A settled load-only conditional: the include its branch is, or nothing.
@@ -379,16 +384,14 @@ pub(super) fn ingest_model_with_enum_constants(
                         if let Some(d) = expanded.default {
                             enum_defaults.insert(expanded.column.clone(), d);
                         }
+                        if expanded.validated {
+                            enum_validated.push(expanded.column.clone());
+                        }
                         if let Some(mapping) = expanded.mapping {
-                            if mapping
-                                .iter()
-                                .all(|(label, stored)| matches!(stored, Literal::Str { value } if value == label))
-                            {
-                                class_consts.note_enum_labels(
-                                    expanded.column.as_str(),
-                                    mapping.iter().map(|(label, _)| label.clone()).collect(),
-                                );
-                            }
+                            class_consts.note_enum_labels(
+                                expanded.column.as_str(),
+                                mapping.iter().map(|(label, _)| label.clone()).collect(),
+                            );
                             enums.insert(expanded.column, mapping);
                         }
                         let mut blank = leading_blank;
@@ -604,7 +607,19 @@ pub(super) fn ingest_model_with_enum_constants(
             let classified = {
                 let was = CLASSIFYING_MODEL_BODY.with(|c| c.replace(true));
                 let consts = if spliced { &hook_consts } else { &class_consts };
-                let items = ingest_model_body_items(&stmt, &owner, file, leading, Some(&mut class_attr_defaults), consts);
+                // `LEAD_IN, OLD_AFTER = 4 * 30, 2.weeks`: one constant write per target.
+                let writes = if spliced { Ok(None) } else { multi_constants.constant_writes(stmt, file) };
+                let items = match writes {
+                    Ok(Some(writes)) => {
+                        let mut leading = leading;
+                        Ok(writes
+                            .into_iter()
+                            .map(|expr| ModelBodyItem::Unknown { expr, leading_comments: std::mem::take(&mut leading), leading_blank_line: false })
+                            .collect())
+                    }
+                    Ok(None) => ingest_model_body_items(&stmt, &owner, file, leading, Some(&mut class_attr_defaults), consts),
+                    Err(err) => Err(err),
+                };
                 CLASSIFYING_MODEL_BODY.with(|c| c.set(was));
                 items
             };
@@ -674,6 +689,7 @@ pub(super) fn ingest_model_with_enum_constants(
         mixin_sends: Vec::new(),
         select_aliases: Vec::new(),
         refused_class_macros: Vec::new(),
+        declined_encrypts: Vec::new(),
         i18n: Default::default(),
         table: TableRef(Symbol::from(table_name)),
         primary_key,
@@ -681,6 +697,7 @@ pub(super) fn ingest_model_with_enum_constants(
         body,
         enums,
         enum_defaults,
+        enum_validated,
         attribute_defaults: IndexMap::new(),
         class_attr_defaults,
         lexical_shadows: {
@@ -700,6 +717,8 @@ pub(super) fn ingest_model_with_enum_constants(
             shadows
         },
         shares_attributes_with_clones: false,
+        imported_by_gem: false,
+        commit_callbacks_reversed: false,
         singleton_coders: Vec::new(),
         span: Span {
             file: super::sources::file_id(file),
@@ -945,10 +964,11 @@ pub(super) fn ingest_model_body_items(
             span,
         }]);
     }
-    // Only `serialize` and `scope` beside the `define_method`s: the other macros are read from the statement, not from a rewritten Expr.
+    // `serialize`, `scope`, and association macros (`belongs_to`, `has_one`, `has_many`) beside or instead of `define_method`s.
     enum Unrolled {
         Serialize(Expr),
         Scope(crate::dialect::Scope),
+        Association(crate::dialect::Association, Span),
     }
     let mut macros = Vec::new();
     if let Some(methods) = super::define_method_loop::unroll_with_macros(stmt, owner, file, &mut macros)
@@ -957,6 +977,11 @@ pub(super) fn ingest_model_body_items(
             .map(|expr| match &*expr.node {
                 ExprNode::Send { recv: None, method, .. } if method.as_str() == "serialize" => Some(Unrolled::Serialize(expr)),
                 ExprNode::Send { recv: None, method, .. } if method.as_str() == "scope" => unrolled_scope(&expr).map(Unrolled::Scope),
+                ExprNode::Send { recv: None, method, .. }
+                    if matches!(method.as_str(), "belongs_to" | "has_one" | "has_many") =>
+                {
+                    unrolled_association(&expr, owner).map(|assoc| Unrolled::Association(assoc, expr.span))
+                }
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
@@ -968,6 +993,9 @@ pub(super) fn ingest_model_body_items(
             items.push(match item {
                 Unrolled::Serialize(expr) => ModelBodyItem::Unknown { expr, leading_comments, leading_blank_line: false },
                 Unrolled::Scope(scope) => ModelBodyItem::Scope { scope, leading_comments, leading_blank_line: false },
+                Unrolled::Association(assoc, assoc_span) => {
+                    ModelBodyItem::Association { assoc, leading_comments, leading_blank_line: false, span: assoc_span }
+                }
             });
         }
         for method in methods {
@@ -1103,11 +1131,141 @@ pub(super) fn ingest_model_body_items(
                     None => {} // unsupported options — fall through Unknown
                 }
             }
+            if matches!(name.as_str(), "broadcasts_refreshes" | "broadcasts_refreshes_to")
+                && call.block().is_none()
+            {
+                if let Some(out) = expand_broadcasts_refreshes(
+                    &call,
+                    name.as_str(),
+                    owner,
+                    file,
+                    leading_comments.clone(),
+                    span,
+                )? {
+                    return Ok(out);
+                }
+            }
         }
     }
     let mut items = vec![ingest_model_body_item(stmt, owner, file, leading_comments, class_consts)?];
     crate::dialect::replace_validation_callbacks(&mut items);
     Ok(items)
+}
+
+/// Expand turbo-rails' `broadcasts_refreshes` / `broadcasts_refreshes_to`
+/// declarations into their equivalent `after_*_commit` callbacks calling
+/// `::Turbo::StreamsChannel.broadcast_refresh_later_to` / `broadcast_refresh_to`.
+fn expand_broadcasts_refreshes(
+    call: &ruby_prism::CallNode<'_>,
+    name: &str,
+    owner: &ClassId,
+    file: &str,
+    leading_comments: Vec<Comment>,
+    span: Span,
+) -> IngestResult<Option<Vec<ModelBodyItem>>> {
+    let args: Vec<Node<'_>> = call
+        .arguments()
+        .map(|a| a.arguments().iter().collect())
+        .unwrap_or_default();
+    let mk = |node: ExprNode| Expr::new(span, node);
+    let streams_channel = || {
+        mk(ExprNode::Const {
+            path: vec![Symbol::from("::Turbo"), Symbol::from("StreamsChannel")],
+        })
+    };
+    let make_commit = |hook: &str, method: &str, target_expr: Expr, comments: Vec<Comment>| {
+        let broadcast_call = mk(ExprNode::Send {
+            recv: Some(streams_channel()),
+            method: Symbol::from(method),
+            args: vec![target_expr],
+            block: None,
+            parenthesized: true,
+        });
+        let block = mk(ExprNode::Lambda {
+            params: Vec::new(),
+            rest_param: None,
+            extra_params: Vec::new(),
+            block_param: None,
+            block_locals: Vec::new(),
+            body: broadcast_call,
+            block_style: crate::expr::BlockStyle::Brace,
+        });
+        ModelBodyItem::Unknown {
+            expr: mk(ExprNode::Send {
+                recv: None,
+                method: Symbol::from(hook),
+                args: Vec::new(),
+                block: Some(block),
+                parenthesized: false,
+            }),
+            leading_comments: comments,
+            leading_blank_line: false,
+        }
+    };
+
+    if name == "broadcasts_refreshes" {
+        if args.len() > 1 {
+            return Ok(None);
+        }
+        let create_stream = if let Some(arg) = args.first() {
+            ingest_expr(arg, file)?
+        } else {
+            let plural_name = crate::naming::pluralize_snake(
+                &owner
+                    .0
+                    .as_str()
+                    .trim_start_matches("::")
+                    .replace("::", "_"),
+            );
+            mk(ExprNode::Lit {
+                value: Literal::Str { value: plural_name },
+            })
+        };
+        return Ok(Some(vec![
+            make_commit("after_create_commit", "broadcast_refresh_later_to", create_stream, leading_comments),
+            make_commit("after_update_commit", "broadcast_refresh_later_to", mk(ExprNode::SelfRef), Vec::new()),
+            make_commit("after_destroy_commit", "broadcast_refresh_to", mk(ExprNode::SelfRef), Vec::new()),
+        ]));
+    }
+
+    // `broadcasts_refreshes_to(stream)` — symbol association/method name,
+    // literal stream string, or 0/1-param lambda.
+    if args.len() != 1 {
+        return Ok(None);
+    }
+    let stream_arg = &args[0];
+    let target_expr = if let Some(sym) = symbol_value(stream_arg) {
+        mk(ExprNode::Send {
+            recv: Some(mk(ExprNode::SelfRef)),
+            method: Symbol::from(sym.as_str()),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        })
+    } else {
+        let ingested = ingest_expr(stream_arg, file)?;
+        match &*ingested.node {
+            ExprNode::Lambda { params, rest_param, extra_params, .. }
+                if rest_param.is_none() && extra_params.is_empty() && params.len() <= 1 =>
+            {
+                let call_args = if params.is_empty() { vec![] } else { vec![mk(ExprNode::SelfRef)] };
+                mk(ExprNode::Send {
+                    recv: Some(ingested),
+                    method: Symbol::from("call"),
+                    args: call_args,
+                    block: None,
+                    parenthesized: true,
+                })
+            }
+            _ => ingested,
+        }
+    };
+    Ok(Some(vec![make_commit(
+        "after_commit",
+        "broadcast_refresh_later_to",
+        target_expr,
+        leading_comments,
+    )]))
 }
 
 /// What a `cattr_*` / `mattr_*` declaration's default does to a class
@@ -1679,6 +1837,8 @@ pub(super) struct EnumExpansion {
     pub mapping: Option<Vec<(String, Literal)>>,
     pub default: Option<Literal>,
     pub items: Vec<ModelBodyItem>,
+    /// `validate: true`: see `Model::enum_validated`.
+    pub validated: bool,
 }
 
 /// Table payload of [`EnumExpansion`] without the generated items.
@@ -1689,6 +1849,7 @@ pub struct ConcernEnumDecl {
     pub column: Symbol,
     pub mapping: Vec<(String, Literal)>,
     pub default: Option<Literal>,
+    pub validated: bool,
 }
 
 /// One class-body DSL expansion — `delegated_type` then `enum`. Both
@@ -1736,6 +1897,7 @@ struct EnumDeclaration<'pr> {
     /// fields so a new option cannot vanish the way `default:` did.
     scopes: bool,
     instance_methods: bool,
+    validate: EnumValidate,
 }
 
 fn enum_declaration<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<EnumDeclaration<'pr>> {
@@ -1750,7 +1912,7 @@ fn enum_declaration<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<EnumDeclara
     // Two spellings: `enum :status, <mapping>, **opts` (Rails 7) and the
     // older `enum status: <mapping>, **opts`, where the column and its
     // mapping are the first pair of one keyword hash.
-    let (column, mapping_node, prefix, suffix, default_label, scopes, instance_methods) =
+    let (column, mapping_node, prefix, suffix, default_label, scopes, instance_methods, validate) =
         match symbol_value(&first) {
             Some(col) => {
                 let column: String = col;
@@ -1767,9 +1929,10 @@ fn enum_declaration<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<EnumDeclara
                             enum_default_label(&kh.elements()),
                             enum_bool_option(&kh.elements(), "scopes", true),
                             enum_bool_option(&kh.elements(), "instance_methods", true),
+                            enum_validate_option(&kh.elements()),
                         )
                     }
-                    None => (column, mapping, String::new(), String::new(), None, true, true),
+                    None => (column, mapping, String::new(), String::new(), None, true, true, EnumValidate::No),
                 }
             }
             None => {
@@ -1786,6 +1949,7 @@ fn enum_declaration<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<EnumDeclara
                     enum_default_label(&elements),
                     enum_bool_option(&elements, "scopes", true),
                     enum_bool_option(&elements, "instance_methods", true),
+                    enum_validate_option(&elements),
                 )
             }
         };
@@ -1797,6 +1961,7 @@ fn enum_declaration<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<EnumDeclara
         default_label,
         scopes,
         instance_methods,
+        validate,
     })
 }
 
@@ -1831,8 +1996,11 @@ fn folded_enum_validation_lists(
     let Some(body) = class.body() else { return uses };
     let stmts = flatten_statements(body);
     let owners = constants.nesting.get(&(source.path.clone(), model.span.start as usize)).cloned().unwrap_or_default();
-    let mut table = ClassConsts::collect(&stmts, &source.path);
-    table.import(&stmts, constants, &owners);
+    let mut table = ClassConsts::default();
+    table.import_foreign(&stmts, constants, &owners);
+    table.collect_into(&stmts, &source.path);
+    table.promote_element_hash_keys(constants, &owners);
+    table.import_enum_key_lists(&stmts, constants, &owners);
     struct Reads<'a> {
         table: &'a ClassConsts,
         validations: &'a [(usize, usize)],
@@ -1842,7 +2010,12 @@ fn folded_enum_validation_lists(
     }
     impl Reads<'_> {
         fn record(&mut self, node: &Node<'_>) {
-            if self.inside && let Some(values) = self.table.derived_enum_list(node) {
+            if self.inside
+                && let Some(values) = self
+                    .table
+                    .derived_enum_list(node)
+                    .or_else(|| self.table.hash_keys_of(node))
+            {
                 self.uses.insert(Span { file: self.file, start: node.location().start_offset() as u32, end: node.location().end_offset() as u32 }, values);
             }
         }
@@ -1918,6 +2091,7 @@ pub(super) fn expand_enum_decl(
         default_label,
         scopes,
         instance_methods,
+        validate,
     }) = enum_declaration(call)
     else {
         return Ok(None)
@@ -2158,7 +2332,64 @@ pub(super) fn expand_enum_decl(
             leading_blank_line: false,
         }),
     );
-    Ok(Some(EnumExpansion { column: Symbol::from(column.as_str()), mapping, default, items }))
+    // `validate: true` (Rails 7.1): `validates_inclusion_of column, in:
+    // labels`, and the writer keeps an unknown value for it to reject
+    // (`Model::enum_validated`). An Integer mapping can't hold the unknown
+    // String, so its writer keeps nil, which no stored value includes.
+    // `validate:` with options (`allow_nil:`) stays unmodeled. Unmodeled, the enum is
+    // still emitted (its readers, predicates, scopes and the plural class
+    // method don't depend on the option) and `validate:` is reported as a
+    // warning, as it was ignored before it was modeled.
+    let unmodeled = |reason: String| {
+        let mut diagnostic = crate::diagnostic::Diagnostic::unsupported(
+            super::util::node_span(&call.as_node(), file),
+            None,
+            "enum `validate:`",
+            reason.clone(),
+        );
+        diagnostic.severity = crate::diagnostic::Severity::Warning;
+        super::prism::push(diagnostic);
+        super::survey::record(&IngestError::Unsupported { file: file.into(), message: reason });
+    };
+    let validated = match validate {
+        EnumValidate::No => false,
+        EnumValidate::Unsupported => {
+            unmodeled(format!(
+                "enum :{column}'s `validate:` with options (allow_nil:) is not modeled; only `validate: true` is"
+            ));
+            false
+        }
+        EnumValidate::Yes => {
+            let uniform = mapping.as_ref().is_some_and(|m| {
+                m.iter().all(|(_, v)| matches!(v, Literal::Str { .. })) || m.iter().all(|(_, v)| matches!(v, Literal::Int { .. }))
+            });
+            if !uniform {
+                unmodeled(format!("enum :{column}'s `validate: true` is modeled only for String- or Integer-valued mappings"));
+                false
+            } else {
+                items.push(ModelBodyItem::Validation {
+                    validation: crate::dialect::Validation {
+                        prepend: false,
+                        attribute: Symbol::from(column.as_str()),
+                        // The STORED values: the record holds `"O"` for `open:` in
+                        // `{ open: "O" }`, and a kept unknown is its raw text.
+                        rules: vec![crate::dialect::ValidationRule::Inclusion {
+                            values: mapping.iter().flatten().map(|(_, v)| v.clone()).collect(),
+                            range: None,
+                        }],
+                        if_cond: None,
+                        unless_cond: None,
+                        message: None,
+                    },
+                    leading_comments: Vec::new(),
+                    leading_blank_line: false,
+                    span: Span::synthetic(),
+                });
+                true
+            }
+        }
+    };
+    Ok(Some(EnumExpansion { column: Symbol::from(column.as_str()), mapping, default, items, validated }))
 }
 
 /// The stored value of one enum label. A literal is what Rails' own
@@ -2214,11 +2445,22 @@ struct ConstTaint {
     top_level: crate::det::HashSet<usize>,
     top_writes: crate::det::HashMap<String, usize>,
     tainted: crate::det::HashSet<String>,
-    /// `ALIAS = MODES` / `ALIAS = MODES.freeze` (any constant the
-    /// right-hand side reads): the two may be one object, so a mutation
-    /// through either taints both.
+    /// Constant names rebound anywhere outside plain top-level `NAME = …`
+    /// (operator/or/and/multi/path writes, non-top-level `NAME = …`, or
+    /// `const_set`/`remove_const`). Unlike `tainted`, value escapes and
+    /// calls on an object held by a constant do not taint immutable values
+    /// such as `Regexp` constants.
+    rebinding_tainted: crate::det::HashSet<String>,
+    /// `ALIAS = MODES` / `ALIAS = MODES.freeze` (any constant whose object
+    /// the right-hand side may share): the two may be one object, so a
+    /// mutation through either taints both.
     aliases: Vec<(String, String)>,
+    /// `(source, target)` for constants read only to derive a fresh value
+    /// (`DESCRIPTION = "up to #{MAX}"`, `COUNT = MODES.size`): tainting
+    /// `source` taints `target`, while mutating `target` cannot reach `source`.
+    derived: Vec<(String, String)>,
     snapshot_aliases: Vec<(String, String)>,
+    snapshot_derived: Vec<(String, String)>,
     /// The constants a [`REFLECTION_METHODS`] call's receiver chain is
     /// rooted at (`Rule.const_set`): owners whose constants it may replace.
     reflected: crate::det::HashSet<String>,
@@ -2229,6 +2471,80 @@ struct ConstTaint {
     /// define. A call on one, or a variable holding one, is not a change
     /// to a constant (`Gadget.count`); see [`ConstTaint::names_boot_namespace`].
     boot_namespaces: Option<crate::det::HashSet<String>>,
+    /// Constants only an element read lets out (`label = CHANNELS.fetch(c)`,
+    /// `CHANNELS[c] << x`): the element may change, the Hash's keys may not
+    /// (Ruby freezes a String key and a Symbol never changes), so a key
+    /// list still folds; see [`ConstTaint::scan_keys`].
+    element_escapes: crate::det::HashSet<String>,
+}
+
+/// The calls that read one element of a constant (`CHANNELS.fetch(:a)`,
+/// `CHANNELS[:a]`, `CHANNELS.dig(:a, :b)`): what a chain built on one
+/// changes is that element, never which keys the constant has.
+const ELEMENT_READ_METHODS: &[&str] = &["fetch", "[]", "dig"];
+
+/// Whether `call` reads one element of its receiver without any fallback that
+/// could hand back the receiver itself:
+/// - `[]` and `dig` without a block return only an element (or `nil`).
+/// - `fetch(key)` (one non-splat positional arg, no block) returns only an
+///   element or raises `KeyError`.
+/// - `fetch(key, default)` (two non-splat positional args, no block) is safe
+///   only when `default` is a fresh scalar literal (`list_atom`), never a
+///   fallback like `H.fetch(:missing, H)` or `H.fetch(:missing) { H }`.
+fn is_safe_element_read(call: &ruby_prism::CallNode<'_>) -> bool {
+    if call.block().is_some() {
+        return false;
+    }
+    let name = constant_id_str(&call.name());
+    if !ELEMENT_READ_METHODS.contains(&name.as_ref()) {
+        return false;
+    }
+    if name != "fetch" {
+        return true;
+    }
+    let Some(args) = call.arguments() else { return false };
+    let args: Vec<Node<'_>> = args.arguments().iter().collect();
+    if args.iter().any(|arg| {
+        arg.as_splat_node().is_some()
+            || arg.as_block_argument_node().is_some()
+            || arg.as_forwarding_arguments_node().is_some()
+    }) {
+        return false;
+    }
+    match args.as_slice() {
+        [_key] => true,
+        [_key, default] => match single_parenthesized(default) {
+            Some(inner) => list_atom(&inner).is_some(),
+            None => list_atom(default).is_some(),
+        },
+        _ => false,
+    }
+}
+
+/// Whether `node`'s receiver chain reaches its constant through a safe
+/// [`ELEMENT_READ_METHODS`] call made on the constant itself, without an outer
+/// block or `fetch` fallback that could hand back the constant.
+fn reads_an_element(node: &Node<'_>) -> bool {
+    if let Some(paren) = node.as_parentheses_node() {
+        return paren.body().is_some_and(|body| reads_an_element(&body));
+    }
+    if let Some(stmts) = node.as_statements_node() {
+        let body: Vec<Node<'_>> = stmts.body().iter().collect();
+        let [only] = body.as_slice() else { return false };
+        return reads_an_element(only);
+    }
+    let Some(call) = node.as_call_node() else { return false };
+    let Some(recv) = call.receiver() else { return false };
+    if recv.as_constant_read_node().is_some() || recv.as_constant_path_node().is_some() {
+        return is_safe_element_read(&call);
+    }
+    if call.block().is_some() {
+        return false;
+    }
+    if constant_id_str(&call.name()) == "fetch" && !is_safe_element_read(&call) {
+        return false;
+    }
+    reads_an_element(&recv)
 }
 
 /// Calls on an owner that can write or remove its constants, run code in
@@ -2333,23 +2649,223 @@ fn dispatched_named_constant_write(call: &ruby_prism::CallNode<'_>) -> Option<St
     symbol_value(name).or_else(|| string_value(name))
 }
 
-/// Every constant a node reads, at any depth.
-fn constant_reads(node: &Node<'_>) -> Vec<String> {
-    struct Reads(Vec<String>);
+/// Methods whose return value is a fresh scalar or copied String that
+/// never shares a mutable object or element with its receiver or arguments.
+/// A constant read inside a call to one of these (or inside a string/regex
+/// interpolation) feeds a one-way dependency (`source -> target`), not a
+/// bidirectional mutable alias.
+pub(super) const VALUE_COPY_METHODS: &[&str] = &[
+    "join", "to_sym", "to_i", "to_f", "size", "length", "count", "sum", "inspect",
+    "include?", "member?", "key?", "any?", "all?", "none?", "empty?", "nil?", "frozen?", "is_a?",
+    "==", "!=", "<", "<=", ">", ">=", "<=>",
+];
+
+/// Methods that a dynamic `send`/`public_send`/`__send__` call could invoke to
+/// define, remove, read reflectively, acquire reflective callables, or eval
+/// constants on an owner.
+const REFLECTION_TARGETS: &[&str] = &[
+    "const_set", "remove_const", "const_get", "send", "__send__", "public_send",
+    "class_eval", "module_eval", "class_exec", "module_exec", "instance_eval", "instance_exec",
+    "eval", "binding", "autoload",
+    "method", "public_method", "singleton_method", "instance_method", "public_instance_method",
+];
+
+/// True when a `send` / `__send__` / `public_send` call is proven unable to
+/// invoke any constant-reflecting or eval method on its receiver:
+/// - Its first argument is a literal Symbol/String not in [`REFLECTION_TARGETS`].
+/// - Its first argument is an interpolated Symbol/String whose static literal
+///   segments cannot match any name in [`REFLECTION_TARGETS`] (e.g. `:"#{k}="`).
+/// - It is a 1-argument, blockless, receiverless `public_send(name)` inside an
+///   instance method of a `class`: `self` is an instance (not a `Module`/`Class`)
+///   and a 0-arg public call on an instance cannot invoke `const_set`,
+///   `remove_const`, `class_eval`, `eval`, `binding`, or `instance_eval(code)`.
+pub(super) fn send_cannot_reflect(
+    call: &ruby_prism::CallNode<'_>,
+    in_class_instance_method: bool,
+) -> bool {
+    let method = constant_id_str(&call.name());
+    if !matches!(method.as_ref(), "send" | "__send__" | "public_send") {
+        return false;
+    }
+    let args: Vec<Node<'_>> = call
+        .arguments()
+        .map(|a| a.arguments().iter().collect())
+        .unwrap_or_default();
+    if let Some(first) = args.first() {
+        if let Some(target) = symbol_value(first).or_else(|| string_value(first)) {
+            return !REFLECTION_TARGETS.contains(&target.as_str());
+        }
+        let interp_parts: Option<Vec<Node<'_>>> = first
+            .as_interpolated_symbol_node()
+            .map(|n| n.parts().iter().collect())
+            .or_else(|| first.as_interpolated_string_node().map(|n| n.parts().iter().collect()));
+        if let Some(parts) = interp_parts {
+            if parts_cannot_match_reflection_target(&parts) {
+                return true;
+            }
+        }
+    }
+    if in_class_instance_method
+        && method == "public_send"
+        && call.block().is_none()
+        && args.len() == 1
+        && args[0].as_splat_node().is_none()
+        && args[0].as_block_argument_node().is_none()
+    {
+        return true;
+    }
+    false
+}
+
+fn parts_cannot_match_reflection_target(parts: &[Node<'_>]) -> bool {
+    let mut chunks: Vec<(usize, String)> = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if let Some(s) = part.as_string_node() {
+            chunks.push((idx, String::from_utf8_lossy(s.unescaped()).into_owned()));
+        }
+    }
+    if chunks.is_empty() {
+        return false;
+    }
+    let last_idx = parts.len() - 1;
+    let matches_target = |target: &str| -> bool {
+        if parts.len() == 1 {
+            return target == chunks[0].1;
+        }
+        let mut cursor = 0usize;
+        for (idx, chunk) in &chunks {
+            if *idx == 0 {
+                if !target.starts_with(chunk.as_str()) {
+                    return false;
+                }
+                cursor = chunk.len();
+            } else if *idx == last_idx {
+                if !target[cursor..].ends_with(chunk.as_str()) {
+                    return false;
+                }
+            } else {
+                let Some(pos) = target[cursor..].find(chunk.as_str()) else {
+                    return false;
+                };
+                cursor += pos + chunk.len();
+            }
+        }
+        true
+    };
+    !REFLECTION_TARGETS.iter().any(|t| matches_target(t))
+}
+
+/// Constants a constant-write RHS reads, split into:
+/// - `aliased`: constants whose mutable object or elements may be shared with
+///   the LHS (`ALIAS = MODES`, `WRAP = [MODES]`) — bidirectional taint.
+/// - `derived`: constants read only inside string/regex interpolation or a
+///   [`VALUE_COPY_METHODS`] call (`DESC = "max #{LIMIT}"`, `N = MODES.size`) —
+///   one-way `source -> target` taint only.
+///
+/// For a plain constant path (`Catalog::KINDS`), only the leaf constant
+/// (`KINDS`) is recorded: the namespace prefix (`Catalog`) is a scope, not
+/// the value being aliased.
+fn constant_reads_classified(node: &Node<'_>) -> (Vec<String>, Vec<String>) {
+    struct Reads {
+        aliased: Vec<String>,
+        derived: Vec<String>,
+        derived_only: bool,
+    }
+    impl Reads {
+        fn push(&mut self, name: String) {
+            if self.derived_only {
+                self.derived.push(name);
+            } else {
+                self.aliased.push(name);
+            }
+        }
+    }
     impl<'pr> ruby_prism::Visit<'pr> for Reads {
         fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
-            self.0.push(constant_id_str(&node.name()).to_string());
+            self.push(constant_id_str(&node.name()).to_string());
         }
         fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
             if let Some(name) = node.name() {
-                self.0.push(constant_id_str(&name).to_string());
+                self.push(constant_id_str(&name).to_string());
             }
-            ruby_prism::visit_constant_path_node(self, node);
+            // Only descend into non-static parent expressions (`foo(BAR)::BAZ`);
+            // a plain namespace chain (`Catalog::KINDS`) is a lookup scope.
+            if enum_constants::EnumConstants::path(&node.as_node()).is_none() {
+                if let Some(parent) = node.parent() {
+                    ruby_prism::Visit::visit(self, &parent);
+                }
+            }
+        }
+        fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
+            let prev = self.derived_only;
+            self.derived_only = true;
+            ruby_prism::visit_interpolated_string_node(self, node);
+            self.derived_only = prev;
+        }
+        fn visit_interpolated_regular_expression_node(
+            &mut self,
+            node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
+        ) {
+            let prev = self.derived_only;
+            self.derived_only = true;
+            ruby_prism::visit_interpolated_regular_expression_node(self, node);
+            self.derived_only = prev;
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            let method = constant_id_str(&node.name());
+            let is_regexp_factory = matches!(method.as_ref(), "union" | "new" | "compile" | "escape" | "quote")
+                && node
+                    .receiver()
+                    .and_then(|r| enum_constants::EnumConstants::path(&r))
+                    .is_some_and(|p| p == "Regexp" || p == "::Regexp");
+            if VALUE_COPY_METHODS.contains(&method.as_ref()) || is_regexp_factory {
+                let prev = self.derived_only;
+                self.derived_only = true;
+                if is_regexp_factory {
+                    // Visit arguments only (skip the `Regexp` receiver constant).
+                    if let Some(args) = node.arguments() {
+                        ruby_prism::visit_arguments_node(self, &args);
+                    }
+                    if let Some(block) = node.block() {
+                        ruby_prism::Visit::visit(self, &block);
+                    }
+                } else {
+                    ruby_prism::visit_call_node(self, node);
+                }
+                self.derived_only = prev;
+            } else {
+                // A non-copy call inside interpolation (e.g. `"#{BOX << PAT}"`)
+                // can store or mutate its operands, so preserve alias edges.
+                let prev = self.derived_only;
+                self.derived_only = false;
+                ruby_prism::visit_call_node(self, node);
+                self.derived_only = prev;
+            }
         }
     }
-    let mut reads = Reads(Vec::new());
+    let mut reads = Reads { aliased: Vec::new(), derived: Vec::new(), derived_only: false };
     ruby_prism::Visit::visit(&mut reads, node);
-    reads.0
+    (reads.aliased, reads.derived)
+}
+
+/// What [`ConstTaint::scan_tree`] finds in one file.
+pub(super) struct TreeTaint {
+    /// The names it may leave with another value, over its alias edges.
+    pub(super) tainted: crate::det::HashSet<String>,
+    /// The names rebound or removed (used for immutable `Regexp` constants).
+    pub(super) rebinding_tainted: crate::det::HashSet<String>,
+    /// The names whose keys it may change: `tainted` but for the
+    /// constants only an element read lets out.
+    pub(super) keys: crate::det::HashSet<String>,
+    /// The [`REFLECTION_METHODS`] receivers.
+    pub(super) reflected: crate::det::HashSet<String>,
+    /// `ALIAS = H` edges recorded in this file, for cross-file alias closure.
+    pub(super) aliases: Vec<(String, String)>,
+    /// One-way `source -> target` derived edges recorded in this file.
+    pub(super) derived: Vec<(String, String)>,
+    pub(super) snapshot_taint: crate::det::HashSet<String>,
+    pub(super) snapshot_aliases: Vec<(String, String)>,
+    pub(super) snapshot_derived: Vec<(String, String)>,
 }
 
 impl ConstTaint {
@@ -2358,28 +2874,45 @@ impl ConstTaint {
     }
 
     fn scan_with_proven_reads(stmts: &[Node<'_>], proven_reads: crate::det::HashSet<(usize, usize)>) -> crate::det::HashSet<String> {
+        Self::scan_keys(stmts, proven_reads).0
+    }
+
+    /// [`ConstTaint::scan`], and apart from it the names whose keys may
+    /// change: the taint without the constants only an element read lets
+    /// out ([`ConstTaint::element_escapes`]).
+    pub(super) fn scan_keys(
+        stmts: &[Node<'_>],
+        proven_reads: crate::det::HashSet<(usize, usize)>,
+    ) -> (crate::det::HashSet<String>, crate::det::HashSet<String>) {
         let mut scan = ConstTaint {
             proven_reads,
             top_level: stmts
                 .iter()
-                .filter(|s| s.as_constant_write_node().is_some())
+                .filter(|s| s.as_constant_write_node().is_some() || super::multi_constants::pairs_to_fold(s).is_some())
                 .map(|s| s.location().start_offset())
                 .collect(),
             top_writes: Default::default(),
             tainted: Default::default(),
+            rebinding_tainted: Default::default(),
             aliases: Vec::new(),
+            derived: Vec::new(),
             snapshot_aliases: Vec::new(),
+            snapshot_derived: Vec::new(),
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            element_escapes: Default::default(),
         };
         for stmt in stmts {
             ruby_prism::Visit::visit(&mut scan, stmt);
         }
-        let ConstTaint { top_writes, mut tainted, aliases, .. } = scan;
+        let ConstTaint { top_writes, mut tainted, aliases, derived, element_escapes, .. } = scan;
         tainted.extend(top_writes.into_iter().filter(|(_, n)| *n > 1).map(|(name, _)| name));
-        Self::alias_closure(&mut tainted, &aliases);
-        tainted
+        let mut keys = tainted.clone();
+        Self::alias_closure(&mut keys, &aliases, &derived);
+        tainted.extend(element_escapes);
+        Self::alias_closure(&mut tainted, &aliases, &derived);
+        (tainted, keys)
     }
 
     /// A whole file, for constants other bodies read: every write but the
@@ -2391,61 +2924,96 @@ impl ConstTaint {
     fn scan_tree(
         root: &Node<'_>,
         direct_writes: crate::det::HashSet<usize>,
-    ) -> (crate::det::HashSet<String>, crate::det::HashSet<String>, crate::det::HashSet<String>, Vec<(String, String)>) {
+    ) -> TreeTaint {
         let mut scan = ConstTaint {
             proven_reads: Default::default(),
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
+            rebinding_tainted: Default::default(),
             aliases: Vec::new(),
+            derived: Vec::new(),
             snapshot_aliases: Vec::new(),
+            snapshot_derived: Vec::new(),
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
-        let ConstTaint { mut tainted, aliases, snapshot_aliases, reflected, named_writes, .. } = scan;
+        let ConstTaint {
+            mut tainted,
+            mut rebinding_tainted,
+            aliases,
+            derived,
+            snapshot_aliases,
+            snapshot_derived,
+            reflected,
+            named_writes,
+            element_escapes,
+            ..
+        } = scan;
+        let mut keys = tainted.clone();
+        Self::alias_closure(&mut keys, &aliases, &derived);
+        tainted.extend(element_escapes);
         let mut snapshot_taint = tainted.clone();
-        snapshot_taint.extend(named_writes);
-        Self::alias_closure(&mut tainted, &aliases);
-        (tainted, reflected, snapshot_taint, snapshot_aliases)
+        snapshot_taint.extend(named_writes.iter().cloned());
+        rebinding_tainted.extend(named_writes);
+        Self::alias_closure(&mut tainted, &aliases, &derived);
+        TreeTaint { tainted, rebinding_tainted, keys, reflected, aliases, derived, snapshot_taint, snapshot_aliases, snapshot_derived }
     }
 
     /// The names a source that runs at boot may leave with another value:
     /// the constants it writes outside `direct_writes`, mutates or lets a
     /// variable hold, and each constant a `const_set` / `remove_const`
-    /// names; with its alias edges (`ALIAS = KINDS`), left unclosed. A call on an owner (`Gadget.count`, `Vendor::Gadget.class_eval`)
+    /// names; with its alias edges (`ALIAS = KINDS`) and derived edges,
+    /// left unclosed. A call on an owner (`Gadget.count`, `Vendor::Gadget.class_eval`)
     /// is not a write to one of its constants: a mutation inside the
     /// block is scanned on its own.
     pub(super) fn scan_boot(
         root: &Node<'_>,
         direct_writes: crate::det::HashSet<usize>,
         namespaces: crate::det::HashSet<String>,
-    ) -> (crate::det::HashSet<String>, Vec<(String, String)>) {
+    ) -> (
+        crate::det::HashSet<String>,
+        crate::det::HashSet<String>,
+        Vec<(String, String)>,
+        Vec<(String, String)>,
+    ) {
         let mut scan = ConstTaint {
             proven_reads: Default::default(),
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
+            rebinding_tainted: Default::default(),
             aliases: Vec::new(),
+            derived: Vec::new(),
             snapshot_aliases: Vec::new(),
+            snapshot_derived: Vec::new(),
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: Some(namespaces),
+            element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
-        let ConstTaint { mut tainted, aliases, named_writes, .. } = scan;
-        tainted.extend(named_writes);
+        let ConstTaint { mut tainted, mut rebinding_tainted, aliases, derived, named_writes, element_escapes, .. } = scan;
+        tainted.extend(element_escapes);
+        tainted.extend(named_writes.iter().cloned());
+        rebinding_tainted.extend(named_writes);
         // Unclosed: an alias one boot source writes and another mutates
         // through is one object, so the caller closes over every boot
         // source's edges together (`EnumConstants::finish`).
-        (tainted, aliases)
+        (tainted, rebinding_tainted, aliases, derived)
     }
 
-    /// [`Self::alias_closure`] for a caller that collects taints and alias
-    /// edges from several sources before closing them.
-    pub(super) fn close_aliases(tainted: &mut crate::det::HashSet<String>, aliases: &[(String, String)]) {
-        Self::alias_closure(tainted, aliases);
+    /// [`Self::alias_closure`] for a caller that collects taints, alias edges,
+    /// and derived edges from several sources before closing them.
+    pub(super) fn close_aliases(
+        tainted: &mut crate::det::HashSet<String>,
+        aliases: &[(String, String)],
+        derived: &[(String, String)],
+    ) {
+        Self::alias_closure(tainted, aliases, derived);
     }
 
     /// Whether a boot source's receiver chain (`Gadget.count`,
@@ -2467,14 +3035,24 @@ impl ConstTaint {
         }
     }
 
-    fn alias_closure(tainted: &mut crate::det::HashSet<String>, aliases: &[(String, String)]) {
-        // Across alias edges, both ways, until nothing changes.
+    fn alias_closure(
+        tainted: &mut crate::det::HashSet<String>,
+        aliases: &[(String, String)],
+        derived: &[(String, String)],
+    ) {
+        // Across alias edges both ways, and derived edges source -> target,
+        // until nothing changes.
         loop {
             let before = tainted.len();
             for (a, b) in aliases {
                 if tainted.contains(a) || tainted.contains(b) {
                     tainted.insert(a.clone());
                     tainted.insert(b.clone());
+                }
+            }
+            for (source, target) in derived {
+                if tainted.contains(source) {
+                    tainted.insert(target.clone());
                 }
             }
             if tainted.len() == before {
@@ -2489,14 +3067,73 @@ impl ConstTaint {
         if self.names_boot_namespace(value) {
             return;
         }
-        if let Some(root) = chain_root(value) {
+        self.taint_root(value);
+    }
+
+    /// Taint the constant `chain` is rooted at: as a whole, or, when the
+    /// chain reaches it through an element read, only its elements.
+    fn taint_root(&mut self, chain: &Node<'_>) {
+        let Some(root) = chain_root(chain) else { return };
+        if reads_an_element(chain) {
+            self.element_escapes.insert(root);
+        } else {
             self.tainted.insert(root);
         }
     }
 
+    /// `NAME = written` at the top of the body.
+    fn top_write(&mut self, name: String, written: &Node<'_>) {
+        // `NAME = Ractor.make_shareable(value)` is `value`, frozen: it aliases what `value` reads, not `Ractor`.
+        let value = make_shareable_value(written);
+        let value = value.as_ref().unwrap_or(written);
+        let (aliased, derived) = constant_reads_classified(value);
+        for read in &aliased {
+            self.aliases.push((name.clone(), read.clone()));
+        }
+        for read in &derived {
+            self.derived.push((read.clone(), name.clone()));
+        }
+        // The keys array does not alias the enum's namespace, so namespace
+        // mutation must not taint a snapshot through that alias.
+        fn fresh_keys(node: &Node<'_>) -> bool {
+            if let Some(inner) = single_parenthesized(node) { return fresh_keys(&inner); }
+            let Some(call) = node.as_call_node() else { return false };
+            if call.arguments().is_some() || call.block().is_some() { return false; }
+            match constant_id_str(&call.name()).as_ref() {
+                "keys" => true,
+                "freeze" | "dup" => call.receiver().is_some_and(|receiver| fresh_keys(&receiver)),
+                _ => false,
+            }
+        }
+        if !fresh_keys(value) {
+            self.snapshot_aliases
+                .extend(aliased.into_iter().map(|read| (name.clone(), read)));
+            self.snapshot_derived
+                .extend(derived.into_iter().map(|read| (read, name.clone())));
+        }
+        *self.top_writes.entry(name).or_default() += 1;
+    }
+
     fn taint(&mut self, name: Option<ruby_prism::ConstantId<'_>>) {
         if let Some(name) = name {
-            self.tainted.insert(constant_id_str(&name).to_string());
+            let s = constant_id_str(&name).to_string();
+            self.rebinding_tainted.insert(s.clone());
+            self.tainted.insert(s);
+        }
+    }
+
+    fn taint_bare_constant_arg(&mut self, arg: &Node<'_>) {
+        if let Some(inner) = single_parenthesized(arg) {
+            self.taint_bare_constant_arg(&inner);
+            return;
+        }
+        if self.names_boot_namespace(arg) {
+            return;
+        }
+        if let Some(read) = arg.as_constant_read_node() {
+            self.taint(Some(read.name()));
+        } else if let Some(path) = arg.as_constant_path_node() {
+            self.taint(path.name());
         }
     }
 }
@@ -2505,28 +3142,9 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
         let name = constant_id_str(&node.name()).to_string();
         if self.top_level.contains(&node.location().start_offset()) {
-            // `NAME = Ractor.make_shareable(value)` is `value`, frozen: it aliases what `value` reads, not `Ractor`.
-            let value = make_shareable_value(&node.value()).unwrap_or_else(|| node.value());
-            for read in constant_reads(&value) {
-                self.aliases.push((name.clone(), read));
-            }
-            // The keys array does not alias the enum's namespace, so namespace
-            // mutation must not taint a snapshot through that alias.
-            fn fresh_keys(node: &Node<'_>) -> bool {
-                if let Some(inner) = single_parenthesized(node) { return fresh_keys(&inner); }
-                let Some(call) = node.as_call_node() else { return false };
-                if call.arguments().is_some() || call.block().is_some() { return false; }
-                match constant_id_str(&call.name()).as_ref() {
-                    "keys" => true,
-                    "freeze" | "dup" => call.receiver().is_some_and(|receiver| fresh_keys(&receiver)),
-                    _ => false,
-                }
-            }
-            if !fresh_keys(&value) {
-                self.snapshot_aliases.extend(constant_reads(&value).into_iter().map(|read| (name.clone(), read)));
-            }
-            *self.top_writes.entry(name).or_default() += 1;
+            self.top_write(name, &node.value());
         } else {
+            self.rebinding_tainted.insert(name.clone());
             self.tainted.insert(name);
         }
         ruby_prism::visit_constant_write_node(self, node);
@@ -2587,11 +3205,20 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
         if let Some(recv) = node.receiver() {
             let method = constant_id_str(&node.name());
             if !reads_without_mutating(&recv, &method) && !self.names_boot_namespace(&recv) {
-                if let Some(root) = chain_root(&recv) {
-                    self.tainted.insert(root);
+                self.taint_root(&recv);
+                // When a mutating call on an element of a constant receives a
+                // constant as an argument (`H.fetch("a").push(H)`), that
+                // constant can be retained inside the element and mutated later
+                // through another element read (`H.fetch("a").first.clear`).
+                if reads_an_element(&recv)
+                    && let Some(args) = node.arguments()
+                {
+                    for arg in args.arguments().iter() {
+                        self.taint_bare_constant_arg(&arg);
+                    }
                 }
             }
-            if REFLECTION_METHODS.contains(&method.as_ref()) && !eval_block_is_def_only(node) {
+            if REFLECTION_METHODS.contains(&method.as_ref()) && !send_cannot_reflect(node, false) && !eval_block_is_def_only(node) {
                 if let Some(root) = chain_root(&recv) {
                     // `Object.const_set(:Name, …)` defines or replaces the
                     // one top-level `Name`, not every owner.
@@ -2635,9 +3262,19 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
         self.escape(&node.value());
         ruby_prism::visit_global_variable_write_node(self, node);
     }
-    // `a, b = MODES, OTHER`: each right-hand element escapes.
+    // `a, b = MODES, OTHER`: each right-hand element escapes, but for
+    // `MIN, STATES = 2, MODES` at the top of the body, a write of each.
     fn visit_multi_write_node(&mut self, node: &ruby_prism::MultiWriteNode<'pr>) {
         let value = node.value();
+        if self.top_level.contains(&node.location().start_offset())
+            && let Some(pairs) = super::multi_constants::pairs_to_fold(&node.as_node())
+        {
+            for (name, written) in pairs {
+                self.top_write(name, &written);
+            }
+            ruby_prism::Visit::visit(self, &value);
+            return;
+        }
         match value.as_array_node() {
             Some(array) => array.elements().iter().for_each(|el| self.escape(&el)),
             None => self.escape(&value),
@@ -2746,7 +3383,7 @@ pub(super) fn eval_block_is_def_only(call: &ruby_prism::CallNode<'_>) -> bool {
 /// The one expression inside `( … )`: `inclusion: (Kinds::ALL)` reads
 /// what `inclusion: Kinds::ALL` does. `None` for anything else, including
 /// `(a; b)`.
-pub(super) fn single_parenthesized<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
+pub(crate) fn single_parenthesized<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
     let body = node.as_parentheses_node()?.body()?;
     let mut stmts = flatten_statements(body);
     (stmts.len() == 1).then(|| stmts.pop().unwrap())
@@ -2795,9 +3432,12 @@ fn regexp_escape(text: &str) -> String {
 #[derive(Default)]
 pub(super) struct ClassConsts {
     /// Literal Ruby truth values used by callback scheduling, including aliases.
-    truth_values: crate::det::HashMap<String, bool>,
+    pub(super) truth_values: crate::det::HashMap<String, bool>,
     /// `NAME = "x"`, `NAME = :x`, `NAME = 3`, `NAME = OTHER`.
-    scalars: crate::det::HashMap<String, Literal>,
+    pub(super) scalars: crate::det::HashMap<String, Literal>,
+    /// Exact literal atoms preserving Ruby kind (`Symbol` stays `Literal::Sym`,
+    /// `String` stays `Literal::Str`) for `[ *LIST, ATOM ]` and `message: CONST`.
+    pub(super) atoms: crate::det::HashMap<String, Literal>,
     /// `NAME = %i[…]` / `{ … }`, as the mapping an enum would build.
     mappings: crate::det::HashMap<String, Vec<(String, EnumStored)>>,
     /// `NAME = %i[…]` / `%w[…]` — the bare labels, for the idioms that
@@ -2806,15 +3446,26 @@ pub(super) struct ClassConsts {
     /// `NAME = /pattern/flags`, `.freeze`d, aliased, or an interpolation
     /// of one other folded regex constant — `(pattern, flags)`. Used to
     /// resolve `validates …, format: { with: NAME }` (#985 follow-up).
-    regexes: crate::det::HashMap<String, (String, String)>,
+    pub(super) regexes: crate::det::HashMap<String, (String, String)>,
     /// `NAME = %w[…]` / `%i[…]` / `[…]` of literals, `.freeze`d or an
     /// alias of another folded list: the literals with their kind kept
     /// (a Symbol is not a String), for `inclusion: { in: NAME }`.
-    lists: crate::det::HashMap<String, Vec<Literal>>,
+    pub(super) lists: crate::det::HashMap<String, Vec<Literal>>,
+    /// `NAME = 0..100` / `(1...5)`: folded integer ranges for
+    /// `numericality: { in: NAME }`, `length: { in: NAME }`, and `inclusion: { in: NAME }`.
+    pub(super) ranges: crate::det::HashMap<String, crate::dialect::InclusionRange>,
     /// Every constant, module, or class name the body itself defines,
     /// folded or not — anything an unqualified constant path's first
     /// segment could resolve to before Ruby reaches the top level.
     defined_names: crate::det::HashSet<String>,
+    /// Constants written more than once, written conditionally, mutated, or
+    /// aliased into a mutable binding (`ConstTaint::scan`), so runtime lookup
+    /// at validation time would disagree with the value at class load time.
+    pub(super) tainted_names: crate::det::HashSet<String>,
+    /// Untainted single-assigned constants in this class whose RHS is an array
+    /// literal (optionally `.freeze`d) that could not be statically folded into
+    /// `lists` (for example `RESERVED = [*OTHER, "x"].freeze`).
+    pub(super) runtime_array_names: crate::det::HashSet<String>,
     /// The class sits directly at the top level (`class User`, not
     /// `module Admin; class User` nor `class Admin::User`), so its
     /// lexical scope is only its own body. Set by `ingest_model`;
@@ -2832,10 +3483,10 @@ pub(super) struct ClassConsts {
     /// Integer the class body folds, at the width Ruby computes it (an
     /// `i128`, so `2**63` is kept exactly; `scalars` holds the ones that
     /// fit an `i64`).
-    integers: crate::det::HashMap<String, i128>,
+    pub(super) integers: crate::det::HashMap<String, i128>,
     /// The `regexes` built with `Regexp.union` (directly, or reading one
     /// that was), which only hold while `Regexp` is Ruby's own.
-    from_union: crate::det::HashSet<String>,
+    pub(super) from_union: crate::det::HashSet<String>,
     /// The app defines a constant named `Regexp` somewhere, which a
     /// body's `Regexp.union` may resolve to: no union folds. Set by
     /// [`ClassConsts::import`].
@@ -2844,13 +3495,23 @@ pub(super) struct ClassConsts {
     /// the keys, each a literal kept with its kind, in order. The values
     /// are never read. For `inclusion: { in: NAME.keys }` and
     /// `inclusion: { in: NAME }` (`Hash#include?` is `key?`).
-    hash_keys: crate::det::HashMap<String, Vec<Literal>>,
+    pub(super) hash_keys: crate::det::HashMap<String, Vec<Literal>>,
+    /// Keys of Hash constants whose only local taint is an element read
+    /// (`label = H.fetch(k)`). Kept out of `hash_keys` until `import`
+    /// confirms app-wide key taint (and reflection / write counts) agrees.
+    element_hash_keys: crate::det::HashMap<String, Vec<Literal>>,
     /// An enum the class body declared so far, by the class method Rails
     /// names after it (`enum :status` → `statuses`): its labels, which
-    /// `statuses.keys` answers. Only an enum whose every label is also the
-    /// String it stores (`{ password: "password" }`): a lowered check
-    /// reads the stored value, and only there do the two agree.
+    /// `statuses.keys` answers. The labels, whatever the enum stores: the
+    /// lowered check turns them into stored values where it reads those
+    /// (`model_to_library::validations`).
     enum_labels: crate::det::HashMap<String, Vec<String>>,
+    /// Where the body reads one of its own enums through its own name
+    /// (`Product.statuses` in `class Product`), by the call's offsets.
+    own_enum_reads: crate::det::HashSet<(usize, usize)>,
+    /// Where it reads `statuses` or `self.statuses` and a class method of
+    /// that name is defined over the enum's.
+    redefined_reads: crate::det::HashSet<(usize, usize)>,
     enum_key_lists: crate::det::HashMap<(usize, usize), Vec<Literal>>,
     enum_key_constants: crate::det::HashSet<String>,
 }
@@ -2861,6 +3522,11 @@ const INTEGER_OPERATORS: &[&str] = &["+", "-", "*", "**", "-@"];
 impl ClassConsts {
     pub(super) fn collect(stmts: &[Node<'_>], file: &str) -> Self {
         let mut out = ClassConsts::default();
+        out.collect_into(stmts, file);
+        out
+    }
+
+    pub(super) fn collect_into(&mut self, stmts: &[Node<'_>], file: &str) {
         // A constant folds only when its one write is a plain top-level
         // `NAME = …` and nothing else in the body, at any depth (method
         // bodies included), writes it or calls a method on it that may
@@ -2869,79 +3535,204 @@ impl ClassConsts {
         // macro is read, so a second write, a write under `if`, or an
         // `NAME << x` leaves no value it could trust. Refusing beats a
         // wrong one: the validation stays the reported gap.
-        let tainted = ConstTaint::scan(stmts);
+        let (tainted, keys_tainted) = ConstTaint::scan_keys(stmts, Default::default());
+        self.tainted_names.extend(tainted.iter().cloned());
         for stmt in stmts {
-            let defined = if let Some(m) = stmt.as_module_node() {
-                Some(m.constant_path())
-            } else {
-                stmt.as_class_node().map(|c| c.constant_path())
-            };
-            if let Some(path) = defined
-                && let Some(first) = constant_path_of(&path).and_then(|p| p.into_iter().next())
-            {
-                out.defined_names.insert(first);
-            }
-            let Some(cw) = stmt.as_constant_write_node() else { continue };
-            out.defined_names.insert(constant_id_str(&cw.name()).to_string());
-            let name = constant_id_str(&cw.name()).to_string();
-            if tainted.contains(&name) {
-                continue;
-            }
-            // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
-            let value = make_shareable_value(&cw.value()).unwrap_or_else(|| cw.value());
-            if let Some(truth) = out.truthiness(&value) {
-                out.truth_values.insert(name.clone(), truth);
-            }
-            // The right-hand side reads the constants as they stand
-            // before this write (Ruby evaluates it first). A tainted one
-            // is in no map, so nothing derived from it folds either.
-            let regex = out.regex(&value);
-            let list = out.list(&value);
-            let keys = out.hash_keys_of(&value);
-            let scalar = out.scalar(&value);
-            let integer = out.int_expr(&value);
-            let labels = if scalar.is_none() { label_list(&value) } else { None };
-            // A failure to ingest a value is not this pass's to report:
-            // the constant is simply not usable as a mapping, and the
-            // enum that names it says so.
-            let mapping = if scalar.is_none() {
-                enum_label_values(&value, file, &out, &|_| None).ok().flatten()
-            } else {
-                None
-            };
-            if let Some(n) = integer {
-                out.integers.insert(name.clone(), n);
-            }
-            if let Some(re) = regex {
-                if out.reads_union(&value) {
-                    out.from_union.insert(name.clone());
-                }
-                out.regexes.insert(name.clone(), re);
-            }
-            if let Some(list) = list {
-                out.lists.insert(name.clone(), list);
-            }
-            if let Some(keys) = keys {
-                out.hash_keys.insert(name.clone(), keys);
-            }
-            if let Some(lit) = scalar {
-                out.scalars.insert(name.clone(), lit);
-            }
-            if let Some(labels) = labels {
-                out.labels.insert(name.clone(), labels);
-            }
-            if let Some(mapping) = mapping {
-                out.mappings.insert(name, mapping);
+            self.collect_stmt(stmt, &tainted, &keys_tainted, file);
+            for (name, value) in super::multi_constants::pairs_to_fold(stmt).unwrap_or_default() {
+                self.collect_write(name, value, &tainted, &keys_tainted, file);
             }
         }
-        out
+    }
+
+    fn is_array_literal_node(node: &Node<'_>) -> bool {
+        if let Some(arr) = node.as_array_node() {
+            return arr.elements().iter().any(|el| el.as_splat_node().is_some());
+        }
+        if let Some(call) = node.as_call_node()
+            && call.name().as_slice() == b"freeze"
+            && call.arguments().is_none()
+            && call.block().is_none()
+            && let Some(recv) = call.receiver()
+        {
+            return Self::is_array_literal_node(&recv);
+        }
+        false
+    }
+
+    pub(super) fn collect_stmt(
+        &mut self,
+        stmt: &Node<'_>,
+        tainted: &crate::det::HashSet<String>,
+        keys_tainted: &crate::det::HashSet<String>,
+        file: &str,
+    ) {
+        let defined = if let Some(m) = stmt.as_module_node() {
+            Some(m.constant_path())
+        } else {
+            stmt.as_class_node().map(|c| c.constant_path())
+        };
+        if let Some(path) = defined
+            && let Some(first) = constant_path_of(&path).and_then(|p| p.into_iter().next())
+        {
+            self.defined_names.insert(first);
+        }
+        let Some(cw) = stmt.as_constant_write_node() else { return };
+        self.collect_write(
+            constant_id_str(&cw.name()).to_string(),
+            cw.value(),
+            tainted,
+            keys_tainted,
+            file,
+        );
+    }
+
+    fn collect_write(
+        &mut self,
+        name: String,
+        written: Node<'_>,
+        tainted: &crate::det::HashSet<String>,
+        keys_tainted: &crate::det::HashSet<String>,
+        file: &str,
+    ) {
+        self.defined_names.insert(name.clone());
+        // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
+        let value = make_shareable_value(&written).unwrap_or(written);
+        if tainted.contains(&name) {
+            // Only an element left: keep the Hash's keys aside until
+            // `import` / `owner_constant_keys` checks app-wide key taint.
+            if !keys_tainted.contains(&name)
+                && let Some(keys) = self.hash_keys_of(&value)
+            {
+                self.element_hash_keys.insert(name, keys);
+            }
+            return;
+        }
+        if let Some(truth) = self.truthiness(&value) {
+            self.truth_values.insert(name.clone(), truth);
+        }
+        // The right-hand side reads the constants as they stand
+        // before this write (Ruby evaluates it first). A tainted one
+        // is in no map, so nothing derived from it folds either.
+        let regex = self.regex(&value);
+        let list = self.list(&value);
+        let range = self.range(&value);
+        let keys = self.hash_keys_of(&value);
+        let atom = self.atom(&value);
+        let scalar = self.scalar(&value);
+        let integer = self.int_expr(&value);
+        let labels = if scalar.is_none() { label_list(&value) } else { None };
+        // A failure to ingest a value is not this pass's to report:
+        // the constant is simply not usable as a mapping, and the
+        // enum that names it says so.
+        let mapping = if scalar.is_none() {
+            enum_label_values(&value, file, self, &|_| None).ok().flatten()
+        } else {
+            None
+        };
+        if let Some(n) = integer {
+            self.integers.insert(name.clone(), n);
+        }
+        if let Some(re) = regex {
+            if self.reads_union(&value) {
+                self.from_union.insert(name.clone());
+            }
+            self.regexes.insert(name.clone(), re);
+        }
+        if let Some(list) = list {
+            self.lists.insert(name.clone(), list);
+        } else if Self::is_array_literal_node(&value) {
+            self.runtime_array_names.insert(name.clone());
+        }
+        if let Some(range) = range {
+            self.ranges.insert(name.clone(), range);
+        }
+        if let Some(keys) = keys {
+            self.hash_keys.insert(name.clone(), keys);
+        }
+        if let Some(atom) = atom {
+            self.atoms.insert(name.clone(), atom);
+        }
+        if let Some(lit) = scalar {
+            self.scalars.insert(name.clone(), lit);
+        }
+        if let Some(labels) = labels {
+            self.labels.insert(name.clone(), labels);
+        }
+        if let Some(mapping) = mapping {
+            self.mappings.insert(name, mapping);
+        }
+    }
+
+    /// Exact Ruby literal atom preserving Symbol vs String vs Integer vs Float
+    /// vs Bool vs Nil, `.freeze`d or parenthesized, an interpolated string
+    /// folding to `Literal::Str`, or a folded atom constant.
+    pub(super) fn atom(&self, node: &Node<'_>) -> Option<Literal> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.atom(&inner);
+        }
+        if let Some(call) = node.as_call_node() {
+            if constant_id_str(&call.name()) == "freeze"
+                && call.arguments().is_none()
+                && call.block().is_none()
+            {
+                return self.atom(&call.receiver()?);
+            }
+            if INTEGER_OPERATORS.contains(&constant_id_str(&call.name()).as_ref()) {
+                return i64::try_from(self.int_expr(node)?)
+                    .ok()
+                    .map(|value| Literal::Int { value });
+            }
+            return super::util::duration_seconds(node).map(|value| Literal::Int { value });
+        }
+        if let Some(key) = const_key(node) {
+            return self.atoms.get(&key).cloned();
+        }
+        if let Some(lit) = list_atom(node) {
+            return Some(lit);
+        }
+        if node.as_interpolated_string_node().is_some() {
+            return self.string_expr(node).map(|value| Literal::Str { value });
+        }
+        None
+    }
+
+    /// A folded integer range (`0..100`, `(1...5)`, `.freeze`d, or a range
+    /// constant), where both endpoints fold as exact integers fitting in `f64`.
+    pub(super) fn range(&self, node: &Node<'_>) -> Option<crate::dialect::InclusionRange> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.range(&inner);
+        }
+        if let Some(call) = node.as_call_node() {
+            if constant_id_str(&call.name()) == "freeze"
+                && call.arguments().is_none()
+                && call.block().is_none()
+            {
+                return self.range(&call.receiver()?);
+            }
+            return None;
+        }
+        if let Some(key) = const_key(node) {
+            return self.ranges.get(&key).cloned();
+        }
+        let range = node.as_range_node()?;
+        let end_f64 = |n: Node<'_>| -> Option<f64> {
+            let v = self.int_expr(&n)?;
+            let f = v as f64;
+            (f as i128 == v).then_some(f)
+        };
+        Some(crate::dialect::InclusionRange {
+            begin: end_f64(range.left()?)?,
+            end: end_f64(range.right()?)?,
+            exclusive: range.is_exclude_end(),
+        })
     }
 
     /// A list of literals the class body can fold: an array literal
-    /// (`%w[…]`, `%i[…]`, `[…]`) whose every element is a String, Symbol,
-    /// Integer, Float, `true`/`false` or `nil` literal, or a Duration
-    /// literal (`1.week.seconds`, folded to its Integer seconds), `.freeze`d
-    /// or not, or another folded list constant.
+    /// (`%w[…]`, `%i[…]`, `[…]`) whose every element is a literal, folded atom
+    /// constant, Duration literal, or `*LIST` splat of a folded list; list
+    /// concatenation (`LIST_A + LIST_B`); `HASH.keys`; `.freeze`d or not; or
+    /// another folded list constant.
     pub(super) fn list(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
         if let Some(list) = self.enum_key_lists.get(&(node.location().start_offset(), node.location().end_offset())) {
             return Some(list.clone());
@@ -2950,25 +3741,36 @@ impl ClassConsts {
             return self.list(&inner);
         }
         if let Some(call) = node.as_call_node() {
-            if constant_id_str(&call.name()) == "freeze" && call.arguments().is_none() {
+            let method = constant_id_str(&call.name());
+            if method == "freeze" && call.arguments().is_none() && call.block().is_none() {
                 return self.list(&call.receiver()?);
             }
             // `NAME.keys` of a folded Hash constant.
-            if constant_id_str(&call.name()) == "keys" && call.arguments().is_none() && call.block().is_none() {
+            if method == "keys" && call.arguments().is_none() && call.block().is_none() {
                 return self.hash_keys_of(&call.receiver()?);
+            }
+            // `LIST_A + LIST_B` array concatenation.
+            if method == "+" && call.block().is_none() {
+                let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
+                let [rhs] = args.as_slice() else { return None };
+                let mut left = self.list(&call.receiver()?)?;
+                left.extend(self.list(rhs)?);
+                return Some(left);
             }
             return None;
         }
         if let Some(key) = const_key(node) {
             return self.lists.get(&key).cloned();
         }
-        node.as_array_node()?
-            .elements()
-            .iter()
-            .map(|el| {
-                list_atom(&el).or_else(|| super::util::duration_seconds(&el).map(|value| Literal::Int { value }))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for el in node.as_array_node()?.elements().iter() {
+            if let Some(splat) = el.as_splat_node() {
+                out.extend(self.list(&splat.expression()?)?);
+            } else {
+                out.push(self.atom(&el)?);
+            }
+        }
+        Some(out)
     }
 
     /// The keys of a Hash the class body can fold: a Hash literal whose
@@ -2989,11 +3791,14 @@ impl ClassConsts {
             if constant_id_str(&call.name()) == "freeze" && call.arguments().is_none() && call.block().is_none() {
                 return self.hash_keys_of(&call.receiver()?);
             }
-            // `statuses` (or `self.statuses`): an enum this body declared
-            // above, whose mapping's keys are its labels as Strings.
+            // `statuses` (or `self.statuses`, `Product.statuses`): an enum
+            // this body declared above, whose mapping's keys are its labels
+            // as Strings.
             if call.arguments().is_none()
                 && call.block().is_none()
-                && call.receiver().is_none_or(|r| r.as_self_node().is_some())
+                && (self.own_enum_reads.contains(&(node.location().start_offset(), node.location().end_offset()))
+                    || call.receiver().is_none_or(|r| r.as_self_node().is_some())
+                        && !self.redefined_reads.contains(&(node.location().start_offset(), node.location().end_offset())))
             {
                 let labels = self.enum_labels.get(constant_id_str(&call.name()))?;
                 return Some(labels.iter().map(|l| Literal::Str { value: l.clone() }).collect());
@@ -3132,11 +3937,14 @@ impl ClassConsts {
     pub(super) fn merge(&mut self, other: ClassConsts) {
         self.truth_values.extend(other.truth_values);
         self.scalars.extend(other.scalars);
+        self.atoms.extend(other.atoms);
         self.mappings.extend(other.mappings);
         self.labels.extend(other.labels);
         self.regexes.extend(other.regexes);
         self.lists.extend(other.lists);
+        self.ranges.extend(other.ranges);
         self.hash_keys.extend(other.hash_keys);
+        self.element_hash_keys.extend(other.element_hash_keys);
         self.integers.extend(other.integers);
         self.from_union.extend(other.from_union);
     }
@@ -3149,6 +3957,33 @@ impl ClassConsts {
     /// may fold. A name the body itself writes resolves to the body's own
     /// owner, which this skips: its own table already answers.
     pub(super) fn import(&mut self, stmts: &[Node<'_>], constants: &enum_constants::EnumConstants, owners: &[String]) {
+        self.import_foreign(stmts, constants, owners);
+        self.promote_element_hash_keys(constants, owners);
+        self.import_enum_key_lists(stmts, constants, owners);
+    }
+
+    /// Expose locally collected `element_hash_keys` once app-wide key taint
+    /// (plus reflection and write counts) confirms no other source changes the
+    /// Hash's keys.
+    pub(super) fn promote_element_hash_keys(
+        &mut self,
+        constants: &enum_constants::EnumConstants,
+        owners: &[String],
+    ) {
+        let own = owners.first().map(String::as_str);
+        for (name, keys) in &self.element_hash_keys {
+            if self.hash_keys.contains_key(name) {
+                continue;
+            }
+            if let Some((owner, _, _)) = constants.owner_constant_keys(name, owners)
+                && Some(owner.as_str()) == own
+            {
+                self.hash_keys.insert(name.clone(), keys.clone());
+            }
+        }
+    }
+
+    pub(super) fn import_foreign(&mut self, stmts: &[Node<'_>], constants: &enum_constants::EnumConstants, owners: &[String]) {
         struct Reads(Vec<String>);
         impl<'pr> ruby_prism::Visit<'pr> for Reads {
             fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
@@ -3168,45 +4003,79 @@ impl ClassConsts {
             }
         }
         let mut reads = Reads(Vec::new());
+        let mut local_top_writes: crate::det::HashSet<String> = Default::default();
         for stmt in stmts {
+            if let Some(cw) = stmt.as_constant_write_node() {
+                local_top_writes.insert(constant_id_str(&cw.name()).to_string());
+            }
             ruby_prism::Visit::visit(&mut reads, stmt);
         }
         let own = owners.first().map(String::as_str);
         for key in reads.0 {
+            if !key.contains("::") && local_top_writes.contains(&key) && !self.element_hash_keys.contains_key(&key) {
+                continue;
+            }
             if self.scalars.contains_key(&key)
+                || self.atoms.contains_key(&key)
                 || self.lists.contains_key(&key)
+                || self.ranges.contains_key(&key)
                 || self.hash_keys.contains_key(&key)
                 || self.regexes.contains_key(&key)
                 || self.integers.contains_key(&key)
             {
                 continue;
             }
-            let Some((owner, member, table)) = constants.owner_constant(&key, owners) else { continue };
-            if Some(owner.as_str()) == own {
-                continue;
-            }
-            if let Some(value) = table.scalars.get(&member) {
-                self.scalars.insert(key.clone(), value.clone());
-            }
-            if let Some(value) = table.truth_values.get(&member) {
-                self.truth_values.insert(key.clone(), *value);
-            }
-            if let Some(value) = table.lists.get(&member) {
-                self.lists.insert(key.clone(), value.clone());
-            }
-            if let Some(value) = table.hash_keys.get(&member) {
-                self.hash_keys.insert(key.clone(), value.clone());
-            }
-            if let Some(value) = table.integers.get(&member) {
-                self.integers.insert(key.clone(), *value);
-            }
-            if let Some(value) = table.regexes.get(&member)
-                && !(self.regexp_shadowed && table.from_union.contains(&member))
-            {
-                self.regexes.insert(key.clone(), value.clone());
+            if let Some((owner, member, table)) = constants.owner_constant(&key, owners) {
+                if Some(owner.as_str()) == own {
+                    continue;
+                }
+                if let Some(value) = table.scalars.get(&member) {
+                    self.scalars.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.atoms.get(&member) {
+                    self.atoms.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.truth_values.get(&member) {
+                    self.truth_values.insert(key.clone(), *value);
+                }
+                if let Some(value) = table.lists.get(&member) {
+                    self.lists.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.ranges.get(&member) {
+                    self.ranges.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.hash_keys.get(&member) {
+                    self.hash_keys.insert(key.clone(), value.clone());
+                }
+                if let Some(value) = table.integers.get(&member) {
+                    self.integers.insert(key.clone(), *value);
+                }
+                if let Some(value) = table.regexes.get(&member)
+                    && !(self.regexp_shadowed && table.from_union.contains(&member))
+                {
+                    self.regexes.insert(key.clone(), value.clone());
+                }
+            } else {
+                // A constant only an element read lets out: its keys, once
+                // app-wide key taint (and reflection / write counts) agrees.
+                if let Some((owner, member, table)) = constants.owner_constant_keys(&key, owners)
+                    && (Some(owner.as_str()) != own || self.element_hash_keys.contains_key(&member))
+                    && let Some(value) = table
+                        .hash_keys
+                        .get(&member)
+                        .or_else(|| table.element_hash_keys.get(&member))
+                {
+                    self.hash_keys.insert(key.clone(), value.clone());
+                }
+                if let Some((owner, member, table)) = constants.owner_regex_constant(&key, owners)
+                    && Some(owner.as_str()) != own
+                    && let Some(value) = table.regexes.get(&member)
+                    && !(self.regexp_shadowed && table.from_union.contains(&member))
+                {
+                    self.regexes.insert(key.clone(), value.clone());
+                }
             }
         }
-        self.import_enum_key_lists(stmts, constants, owners);
     }
 
     fn import_enum_key_lists(&mut self, stmts: &[Node<'_>], constants: &enum_constants::EnumConstants, owners: &[String]) {
@@ -3214,16 +4083,24 @@ impl ClassConsts {
             constants: &'a enum_constants::EnumConstants,
             owners: &'a [String],
             lists: &'a mut crate::det::HashMap<(usize, usize), Vec<Literal>>,
+            own: &'a mut crate::det::HashSet<(usize, usize)>,
+            redefined: &'a mut crate::det::HashSet<(usize, usize)>,
         }
         impl<'pr> ruby_prism::Visit<'pr> for Lists<'_> {
             fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
                 if let Some(list) = self.constants.enum_key_list(&node.as_node(), self.owners) {
                     self.lists.insert((node.location().start_offset(), node.location().end_offset()), list);
                 }
+                if self.constants.reads_own_enum(node, self.owners) {
+                    self.own.insert((node.location().start_offset(), node.location().end_offset()));
+                }
+                if self.constants.redefines_own_read(node, self.owners) {
+                    self.redefined.insert((node.location().start_offset(), node.location().end_offset()));
+                }
                 ruby_prism::visit_call_node(self, node);
             }
         }
-        let mut lists = Lists { constants, owners, lists: &mut self.enum_key_lists };
+        let mut lists = Lists { constants, owners, lists: &mut self.enum_key_lists, own: &mut self.own_enum_reads, redefined: &mut self.redefined_reads };
         for stmt in stmts {
             ruby_prism::Visit::visit(&mut lists, stmt);
         }
@@ -3316,17 +4193,88 @@ impl ClassConsts {
 
     /// The text an interpolated String or Integer piece contributes: a
     /// folded String scalar as it is, an Integer as its digits (Ruby's
-    /// `to_s`). A Symbol constant folds as a String scalar too, and
-    /// interpolates as its name, as in Ruby.
-    fn text(&self, node: &Node<'_>) -> Option<String> {
+    /// `to_s`), or `<folded_list>.join(sep)` on strings/symbols/integers.
+    /// A Symbol constant folds as a String scalar too, and interpolates as
+    /// its name, as in Ruby.
+    pub(super) fn text(&self, node: &Node<'_>) -> Option<String> {
         if node.as_regular_expression_node().is_some() || node.as_interpolated_regular_expression_node().is_some() {
             return None;
+        }
+        if let Some(call) = node.as_call_node()
+            && constant_id_str(&call.name()) == "join"
+            && call.block().is_none()
+            && let Some(recv) = call.receiver()
+            && let Some(list) = self.list(&recv)
+        {
+            let args: Vec<Node<'_>> = call
+                .arguments()
+                .map(|a| a.arguments().iter().collect())
+                .unwrap_or_default();
+            let sep = match args.as_slice() {
+                [] => String::new(),
+                [only] => self.string_expr(only)?,
+                _ => return None,
+            };
+            let parts: Option<Vec<String>> = list
+                .iter()
+                .map(|lit| match lit {
+                    Literal::Str { value } => Some(value.clone()),
+                    Literal::Sym { value } => Some(value.as_str().to_string()),
+                    Literal::Int { value } => Some(value.to_string()),
+                    _ => None,
+                })
+                .collect();
+            return Some(parts?.join(&sep));
         }
         match self.scalar(node)? {
             Literal::Str { value } => Some(value),
             Literal::Int { value } => Some(value.to_string()),
             _ => None,
         }
+    }
+
+    /// A folded String value — never a Symbol (Rails treats Symbol `message:`
+    /// as an I18n key) or Integer. Accepts string literals, `.freeze`,
+    /// parenthesized strings, interpolated strings whose parts fold via
+    /// [`Self::text`], and constants whose folded atom is `Literal::Str`.
+    pub(super) fn string_expr(&self, node: &Node<'_>) -> Option<String> {
+        if let Some(inner) = single_parenthesized(node) {
+            return self.string_expr(&inner);
+        }
+        if let Some(call) = node.as_call_node() {
+            if constant_id_str(&call.name()) == "freeze"
+                && call.arguments().is_none()
+                && call.block().is_none()
+            {
+                return self.string_expr(&call.receiver()?);
+            }
+            return None;
+        }
+        if let Some(s) = string_value(node) {
+            return Some(s);
+        }
+        if let Some(interp) = node.as_interpolated_string_node() {
+            let mut value = String::new();
+            for part in interp.parts().iter() {
+                if let Some(sn) = part.as_string_node() {
+                    value.push_str(&String::from_utf8_lossy(sn.unescaped()));
+                    continue;
+                }
+                let es = part.as_embedded_statements_node()?;
+                let stmts = es.statements()?;
+                let body: Vec<Node<'_>> = stmts.body().iter().collect();
+                let [only] = body.as_slice() else { return None };
+                value.push_str(&self.text(only)?);
+            }
+            return Some(value);
+        }
+        if let Some(key) = const_key(node) {
+            return match self.atoms.get(&key) {
+                Some(Literal::Str { value }) => Some(value.clone()),
+                _ => None,
+            };
+        }
+        None
     }
 
     /// Only nil and false are falsey in Ruby; unknown expressions stay unknown.
@@ -3795,6 +4743,36 @@ fn enum_bool_option(elements: &ruby_prism::NodeList<'_>, name: &str, default: bo
     default
 }
 
+/// Rails 7.1's `validate:` on `enum`: absent or false is `No`, `true`
+/// is `Yes`, and anything else (`validate: { allow_nil: true }`, a
+/// computed value) is `Unsupported`.
+#[derive(Clone, Copy, PartialEq)]
+enum EnumValidate {
+    No,
+    Yes,
+    Unsupported,
+}
+
+/// The LAST `validate:` wins, as a repeated Ruby keyword does.
+fn enum_validate_option(elements: &ruby_prism::NodeList<'_>) -> EnumValidate {
+    let mut found = EnumValidate::No;
+    for el in elements.iter() {
+        let Some(assoc) = el.as_assoc_node() else { continue };
+        if symbol_value(&assoc.key()).as_deref() != Some("validate") {
+            continue;
+        }
+        let value = assoc.value();
+        found = if value.as_true_node().is_some() {
+            EnumValidate::Yes
+        } else if value.as_false_node().is_some() || value.as_nil_node().is_some() {
+            EnumValidate::No
+        } else {
+            EnumValidate::Unsupported
+        };
+    }
+    found
+}
+
 // `_default:` is the pre-Rails-7 spelling, as `_prefix:` is.
 fn enum_default_label(elements: &ruby_prism::NodeList<'_>) -> Option<String> {
     elements.iter().find_map(|el| {
@@ -3885,11 +4863,18 @@ pub(super) fn ingest_method(
                 params.push(crate::dialect::Param::positional(Symbol::from(
                     constant_id_str(&rp.name()),
                 )));
+            } else if formals.unsupported.is_none()
+                && let Some(tmp) = super::expr::destructured_param_temp(&req)
+            {
+                params.push(crate::dialect::Param::positional(tmp));
             }
         }
         for opt in pn.optionals().iter() {
             if let Some(op) = opt.as_optional_parameter_node() {
-                let default = ingest_expr(&op.value(), file)?;
+                let mut default = ingest_expr(&op.value(), file)?;
+                if formals.unsupported.is_none() {
+                    default = super::expr::bind_destructured_locals_in_default(&pn, default);
+                }
                 params.push(crate::dialect::Param::with_default(
                     Symbol::from(constant_id_str(&op.name())),
                     default,
@@ -3916,6 +4901,10 @@ pub(super) fn ingest_method(
                 params.push(crate::dialect::Param::positional(Symbol::from(
                     constant_id_str(&pp.name()),
                 )));
+            } else if formals.unsupported.is_none()
+                && let Some(tmp) = super::expr::destructured_param_temp(&post)
+            {
+                params.push(crate::dialect::Param::positional(tmp));
             }
         }
         // Keyword params (`def recent_threads(amount, for_user: nil)`),
@@ -3924,7 +4913,10 @@ pub(super) fn ingest_method(
         // `for_user` — an ArgumentError at every kwarg call site.
         for kw in pn.keywords().iter() {
             if let Some(okw) = kw.as_optional_keyword_parameter_node() {
-                let default = ingest_expr(&okw.value(), file)?;
+                let mut default = ingest_expr(&okw.value(), file)?;
+                if formals.unsupported.is_none() {
+                    default = super::expr::bind_destructured_locals_in_default(&pn, default);
+                }
                 params.push(crate::dialect::Param::keyword(
                     Symbol::from(constant_id_str(&okw.name())),
                     Some(default),
@@ -4011,6 +5003,12 @@ pub(super) fn ingest_method(
         Some(b) => super::expr::with_block_param(super::expr::def_block_param(block_param.as_ref().map(|p| p.name.clone()), Some(&b)), || ingest_expr(&b, file))?,
         None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
     };
+    let body = match def.parameters() {
+        Some(pn) if formals.unsupported.is_none() => {
+            super::expr::destructure_method_params(&pn, body, file)?
+        }
+        _ => body,
+    };
 
     Ok(MethodDef {
         name_span: super::util::def_name_span(def, file),
@@ -4041,7 +5039,7 @@ fn parse_callback(
 ) -> Option<crate::dialect::Callback> {
     use crate::dialect::{Callback, CallbackHook, CallbackOn};
 
-    let hook = match method {
+    let mut hook = match method {
         "before_validation" => CallbackHook::BeforeValidation,
         "after_validation" => CallbackHook::AfterValidation,
         "before_save" => CallbackHook::BeforeSave,
@@ -4073,6 +5071,7 @@ fn parse_callback(
         // Only the block form was recognized; the symbol form fell
         // through to a "not lowered" Unknown and the method never ran.
         "after_initialize" => CallbackHook::AfterInitialize,
+        "after_touch" => CallbackHook::AfterTouch,
         _ => return None,
     };
     // The lifecycle the sugar spelling pins, which `push_symbol_callback`
@@ -4087,8 +5086,11 @@ fn parse_callback(
     let args = call.arguments()?;
     let mut targets: Vec<Symbol> = Vec::new();
     let mut on: Option<CallbackOn> = None;
+    let mut saw_on = false;
+    let mut also_on: Vec<CallbackOn> = Vec::new();
     let mut if_cond: Option<Expr> = None;
     let mut unless_cond: Option<Expr> = None;
+    let mut prepend = false;
     for arg in args.arguments().iter() {
         if let Some(sym) = symbol_value(&arg) {
             targets.push(Symbol::from(sym.as_str()));
@@ -4098,21 +5100,59 @@ fn parse_callback(
                 let key = symbol_value(&assoc.key())?;
                 match key.as_str() {
                     // Every lifecycle listed (rails-settings-cached's `on: %i[create update destroy]`) is no `on:`
-                    // at all; a subset of them is not modeled, so it rejects.
-                    // Not a validation hook's: there `on:` is the validation context, which a plain `valid?` lacks.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some_and(|list| {
+                    // at all; a subset of them fires on each lifecycle it names.
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some_and(|list| {
                         let mut named: Vec<String> = list.elements().iter().filter_map(|e| symbol_value(&e)).collect();
                         named.sort();
                         named.dedup();
-                        list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
-                    }) => {}
+                        if matches!(hook, CallbackHook::AfterCommit) {
+                            list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                        } else {
+                            false
+                        }
+                    }) => {
+                        saw_on = true;
+                    }
+                    // A subset of lifecycles (`on: %i[create update]`) fires on each lifecycle it names,
+                    // as several single-`on:` callbacks would. Custom validation contexts stay declined.
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some() => {
+                        saw_on = true;
+                        let list = assoc.value().as_array_node()?;
+                        // `on: []` never fires in Rails, and no `on` here reads as every lifecycle.
+                        if list.elements().iter().next().is_none() {
+                            return None;
+                        }
+                        for e in list.elements().iter() {
+                            let one = match symbol_value(&e)?.as_str() {
+                                "create" => CallbackOn::Create,
+                                "update" => CallbackOn::Update,
+                                "destroy" => CallbackOn::Destroy,
+                                _ => return None,
+                            };
+                            if on.is_none() {
+                                on = Some(one);
+                            } else if on != Some(one) && !also_on.contains(&one) {
+                                also_on.push(one);
+                            }
+                        }
+                    }
                     "on" => {
+                        saw_on = true;
                         on = Some(match symbol_value(&assoc.value())?.as_str() {
                             "create" => CallbackOn::Create,
                             "update" => CallbackOn::Update,
                             "destroy" => CallbackOn::Destroy,
-                            // `on: [:create, :update]` array form and
-                            // unknown values: not modeled — reject.
+                            // An unknown value is no lifecycle Rails fires.
                             _ => return None,
                         });
                     }
@@ -4125,15 +5165,33 @@ fn parse_callback(
                     // at all, which is the wrong answer too.
                     "if" => if_cond = Some(callback_condition(&assoc.value(), file)?),
                     "unless" => unless_cond = Some(callback_condition(&assoc.value(), file)?),
-                    // `prepend:` and anything else: not modeled — reject
-                    // rather than run the callback in the wrong place.
+                    "prepend" => {
+                        let flag = super::util::bool_value(&assoc.value())?;
+                        // `prepend: true` runs ahead of earlier callbacks (and
+                        // `dependent:` destroy hooks) on `before_*` chains.
+                        // `after_*` chains reverse prepend in ActiveSupport; keep
+                        // those declined rather than running in the wrong order.
+                        if flag
+                            && !matches!(
+                                hook,
+                                CallbackHook::BeforeValidation
+                                    | CallbackHook::BeforeSave
+                                    | CallbackHook::BeforeCreate
+                                    | CallbackHook::BeforeUpdate
+                                    | CallbackHook::BeforeDestroy
+                            )
+                        {
+                            return None;
+                        }
+                        prepend = flag;
+                    }
                     _ => return None,
                 }
             }
         } else {
             // Lambda / block-pass target (`after_create -> { … }`):
             // stays an Unknown item (block-form bodies are handled by
-            // `push_callback_methods`; lambda args are still a gap).
+            // `push_callback_methods`).
             return None;
         }
     }
@@ -4143,7 +5201,7 @@ fn parse_callback(
     // A sugar spelling pins its own lifecycle; an explicit `on:` beside
     // it is not Rails and is not guessed at.
     if sugar_on.is_some() {
-        if on.is_some() {
+        if saw_on {
             return None;
         }
         on = sugar_on;
@@ -4151,7 +5209,7 @@ fn parse_callback(
     // `on:` is only expressible where the runtime hook surface can
     // carry it — validation hooks (new_record? guard) and after_commit
     // (mapped onto the per-lifecycle `after_*_commit` hooks). Rails
-    // doesn't accept `on:` for the save/create/update/destroy hooks,
+    // doesn't accept `on:` for the save/create/update/destroy/touch hooks,
     // so anything else here is either source that doesn't run in
     // Rails or a shape we can't lower faithfully.
     if on.is_some()
@@ -4172,7 +5230,7 @@ fn parse_callback(
         (Some(a), Some(b)) => Some(and_condition(a, negate_condition(b))),
     };
 
-    Some(Callback { hook, targets, on, condition })
+    Some(Callback { hook, targets, on, also_on, condition, prepend })
 }
 
 /// A callback's `if:`/`unless:` value → the condition expression that
@@ -4495,6 +5553,176 @@ fn unrolled_scope(expr: &Expr) -> Option<crate::dialect::Scope> {
     Some(crate::dialect::Scope { name, params, body: body.clone() })
 }
 
+fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::Association> {
+    use crate::dialect::{Association, Dependent, Touch};
+    let ExprNode::Send { method, args, block: None, .. } = &*expr.node else { return None };
+    let name_str = match &*args.first()?.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().to_string(),
+        ExprNode::Lit { value: Literal::Str { value } } => value.clone(),
+        _ => return None,
+    };
+    let name = Symbol::from(name_str.as_str());
+    let mut class_name: Option<String> = None;
+    let mut foreign_key: Option<String> = None;
+    let mut foreign_key_explicit = false;
+    let mut optional: Option<bool> = None;
+    let mut polymorphic: Option<bool> = None;
+    let mut dependent: Option<Dependent> = None;
+    let mut through: Option<String> = None;
+    let mut source: Option<String> = None;
+    let mut source_type: Option<String> = None;
+    let mut as_interface: Option<String> = None;
+    let mut primary_key: Option<String> = None;
+    let mut inverse_of: Option<String> = None;
+    let mut autosave: Option<bool> = None;
+    let mut validate: Option<bool> = None;
+    let mut touch: Option<Touch> = None;
+    let mut counter_cache: Option<crate::dialect::CounterCache> = None;
+    let lit_str_or_sym = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        _ => None,
+    };
+    let lit_bool = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Bool { value } } => Some(*value),
+        _ => None,
+    };
+    for arg in &args[1..] {
+        let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
+        for (k, v) in entries {
+            let key = lit_str_or_sym(k)?;
+            match key.as_str() {
+                "class_name" => class_name = Some(lit_str_or_sym(v)?),
+                "foreign_key" => {
+                    foreign_key = Some(lit_str_or_sym(v)?);
+                    foreign_key_explicit = true;
+                }
+                "optional" => optional = Some(lit_bool(v)?),
+                "required" => optional = Some(!lit_bool(v)?),
+                "polymorphic" => polymorphic = Some(lit_bool(v)?),
+                "dependent" => {
+                    dependent = match lit_str_or_sym(v)?.as_str() {
+                        "destroy" => Some(Dependent::Destroy),
+                        "destroy_async" => Some(Dependent::DestroyAsync),
+                        "delete" => Some(Dependent::Delete),
+                        "delete_all" => Some(Dependent::DeleteAll),
+                        "nullify" => Some(Dependent::Nullify),
+                        "restrict_with_exception" | "restrict_with_error" => Some(Dependent::Restrict),
+                        _ => return None,
+                    };
+                }
+                "through" => through = Some(lit_str_or_sym(v)?),
+                "source" => source = Some(lit_str_or_sym(v)?),
+                "source_type" => source_type = Some(lit_str_or_sym(v)?),
+                "as" => as_interface = Some(lit_str_or_sym(v)?),
+                "primary_key" => primary_key = Some(lit_str_or_sym(v)?),
+                "inverse_of" => {
+                    if lit_bool(v) == Some(false) {
+                        inverse_of = None;
+                    } else {
+                        inverse_of = Some(lit_str_or_sym(v)?);
+                    }
+                }
+                "autosave" => autosave = Some(lit_bool(v)?),
+                "validate" => validate = Some(lit_bool(v)?),
+                "touch" => {
+                    touch = if lit_bool(v) == Some(true) {
+                        Some(Touch::UpdatedAt)
+                    } else if lit_bool(v) == Some(false) {
+                        None
+                    } else {
+                        Some(Touch::Column(Symbol::from(lit_str_or_sym(v)?.as_str())))
+                    };
+                }
+                "counter_cache" if method.as_str() == "belongs_to" => {
+                    counter_cache = if lit_bool(v) == Some(true) {
+                        Some(crate::dialect::CounterCache::Default)
+                    } else if lit_bool(v) == Some(false) {
+                        None
+                    } else {
+                        Some(crate::dialect::CounterCache::Column(Symbol::from(lit_str_or_sym(v)?.as_str())))
+                    };
+                }
+                _ => return None,
+            }
+        }
+    }
+    let owner_snake = snake_case(owner.0.as_str().rsplit("::").next().unwrap_or(owner.0.as_str()));
+    let class_explicit = class_name.is_some() || source_type.is_some();
+    let source_name = source.as_deref().map(Symbol::from);
+    match method.as_str() {
+        "belongs_to" => Some(Association::BelongsTo {
+            name,
+            target: class_name
+                .map(|s| ClassId(Symbol::from(s.as_str())))
+                .unwrap_or_else(|| ClassId(Symbol::from(camelize(name_str.as_str())))),
+            foreign_key: foreign_key
+                .map(|s| Symbol::from(s.as_str()))
+                .unwrap_or_else(|| Symbol::from(format!("{name_str}_id"))),
+            foreign_key_explicit,
+            optional: optional.unwrap_or(false),
+            polymorphic: polymorphic.unwrap_or(false),
+            polymorphic_targets: Vec::new(),
+            default: None,
+            touch,
+            counter_cache,
+            foreign_type: None,
+            primary_key: primary_key.as_deref().map(Symbol::from),
+            scope: None,
+        }),
+        "has_one" => Some(Association::HasOne {
+            name,
+            target: class_name
+                .map(|s| ClassId(Symbol::from(s.as_str())))
+                .or_else(|| source_type.map(|s| ClassId(Symbol::from(s.as_str()))))
+                .or_else(|| source.map(|s| ClassId(Symbol::from(camelize(s.as_str())))))
+                .unwrap_or_else(|| ClassId(Symbol::from(camelize(name_str.as_str())))),
+            foreign_key: foreign_key
+                .map(|s| Symbol::from(s.as_str()))
+                .unwrap_or_else(|| match &as_interface {
+                    Some(intf) => Symbol::from(format!("{intf}_id")),
+                    None => Symbol::from(format!("{owner_snake}_id")),
+                }),
+            foreign_key_explicit,
+            dependent: dependent.unwrap_or_default(),
+            through: through.map(|s| Symbol::from(s.as_str())),
+            source: source_name,
+            class_explicit,
+            as_interface: as_interface.as_deref().map(Symbol::from),
+            scope: None,
+            autosave: autosave.unwrap_or(false),
+            validate: validate.unwrap_or(false),
+            primary_key: primary_key.as_deref().map(Symbol::from),
+            inverse_of: inverse_of.as_deref().map(Symbol::from),
+        }),
+        "has_many" => Some(Association::HasMany {
+            name,
+            target: class_name
+                .map(|s| ClassId(Symbol::from(s.as_str())))
+                .or_else(|| source_type.map(|s| ClassId(Symbol::from(s.as_str()))))
+                .or_else(|| source.map(|s| ClassId(Symbol::from(singularize_camelize(s.as_str())))))
+                .unwrap_or_else(|| ClassId(Symbol::from(singularize_camelize(name_str.as_str())))),
+            foreign_key: foreign_key
+                .map(|s| Symbol::from(s.as_str()))
+                .unwrap_or_else(|| match &as_interface {
+                    Some(intf) => Symbol::from(format!("{intf}_id")),
+                    None => Symbol::from(format!("{owner_snake}_id")),
+                }),
+            foreign_key_explicit,
+            through: through.map(|s| Symbol::from(s.as_str())),
+            source: source_name,
+            class_explicit,
+            dependent: dependent.unwrap_or_default(),
+            as_interface: as_interface.as_deref().map(Symbol::from),
+            scope: None,
+            primary_key: primary_key.as_deref().map(Symbol::from),
+            inverse_of: inverse_of.as_deref().map(Symbol::from),
+            extension: Vec::new(),
+        }),
+        _ => None,
+    }
+}
+
 fn parse_scope(
     call: &ruby_prism::CallNode<'_>,
     file: &str,
@@ -4604,8 +5832,31 @@ fn parse_scope(
     // `all` or `none` itself. A longer chain can still be falsy
     // (`where(x).presence`, `find_by(x)`, a helper returning nil).
     super::sql_functions::next_to_return_with(&mut body, &scope_next_value);
+    scope_tail_to_relation(&mut body);
 
     Ok(Some(Scope { name, params, body }))
+}
+
+/// The same `|| self` for a body that ends in a branch with no value:
+/// `scope :sung_by, ->(name) { where(singer: name) if name }` answers the
+/// relation when no name is given, not nil. Only a tail that is written
+/// (or left out, as by a modifier `if`) as nil or false is replaced.
+pub(crate) fn scope_tail_to_relation(body: &mut Expr) {
+    let span = body.span;
+    match &mut *body.node {
+        ExprNode::Lit { value: crate::expr::Literal::Nil | crate::expr::Literal::Bool { value: false } } => {
+            *body = scope_next_value(None, span);
+        }
+        ExprNode::Seq { exprs } => match exprs.last_mut() {
+            Some(last) => scope_tail_to_relation(last),
+            None => *body = scope_next_value(None, span),
+        },
+        ExprNode::If { then_branch, else_branch, .. } => {
+            scope_tail_to_relation(then_branch);
+            scope_tail_to_relation(else_branch);
+        }
+        _ => {}
+    }
 }
 
 /// The value a scope body's `next` returns from the class method it
@@ -4729,6 +5980,7 @@ fn parse_association(
     let mut as_interface: Option<String> = None;
     let mut belongs_to_default: Option<crate::expr::Expr> = None;
     let mut touch: Option<crate::dialect::Touch> = None;
+    let mut counter_cache: Option<crate::dialect::CounterCache> = None;
     let mut autosave: Option<bool> = None;
     let mut validate: Option<bool> = None;
     let mut inverse_of: Option<String> = None;
@@ -4793,7 +6045,7 @@ fn parse_association(
             match key.as_str() {
                 // `"::Portal"` keeps its root until `resolve_namespaced_targets`, which looks nowhere else for it.
                 "class_name" => {
-                    class_name = string_value(&value);
+                    class_name = string_value(&value).or_else(|| symbol_value(&value));
                     // `class_name: Doorkeeper.config.access_token_class.to_s`: what the initializers leave it naming, once known.
                     if class_name.is_none()
                         && let Ok(expr) = ingest_expr(&value, file)
@@ -4838,6 +6090,15 @@ fn parse_association(
                         None => symbol_value(&value)
                             .map(|s| crate::dialect::Touch::Column(Symbol::from(s.as_str()))),
                     }
+                }
+                "counter_cache" if method == "belongs_to" && (bool_value(&value).is_some() || symbol_value(&value).is_some() || string_value(&value).is_some()) => {
+                    counter_cache = match bool_value(&value) {
+                        Some(true) => Some(crate::dialect::CounterCache::Default),
+                        Some(false) => None,
+                        None => symbol_value(&value)
+                            .or_else(|| string_value(&value))
+                            .map(|s| crate::dialect::CounterCache::Column(Symbol::from(s.as_str()))),
+                    };
                 }
                 "join_table" => join_table = string_value(&value),
                 "polymorphic" => polymorphic = bool_value(&value),
@@ -5018,6 +6279,7 @@ fn parse_association(
             polymorphic_targets: Vec::new(),
             default: belongs_to_default,
             touch,
+            counter_cache,
             foreign_type: None,
             primary_key: primary_key.as_deref().map(Symbol::from),
             scope,

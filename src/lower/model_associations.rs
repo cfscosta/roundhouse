@@ -289,15 +289,19 @@ mod tests {
             body,
             enums: indexmap::IndexMap::new(),
             enum_defaults: indexmap::IndexMap::new(),
+            enum_validated: Default::default(),
             attribute_defaults: indexmap::IndexMap::new(),
             class_attr_defaults: indexmap::IndexMap::new(),
             lexical_shadows: Vec::new(),
             shares_attributes_with_clones: false,
+            imported_by_gem: false,
+            commit_callbacks_reversed: false,
             singleton_coders: Vec::new(),
             sti_subclass_names: Vec::new(),
             mixin_sends: Vec::new(),
             select_aliases: Vec::new(),
             refused_class_macros: Vec::new(),
+            declined_encrypts: Vec::new(),
             i18n: Default::default(),
             span: crate::span::Span::synthetic(),
         }
@@ -335,6 +339,7 @@ mod tests {
             foreign_type: None,
             primary_key: None,
             scope: None,
+            counter_cache: None,
         }
     }
 

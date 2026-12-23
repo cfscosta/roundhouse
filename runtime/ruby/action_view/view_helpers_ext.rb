@@ -172,6 +172,23 @@ module ActionView
       tokens.uniq.join(" ")
     end
 
+    def self.token_list(*args)
+      class_names(*args)
+    end
+
+    # turbo-rails `Turbo::Frames::FrameRequest` helpers exposed to views and helpers.
+    def self.turbo_frame_request_id
+      request = ActionController::Current.request
+      return nil if request.nil?
+      request.headers["Turbo-Frame"]
+    end
+
+    def self.turbo_frame_request?
+      id = turbo_frame_request_id
+      return false if id.nil?
+      !id.to_s.strip.empty?
+    end
+
     def self.number_helper_for_template(method, value, options = {})
       ActionView::Helpers::NumberHelper.template_number_helper(method, value, options)
     end
@@ -187,6 +204,8 @@ module ActionView
     # as an unresolved class in the strict typer), not gsub-with-regex:
     # portable and typed on every target runtime. The output alphabet
     # is attr-safe by construction, so call sites splice it unescaped.
+    # Kept on Ruby-family so non-UTF-8 / BINARY / empty String encodings
+    # match Rails and `action_view_sanitize_to_id_cruby.rb`.
     def self.sanitize_to_id(name)
       out = +""
       i = 0
@@ -203,6 +222,113 @@ module ActionView
         i = i + 1
       end
       out
+    end
+
+    # Rails' `ActionView::Helpers::TranslationHelper#localize` / `#l`:
+    # formats a Time or Date with an explicit strftime String or an I18n
+    # `time.formats.*` / `date.formats.*` key (with Rails default fallbacks).
+    def self.localize(object, format: :default, locale: nil)
+      return "" if object.nil?
+      fmt = if format.is_a?(String)
+        format
+      else
+        key = object.is_a?(Time) ? "time.formats.#{format}" : "date.formats.#{format}"
+        found = I18n.translate_runtime(key, {}, "", false, false)
+        if !found.start_with?("Translation missing:")
+          found
+        elsif object.is_a?(Time)
+          format.to_s == "short" ? "%d %b %H:%M" : "%Y-%m-%d %H:%M:%S %z"
+        else
+          format.to_s == "short" ? "%b %d" : "%Y-%m-%d"
+        end
+      end
+      object.strftime(fmt)
+    end
+
+    def self.l(object, format: :default, locale: nil)
+      localize(object, format: format, locale: locale)
+    end
+
+    # Ruby-family reopen of `radio_button_tag_build` and `radio_button_tag`:
+    # normalizes mixed String/Symbol keys into Symbol keys (matching
+    # `render_attrs`'s Symbol-keyed contract on Spinel) and uses Ruby `*args`
+    # arity so 4-arg calls with explicit `nil` options (`radio_button_tag(n, v,
+    # { id: "x" }, nil)`) treat the 3rd arg as truthy `checked` just like Rails
+    # 8.1 `FormTagHelper#radio_button_tag`.
+    def self.radio_button_tag_build(name, value, is_checked, opts)
+      attrs = {}
+      attrs[:type] = "radio"
+      attrs[:name] = name.to_s unless name.nil?
+      attrs[:id] = "#{sanitize_to_id(name.to_s)}_#{sanitize_to_id(value.to_s)}"
+      attrs[:value] = value.to_s unless value.nil?
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          attrs[k.to_sym] = v
+        end
+      end
+      attrs[:checked] = "checked" if is_checked
+      "<input#{render_attrs(attrs)}>"
+    end
+
+    def self.radio_button_tag(name, value, *args)
+      if args.length >= 3
+        raise ArgumentError, "wrong number of arguments (given #{args.length + 2}, expected 2..4)"
+      end
+      if args.length == 0
+        radio_button_tag_build(name, value, false, nil)
+      elsif args.length == 1
+        radio_button_tag_3(name, value, args[0])
+      else
+        radio_button_tag_4(name, value, args[0], args[1])
+      end
+    end
+
+    def self.check_box_tag_build(name, value, is_checked, opts)
+      name_s = name.to_s
+      attrs = {}
+      attrs[:type] = "checkbox"
+      attrs[:name] = name_s unless name.nil?
+      attrs[:id] = sanitize_to_id(name_s)
+      attrs[:value] = value.to_s unless value.nil?
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          attrs[k.to_sym] = v
+        end
+      end
+      attrs[:checked] = "checked" if is_checked
+      "<input#{render_attrs(attrs)}>"
+    end
+
+    # Bare `check_box_tag name[, value[, checked]][, opts]` — Rails'
+    # `FormTagHelper#check_box_tag` for helper bodies and dynamic calls.
+    def self.check_box_tag(name, *args)
+      if args.length > 3
+        raise ArgumentError, "wrong number of arguments (given #{args.length + 1}, expected 1..4)"
+      end
+      if args.length == 0
+        check_box_tag_build(name, "1", false, nil)
+      elsif args.length == 1
+        a0 = args[0]
+        if a0.is_a?(Hash)
+          check_box_tag_build(name, "1", false, a0)
+        else
+          check_box_tag_build(name, a0, false, nil)
+        end
+      elsif args.length == 2
+        a0 = args[0]
+        a1 = args[1]
+        if a1.is_a?(Hash)
+          check_box_tag_build(name, a0, false, a1)
+        else
+          check_box_tag_build(name, a0, !attr_falsy?(a1), nil)
+        end
+      else
+        a0 = args[0]
+        a1 = args[1]
+        a2 = args[2]
+        is_checked = !attr_falsy?(a1)
+        check_box_tag_build(name, a0, is_checked, a2.is_a?(Hash) ? a2 : nil)
+      end
     end
 
     # `hidden_field_tag "boost[content]", "\u{1F389}"` →
@@ -244,6 +370,88 @@ module ActionView
       "<input#{render_attrs(attrs)} />"
     end
 
+    # Shared builder for the bare (builder-less) `<input type="…">` helpers
+    # (`text_field_tag`, `number_field_tag`, `search_field_tag`, `date_field_tag`,
+    # etc.), matching `hidden_field_tag`'s attribute order and id derivation.
+    def self.input_field_tag(type, name, value = nil, opts = {})
+      attrs = {}
+      attrs[:type] = type
+      unless name.nil?
+        name_s = name.to_s
+        attrs[:name] = name_s
+        attrs[:id] = sanitize_to_id(name_s)
+      end
+      attrs[:value] = value.to_s unless value.nil?
+      opts.to_h.each do |k, v|
+        attrs[k] = v
+      end
+      "<input#{render_attrs(attrs)} />"
+    end
+
+    def self.text_field_tag(name, value = nil, opts = {})
+      input_field_tag("text", name, value, opts)
+    end
+
+    def self.password_field_tag(name, value = nil, opts = {})
+      input_field_tag("password", name, value, opts)
+    end
+
+    def self.email_field_tag(name, value = nil, opts = {})
+      input_field_tag("email", name, value, opts)
+    end
+
+    def self.number_field_tag(name, value = nil, opts = {})
+      input_field_tag("number", name, value, opts)
+    end
+
+    def self.search_field_tag(name, value = nil, opts = {})
+      input_field_tag("search", name, value, opts)
+    end
+
+    def self.telephone_field_tag(name, value = nil, opts = {})
+      input_field_tag("tel", name, value, opts)
+    end
+
+    def self.tel_field_tag(name, value = nil, opts = {})
+      input_field_tag("tel", name, value, opts)
+    end
+
+    def self.url_field_tag(name, value = nil, opts = {})
+      input_field_tag("url", name, value, opts)
+    end
+
+    def self.date_field_tag(name, value = nil, opts = {})
+      input_field_tag("date", name, value, opts)
+    end
+
+    def self.time_field_tag(name, value = nil, opts = {})
+      input_field_tag("time", name, value, opts)
+    end
+
+    def self.datetime_local_field_tag(name, value = nil, opts = {})
+      input_field_tag("datetime-local", name, value, opts)
+    end
+
+    def self.month_field_tag(name, value = nil, opts = {})
+      input_field_tag("month", name, value, opts)
+    end
+
+    def self.week_field_tag(name, value = nil, opts = {})
+      input_field_tag("week", name, value, opts)
+    end
+
+    def self.color_field_tag(name, value = nil, opts = {})
+      input_field_tag("color", name, value, opts)
+    end
+
+    def self.range_field_tag(name, value = nil, opts = {})
+      input_field_tag("range", name, value, opts)
+    end
+
+    def self.file_field_tag(name, opts = {})
+      input_field_tag("file", name, nil, opts)
+    end
+
     # `text_area_tag(name, content, rows: 5)` — Rails' `content_tag
     # :textarea` with name/id first, the options after, and the content
     # escaped behind a leading newline (the newline `content_tag`
@@ -254,6 +462,179 @@ module ActionView
       name_s = name.to_s
       head = { name: name_s, id: sanitize_to_id(name_s) }
       "<textarea#{render_attrs(head)}#{render_attrs(opts)}>\n#{html_escape(content.to_s)}</textarea>"
+    end
+
+    # Marks generated option markup as trusted across value boundaries even on
+    # runtimes without the CRuby `SafeString` overlay, so
+    # `opts = options_for_select(...); select_tag("x", opts)` renders `<option>`
+    # tags unescaped while ordinary Strings stay escaped. Uses a plain wrapper
+    # rather than subclassing `String` to keep the shared runtime free of
+    # built-in subclasses.
+    class SafeOptionTags
+      def initialize(html)
+        @html = html.to_s
+      end
+
+      def html_safe?
+        true
+      end
+
+      def html_safe
+        self
+      end
+
+      def to_s
+        @html
+      end
+
+      def +(other)
+        @html + other.to_s
+      end
+
+      def ==(other)
+        other.is_a?(SafeOptionTags) ? @html == other.to_s : @html == other.to_s
+      end
+    end
+
+    def self.mark_option_tags(html)
+      return html if html.is_a?(SafeOptionTags)
+      marked = raw(html)
+      return marked.freeze unless marked.class == String
+      SafeOptionTags.new(html).freeze
+    end
+
+    # Rails' `options_for_select(container, selected = nil)`: renders an
+    # `<option>` per element. Ordinary String input is HTML-escaped so callers
+    # that emit the result as markup cannot inject raw HTML; a SafeString
+    # (`raw(...)` / `.html_safe`) passes through `html_escape` untouched, and
+    # the result is marked safe so a subsequent `select_tag` does not escape
+    # entities a second time.
+    def self.options_for_select(container, selected = nil)
+      return container if container.is_a?(SafeOptionTags)
+      return mark_option_tags(html_escape(container)) if container.is_a?(String)
+      return mark_option_tags("") if container.nil?
+
+      selected_val = selected
+      disabled_val = nil
+      if selected.is_a?(Hash)
+        selected_val = selected.key?(:selected) ? selected[:selected] : selected["selected"]
+        disabled_val = selected.key?(:disabled) ? selected[:disabled] : selected["disabled"]
+      elsif selected.is_a?(Array) && !selected.empty?
+        last = selected.last
+        if last.is_a?(Hash)
+          rest = selected[0, selected.length - 1]
+          selected_val = last.key?(:selected) ? last[:selected] : (last.key?("selected") ? last["selected"] : rest)
+          disabled_val = last.key?(:disabled) ? last[:disabled] : last["disabled"]
+        end
+      end
+
+      selected_list = selected_val.nil? ? [] : (selected_val.is_a?(Array) ? selected_val.map { |v| v.to_s } : [selected_val.to_s])
+      disabled_list = disabled_val.nil? ? [] : (disabled_val.is_a?(Array) ? disabled_val.map { |v| v.to_s } : [disabled_val.to_s])
+
+      out = []
+      container.each do |element|
+        html_attrs = {}
+        if element.is_a?(Array)
+          parts = []
+          element.each do |item|
+            if item.is_a?(Hash)
+              item.each { |k, v| html_attrs[k.is_a?(Symbol) ? k : k.to_s.to_sym] = v }
+            else
+              parts << item
+            end
+          end
+          text = parts.first.to_s
+          value = parts.last.to_s
+        else
+          text = element.to_s
+          value = text
+        end
+        html_attrs[:selected] = true if !html_attrs[:selected] && selected_list.include?(value)
+        html_attrs[:disabled] = true if !html_attrs[:disabled] && disabled_list.include?(value)
+        html_attrs[:value] = value
+        out << "<option#{render_attrs(html_attrs)}>#{html_escape(text)}</option>"
+      end
+      mark_option_tags(out.join("\n"))
+    end
+
+    # Rails' `select_tag(name, option_tags = nil, options = {})`: renders a
+    # `<select>` with derived `id`, optional `prompt`/`include_blank` leading
+    # `<option>`s, and `[]` appended to `name` when `multiple: true`.
+    # Escapes ordinary String `option_tags`; trusted `options_for_select`
+    # output (`SafeOptionTags`) and `SafeString` values pass through untouched,
+    # and statically trusted option builders lower to `select_tag_html`.
+    def self.select_tag(name, option_tags = nil, opts = {})
+      build_select_tag(name, option_tags, opts, false)
+    end
+
+    def self.select_tag_html(name, option_tags = nil, opts = {})
+      build_select_tag(name, option_tags, opts, true)
+    end
+
+    def self.build_select_tag(name, option_tags, opts, trusted_options)
+      orig_name = name.to_s
+      include_blank = nil
+      prompt = nil
+      has_include_blank = false
+      has_prompt = false
+      multiple = false
+      has_custom_name = false
+      attrs = { name: orig_name, id: sanitize_to_id(orig_name) }
+      if option_tags.is_a?(Hash) && opts.empty?
+        option_tags.each do |k, v|
+          sym = k.is_a?(Symbol) ? k : k.to_s.to_sym
+          if sym == :include_blank
+            has_include_blank = true
+            include_blank = v
+          elsif sym == :prompt
+            has_prompt = true
+            prompt = v
+          else
+            multiple = v ? true : false if sym == :multiple
+            has_custom_name = true if sym == :name
+            attrs[sym] = v
+          end
+        end
+        option_tags = nil
+      else
+        opts.each do |k, v|
+          sym = k.is_a?(Symbol) ? k : k.to_s.to_sym
+          if sym == :include_blank
+            has_include_blank = true
+            include_blank = v
+          elsif sym == :prompt
+            has_prompt = true
+            prompt = v
+          else
+            multiple = v ? true : false if sym == :multiple
+            has_custom_name = true if sym == :name
+            attrs[sym] = v
+          end
+        end
+      end
+      if multiple && !has_custom_name && !orig_name.end_with?("[]")
+        attrs[:name] = orig_name + "[]"
+      end
+      body = +""
+      if has_prompt && prompt
+        prompt_label = prompt.is_a?(String) ? prompt : "Please select"
+        body = body + "<option value=\"\">#{html_escape(prompt_label)}</option>"
+      end
+      if has_include_blank && include_blank
+        if include_blank.is_a?(String)
+          body = body + "<option value=\"\">#{html_escape(include_blank)}</option>"
+        else
+          body = body + "<option value=\"\" label=\" \"></option>"
+        end
+      end
+      unless option_tags.nil?
+        if trusted_options || option_tags.is_a?(SafeOptionTags)
+          body = body + option_tags.to_s
+        else
+          body = body + html_escape(option_tags.to_s)
+        end
+      end
+      raw("<select#{render_attrs(attrs)}>#{body}</select>")
     end
 
     def self.number_with_precision(value, options = {})
@@ -311,11 +692,32 @@ module ActionView
     MINUTES_IN_QUARTER_YEAR = 131400
     MINUTES_IN_THREE_QUARTERS_YEAR = 394200
 
+    # Rails measures from `Time.current`; this reads `Time.now`, so a
+    # test's `travel_to` does not move it (this file's typing sees no
+    # travelled clock: `ActiveSupport.now` is the Ruby-family overlay's).
     def self.time_ago_in_words(from_time, include_seconds: false)
       distance_of_time_in_words(from_time, Time.now, include_seconds: include_seconds)
     end
 
-    def self.distance_of_time_in_words(from_time, to_time, include_seconds: false)
+    # Rails' `alias_method :distance_of_time_in_words_to_now,
+    # :time_ago_in_words` (auction-rails' "3 days left").
+    def self.distance_of_time_in_words_to_now(from_time, include_seconds: false)
+      time_ago_in_words(from_time, include_seconds: include_seconds)
+    end
+
+    # Rails' `normalize_distance_of_time_argument_to_time`: a number, a
+    # Duration (`15.minutes`) among them, is the time that long after the
+    # epoch. The second time is the epoch when left out, so
+    # `distance_of_time_in_words(95)` reads a duration.
+    def self.distance_as_time(value)
+      return value if value.is_a?(Time)
+      return Time.at(value.to_f) if value.is_a?(Numeric) || value.is_a?(ActiveSupport::Duration)
+      value
+    end
+
+    def self.distance_of_time_in_words(from_time, to_time = 0, include_seconds: false)
+      from = distance_as_time(from_time)
+      to = distance_as_time(to_time)
       # Rails writes this as `from_time, to_time = to_time, from_time if
       # from_time > to_time`, reassigning its own parameters through a
       # multiple assignment. Bound to fresh locals instead: with the
@@ -325,11 +727,11 @@ module ActionView
       # standalone, and with a call site, and with none). Two ordinary
       # assignments are clearer than the swap anyway, and not
       # reassigning a parameter is the better habit regardless.
-      earlier = from_time
-      later = to_time
-      if from_time > to_time
-        earlier = to_time
-        later = from_time
+      earlier = from
+      later = to
+      if from > to
+        earlier = to
+        later = from
       end
       # `to_f` rather than Rails' bare `later - earlier`: `Time#-`
       # already RETURNS float seconds, so the arithmetic is identical,
@@ -360,10 +762,10 @@ module ActionView
     # The same words for two NUMBERS of seconds, which Rails accepts in
     # either slot: the authentication generator's reset mailer writes
     # `distance_of_time_in_words(0, @user.password_reset_token_expires_in)`
-    # and means "15 minutes". A separate entry rather than a widened
-    # `from_time`: a Time-or-Integer parameter is a poly slot on spinel.
-    # The view lowering (`view_helpers_call`) routes a call here when both
-    # arguments are typed Integer.
+    # and means "15 minutes". `distance_of_time_in_words` answers them too,
+    # through a parameter that is a poly slot on spinel; the view lowering
+    # (`view_helpers_call`) routes a call here when both arguments are
+    # typed Integer, which needs none.
     def self.distance_of_seconds_in_words(from_seconds, to_seconds, include_seconds: false)
       elapsed = (to_seconds - from_seconds).abs.to_f
       distance_in_words(elapsed, 0, include_seconds)
@@ -1773,7 +2175,7 @@ module ActionView
             "ActionView::ViewHelpers.polymorphic_url: a record's route is " \
             "resolved at transpile time — no runtime record-to-route " \
             "mapping is modeled; for the Active Storage case see " \
-            "ActiveStorage::Attached#url"
+            "ActiveStorage::Attached#route_url"
     end
   end
 end

@@ -3,16 +3,15 @@
 //! server, the `/cable` handshake included (101 or 401). The overlay twin
 //! is `emit_and_run/encrypted_session_cookie.rs`.
 
+#[path = "../support/prerequisite.rs"]
+mod prerequisite;
 use super::encrypted_session_cookie_contract as contract;
 use super::native_http;
-use roundhouse::project::BuildTarget;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn the_session_cookie_is_rails_encrypted_cookie_store_natively() {
-    let (tree, errors) = contract::overlay().emit(BuildTarget::Spinel);
-    assert!(errors.is_empty(), "analysis/emission errors:\n{}", errors.join("\n"));
-    native_http::build(&tree);
+    let tree = contract::overlay().native_http_tree();
     let server = native_http::Server::start_with_env(&tree, &[("SECRET_KEY_BASE", contract::SECRET)]);
 
     let cookie_header = |value: &str| format!("{}={value}", contract::KEY);
@@ -58,7 +57,7 @@ fn the_session_cookie_is_rails_encrypted_cookie_store_natively() {
 
     assert_eq!(transcript, contract::EXPECTED, "server log:\n{}", server.log());
     if !contract::rails_available() {
-        eprintln!("skipping the Rails read: ruby with railties and actionpack not available");
+        prerequisite::missing("ruby with railties and actionpack 8.1, for the Rails read");
         return;
     }
     let read = contract::rails_reads(&contract::unescape(&signed_in));

@@ -96,17 +96,12 @@ fn assert_refused(app: &App, source: &str, line: usize) {
 #[test]
 fn strict_refuses_each_argument_shape_at_the_declaration() {
     for declaration in [
-        "encrypts :token",
         "self.encrypts :token",
         "Credential.encrypts :token",
         "::Credential.encrypts :token",
-        "encrypts :token, :secret",
-        "encrypts \"token\"",
-        "encrypts :token, deterministic: true, downcase: true",
         "encrypts :token, support_unencrypted_data: true, previous: [{ deterministic: true }]",
-        "encrypts :token, **{ deterministic: true }",
+        "encrypts :token, **OPTIONS",
         "encrypts(*[:token, :secret], deterministic: true)",
-        "encrypts(\n    :token,\n    deterministic: true\n  )",
     ] {
         let app = App::new(&format!("  {declaration}"));
         assert_refused(&app, "app/models/credential.rb", 2);
@@ -115,7 +110,7 @@ fn strict_refuses_each_argument_shape_at_the_declaration() {
 
 #[test]
 fn distinct_declarations_have_distinct_source_errors() {
-    let app = App::new("  encrypts :token\n  encrypts :secret, deterministic: true");
+    let app = App::new("  encrypts :token, previous: [{ deterministic: true }]\n  encrypts :secret, key_provider: CustomProvider");
     let (ok, err, out) = app.emit("spinel", false);
     assert!(!ok, "{err}");
     assert_eq!(encryption_errors(&err).len(), 2, "{err}");
@@ -132,7 +127,7 @@ fn distinct_declarations_have_distinct_source_errors() {
 
 #[test]
 fn permissive_emission_keeps_the_warning_and_writes_the_model() {
-    let app = App::new("  encrypts :token, :secret, deterministic: true");
+    let app = App::new("  encrypts :token, :secret, previous: [{ deterministic: true }]");
     let (ok, err, out) = app.emit("spinel", true);
     assert!(ok, "{err}");
     assert!(encryption_errors(&err).is_empty(), "{err}");
@@ -595,7 +590,7 @@ abort unless Credential.label == "from hook" && Credential.recorded == :token
 fn a_shared_concern_is_reported_once_per_declaration() {
     let app = App::new("  include TokenEncryption");
     app.write("app/models/other_credential.rb", "class OtherCredential < ApplicationRecord\n  self.table_name = \"credentials\"\n  include TokenEncryption\nend\n");
-    app.write("app/models/concerns/token_encryption.rb", "module TokenEncryption\n  extend ActiveSupport::Concern\n  included do\n    encrypts :token\n  end\nend\n");
+    app.write("app/models/concerns/token_encryption.rb", "module TokenEncryption\n  extend ActiveSupport::Concern\n  included do\n    encrypts :token, previous: [{ deterministic: true }]\n  end\nend\n");
     let (ok, err, _) = app.emit("spinel", false);
     assert!(!ok, "{err}");
     assert_eq!(encryption_errors(&err).len(), 1, "{err}");
@@ -623,11 +618,20 @@ fn refusal_is_shared_by_every_lowered_target_and_plain_models_still_emit() {
         let clean = App::new("");
         let (ok, err, out) = clean.emit(target, false);
         assert!(ok && out.is_dir(), "{target} plain model: {err}");
-        let encrypted = App::new("  encrypts :token");
-        let (ok, err, out) = encrypted.emit(target, false);
-        assert!(!ok, "{target} silently emitted: {err}");
+        // Unmodeled `encrypts` options stay refused on every lowered target.
+        let unmodeled = App::new("  encrypts :token, previous: [{ deterministic: true }]");
+        let (ok, err, out) = unmodeled.emit(target, false);
+        assert!(!ok, "{target} silently emitted unmodeled encrypts: {err}");
         assert_eq!(encryption_errors(&err).len(), 1, "{target}: {err}");
         assert!(!out.exists(), "{target}");
+        // Modeled `encrypts :token` is refused on targets outside the Ruby family and Spinel.
+        if !["ruby", "jruby", "spinel"].contains(&target) {
+            let encrypted = App::new("  encrypts :token");
+            let (ok, err, out) = encrypted.emit(target, false);
+            assert!(!ok, "{target} silently emitted modeled encrypts: {err}");
+            assert_eq!(encryption_errors(&err).len(), 1, "{target}: {err}");
+            assert!(!out.exists(), "{target}");
+        }
     }
 }
 
@@ -688,7 +692,13 @@ fn qualified_default_scopes_apply_directly_and_through_a_concern() {
         );
         assert_eq!(rows.trim(), r#"["active"]"#);
     }
-    let app = App::new("  self.default_scope { order(:token) }");
+    let app = App::new("  self.default_scope { order(token: :desc) }");
+    let rows = run_model(
+        &app,
+        "Credential.create!(token: 'a')\nCredential.create!(token: 'b')\np Credential.all.map(&:token)",
+    );
+    assert_eq!(rows.trim(), r#"["b", "a"]"#);
+    let app = App::new("  self.default_scope(all_queries: true) { where(token: 'active') }");
     let (ok, err, _) = app.emit("ruby", false);
     assert!(
         !ok && err.contains("credential.rb:2:3: error[unsupported]: default_scope "),
@@ -774,7 +784,7 @@ fn a_model_qualified_writer_uses_the_same_setting_as_self() {
         );
         app.write(
             "app/models/credential.rb",
-            "class Credential < BaseCredential\n  encrypts :token\nend\n",
+            "class Credential < BaseCredential\n  encrypts :token, previous: [{ deterministic: true }]\nend\n",
         );
         assert_refused(&app, "app/models/credential.rb", 2);
     }
@@ -861,7 +871,7 @@ fn an_abstract_marker_in_a_reopening_applies_to_the_original_superclass() {
             );
             app.write(
                 "app/models/credential.rb",
-                "class Credential < BaseRecord\n  encrypts :token\nend\n",
+                "class Credential < BaseRecord\n  encrypts :token, previous: [{ deterministic: true }]\nend\n",
             );
             assert_refused(&app, "app/models/credential.rb", 2);
         }

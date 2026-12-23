@@ -262,6 +262,10 @@ fn calls(
         if name == "serialize" && crate::lower::serialize::coded_serialize_decls(model).iter().any(|d| d.span == expr.span) {
             continue;
         }
+        // `encrypts :col, ...` — claimed by lower::encrypts; accessors go through ActiveRecord::Encryption.
+        if name == "encrypts" && crate::lower::encrypts::claims(model, expr.span) {
+            continue;
+        }
         // `default_scope { where(…) }`, static or read at build time —
         // claimed by lower::default_scope (the runtime Relation applies
         // it; a target without one reports it per target). Other shapes
@@ -361,6 +365,9 @@ fn calls(
         // `self.abstract_class = true|false` — the older spelling of the
         // same marker, read in order by `markers::is_abstract_class`.
         if name == "abstract_class=" && super::markers::is_literal_abstract_class_write(expr) {
+            continue;
+        }
+        if super::adapter_emit::locking::is_setting(expr) {
             continue;
         }
         // `include Notifications` — a model concern, spliced by the
@@ -495,10 +502,13 @@ mod tests {
                 .collect(),
             enums: Default::default(),
             enum_defaults: Default::default(),
+            enum_validated: Default::default(),
             attribute_defaults: Default::default(),
             class_attr_defaults: Default::default(),
             lexical_shadows: Vec::new(),
             shares_attributes_with_clones: false,
+            imported_by_gem: false,
+            commit_callbacks_reversed: false,
             singleton_coders: Vec::new(),
             sti_subclass_names: Vec::new(),
             i18n: Default::default(),
@@ -506,6 +516,7 @@ mod tests {
             mixin_sends: Default::default(),
             select_aliases: Default::default(),
             refused_class_macros: Vec::new(),
+            declined_encrypts: Vec::new(),
         }
     }
 

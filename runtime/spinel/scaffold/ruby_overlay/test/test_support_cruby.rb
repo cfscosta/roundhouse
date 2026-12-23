@@ -38,10 +38,201 @@ require "nokogiri"
 # HTML4 where it does not, which is JRuby.
 HTML_FRAGMENT_PARSER = defined?(Nokogiri::HTML5) ? Nokogiri::HTML5 : Nokogiri::HTML4
 
-class TestBase
-  def css_select(selector)
-    HTML_FRAGMENT_PARSER.fragment(@__response.body.to_s).css(selector).to_a
+# Nokogiri-backed `css_select` and `assert_select` / `assert_dom` matching
+# rails-dom-testing: full CSS selectors (descendants, combinators, attribute
+# operators, `:not(...)`, `:match`), unquoted `?` substitutions, `text:` /
+# `html:` whitespace-normalized filtering before `count:` / `minimum:` /
+# `maximum:`, nested block scoping, and `@html_document` reuse.
+module RoundhouseSelectorAssertions
+  NO_STRIP = %w[pre script style textarea].freeze
+
+  class SubstitutionContext
+    def substitute!(selector, values)
+      out = +""
+      i = 0
+      n = selector.length
+      quote = nil
+      while i < n
+        ch = selector[i]
+        if quote
+          out << ch
+          if ch == "\\" && i + 1 < n
+            i += 1
+            out << selector[i]
+          elsif ch == quote
+            quote = nil
+          end
+        elsif ch == "'" || ch == '"'
+          quote = ch
+          out << ch
+        elsif ch == "?" && !values.empty? && substitutable?(values.first)
+          val = values.shift
+          out << val.to_s.inspect
+        else
+          out << ch
+        end
+        i += 1
+      end
+      out
+    end
+
+    def match(matches, attribute, matcher)
+      re = Regexp.new(matcher)
+      matches.find_all { |node| node[attribute] =~ re }
+    end
+
+    private
+
+    def substitutable?(value)
+      value.is_a?(Symbol) || value.is_a?(Numeric) || value.is_a?(String) || value.is_a?(Regexp)
+    end
   end
+
+  def _parse_select_html(html)
+    str = html.to_s
+    if str.match?(/\A\s*(?:<!doctype\b|<html\b)/i)
+      HTML_FRAGMENT_PARSER.parse(str)
+    else
+      HTML_FRAGMENT_PARSER.fragment(str)
+    end
+  end
+
+  def document_root_element
+    if defined?(@html_document) && !@html_document.nil?
+      doc = @html_document
+      return doc.respond_to?(:root) && doc.root ? doc.root : doc
+    end
+    body = if defined?(@__response) && !@__response.nil?
+      @__response.body.to_s
+    elsif defined?(@rendered) && !@rendered.nil?
+      @rendered.to_s
+    else
+      ""
+    end
+    @html_document = _parse_select_html(body)
+    @html_document.respond_to?(:root) && @html_document.root ? @html_document.root : @html_document
+  end
+
+  def _select_nodeset(node)
+    case node
+    when Nokogiri::XML::NodeSet, Nokogiri::XML::DocumentFragment
+      node
+    when Nokogiri::XML::Document
+      node.root ? Nokogiri::XML::NodeSet.new(node, [node.root]) : node
+    when Nokogiri::XML::Node
+      Nokogiri::XML::NodeSet.new(node.document, [node])
+    when Array
+      first = node.first
+      if first.is_a?(Nokogiri::XML::Node)
+        Nokogiri::XML::NodeSet.new(first.document, node)
+      else
+        _parse_select_html(node.map(&:to_s).join)
+      end
+    else
+      _parse_select_html(node.to_s)
+    end
+  end
+
+  def css_select(*args)
+    raise ArgumentError, "you at least need a selector argument" if args.empty?
+    values = args.dup
+    root = values.first.is_a?(String) ? (@__select_root || document_root_element) : values.shift
+    selector = values.shift.to_s
+    ctx = SubstitutionContext.new
+    selector = ctx.substitute!(selector, values)
+    _select_nodeset(root).css(selector, ctx)
+  end
+
+  def assert_select(*args, &block)
+    raise ArgumentError, "you at least need a selector argument" if args.empty?
+    values = args.dup
+    if values.first.nil?
+      raise ArgumentError, "First argument is either selector or element to select, but nil found."
+    end
+    root = values.first.is_a?(String) ? (@__select_root || document_root_element) : values.shift
+    selector_arg = values.shift
+    raise ArgumentError, "Expecting a selector as the first argument" unless selector_arg.is_a?(String)
+
+    ctx = SubstitutionContext.new
+    selector = ctx.substitute!(selector_arg, values)
+
+    tests = {}
+    comparator = values.shift
+    case comparator
+    when Hash
+      tests = comparator.dup
+    when String, Regexp
+      tests[:text] = comparator
+    when Integer
+      tests[:count] = comparator
+    when Range
+      tests[:minimum] = comparator.begin
+      tests[:maximum] = comparator.end
+    when FalseClass
+      tests[:count] = 0
+    when NilClass, TrueClass
+      tests[:minimum] = 1
+    else
+      raise ArgumentError, "I don't understand what you're trying to match: #{comparator.inspect}"
+    end
+    if values.first.is_a?(Hash) && !comparator.is_a?(Hash)
+      tests = tests.merge(values.shift)
+    end
+    message = values.shift
+
+    if tests.key?(:count) && !tests[:count].nil?
+      tests[:minimum] = tests[:maximum] = tests[:count]
+    else
+      tests[:minimum] ||= 1
+    end
+
+    matches = _select_nodeset(root).css(selector, ctx)
+    match_with = tests[:text] || tests[:html]
+    if match_with && !matches.empty?
+      text_matches = tests.key?(:text)
+      html_matches = tests.key?(:html)
+      regex_matching = match_with.is_a?(Regexp)
+      remaining = matches.reject do |node|
+        content = text_matches ? node.text.dup : node.inner_html.dup
+        unless NO_STRIP.include?(node.name)
+          content.strip!
+          content.gsub!(/\s+/, " ") unless html_matches
+        end
+        content.delete_prefix!("\n") if text_matches && node.name == "textarea"
+        next if regex_matching ? (content =~ match_with) : (content == match_with)
+        true
+      end
+      matches = Nokogiri::XML::NodeSet.new(matches.document, remaining)
+    end
+
+    count = matches.size
+    if tests[:minimum] && count < tests[:minimum]
+      detail = message ? "#{message}. " : ""
+      raise "#{detail}expected at least #{tests[:minimum]} element(s) matching #{selector.inspect}" \
+            "#{match_with ? " with #{match_with.inspect}" : ""}, found #{count}"
+    end
+    if tests[:maximum] && count > tests[:maximum]
+      detail = message ? "#{message}. " : ""
+      raise "#{detail}expected at most #{tests[:maximum]} element(s) matching #{selector.inspect}" \
+            "#{match_with ? " with #{match_with.inspect}" : ""}, found #{count}"
+    end
+
+    if block
+      prev = @__select_root
+      @__select_root = matches
+      begin
+        yield matches
+      ensure
+        @__select_root = prev
+      end
+    end
+    matches
+  end
+  alias_method :assert_dom, :assert_select
+end
+
+class TestBase
+  include RoundhouseSelectorAssertions
 end
 
 # ActionCable::TestHelper#assert_broadcast_on: some broadcast to
@@ -187,31 +378,36 @@ module RequestDispatch
   prepend NilCookieReads
 end
 
-# rails-dom-testing's `assert_select` hands its block the matched
-# elements; the shared harness's string scanner has no elements to
-# hand. Here they are Nokogiri's, selected from the same root.
+# CRuby selector assertions and `process_action.action_controller`
+# instrumentation on every request dispatched through `RequestDispatch`.
 module RequestDispatch
-  module SelectedElements
-    def assert_select(selector_or_root, content_or_opts = nil, opts = nil, &block)
-      return super unless block
-      super(selector_or_root, content_or_opts, opts, &nil)
-      if selector_or_root.is_a?(String)
-        root = HTML_FRAGMENT_PARSER.fragment(@__response.body.to_s)
-        selector = selector_or_root
-        substitute = content_or_opts
-      else
-        root = selector_or_root
-        root = HTML_FRAGMENT_PARSER.fragment(root.to_s) if root.is_a?(String)
-        selector = content_or_opts
-        substitute = opts
+  prepend RoundhouseSelectorAssertions
+
+  module CrubyControllerInstrumentation
+    def dispatch_controller_action(controller, action)
+      @html_document = nil
+      @__select_root = nil
+      begin
+        if ActiveSupport::Notifications.process_listening?
+          processing = ActiveSupport::Notifications.start_processing(controller.class.name, action.to_s)
+          action_exception = nil
+          begin
+            super
+          rescue Exception => ex
+            action_exception = ex
+            raise
+          ensure
+            ActiveSupport::Notifications.process_action(controller.class.name, action.to_s, processing, controller, action_exception) unless processing == 0.0
+          end
+        else
+          super
+        end
+      ensure
+        ActiveSupport.reset_current_attributes!
       end
-      if selector.include?("?") && (substitute.is_a?(String) || substitute.is_a?(Numeric))
-        selector = selector.sub("?", substitute.to_s.inspect)
-      end
-      block.call(root.css(selector))
     end
   end
-  prepend SelectedElements
+  prepend CrubyControllerInstrumentation
 end
 
 module Rails
@@ -227,6 +423,15 @@ module Rails
         stored = super
         ActiveSupport::Notifications.instrument("cache_write.active_support", { key: key.to_s })
         stored
+      end
+
+      def read_multi(*names)
+        found = super
+        ActiveSupport::Notifications.instrument("cache_read_multi.active_support", {
+          key: names.map(&:to_s),
+          hits: found.keys.map(&:to_s)
+        })
+        found
       end
     end
     prepend Instrumented
@@ -250,19 +455,810 @@ require_relative "../runtime/active_support_testing_time_helpers"
 # once that teardown returns or raises, so a stub cannot outlive its
 # test into the next one's fixture reset (which runs before `setup`).
 module RoundhouseAfterTeardown
+  def setup
+    ActiveSupport.reset_current_attributes!
+    super
+  end
+
   def teardown
     super
   ensure
+    ActiveJob::PERFORMED_CRUBY.clear if defined?(ActiveJob::PERFORMED_CRUBY)
+    @html_document = nil
+    @__select_root = nil
+    ActiveJob::PERFORMED_CRUBY.clear if defined?(ActiveJob::PERFORMED_CRUBY)
+    ActiveSupport.reset_current_attributes!
     after_teardown
   end
 end
 
+# CRuby `ActiveJob::TestHelper#enqueued_jobs` / `#performed_jobs` /
+# `#clear_performed_jobs`: exposes each held job with both symbol keys
+# (`:job`, `:args`, `:at` — Rails' TestAdapter) and string keys
+# (`"job_class"`, `"arguments"`, `"at"` — serialized job hash shape),
+# extracting the arguments captured in the held lambda's binding.
+module ActiveJob
+  PERFORMED_CRUBY = []
+
+  class << self
+    def __rh_cruby_job_entry(name, at, work)
+      klass = begin
+        Object.const_get(name)
+      rescue NameError
+        name
+      end
+      args = __rh_extract_held_args(klass, work)
+      scheduled = at && at > 0.0 ? at : nil
+      {
+        job: klass,
+        "job_class" => name,
+        args: args,
+        "arguments" => args,
+        at: scheduled,
+        "at" => scheduled
+      }
+    end
+
+    def __rh_extract_held_args(klass, work)
+      return [] unless work.respond_to?(:binding)
+      b = work.binding
+      if klass.is_a?(Class) && klass.respond_to?(:perform_later)
+        pos = []
+        kwargs = {}
+        klass.method(:perform_later).parameters.each do |kind, pname|
+          next unless pname && b.local_variable_defined?(pname)
+          case kind
+          when :req, :opt
+            pos << b.local_variable_get(pname)
+          when :rest
+            pos.concat(Array(b.local_variable_get(pname)))
+          when :keyreq, :key
+            kwargs[pname] = b.local_variable_get(pname)
+          when :keyrest
+            extra = b.local_variable_get(pname)
+            kwargs.merge!(extra) if extra.is_a?(Hash)
+          end
+        end
+        pos << kwargs unless kwargs.empty?
+        pos
+      else
+        b.local_variables.map { |pname| b.local_variable_get(pname) }
+      end
+    rescue StandardError
+      []
+    end
+
+    alias_method :__rh_shared_perform_held, :perform_held
+
+    def perform_held(only)
+      ran = 0
+      i = 0
+      limit = HELD.length
+      @__rh_in_perform_held = true
+      begin
+        while i < limit && i < HELD.length
+          if only.empty? || only.include?(HELD_NAMES[i])
+            name = HELD_NAMES[i]
+            at = HELD_AT[i]
+            work = HELD[i]
+            entry = __rh_cruby_job_entry(name, at, work)
+            HELD.delete_at(i)
+            HELD_NAMES.delete_at(i)
+            HELD_AT.delete_at(i)
+            limit -= 1
+            work.call
+            PERFORMED_CRUBY << entry
+            ran += 1
+          else
+            i += 1
+          end
+        end
+      ensure
+        @__rh_in_perform_held = false
+      end
+      ran
+    end
+  end
+
+  module TestHelper
+    def enqueued_jobs
+      entries = []
+      i = 0
+      while i < ActiveJob::HELD_NAMES.length
+        entries << ActiveJob.__rh_cruby_job_entry(
+          ActiveJob::HELD_NAMES[i],
+          ActiveJob::HELD_AT[i],
+          ActiveJob::HELD[i]
+        )
+        i += 1
+      end
+      entries
+    end
+
+    def performed_jobs
+      ActiveJob::PERFORMED_CRUBY.dup
+    end
+
+    def clear_performed_jobs
+      ActiveJob::PERFORMED_CRUBY.clear
+      nil
+    end
+  end
+end
+
 class TestBase
+  # CRuby Nokogiri-backed `TurboStreamElement` so `capture_turbo_stream_broadcasts`
+  # entries answer `at_css`, `css`, `text`, `inner_html`, `to_html`, and attribute
+  # reads on `<template>` payloads and extra `<turbo-stream>` attributes (such as
+  # `targets="..."` and `request-id="..."`) just like turbo-rails.
+  class TurboStreamElement
+    def initialize(action, target, html = "", node = nil, attributes: "")
+      @action = action
+      @target = target
+      @html = html.to_s
+      @node = node
+      @attributes = attributes.to_s
+    end
+
+    def self.scan(html, into)
+      Nokogiri::HTML::DocumentFragment.parse(html.to_s).css("turbo-stream").each do |el|
+        into << new(el["action"], el["target"], "", el)
+      end
+      into
+    end
+
+    def [](name)
+      key = name.to_s
+      return @node[key] if @node
+      case key
+      when "action" then @action
+      when "target" then @target
+      else
+        dom_node[key]
+      end
+    end
+
+    def at_css(*args)
+      dom_node.at_css(*args)
+    end
+
+    def css(*args)
+      dom_node.css(*args)
+    end
+
+    def text
+      dom_node.text
+    end
+
+    def inner_html
+      dom_node.inner_html
+    end
+
+    def to_html
+      dom_node.to_html
+    end
+
+    def to_s
+      to_html
+    end
+
+    def children
+      dom_node.children
+    end
+
+    private
+
+    def dom_node
+      @node ||= begin
+        markup = if defined?(Broadcasts) && Broadcasts.respond_to?(:render_fragment)
+          Broadcasts.render_fragment(action: @action.to_s.to_sym, target: @target.to_s, html: @html, attributes: @attributes)
+        else
+          target_attr = @target.nil? || @target.to_s.empty? ? "" : %( target="#{CGI.escapeHTML(@target.to_s)}")
+          body = @action.to_s == "refresh" || @action.to_s == "remove" ? "" : "<template>#{@html}</template>"
+          %(<turbo-stream#{@attributes} action="#{CGI.escapeHTML(@action.to_s)}"#{target_attr}>#{body}</turbo-stream>)
+        end
+        Nokogiri::HTML::DocumentFragment.parse(markup).at_css("turbo-stream")
+      end
+    end
+  end
+
+  def capture_turbo_stream_broadcasts(streamables, &block)
+    from = block && Rails.application.config_turbo_broadcast_delta ? Broadcasts.log.length : 0
+    block.call if block
+    stream = turbo_stream_name(streamables)
+    elements = []
+    log = Broadcasts.log
+    from = 0 if from > log.length
+    i = from
+    while i < log.length
+      entry = log[i]
+      i += 1
+      next unless entry[:stream] == stream
+      if entry[:action] == :message
+        payload = entry[:payload].to_s
+        html = payload.start_with?("\"") ? JSON.parse(payload).to_s : payload
+        TurboStreamElement.scan(html, elements)
+      else
+        action = entry[:action].to_s
+        target = action == "refresh" || (entry[:target].to_s.empty? && entry[:attributes].to_s.include?("targets=")) ? nil : entry[:target].to_s
+        elements << TurboStreamElement.new(action, target, entry[:html].to_s, nil, attributes: entry[:attributes].to_s)
+      end
+    end
+    elements
+  end
+
   remove_method :travel_to, :travel, :travel_back, :freeze_time
   include ActiveSupport::Testing::TimeHelpers
+
+  # Rails' `assert_difference` / `assert_no_difference` supporting Hash
+  # (`{ -> { A.count } => 1, -> { B.count } => -1 }`), Array (`[-> { ... }]`),
+  # and single-callable forms.
+  def assert_difference(expression, *rest, &block)
+    if expression.is_a?(Hash)
+      message = rest.first
+      pairs = expression.map { |expr, diff| [expr, diff] }
+    elsif expression.is_a?(Array)
+      diff = rest.empty? ? 1 : rest[0]
+      message = rest[1]
+      pairs = expression.map { |expr| [expr, diff] }
+    else
+      diff = rest.empty? ? 1 : rest[0]
+      message = rest[1]
+      pairs = [[expression, diff]]
+    end
+    befores = pairs.map { |expr, _| expr.call }
+    result = block.call
+    pairs.each_with_index do |(expr, expected), idx|
+      actual = expr.call - befores[idx]
+      next if actual == expected
+      raise(message || "assert_difference failed: expected #{expected}, got #{actual}")
+    end
+    result
+  end
+
+  def assert_no_difference(expression, message = nil, &block)
+    if expression.is_a?(Hash)
+      pairs = expression.transform_values { 0 }
+      assert_difference(pairs, message, &block)
+    else
+      assert_difference(expression, 0, message, &block)
+    end
+  end
+
+  # Minitest's `Test#run` hook so test concerns that wrap a test via
+  # `def run; SomeService.stub(...) { super }; end` run around `setup`,
+  # the test method, and `teardown` just as Minitest executes them.
+  def run
+    @__rh_run_body ? @__rh_run_body.call : self
+  end
+
+  def __rh_run_with(&block)
+    prev = @__rh_run_body
+    @__rh_run_body = block
+    run
+  ensure
+    @__rh_run_body = prev
+  end
+
+  # Preserve the exact `ActiveJob::ENQUEUE_ONLY` nesting depth across nested
+  # `perform_enqueued_jobs` blocks (the shared helper pops unconditionally and
+  # pushes in `ensure`, leaking an extra sentinel whenever a nested call pops
+  # from an already-empty stack).
+  def perform_enqueued_jobs(only: [], &block)
+    if block.nil?
+      ActiveJob.perform_held(only)
+      return nil
+    end
+    saved = ActiveJob::ENQUEUE_ONLY.length
+    ActiveJob::ENQUEUE_ONLY.clear
+    begin
+      block.call
+    ensure
+      ActiveJob::ENQUEUE_ONLY.clear
+      saved.times { ActiveJob.enqueue_without_running }
+    end
+  end
+
+  # Rails' `ActiveSupport::Testing::ErrorReporterAssertions#assert_error_reported`
+  # and `#assert_no_error_reported`.
+  class RoundhouseErrorCollector
+    attr_reader :reports
+
+    def initialize
+      @reports = []
+    end
+
+    def report(error, handled:, severity:, context:, source:)
+      @reports << { error: error, handled: handled, severity: severity, context: context, source: source }
+    end
+  end
+
+  def assert_error_reported(error_class = StandardError, message = nil, &block)
+    collector = RoundhouseErrorCollector.new
+    reporter = defined?(Rails) && Rails.respond_to?(:error) ? Rails.error : ActiveSupport.error_reporter
+    reporter.subscribe(collector)
+    begin
+      yield
+    ensure
+      reporter.unsubscribe(collector)
+    end
+    matched = collector.reports.find { |r| r[:error].is_a?(error_class) }
+    return matched if matched
+    detail = "Expected #{error_class} to be reported, but got #{collector.reports.map { |r| r[:error].class }.inspect}"
+    raise(message ? "#{message}: #{detail}" : detail)
+  end
+
+  def assert_no_error_reported(error_class = Exception, message = nil, &block)
+    collector = RoundhouseErrorCollector.new
+    reporter = defined?(Rails) && Rails.respond_to?(:error) ? Rails.error : ActiveSupport.error_reporter
+    reporter.subscribe(collector)
+    begin
+      yield
+    ensure
+      reporter.unsubscribe(collector)
+    end
+    matched = collector.reports.find { |r| r[:error].is_a?(error_class) }
+    return nil unless matched
+    detail = "Expected no #{error_class} to be reported, but #{matched[:error].class}: #{matched[:error].message} was reported"
+    raise(message ? "#{message}: #{detail}" : detail)
+  end
 
   def self.inherited(subclass)
     super
     subclass.prepend(RoundhouseAfterTeardown)
+  end
+
+  # Rails' ActiveSupport::Testing::Assertions#assert_difference and
+  # #assert_no_difference: on CRuby, support String expressions (evaluated in
+  # the block's binding), Arrays of expressions, and Hashes of
+  # expression => delta alongside callables, and return the block's value.
+  def assert_difference(expression, *args, &block)
+    if expression.is_a?(Hash)
+      message = args[0]
+      expectations = expression.to_a
+    else
+      difference = args.empty? ? 1 : args[0]
+      message = args[1]
+      exprs = expression.is_a?(Array) ? expression : [expression]
+      expectations = exprs.map { |expr| [expr, difference] }
+    end
+
+    evaluate = ->(expr) {
+      expr.respond_to?(:call) ? expr.call : eval(expr.to_s, block.binding)
+    }
+
+    before = expectations.map { |expr, _| evaluate.call(expr) }
+    retval = block.call
+    expectations.each_with_index do |(expr, expected), idx|
+      actual = evaluate.call(expr) - before[idx]
+      next if actual == expected
+      label = expr.respond_to?(:call) ? "expression" : expr.inspect
+      raise(message || "assert_difference failed for #{label}: expected #{expected}, got #{actual}")
+    end
+    retval
+  end
+
+  def assert_no_difference(expression, message = nil, &block)
+    if expression.is_a?(Hash)
+      assert_difference(expression.transform_values { 0 }, message, &block)
+    else
+      assert_difference(expression, 0, message, &block)
+    end
+  end
+end
+
+# Share `ActiveJob.performed` and `Broadcasts` log across threads in CRuby
+# test mode behind Mutexes so integration tests that spawn an in-process
+# threaded HTTP server (e.g. `Puma::Server.new(Rails.application)`) observe
+# jobs enqueued and Turbo Streams broadcast by server worker threads.
+if defined?(ActiveJob)
+  module ActiveJob
+    TEST_PERFORMED_LOCK = Mutex.new unless const_defined?(:TEST_PERFORMED_LOCK, false)
+    TEST_PERFORMED = [] unless const_defined?(:TEST_PERFORMED, false)
+
+    def self.record_performed(job_name)
+      TEST_PERFORMED_LOCK.synchronize do
+        TEST_PERFORMED << job_name
+        unless @__rh_in_perform_held || enqueue_only
+          klass = begin
+            Object.const_get(job_name)
+          rescue NameError
+            job_name
+          end
+          PERFORMED_CRUBY << {
+            job: klass,
+            "job_class" => job_name,
+            args: [],
+            "arguments" => [],
+            at: nil,
+            "at" => nil
+          }
+        end
+      end
+      nil
+    end
+
+    def self.performed
+      TEST_PERFORMED_LOCK.synchronize { TEST_PERFORMED.dup }
+    end
+  end
+end
+
+if defined?(Broadcasts)
+  module Broadcasts
+    TEST_LOG_LOCK = Mutex.new unless const_defined?(:TEST_LOG_LOCK, false)
+    TEST_LOG = [] unless const_defined?(:TEST_LOG, false)
+
+    def self.reset_log!
+      return nil unless Thread.current == Thread.main
+      TEST_LOG_LOCK.synchronize { TEST_LOG.clear }
+      nil
+    end
+
+    def self.log
+      TEST_LOG_LOCK.synchronize { TEST_LOG.dup }
+    end
+
+    def self.log_append(entry)
+      TEST_LOG_LOCK.synchronize { TEST_LOG << entry }
+      nil
+    end
+  end
+end
+
+# Provide `Minitest::Assertion` on CRuby so tests rescuing assertion errors or
+# checking `assert_raises(Minitest::Assertion)` resolve the constant cleanly.
+unless defined?(Minitest::Assertion)
+  module Minitest
+    class Assertion < StandardError
+    end
+  end
+end
+
+# CRuby `assert_redirected_to` parity: supports Regexp expectations and
+# Rails' optional 2nd failure-message String argument while retaining the
+# hand-written 2nd ActionResponse form (`assert_redirected_to "/x", res`).
+module RoundhouseRedirectAssertions
+  def assert_redirected_to(expected_path, response_or_message = nil)
+    if response_or_message.respond_to?(:redirect?)
+      response = response_or_message
+      message = nil
+    else
+      response = @__response
+      message = response_or_message
+    end
+    unless response.redirect?
+      detail = "expected a redirect, got status=#{response.status} location=#{response.location.inspect}"
+      raise(message ? "#{message}: #{detail}" : detail)
+    end
+    raw_location = response.location.to_s
+    actual = redirection_url_for_assertion(raw_location)
+    matched = if expected_path.is_a?(Regexp)
+      raw_location.match?(expected_path) || actual.match?(expected_path)
+    else
+      redirection_url_for_assertion(expected_path.to_s) == actual
+    end
+    unless matched
+      detail = "expected redirect to #{expected_path.inspect}, got #{response.location.inspect}"
+      raise(message ? "#{message}: #{detail}" : detail)
+    end
+  end
+end
+
+# Support Rack::Test::UploadedFile constructed from either a filesystem path
+# String (with optional `original_filename:`) or an IO / StringIO object.
+module Rack
+  module Test
+    class UploadedFile < ActionDispatch::Http::UploadedFile
+      def initialize(path_or_io, content_type = "text/plain", _binary = false, original_filename: nil)
+        if path_or_io.is_a?(String)
+          data = File.binread(path_or_io)
+          name = original_filename || File.basename(path_or_io)
+          super(data, name, content_type)
+        else
+          name = original_filename || (path_or_io.respond_to?(:path) ? File.basename(path_or_io.path) : "upload")
+          super(path_or_io.read, name, content_type)
+        end
+      end
+    end
+  end
+end
+
+# CRuby `ActiveJob::TestHelper#enqueued_jobs` / `#performed_jobs` with nested
+# closure-binding unwrapping (so wrappers around `work` such as deserialization
+# context guards do not hide `perform_later`'s captured arguments) and trailing
+# default `nil` optional-argument trimming.
+module ActiveJob
+  PERFORMED_CRUBY = []
+
+  class << self
+    def __rh_unwrap_held_binding(work)
+      return nil unless work.respond_to?(:binding)
+      b = work.binding
+      depth = 0
+      while depth < 8 && b.local_variable_defined?(:work)
+        inner = b.local_variable_get(:work)
+        break unless inner.respond_to?(:binding) && !inner.equal?(work)
+        work = inner
+        b = inner.binding
+        depth += 1
+      end
+      b
+    rescue StandardError
+      nil
+    end
+
+    def __rh_extract_held_args(klass, work)
+      b = __rh_unwrap_held_binding(work)
+      return [] if b.nil?
+      if klass.is_a?(Class) && klass.respond_to?(:perform_later)
+        params = klass.method(:perform_later).parameters
+        pos = []
+        opt_flags = []
+        kwargs = {}
+        params.each do |kind, pname|
+          next unless pname && b.local_variable_defined?(pname)
+          val = b.local_variable_get(pname)
+          case kind
+          when :req
+            pos << val
+            opt_flags << false
+          when :opt
+            pos << val
+            opt_flags << true
+          when :rest
+            Array(val).each do |item|
+              pos << item
+              opt_flags << false
+            end
+          when :keyreq
+            kwargs[pname] = val
+          when :key
+            kwargs[pname] = val unless val.nil?
+          when :keyrest
+            kwargs.merge!(val) if val.is_a?(Hash)
+          end
+        end
+        while !pos.empty? && opt_flags.last && pos.last.nil?
+          pos.pop
+          opt_flags.pop
+        end
+        pos << kwargs unless kwargs.empty?
+        pos
+      else
+        b.local_variables.map { |pname| b.local_variable_get(pname) }
+      end
+    rescue StandardError
+      []
+    end
+
+    def __rh_cruby_job_entry(name, at, work)
+      klass = begin
+        Object.const_get(name)
+      rescue NameError
+        name
+      end
+      args = __rh_extract_held_args(klass, work)
+      scheduled = at && at > 0.0 ? at : nil
+      serialized_args = if defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:serialize)
+        begin
+          ActiveJob::Arguments.serialize(args)
+        rescue StandardError
+          args
+        end
+      else
+        args
+      end
+      {
+        job: klass,
+        "job_class" => name,
+        args: args,
+        "arguments" => serialized_args,
+        at: scheduled,
+        "at" => scheduled,
+        "scheduled_at" => (scheduled ? Time.at(scheduled).utc.iso8601(9) : nil)
+      }
+    end
+
+    unless method_defined?(:__rh_shared_perform_held)
+      alias_method :__rh_shared_perform_held, :perform_held
+
+      def perform_held(only)
+        ran = 0
+        i = 0
+        limit = HELD.length
+        while i < limit && i < HELD.length
+          if only.empty? || only.include?(HELD_NAMES[i])
+            name = HELD_NAMES[i]
+            at = HELD_AT[i]
+            work = HELD[i]
+            entry = __rh_cruby_job_entry(name, at, work)
+            HELD.delete_at(i)
+            HELD_NAMES.delete_at(i)
+            HELD_AT.delete_at(i)
+            limit -= 1
+            work.call
+            PERFORMED_CRUBY << entry
+            ran += 1
+          else
+            i += 1
+          end
+        end
+        ran
+      end
+    end
+  end
+
+  module TestHelper
+    unless method_defined?(:enqueued_jobs)
+      def enqueued_jobs
+        entries = []
+        i = 0
+        while i < ActiveJob::HELD_NAMES.length
+          entries << ActiveJob.__rh_cruby_job_entry(
+            ActiveJob::HELD_NAMES[i],
+            ActiveJob::HELD_AT[i],
+            ActiveJob::HELD[i]
+          )
+          i += 1
+        end
+        entries
+      end
+
+      def performed_jobs
+        ActiveJob::PERFORMED_CRUBY.dup
+      end
+
+      def clear_performed_jobs
+        ActiveJob::PERFORMED_CRUBY.clear
+      end
+    end
+  end
+end
+
+module RequestDispatch
+  prepend RoundhouseRedirectAssertions
+end
+
+# CRuby `ActionCable::Connection::TestCase#connect` parity: accepts optional
+# path, `headers:`, `params:`, `cookies:`, and `session:` keyword arguments.
+if defined?(ActionCable::Connection::TestCase)
+  module ActionCable
+    module Connection
+      class TestCase
+        def connect(path = "/cable", headers: {}, params: {}, cookies: nil, session: nil)
+          jar = cookies || self.cookies
+          sock = ActionCable::Connection::TestSocket.new(
+            ActionCable::Connection::TestSocket.build_request(path.to_s, cookies: jar)
+          )
+          @__socket = sock
+          conn = ActionCable::Connection.build(jar)
+          path_str = path.to_s
+          path_info, query_string = path_str.split("?", 2)
+          env = {
+            "REQUEST_METHOD" => "GET",
+            "PATH_INFO" => path_info.empty? ? "/cable" : path_info,
+            "QUERY_STRING" => query_string.to_s
+          }
+          ActionDispatch::Http::Headers.new(env).merge!(headers) if headers.is_a?(Hash)
+          req = ActionDispatch::Request.new(env, params.is_a?(Hash) ? params : {})
+          if session.is_a?(Hash)
+            sess = ActionDispatch::Session.new
+            session.each { |k, v| sess[k.to_s] = v }
+            req.session = sess
+          end
+          conn.request = req if conn.respond_to?(:request=)
+          conn.transport = sock
+          conn.connect
+          @__connection = conn
+          nil
+        end
+      end
+    end
+  end
+end
+
+# CRuby RequestDispatch parity:
+# 1. Serve static files under `public/` on GET/HEAD ahead of routing, matching
+#    ActionDispatch::Static (`config.ru` and `integration_session_cruby.rb`).
+# 2. Populate `response.headers["set-cookie"]` from pending cookies and
+#    CookieStore session/flash updates, matching Rack/Rails response headers.
+if defined?(RequestDispatch)
+  module RequestDispatchCrubyParity
+    PUBLIC_MIME_TYPES = {
+      ".html" => "text/html; charset=utf-8",
+      ".htm"  => "text/html; charset=utf-8",
+      ".js"   => "text/javascript; charset=utf-8",
+      ".mjs"  => "text/javascript; charset=utf-8",
+      ".css"  => "text/css; charset=utf-8",
+      ".json" => "application/json; charset=utf-8",
+      ".svg"  => "image/svg+xml",
+      ".png"  => "image/png",
+      ".jpg"  => "image/jpeg",
+      ".jpeg" => "image/jpeg",
+      ".gif"  => "image/gif",
+      ".webp" => "image/webp",
+      ".ico"  => "image/x-icon",
+      ".txt"  => "text/plain; charset=utf-8",
+      ".xml"  => "application/xml; charset=utf-8"
+    }.freeze
+
+    def dispatch_request(method, path, *rest, **kwargs)
+      if (method == "GET" || method == "HEAD") && defined?(ActionController::PublicFiles)
+        match_path = path.to_s.partition("?").first
+        file = ActionController::PublicFiles.lookup(match_path)
+        unless file.empty?
+          full_path = File.join(defined?(Rails) ? Rails.root.to_s : Dir.pwd, "public", file)
+          if File.file?(full_path)
+            ext = File.extname(full_path).downcase
+            ct = PUBLIC_MIME_TYPES.fetch(ext, "application/octet-stream")
+            body = method == "HEAD" ? "" : File.binread(full_path)
+            body = body.force_encoding(Encoding::UTF_8) if ct.include?("charset=utf-8") && body.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+            resp_headers = { "content-type" => ct }
+            @__response = ActionResponse.new(
+              status: 200,
+              body: body,
+              location: nil,
+              flash: ActionDispatch::Flash.new,
+              cookies: ActionController::CookieJar.new({}),
+              content_type: ct,
+              headers: resp_headers,
+            )
+            @response = @__response
+            @html_document = nil
+            return @__response
+          end
+        end
+      end
+      super
+    end
+
+    def run_controller(controller, *rest)
+      session_before = if defined?(ActionDispatch::CookieStore) && @__session
+        ActionDispatch::CookieStore.payload(@__session)
+      end
+      res = super
+      extra = @__response && @__response.instance_variable_get(:@extra_headers)
+      if extra.is_a?(Hash) && !extra.keys.any? { |k| k.to_s.downcase == "set-cookie" }
+        lines = []
+        pending = controller.cookies.pending
+        pending.each do |k, v|
+          if controller.cookies.deleted?(k)
+            lines << "#{k}=; path=/; max-age=0"
+          else
+            lines << "#{k}=#{v}; path=/"
+          end
+        end
+        if defined?(ActionDispatch::CookieStore) && controller.session
+          session_key = Rails.application.session_cookie_key
+          if !pending.key?(session_key)
+            has_flash = controller.flash && !controller.flash.to_persisted.empty?
+            session_after = ActionDispatch::CookieStore.payload(controller.session)
+            if session_after != session_before || has_flash
+              temp = ActionDispatch::Session.new
+              controller.session.to_hash.each { |sk, sv| temp[sk] = sv }
+              ActionDispatch::CookieStore.commit_flash(temp, controller.flash) if has_flash
+              encoded = ActionDispatch::CookieStore.cookie_value(temp, session_key)
+              lines << "#{session_key}=#{encoded}; path=/; httponly"
+            end
+          end
+        end
+        extra["set-cookie"] = lines.join("\n") unless lines.empty?
+      end
+      res
+    end
+  end
+
+  RequestDispatch.prepend(RequestDispatchCrubyParity)
+end
+
+# Populate `request.raw_post` / `RAW_POST_DATA` / `CONTENT_LENGTH` for
+# integration test requests sent with `as: :json` and a Hash `params:`,
+# matching Rails' `ActionDispatch::Integration::RequestHelpers`.
+if defined?(RequestDispatch)
+  module RequestDispatch
+    def encode_json_request_body(body_params)
+      JSON.generate(body_params)
+    end
   end
 end
