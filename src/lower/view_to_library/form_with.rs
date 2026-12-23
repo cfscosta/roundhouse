@@ -2582,6 +2582,8 @@ mod tests {
             nested_attributes: Default::default(),
             form_with_entry: true,
             app_has_custom_any: false,
+            app_has_own_blank: false,
+            ground_blank_calls: false,
             model_param_keys: Default::default(),
             stylesheets: Vec::new(),
             lexxy: false,

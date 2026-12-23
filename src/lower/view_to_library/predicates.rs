@@ -342,3 +342,21 @@ pub(super) fn rewrite_predicates(
     out.set_hint(*cond.hint());
     out
 }
+
+/// `x.presence` / `x.present?` / `x.blank?` anywhere in a helper's argument, as the runtime's
+/// `ActiveSupport.presence(x)`. Only the CRuby overlay reopens Object with them; elsewhere the call raises on nil.
+/// The runtime predicate answers every kind of value as Rails does, which matters here: an argument, unlike a
+/// condition, is often a Boolean or a number, where `rewrite_predicates`'s `.empty?` form would raise.
+pub(super) fn ground_blank_calls(e: &mut Expr, app_has_own_blank: bool) {
+    e.node.for_each_child_mut(&mut |child| ground_blank_calls(child, app_has_own_blank));
+    let span = e.span;
+    let ExprNode::Send { recv, method, args, block: None, parenthesized } = &mut *e.node else { return };
+    if !args.is_empty() || !matches!(method.as_str(), "presence" | "present?" | "blank?") {
+        return;
+    }
+    let is_string = |r: &Expr| matches!(r.ty.as_ref().map(crate::ty::Ty::peel_nilable), Some(crate::ty::Ty::Str));
+    let Some(r) = recv.take_if(|r| !app_has_own_blank || is_string(r)) else { return };
+    args.push(r);
+    *recv = Some(Expr::new(span, ExprNode::Const { path: vec![crate::ident::Symbol::from("ActiveSupport")] }));
+    *parenthesized = true;
+}
