@@ -12,6 +12,25 @@ module Paperclip
     ActiveSupport::NumberHelper.number_to_human_size(size).to_s
   end
 
+  # One entry of `styles:`, given as a geometry, a geometry and a format, or a Hash of them and more.
+  class Style
+    attr_reader :name, :geometry, :format
+
+    def initialize(name, given)
+      @name = name
+      @given = given.is_a?(Hash) ? given : {}
+      @geometry = given.is_a?(Hash) ? given[:geometry] : (given.is_a?(Array) ? given[0] : given)
+      @format = given.is_a?(Hash) ? given[:format] : (given.is_a?(Array) ? given[1] : nil)
+    end
+
+    def [](key)
+      return @name if key == :name
+      return @geometry if key == :geometry
+      return @format if key == :format
+      @given[key]
+    end
+  end
+
   class Attachment
     DEFAULT_OPTIONS = {
       default_style: :original,
@@ -44,7 +63,8 @@ module Paperclip
     attr_reader :name, :instance, :options
 
     def initialize(name, instance, options)
-      @name = name
+      @column = name.to_s
+      @name = name.to_sym
       @instance = instance
       @options = _with_storage(DEFAULT_OPTIONS.merge(Attachment.defaults).merge(options))
     end
@@ -59,7 +79,7 @@ module Paperclip
       else
         timestamp = options
       end
-      pattern = original_filename.nil? ? _default_url : @options[:url].to_s
+      pattern = original_filename.nil? ? _default_url : _pattern(@options[:url])
       found = _interpolate(pattern, style)
       found = _escape(found) if escape
       stamp = updated_at
@@ -82,8 +102,8 @@ module Paperclip
       url(style_name)
     end
 
-    def as_json(_options = nil)
-      url
+    def as_json(options = nil)
+      url(options.is_a?(Hash) ? options[:style] : nil)
     end
 
     def default_style
@@ -92,7 +112,10 @@ module Paperclip
 
     def styles
       given = @options[:styles]
-      given.respond_to?(:call) ? given.call(self) : given
+      given = given.call(self) if given.respond_to?(:call)
+      found = {}
+      given.each { |style, one| found[style.to_sym] = Style.new(style.to_sym, one) }
+      found
     end
 
     def original_filename
@@ -129,6 +152,11 @@ module Paperclip
     end
 
     def blank?
+      !file?
+    end
+
+    # Asked by a view, whose `present?` is this under another name; the gem has none.
+    def empty?
       !file?
     end
 
@@ -176,17 +204,21 @@ module Paperclip
     # On S3 the declared `url` names where in the bucket the file is, and the URL is the bucket's.
     def _with_storage(options)
       return options unless options[:storage].to_s == "s3"
-      url = options[:url].to_s
-      return options if url.match?(/\A:s3.*url\z/) || url == ":asset_host"
-      moved = {}
-      path = options[:path]
-      moved[:path] = path.gsub(":url", url).sub(%r{\A:rails_root/public/system}, "") unless path.respond_to?(:call)
-      moved[:url] = ":s3_path_url"
-      options.merge(moved)
+      url = options[:url].is_a?(Symbol) ? ":#{options[:url]}" : options[:url].to_s
+      return options.merge({ url: url }) if url.match?(/\A:s3.*url\z/) || url == ":asset_host"
+      @declared_url = url
+      options.merge({ url: ":s3_path_url" })
+    end
+
+    # A Symbol names a method of the record that answers the pattern.
+    def _pattern(option)
+      option.is_a?(Symbol) ? @instance.public_send(option).to_s : option.to_s
     end
 
     def _path_option
-      _called(@options[:path]).to_s
+      path = _pattern(_called(@options[:path]))
+      return path if @declared_url.nil?
+      path.gsub(":url", @declared_url).sub(%r{\A:rails_root/public/system}, "")
     end
 
     def _called(option)
@@ -195,8 +227,15 @@ module Paperclip
 
     def _credential(key)
       given = _called(@options[:s3_credentials])
-      return nil unless given.is_a?(Hash)
-      given[key]
+      return nil if given.nil?
+      raise NotImplementedError, "Paperclip's s3_credentials in a file are not supported" unless given.is_a?(Hash)
+      own = _entry(given, Rails.env.to_s)
+      _entry(own.is_a?(Hash) ? own : given, key.to_s)
+    end
+
+    # The entry under a name written as a String or as a Symbol.
+    def _entry(given, name)
+      given.key?(name.to_sym) ? given[name.to_sym] : given[name]
     end
 
     def _default_url
@@ -206,7 +245,7 @@ module Paperclip
     end
 
     def _read(attribute)
-      column = "#{@name}_#{attribute}".to_sym
+      column = "#{@column}_#{attribute}".to_sym
       @instance.class.schema_columns.include?(column) ? @instance[column] : nil
     end
 
@@ -256,7 +295,7 @@ module Paperclip
       when "dotextension" then _extension(style).empty? ? "" : ".#{_extension(style)}"
       when "class" then ActiveSupport::Inflector.pluralize(ActiveSupport::Inflector.underscore(@instance.class.name))
       when "basename" then _basename
-      when "attachment" then ActiveSupport::Inflector.pluralize(@name)
+      when "attachment" then ActiveSupport::Inflector.pluralize(@column)
       else _key(style)
       end
     end
@@ -281,7 +320,7 @@ module Paperclip
 
     def _extension(style)
       declared = styles[style.to_sym]
-      format = declared.is_a?(Hash) ? declared[:format] : (declared.is_a?(Array) ? declared[1] : nil)
+      format = declared.nil? ? nil : declared.format
       return format.to_s unless format.nil? || format.to_s.empty?
       File.extname(original_filename.to_s).sub(/\A\.+/, "")
     end

@@ -30,3 +30,46 @@ fn options_that_cannot_be_read_leave_the_declaration_refused() {
         .check_errors();
     assert!(errors.iter().any(|e| e.contains("`has_attached_file` in the body of `Pic` is not modelled")), "{errors:#?}");
 }
+
+const VIEW_TEST: &str = r#"require "test_helper"
+
+class PicsControllerTest < ActionDispatch::IntegrationTest
+  test "a view asks the attachment whether it is there" do
+    article = Article.first
+    article.update_columns(photo_file_name: "a.jpg")
+    get "/pics"
+    assert_response :success
+    assert_equal "[/system/articles/photos/#{article.id.to_s.rjust(9, "0").scan(/.../).join("/")}/original/a.jpg] first", response.body.split.join(" ")
+    article.update_columns(photo_file_name: nil)
+    get "/pics"
+    assert_equal "[none] blank no first", response.body.split.join(" ")
+  end
+end
+"#;
+
+/// A view's `present?` is another rewrite than a model's: both ask the attachment.
+#[test]
+fn a_view_asks_the_attachment_whether_it_is_there() {
+    super::emit_and_run::real_blog()
+        .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  kt-paperclip\n")
+        .edit("Gemfile.lock", "  specs:\n", "  specs:\n    kt-paperclip (8.0.0)\n")
+        .edit("db/schema.rb", "create_table \"articles\", force: :cascade do |t|\n", "create_table \"articles\", force: :cascade do |t|\n    t.string \"photo_file_name\"\n")
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  has_attached_file :photo\n")
+        .edit("config/routes.rb", "  root \"articles#index\"\n", "  root \"articles#index\"\n  get \"/pics\", to: \"pics#index\"\n")
+        .write("app/controllers/pics_controller.rb", "class PicsController < ApplicationController\n  def index\n    @article = Article.first\n    render layout: false\n  end\nend\n")
+        .write(
+            "app/views/pics/index.html.erb",
+            "<% if @article.photo.present? %>[<%= @article.photo.url %>]<% else %>[none]<% end %>\n<%= \"blank\" if @article.photo.blank? %>\n<%= @article.photo.present? ? \"first\" : \"no first\" %>\n",
+        )
+        .write("test/controllers/pics_controller_test.rb", VIEW_TEST)
+        .run_test("test/controllers/pics_controller_test.rb")
+        .assert_runs_reporting("storing, processing and deleting its file is not modeled");
+}
+
+/// A setting that reads a local of its file has nothing to read at boot.
+#[test]
+fn a_default_that_reads_a_local_is_reported() {
+    let config = "module Shop\n  class Application < Rails::Application\n    enabled = true\n    if enabled\n      config.paperclip_defaults = { default_url: \"/x.png\" }\n    end\n  end\nend\n";
+    let errors = app().write("config/application.rb", config).check_errors();
+    assert!(errors.iter().any(|e| e.contains("config/application.rb reads a local variable")), "{errors:#?}");
+}
