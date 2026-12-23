@@ -33,6 +33,15 @@ require "erb"
 # its bundled `packages/bigdecimal`, required per file by the BUNDLED
 # table in src/project.rs.
 require "bigdecimal"
+require "rubygems/package"
+# stdlib Bundler (without `bundler/setup`, so `$LOAD_PATH` and Gemfile state are
+# untouched): app code that spawns external tools (e.g. git hooks) calls
+# `Bundler.unbundled_env` / `Bundler.with_unbundled_env` directly.
+begin
+  require "bundler"
+rescue LoadError
+  nil
+end
 
 require_relative "runtime/sqlite_adapter"
 # Db primitive surface — backs the lowerer-emitted `_adapter_*`
@@ -303,6 +312,7 @@ require_relative "runtime/view_buffer_cap"
 # subclasses, and after broadcasts, whose `record` it calls.
 require_relative "runtime/action_cable"
 require_relative "runtime/turbo_streams"
+require_relative "runtime/turbo_streams_cruby"
 require_relative "runtime/cgi_io"
 # The Cookie header parsed once per distinct header per thread, a
 # permanent cookie's Expires formatted once per second.
@@ -374,6 +384,9 @@ require_relative "runtime/action_controller_page_caching"
 require_relative "runtime/solid_queue"
 require_relative "runtime/solid_queue_standin"
 require_relative "runtime/solid_queue_runner"
+if defined?(ActiveJob::SolidQueueRetryState) && defined?(ActiveJob::Base) && ActiveJob::Base.respond_to?(:execute)
+  ActiveJob::Base.singleton_class.prepend(ActiveJob::SolidQueueRetryState) unless ActiveJob::Base.singleton_class.ancestors.include?(ActiveJob::SolidQueueRetryState)
+end
 require_relative "runtime/integration_session_cruby"
 # Rails 8.1.4's full ActionController::Head options hash is a Ruby-family
 # feature; strict non-Ruby targets keep the bounded shared implementation.
@@ -390,6 +403,12 @@ require_relative "runtime/route_helpers_routes"
 # Rails 8.1.4 `send_data(filename:)`: the Content-Disposition escaping
 # works over UTF-8 bytes, so it is a Ruby-family reopen as well.
 require_relative "runtime/action_controller_send_data"
+# Rails puts `lib/` on `$LOAD_PATH` so initializers (`require "rails_ext/..."`)
+# resolve carried `lib/` files alongside compiled models. Append rather than
+# unshift so stdlib and bundled gems keep precedence.
+__rh_lib_dir = File.expand_path("lib", __dir__)
+$LOAD_PATH.push(__rh_lib_dir) if File.directory?(__rh_lib_dir) && !$LOAD_PATH.include?(__rh_lib_dir)
+
 # Rails 8 defaults `ActiveSupport::Logger.new(io)` to `SimpleFormatter`
 # (plain `"#{msg}\n"` without Ruby `::Logger::Formatter`'s timestamp header),
 # while still honoring custom `logger.formatter = ...`. Loaded after gems so
@@ -484,6 +503,22 @@ if defined?(RouteHelpers)
       mod.extend(rh_helper_routes)
     rescue FrozenError
       nil
+    end
+  end
+end
+
+# Rails Active Record Encryption ENV configuration (`ACTIVE_RECORD_ENCRYPTION_*`):
+# matches Rails' `config/application.rb` / Railtie mapping so fresh processes
+# booted via `bin/rails runner` observe ENV-supplied encryption keys.
+if defined?(ActiveRecord::Encryption) && ActiveRecord::Encryption.respond_to?(:config)
+  {
+    primary_key: "ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY",
+    deterministic_key: "ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY",
+    key_derivation_salt: "ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT"
+  }.each do |prop, env_key|
+    val = ENV[env_key]
+    if val && !val.empty?
+      ActiveRecord::Encryption.config[prop] = val
     end
   end
 end

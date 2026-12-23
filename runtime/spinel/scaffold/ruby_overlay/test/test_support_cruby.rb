@@ -387,6 +387,8 @@ module RequestDispatch
     def dispatch_controller_action(controller, action)
       @html_document = nil
       @__select_root = nil
+      prev_executor_depth = Thread.current[:__rh_executor_depth] || 0
+      Thread.current[:__rh_executor_depth] = prev_executor_depth + 1
       begin
         if ActiveSupport::Notifications.process_listening?
           processing = ActiveSupport::Notifications.start_processing(controller.class.name, action.to_s)
@@ -403,7 +405,8 @@ module RequestDispatch
           super
         end
       ensure
-        ActiveSupport.reset_current_attributes!
+        Thread.current[:__rh_executor_depth] = prev_executor_depth
+        ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
       end
     end
   end
@@ -423,6 +426,15 @@ module Rails
         stored = super
         ActiveSupport::Notifications.instrument("cache_write.active_support", { key: key.to_s })
         stored
+      end
+
+      def read_multi(*names)
+        found = super
+        ActiveSupport::Notifications.instrument("cache_read_multi.active_support", {
+          key: names.map(&:to_s),
+          hits: found.keys.map(&:to_s)
+        })
+        found
       end
     end
     prepend Instrumented
@@ -454,10 +466,126 @@ module RoundhouseAfterTeardown
   def teardown
     super
   ensure
+    ActiveJob::PERFORMED_CRUBY.clear if defined?(ActiveJob::PERFORMED_CRUBY)
     @html_document = nil
     @__select_root = nil
+    ActiveJob::PERFORMED_CRUBY.clear if defined?(ActiveJob::PERFORMED_CRUBY)
     ActiveSupport.reset_current_attributes!
     after_teardown
+  end
+end
+
+# CRuby `ActiveJob::TestHelper#enqueued_jobs` / `#performed_jobs` /
+# `#clear_performed_jobs`: exposes each held job with both symbol keys
+# (`:job`, `:args`, `:at` — Rails' TestAdapter) and string keys
+# (`"job_class"`, `"arguments"`, `"at"` — serialized job hash shape),
+# extracting the arguments captured in the held lambda's binding.
+module ActiveJob
+  PERFORMED_CRUBY = []
+
+  class << self
+    def __rh_cruby_job_entry(name, at, work)
+      klass = begin
+        Object.const_get(name)
+      rescue NameError
+        name
+      end
+      args = __rh_extract_held_args(klass, work)
+      scheduled = at && at > 0.0 ? at : nil
+      {
+        job: klass,
+        "job_class" => name,
+        args: args,
+        "arguments" => args,
+        at: scheduled,
+        "at" => scheduled
+      }
+    end
+
+    def __rh_extract_held_args(klass, work)
+      return [] unless work.respond_to?(:binding)
+      b = work.binding
+      if klass.is_a?(Class) && klass.respond_to?(:perform_later)
+        pos = []
+        kwargs = {}
+        klass.method(:perform_later).parameters.each do |kind, pname|
+          next unless pname && b.local_variable_defined?(pname)
+          case kind
+          when :req, :opt
+            pos << b.local_variable_get(pname)
+          when :rest
+            pos.concat(Array(b.local_variable_get(pname)))
+          when :keyreq, :key
+            kwargs[pname] = b.local_variable_get(pname)
+          when :keyrest
+            extra = b.local_variable_get(pname)
+            kwargs.merge!(extra) if extra.is_a?(Hash)
+          end
+        end
+        pos << kwargs unless kwargs.empty?
+        pos
+      else
+        b.local_variables.map { |pname| b.local_variable_get(pname) }
+      end
+    rescue StandardError
+      []
+    end
+
+    alias_method :__rh_shared_perform_held, :perform_held
+
+    def perform_held(only)
+      ran = 0
+      i = 0
+      limit = HELD.length
+      @__rh_in_perform_held = true
+      begin
+        while i < limit && i < HELD.length
+          if only.empty? || only.include?(HELD_NAMES[i])
+            name = HELD_NAMES[i]
+            at = HELD_AT[i]
+            work = HELD[i]
+            entry = __rh_cruby_job_entry(name, at, work)
+            HELD.delete_at(i)
+            HELD_NAMES.delete_at(i)
+            HELD_AT.delete_at(i)
+            limit -= 1
+            work.call
+            PERFORMED_CRUBY << entry
+            ran += 1
+          else
+            i += 1
+          end
+        end
+      ensure
+        @__rh_in_perform_held = false
+      end
+      ran
+    end
+  end
+
+  module TestHelper
+    def enqueued_jobs
+      entries = []
+      i = 0
+      while i < ActiveJob::HELD_NAMES.length
+        entries << ActiveJob.__rh_cruby_job_entry(
+          ActiveJob::HELD_NAMES[i],
+          ActiveJob::HELD_AT[i],
+          ActiveJob::HELD[i]
+        )
+        i += 1
+      end
+      entries
+    end
+
+    def performed_jobs
+      ActiveJob::PERFORMED_CRUBY.dup
+    end
+
+    def clear_performed_jobs
+      ActiveJob::PERFORMED_CRUBY.clear
+      nil
+    end
   end
 end
 
@@ -565,6 +693,41 @@ class TestBase
   remove_method :travel_to, :travel, :travel_back, :freeze_time
   include ActiveSupport::Testing::TimeHelpers
 
+  # Rails' `assert_difference` / `assert_no_difference` supporting Hash
+  # (`{ -> { A.count } => 1, -> { B.count } => -1 }`), Array (`[-> { ... }]`),
+  # and single-callable forms.
+  def assert_difference(expression, *rest, &block)
+    if expression.is_a?(Hash)
+      message = rest.first
+      pairs = expression.map { |expr, diff| [expr, diff] }
+    elsif expression.is_a?(Array)
+      diff = rest.empty? ? 1 : rest[0]
+      message = rest[1]
+      pairs = expression.map { |expr| [expr, diff] }
+    else
+      diff = rest.empty? ? 1 : rest[0]
+      message = rest[1]
+      pairs = [[expression, diff]]
+    end
+    befores = pairs.map { |expr, _| expr.call }
+    result = block.call
+    pairs.each_with_index do |(expr, expected), idx|
+      actual = expr.call - befores[idx]
+      next if actual == expected
+      raise(message || "assert_difference failed: expected #{expected}, got #{actual}")
+    end
+    result
+  end
+
+  def assert_no_difference(expression, message = nil, &block)
+    if expression.is_a?(Hash)
+      pairs = expression.transform_values { 0 }
+      assert_difference(pairs, message, &block)
+    else
+      assert_difference(expression, 0, message, &block)
+    end
+  end
+
   # Minitest's `Test#run` hook so test concerns that wrap a test via
   # `def run; SomeService.stub(...) { super }; end` run around `setup`,
   # the test method, and `teardown` just as Minitest executes them.
@@ -647,6 +810,112 @@ class TestBase
     super
     subclass.prepend(RoundhouseAfterTeardown)
   end
+
+  # Rails' ActiveSupport::Testing::Assertions#assert_difference and
+  # #assert_no_difference: on CRuby, support String expressions (evaluated in
+  # the block's binding), Arrays of expressions, and Hashes of
+  # expression => delta alongside callables, and return the block's value.
+  def assert_difference(expression, *args, &block)
+    if expression.is_a?(Hash)
+      message = args[0]
+      expectations = expression.to_a
+    else
+      difference = args.empty? ? 1 : args[0]
+      message = args[1]
+      exprs = expression.is_a?(Array) ? expression : [expression]
+      expectations = exprs.map { |expr| [expr, difference] }
+    end
+
+    evaluate = ->(expr) {
+      expr.respond_to?(:call) ? expr.call : eval(expr.to_s, block.binding)
+    }
+
+    before = expectations.map { |expr, _| evaluate.call(expr) }
+    retval = block.call
+    expectations.each_with_index do |(expr, expected), idx|
+      actual = evaluate.call(expr) - before[idx]
+      next if actual == expected
+      label = expr.respond_to?(:call) ? "expression" : expr.inspect
+      raise(message || "assert_difference failed for #{label}: expected #{expected}, got #{actual}")
+    end
+    retval
+  end
+
+  def assert_no_difference(expression, message = nil, &block)
+    if expression.is_a?(Hash)
+      assert_difference(expression.transform_values { 0 }, message, &block)
+    else
+      assert_difference(expression, 0, message, &block)
+    end
+  end
+end
+
+# Share `ActiveJob.performed` and `Broadcasts` log across threads in CRuby
+# test mode behind Mutexes so integration tests that spawn an in-process
+# threaded HTTP server (e.g. `Puma::Server.new(Rails.application)`) observe
+# jobs enqueued and Turbo Streams broadcast by server worker threads.
+if defined?(ActiveJob)
+  module ActiveJob
+    TEST_PERFORMED_LOCK = Mutex.new unless const_defined?(:TEST_PERFORMED_LOCK, false)
+    TEST_PERFORMED = [] unless const_defined?(:TEST_PERFORMED, false)
+
+    def self.record_performed(job_name)
+      TEST_PERFORMED_LOCK.synchronize do
+        TEST_PERFORMED << job_name
+        unless @__rh_in_perform_held || enqueue_only
+          klass = begin
+            Object.const_get(job_name)
+          rescue NameError
+            job_name
+          end
+          PERFORMED_CRUBY << {
+            job: klass,
+            "job_class" => job_name,
+            args: [],
+            "arguments" => [],
+            at: nil,
+            "at" => nil
+          }
+        end
+      end
+      nil
+    end
+
+    def self.performed
+      TEST_PERFORMED_LOCK.synchronize { TEST_PERFORMED.dup }
+    end
+  end
+end
+
+if defined?(Broadcasts)
+  module Broadcasts
+    TEST_LOG_LOCK = Mutex.new unless const_defined?(:TEST_LOG_LOCK, false)
+    TEST_LOG = [] unless const_defined?(:TEST_LOG, false)
+
+    def self.reset_log!
+      return nil unless Thread.current == Thread.main
+      TEST_LOG_LOCK.synchronize { TEST_LOG.clear }
+      nil
+    end
+
+    def self.log
+      TEST_LOG_LOCK.synchronize { TEST_LOG.dup }
+    end
+
+    def self.log_append(entry)
+      TEST_LOG_LOCK.synchronize { TEST_LOG << entry }
+      nil
+    end
+  end
+end
+
+# Provide `Minitest::Assertion` on CRuby so tests rescuing assertion errors or
+# checking `assert_raises(Minitest::Assertion)` resolve the constant cleanly.
+unless defined?(Minitest::Assertion)
+  module Minitest
+    class Assertion < StandardError
+    end
+  end
 end
 
 # CRuby `assert_redirected_to` parity: supports Regexp expectations and
@@ -675,6 +944,177 @@ module RoundhouseRedirectAssertions
     unless matched
       detail = "expected redirect to #{expected_path.inspect}, got #{response.location.inspect}"
       raise(message ? "#{message}: #{detail}" : detail)
+    end
+  end
+end
+
+# Support Rack::Test::UploadedFile constructed from either a filesystem path
+# String (with optional `original_filename:`) or an IO / StringIO object.
+module Rack
+  module Test
+    class UploadedFile < ActionDispatch::Http::UploadedFile
+      def initialize(path_or_io, content_type = "text/plain", _binary = false, original_filename: nil)
+        if path_or_io.is_a?(String)
+          data = File.binread(path_or_io)
+          name = original_filename || File.basename(path_or_io)
+          super(data, name, content_type)
+        else
+          name = original_filename || (path_or_io.respond_to?(:path) ? File.basename(path_or_io.path) : "upload")
+          super(path_or_io.read, name, content_type)
+        end
+      end
+    end
+  end
+end
+
+# CRuby `ActiveJob::TestHelper#enqueued_jobs` / `#performed_jobs` with nested
+# closure-binding unwrapping (so wrappers around `work` such as deserialization
+# context guards do not hide `perform_later`'s captured arguments) and trailing
+# default `nil` optional-argument trimming.
+module ActiveJob
+  PERFORMED_CRUBY = []
+
+  class << self
+    def __rh_unwrap_held_binding(work)
+      return nil unless work.respond_to?(:binding)
+      b = work.binding
+      depth = 0
+      while depth < 8 && b.local_variable_defined?(:work)
+        inner = b.local_variable_get(:work)
+        break unless inner.respond_to?(:binding) && !inner.equal?(work)
+        work = inner
+        b = inner.binding
+        depth += 1
+      end
+      b
+    rescue StandardError
+      nil
+    end
+
+    def __rh_extract_held_args(klass, work)
+      b = __rh_unwrap_held_binding(work)
+      return [] if b.nil?
+      if klass.is_a?(Class) && klass.respond_to?(:perform_later)
+        params = klass.method(:perform_later).parameters
+        pos = []
+        opt_flags = []
+        kwargs = {}
+        params.each do |kind, pname|
+          next unless pname && b.local_variable_defined?(pname)
+          val = b.local_variable_get(pname)
+          case kind
+          when :req
+            pos << val
+            opt_flags << false
+          when :opt
+            pos << val
+            opt_flags << true
+          when :rest
+            Array(val).each do |item|
+              pos << item
+              opt_flags << false
+            end
+          when :keyreq
+            kwargs[pname] = val
+          when :key
+            kwargs[pname] = val unless val.nil?
+          when :keyrest
+            kwargs.merge!(val) if val.is_a?(Hash)
+          end
+        end
+        while !pos.empty? && opt_flags.last && pos.last.nil?
+          pos.pop
+          opt_flags.pop
+        end
+        pos << kwargs unless kwargs.empty?
+        pos
+      else
+        b.local_variables.map { |pname| b.local_variable_get(pname) }
+      end
+    rescue StandardError
+      []
+    end
+
+    def __rh_cruby_job_entry(name, at, work)
+      klass = begin
+        Object.const_get(name)
+      rescue NameError
+        name
+      end
+      args = __rh_extract_held_args(klass, work)
+      scheduled = at && at > 0.0 ? at : nil
+      serialized_args = if defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:serialize)
+        begin
+          ActiveJob::Arguments.serialize(args)
+        rescue StandardError
+          args
+        end
+      else
+        args
+      end
+      {
+        job: klass,
+        "job_class" => name,
+        args: args,
+        "arguments" => serialized_args,
+        at: scheduled,
+        "at" => scheduled,
+        "scheduled_at" => (scheduled ? Time.at(scheduled).utc.iso8601(9) : nil)
+      }
+    end
+
+    unless method_defined?(:__rh_shared_perform_held)
+      alias_method :__rh_shared_perform_held, :perform_held
+
+      def perform_held(only)
+        ran = 0
+        i = 0
+        limit = HELD.length
+        while i < limit && i < HELD.length
+          if only.empty? || only.include?(HELD_NAMES[i])
+            name = HELD_NAMES[i]
+            at = HELD_AT[i]
+            work = HELD[i]
+            entry = __rh_cruby_job_entry(name, at, work)
+            HELD.delete_at(i)
+            HELD_NAMES.delete_at(i)
+            HELD_AT.delete_at(i)
+            limit -= 1
+            work.call
+            PERFORMED_CRUBY << entry
+            ran += 1
+          else
+            i += 1
+          end
+        end
+        ran
+      end
+    end
+  end
+
+  module TestHelper
+    unless method_defined?(:enqueued_jobs)
+      def enqueued_jobs
+        entries = []
+        i = 0
+        while i < ActiveJob::HELD_NAMES.length
+          entries << ActiveJob.__rh_cruby_job_entry(
+            ActiveJob::HELD_NAMES[i],
+            ActiveJob::HELD_AT[i],
+            ActiveJob::HELD[i]
+          )
+          i += 1
+        end
+        entries
+      end
+
+      def performed_jobs
+        ActiveJob::PERFORMED_CRUBY.dup
+      end
+
+      def clear_performed_jobs
+        ActiveJob::PERFORMED_CRUBY.clear
+      end
     end
   end
 end

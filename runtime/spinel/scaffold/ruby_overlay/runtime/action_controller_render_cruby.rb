@@ -42,6 +42,26 @@ module ActionController
         super(resolved_body, status: status, content_type: content_type, location: location)
       end
     end
+
+    # CRuby `ActionController::Base#render_unsupported_browser`: render
+    # `public/406-unsupported-browser.html` with status 406 and emit
+    # `render_template.action_view` like Rails' ActionPack default
+    # `allow_browser` block (for both HTML and JSON requests).
+    def render_unsupported_browser
+      raise AbstractController::DoubleRenderError if @_performed
+      started = ActiveSupport::Notifications.render_start
+      path = if defined?(Rails) && Rails.respond_to?(:root) && Rails.root
+        Rails.root.join("public/406-unsupported-browser.html").to_s
+      else
+        "public/406-unsupported-browser.html"
+      end
+      @_status = 406
+      @_body = File.file?(path) ? File.read(path) : ""
+      @_content_type = "text/html; charset=utf-8"
+      @_performed = true
+      ActiveSupport::Notifications.render_finish("render_template.action_view".freeze, path, started)
+      nil
+    end
   end
 
   Base.prepend(RenderBodyKwargCruby) if defined?(Base)
@@ -79,12 +99,16 @@ if defined?(Turbo::StreamsChannel)
       alias_method :__rh_orig_broadcast_render_to, :broadcast_render_to if method_defined?(:broadcast_render_to)
     end
 
-    def broadcast_render_to(stream, partial: nil, locals: {}, **opts)
+    def broadcast_render_to(*streamables, partial: nil, locals: {}, **opts)
         return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
+        parts = streamables.flatten.reject do |streamable|
+          streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
+        end
+        return nil if parts.empty?
         stream_name = if defined?(Turbo::Streams::StreamName) && Turbo::Streams::StreamName.respond_to?(:stream_name_from)
-          Turbo::Streams::StreamName.stream_name_from(stream)
+          Turbo::Streams::StreamName.stream_name_from(parts)
         else
-          stream.to_s
+          parts.map(&:to_s).join(":")
         end
         prev_rendering = Thread.current[:view_broadcast_rendering]
         prev_controller = defined?(ActionController::Current) ? ActionController::Current.controller : nil
@@ -103,7 +127,7 @@ if defined?(Turbo::StreamsChannel)
             ActionController::Current.controller = prev_controller
           end
         end
-        return __rh_orig_broadcast_render_to(stream, partial: partial, locals: locals, **opts) if html.nil? && respond_to?(:__rh_orig_broadcast_render_to, true)
+        return __rh_orig_broadcast_render_to(*streamables, partial: partial, locals: locals, **opts) if html.nil? && respond_to?(:__rh_orig_broadcast_render_to, true)
         return nil if html.nil?
 
         matched = false
@@ -130,9 +154,9 @@ if defined?(Turbo::StreamsChannel)
         nil
       end
 
-      def broadcast_render_later_to(stream, partial: nil, locals: {}, **opts)
+      def broadcast_render_later_to(*streamables, partial: nil, locals: {}, **opts)
         return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
-        broadcast_render_to(stream, partial: partial, locals: locals, **opts)
+        broadcast_render_to(*streamables, partial: partial, locals: locals, **opts)
       end
 
       private
@@ -290,15 +314,9 @@ module GlobalID
     end
 
     module CustomLocatorDispatch
-      def use(app, locator = nil, &block)
-        @__rh_custom_locators ||= {}
-        key = app.to_s.downcase
-        @__rh_custom_locators[key] = locator || block
-      end
-
+      # Not a registry of its own: `ActionText::Attachable.locate` and `locators.delete` use `active_record_bang.rb`'s.
       def _rh_custom_locator_for(app_name)
-        return nil unless instance_variable_defined?(:@__rh_custom_locators) && @__rh_custom_locators
-        @__rh_custom_locators[app_name.to_s.downcase]
+        find_locator(app_name)
       end
 
       def _rh_dispatch_custom_locator(app_name, model_name, model_id, options = {})
@@ -317,8 +335,8 @@ module GlobalID
       def locate(gid_param, only: nil, **options)
         uri_str = if gid_param.respond_to?(:uri)
           gid_param.uri.to_s
-        elsif gid_param.is_a?(String) && gid_param.start_with?("gid://")
-          gid_param
+        elsif gid_param.respond_to?(:to_s) && gid_param.to_s.start_with?("gid://")
+          gid_param.to_s
         end
         if uri_str
           parts = uri_str.delete_prefix("gid://").split("/", 3)
@@ -345,7 +363,7 @@ module GlobalID
           return nil
         end
         parts = respond_to?(:parts_from) ? parts_from(gid_param) : nil
-        if parts && parts.length >= 3 && parts[1] == only.name
+        if parts && parts.length >= 3 && Array(only).any? { |c| c.name == parts[1] }
           res = _rh_dispatch_custom_locator(parts[0], parts[1], parts[2], options)
           return res unless res.equal?(:__rh_no_custom_locator)
         end

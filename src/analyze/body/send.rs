@@ -283,11 +283,8 @@ impl<'a> BodyTyper<'a> {
     /// block-less `count` whose receiver chain contains `group(...)`,
     /// walking the same refiners (`having`, `distinct`, `select`, …) —
     /// so the type this reports and the method the lowering actually
-    /// emits cannot disagree. Widening one without the other is the
-    /// failure mode to avoid: `sum`/`average`/`minimum`/`maximum`
-    /// switch to a grouped Hash in Rails too, but no `group_sum`
-    /// lowering or runtime method exists, so typing them here would
-    /// trade a false error for a false PASS.
+    /// emits cannot disagree. `average` switches to a grouped Hash in
+    /// Rails too, but no runtime method answers it.
     ///
     /// The key type is the grouped COLUMN's, read off the schema the
     /// same way `column_projection` does — `group(:feed_id).count.keys`
@@ -303,7 +300,12 @@ impl<'a> BodyTyper<'a> {
         args: &[Expr],
         block: Option<&Expr>,
     ) -> Option<Ty> {
-        if method.as_str() != "count" || !args.is_empty() || block.is_some() {
+        let counts = match method.as_str() {
+            "count" => args.is_empty() || crate::lower::group_count::takes_column(args),
+            "size" => args.is_empty(),
+            _ => false,
+        };
+        if !counts || block.is_some() {
             return None;
         }
         self.grouped_count_hash(recv?, recv_ty?)
@@ -428,8 +430,8 @@ impl<'a> BodyTyper<'a> {
     /// Schema-indexed type for `Model.sum(:column)` / `relation.sum(:column)`.
     /// Integer and bigint columns return `Integer` (never nil: `sum_integer`
     /// casts empty SQL SUM to 0); float/decimal columns and SQL string
-    /// expressions return `Float`. Grouped chains stay `None` because
-    /// `Relation#sum` does not implement `GROUP BY` yet.
+    /// expressions return `Float`. A grouped chain answers a Hash of those
+    /// (`lower::group_count` renames it to `group_sum`).
     pub(super) fn relation_sum_ty(
         &self,
         recv: Option<&Expr>,
@@ -457,13 +459,19 @@ impl<'a> BodyTyper<'a> {
             }
             _ => return None,
         };
-        if recv.and_then(Self::group_args_in_count_chain).is_some() {
-            return None;
+        if let Some(group_args) = recv.and_then(Self::group_args_in_count_chain) {
+            let value = self.classes().get(model).and_then(|cls| self.sum_column_ty(cls, column_arg)).unwrap_or(Ty::Float);
+            let key = self.schema_grouped_key_ty(model, group_args).unwrap_or(Ty::Untyped);
+            return Some(Ty::Hash { key: std::sync::Arc::new(key), value: std::sync::Arc::new(value) });
         }
         if !is_const_class && !recv.is_some_and(|expr| self.direct_relation_chain(expr, model, instance_self)) {
             return None;
         }
-        let cls = self.classes().get(model)?;
+        self.sum_column_ty(self.classes().get(model)?, column_arg)
+    }
+
+    /// What one sum over `column_arg` of `cls`'s table answers.
+    fn sum_column_ty(&self, cls: &ClassInfo, column_arg: &Expr) -> Option<Ty> {
         if cls.attributes.fields.is_empty() {
             return None;
         }
@@ -1701,22 +1709,9 @@ impl<'a> BodyTyper<'a> {
     /// `method_missing`'s, or an untyped one) rather than absent.
     fn descendant_instance_answers_known(&self, of: &ClassId, method: &Symbol) -> Option<Vec<Ty>> {
         let classes = self.classes();
-        let below = |id: &ClassId| {
-            let mut seen = crate::det::HashSet::default();
-            let mut current = classes.get(id).and_then(|c| c.parent.clone());
-            while let Some(p) = current {
-                if &p == of {
-                    return true;
-                }
-                if !seen.insert(p.clone()) {
-                    break;
-                }
-                current = classes.get(&p).and_then(|c| c.parent.clone());
-            }
-            false
-        };
         let mut out: Vec<Ty> = Vec::new();
-        for (id, cls) in classes.iter().filter(|(id, _)| below(id)) {
+        for id in self.strict_descendants(of).iter() {
+            let Some(cls) = classes.get(id) else { continue };
             // Not a subclass whose answer comes from a module it mixes in: dispatch reads it in an order this does not.
             if !cls.instance_methods.contains_key(method) && cls.includes.iter().any(|m| self.lookup_in_module(m, method).is_some()) {
                 return None;
@@ -2274,7 +2269,12 @@ impl<'a> BodyTyper<'a> {
         // runtime answers a Relation, and `lower::enumerable_ext` reads
         // the untyped half of `rel.presence || [x]` as its sign that
         // the value may be either.
-        if method.as_str() == "presence" {
+        //
+        // A class defining its own `presence` (a helper taking the value,
+        // `presence(str)`) is not ActiveSupport's: its declaration answers.
+        // ActiveSupport's takes no argument, so a call given one is never
+        // it, even before the owner's method table is complete.
+        if method.as_str() == "presence" && args.is_empty() && !self.owns_operator(recv_ty, method, !instance_receiver) {
             if let Some(ty) = recv_ty.filter(|ty| {
                 !matches!(ty, Ty::Var { .. } | Ty::Array { .. } | Ty::Untyped)
             }) {
@@ -2415,7 +2415,10 @@ impl<'a> BodyTyper<'a> {
         // Universal Ruby methods — available on every object regardless
         // of receiver type. Resolved first so `nil?`, `is_a?`, etc.
         // don't fall through to per-type method tables that would miss.
-        if let Some(ty) = universal_method(method) {
+        // Not a class's own `presence`, whose declaration says what it answers.
+        if !(method.as_str() == "presence" && self.owns_operator(recv_ty, method, !instance_receiver))
+            && let Some(ty) = universal_method(method)
+        {
             return ty;
         }
         // Captured before the match: the `Ty::Class { id, args }` arm
@@ -2946,6 +2949,24 @@ impl<'a> BodyTyper<'a> {
                     }
                     if !kernel_class_side && !class_dynamic_finder && let Some(ty) = cls.instance_methods.get(method) {
                         if !controller_writer || instance_receiver {
+                            // `Data#to_h { |k, v| [k2, v2] }` returns a Hash keyed
+                            // by the block's pair, not the no-block Symbol-keyed Hash.
+                            if method.as_str() == "to_h"
+                                && let Some(ret) = block_ret
+                                && cls.parent.as_ref().is_some_and(|p| p.0.as_str() == "Data")
+                                && matches!(ty, Ty::Hash { key, .. } if **key == Ty::Sym)
+                            {
+                                return match to_h_pair_types(ret) {
+                                    Some((k, v)) => Ty::Hash {
+                                        key: std::sync::Arc::new(k),
+                                        value: std::sync::Arc::new(v),
+                                    },
+                                    None => Ty::Hash {
+                                        key: std::sync::Arc::new(Ty::Untyped),
+                                        value: std::sync::Arc::new(Ty::Untyped),
+                                    },
+                                };
+                            }
                             return unwrap_fn_ret(&subst(ty));
                         }
 
@@ -4507,6 +4528,13 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         "grep" | "grep_v" => Ty::Array { elem: std::sync::Arc::new(block_ret.cloned().unwrap_or_else(|| elem.clone())) },
         // ActiveSupport's `extract_options!` (`lower::enumerable_ext`): the trailing Hash it removes, or a new one.
         "extract_options!" => Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) },
+        // ActiveSupport's groupings (`lower::core_ext_calls`). Not the element's own type: a short group is filled with nil or the argument.
+        // With a block it answers the padded list, not the groups.
+        "in_groups_of" if block_ret.is_some() => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
+        "in_groups" | "in_groups_of" => {
+            Ty::Array { elem: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }) }
+        }
+        "split" => Ty::Array { elem: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(elem.clone()) }) },
         "each" | "reverse_each" | "select" | "filter" | "find_all" | "reject" | "shuffle"
         | "sort" | "sort_by" | "reverse" | "compact" | "uniq"
         // `drop`/`take` (and their block forms) return a same-element
@@ -5197,7 +5225,8 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         | "foreign_key"
         | "parameterize" | "truncate" | "truncate_words" | "truncate_bytes"
         | "squish" | "remove" | "indent" | "strip_heredoc"
-        | "html_safe" | "to_query" | "to_param" => Ty::Str,
+        | "html_safe" | "to_query" | "to_param" | "to" => Ty::Str,
+        "at" | "from" => Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
         "constantize" | "safe_constantize" => unknown(),
         // JSON encoding is provided by the Ruby runtime; the other
         // ActiveSupport conversions need their own shared implementations.
@@ -5324,6 +5353,7 @@ pub(super) fn int_method(method: &Symbol) -> Ty {
         "in_time_zone" => Ty::Time,
         // Common Int formatters from ActiveSupport.
         "ordinalize" | "ordinal" => Ty::Str,
+        "multiple_of?" => Ty::Bool,
         _ => unknown(),
     }
 }

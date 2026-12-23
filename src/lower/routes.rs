@@ -623,7 +623,13 @@ impl Ctx {
     /// An explicit `defaults: { format: }` first, then a scope's `format: "json"` unless the route named its own.
     fn default_format_for(&self, own_format_option: bool) -> Option<Symbol> {
         let last = |key: &str| self.param_defaults.iter().rev().find(|(n, _)| n == key).map(|(_, (v, _))| Symbol::from(v.as_str()));
-        last("format").or_else(|| if own_format_option { None } else { last(SCOPE_FORMAT_KEY) })
+        last("format").or_else(|| {
+            if own_format_option {
+                None
+            } else {
+                last(SCOPE_FORMAT_KEY).filter(|fmt| fmt.as_str() != crate::dialect::FORMAT_NONE)
+            }
+        })
     }
 
     /// `account_bot_` — every enclosing level's singular, in order.

@@ -447,7 +447,9 @@ module ActiveSupport
   # "ar_messages" or "am_messages" (<scope>.errors.messages.<kind>),
   # "attributes.<attr>" (errors.attributes.<attr>.<kind>) and "messages"
   # (errors.messages.<kind>), each with ".one" / ".other" / ".zero" plural
-  # forms. A String `message` is used as given. The attribute is named by
+  # forms. A String `message` is used as given; `options["message"]` stands
+  # in for all but the model's own text for that attribute, as in Rails.
+  # The attribute is named by
   # the model's translated names (`names`), else humanized. Answers the
   # error's detail; the call site pushes it and its full message onto the
   # record's errors.
@@ -455,6 +457,8 @@ module ActiveSupport
     count = options["count"]
     if kind.nil?
       template = message.to_s
+    elsif options.key?("message")
+      template = error_template(overrides, name + "." + kind, count) || options["message"].to_s
     else
       scoped = overrides["__scope"] == "activemodel" ? "am_messages" : "ar_messages"
       template = error_template(overrides, name + "." + kind, count) ||
@@ -471,14 +475,19 @@ module ActiveSupport
     # winning.
     unless kind.nil?
       values = { "attribute" => human, "model" => names.key?("__model") ? names["__model"].to_s : "" }
+      values["value"] = options["__value"].to_s if options.key?("__value")
       options.each { |key, value| values[key] = value }
       text = interpolate(template, values)
     end
+    # Rails compares an error's options without these.
+    implied = 0
+    implied += 1 if options.key?("message")
+    implied += 1 if options.key?("__value")
     full = text
     unless name == "base"
       full = before + human + between + text + after
     end
-    ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.empty?)
+    ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.length == implied)
   end
 
   # I18n's interpolation, in one pass as its `gsub` makes: each `%{name}`
@@ -760,6 +769,111 @@ module ActiveSupport
     return list.map { |element| keys.map { |key| element[key] } } if keys.length > 1
 
     list.map { |element| element[keys[0]] }
+  end
+
+  # The receiver-first forms of ActiveSupport's Array, String, Hash and Integer methods (`lower::core_ext_calls`).
+  def self.array_from(list, position)
+    list[position, list.length] || []
+  end
+
+  def self.array_to(list, position)
+    return list.take(position + 1) if position >= 0
+
+    list[0..position] || []
+  end
+
+  def self.in_groups_of(list, number, fill_with = nil)
+    raise ArgumentError, "Group size must be a positive integer, was #{number.inspect}" if number.to_i <= 0
+
+    # `to_a` here and below: the list may be a Relation, which Rails has delegate these to its records.
+    padded = list.to_a.dup
+    unless fill_with == false
+      while padded.length % number != 0
+        padded << fill_with
+      end
+    end
+    groups = padded.each_slice(number).to_a
+    return groups unless block_given?
+
+    groups.each { |group| yield group }
+    padded
+  end
+
+  def self.in_groups(list, number, fill_with = nil)
+    list = list.to_a
+    division = list.length / number
+    modulo = list.length % number
+    groups = []
+    start = 0
+    number.times do |index|
+      length = division + (modulo > 0 && modulo > index ? 1 : 0)
+      group = list[start, length] || []
+      group << fill_with if fill_with != false && modulo > 0 && length == division
+      groups << group
+      start = start + length
+    end
+    groups.each { |group| yield group } if block_given?
+    groups
+  end
+
+  def self.array_split(list, value = nil)
+    array_split_by(list) { |element| element == value }
+  end
+
+  def self.array_split_by(list)
+    groups = []
+    group = []
+    # Not the list itself: the block may change it, and Rails walks a copy.
+    list.to_a.dup.each do |element|
+      if yield element
+        groups << group
+        group = []
+      else
+        group << element
+      end
+    end
+    groups << group
+  end
+
+  def self.array_extract!(list)
+    extracted = []
+    list.reject! do |element|
+      taken = yield element
+      extracted << element if taken
+      taken
+    end
+    extracted
+  end
+
+  def self.in_order_of(list, series, filter)
+    return list.sort_by { |element| series.index(yield(element)) || series.length } unless filter
+
+    groups = list.group_by { |element| yield element }
+    ordered = []
+    series.each { |value| ordered.concat(groups[value] || []) }
+    ordered
+  end
+
+  def self.string_from(text, position)
+    text[position, text.length]
+  end
+
+  def self.string_to(text, position)
+    position = position + text.length if position < 0
+    text[0, position + 1] || +""
+  end
+
+  def self.hash_slice!(hash, keys)
+    omitted = hash.except(*keys)
+    kept = hash.slice(*keys)
+    # Not `replace`: it takes the default of the Hash it is given.
+    hash.clear
+    kept.each { |key, value| hash[key] = value }
+    omitted
+  end
+
+  def self.multiple_of?(number, divisor)
+    divisor == 0 ? number == 0 : number % divisor == 0
   end
 
   # AS `Enumerable#many?`: the materialized no-block form is a length
@@ -2244,11 +2358,11 @@ module ActiveSupport
   end
 
   # Not `number.to_s` with commas everywhere: only an all-digit integer part takes them, so `1.0e+20` and `Infinity` pass through.
-  def self.number_delimited(number)
+  def self.number_delimited(number, delimiter = ",", separator = ".")
     text = number.to_s
     dot_at = text.index(".")
     int = dot_at.nil? ? text : text[0, dot_at].to_s
-    rest = dot_at.nil? ? "" : text[dot_at, text.length - dot_at].to_s
+    rest = dot_at.nil? ? "" : text[dot_at + 1, text.length - dot_at - 1].to_s
     sign = int.start_with?("-") ? "-" : ""
     digits = sign == "" ? int : int[1, int.length - 1].to_s
     return text unless digits.match?(/\A\d+\z/)
@@ -2256,11 +2370,12 @@ module ActiveSupport
     i = 0
     n = digits.length
     while i < n
-      out << "," if i > 0 && (n - i) % 3 == 0
+      out << delimiter if i > 0 && (n - i) % 3 == 0
       out << digits[i]
       i = i + 1
     end
-    sign + out + rest
+    frac = dot_at.nil? ? "" : separator + rest
+    sign + out + frac
   end
 
   # bigdecimal/util's `String#to_d` (`BigDecimal.interpret_loosely`): leading whitespace skipped, a sign, then the
@@ -2456,6 +2571,11 @@ module ActiveSupport
     def now
       t = Time.now
       ActiveSupport.present_in_zone(t, @data)
+    end
+
+    # Rails' `TimeZone#at(secs)`: the epoch instant presented in this zone.
+    def at(secs)
+      ActiveSupport.present_in_zone(Time.at(secs), @data)
     end
 
     # Rails' `TimeZone#iso8601(str)`: an ISO 8601 date and time read in
