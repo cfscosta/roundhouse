@@ -9167,36 +9167,6 @@ const CONCERN_MODEL_MACROS: &[&str] = &[
 
 /// Unclaimed direct `included do` statements run in each includer's
 /// class body. Visibility and definition statements keep their refusal.
-/// `self.table_name = …` and the other Active Record class settings, alone or under a modifier `if` (Doorkeeper's
-/// `self.strict_loading_by_default = false if respond_to?(:strict_loading_by_default)`): a carried statement that
-/// writes a setting and defines no method, so it cannot change an accessor the block carries beside it.
-fn writes_a_framework_class_setting(item: &crate::dialect::ModelBodyItem) -> bool {
-    use crate::expr::{ExprNode, Literal};
-    const SETTINGS: &[&str] = &[
-        "table_name=", "primary_key=", "inheritance_column=", "abstract_class=", "strict_loading_by_default=",
-        "ignored_columns=", "record_timestamps=", "store_full_sti_class=", "sequence_name=", "table_name_prefix=",
-        "table_name_suffix=", "implicit_order_column=", "lock_optimistically=", "locking_column=",
-    ];
-    fn setting(e: &crate::expr::Expr) -> bool {
-        match &*e.node {
-            ExprNode::Send { recv: Some(r), method, block: None, .. } => matches!(&*r.node, ExprNode::SelfRef) && SETTINGS.contains(&method.as_str()),
-            ExprNode::If { cond, then_branch, else_branch } => {
-                let empty = match &*else_branch.node {
-                    ExprNode::Lit { value: Literal::Nil } => true,
-                    ExprNode::Seq { exprs } => exprs.is_empty(),
-                    _ => false,
-                };
-                empty
-                    && setting(then_branch)
-                    && matches!(&*cond.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "respond_to?")
-            }
-            _ => false,
-        }
-    }
-    let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { return false };
-    setting(expr)
-}
-
 fn carries_to_includer(item: &crate::dialect::ModelBodyItem) -> bool {
     use crate::expr::ExprNode;
     let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { return false };
@@ -9511,6 +9481,10 @@ pub(in crate::ingest) struct ConcernModelScan {
     /// controller splice leaves a hook's alias out where another statement
     /// may define its name (#2349).
     pub hook_definers: Vec<(ClassId, Vec<(Option<Symbol>, Span)>)>,
+    /// The statements of a Concern's `included do` that the items above
+    /// leave out, keyed by module: each is an error on a model that
+    /// includes the module (`included_blocks::finish`).
+    pub dropped: Vec<(ClassId, Vec<Span>)>,
 }
 
 /// Same as [`ingest_concern_model_items`], with the app-wide constant
@@ -9537,6 +9511,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
     let mut prepended_out: Vec<(ClassId, Vec<ModelBodyItem>)> = Vec::new();
     let mut hook_aliases_out: Vec<(ClassId, Vec<Expr>)> = Vec::new();
     let mut hook_definers_out: Vec<(ClassId, Vec<(Option<Symbol>, Span)>)> = Vec::new();
+    let mut dropped_out: Vec<(ClassId, Vec<Span>)> = Vec::new();
     for (scope, module) in find_all_modules_with_scope(&root) {
         let Some(name_path) = module_name_path(&module) else { continue };
         let mut full_path: Vec<String> = scope.clone();
@@ -9582,6 +9557,8 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         let mut prepended_items: Vec<ModelBodyItem> = Vec::new();
         let mut hook_aliases: Vec<Expr> = Vec::new();
         let mut hook_definers: Vec<(Option<Symbol>, Span)> = Vec::new();
+        // The `included do` statements no includer model is given.
+        let mut dropped: Vec<Span> = Vec::new();
         for stmt in flatten_statements(body) {
             let Some(call) = stmt.as_call_node() else { continue };
             if call.receiver().is_some() {
@@ -9603,8 +9580,11 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                 hook_definers.extend(hook_statement_definers(&direct, file));
             }
             let _named = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::named_only(&direct));
+            let loop_visibility = super::define_method_loop::named_visibility(&direct);
             let block_start = items.len();
             let mut unclaimed = false;
+            // The names the block's `def`s define.
+            let mut defined: Vec<Symbol> = Vec::new();
             let mut stmts = Vec::new();
             walk_concern_dsl(block.body().unwrap(), &id, file, &concern_consts, &mut stmts);
             for dsl in stmts {
@@ -9711,6 +9691,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                         Err(err) => {
                             super::survey::record(&err);
                             unclaimed = true;
+                            dropped.extend((!prepended).then(|| super::util::node_span(&inner, file)));
                             continue;
                         }
                     }
@@ -9758,6 +9739,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                         Err(err) => {
                             super::survey::record(&err);
                             unclaimed = true;
+                            dropped.extend((!prepended).then(|| super::util::node_span(&inner, file)));
                             continue;
                         }
                     }
@@ -9773,6 +9755,32 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     && inner.as_singleton_class_node().is_some_and(|sc| sc.expression().as_self_node().is_some() && only_defs(sc.body()))
                 {
                     continue;
+                }
+                // What a model's own body reads beyond one call per item
+                // (`class << self`, `alias`, a `define_method` loop), read the
+                // same way: the block runs as the includer's class body.
+                if is_concern && is_direct && !prepended {
+                    let read = super::model::read_body_form(&inner, &inner, &id, file, &items[block_start..], block_visibility.as_ref(), &loop_visibility);
+                    match read {
+                        Some(Ok(read)) => {
+                            // The controller splice claims the alias itself.
+                            if let Some(call) = inner.as_call_node()
+                                && let Ok(expr) = super::expr::ingest_expr(&call.as_node(), file)
+                                && is_literal_alias_method(&expr)
+                            {
+                                hook_aliases.push(expr);
+                            }
+                            items.extend(read);
+                            continue;
+                        }
+                        Some(Err(err)) => {
+                            super::survey::record(&err);
+                            unclaimed = true;
+                            dropped.extend((!prepended).then(|| super::util::node_span(&inner, file)));
+                            continue;
+                        }
+                        None => {}
+                    }
                 }
                 match super::model::ingest_model_body_items(&inner, &id, file, Vec::new(), None, &concern_consts) {
                     Ok(parsed) => {
@@ -9808,10 +9816,18 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                                     } else if matches!(&item, ModelBodyItem::Unknown { expr, .. }
                                         if matches!(&*expr.node, crate::expr::ExprNode::Lit { .. }))
                                     {
+                                    } else if is_concern && is_direct && super::visibility::conditional_definition(&inner).is_some() {
+                                        // A conditional definition, as a model's
+                                        // own body refuses it (`model::ingest_model`):
+                                        // only one branch defines what it holds.
+                                        unclaimed = true;
+                                        dropped.extend((!prepended).then(|| super::util::node_span(&inner, file)));
                                     } else if is_concern && is_direct && carries_to_includer(&item) {
-                                        // General class-body replay is not available
-                                        // here. Keep accessor admission conservative.
-                                        unclaimed |= !writes_a_framework_class_setting(&item);
+                                        // Carried in the block's order, where the
+                                        // `include` stands, as the includer's body
+                                        // would run it: an accessor beside it is
+                                        // as admitted as one beside the same
+                                        // statement written in the body.
                                         items.push(item);
                                     } else {
                                         if is_concern && is_direct && !prepended
@@ -9821,6 +9837,13 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                                             hook_aliases.push(expr.clone());
                                         }
                                         unclaimed = true;
+                                        // A bare marker's effect is the block's
+                                        // `def`s' visibility, which they carry
+                                        // (`block_visibility`).
+                                        let marker = inner.as_call_node().is_some_and(|c| super::visibility::marker(&c) && c.arguments().is_none());
+                                        if !prepended && !marker {
+                                            dropped.push(super::util::node_span(&inner, file));
+                                        }
                                     }
                                 }
                                 // A direct `def` is `class_eval`ed on each
@@ -9835,10 +9858,9 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                                     if let Some(visibility) = &block_visibility {
                                         visibility.apply(&inner, method);
                                     }
+                                    // An accessor of its name is redefined.
+                                    defined.push(method.name.clone());
                                     items.push(item);
-                                    // Still unclaimed for a carried accessor:
-                                    // the def may redefine it.
-                                    unclaimed = true;
                                 }
                                 _ => unclaimed = true,
                             }
@@ -9847,15 +9869,26 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     Err(err) => {
                         super::survey::record(&err);
                         unclaimed = true;
+                        dropped.extend((!prepended).then(|| super::util::node_span(&inner, file)));
                     }
                 }
             }
             // A dropped statement can alter a carried accessor's
             // visibility or definition. Defer the refusal until a
             // model actually includes it; dormant blocks stay inert.
-            if unclaimed && items[block_start..].iter().any(is_candidate) {
+            if (unclaimed || !defined.is_empty()) && items[block_start..].iter().any(is_candidate) {
+                let redefines = |item: &ModelBodyItem| {
+                    let ModelBodyItem::Unknown { expr, .. } = item else { return true };
+                    let crate::expr::ExprNode::Send { args, .. } = &*expr.node else { return true };
+                    args.iter().any(|arg| match &*arg.node {
+                        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => {
+                            defined.iter().any(|d| d == value || d.as_str() == format!("{}=", value.as_str()))
+                        }
+                        _ => true,
+                    })
+                };
                 for item in &mut items[block_start..] {
-                    if is_candidate(item) {
+                    if is_candidate(item) && (unclaimed || redefines(item)) {
                         decline(item, "alongside unmodeled included-block statements is not supported");
                     }
                 }
@@ -9879,6 +9912,9 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         if !hook_definers.is_empty() {
             hook_definers_out.push((id.clone(), hook_definers));
         }
+        if !dropped.is_empty() {
+            dropped_out.push((id.clone(), dropped));
+        }
         if !items.is_empty() {
             out.push((id, items));
         }
@@ -9891,6 +9927,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         prepended: prepended_out,
         hook_aliases: hook_aliases_out,
         hook_definers: hook_definers_out,
+        dropped: dropped_out,
     }
 }
 

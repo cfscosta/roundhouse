@@ -976,6 +976,10 @@ pub struct App {
     /// name (#2349).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub concern_hook_definers: HashMap<ClassId, Vec<(Option<Symbol>, Span)>>,
+    /// The statements of each Concern's `included do` that a model including
+    /// it is not given ([`crate::ingest`]'s concern scan), reported there.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub concern_dropped: HashMap<ClassId, Vec<Span>>,
     /// Where each class that isn't a model runs its Concerns' `included do`
     /// blocks, in run order. What a block gave the class keeps the
     /// Concern's spans, whose offsets are another file's: anything that
@@ -1855,6 +1859,7 @@ impl App {
             concern_prepended_items: HashMap::default(),
             concern_hook_aliases: HashMap::default(),
             concern_hook_definers: HashMap::default(),
+            concern_dropped: HashMap::default(),
             included_blocks: HashMap::default(),
             concern_included_redefs: HashMap::default(),
             validates_with_guards: Vec::new(),

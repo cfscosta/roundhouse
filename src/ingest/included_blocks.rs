@@ -764,24 +764,55 @@ pub(super) fn finish(app: &mut App, carried: &Carried) {
             ),
         ));
     }
-    let mut hosts: HashSet<ClassId> = HashSet::default();
+    // A model reads its Concerns' blocks through the concern scan, which
+    // gives it every statement but those it records as dropped: each is
+    // reported on the model, as one the block runs there.
+    let mut models: HashMap<ClassId, ClassId> = HashMap::default();
     for model in &app.models {
-        hosts.extend(crate::analyze::model_includes(model));
+        for module in crate::analyze::model_includes(model) {
+            models.entry(module).or_insert_with(|| model.name.clone());
+        }
     }
+    for (module, model) in &models {
+        for span in app.concern_dropped.get(module).into_iter().flatten() {
+            if !reported.insert(*span) {
+                continue;
+            }
+            let line = statement_text(&app.sources, *span).unwrap_or_else(|| "a statement".to_string());
+            super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                *span,
+                None,
+                "included block statement",
+                format!(
+                    "`{line}` in a Concern's `included do` runs on `{}`, which includes it, and is not carried there, so its effect would be missing",
+                    model.0.as_str()
+                ),
+            ));
+        }
+    }
+    let mut controllers: HashSet<ClassId> = HashSet::default();
     for controller in &app.controllers {
-        hosts.extend(crate::analyze::controller_include_statements(controller).into_iter().flat_map(|(_, group)| group));
+        controllers.extend(crate::analyze::controller_include_statements(controller).into_iter().flat_map(|(_, group)| group));
     }
-    let items = &app.concern_model_items;
     for lc in app.library_classes.iter_mut().filter(|c| c.is_module) {
-        let hosted = hosts.contains(&lc.name);
-        let carried_item = |stmt: &Expr| items.get(&lc.name).into_iter().flatten().any(|item| stmt.span.contains(item.span()));
+        let hosted = models.contains_key(&lc.name);
+        // A controller takes only some of a block's statements, so the block stays for what reports the rest.
+        let by_controller = controllers.contains(&lc.name);
         lc.unknown_calls.retain(|call| {
             block_body(call).is_none()
+                || by_controller
                 || !(hosted || carried.blocks.contains(&call.span))
-                || (hosted && block_body(call).into_iter().flat_map(statements).any(|s| refused(s) || !(matches!(&*s.node, ExprNode::Lit { .. }) || carried_item(s))))
+                || (hosted && block_body(call).into_iter().flat_map(statements).any(refused))
                 || kept.iter().any(|stmt| call.span.contains(*stmt))
         });
     }
+}
+
+/// The source text of `span`, on one line, as an error names a statement.
+fn statement_text(sources: &[SourceFile], span: Span) -> Option<String> {
+    let file = sources.get((span.file.0 as usize).checked_sub(1)?)?;
+    let text = file.text.get(span.start as usize..span.end as usize)?;
+    Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// Whether ingest left a refusal in `e` (a nested `def`), which is

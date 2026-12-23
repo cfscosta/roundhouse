@@ -1,5 +1,6 @@
-//! What a Concern's `included do` runs on a plain class, one statement
-//! kind at a time and mixed. Every expected value is ActiveSupport 8.1's.
+//! What a Concern's `included do` runs on the class that includes it, a
+//! plain class or a model, one statement kind at a time and mixed. Every
+//! expected value is ActiveSupport 8.1's.
 
 use super::emit_and_run;
 use emit_and_run::Overlay;
@@ -153,18 +154,35 @@ fn a_carried_block_reports_nothing_dropped() {
     assert!(!warnings.iter().any(|w| w.message.contains("`included`")), "{warnings:#?}");
 }
 
-// The model path carries the scope and not the alias, and still says so.
+// A model is given what its own body would read, and what it is not given
+// is an error naming the statement.
 #[test]
-fn a_models_uncarried_statement_is_still_reported() {
-    let warned = |block: &str| {
-        app(block, "")
-            .write("app/models/host.rb", "class Host < ActiveRecord::Base\n  include Conc\nend\n")
-            .emit_warnings(roundhouse::project::BuildTarget::Ruby)
-            .iter()
-            .any(|w| w.message.contains("`included`"))
+fn a_models_uncarried_statement_is_an_error_naming_it() {
+    let errors = |block: &str| {
+        app(block, "").write("app/models/host.rb", "class Host < ActiveRecord::Base\n  include Conc\nend\n").check_errors()
     };
-    assert!(warned("    scope :named, -> { where(name: 1) }\n    alias_method :sort_of, :kind\n"));
-    assert!(!warned("    before_save :kind\n"));
+    let errors_of = errors("    scope :named, -> { where(name: 1) }\n    if ENV[\"LOUD\"]\n      self.table_name = \"loud\"\n    end\n");
+    assert!(errors_of.len() == 1 && errors_of[0].contains("if ENV[\"LOUD\"]") && errors_of[0].contains("Host"), "{errors_of:#?}");
+    assert!(errors("    before_save :kind\n").is_empty());
+}
+
+// The forms only a class body's walk reads (`class << self`, an
+// `alias_method` of the block's own `def`) and an accessor beside carried
+// statements reach a model as they would written in its body. (A keyword
+// `alias` here still stops ingest: the module's own walk reads the block as
+// an expression, which has no form for it.)
+#[test]
+fn a_models_block_reads_as_its_body_does() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/concerns/limited.rb",
+            "module Limited\n  extend ActiveSupport::Concern\n\n  included do\n    class_attribute :lim, default: 3\n    self.lim = 7\n    attr_accessor :note\n    class << self\n      attr_accessor :zed\n    end\n    def shout\n      \"hey\"\n    end\n    alias_method :yell, :shout\n    mattr_accessor :mode, default: :fast\n  end\nend\n",
+        )
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  include Limited\n")
+        .run_ruby(
+            "a = Article.new\na.note = 1\nArticle.zed = 4\nraise [a.note, Article.lim, Article.zed].inspect unless [a.note, Article.lim, Article.zed] == [1, 7, 4]\nraise a.yell.inspect unless a.yell == \"hey\"\nraise Article.mode.inspect unless Article.mode == :fast && a.mode == :fast\nputs \"ALL OK\"\n",
+        )
+        .assert_passes();
 }
 
 // The module defines the name too, where Ruby answers the block's.
@@ -209,4 +227,26 @@ fn a_models_blocks_run_in_rubys_order_after_what_the_model_declares_above() {
             "a = Article.new\na.valid?\nraise Article.steps.inspect unless Article.steps == [:two, :one]\nraise a.title.inspect unless a.title.start_with?(\"two one \")\nputs \"ALL OK\"\n",
         )
         .assert_passes();
+}
+
+// Controllers are not given these yet, so the block must still be reported.
+#[test]
+fn a_controllers_block_is_still_reported_as_dropped() {
+    let shared_with_a_model = "class Host < ActiveRecord::Base\n  include Limited\nend\n";
+    for host in [None, Some("class Host\n  include Limited\nend\n"), Some(shared_with_a_model)] {
+        let mut app = emit_and_run::empty_app()
+            .write(
+                "app/controllers/concerns/limited.rb",
+                "module Limited\n  extend ActiveSupport::Concern\n\n  included do\n    class_attribute :lim\n  end\nend\n",
+            )
+            .write(
+                "app/controllers/things_controller.rb",
+                "class ThingsController < ApplicationController\n  include Limited\nend\n",
+            );
+        if let Some(host) = host {
+            app = app.write("app/models/host.rb", host);
+        }
+        let warnings = app.emit_warnings(roundhouse::project::BuildTarget::Ruby);
+        assert!(warnings.iter().any(|w| w.message.contains("`included`")), "{host:?}: {warnings:#?}");
+    }
 }

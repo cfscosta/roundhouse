@@ -13245,7 +13245,7 @@ pub(super) fn append_concern_items(
     keep: impl Fn(&crate::ident::ClassId) -> bool,
 ) -> Vec<(crate::ident::ClassId, Vec<super::library_class::ConcernEnumDecl>)> {
     use super::library_class::ConcernModelScan;
-    let ConcernModelScan { items, enums, guarded, class_attrs, prepended, hook_aliases, hook_definers } = scan;
+    let ConcernModelScan { items, enums, guarded, class_attrs, prepended, hook_aliases, hook_definers, dropped } = scan;
     // A guarded item's `at` counts the unconditional items before it in
     // its own file; offset it by what earlier files already hold.
     for (id, items) in guarded.into_iter().filter(|(id, _)| keep(id)) {
@@ -13262,6 +13262,9 @@ pub(super) fn append_concern_items(
     }
     for (id, calls) in hook_aliases.into_iter().filter(|(id, _)| keep(id)) {
         app.concern_hook_aliases.entry(id).or_default().extend(calls);
+    }
+    for (id, spans) in dropped.into_iter().filter(|(id, _)| keep(id)) {
+        app.concern_dropped.entry(id).or_default().extend(spans);
     }
     for (id, definers) in hook_definers.into_iter().filter(|(id, _)| keep(id)) {
         app.concern_hook_definers.entry(id).or_default().extend(definers);

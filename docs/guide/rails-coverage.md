@@ -140,6 +140,18 @@ diagnostic corpus until its independent framework and Spinel gaps close.
 | Persistence | `create`, `save`, `update`, `destroy`, `new`/`build` | + `destroy!`, `increment!`, `update_columns`, transactions, dirty tracking predicates |
 | STI | — | `type` column dispatch, subclass scopes, `is_a?` on records; a subclass's own `validates`, bare-symbol callbacks and `attribute :column, default:` over the base table (a class-body declaration nothing models is reported) |
 
+**Concern blocks.** A Concern's `included do` runs on the class that
+includes it, at its `include`, in Ruby's order: `include A, B` runs B's
+block first, and a Concern that the Concern itself includes runs before
+it. On a model the statements are read as the model's own body would
+be, `class << self`, accessors, `define_method` loops and an
+`alias_method` of the block's own `def` included. On a plain class
+they are read as that class's body. A statement the includer is not
+given is an error that names it. A keyword `alias` in a model's
+Concern still stops ingest. A controller is given its Concerns'
+filters, delegates and aliases, and any other block statement is still
+a warning there.
+
 ### SQL identifier boundary
 
 Compiler-generated SQLite DDL, indexes, seeds and Arel/model CRUD quote
