@@ -461,6 +461,7 @@ class String
     base = ascii_only? ? self : gsub(TRANSLITERATE_RE, TRANSLITERATE_MAP)
     base = base.downcase unless preserve_case
     pattern = preserve_case ? /[^a-zA-Z0-9\-_]+/ : /[^a-z0-9\-_]+/
+    return base.gsub(pattern, "") if separator.nil? || separator.empty?
     if separator == "-"
       return base
         .gsub(pattern, "-")
@@ -473,6 +474,18 @@ class String
       .gsub(/#{sep_re}{2,}/, separator)
       .gsub(/\A#{sep_re}|#{sep_re}\z/, "")
   end
+end
+
+module ActiveSupport
+  # Delegate compiler-lowered `ActiveSupport.parameterize(str)` to CRuby's
+  # transliterating `String#parameterize` so accented Latin characters
+  # ("Cópia" -> "copia") match Rails' `ActiveSupport::Inflector.parameterize`.
+  def self.parameterize(str, separator: "-", preserve_case: false)
+    str.to_s.parameterize(separator: separator, preserve_case: preserve_case)
+  end
+end
+
+class String
 
   # ActiveSupport's `String#first`, `last`, `from`, `to` (core_ext/string/access.rb).
   unless method_defined?(:first)
@@ -2029,8 +2042,43 @@ if defined?(ActionText::Content)
         end
         out
       end
+
+      # Preserve document order AND duplicate blob citations in `attachable_ids`
+      # on CRuby (the shared runtime dedupes IDs for strict-target `.uniq`),
+      # matching Rails' `ActionText::Content#attachables`.
+      def attachable_ids(model_name)
+        out = []
+        attachments.each do |att|
+          sgid = att.attributes.fetch("sgid", "")
+          if sgid != "" && ActionText::SignedGlobalId.model_of(sgid) == model_name
+            id = ActionText::SignedGlobalId.id_of(sgid)
+            out << id if id != 0
+          end
+        end
+        out
+      end
     end
   end
+end
+
+# CRuby `Rails::Application` Proc parameter filters (e.g.
+# `config.filter_parameters += [->(_key, value) { ... }]`): appended to
+# `config_filter_parameters` via a prepended module so generated subclasses'
+# `def config_filter_parameters` still supply literal filters first.
+if defined?(Rails::Application)
+  module RoundhouseCrubyFilterParameterProcs
+    def add_cruby_filter_parameter_proc(filter_proc)
+      (@__rh_cruby_filter_parameter_procs ||= []) << filter_proc
+      self
+    end
+
+    def config_filter_parameters
+      base = super
+      extras = @__rh_cruby_filter_parameter_procs
+      extras && !extras.empty? ? (base + extras) : base
+    end
+  end
+  Rails::Application.prepend(RoundhouseCrubyFilterParameterProcs)
 end
 
 module ActiveSupport

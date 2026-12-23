@@ -42,6 +42,26 @@ module ActionController
         super(resolved_body, status: status, content_type: content_type, location: location)
       end
     end
+
+    # CRuby `ActionController::Base#render_unsupported_browser`: render
+    # `public/406-unsupported-browser.html` with status 406 and emit
+    # `render_template.action_view` like Rails' ActionPack default
+    # `allow_browser` block (for both HTML and JSON requests).
+    def render_unsupported_browser
+      raise AbstractController::DoubleRenderError if @_performed
+      started = ActiveSupport::Notifications.render_start
+      path = if defined?(Rails) && Rails.respond_to?(:root) && Rails.root
+        Rails.root.join("public/406-unsupported-browser.html").to_s
+      else
+        "public/406-unsupported-browser.html"
+      end
+      @_status = 406
+      @_body = File.file?(path) ? File.read(path) : ""
+      @_content_type = "text/html; charset=utf-8"
+      @_performed = true
+      ActiveSupport::Notifications.render_finish("render_template.action_view".freeze, path, started)
+      nil
+    end
   end
 
   Base.prepend(RenderBodyKwargCruby) if defined?(Base)

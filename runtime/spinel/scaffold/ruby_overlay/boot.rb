@@ -34,6 +34,14 @@ require "erb"
 # table in src/project.rs.
 require "bigdecimal"
 require "rubygems/package"
+# stdlib Bundler (without `bundler/setup`, so `$LOAD_PATH` and Gemfile state are
+# untouched): app code that spawns external tools (e.g. git hooks) calls
+# `Bundler.unbundled_env` / `Bundler.with_unbundled_env` directly.
+begin
+  require "bundler"
+rescue LoadError
+  nil
+end
 
 require_relative "runtime/sqlite_adapter"
 # Db primitive surface — backs the lowerer-emitted `_adapter_*`
@@ -498,6 +506,22 @@ if defined?(RouteHelpers)
       mod.extend(rh_helper_routes)
     rescue FrozenError
       nil
+    end
+  end
+end
+
+# Rails Active Record Encryption ENV configuration (`ACTIVE_RECORD_ENCRYPTION_*`):
+# matches Rails' `config/application.rb` / Railtie mapping so fresh processes
+# booted via `bin/rails runner` observe ENV-supplied encryption keys.
+if defined?(ActiveRecord::Encryption) && ActiveRecord::Encryption.respond_to?(:config)
+  {
+    primary_key: "ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY",
+    deterministic_key: "ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY",
+    key_derivation_salt: "ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT"
+  }.each do |prop, env_key|
+    val = ENV[env_key]
+    if val && !val.empty?
+      ActiveRecord::Encryption.config[prop] = val
     end
   end
 end
