@@ -946,7 +946,9 @@ module ActiveRecord
 
     def self.column_names
       ignored = ignored_columns
-      if !@__cruby_column_names_reset && respond_to?(:schema_columns) && !(cols = schema_columns).empty?
+      reset = @__cruby_column_names_reset ||
+        (respond_to?(:__cruby_table_reset?) && respond_to?(:table_name) && __cruby_table_reset?(table_name))
+      if !reset && respond_to?(:schema_columns) && !(cols = schema_columns).empty?
         names = (@__cruby_schema_column_names ||= cols.map(&:to_s).freeze)
         return ignored.empty? ? names : names.reject { |name| ignored.include?(name) }.freeze
       end
@@ -1047,11 +1049,12 @@ module ActiveRecord
     end
 
     def attribute_previously_was(name)
-      pair = saved_changes[name]
+      key = name.to_s
+      pair = saved_changes[key]
       before = _before_last_save
-      value = pair.nil? ? (before.nil? ? nil : before[name]) : pair[0]
+      value = pair.nil? ? (before.nil? ? nil : before[key]) : pair[0]
       value = value.decode if defined?(RoundhouseJsonColumn::RawBaseline) && value.is_a?(RoundhouseJsonColumn::RawBaseline)
-      value.is_a?(Array) || value.is_a?(String) ? value.dup : value
+      _cast_dirty_temporal(key, value.is_a?(Array) || value.is_a?(String) ? value.dup : value)
     end
 
     def attribute_was(name)

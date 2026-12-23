@@ -28,6 +28,7 @@ const SCHEMA: &str = r#"ActiveRecord::Schema.define(version: 1) do
     t.string :name, null: false
   end
   create_table :documents do |t|
+    t.string :type
     t.integer :author_id, null: false
     t.string :name, null: false
     t.boolean :active, default: true, null: false
@@ -61,6 +62,8 @@ fn cruby_lazy_json_snapshot_cached_columns_lazy_binds_pluck_joins_and_bounded_ca
         .write("app/models/application_record.rb", APPLICATION_RECORD)
         .write("app/models/author.rb", AUTHOR_MODEL)
         .write("app/models/document.rb", DOCUMENT_MODEL)
+        .write("app/models/draft_document.rb", "class DraftDocument < Document\nend\n")
+        .write("app/models/archived_document.rb", "class ArchivedDocument < Document\nend\n")
         .write(
             "app/controllers/application_controller.rb",
             "class ApplicationController < ActionController::Base\nend\n",
@@ -114,7 +117,10 @@ class PerfPhase2Test < ActiveSupport::TestCase
     fresh.update!(name: "Spec v2")
     assert_equal ["name"], fresh.saved_changes.keys
     assert_equal ["Spec", "Spec v2"], fresh.saved_changes["name"]
+    assert_equal "Spec", fresh.attribute_previously_was(:name)
     assert_equal ["alpha", "beta"], fresh.attribute_previously_was("tags")
+    assert_equal ["alpha", "beta"], fresh.attribute_previously_was(:tags)
+    assert_kind_of Time, fresh.attribute_previously_was(:published_at)
 
     # Mutating JSON column in place and saving persists and records saved_changes + previously_was
     fresh.tags << "delta"
@@ -122,6 +128,12 @@ class PerfPhase2Test < ActiveSupport::TestCase
     assert_equal [["alpha", "beta"], ["alpha", "beta", "delta"]], fresh.saved_changes["tags"]
     assert_equal ["alpha", "beta"], fresh.attribute_previously_was("tags")
     assert_equal ["alpha", "beta", "delta"], Document.find(doc.id).tags
+
+    # Mutating a mutable raw JSON String in place must NOT corrupt RawBaseline
+    mutable_raw = +'["alpha","beta"]'
+    baseline = RoundhouseJsonColumn.raw_baseline(mutable_raw)
+    mutable_raw.replace('["tampered"]')
+    assert_equal ["alpha", "beta"], baseline.decode
   end
 
   test "column_names is cached with zero PRAGMA table_info queries and schema_*_columns are frozen" do
@@ -137,13 +149,24 @@ class PerfPhase2Test < ActiveSupport::TestCase
     begin
       c1 = Document.column_names
       c2 = Document.column_names
+      sub_c1 = DraftDocument.column_names
       assert c1.frozen?
       assert_same c1, c2
       assert_includes c1, "tags"
+      assert_includes sub_c1, "tags"
       assert_equal 0, pragmas.length, "expected 0 PRAGMA table_info queries, got #{pragmas.inspect}"
     ensure
       ActiveSupport::Notifications.unsubscribe(sub)
     end
+
+    # Adding a column and calling Parent.reset_column_information invalidates
+    # cached column_names on Parent AND STI descendants (both previously queried
+    # DraftDocument and never-queried ArchivedDocument).
+    ActiveRecord::Base.connection.execute("ALTER TABLE documents ADD COLUMN notes_extra text")
+    Document.reset_column_information
+    assert_includes Document.column_names, "notes_extra"
+    assert_includes DraftDocument.column_names, "notes_extra"
+    assert_includes ArchivedDocument.column_names, "notes_extra"
   end
 
   test "partial select _note_unloaded tracks missing columns and dynamic selected aliases" do
@@ -181,10 +204,13 @@ class PerfPhase2Test < ActiveSupport::TestCase
       orig_binds.call(sql)
     end
     begin
-      # Subscriber reading only :sql must NOT trigger sql_binds_for
+      # Subscriber reading only :sql, key?(:binds), or slice(:sql) must NOT trigger sql_binds_for
       seen_sql = []
+      seen_has_binds = []
       sub1 = ActiveSupport::Notifications.subscribe("sql.active_record") do |ev|
         seen_sql << ev.payload[:sql].to_s
+        seen_has_binds << ev.payload.key?(:binds)
+        ev.payload.slice(:sql)
       end
       begin
         Document.where(id: [d1.id, d2.id]).to_a
@@ -192,20 +218,33 @@ class PerfPhase2Test < ActiveSupport::TestCase
         ActiveSupport::Notifications.unsubscribe(sub1)
       end
       assert seen_sql.any? { |s| s.include?("documents") }
-      assert_equal 0, bind_calls, "expected 0 sql_binds_for calls when :binds is never read"
+      assert seen_has_binds.all?, "expected payload.key?(:binds) to stay true"
+      assert_equal 0, bind_calls, "expected 0 sql_binds_for calls when :binds value is never read"
 
-      # Subscriber reading :binds computes them on demand
+      # Full Hash contract (fetch, slice(:sql, :binds), JSON.generate) and frozen-payload safety
       seen_binds = []
+      seen_sliced = []
+      seen_json = []
+      sub_freeze = ActiveSupport::Notifications.subscribe("sql.active_record") do |ev|
+        ev.payload.freeze if ev.payload[:sql].to_s.include?("documents")
+      end
       sub2 = ActiveSupport::Notifications.subscribe("sql.active_record") do |ev|
-        seen_binds << ev.payload[:binds] if ev.payload[:sql].to_s.include?("documents")
+        if ev.payload[:sql].to_s.include?("documents")
+          seen_binds << ev.payload.fetch(:binds)
+          seen_sliced << ev.payload.slice(:sql, :binds)
+          seen_json << JSON.generate(ev.payload)
+        end
       end
       begin
         Document.where(id: [d1.id, d2.id]).to_a
       ensure
+        ActiveSupport::Notifications.unsubscribe(sub_freeze)
         ActiveSupport::Notifications.unsubscribe(sub2)
       end
       assert_operator bind_calls, :>=, 1
       assert_equal [d1.id, d2.id].sort, seen_binds.first.map(&:value).grep(Integer).sort
+      assert seen_sliced.first.key?(:binds)
+      assert_includes seen_json.first, "\"binds\""
     ensure
       ActiveSupport::Notifications.define_singleton_method(:sql_binds_for, orig_binds)
     end

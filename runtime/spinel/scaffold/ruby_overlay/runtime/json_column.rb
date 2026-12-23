@@ -42,7 +42,7 @@ module RoundhouseJsonColumn
     attr_reader :raw
 
     def initialize(raw, mode, coder = nil)
-      @raw = raw
+      @raw = raw.is_a?(String) ? raw.dup : raw
       @mode = mode
       @coder = coder
     end
