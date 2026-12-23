@@ -67,7 +67,7 @@ def upstream_suite_run(stage, file, replaced, result)
   results = upstream_suite_results
   # Not one spelling: Rails' gems drop the underscore of their require path, and view_component keeps it.
   gems = replaced.flat_map { |n| [n, n.delete("_"), n.tr("/", "-")] }.uniq.map { |n| Regexp.escape(n) }.join("|")
-  leaked = $LOADED_FEATURES.grep(%r{/gems/(#{gems})-\d})
+  leaked = $LOADED_FEATURES.grep(%r{/gems/(#{gems})-\d+(\.\w+)*(-[^/]+)?/})
   abort "the real gem was loaded:\n#{leaked.first(5).join("\n")}" unless leaked.empty?
   File.write("#{result}.tmp", JSON.generate(results))
   File.rename("#{result}.tmp", result)
