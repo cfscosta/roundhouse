@@ -966,7 +966,7 @@ pub mod objects {
     pub fn compile_in(store: Option<&Path>, toolchain: &str, emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<Output> {
         let run = || Command::new(compiler).args(flags).args(["contract.rb", "-o", "contract"]).current_dir(emitted).output();
         let Some(store) = store else { return run() };
-        let (key, listing) = key_and_listing(toolchain, emitted, flags)?;
+        let (key, listing) = key_and_listing(toolchain, emitted, compiler, flags)?;
         let entry = store.join(&key);
         mark(store, "used", &key);
         if let Some(output) = restore(&entry, emitted) {
@@ -981,40 +981,75 @@ pub mod objects {
         Ok(output)
     }
 
-    pub fn key(toolchain: &str, emitted: &Path, flags: &[&str]) -> std::io::Result<String> {
-        key_and_listing(toolchain, emitted, flags).map(|(key, _)| key)
+    pub fn key(toolchain: &str, emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<String> {
+        key_and_listing(toolchain, emitted, compiler, flags).map(|(key, _)| key)
+    }
+
+    fn hex(digest: &[u8]) -> String {
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn field(h: &mut Sha256, bytes: &[u8]) {
+        // Not the bytes alone: without its length a field's end could move into the next one.
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    }
+
+    fn file(h: &mut Sha256, listing: &mut String, name: &str, path: &Path) -> std::io::Result<()> {
+        let bytes = std::fs::read(path)?;
+        field(h, name.as_bytes());
+        field(h, &bytes);
+        listing.push_str(&format!("{}  {name}\n", hex(&Sha256::digest(&bytes))));
+        Ok(())
+    }
+
+    fn walk(root: &Path, at: &Path, keep: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        let mut entries = std::fs::read_dir(at)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            if at == root && OUTPUTS.iter().any(|name| entry.file_name() == *name) {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, keep, out)?;
+            } else if keep(&path) {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    fn load_graph(emitted: &Path, compiler: &str, flags: &[&str]) -> Option<(String, Vec<(String, PathBuf)>)> {
+        let output = Command::new(compiler).args(flags).args(["--dump-load-graph", "contract.rb"]).current_dir(emitted).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let root = std::fs::canonicalize(emitted).ok()?;
+        let mut files = Vec::new();
+        let mut graph = String::new();
+        for line in String::from_utf8(output.stdout).ok()?.lines() {
+            let mut words = line.splitn(3, ' ');
+            if let (Some("file"), Some(index), Some(path)) = (words.next(), words.next(), words.next()) {
+                let path = PathBuf::from(path);
+                // Not the path as printed: the tree's own place differs with every run, and a compiler file's does not.
+                let name = match std::fs::canonicalize(&path).ok().and_then(|p| p.strip_prefix(&root).ok().map(Path::to_path_buf)) {
+                    Some(inside) => inside.to_string_lossy().into_owned(),
+                    None => path.to_string_lossy().into_owned(),
+                };
+                graph.push_str(&format!("file {index} {name}\n"));
+                files.push((name, path));
+            } else {
+                graph.push_str(line);
+                graph.push('\n');
+            }
+        }
+        // Not an empty graph as an answer: a compiler that prints none would name every tree alike.
+        (!files.is_empty()).then_some((graph, files))
     }
 
     // Not the key alone: when a tree that should not have changed compiles again, the listing kept beside each binary says which file did.
-    fn key_and_listing(toolchain: &str, emitted: &Path, flags: &[&str]) -> std::io::Result<(String, String)> {
-        fn hex(digest: &[u8]) -> String {
-            digest.iter().map(|b| format!("{b:02x}")).collect()
-        }
-        fn field(h: &mut Sha256, bytes: &[u8]) {
-            // Not the bytes alone: without its length a field's end could move into the next one.
-            h.update((bytes.len() as u64).to_le_bytes());
-            h.update(bytes);
-        }
-        fn walk(root: &Path, at: &Path, h: &mut Sha256, listing: &mut String) -> std::io::Result<()> {
-            let mut entries = std::fs::read_dir(at)?.collect::<Result<Vec<_>, _>>()?;
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                let path = entry.path();
-                if at == root && OUTPUTS.iter().any(|name| entry.file_name() == *name) {
-                    continue;
-                }
-                if path.is_dir() {
-                    walk(root, &path, h, listing)?;
-                } else {
-                    let name = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
-                    let bytes = std::fs::read(&path)?;
-                    field(h, name.as_bytes());
-                    field(h, &bytes);
-                    listing.push_str(&format!("{}  {name}\n", hex(&Sha256::digest(&bytes))));
-                }
-            }
-            Ok(())
-        }
+    fn key_and_listing(toolchain: &str, emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<(String, String)> {
         let mut h = Sha256::new();
         let mut listing = format!("toolchain  {toolchain}\nflags  {}\n", flags.join(" "));
         field(&mut h, toolchain.as_bytes());
@@ -1022,7 +1057,52 @@ pub mod objects {
         for flag in flags {
             field(&mut h, flag.as_bytes());
         }
-        walk(emitted, emitted, &mut h, &mut listing)?;
+        // Not the files alone: the compiler reads its switches (SPINEL_CLS_FLOW, SPINEL_STRICT_REQUIRE, ...) and cc its flags from the environment.
+        // Not the slots' own: where the wrapper keeps its locks and how many it has change no binary.
+        let mut switches: Vec<(String, String)> = std::env::vars()
+            .filter(|(name, _)| {
+                (name.starts_with("SPINEL_") || name.starts_with("SP_") || ["CC", "CFLAGS", "CPPFLAGS", "LDFLAGS"].contains(&name.as_str()))
+                    && !["SPINEL_SLOTS", "SPINEL_SLOTS_DIR", "SPINEL_SLOTS_REAL"].contains(&name.as_str())
+            })
+            .collect();
+        switches.sort();
+        for (name, value) in &switches {
+            field(&mut h, name.as_bytes());
+            field(&mut h, value.as_bytes());
+            // Not the value: the listing is uploaded and kept, and a switch could one day hold what should not be.
+            listing.push_str(&format!("{}  env {name}\n", hex(&Sha256::digest(value.as_bytes()))));
+        }
+        // Not every file of the tree: test/test_helper.rb is in each one and in no contract, and a change to it compiled all of them again.
+        match load_graph(emitted, compiler, flags) {
+            Some((graph, files)) => {
+                listing.push_str("inputs  the load graph\n");
+                field(&mut h, b"graph");
+                // Not the files alone: a require that names no file yet reads another program once the file is there.
+                field(&mut h, graph.as_bytes());
+                for (name, path) in &files {
+                    file(&mut h, &mut listing, name, path)?;
+                }
+                // Not the loaded files' sidecars alone: --rbs reads the directory, and which signatures it takes is the compiler's to say.
+                // Not the caller's flags alone: the slots wrapper adds its own (SPINEL_SLOTS_FLAGS) to every compile.
+                let wrapped = std::env::var("SPINEL_SLOTS_FLAGS").unwrap_or_default();
+                if flags.contains(&"--rbs") || wrapped.split_whitespace().any(|flag| flag == "--rbs") {
+                    let mut signatures = Vec::new();
+                    walk(emitted, emitted, &|path| path.extension().is_some_and(|e| e == "rbs"), &mut signatures)?;
+                    for path in signatures {
+                        file(&mut h, &mut listing, &path.strip_prefix(emitted).unwrap_or(&path).to_string_lossy(), &path)?;
+                    }
+                }
+            }
+            None => {
+                listing.push_str("inputs  the whole tree\n");
+                field(&mut h, b"tree");
+                let mut all = Vec::new();
+                walk(emitted, emitted, &|_| true, &mut all)?;
+                for path in all {
+                    file(&mut h, &mut listing, &path.strip_prefix(emitted).unwrap_or(&path).to_string_lossy(), &path)?;
+                }
+            }
+        }
         Ok((hex(&h.finalize()), listing))
     }
 

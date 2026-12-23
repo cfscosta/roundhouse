@@ -20,6 +20,7 @@ use crate::ty::Ty;
 
 pub fn apply_group_count_lowering(app: &mut App) {
     super::for_each_hook_body(app, &mut rewrite);
+    super::for_each_test_body(app, &mut rewrite);
 }
 
 /// The two parts of a grouped-count chain, for the callers that need
@@ -118,29 +119,39 @@ pub fn group_in_relation_chain(expr: &Expr) -> Option<GroupedCount<'_>> {
     }
 }
 
+pub(crate) fn rewrite_body(expr: &mut Expr) -> bool {
+    let mut changed = false;
+    expr.node.for_each_child_mut(&mut |c| {
+        if rewrite_body(c) {
+            changed = true;
+        }
+    });
+    rewrite_node(expr) || changed
+}
+
 fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
+    let _ = rewrite_body(expr);
 }
 
 /// `rel.group(:col).sum(:n)` / `.count(:n)` → the runtime's Hash-answering twin. Not the Integer sum by the column
 /// name: the typer read the schema, and its value type is what callers were checked against.
-fn rewrite_column_aggregate(expr: &mut Expr) {
-    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else { return };
+fn rewrite_column_aggregate(expr: &mut Expr) -> bool {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else { return false };
     if !takes_column(args) || group_in_relation_chain(recv).is_none() || !may_be_relation(recv) {
-        return;
+        return false;
     }
     let (name, value) = match method.as_str() {
         "count" | "count_of" => ("group_count_of", Ty::Int),
         "sum" if matches!(&expr.ty, Some(Ty::Hash { value, .. }) if matches!(**value, Ty::Int)) => ("group_sum_integer", Ty::Int),
         "sum" => ("group_sum", Ty::Float),
-        _ => return,
+        _ => return false,
     };
     let ExprNode::Send { method, .. } = &mut *expr.node else { unreachable!() };
     *method = Symbol::from(name);
     if !matches!(expr.ty, Some(Ty::Hash { .. })) {
         expr.ty = Some(Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(value) });
     }
+    true
 }
 
 /// Not an app class with a `group` of its own, which answers `sum` itself.
@@ -153,8 +164,10 @@ pub(crate) fn takes_column(args: &[Expr]) -> bool {
     matches!(args, [a] if !matches!(&*a.node, ExprNode::Splat { .. } | ExprNode::Hash { .. } | ExprNode::KeywordSplat { .. }))
 }
 
-pub(crate) fn rewrite_node(expr: &mut Expr) {
-    rewrite_column_aggregate(expr);
+pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
+    if rewrite_column_aggregate(expr) {
+        return true;
+    }
     // The SOURCE spelling only — `grouped_count_parts` accepts both, so
     // a second pass over an already-renamed tree is a no-op rather than
     // a rename of a rename.
@@ -191,5 +204,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
                 value: std::sync::Arc::new(Ty::Int),
             });
         }
+        return true;
     }
+    false
 }
