@@ -2504,14 +2504,19 @@ fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
         // does not survive the block-free targets).
         let pair = if key.array {
             let elem = Symbol::from("rh_query_value");
-            let body = send_method(
-                lit_str(format!("{key_name}%5B%5D=")),
-                "+",
-                vec![url_encode(Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Var { id: crate::ident::VarId(0), name: elem.clone() },
-                ))],
-            );
+            let value = url_encode(Expr::new(
+                Span::synthetic(),
+                ExprNode::Var { id: crate::ident::VarId(0), name: elem.clone() },
+            ));
+            // CRuby, where an empty Array was omitted above, writes the
+            // key before the first value and in the separator, not in a
+            // String per element.
+            let pair_key = format!("{key_name}%5B%5D=");
+            let (body, lead, between) = if cruby {
+                (value, pair_key.clone(), format!("&{pair_key}"))
+            } else {
+                (send_method(lit_str(pair_key), "+", vec![value]), String::new(), "&".to_string())
+            };
             let mapped = Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
@@ -2531,11 +2536,16 @@ fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
                     parenthesized: false,
                 },
             );
-            let joined = send_method(mapped, "join", vec![lit_str("&".to_string())]);
+            let joined = send_method(mapped, "join", vec![lit_str(between)]);
             let mut parts: Vec<InterpPart> = Vec::new();
             match separator {
-                None => parts.push(InterpPart::Text { value: "?".to_string() }),
-                Some(sep) => parts.push(InterpPart::Expr { expr: sep }),
+                None => parts.push(InterpPart::Text { value: format!("?{lead}") }),
+                Some(sep) => {
+                    parts.push(InterpPart::Expr { expr: sep });
+                    if !lead.is_empty() {
+                        parts.push(InterpPart::Text { value: lead });
+                    }
+                }
             }
             parts.push(InterpPart::Expr { expr: joined });
             with_ty(Expr::new(Span::synthetic(), ExprNode::StringInterp { parts }), Ty::Str)

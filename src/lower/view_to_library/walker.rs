@@ -952,7 +952,19 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // wrapper. If the source wrote `<%= x.to_s %>` explicitly, we lose
     // the trailing `.to_s` — the round-trip is stable on the second
     // pass either way (matches the existing reconstruct_erb policy).
-    let inner = unwrap_to_s(arg);
+    let mut inner = unwrap_to_s(arg);
+    // The helpers below that write their markup inline (`form.text_field`, `link_to`, `submit_tag`) take their
+    // arguments as written, so the blank predicates in them are grounded here, for all of them.
+    let mut grounded;
+    if ctx.ground_blank_calls && matches!(&*inner.node, ExprNode::Send { args, .. } if !args.is_empty()) {
+        grounded = inner.clone();
+        if let ExprNode::Send { args, method, .. } = &mut *grounded.node {
+            // Not the condition of a `link_to_if`: it is written as an `if`, whose predicates are grounded as every other's.
+            let condition = usize::from(matches!(method.as_str(), "link_to_if" | "link_to_unless"));
+            args.iter_mut().skip(condition).for_each(|a| super::predicates::ground_blank_calls(a, ctx.app_has_own_blank));
+        }
+        inner = &grounded;
+    }
 
     // `<%= yield %>` and `<%= yield :slot %>` — appears in layouts
     // (and other capture-style templates that delegate body
@@ -3251,6 +3263,8 @@ mod tests {
             nested_attributes: Default::default(),
             form_with_entry: false,
             app_has_custom_any: false,
+            app_has_own_blank: false,
+            ground_blank_calls: false,
             model_param_keys: Default::default(),
             stylesheets: Vec::new(),
             lexxy: false,

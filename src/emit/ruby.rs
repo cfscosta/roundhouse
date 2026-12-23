@@ -347,7 +347,7 @@ fn lowered_model_lcs_with_param_binds(
     }
     apply_model_lowering(&mut lcs, app);
     if cruby {
-        record_reads::apply(&mut lcs);
+        record_reads::apply(&mut lcs, &app.library_classes);
     }
     (lcs, params_specs)
 }
@@ -1306,7 +1306,7 @@ fn lowered_view_lcs_pre_helper(app: &App) -> (Vec<&crate::dialect::View>, Vec<Li
     // application rebuilt the scope/assoc/helper registries for every
     // template, which is quadratic in app size (the mastodon playground
     // transpile blew its budget on it).
-    let vctx = crate::lower::ViewLowerCtx::new(app).observe_form_with_entry();
+    let vctx = crate::lower::ViewLowerCtx::new(app).observe_form_with_entry().ground_blank_calls();
     let html_views: Vec<&crate::dialect::View> = app
         .views
         .iter()
