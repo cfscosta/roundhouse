@@ -156,12 +156,12 @@ class Slots(unittest.TestCase):
             return result.stdout.strip()
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "the shell sets no address-space limit off Linux")
-    def test_one_compile_may_take_ten_gigabytes_not_the_runner(self):
-        self.assertEqual(self.limit(), str(10 * 1024 * 1024))
+    def test_one_compile_may_take_thirteen_gigabytes_not_the_runner(self):
+        self.assertEqual(self.limit(), str(13 * 1024 * 1024))
         self.assertEqual(self.limit(SPINEL_SLOTS_KB="2097152"), "2097152")
 
     def test_a_shell_that_cannot_set_the_limit_still_compiles(self):
-        self.assertIn(self.limit(), {str(10 * 1024 * 1024), "unlimited"})
+        self.assertIn(self.limit(), {str(13 * 1024 * 1024), "unlimited"})
 
 
 if __name__ == "__main__":
