@@ -907,6 +907,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("multi_json", GemFate::Modeled), // ingest/multi_json + lower/oj: on the oj adapter, dump on ruby, jruby and spinel; load, other adapters and every other target refused
     ("nokogiri", GemFate::Modeled),    // catalog/gems: Nokogiri
     ("oj", GemFate::Modeled),          // ingest/oj + lower/oj: under Oj.mimic_JSON, load/generate on ruby, jruby and spinel; dump and every other target refused
+    ("aws-sdk-s3", GemFate::Modeled), // lower/aws_s3 + runtime/gems/aws_sdk_s3: Client, Resource, Bucket, Object and Presigner for put/get/head/delete/copy/list and URLs, with their common options; every other operation and option reported
     ("kt-paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine with ImageMagick styles; not S3 storage, processors or command options of the app's own, or expiring S3 URLs, each reported
     ("paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine with ImageMagick styles; not S3 storage, processors or command options of the app's own, or expiring S3 URLs, each reported
     ("pagy", GemFate::Modeled),        // registry/controllers + analyze/body/pagy + runtime action_controller/pagy.rb: pagy(scope[, limit: n]) offset paginator, Pagy#series_nav/info_tag/readers (English); before 43, pagy9.rb: pagy/pagy_array(limit:, page:, items:), readers, series, vars[k], pagy_url_for, the overflow/array extras; other paginators/options/helpers refused
@@ -1170,6 +1171,12 @@ pub const BOOT_CONFIGURED: &[(&str, &str)] = &[
     ("webauthn", "WebAuthn"),
     ("rails_pulse", "RailsPulse"),
 ];
+
+/// A class of a gem whose whole surface is the runtime under `runtime/gems/`: a method it lacks is an error, not a call
+/// the gem might answer.
+pub fn is_runtime_class(name: &str) -> bool {
+    name == "Paperclip::Attachment" || name.strip_prefix("Aws::S3::").is_some_and(|class| crate::lower::aws_s3::CLASSES.contains(&class))
+}
 
 pub fn fate_of(name: &str) -> GemFate {
     if PRELOADED.iter().any(|(feature, _, _)| *feature == name) {
