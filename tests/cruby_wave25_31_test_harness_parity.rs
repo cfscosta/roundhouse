@@ -53,6 +53,7 @@ end
             "app/models/author.rb",
             r#"class Author < ApplicationRecord
   has_many :posts
+  has_many :ordered_posts, -> { order(:id) }, class_name: "Post", inverse_of: :author
   has_many :published_posts, -> { where(status: "published") }, class_name: "Post"
 end
 "#,
@@ -60,7 +61,7 @@ end
         .write(
             "app/models/post.rb",
             r#"class Post < ApplicationRecord
-  belongs_to :author
+  belongs_to :author, inverse_of: :ordered_posts
 end
 "#,
         )
@@ -100,6 +101,26 @@ class RpcControllerTest < ActionDispatch::IntegrationTest
 
     err3 = assert_raises(Minitest::Assertion) { assert_raises(ArgumentError) { 1 + 1 } }
     assert_kind_of Minitest::Assertion, err3
+
+    # Regression: RuntimeError rescue stays compatible while bare assert_raises
+    # (default StandardError) does not swallow Minitest::Assertion, and
+    # unexpected StandardError is wrapped in Minitest::Assertion.
+    rt_err = assert_raises(RuntimeError) { flunk "compat" }
+    assert_kind_of Minitest::Assertion, rt_err
+
+    propagated = nil
+    begin
+      send(:assert_raises) { flunk "must_propagate" }
+    rescue Minitest::Assertion => e
+      propagated = e
+    end
+    assert_equal "must_propagate", propagated&.message
+
+    wrapped = assert_raises(Minitest::Assertion) do
+      send(:assert_raises, ArgumentError) { raise IOError, "unexpected" }
+    end
+    assert_includes wrapped.message, "ArgumentError expected"
+    assert_includes wrapped.message, "IOError"
   end
 
   test "malformed json defers BadRequest until params is read" do
@@ -114,12 +135,13 @@ class RpcControllerTest < ActionDispatch::IntegrationTest
   test "request start logging filters sensitive parameters" do
     lines = []
     Rails.logger.stub(:info, ->(msg) { lines << msg.to_s }) do
-      get "/page?secret=topsecret&public=ok"
+      get "/page?secret=topsecret&card[secret]=nestedsecret&public=ok"
     end
     logged = lines.join("\n")
     assert_includes logged, "Started GET"
     assert_includes logged, "public=ok"
     assert_not_includes logged, "topsecret"
+    assert_not_includes logged, "nestedsecret"
   end
 
   test "css_select searches document root inside nested assert_select" do
@@ -149,13 +171,27 @@ class RpcControllerTest < ActionDispatch::IntegrationTest
       assert_equal [], result
     end
     assert_equal "draft", seen
+
+    # Regression: re-entrant stub calling ActiveRecord::Relation.new(Post).where
+    # inside the stub body does not infinitely recurse.
+    calls = 0
+    Post.stub(:where, ->(*args, **kw) { calls += 1; ActiveRecord::Relation.new(Post).where(*args, **kw) }) do
+      Post.where(status: "draft").to_a
+    end
+    assert_equal 1, calls
   end
 
-  test "scoped has_many create! preserves scope attributes in tests" do
+  test "scoped has_many create! preserves scope attributes and order-only keeps owner cache fresh" do
     author = Author.create!(name: "Ada")
     post_rec = author.published_posts.create!(title: "Hello")
     assert_equal author.id, post_rec.author_id
     assert_equal "published", post_rec.status
+
+    # Regression: order-only scoped has_many create! refreshes loaded owner cache.
+    fresh = Author.find(author.id)
+    assert_equal 1, fresh.ordered_posts.to_a.length
+    fresh.ordered_posts.create!(title: "Second", status: "draft")
+    assert_equal 2, fresh.ordered_posts.to_a.length
   end
 end
 "##,

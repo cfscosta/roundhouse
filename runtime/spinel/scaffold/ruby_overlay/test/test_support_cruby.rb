@@ -515,7 +515,7 @@ require_relative "../runtime/active_support_testing_time_helpers"
 # once that teardown returns or raises, so a stub cannot outlive its
 # test into the next one's fixture reset (which runs before `setup`).
 module Minitest
-  class Assertion < Exception; end unless const_defined?(:Assertion)
+  class Assertion < RuntimeError; end unless const_defined?(:Assertion)
 end
 
 module RoundhouseAfterTeardown
@@ -541,7 +541,9 @@ module RoundhouseAfterTeardown
     begin
       yield
     rescue Exception => e
-      return e if expected.any? { |k| k.is_a?(Module) && e.is_a?(k) }
+      if expected.any? { |k| k.is_a?(Module) && e.is_a?(k) }
+        return e unless e.is_a?(Minitest::Assertion) && expected.none? { |k| k == Minitest::Assertion || k == RuntimeError }
+      end
       if e.is_a?(StandardError) && !e.is_a?(Minitest::Assertion)
         prefix = msg ? "#{msg}.\n" : ""
         raise Minitest::Assertion, "#{prefix}#{expected.join(', ')} expected, but got #{e.class}: #{e.message}"

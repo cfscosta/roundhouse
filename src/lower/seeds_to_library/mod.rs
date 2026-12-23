@@ -181,8 +181,8 @@ fn assoc_create_rewrite(
             m.associations().any(|a| {
                 matches!(
                     a,
-                    crate::dialect::Association::HasMany { name, through: None, scope: Some(_), .. }
-                        if name == assoc_method
+                    crate::dialect::Association::HasMany { name, through: None, scope: Some(scope), .. }
+                        if name == assoc_method && scope_may_set_attributes(scope)
                 )
             })
         })
@@ -344,5 +344,51 @@ fn assoc_create_rewrite(
             parenthesized: true,
         },
     ))
+}
+
+/// Returns `true` when a `has_many` scope lambda may constrain attributes
+/// (e.g. `where(published: true)` or a named scope), and `false` when it only
+/// chains ordering/preloading/selection modifiers that do not inject defaults
+/// into `create`/`create!`.
+fn scope_may_set_attributes(scope: &Expr) -> bool {
+    fn walk(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Send { recv, method, args, block, .. } => {
+                let non_constraining = matches!(
+                    method.as_str(),
+                    "order"
+                        | "reorder"
+                        | "reverse_order"
+                        | "includes"
+                        | "preload"
+                        | "eager_load"
+                        | "distinct"
+                        | "limit"
+                        | "offset"
+                        | "select"
+                );
+                if !non_constraining {
+                    return true;
+                }
+                if recv.as_ref().is_some_and(walk) {
+                    return true;
+                }
+                if args.iter().any(walk) {
+                    return true;
+                }
+                block.as_ref().is_some_and(walk)
+            }
+            _ => {
+                let mut found = false;
+                e.node.for_each_child(&mut |c| {
+                    if !found && walk(c) {
+                        found = true;
+                    }
+                });
+                found
+            }
+        }
+    }
+    walk(scope)
 }
 
