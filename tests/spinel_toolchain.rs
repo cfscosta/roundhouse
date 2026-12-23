@@ -428,6 +428,10 @@ mod sqlite3_batch_transaction_contract;
 mod sqlite3_batch_transaction;
 #[path = "support/update_all_sql_literal.rs"]
 mod update_all_sql_literal_contract;
+#[path = "support/bulk_write_row_selection_app.rs"]
+mod bulk_write_row_selection_app;
+#[path = "spinel_toolchain/bulk_write_row_selection.rs"]
+mod bulk_write_row_selection;
 #[path = "spinel_toolchain/update_all_sql_literal.rs"]
 mod update_all_sql_literal;
 #[path = "support/campfire_caches.rs"]
