@@ -15756,6 +15756,9 @@ fn emit_library_class_decl_inner(
             rewrite_renamed_concern_super(&mut copy.body, &lc.name, orig, &params, block_param.as_ref());
         }
         render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
+        if super::record_reads::marks_as_written(lc, m) {
+            writeln!(s, "{body_pad}alias_method :_attributes_as_written, :attributes").unwrap();
+        }
     };
     let render_body = |s: &mut String, items: &[(u32, BodyItem<'_>)]| {
         for (_, item) in items {
