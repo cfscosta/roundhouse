@@ -48,23 +48,23 @@ end
 
 # Two examples may share a description; the second is "… (2)". A description made of an object's `inspect` has its
 # address and path, which no ledger could name.
-def upstream_suite_example_name(example, seen)
+def upstream_suite_example_name(example, taken)
   name = example.full_description.gsub(/#<(\w+):0x\h+[^>]*>/, '#<\1>')
-  seen[name] += 1
-  seen[name] == 1 ? name : "#{name} (#{seen[name]})"
+  return name unless taken.key?(name)
+  "#{name} (#{(2..).find { |n| !taken.key?("#{name} (#{n})") }})"
 end
 
 def upstream_suite_specs(path)
   status = RSpec::Core::Runner.run(["--options", File::NULL, "--order", "defined", path], $stderr, $stdout)
-  seen = Hash.new(0)
   results = RSpec.world.all_examples.each_with_object({}) do |example, all|
     result = example.execution_result
     error = result.exception
     messages = error ? ["#{error.class}: #{error.message}\n#{Array(error.backtrace).first(4).join("\n")}"] : []
-    all[upstream_suite_example_name(example, seen)] = { "status" => result.status == :passed ? "pass" : "fail", "messages" => messages }
+    all[upstream_suite_example_name(example, all)] = { "status" => result.status == :passed ? "pass" : "fail", "messages" => messages }
   end
-  # An error outside every example (a file that does not load) is in no result.
-  abort "rspec failed outside its examples" if status != 0 && results.none? { |_, r| r["status"] == "fail" }
+  # An error outside every example (a file that does not load, a suite hook) is in no result.
+  abort "rspec failed outside its examples" if RSpec.world.non_example_failure
+  abort "rspec failed with no failed example" if status != 0 && results.none? { |_, r| r["status"] == "fail" }
   results
 end
 
