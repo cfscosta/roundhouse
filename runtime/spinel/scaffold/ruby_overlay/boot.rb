@@ -249,6 +249,7 @@ require_relative "runtime/header_names_cruby"
 require_relative "runtime/rack_static_cruby"
 require_relative "runtime/action_controller_session"
 require_relative "runtime/action_controller_json_render"
+require_relative "runtime/action_controller_json_render_cruby"
 require_relative "runtime/typed_store"
 # has_json (ActiveModel::SchematizedJson) virtual-attribute seam — the
 # JSON sibling of the line above. After runtime/json_builder, whose
@@ -395,6 +396,7 @@ require_relative "runtime/action_controller_head"
 require_relative "runtime/action_controller_endpoint"
 require_relative "runtime/action_controller_render"
 require_relative "runtime/action_controller_render_cruby"
+require_relative "runtime/action_controller_turbo_stream_cruby"
 # Rails' FlashHash keeps any key; the shared Flash keeps notice/alert, which every target can type.
 require_relative "runtime/flash_any_key"
 require_relative "runtime/active_record_attribute_keys"
@@ -448,6 +450,7 @@ end
 # between them count on this line having run before any dispatch.
 require_relative "app/models"
 require_relative "app/views"
+ActionView::ViewDynamicRender.install_on(Views) if defined?(Views)
 # In Rails, helper modules included into a view context can dynamically invoke
 # route helpers (e.g. `public_send("#{prefix}_memory_#{tab}_path", ...)`).
 # Delegate unknown `*_path` / `*_url` singleton calls on app helper modules to
