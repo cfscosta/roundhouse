@@ -102,6 +102,9 @@ module Aws
       def delete_object: (Hash[Symbol, untyped] options) -> Aws::S3::Output
       def copy_object: (Hash[Symbol, untyped] options) -> Aws::S3::CopyOutput
       def list_objects_v2: (Hash[Symbol, untyped] options) -> Aws::S3::ListOutput
+      NAMED: Hash[String, String]
+      def self.of: (Hash[Symbol, untyped] options) -> Aws::S3::Client
+      def self.unescape: (String text) -> String
       def self.tag: (String xml, String name) -> String
       def url_of: (untyped bucket, untyped key) -> String
       def presigned: (String http_method, untyped bucket, untyped key, Hash[Symbol, untyped] options) -> String
@@ -149,6 +152,7 @@ module Aws
       def etag: () -> String?
       def last_modified: () -> ::Time?
       def metadata: () -> Hash[String, String]
+      def _listed: (Integer size) -> Aws::S3::Object
       def _head: () -> Aws::S3::Output
       def _here: (Hash[Symbol, untyped] options) -> Hash[Symbol, untyped]
       def _source: (untyped bucket, untyped key) -> String
