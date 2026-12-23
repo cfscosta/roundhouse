@@ -28,6 +28,23 @@ module Paperclip
   class Source
     attr_reader :name, :data, :content_type
 
+    alias original_filename name
+
+    def size
+      @data.bytesize
+    end
+
+    # What `Paperclip.io_adapters.for(photo)` is asked for.
+    def read
+      @io ||= StringIO.new(@data)
+      @io.read.to_s
+    end
+
+    def rewind
+      @io = nil
+      0
+    end
+
     def initialize(name, data, content_type)
       @name = name
       @data = data
@@ -56,6 +73,17 @@ module Paperclip
       data = data.b
       Source.new(name, data, Paperclip.detect(name, data))
     end
+  end
+
+  # `Paperclip.io_adapters.for(file)`: a file's bytes, name and type, wherever it is kept.
+  class IoAdapters
+    def for(target, _options = {})
+      Source.of(target)
+    end
+  end
+
+  def self.io_adapters
+    @io_adapters ||= IoAdapters.new
   end
 
   EMPTY_TYPE = "inode/x-empty"
@@ -167,12 +195,7 @@ module Paperclip
 
     def save
       flush_deletes unless @options[:keep_old_files]
-      _queued.each do |style, data|
-        to = path(style).to_s
-        FileUtils.mkdir_p(File.dirname(to))
-        File.binwrite(to, data)
-        File.chmod(0o666 & ~File.umask, to)
-      end
+      _queued.each { |style, data| s3? ? _put_object(style, data) : _put_file(path(style).to_s, data) }
       @queued = {}
       @dirty = false
       true
@@ -181,8 +204,12 @@ module Paperclip
     # Empty folders above the file go too, up to the first that holds something.
     def flush_deletes
       _deletes.uniq.each do |file|
-        File.delete(file) if File.exist?(file)
-        _prune(File.dirname(file))
+        if s3?
+          _delete_object(file)
+        else
+          File.delete(file) if File.exist?(file)
+          _prune(File.dirname(file))
+        end
       end
       @deletes = []
       nil
@@ -202,7 +229,27 @@ module Paperclip
 
     # Another record takes a file not saved yet too.
     def _original_data
-      _queued["original"] || File.binread(path(:original).to_s)
+      _queued["original"] || (s3? ? _get_object(:original) : File.binread(path(:original).to_s))
+    end
+
+    def _put_file(to, data)
+      FileUtils.mkdir_p(File.dirname(to))
+      File.binwrite(to, data)
+      File.chmod(0o666 & ~File.umask, to)
+      nil
+    end
+
+    # `s3.rb` answers these for an app that keeps some attachment in a bucket.
+    def _put_object(_style, _data)
+      raise NotImplementedError, "Paperclip's S3 storage is not in this program"
+    end
+
+    def _get_object(_style)
+      raise NotImplementedError, "Paperclip's S3 storage is not in this program"
+    end
+
+    def _delete_object(_key)
+      raise NotImplementedError, "Paperclip's S3 storage is not in this program"
     end
 
     def _queued
@@ -219,7 +266,7 @@ module Paperclip
       unless @options[:preserve_files]
         (["original"] + styles.keys.map { |style| style.to_s }).uniq.each do |style|
           file = path(style).to_s
-          _deletes << file if File.exist?(file)
+          _deletes << file if exists?(style)
         end
       end
       ["file_name", "content_type", "file_size", "fingerprint", "updated_at"].each { |column| _write(column, nil) }

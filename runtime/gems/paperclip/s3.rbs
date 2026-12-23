@@ -1,0 +1,16 @@
+module Paperclip
+  class Attachment
+    def exists?: (?untyped style_name) -> bool
+    def expiring_url: (?Integer time, ?untyped style_name) -> String
+    def s3_region: () -> String
+    def s3_permissions: (?untyped style) -> String
+    def _by_style: (untyped given, untyped style) -> untyped
+    def _put_object: (String style, String data) -> void
+    def _original_type: (String data) -> String
+    def _get_object: (untyped style) -> String
+    def _delete_object: (String key) -> void
+    def _object: (String key) -> Aws::S3::Object
+    def _bucket: () -> Aws::S3::Bucket
+    def _s3_client: () -> Aws::S3::Client
+  end
+end
