@@ -447,6 +447,10 @@ mod job_rest_params;
 mod regexp_constants;
 #[path = "emit_and_run/upsert.rs"]
 mod upsert;
+#[path = "support/activerecord_import_app.rs"]
+mod activerecord_import_app;
+#[path = "emit_and_run/activerecord_import.rs"]
+mod activerecord_import;
 #[path = "emit_and_run/relation_parts.rs"]
 mod relation_parts;
 #[path = "support/relation_fork.rs"]

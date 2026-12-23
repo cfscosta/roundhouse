@@ -736,6 +736,62 @@ module ActiveRecord
   end
   Base.prepend(UpdateColumnsDynamicFallback)
 
+  # Dynamic selected aliases: `relation.select("cards.*", "#{EXPR} AS alias")`
+  # on a dynamic relation receiver cannot always be harvested statically at
+  # ingest time. Retain the raw row whenever it carries any key beyond the
+  # model's schema columns and expose those aliases through `has_attribute?`,
+  # `[]` (synthesized fallback), `method_missing`, and `respond_to_missing?`.
+  # Also clears retained aliases on `_note_reloaded` and aligns `respond_to?`
+  # for statically synthesized selected-alias readers (`RH_SELECTED_ALIAS_READERS`).
+  module DynamicSelectedAliases
+    def _note_unloaded(row)
+      super
+      @__selected_aliases = nil
+      schema = self.class.schema_columns
+      row.each_key do |k|
+        unless schema.include?(k.to_sym)
+          @__selected_aliases = row
+          break
+        end
+      end
+      nil
+    end
+
+    def _note_reloaded
+      @__selected_aliases = nil
+      super
+    end
+
+    def has_attribute?(name)
+      return true if super
+      selected = @__selected_aliases
+      !selected.nil? && selected.key?(name.to_s)
+    end
+
+    def respond_to?(name, include_all = false)
+      if self.class.respond_to?(:_rh_selected_alias_reader?) &&
+         self.class._rh_selected_alias_reader?(name.to_s)
+        selected = @__selected_aliases
+        return !selected.nil? && selected.key?(name.to_s)
+      end
+      super
+    end
+
+    def method_missing(name, *args, &block)
+      if args.empty? && block.nil?
+        selected = @__selected_aliases
+        return selected[name.to_s] if !selected.nil? && selected.key?(name.to_s)
+      end
+      super
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      selected = @__selected_aliases
+      (!selected.nil? && selected.key?(name.to_s)) || super
+    end
+  end
+  Base.prepend(DynamicSelectedAliases)
+
   # Rails' `ActiveRecord::ConnectionAdapters::DatabaseStatements#delete(sql)`:
   # execute a DELETE statement and return the affected row count.
   if const_defined?(:Connection)

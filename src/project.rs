@@ -2658,6 +2658,21 @@ fn emits_namespaced_controllers(target: BuildTarget) -> bool {
     matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel)
 }
 
+/// The gem's bulk insert on a target whose runtime has none.
+fn report_activerecord_import(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    for span in crate::lower::activerecord_import::spans(app) {
+        emit::diagnostics::report_unsupported(
+            span,
+            target.as_str(),
+            crate::lower::activerecord_import::GEM,
+            format!("activerecord-import's bulk insert is the Ruby-family runtime's; the {} runtime ships none", target.as_str()),
+        );
+    }
+}
+
 /// Only the Ruby response layer normalizes the writer's charset and nil
 /// behavior. A source override is the app's method, not this runtime surface.
 fn report_controller_content_type_writers(app: &App, target: BuildTarget) {
@@ -4495,6 +4510,7 @@ fn target_files_inner(
     report_config_for(app, target);
     report_i18n_table_sites(app, target);
     report_controller_content_type_writers(app, target);
+    report_activerecord_import(app, target);
     report_controller_layouts(app, target);
     // Snapshot the optional measurement override at the target boundary. The
     // lowerers receive a value; they never consult process-global environment.
@@ -13457,7 +13473,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_spinel_sql_functions(&mut files, app)?;
     apply_pagination_demand(&mut files)?;
     apply_pagy_demand(&mut files, app)?;
-    apply_paperclip_demand(&mut files, app)?;
+    apply_gem_runtime_demand(&mut files, app)?;
     apply_pay_demand(&mut files, app)?;
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
@@ -13623,19 +13639,23 @@ fn apply_pagy_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(),
     Ok(())
 }
 
-/// The paperclip gem's reading side (`runtime/gems/paperclip/`), for an app with a `has_attached_file`. Not one of
-/// `GEM_PACKAGES`: those are Spinel's alone and ship on the lockfile's word, and the Ruby family needs this one too.
-fn apply_paperclip_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
-    if !crate::ingest::paperclip::used(app) {
-        return Ok(());
+/// The gems whose runtime under `runtime/gems/` ships for what the app uses, on the Ruby family and Spinel alike. Not
+/// `GEM_PACKAGES`, which are Spinel's alone and ship on the lockfile's word.
+fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    let gems = [
+        ("activerecord_import", crate::lower::activerecord_import::called(app)),
+        ("paperclip", crate::ingest::paperclip::used(app)),
+    ];
+    for (gem, _) in gems.into_iter().filter(|(_, used)| *used) {
+        let dir = format!("runtime/gems/{gem}");
+        crate::runtime_files::walk_into(&dir, &format!("{dir}/"), files)?;
+        // After Active Record, which each reads or reopens.
+        let (_, active_record) = files
+            .iter_mut()
+            .find(|(p, _)| p == "runtime/active_record.rb")
+            .ok_or("spinel tree has no runtime/active_record.rb to load a gem's runtime after")?;
+        active_record.push_str(&format!("require_relative \"gems/{gem}/{gem}\"\n"));
     }
-    const DIR: &str = "runtime/gems/paperclip";
-    crate::runtime_files::walk_into(DIR, &format!("{DIR}/"), files)?;
-    let (_, active_record) = files
-        .iter_mut()
-        .find(|(p, _)| p == "runtime/active_record.rb")
-        .ok_or("spinel tree has no runtime/active_record.rb to load paperclip after")?;
-    active_record.push_str("require_relative \"gems/paperclip/paperclip\"\n");
     Ok(())
 }
 
