@@ -33,15 +33,12 @@ require "erb"
 # its bundled `packages/bigdecimal`, required per file by the BUNDLED
 # table in src/project.rs.
 require "bigdecimal"
-require "rubygems/package"
+# Not required here: few apps reach either, and together they are a tenth of the boot.
+Gem.autoload :Package, "rubygems/package"
 # stdlib Bundler (without `bundler/setup`, so `$LOAD_PATH` and Gemfile state are
 # untouched): app code that spawns external tools (e.g. git hooks) calls
 # `Bundler.unbundled_env` / `Bundler.with_unbundled_env` directly.
-begin
-  require "bundler"
-rescue LoadError
-  nil
-end
+autoload :Bundler, "bundler"
 
 require_relative "runtime/sqlite_adapter"
 # Db primitive surface — backs the lowerer-emitted `_adapter_*`
