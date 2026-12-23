@@ -232,12 +232,28 @@ module I18n
     loc = options.key?(:locale) ? locale_name(options[:locale]) : locale.to_s
     scope = scope_text(options[:scope])
     name = key.to_s
-    name = lazy_scope + name if name.start_with?(".") && !lazy_scope.empty?
+    controller_fallback = nil
+    if name.start_with?(".") && !lazy_scope.empty?
+      parts = lazy_scope.split("\u001c", 2)
+      primary_scope = parts[0].to_s
+      fallback_scope = parts[1].to_s
+      controller_fallback = (fallback_scope + name).to_sym unless fallback_scope.empty?
+      name = primary_scope + name
+    end
     full = normalize_key(scope.empty? ? name : scope + "." + name)
     count = options[:count]
     found = runtime_lookup(loc, full, count)
     considered = []
     defaults = options[:default]
+    unless controller_fallback.nil?
+      if defaults.nil? || defaults == false
+        defaults = [controller_fallback]
+      elsif defaults.is_a?(Array)
+        defaults = [controller_fallback] + defaults
+      else
+        defaults = [controller_fallback, defaults]
+      end
+    end
     if found.nil? && !defaults.nil?
       list = defaults.is_a?(Array) ? defaults : [defaults]
       list.each do |default|
@@ -268,15 +284,25 @@ module I18n
   def self.translate_any(key, options, lazy_scope, in_view, raises)
     loc = options.key?(:locale) ? locale_name(options[:locale]) : locale.to_s
     scope = scope_text(options[:scope])
-    name = key.to_s
-    name = lazy_scope + name if name.start_with?(".") && !lazy_scope.empty?
-    full = normalize_key(scope.empty? ? name : scope + "." + name)
+    raw_name = key.to_s
+    name = raw_name
+    fallback_name = ""
+    if raw_name.start_with?(".") && !lazy_scope.empty?
+      parts = lazy_scope.split("\u001c", 2)
+      primary_scope = parts[0].to_s
+      fallback_scope = parts[1].to_s
+      name = primary_scope + raw_name
+      fallback_name = fallback_scope + raw_name unless fallback_scope.empty?
+    end
+    candidates = [normalize_key(scope.empty? ? name : scope + "." + name)]
+    candidates << normalize_key(scope.empty? ? fallback_name : scope + "." + fallback_name) unless fallback_name.empty?
     leaves = runtime_leaves
     opaque = runtime_opaque
     nodes = runtime_nodes
-    # Not each kind over the whole chain: the first locale that has the key answers, whatever it holds there.
-    first = runtime_chain(loc).find { |l| leaves.key?(l + "." + full) || opaque.key?(l + "." + full) || nodes.key?(l + "." + full) }
-    unless first.nil?
+    candidates.each do |full|
+      # Not each kind over the whole chain: the first locale that has the key answers, whatever it holds there.
+      first = runtime_chain(loc).find { |l| leaves.key?(l + "." + full) || opaque.key?(l + "." + full) || nodes.key?(l + "." + full) }
+      next if first.nil?
       at = first + "." + full
       kind = opaque.fetch(at, []).first.to_s
       return translate_items(full, options) if kind == "A"
@@ -288,6 +314,7 @@ module I18n
       if nodes.key?(at) && !leaves.key?(at) && options[:count].nil? && !opaque.keys.any? { |k| k.start_with?(at + ".") }
         return translate_tree(full, options)
       end
+      break
     end
     translate_runtime(key, options, lazy_scope, in_view, raises)
   end

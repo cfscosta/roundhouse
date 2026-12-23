@@ -215,6 +215,57 @@ impl Catalog {
     }
 }
 
+/// Parse a YAML locale file, falling back to last-key-wins mapping semantics
+/// (matching Ruby's Psych / `I18n::Backend::Simple`) when a file contains
+/// duplicate mapping keys.
+fn parse_yaml_last_wins(source: &str) -> Result<Value, String> {
+    match serde_yaml_ng::from_str::<Value>(source) {
+        Ok(value) => Ok(value),
+        Err(err) if err.to_string().contains("duplicate entry") => {
+            struct LastWins(Value);
+            impl<'de> serde::Deserialize<'de> for LastWins {
+                fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                    struct Visitor;
+                    impl<'de> serde::de::Visitor<'de> for Visitor {
+                        type Value = Value;
+                        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                            f.write_str("any YAML value")
+                        }
+                        fn visit_bool<E>(self, v: bool) -> Result<Value, E> { Ok(Value::Bool(v)) }
+                        fn visit_i64<E>(self, v: i64) -> Result<Value, E> { Ok(Value::Number(v.into())) }
+                        fn visit_u64<E>(self, v: u64) -> Result<Value, E> { Ok(Value::Number(v.into())) }
+                        fn visit_f64<E>(self, v: f64) -> Result<Value, E> { Ok(Value::Number(v.into())) }
+                        fn visit_str<E>(self, v: &str) -> Result<Value, E> { Ok(Value::String(v.to_string())) }
+                        fn visit_string<E>(self, v: String) -> Result<Value, E> { Ok(Value::String(v)) }
+                        fn visit_none<E>(self) -> Result<Value, E> { Ok(Value::Null) }
+                        fn visit_unit<E>(self) -> Result<Value, E> { Ok(Value::Null) }
+                        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Value, D2::Error> {
+                            LastWins::deserialize(d).map(|v| v.0)
+                        }
+                        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                            let mut out = Vec::new();
+                            while let Some(LastWins(v)) = seq.next_element()? {
+                                out.push(v);
+                            }
+                            Ok(Value::Sequence(out))
+                        }
+                        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                            let mut out = serde_yaml_ng::Mapping::new();
+                            while let Some((LastWins(k), LastWins(v))) = map.next_entry()? {
+                                out.insert(k, v);
+                            }
+                            Ok(Value::Mapping(out))
+                        }
+                    }
+                    deserializer.deserialize_any(Visitor).map(LastWins)
+                }
+            }
+            serde_yaml_ng::from_str::<LastWins>(source).map(|v| v.0).map_err(|e| e.to_string())
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 /// The keys a YAML file names at its top level (`en:`, `"pt-BR":`), as
 /// `Catalog::merge_source` looks for them.
 fn top_level_keys(source: &str) -> crate::det::HashSet<String> {
@@ -379,7 +430,7 @@ impl Catalog {
         if !source.lines().any(|l| l.trim_end().starts_with(&top) || quoted.iter().any(|q| l.starts_with(q.as_str()))) {
             return Ok(());
         }
-        let mut value: Value = serde_yaml_ng::from_str(source).map_err(|e| e.to_string())?;
+        let mut value: Value = parse_yaml_last_wins(source)?;
         value.apply_merge().map_err(|e| e.to_string())?;
         if let Some(tree) = value.get(self.locale.as_str()) {
             let colons = Colons::of(source);
@@ -748,7 +799,7 @@ impl Catalog {
         sorted.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out: Vec<String> = Vec::new();
         for (_, source) in sorted {
-            let Ok(Value::Mapping(top)) = serde_yaml_ng::from_str::<Value>(source) else { continue };
+            let Ok(Value::Mapping(top)) = parse_yaml_last_wins(source) else { continue };
             for key in top.keys() {
                 if let Value::String(l) = key {
                     if !out.contains(l) {

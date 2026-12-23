@@ -275,6 +275,9 @@ fn parse_controller_args(args: &[Expr], scope: &str) -> Result<Call, String> {
     if crate::i18n::is_html_safe_key(&written) {
         return Err("an `_html` key in a controller: Rails returns it html-safe, and that mark does not reach the view here".into());
     }
+    if call.dynamic.is_some() && call.lookup.key.starts_with('.') {
+        return Err("a key computed at run time (lazy controller key)".into());
+    }
     Ok(call)
 }
 
@@ -578,7 +581,7 @@ pub(crate) fn lowers_to_translate_any(
             Err(reason) => reason,
         },
     };
-    runs_at_run_time(&reason, args, catalog) && runtime_key_may_name_a_value(catalog, args)
+    runs_at_run_time(&reason, args, catalog) && runtime_key_may_name_a_value(catalog, args, site)
 }
 
 /// Whether a call refused for `reason` can be answered by
@@ -609,49 +612,50 @@ fn runs_at_run_time(reason: &str, args: &[Expr], catalog: &Catalog) -> bool {
     }
 }
 
-/// `I18n.t("views.feed")` landing on a node of Strings, which I18n
-/// answers as a nested Hash of them: its full key, when every locale's
-/// lookup lands on such a node. Not from a template's `t`, whose Hash
-/// would meet the view's escaping, nor with anything a Hash answer
-/// would ignore or need (`count:`, `default:`, interpolation values).
-pub(crate) fn tree_answer(catalog: &Catalog, recv: Option<&Expr>, method: &str, args: &[Expr], block: Option<&Expr>) -> Option<String> {
-    let on_i18n = matches!(recv.map(|r| &*r.node),
-        Some(ExprNode::Const { path }) if path.len() == 1 && path[0].as_str() == "I18n");
-    if !on_i18n || block.is_some() || !matches!(method, "t" | "translate") {
-        return None;
-    }
-    let call = parse_args(args, None, false).ok()?;
+/// `I18n.t("views.feed")` or `t("views.feed")` landing on a node of Strings,
+/// which I18n (and ActionView for non-`_html` keys) answers as a nested Hash
+/// of them: its full key, when every available locale's lookup lands on such a
+/// node. Not an `_html` key, nor with anything a Hash answer would ignore or
+/// need (`count:`, `default:`, interpolation values).
+pub(crate) fn tree_answer(catalog: &Catalog, recv: Option<&Expr>, method: &str, args: &[Expr], block: Option<&Expr>, site: Site<'_>) -> Option<String> {
+    let site = site.for_receiver(recv);
+    let call = parse(recv, method, args, block, site)?.ok()?;
     if call.dynamic.is_some() || call.lookup.counted || !call.lookup.defaults.is_empty() || !call.lookup.values.is_empty() {
         return None;
     }
     let full = Translate::full_key(&call.lookup, &call.lookup.key).ok()?;
+    if crate::i18n::is_html_safe_key(&full) {
+        return None;
+    }
+    let locales = match &call.locale {
+        Some(Locale::Literal(l)) if !catalog.locales().contains(l) => return None,
+        Some(Locale::Literal(l)) => vec![l.clone()],
+        _ => catalog.locales(),
+    };
     let lands = |c: &Catalog| c.entries.contains_key(&full) || c.opaque.contains(&full) || c.is_subtree(&full);
     // Most keys are leaves: reject the first variant without building
-    // every locale/environment's owned Variant. Repeated locales give
-    // the same verdict, so this `all` needs no deduplicated locale list.
-    let every = std::iter::once(&catalog.locale)
-        .chain(&catalog.available)
-        .chain(catalog.others.iter().map(|c| &c.locale))
-        .all(|locale| {
-            std::iter::once(&catalog.fallbacks.app).chain(catalog.fallbacks.envs.iter().map(|(_, setting)| setting)).all(|fallbacks| {
-                let chain = match fallbacks {
-                    Some(defaults) => crate::i18n::fallback_chain(locale, defaults),
-                    None => vec![locale.clone()],
-                };
-                chain.iter().filter_map(|l| catalog.catalog_for(l)).find(|c| lands(c)).is_some_and(|c| c.plain_subtree(&full))
-            })
-        });
+    // every locale/environment's owned Variant.
+    let every = locales.iter().all(|locale| {
+        std::iter::once(&catalog.fallbacks.app).chain(catalog.fallbacks.envs.iter().map(|(_, setting)| setting)).all(|fallbacks| {
+            let chain = match fallbacks {
+                Some(defaults) => crate::i18n::fallback_chain(locale, defaults),
+                None => vec![locale.clone()],
+            };
+            chain.iter().filter_map(|l| catalog.catalog_for(l)).find(|c| lands(c)).is_some_and(|c| c.plain_subtree(&full))
+        })
+    });
     every.then_some(full)
 }
 
 /// `t("views.calendar.weekdays")` landing on an Array, a number or a
 /// boolean, which I18n answers as it is: its full key and the runtime
-/// method answering it, when every locale's lookup lands on a value of
-/// one kind (an Array's items Strings in one locale and Symbols in
+/// method answering it, when every available locale's lookup lands on a value
+/// of one kind (an Array's items Strings in one locale and Symbols in
 /// another, as rails-i18n's `date.order` is, are both). Not an `_html`
 /// key, whose Array ActionView marks html-safe item by item.
 pub(crate) fn value_answer(catalog: &Catalog, recv: Option<&Expr>, method: &str, args: &[Expr], block: Option<&Expr>, site: Site<'_>) -> Option<(String, &'static str, Ty)> {
     use crate::i18n::Opaque;
+    let site = site.for_receiver(recv);
     let call = parse(recv, method, args, block, site)?.ok()?;
     if call.dynamic.is_some() || call.lookup.counted || !call.lookup.defaults.is_empty() || !call.lookup.values.is_empty() {
         return None;
@@ -665,12 +669,11 @@ pub(crate) fn value_answer(catalog: &Catalog, recv: Option<&Expr>, method: &str,
     if !std::iter::once(catalog).chain(&catalog.others).any(|c| c.values.contains_key(&full)) {
         return None;
     }
-    let mut locales = catalog.locales();
-    for other in &catalog.others {
-        if !locales.contains(&other.locale) {
-            locales.push(other.locale.clone());
-        }
-    }
+    let locales = match &call.locale {
+        Some(Locale::Literal(l)) if !catalog.locales().contains(l) => return None,
+        Some(Locale::Literal(l)) => vec![l.clone()],
+        _ => catalog.locales(),
+    };
     let lands = |c: &Catalog| c.entries.contains_key(&full) || c.opaque.contains(&full) || c.is_subtree(&full);
     let mut found: Vec<&Opaque> = Vec::new();
     for v in catalog.variants(&locales) {
@@ -1130,7 +1133,7 @@ fn rewrite_one(expr: &mut Expr, catalog: &Catalog, site: Site<'_>) {
             *expr = runtime_call(expr.span, args, catalog, site);
         }
     };
-    if let Some(full) = tree_answer(catalog, recv.as_ref(), method.as_str(), args, block.as_ref()) {
+    if let Some(full) = tree_answer(catalog, recv.as_ref(), method.as_str(), args, block.as_ref(), site) {
         let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
         *expr = tree_call(expr.span, "translate_tree", hash_ty, &full, args.get(1));
         return;
@@ -1301,9 +1304,10 @@ fn runtime_call(span: Span, args: &[Expr], catalog: &Catalog, site: Site<'_>) ->
                     block: None,
                     parenthesized: false,
                 })) },
+                InterpPart::Text { value: format!("\u{1c}{scope}") },
             ],
         })),
-        Site::Mailer(scope, action) => lit(span, format!("{scope}.{action}")),
+        Site::Mailer(scope, action) => lit(span, format!("{scope}.{action}\u{1c}{scope}")),
         _ => lit(span, String::new()),
     };
     let in_view = site.in_view();
@@ -1314,7 +1318,7 @@ fn runtime_call(span: Span, args: &[Expr], catalog: &Catalog, site: Site<'_>) ->
     raises.ty = Some(Ty::Bool);
     let flag = Expr { ty: Some(Ty::Bool), ..Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: in_view } }) };
     // Not always a String: where the key may name an Array, a number or a boolean the catalog holds, I18n answers that.
-    let any = !in_view && runtime_key_may_name_a_value(catalog, args);
+    let any = !in_view && runtime_key_may_name_a_value(catalog, args, site);
     let method = if any { "translate_any" } else { "translate_runtime" };
     let mut call = typed(const_send(span, "I18n", method, vec![args[0].clone(), options, lazy, flag, raises]));
     if any {
@@ -1323,17 +1327,24 @@ fn runtime_call(span: Span, args: &[Expr], catalog: &Catalog, site: Site<'_>) ->
     if in_view { raw(span, call) } else { call }
 }
 
-pub(crate) fn runtime_key_may_name_a_value(catalog: &Catalog, args: &[Expr]) -> bool {
-    args.first().is_some_and(|key| may_name_a_value(catalog, key))
+pub(crate) fn runtime_key_may_name_a_value(catalog: &Catalog, args: &[Expr], site: Site<'_>) -> bool {
+    args.first().is_some_and(|key| may_name_a_value(catalog, key, site))
 }
 
 
 /// Not false for a key with no literal head (faker's `I18n.translate(*args)`): it can reach any value.
-fn may_name_a_value(catalog: &Catalog, key: &Expr) -> bool {
+fn may_name_a_value(catalog: &Catalog, key: &Expr, site: Site<'_>) -> bool {
     // Not a prefix match for a literal key: `message` is not `message_options`, and a run-time scope may sit in front of it.
     let names = |k: &str, whole: &str| k == whole || k.starts_with(&format!("{whole}.")) || k.ends_with(&format!(".{whole}")) || k.contains(&format!(".{whole}."));
     let literal = literal_text(key);
-    let head = literal.clone().unwrap_or_else(|| dynamic_key(key).map(|(prefix, _, _)| prefix).unwrap_or_default());
+    let mut head = literal.clone().unwrap_or_else(|| dynamic_key(key).map(|(prefix, _, _)| prefix).unwrap_or_default());
+    if literal.is_none() && head.starts_with('.') {
+        head = match site {
+            Site::Controller(scope) | Site::Mailer(scope, _) => format!("{scope}."),
+            Site::View(Some(view)) => format!("{}.", view.replace("/_", ".").replace('/', ".")),
+            _ => String::new(),
+        };
+    }
     let catalog = catalog.or_rails_default();
     let mut locales = catalog.locales();
     for other in &catalog.others {
@@ -1964,15 +1975,10 @@ mod tree_answer_tests {
     use super::*;
     use crate::i18n::FallbackPolicy;
 
-    // The original eager path: build all locale/environment variants,
+    // The original eager path: build all available locale/environment variants,
     // then check whether every one answers a plain subtree.
     fn eager(catalog: &Catalog, full: &str) -> bool {
-        let mut locales = catalog.locales();
-        for other in &catalog.others {
-            if !locales.contains(&other.locale) {
-                locales.push(other.locale.clone());
-            }
-        }
+        let locales = catalog.locales();
         let lands = |c: &Catalog| c.entries.contains_key(full) || c.opaque.contains(full) || c.is_subtree(full);
         catalog.variants(&locales).iter().all(|v| {
             let chain = match &v.fallbacks {
@@ -2014,7 +2020,7 @@ mod tree_answer_tests {
                         let expected = eager(&c, key).then(|| key.to_string());
                         if expected.is_some() { positive += 1 } else { negative += 1 }
                         for method in ["t", "translate"] {
-                            assert_eq!(tree_answer(&c, Some(&recv), method, &args, None), expected,
+                            assert_eq!(tree_answer(&c, Some(&recv), method, &args, None, Site::Other), expected,
                                 "{key:?}, {default:?}, {environment:?}, duplicate={duplicate}");
                         }
                     }
@@ -2025,14 +2031,9 @@ mod tree_answer_tests {
     }
 
     /// `value_answer` as it read before the early return for a key no
-    /// reachable catalog holds as a value: every variant's chain walked.
+    /// reachable catalog holds as a value: every available variant's chain walked.
     fn eager_value(catalog: &Catalog, full: &str) -> Option<Vec<crate::i18n::Opaque>> {
-        let mut locales = catalog.locales();
-        for other in &catalog.others {
-            if !locales.contains(&other.locale) {
-                locales.push(other.locale.clone());
-            }
-        }
+        let locales = catalog.locales();
         let lands = |c: &Catalog| c.entries.contains_key(full) || c.opaque.contains(full) || c.is_subtree(full);
         let mut found = Vec::new();
         for v in catalog.variants(&locales) {

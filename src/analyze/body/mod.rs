@@ -4412,7 +4412,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 let site = self.translate_site(ctx, &scope, &mailer, expr.decisions);
                 if translate
-                    && crate::lower::i18n_translate::tree_answer(catalog, recv.as_ref(), method.as_str(), args, block.as_ref()).is_some()
+                    && crate::lower::i18n_translate::tree_answer(catalog, recv.as_ref(), method.as_str(), args, block.as_ref(), site).is_some()
                 {
                     return Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
                 }
