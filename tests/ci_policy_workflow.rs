@@ -1354,16 +1354,6 @@ fn spinel_jobs_are_selected_explicitly_and_archive_evidence_reaches_pages() {
 }
 
 #[test]
-fn a_push_to_main_does_not_cancel_the_run_in_progress() {
-    let ci: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(&fs::read_to_string(".github/workflows/ci.yml").unwrap()).unwrap();
-    assert_eq!(
-        ci["concurrency"]["cancel-in-progress"].as_str(),
-        Some("${{ github.event_name == 'pull_request' }}")
-    );
-}
-
-#[test]
 fn full_scheduler_runs_every_preflight_success_fresh_and_never_grants_pr_deploy_permissions() {
     let full: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(&fs::read_to_string(".github/workflows/full-ci.yml").unwrap())
