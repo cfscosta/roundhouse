@@ -2848,13 +2848,12 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     let Some(Association::HasMany {
                         target: thr_target,
                         foreign_key: thr_fk,
-                        as_interface: thr_as_interface,
-                        scope: thr_scope,
+                        through: None,
                         ..
                     }) =
-                        m.associations().find(|a| {
-                            matches!(a, Association::HasMany { name, .. } if name == thr_name)
-                        })
+                        m.associations()
+                            .filter(|a| a.name() == thr_name)
+                            .last()
                     else {
                         continue;
                     };
@@ -2881,62 +2880,6 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         .insert((m.name.clone(), name.clone()), Symbol::from(target_table.as_str()));
                     reg.assoc_target
                         .insert((m.name.clone(), name.clone()), target.clone());
-                    let thr_poly_sql = thr_as_interface
-                        .as_ref()
-                        .map(|interface| {
-                            let mut base = m;
-                            while let Some(parent) = base
-                                .parent
-                                .as_ref()
-                                .and_then(|p| models.iter().find(|x| &x.name == p))
-                                .filter(|p| p.table == base.table)
-                            {
-                                base = parent;
-                            }
-                            format!(" AND {thr_table}.{}_type = '{}'", interface.as_str(), base.name.0.as_str())
-                        })
-                        .unwrap_or_default();
-                    let qa = format!("\"{}\"", name.as_str());
-                    let thr_scope_sql = match thr_scope.as_ref() {
-                        None => Some(String::new()),
-                        Some(sc) => crate::lower::default_scope::join_scope_conditions(thr_model, Vec::new(), sc).and_then(|preds| {
-                            preds
-                                .iter()
-                                .map(|(col, lit)| {
-                                    crate::lower::default_scope::sql_predicate(&thr_table, col, lit)
-                                        .map(|p| format!(" AND {p}"))
-                                })
-                                .collect::<Option<String>>()
-                        }),
-                    };
-                    let own_scope_sql = match scope.as_ref() {
-                        None => Some(String::new()),
-                        Some(sc) => models
-                            .iter()
-                            .find(|tm| &tm.name == target)
-                            .and_then(|tm| crate::lower::default_scope::join_scope_conditions(tm, Vec::new(), sc))
-                            .and_then(|preds| {
-                                preds
-                                    .iter()
-                                    .map(|(col, lit)| {
-                                        crate::lower::default_scope::sql_predicate(&qa, col, lit)
-                                            .map(|p| format!(" AND {p}"))
-                                    })
-                                    .collect::<Option<String>>()
-                            }),
-                    };
-                    if let (Some(thr_sc), Some(own_sc)) = (thr_scope_sql, own_scope_sql) {
-                        reg.missing_joins.insert(
-                            (m.name.clone(), name.clone()),
-                            (
-                                format!(
-                                    "LEFT OUTER JOIN {thr_table} ON {thr_table}.{thr_fk} = {own}.id{thr_poly_sql}{thr_sc} \
-                                     LEFT OUTER JOIN {target_table} {qa} ON {qa}.{src_pk} = {thr_table}.{src_fk}{own_sc}"
-                                ),
-                                format!("{qa}.{src_pk}"),
-                            ),
-                        );
-                    }
                 }
                 _ => {}
             }
@@ -3176,6 +3119,7 @@ fn scope_join_tails(reg: &mut AssocRegistry, models: &[Model]) {
         // An empty default is one no SQL here can read (`Dynamic`, `Relation`).
         if own_scope.is_none() && defaults.is_some_and(|d| d.is_empty()) {
             reg.aliased_join_tails.remove(&key);
+            reg.missing_joins.remove(&key);
             if let (Some(tail), Some(model)) = (reg.join_tails.get_mut(&key), models.iter().find(|m| m.name == target)) {
                 tail.push_str(&runtime_scope_mark(model));
             }

@@ -18284,6 +18284,7 @@ pub(crate) fn apply_missing_join_lowering(lcs: &mut [LibraryClass], app: &App) {
             continue;
         }
         let mut merged: std::collections::BTreeMap<&str, (&str, &str)> = std::collections::BTreeMap::new();
+        let mut had_declared_shadow = false;
         let chain: Vec<&ClassId> = std::iter::successors(Some(&lc.name), |c| parents.get(*c))
             .take(parents.len() + 1)
             .collect();
@@ -18293,7 +18294,9 @@ pub(crate) fn apply_missing_join_lowering(lcs: &mut [LibraryClass], app: &App) {
             // shadows the parent's `_missing_join` spec rather than inheriting it.
             if let Some(declared) = declared_by_model.get(class) {
                 for &assoc in declared {
-                    merged.remove(assoc);
+                    if merged.remove(assoc).is_some() {
+                        had_declared_shadow = true;
+                    }
                 }
             }
             if let Some(entries) = by_model.get(class) {
@@ -18302,18 +18305,23 @@ pub(crate) fn apply_missing_join_lowering(lcs: &mut [LibraryClass], app: &App) {
                 }
             }
         }
-        if merged.is_empty() {
+        if merged.is_empty() && !had_declared_shadow {
             continue;
         }
-        let mut src = String::from("def self._missing_join(assoc)\n  case assoc\n");
-        for (assoc, (join_sql, pk_col)) in merged {
-            src.push_str(&format!(
-                "  when :{assoc}\n    [{}, {}]\n",
-                super::expr::ruby_str_literal(join_sql),
-                super::expr::ruby_str_literal(pk_col),
-            ));
-        }
-        src.push_str("  else\n    nil\n  end\nend\n");
+        let src = if merged.is_empty() {
+            String::from("def self._missing_join(_assoc)\n  nil\nend\n")
+        } else {
+            let mut s = String::from("def self._missing_join(assoc)\n  case assoc\n");
+            for (assoc, (join_sql, pk_col)) in merged {
+                s.push_str(&format!(
+                    "  when :{assoc}\n    [{}, {}]\n",
+                    super::expr::ruby_str_literal(join_sql),
+                    super::expr::ruby_str_literal(pk_col),
+                ));
+            }
+            s.push_str("  else\n    nil\n  end\nend\n");
+            s
+        };
         let parsed = crate::runtime_src::parse_methods(&src).unwrap_or_else(|e| {
             panic!("apply_missing_join_lowering: generated source failed to parse: {e}\n{src}")
         });

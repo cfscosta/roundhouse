@@ -61,8 +61,32 @@ fn compare_a_symbol_by_its_name(method: &mut MethodDef) {
     method.body = Expr::new(case.span, ExprNode::Seq { exprs: vec![parsed.remove(0).body, case] });
 }
 
+/// Whether `e` is `@__selected_aliases[<name>.to_s]`, the synthesized fallback lookup in `synth_index_read`.
+/// Passing `name.name` (frozen) there reads the same Hash key without exposing or mutating the key.
+fn is_selected_alias_lookup(e: &Expr, name: &str) -> bool {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node else {
+        return false;
+    };
+    if method.as_str() != "[]"
+        || !matches!(&*recv.node, ExprNode::Ivar { name: iv } if iv.as_str() == "__selected_aliases")
+    {
+        return false;
+    }
+    matches!(
+        args.as_slice(),
+        [arg] if matches!(
+            &*arg.node,
+            ExprNode::Send { recv: Some(r), method: m, args: a, block: None, .. }
+            if m.as_str() == "to_s" && a.is_empty() && matches!(&*r.node, ExprNode::Var { name: v, .. } if v.as_str() == name)
+        )
+    )
+}
+
 /// How many times `e` reads the parameter `name`, or passes it on through a bare `super`.
 fn uses(e: &Expr, name: &str) -> usize {
+    if is_selected_alias_lookup(e, name) {
+        return 0;
+    }
     let mut count = match &*e.node {
         ExprNode::Var { name: read, .. } => usize::from(read.as_str() == name),
         ExprNode::Super { .. } => 1,

@@ -55,6 +55,11 @@ fn ar_from_subquery_missing_aliases_create_or_find_rich_text_and_helper_data() {
     t.string "visited_at", null: false
   end
 
+  create_table "tenant_docs", force: :cascade do |t|
+    t.integer "board_id", null: false
+    t.string "tenant", null: false
+  end
+
   create_table "action_text_rich_texts", force: :cascade do |t|
     t.string "name", null: false
     t.text "body"
@@ -72,11 +77,27 @@ end
   belongs_to :parent_card, class_name: "Card", optional: true
   has_many :cards
   has_many :kind_a_cards, -> { where(kind: "a") }, class_name: "Card"
+  has_many :quoted_literal_cards, -> { where(kind: '"quoted_literal_cards"') }, class_name: "Card"
   has_many :members, class_name: "BoardMember"
+  has_many :subboards, through: :cards, source: :subboard
+  has_many :tenant_docs
   has_one :loop
 
   def wip_board
     parent_card ? parent_card.board.wip_board : self
+  end
+end
+"#;
+
+    let tenant_doc_rb = r#"class TenantDoc < ApplicationRecord
+  belongs_to :board
+  default_scope { where(tenant: TenantCtx.current) }
+end
+"#;
+
+    let tenant_ctx_rb = r#"class TenantCtx
+  def self.current
+    "t1"
   end
 end
 "#;
@@ -161,6 +182,19 @@ end
     Board.joins(:kind_a_cards).where.missing(:kind_a_cards).order(:id).map(&:name)
   end
 
+  def self.boards_colliding_alias_with_quoted_scope
+    Board.joins('LEFT OUTER JOIN loops "quoted_literal_cards" ON "quoted_literal_cards".board_id = boards.id')
+      .where.associated(:quoted_literal_cards).order(:id).map(&:name)
+  end
+
+  def self.boards_missing_through
+    Board.where.missing(:subboards).to_a
+  end
+
+  def self.boards_missing_dynamic_default_scope
+    Board.where.missing(:tenant_docs).to_a
+  end
+
   def self.cards_with_computed_tag(rel)
     expr = "'computed'"
     rel.select("cards.*", "#{expr} AS computed_tag").order(:id).to_a
@@ -236,6 +270,23 @@ cross_scoped_missing = ProbeService.boards_joined_cards_and_missing_kind_a_cards
 raise "unscoped joins + scoped missing wrongly reused join: #{cross_scoped_missing.inspect}" unless cross_scoped_missing == ["Beta"]
 same_scoped_missing = ProbeService.boards_joined_and_missing_kind_a_cards
 raise "scoped joins + scoped missing failed: #{same_scoped_missing.inspect}" unless same_scoped_missing == []
+Card.create!(board: b2, body: "Literal card", kind: '"quoted_literal_cards"')
+quoted_lit = ProbeService.boards_colliding_alias_with_quoted_scope
+raise "alias collision rewrote SQL string literal: #{quoted_lit.inspect}" unless quoted_lit == ["Beta"]
+through_err = begin
+  ProbeService.boards_missing_through
+  nil
+rescue ArgumentError => e
+  e
+end
+raise "expected ArgumentError for through missing, got #{through_err.inspect}" if through_err.nil?
+dyn_err = begin
+  ProbeService.boards_missing_dynamic_default_scope
+  nil
+rescue ArgumentError => e
+  e
+end
+raise "expected ArgumentError for dynamic default_scope missing, got #{dyn_err.inspect}" if dyn_err.nil?
 
 # 3. Chained model-returning method on ambiguous has_many :members
 found = ProbeService.find_member(sub, "alice@example.com")
@@ -278,6 +329,8 @@ puts "ALL_OK"
         .write("db/schema.rb", schema)
         .write("app/models/application_record.rb", app_record)
         .write("app/models/board.rb", board_rb)
+        .write("app/models/tenant_doc.rb", tenant_doc_rb)
+        .write("app/models/tenant_ctx.rb", tenant_ctx_rb)
         .write("app/models/board_member.rb", board_member_rb)
         .write("app/models/team.rb", team_rb)
         .write("app/models/team_member.rb", team_member_rb)

@@ -173,7 +173,8 @@ module ActiveRecord
     def _joined_table_names
       names = { @table.to_s.delete('"').downcase => true }
       @joins.each do |frag|
-        frag.to_s.scan(/\bJOIN\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))(?:\s+(?:AS\s+)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*)))?/i) do |qt, ut, qa, ua|
+        text = frag.to_s
+        text.scan(/\bJOIN\s+(?:(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\.)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))(?:\s+(?:AS\s+)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*)))?/i) do |qt, ut, qa, ua|
           table_name = (qt || ut).to_s.downcase
           alias_name = (qa || ua).to_s.downcase
           if !alias_name.empty? && alias_name != "on" && alias_name != "using"
@@ -182,11 +183,15 @@ module ActiveRecord
             names[table_name] = true
           end
         end
+        text.scan(/\)\s+(?:AS\s+)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))\s+(?:ON|USING)\b/i) do |qa, ua|
+          alias_name = (qa || ua).to_s.downcase
+          names[alias_name] = true unless alias_name.empty?
+        end
       end
       names
     end
 
-    JOIN_BOUNDARY_RE = /\b(?:(?:LEFT|RIGHT|FULL)\s+(?:OUTER\s+)?|INNER\s+|CROSS\s+)?JOIN\b/i
+    JOIN_BOUNDARY_RE = /\G(?:(?:LEFT|RIGHT|FULL)\s+(?:OUTER\s+)?|INNER\s+|CROSS\s+)?JOIN\b/i
     JOIN_CLAUSE_HEAD_RE = /\A(?:(?:LEFT|RIGHT|FULL)\s+(?:OUTER\s+)?|INNER\s+|CROSS\s+)?JOIN\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))(?:\s+(?:AS\s+)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*)))?\s+ON\s+/i
 
     def _parse_join_clauses(sql)
@@ -284,7 +289,7 @@ module ActiveRecord
               left << p
             end
           end
-          [left.strip, right.strip].sort.join(" = ")
+          "#{left.strip} = #{right.strip}"
         else
           c
         end
@@ -322,6 +327,12 @@ module ActiveRecord
       match_step.call(0, {}, {})
     end
 
+    def _replace_sql_identifier(sql, old_ident, new_ident)
+      sql.split(/('[^']*(?:''[^']*)*')/).each_with_index.map do |part, idx|
+        idx.odd? ? part : part.gsub(old_ident, new_ident)
+      end.join
+    end
+
     def _apply_missing_join!(assoc, null_predicate)
       spec = @model.respond_to?(:_missing_join) ? @model._missing_join(assoc.to_sym) : nil
       raise ArgumentError, "Association named '#{assoc}' was not found on #{@model.name}" if spec.nil?
@@ -340,22 +351,6 @@ module ActiveRecord
         pk_col = pk_col.gsub(quoted_old, quoted_existing)
       else
         used = _joined_table_names
-        # Disambiguate unaliased intermediate hop table for `has_many :through`
-        # if that table is already exposed by `@table` or an earlier join.
-        if (m = join_sql.match(/\ALEFT OUTER JOIN ([A-Za-z_][A-Za-z0-9_]*) ON /))
-          thr_table = m[1]
-          if used[thr_table.downcase]
-            idx = @joins.length
-            fresh_thr = "__rh_#{thr_table}_#{idx}"
-            while used[fresh_thr.downcase]
-              idx += 1
-              fresh_thr = "__rh_#{thr_table}_#{idx}"
-            end
-            used[fresh_thr.downcase] = true
-            join_sql = join_sql.sub(/\ALEFT OUTER JOIN #{Regexp.escape(thr_table)} ON /, %(LEFT OUTER JOIN #{thr_table} "#{fresh_thr}" ON ))
-            join_sql = join_sql.gsub(/\b#{Regexp.escape(thr_table)}\./, %("#{fresh_thr}".))
-          end
-        end
         # Disambiguate the target association alias when `@table` or an earlier
         # join exposes the same table/alias name for a different relation.
         if used[assoc_name.downcase]
@@ -367,14 +362,14 @@ module ActiveRecord
           end
           quoted_old = %("#{assoc_name}")
           quoted_new = %("#{fresh}")
-          join_sql = join_sql.gsub(quoted_old, quoted_new)
+          join_sql = _replace_sql_identifier(join_sql, quoted_old, quoted_new)
           pk_col = pk_col.gsub(quoted_old, quoted_new)
         end
         joins!(join_sql)
       end
       where_args!("#{pk_col} #{null_predicate}", [])
     end
-    private :_joined_table_names, :_parse_join_clauses, :_normalize_join_on, :_find_matching_join_alias, :_apply_missing_join!
+    private :_joined_table_names, :_parse_join_clauses, :_normalize_join_on, :_find_matching_join_alias, :_replace_sql_identifier, :_apply_missing_join!
 
     # Rails' `QueryMethods#select`: with a block and no column specs, delegates
     # to `Enumerable#select` over the loaded records (`rel.select { |r| ... }`);
