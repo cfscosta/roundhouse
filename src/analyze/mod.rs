@@ -1011,7 +1011,7 @@ impl Analyzer {
                 ("saved_change_to_attribute?", Ty::Bool),
                 ("saved_change_to_attribute", Ty::Untyped),
                 ("will_save_change_to_attribute?", Ty::Bool),
-                ("restore_attributes", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+                ("restore_attributes", Ty::Array { elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Sym].into() }) }),
                 ("previously_new_record?", Ty::Bool),
                 // Turbo::Broadcastable, which turbo-rails mixes into
                 // `ActiveRecord::Base` — so every model answers these,

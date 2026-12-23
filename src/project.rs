@@ -9877,6 +9877,30 @@ fn apply_boot_program(files: &mut Vec<(String, String)>, app: &App, target: Requ
          # The app's own statements from config/initializers/ (generated — see\n\
          # ingest::boot_program), in Rails' load order.\n",
     );
+    fn references_active_support_digest(expr: &crate::expr::Expr) -> bool {
+        let mut found = false;
+        fn visit(e: &crate::expr::Expr, found: &mut bool) {
+            if *found {
+                return;
+            }
+            if let crate::expr::ExprNode::Const { path } = &*e.node
+                && path
+                    .iter()
+                    .map(|s| s.as_str())
+                    .skip_while(|s| s.is_empty())
+                    .eq(["ActiveSupport", "Digest"])
+            {
+                *found = true;
+                return;
+            }
+            e.node.for_each_child(&mut |child| visit(child, found));
+        }
+        visit(expr, &mut found);
+        found
+    }
+    if statements.iter().any(|stmt| references_active_support_digest(stmt)) {
+        src.push_str("require_relative \"../runtime/active_support_digest\"\n");
+    }
     for stmt in statements {
         src.push_str(&crate::emit::ruby::expr::emit_expr(stmt));
         src.push('\n');
@@ -10237,6 +10261,109 @@ fn gem_literally_required(app: &App) -> crate::det::HashSet<String> {
     out
 }
 
+fn normalize_relative_rb_path(from_file: &str, rel: &str) -> String {
+    let dir = from_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let mut parts: Vec<&str> = if dir.is_empty() { Vec::new() } else { dir.split('/').collect() };
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut joined = parts.join("/");
+    if !joined.ends_with(".rb") {
+        joined.push_str(".rb");
+    }
+    joined
+}
+
+fn order_models_before_split_requires(models: Vec<String>, files: &[(String, String)]) -> Vec<String> {
+    use crate::det::HashMap;
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let n = models.len();
+    if n < 2 {
+        return models;
+    }
+    let index_by_path: HashMap<&str, usize> =
+        models.iter().enumerate().map(|(i, p)| (p.as_str(), i)).collect();
+    let content_by_path: HashMap<&str, &str> = files
+        .iter()
+        .filter_map(|(p, c)| index_by_path.contains_key(p.as_str()).then_some((p.as_str(), c.as_str())))
+        .collect();
+
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_degree: Vec<usize> = vec![0; n];
+    let mut any_edge = false;
+
+    for (i, path) in models.iter().enumerate() {
+        let Some(&content) = content_by_path.get(path.as_str()) else { continue };
+        let mut seen_decl = false;
+        for line in content.lines() {
+            if line.starts_with("class ") || line.starts_with("module ") {
+                seen_decl = true;
+                continue;
+            }
+            if !seen_decl {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("require_relative \"")
+                && let Some(rel) = rest.strip_suffix('"')
+                && !rel.contains('"')
+            {
+                let target = normalize_relative_rb_path(path, rel);
+                if let Some(&j) = index_by_path.get(target.as_str())
+                    && j != i
+                    && !edges[i].contains(&j)
+                {
+                    edges[i].push(j);
+                    in_degree[j] += 1;
+                    any_edge = true;
+                }
+            }
+        }
+    }
+
+    if !any_edge {
+        return models;
+    }
+
+    let mut heap: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    for (i, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            heap.push(Reverse(i));
+        }
+    }
+    let mut emitted = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    while order.len() < n {
+        let u = match heap.pop() {
+            Some(Reverse(u)) => u,
+            None => (0..n).find(|&i| !emitted[i]).unwrap(),
+        };
+        if emitted[u] {
+            continue;
+        }
+        emitted[u] = true;
+        order.push(u);
+        for &v in &edges[u] {
+            if !emitted[v] && in_degree[v] > 0 {
+                in_degree[v] -= 1;
+                if in_degree[v] == 0 {
+                    heap.push(Reverse(v));
+                }
+            }
+        }
+    }
+
+    let mut slots: Vec<Option<String>> = models.into_iter().map(Some).collect();
+    order.into_iter().map(|i| slots[i].take().unwrap()).collect()
+}
+
 fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
     use std::fmt::Write;
 
@@ -10256,6 +10383,12 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         .filter(|path| models.contains(path))
         .collect();
     models.retain(|path| !gem_first.contains(path));
+    // If model file A splits its class body to `require_relative` model file B
+    // (because B reads a constant A defines above the split), A must precede B
+    // in `app/models.rb`; loading B first triggers B's top-level require of A,
+    // which then hits A's mid-file require of B as a circular no-op before B's
+    // module is defined. Keep alphabetical order everywhere else.
+    let models = order_models_before_split_requires(models, files);
     let models: Vec<String> = gem_first.into_iter().chain(models).collect();
 
     let mut body = String::from(
@@ -10794,6 +10927,8 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionDispatch::Http::Parameters::ParseError",
     "AbstractController::ActionNotFound",
     "ActionView::MissingTemplate",
+    "ActionView::Template",
+    "ActionView::Template::Error",
     // `runtime/ruby/action_view/base.rb`: a component render's buffer and lookup context, and its collection's iteration.
     "ActionView::OutputBuffer",
     "ActionView::LookupContext",
@@ -10852,6 +10987,8 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // `runtime/ruby/active_storage.rb`. Registering a nested error also
     // resolves its enclosing namespace as a value, which needs the same
     // runtime availability policy as the error itself.
+    "ActiveStorage::Analyzer",
+    "ActiveStorage::Analyzer::NullAnalyzer",
     "ActiveStorage::Transformers",
     "ActiveStorage::Transformers::Transformer",
     "ActiveStorage::Transformers::ImageProcessingTransformer",
@@ -10897,8 +11034,9 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
             return Some("ruby_family_runtime_constant");
         }
         // `Observable` is `require "observer"`, which `SPINEL_LACKS` keeps
-        // out of the spinel boot.rb.
-        return if matches!(name, "JSON::GeneratorError" | "Observable") {
+        // out of the spinel boot.rb. `URI::MailTo` is omitted by spinel's
+        // `packages/uri`.
+        return if matches!(name, "JSON::GeneratorError" | "Observable" | "URI::MailTo") {
             Some("bundled_constant")
         } else {
             None
@@ -10914,7 +11052,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
     }
     let bundled = matches!(
         name,
-        "URI::Generic" | "URI::HTTP" | "URI::HTTPS" | "URI::Error" | "URI::InvalidURIError" | "Net::OpenTimeout" | "Net::ReadTimeout"
+        "URI::Generic" | "URI::HTTP" | "URI::HTTPS" | "URI::MailTo" | "URI::Error" | "URI::InvalidURIError" | "Net::OpenTimeout" | "Net::ReadTimeout"
         | "SocketError"
         | "Net::HTTPRedirection" | "Net::HTTPOK" | "StringIO" | "OpenSSL::OpenSSLError"
         | "Net::HTTPSuccess" | "Net::HTTPBadResponse" | "Zlib::DataError" | "OpenSSL::Random"
@@ -10937,10 +11075,10 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "SolidQueue::Queue" | "SolidQueue::Semaphore" | "SolidQueue::Semaphore::Relation"
         // ruby-vips on the ruby family, spinel-ruby-vips on spinel.
         | "Vips::Image"
-        | "Rails::HTML5::SafeListSanitizer" | "JSON" | "JSON::ParserError"
+        | "Rails::HTML5::SafeListSanitizer" | "JSON" | "JSON::ParserError" | "JSON::JSONError"
         | "Struct" | "Mutex" | "Queue" | "SizedQueue"
         | "Thread::Queue" | "Thread::SizedQueue" | "Thread::Mutex"
-        | "ThreadError" | "ClosedQueueError" | "RegexpError" | "Comparable" | "Enumerable"
+        | "ThreadError" | "ClosedQueueError" | "RegexpError" | "Regexp::TimeoutError" | "Comparable" | "Enumerable"
         | "LoadError" | "Proc" | "Range" | "Method" | "Gem::Version"
         | "Gem::Package" | "Gem::Package::TarWriter" | "Gem::Package::TarReader"
         | "Gem::Package::TarReader::Entry"
@@ -10965,9 +11103,10 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "Zip" | "Zip::File" | "Zip::Entry" | "Zip::EntryInputStream" | "Zip::InputStream"
         | "Zip::BufferIO" | "Zip::OutputStream"
         | "Zip::Error" | "Zip::CompressionMethodError" | "Zip::EntryNameError"
-        // `runtime/ruby/active_support_ext.rb` ships to the ruby family
-        // and spinel only.
+        // `runtime/ruby/active_support_ext.rb` and `runtime/ruby/active_support_digest.rb`
+        // ship to the ruby family and spinel only.
         | "ActiveSupport::JSON" | "ActiveSupport::Deprecation" | "ActiveSupport::Deprecation::DeprecatedConstantAccessor"
+        | "ActiveSupport::Digest"
         // `runtime/ruby/action_controller/metal.rb`.
         | "ActionController::Metal" | "ActionController::UrlFor" | "ActionController::Redirecting" | "AbstractController::Callbacks"
         | "ActionView::Rendering"
@@ -11091,6 +11230,16 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     // `lower::string_core_ext`'s grounded `String#parameterize`: `runtime/ruby/inflector_ext.rb`, which no strict
     // target loads (its body is Regexp `gsub`s).
     ("Inflector", "parameterize"),
+    ("ActiveSupport", "pick"),
+    ("ActiveSupport", "indent"),
+    ("ActiveSupport", "ordinal"),
+    // `lower::number_to_fs`' formats: `runtime/ruby/active_support_number_helper.rb`, which no strict target loads.
+    ("ActiveSupport::NumberHelper", "number_to_currency"),
+    ("ActiveSupport::NumberHelper", "number_to_percentage"),
+    ("ActiveSupport::NumberHelper", "number_to_phone"),
+    ("ActiveSupport::NumberHelper", "number_to_rounded"),
+    ("ActiveSupport::NumberHelper", "number_to_human"),
+    ("ActiveSupport::NumberHelper", "number_to_human_size"),
     ("ActiveSupport", "errors_attribute_names"),
     ("ActiveSupport", "errors_delete"),
     ("ActiveSupport", "errors_details"),
@@ -11491,6 +11640,47 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         {
             emit::diagnostics::report_unsupported(expr.span, target, "OpenSSL::Cipher.new",
                 "OpenSSL::Cipher.new requires a literal aes-128-gcm or aes-256-gcm on spinel");
+        }
+        // Pinned spinel-nokogiri v0.3.1 defines `Nokogiri::XML::Node#initialize(ref)`
+        // for a single internal handle, not Ruby Nokogiri's `Node.new(name, document)`.
+        if target == "spinel"
+            && let crate::expr::ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node
+            && (method.as_str() == "new"
+                || (matches!(method.as_str(), "send" | "public_send" | "__send__")
+                    && args.first().and_then(|a| match &*a.node {
+                        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
+                        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
+                        _ => None,
+                    }) == Some("new")))
+            && recv.decisions & crate::expr::CLASS_OBJECT_VALUE != 0
+            && recv.ty.as_ref().is_some_and(|ty| {
+                let is_node = std::cell::Cell::new(false);
+                ty.map_class_ids(&|id| {
+                    is_node.set(
+                        is_node.get()
+                            || (id.0.as_str() == "Nokogiri::XML::Node"
+                                && !["new", method.as_str()]
+                                    .iter()
+                                    .any(|m| crate::analyze::source_class_method(app, id, m))
+                                && !app.library_classes.iter().any(|c| {
+                                    c.name == *id
+                                        && c.methods.iter().any(|m| {
+                                            m.name.as_str() == "initialize"
+                                                && m.receiver == crate::dialect::MethodReceiver::Instance
+                                        })
+                                })),
+                    );
+                    id.clone()
+                });
+                is_node.get()
+            })
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "Nokogiri::XML::Node.new",
+                "Nokogiri::XML::Node.new is not supported by spinel-nokogiri on spinel",
+            );
         }
         if target != "jruby" {
             report_not_nil(expr, app, target);
@@ -13268,6 +13458,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         "active_support_configuration_file",
         "hash_deep_merge",
         "security_utils",
+        "active_support_digest",
         "params",
         "action_text",
         "active_storage",
@@ -14012,7 +14203,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 9] = [
+    const TEST_GEMS: [(Marker, &str, &str); 10] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -14037,6 +14228,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
         (Marker::Constant("WebAuthn"), "webauthn", "webauthn"),
         (Marker::Constant("OneLogin"), "ruby-saml", "onelogin/ruby-saml"),
         (Marker::Constant("Zip"), "rubyzip", "zip"),
+        (Marker::Constant("Marcel"), "marcel", "marcel"),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
@@ -16289,7 +16481,24 @@ fn write_bundled_requires(files: &mut [(String, String)]) {
     for (i, require_line) in bundled_require_gaps(files) {
         insert_require_line(&mut files[i].1, &require_line);
     }
+    load_decimal_format(files);
     apply_bundled_gem_wiring(files);
+}
+
+/// Load `runtime/active_support_bigdecimal.rb` from the boot of a tree that uses BigDecimal. Not from every boot:
+/// the file would compile the bigdecimal package into an app that has no decimal.
+fn load_decimal_format(files: &mut [(String, String)]) {
+    const FORMAT: &str = "runtime/active_support_bigdecimal";
+    let decimal = files.iter().any(|(path, content)| {
+        path.ends_with(".rb") && *path != format!("{FORMAT}.rb") && content.lines().any(|line| line.trim() == "require \"bigdecimal\"")
+    });
+    let shipped = files.iter().any(|(path, _)| *path == format!("{FORMAT}.rb"));
+    let line = format!("require_relative \"{FORMAT}\"");
+    if let Some((_, boot)) = files.iter_mut().find(|(path, _)| path == "boot.rb").filter(|_| decimal && shipped)
+        && !boot.contains(&line)
+    {
+        insert_require_line(boot, &line);
+    }
 }
 
 /// Write `line` (a `require`) at the top of a Ruby file, after its
@@ -18037,10 +18246,28 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         if [".yml", ".yaml", ".json"].iter().any(|ext| stripped.ends_with(ext)) {
             return true;
         }
-        // Non-Ruby data, template, and helper script files under `config/` and
-        // `script/` (e.g. `config/board_usage.md`, `script/docker-address-pools`)
-        // read via `Rails.root.join(...)`.
-        (rel.starts_with("config/") || rel.starts_with("script/")) && !lower.ends_with(".rb")
+        // Non-Ruby data, template, documentation, and helper script files under
+        // `config/`, `script/`, `docs/`, and `images/` read via `Rails.root.join(...)`.
+        (rel.starts_with("config/")
+            || rel.starts_with("script/")
+            || rel.starts_with("docs/")
+            || rel.starts_with("images/"))
+            && !lower.ends_with(".rb")
+    }
+    fn is_secret_data_entry(rel: &str, name: &str, is_dir: bool) -> bool {
+        if !is_secret_data_name(name) {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !is_dir
+            && (rel.starts_with("images/") || rel.starts_with("script/"))
+            && !lower.contains('.')
+            && lower.contains("credential")
+            && !is_secret_data_name(&lower.replace("credential", ""))
+        {
+            return false;
+        }
+        true
     }
     let canonical_root = fs::canonicalize(root).ok();
     let mut stack = vec![(root.to_path_buf(), String::new())];
@@ -18050,11 +18277,12 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || is_secret_data_name(&name) {
+            let rel = format!("{prefix}{name}");
+            let Ok(ty) = entry.file_type() else { continue };
+            let entry_is_dir = ty.is_dir() || (ty.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
+            if name.starts_with('.') || is_secret_data_entry(&rel, &name, entry_is_dir) {
                 continue;
             }
-            let Ok(ty) = entry.file_type() else { continue };
-            let rel = format!("{prefix}{name}");
             // A symlinked data file is carried by its contents when it
             // resolves to a regular file inside the app; a link that leaves
             // the app (or a symlinked directory) is not followed.
@@ -18065,13 +18293,14 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
                 fs::canonicalize(entry.path()).ok().and_then(|target| {
                     let inside = canonical_root.as_ref().and_then(|r| target.strip_prefix(r).ok())?;
                     let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                    let inside_rel = parts.join("/");
                     let excluded = parts.iter().enumerate().any(|(i, part)| {
+                        let part_is_dir = i + 1 < parts.len();
                         part.starts_with('.')
-                            || is_secret_data_name(part)
-                            || (i + 1 < parts.len() && SKIP_DIRS.contains(&part.as_str()))
+                            || is_secret_data_entry(&inside_rel, part, part_is_dir)
+                            || (part_is_dir && SKIP_DIRS.contains(&part.as_str()))
                             || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
                     });
-                    let inside_rel = parts.join("/");
                     let last = parts.last()?;
                     if !excluded
                         && !inside_rel.eq_ignore_ascii_case("config/database.yml")
@@ -19897,6 +20126,7 @@ mod tests {
         app.routes.entries.push(crate::dialect::RouteSpec::Root {
             target: "articles#index".to_string(),
             as_name: None,
+            constraints: Default::default(),
         });
 
         let mut files = vec![
@@ -19978,6 +20208,7 @@ mod tests {
         app.routes.entries.push(crate::dialect::RouteSpec::Root {
             target: "widgets#index".to_string(),
             as_name: None,
+            constraints: Default::default(),
         });
         let mut files = scaffold();
         apply_route_table_root(&mut files, &app);

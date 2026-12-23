@@ -936,6 +936,15 @@ pub fn native_seen(dir: &Path) -> (bool, Option<PathBuf>) {
 pub fn ruby() -> Command {
     static CHECKED: std::sync::Once = std::sync::Once::new();
     CHECKED.call_once(|| {
+        // Not once per process alone: nextest gives each of thousands of tests its own.
+        let checked = std::env::var_os("NEXTEST_RUN_ID").map(|run| {
+            let mut name = std::ffi::OsString::from("roundhouse-ruby-has-sqlite3-");
+            name.push(run);
+            std::env::temp_dir().join(name)
+        });
+        if checked.as_ref().is_some_and(|mark| mark.exists()) {
+            return;
+        }
         let ok = Command::new("ruby")
             .args(["-rsqlite3", "-e", "1"])
             .output()
@@ -944,6 +953,9 @@ pub fn ruby() -> Command {
             ok,
             "emit-and-run needs `ruby` with the sqlite3 gem on PATH:\n\n    gem install sqlite3\n"
         );
+        if let Some(mark) = checked {
+            let _ = std::fs::write(mark, "");
+        }
     });
     Command::new("ruby")
 }

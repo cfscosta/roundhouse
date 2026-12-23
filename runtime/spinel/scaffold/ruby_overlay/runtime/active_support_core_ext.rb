@@ -71,34 +71,17 @@ end
 class Numeric
   unless method_defined?(:to_fs)
     def to_fs(format = :default, options = {})
+      helper = ActiveSupport::NumberHelper
       case format
-      when :delimited
-        delimiter = options.fetch(:delimiter, ",")
-        separator = options.fetch(:separator, ".")
-        parts = to_s.split(".", 2)
-        parts[0] = parts[0].gsub(/(\d)(?=(\d{3})+(?!\d))/, "\\1#{delimiter}")
-        parts.join(separator)
-      when :rounded
-        precision = options.fetch(:precision, 3)
-        Kernel.format("%.#{precision}f", to_f)
-      when :percentage
-        precision = options.fetch(:precision, 3)
-        "#{Kernel.format("%.#{precision}f", to_f)}%"
+      when :delimited then helper.number_to_delimited(self, options)
+      when :rounded then helper.number_to_rounded(self, options)
+      when :percentage then helper.number_to_percentage(self, options)
+      when :currency then helper.number_to_currency(self, options)
+      when :phone then helper.number_to_phone(self, options)
+      when :human then helper.number_to_human(self, options)
+      when :human_size then helper.number_to_human_size(self, options)
       else
         to_s
-      end
-    end
-  end
-end
-
-module ActiveSupport
-  module Inflector
-    unless respond_to?(:transliterate)
-      def self.transliterate(string, replacement = "?")
-        s = string.to_s
-        return s.dup if s.ascii_only?
-        s.gsub(String::TRANSLITERATE_RE, String::TRANSLITERATE_MAP)
-         .gsub(/[^\x00-\x7F]/, replacement.to_s)
       end
     end
   end
@@ -451,15 +434,7 @@ class String
   end
 
   def singularize
-    if match?(/([^aeiouy]|qu)ies\z/i)
-      sub(/ies\z/i, "y")
-    elsif match?(/(s|x|z|ch|sh)es\z/i)
-      sub(/es\z/i, "")
-    elsif end_with?("s") && !end_with?("ss")
-      sub(/s\z/i, "")
-    else
-      self
-    end
+    ActiveSupport::Inflector.singularize(self)
   end
 
   # AS `String#first(limit = 1)` / `String#last(limit = 1)` (core_ext/string/access.rb)
@@ -488,24 +463,8 @@ class String
   # AS `parameterize`: transliterate accented Latin characters, downcase (unless
   # `preserve_case: true`), squash non-alphanumerics to the separator, collapse
   # runs, and trim edges. Keeps the zero-transliteration ASCII fast path.
-  TRANSLITERATE_MAP = {
-    "À" => "A", "Á" => "A", "Â" => "A", "Ã" => "A", "Ä" => "A", "Å" => "A", "Æ" => "AE",
-    "Ç" => "C", "È" => "E", "É" => "E", "Ê" => "E", "Ë" => "E",
-    "Ì" => "I", "Í" => "I", "Î" => "I", "Ï" => "I", "Ð" => "D", "Ñ" => "N",
-    "Ò" => "O", "Ó" => "O", "Ô" => "O", "Õ" => "O", "Ö" => "O", "Ø" => "O",
-    "Ù" => "U", "Ú" => "U", "Û" => "U", "Ü" => "U", "Ý" => "Y", "Þ" => "Th", "ß" => "ss",
-    "à" => "a", "á" => "a", "â" => "a", "ã" => "a", "ä" => "a", "å" => "a", "æ" => "ae",
-    "ç" => "c", "è" => "e", "é" => "e", "ê" => "e", "ë" => "e",
-    "ì" => "i", "í" => "i", "î" => "i", "ï" => "i", "ð" => "d", "ñ" => "n",
-    "ò" => "o", "ó" => "o", "ô" => "o", "õ" => "o", "ö" => "o", "ø" => "o",
-    "ù" => "u", "ú" => "u", "û" => "u", "ü" => "u", "ý" => "y", "þ" => "th", "ÿ" => "y",
-    "Œ" => "OE", "œ" => "oe", "Š" => "S", "š" => "s", "Ÿ" => "Y", "Ž" => "Z", "ž" => "z",
-    "Ł" => "L", "ł" => "l", "Ń" => "N", "ń" => "n", "Ś" => "S", "ś" => "s", "Ź" => "Z", "ź" => "z", "Ż" => "Z", "ż" => "z"
-  }.freeze
-  TRANSLITERATE_RE = /[#{Regexp.escape(TRANSLITERATE_MAP.keys.join)}]/
-
   def parameterize(separator: "-", preserve_case: false)
-    base = ascii_only? ? self : gsub(TRANSLITERATE_RE, TRANSLITERATE_MAP)
+    base = ascii_only? ? self : ActiveSupport::Inflector.transliterate(self)
     base = base.downcase unless preserve_case
     pattern = preserve_case ? /[^a-zA-Z0-9\-_]+/ : /[^a-z0-9\-_]+/
     return base.gsub(pattern, "") if separator.nil? || separator.empty?
@@ -813,6 +772,16 @@ class String
       Object.const_get(self)
     end
   end
+
+  unless method_defined?(:safe_constantize)
+    def safe_constantize
+      constantize
+    rescue NameError => e
+      # Not every NameError: one from the body of the file the constant is in is that file's own.
+      raise unless e.name && (to_s.split("::").include?(e.name.to_s) || e.name.to_s == to_s)
+      nil
+    end
+  end
 end
 
 class Hash
@@ -853,6 +822,68 @@ class Hash
 
     def symbolize_keys
       transform_keys { |key| key.to_sym rescue key }
+    end
+  end
+
+  unless method_defined?(:stringify_keys!)
+    def stringify_keys!
+      transform_keys!(&:to_s)
+    end
+
+    def symbolize_keys!
+      transform_keys! { |key| key.to_sym rescue key }
+    end
+  end
+
+  unless method_defined?(:deep_stringify_keys)
+    def deep_transform_keys(&block)
+      result = self.class.new
+      each do |k, v|
+        result[yield(k)] = _rh_deep_transform_value(v, &block)
+      end
+      result
+    end
+
+    def deep_transform_keys!(&block)
+      keys.each do |k|
+        v = delete(k)
+        self[yield(k)] = _rh_deep_transform_value!(v, &block)
+      end
+      self
+    end
+
+    def _rh_deep_transform_value(value, &block)
+      case value
+      when Hash then value.deep_transform_keys(&block)
+      when Array then value.map { |e| _rh_deep_transform_value(e, &block) }
+      else value
+      end
+    end
+    private :_rh_deep_transform_value
+
+    def _rh_deep_transform_value!(value, &block)
+      case value
+      when Hash then value.deep_transform_keys!(&block)
+      when Array then value.map! { |e| _rh_deep_transform_value!(e, &block) }
+      else value
+      end
+    end
+    private :_rh_deep_transform_value!
+
+    def deep_stringify_keys
+      deep_transform_keys(&:to_s)
+    end
+
+    def deep_stringify_keys!
+      deep_transform_keys!(&:to_s)
+    end
+
+    def deep_symbolize_keys
+      deep_transform_keys { |key| key.to_sym rescue key }
+    end
+
+    def deep_symbolize_keys!
+      deep_transform_keys! { |key| key.to_sym rescue key }
     end
   end
 
@@ -1043,6 +1074,10 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
         to_hash.transform_keys { |key| key.respond_to?(:to_sym) ? key.to_sym : key }
       end
       alias to_options symbolize_keys
+
+      def deep_symbolize_keys
+        to_hash.deep_symbolize_keys
+      end
 
       def compact
         dup.tap(&:compact!)
@@ -1808,7 +1843,7 @@ module ActiveSupport
   unless defined?(ActiveSupport::Digest)
     # Rails' `ActiveSupport::Digest` (activesupport/lib/active_support/digest.rb):
     # short 32-hex-char SHA-256 digest used for cache keys and view digests.
-    module Digest
+    class Digest
       class << self
         attr_writer :hash_digest_class
 
@@ -1824,6 +1859,11 @@ module ActiveSupport
           digest.hexdigest[0, 32]
         end
       end
+    end
+  end
+  unless ActiveSupport::Digest.respond_to?(:hexdigest_from_digest)
+    ActiveSupport::Digest.define_singleton_method(:hexdigest_from_digest) do |digest|
+      digest.hexdigest[0, 32]
     end
   end
 end
@@ -1852,10 +1892,242 @@ if defined?(ActiveSupport::Notifications)
         binds
       end
 
+      # Hash subclass for `"sql.active_record"` notification payloads that defers
+      # `sql_binds_for` extraction until `:binds` is actually accessed, while
+      # preserving the full Hash contract (`key?`, `fetch`, `dig`, `slice`,
+      # `keys`, iteration, equality, JSON serialization, and frozen-payload safety).
+      class LazySqlPayload < Hash
+        HASH_STORE = Hash.instance_method(:[]=)
+        HASH_TO_H = Hash.instance_method(:to_h)
+        HASH_EACH = Hash.instance_method(:each)
+        HASH_EACH_VALUE = Hash.instance_method(:each_value)
+
+        def self.from_hash(hash, raw_sql = nil)
+          out = new(raw_sql || hash[:sql])
+          hash.each { |k, v| out[k] = v }
+          out.freeze if hash.frozen?
+          out
+        end
+
+        def initialize(raw_sql = nil)
+          super()
+          @__rh_raw_sql = raw_sql
+          @__rh_binds_pending = true
+        end
+
+        def initialize_copy(orig)
+          super
+          @__rh_raw_sql = orig.instance_variable_get(:@__rh_raw_sql)
+          @__rh_binds_pending = orig.instance_variable_get(:@__rh_binds_pending)
+        end
+
+        def __rh_compute_binds
+          ActiveSupport::Notifications.sql_binds_for(@__rh_raw_sql || super_fetch_sql)
+        end
+        private :__rh_compute_binds
+
+        def super_fetch_sql
+          Hash.instance_method(:[]).bind_call(self, :sql)
+        end
+        private :super_fetch_sql
+
+        def __rh_materialize_hash
+          return self unless @__rh_binds_pending
+          val = __rh_compute_binds
+          if frozen?
+            out = HASH_TO_H.bind_call(self)
+            out[:binds] = val
+            out
+          else
+            @__rh_binds_pending = false
+            HASH_STORE.bind_call(self, :binds, val)
+            self
+          end
+        end
+        private :__rh_materialize_hash
+
+        def [](key)
+          if key == :binds && @__rh_binds_pending
+            val = __rh_compute_binds
+            unless frozen?
+              @__rh_binds_pending = false
+              HASH_STORE.bind_call(self, :binds, val)
+            end
+            return val
+          end
+          super
+        end
+
+        def []=(key, val)
+          return super if frozen?
+          @__rh_binds_pending = false if key == :binds
+          super
+        end
+        alias store []=
+
+        def delete(key, &block)
+          if key == :binds && @__rh_binds_pending
+            return super if frozen?
+            val = __rh_compute_binds
+            @__rh_binds_pending = false
+            return val
+          end
+          super
+        end
+
+        def fetch(key, *args, &block)
+          return self[:binds] if key == :binds && @__rh_binds_pending
+          super
+        end
+
+        def dig(key, *rest)
+          if key == :binds && @__rh_binds_pending
+            val = self[:binds]
+            return rest.empty? ? val : (val.nil? ? nil : val.dig(*rest))
+          end
+          super
+        end
+
+        def key?(key)
+          (key == :binds && @__rh_binds_pending) || super
+        end
+        alias has_key? key?
+        alias include? key?
+        alias member? key?
+
+        def keys
+          @__rh_binds_pending ? (super << :binds) : super
+        end
+
+        def size
+          @__rh_binds_pending ? (super + 1) : super
+        end
+        alias length size
+
+        def empty?
+          @__rh_binds_pending ? false : super
+        end
+
+        def slice(*ks)
+          return super unless @__rh_binds_pending && ks.include?(:binds)
+          __rh_materialize_hash.slice(*ks)
+        end
+
+        def except(*ks)
+          return super unless @__rh_binds_pending
+          return Hash.instance_method(:except).bind_call(self, *ks) if ks.include?(:binds)
+          __rh_materialize_hash.except(*ks)
+        end
+
+        def values_at(*ks)
+          return super unless @__rh_binds_pending && ks.include?(:binds)
+          __rh_materialize_hash.values_at(*ks)
+        end
+
+        def fetch_values(*ks, &block)
+          return super unless @__rh_binds_pending && ks.include?(:binds)
+          __rh_materialize_hash.fetch_values(*ks, &block)
+        end
+
+        def assoc(key)
+          return [:binds, self[:binds]] if key == :binds && @__rh_binds_pending
+          super
+        end
+
+        def values
+          @__rh_binds_pending ? __rh_materialize_hash.values : super
+        end
+
+        def each(&block)
+          return super unless @__rh_binds_pending
+          HASH_EACH.bind_call(__rh_materialize_hash, &block)
+        end
+        alias each_pair each
+
+        def each_key(&block)
+          return super unless @__rh_binds_pending
+          return enum_for(:each_key) unless block
+          keys.each(&block)
+          self
+        end
+
+        def each_value(&block)
+          return super unless @__rh_binds_pending
+          HASH_EACH_VALUE.bind_call(__rh_materialize_hash, &block)
+        end
+
+        def merge(*others, &block)
+          return super unless @__rh_binds_pending
+          return __rh_materialize_hash.merge(*others, &block) if block
+          out = dup
+          others.each do |other|
+            other.each { |k, v| out[k] = v }
+          end
+          out
+        end
+
+        def select(&block)
+          @__rh_binds_pending ? __rh_materialize_hash.select(&block) : super
+        end
+
+        def reject(&block)
+          @__rh_binds_pending ? __rh_materialize_hash.reject(&block) : super
+        end
+
+        def transform_values(&block)
+          @__rh_binds_pending ? __rh_materialize_hash.transform_values(&block) : super
+        end
+
+        def transform_keys(&block)
+          @__rh_binds_pending ? __rh_materialize_hash.transform_keys(&block) : super
+        end
+
+        def to_h(&block)
+          m = __rh_materialize_hash
+          block ? HASH_TO_H.bind_call(m, &block) : HASH_TO_H.bind_call(m)
+        end
+
+        def to_hash
+          @__rh_binds_pending ? to_h : self
+        end
+
+        def ==(other)
+          @__rh_binds_pending ? to_h == other : super
+        end
+
+        def eql?(other)
+          @__rh_binds_pending ? to_h.eql?(other) : super
+        end
+
+        def inspect
+          @__rh_binds_pending ? to_h.inspect : super
+        end
+        alias to_s inspect
+
+        def to_json(*args)
+          to_h.to_json(*args)
+        end
+
+        def as_json(*args)
+          h = to_h
+          h.respond_to?(:as_json) ? h.as_json(*args) : h
+        end
+      end
+
+      module LazySqlPublishWrapper
+        def publish(name, started, finished, payload)
+          if name == "sql.active_record" && payload.is_a?(Hash) && !payload.is_a?(LazySqlPayload) && !payload.key?(:binds)
+            payload = LazySqlPayload.from_hash(payload)
+          end
+          super(name, started, finished, payload)
+        end
+      end
+      singleton_class.prepend(LazySqlPublishWrapper)
+
       class Subscriber
         def notify(name, start, finish, wall, payload)
-          if name == "sql.active_record" && payload.is_a?(Hash) && !payload.key?(:binds)
-            payload[:binds] = ActiveSupport::Notifications.sql_binds_for(payload[:sql])
+          if name == "sql.active_record" && payload.is_a?(Hash) && !payload.is_a?(LazySqlPayload) && !payload.key?(:binds)
+            payload = LazySqlPayload.from_hash(payload)
           end
           if @monotonic
             @listener.call(name, start, finish, nil, payload)
@@ -1886,7 +2158,10 @@ if defined?(ActiveSupport::Notifications)
           begin
             finish = monotonic_now
             start = finish - elapsed
-            publish("sql.active_record", start, finish, { sql: statement, name: "SQL" })
+            payload = LazySqlPayload.new(statement)
+            payload[:sql] = statement
+            payload[:name] = "SQL"
+            publish("sql.active_record", start, finish, payload)
           ensure
             Thread.current[:active_support_publishing_sql] = false
           end
@@ -1927,6 +2202,8 @@ if defined?(ActiveSupport::Notifications)
 
       def self.start_processing(controller, action, route_pattern = "")
         Thread.current[:active_support_render_depth] = 0
+        Thread.current[:active_support_render_collection_depths] = []
+        Thread.current[:active_support_render_collection_counts] = []
         return 0.0 unless @process_listening
         cpu_start = begin
           Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID, :float_millisecond)

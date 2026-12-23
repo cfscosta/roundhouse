@@ -7292,8 +7292,8 @@ end
 class DecimalsControllerTest < ActionDispatch::IntegrationTest
   test "decimal arithmetic matches CRuby" do
     get "/decimal", params: { f: "2.5", i: "3", a: "0.1", b: "0.2", exps: "1.0e-5,1e20,-1.0e-10,1.2345678901234567e20,-1.2345678901234567e-20" }
-    assert_equal "0.75e1 0.5945e1 0.22e0 0.156e1 2 1 0.16e1 0.945e0 0.4665e1 1.555 true 0.3e0 0.1555e1 2 0.1555e1 " \
-      "0.1e-4,0.1e21,-0.1e-9,0.1234567890123456e21,-0.1234567890123456e-19", response.body
+    assert_equal "7.5 5.945 0.22 1.56 2 1 1.6 0.945 4.665 1.555 true 0.3 1.555 2 1.555 " \
+      "0.00001,100000000000000000000.0,-0.0000000001,123456789012345600000.0,-0.00000000000000000001234567890123456", response.body
   end
 end
 "#,
@@ -7380,7 +7380,7 @@ fn range_and_to_d_rewrites_reach_test_bodies() {
 class RewritesInTestsTest < ActiveSupport::TestCase
   test "range and decimal calls in a test body" do
     assert_equal [4], (1..3).filter_map { |i| i.even? ? i * 2 : nil }
-    assert_equal "0.25e1", 2.5.to_d.to_s
+    assert_equal "2.5", 2.5.to_d.to_s
   end
 end
 "#,
@@ -17212,6 +17212,10 @@ mod yield_partial_render;
 mod string_bytes;
 #[path = "emit_and_run/class_body_unknown_call.rs"]
 mod class_body_unknown_call;
+#[path = "support/to_json_escapes_app.rs"]
+mod to_json_escapes_app;
+#[path = "emit_and_run/to_json_escapes.rs"]
+mod to_json_escapes;
 #[path = "emit_and_run/string_to_d.rs"]
 mod string_to_d;
 #[path = "emit_and_run/current_delegate_method.rs"]
@@ -21801,6 +21805,8 @@ mod accessor_override;
 mod counter_cache_updates;
 #[path = "emit_and_run/own_presence_method.rs"]
 mod own_presence_method;
+#[path = "emit_and_run/global_id_objects.rs"]
+mod global_id_objects;
 #[path = "emit_and_run/global_id_only.rs"]
 mod global_id_only;
 #[path = "emit_and_run/preloader_scope.rs"]
@@ -23256,6 +23262,10 @@ mod controller_append_callbacks;
 mod routing_method_boot_state;
 #[path = "emit_and_run/boot_base_mixins.rs"]
 mod boot_base_mixins;
+#[path = "support/core_ext_calendar_app.rs"]
+mod core_ext_calendar_app;
+#[path = "emit_and_run/core_ext_calendar.rs"]
+mod core_ext_calendar;
 #[path = "support/core_ext_calls_app.rs"]
 mod core_ext_calls_app;
 #[path = "emit_and_run/core_ext_calls.rs"]

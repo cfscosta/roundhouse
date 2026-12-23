@@ -7,6 +7,8 @@
 # `out = out + ...` concatenation. Under CRuby those are 45 comparisons
 # per attribute, 32 scans per URL value, and a new String per attribute
 # appended; every sidebar room link goes through them all. Same output.
+require "cgi/escape"
+
 module ActionView
   module ViewHelpers
     # Rails' BOOLEAN_ATTRIBUTES — the shared `boolean_attr?` chain, as a set.
@@ -392,7 +394,7 @@ module ActionView
       if boolean_attr?(name)
         value == false ? "" : " #{name}=\"#{name}\""
       else
-        " #{name}=\"#{html_escape(attr_value_text(name, value))}\""
+        " #{name}=\"#{attr_escape(attr_value_text(name, value))}\""
       end
     end
 
@@ -481,6 +483,366 @@ module ActionView
       "<textarea#{render_attrs(out)}#{name_attr}#{id_attr}>\n#{body}</textarea>"
     end
 
+    # Dynamic partial/layout/inline rendering on CRuby for runtime `render`
+    # calls that static view lowering could not resolve (e.g. splatted locals
+    # `render("cards/dataset_spot", **{ card: card }.merge(spot))`, controller
+    # `turbo_stream.replace(..., partial: ...)`, or `ActionView::TestCase#render`).
+    def self.render_view_dynamic(options = nil, locals_arg = nil, caller_dir: nil, controller: nil, context: nil, **kwargs, &block)
+      ctrl = controller || (defined?(ActionController::Current) ? ActionController::Current.controller : nil)
+      if options.is_a?(Hash)
+        opts = options.merge(kwargs)
+        options = nil
+      else
+        opts = kwargs.dup
+      end
+
+      if opts.key?(:inline)
+        return render_erb_inline(opts[:inline].to_s, locals: opts[:locals] || {}, context: context, controller: ctrl)
+      end
+
+      if options.respond_to?(:render_in)
+        view_ctx = context || (defined?(ActionView::Base) ? ActionView::Base.new : self)
+        return SafeString.new(options.render_in(view_ctx, &block).to_s)
+      end
+
+      path = nil
+      locals = {}
+      collection = nil
+      has_collection = false
+      has_object = false
+      object_val = nil
+      as_name = nil
+      spacer_template = nil
+      partial_layout = nil
+      if options.is_a?(String) || options.is_a?(Symbol)
+        path = options.to_s
+        locals.merge!(locals_arg) if locals_arg.is_a?(Hash)
+        if opts.key?(:locals) && opts[:locals].is_a?(Hash)
+          locals.merge!(opts[:locals])
+        else
+          opts.each { |k, v| locals[k] = v unless k == :formats || k == :variants }
+        end
+      elsif opts.key?(:partial)
+        path = opts[:partial].to_s
+        locals.merge!(opts[:locals]) if opts[:locals].is_a?(Hash)
+        if opts.key?(:collection)
+          has_collection = true
+          collection = opts[:collection]
+        elsif opts.key?(:object)
+          has_object = true
+          object_val = opts[:object]
+        end
+        as_name = opts[:as].to_s if opts.key?(:as) && !opts[:as].nil?
+        spacer_template = opts[:spacer_template].to_s if opts.key?(:spacer_template) && !opts[:spacer_template].nil?
+        partial_layout = opts[:layout].to_s if opts.key?(:layout) && opts[:layout] && !opts[:layout].to_s.empty?
+        opts.each { |k, v| locals[k] = v unless %i[partial locals formats variants object collection as spacer_template layout].include?(k) }
+      elsif opts.key?(:layout)
+        path = opts[:layout].to_s
+        locals.merge!(opts[:locals]) if opts[:locals].is_a?(Hash)
+        opts.each { |k, v| locals[k] = v unless %i[layout locals formats variants].include?(k) }
+      elsif opts.key?(:template)
+        path = opts[:template].to_s
+        locals.merge!(opts[:locals]) if opts[:locals].is_a?(Hash)
+      elsif opts.key?(:plain)
+        return opts[:plain].to_s
+      elsif opts.key?(:html)
+        return SafeString.new(erb_escape(opts[:html]))
+      else
+        raise ArgumentError, "render: unsupported dynamic render options #{opts.keys.inspect}"
+      end
+
+      path = "#{caller_dir}/#{path}" if caller_dir && !caller_dir.empty? && !path.include?("/")
+      mod, meth = resolve_view_method(path)
+      local_name = (as_name && !as_name.empty?) ? as_name : path.to_s.split("/").last.to_s.sub(/\A_/, "")
+      wrap_layout = if partial_layout
+        layout_path = (caller_dir && !caller_dir.empty? && !partial_layout.include?("/")) ? "#{caller_dir}/#{partial_layout}" : partial_layout
+        l_mod, l_meth = resolve_view_method(layout_path)
+        lambda { |rendered, item_locals| invoke_view_method(l_mod, l_meth, item_locals, ctrl) { SafeString.new(rendered.to_s) } }
+      end
+      if has_collection
+        return SafeString.new("") if collection.nil?
+        items = collection.respond_to?(:to_a) ? collection.to_a : Array(collection)
+        return SafeString.new("") if items.empty?
+        spacer_html = if spacer_template
+          sp_path = (caller_dir && !caller_dir.empty? && !spacer_template.include?("/")) ? "#{caller_dir}/#{spacer_template}" : spacer_template
+          sp_mod, sp_meth = resolve_view_method(sp_path)
+          invoke_view_method(sp_mod, sp_meth, locals, ctrl).to_s
+        end
+        parts = []
+        items.each_with_index do |item, idx|
+          item_locals = locals.merge(local_name.to_sym => item, :"#{local_name}_counter" => idx)
+          rendered = invoke_view_method(mod, meth, item_locals, ctrl, &block)
+          rendered = wrap_layout.call(rendered, item_locals) if wrap_layout
+          parts << rendered.to_s
+        end
+        return SafeString.new(spacer_html ? parts.join(spacer_html) : parts.join)
+      end
+      if has_object
+        locals = locals.merge(local_name.to_sym => object_val)
+      end
+      rendered = invoke_view_method(mod, meth, locals, ctrl, &block)
+      wrap_layout ? wrap_layout.call(rendered, locals) : rendered
+    end
+
+    def self.resolve_view_method(path)
+      raise NameError, "Views module is not defined" unless defined?(Views)
+      segments = path.to_s.split("/").reject(&:empty?)
+      leaf = segments.pop.to_s.sub(/\A_/, "")
+      mod = Views
+      segments.each do |seg|
+        const_name = seg.split("_").map { |part| part.empty? ? "" : part[0].upcase + part[1..] }.join
+        unless mod.const_defined?(const_name, false)
+          raise NameError, "uninitialized constant #{mod}::#{const_name} for view #{path.inspect}"
+        end
+        mod = mod.const_get(const_name, false)
+      end
+      meth_name = if mod.respond_to?(leaf)
+        leaf.to_sym
+      elsif mod.respond_to?("_#{leaf}")
+        :"_#{leaf}"
+      else
+        raise NoMethodError, "undefined view method #{leaf.inspect} on #{mod} for #{path.inspect}"
+      end
+      [mod, mod.method(meth_name)]
+    end
+
+    def self.invoke_view_method(mod, meth, locals, ctrl, &block)
+      str_locals = {}
+      locals.each { |k, v| str_locals[k.to_s] = v }
+      params = meth.parameters
+      has_yield_body = params.any? { |_, n| n == :yield_body }
+      yielded = (has_yield_body && block) ? block.call : nil
+
+      lookup = lambda do |pname|
+        key = pname.to_s
+        if str_locals.key?(key)
+          [true, str_locals[key]]
+        elsif key == "yield_body" && block
+          safe_yield = html_safe_value?(yielded) ?
+            SafeString.new(yielded.to_s) :
+            SafeString.new(html_escape(yielded))
+          [true, safe_yield]
+        elsif key == "flash" && ctrl && ctrl.respond_to?(:flash)
+          [true, ctrl.flash]
+        elsif key == "notice" && ctrl && ctrl.respond_to?(:flash)
+          [true, ctrl.flash[:notice]]
+        elsif key == "alert" && ctrl && ctrl.respond_to?(:flash)
+          [true, ctrl.flash[:alert]]
+        elsif ctrl && ctrl.instance_variable_defined?(:"@#{key}")
+          [true, ctrl.instance_variable_get(:"@#{key}")]
+        else
+          [false, nil]
+        end
+      end
+
+      pos_args = []
+      pending_opts = []
+      kw_args = {}
+      has_keyrest = false
+      params.each do |kind, pname|
+        case kind
+        when :req
+          pending_opts.each { |_, v| pos_args << v }
+          pending_opts.clear
+          found, val = lookup.call(pname)
+          pos_args << (found ? val : nil)
+        when :opt
+          pending_opts << lookup.call(pname)
+        when :keyreq
+          found, val = lookup.call(pname)
+          kw_args[pname] = found ? val : nil
+        when :key
+          found, val = lookup.call(pname)
+          kw_args[pname] = val if found
+        when :keyrest
+          has_keyrest = true
+        end
+      end
+      pending_opts.pop while !pending_opts.empty? && !pending_opts.last[0]
+      pending_opts.each { |_, v| pos_args << v }
+      if has_keyrest
+        known = params.map { |_, n| n.to_s }
+        str_locals.each { |k, v| kw_args[k.to_sym] = v unless known.include?(k) }
+      end
+
+      result = if kw_args.empty?
+        has_yield_body ? mod.public_send(meth.name, *pos_args) : mod.public_send(meth.name, *pos_args, &block)
+      else
+        has_yield_body ? mod.public_send(meth.name, *pos_args, **kw_args) : mod.public_send(meth.name, *pos_args, **kw_args, &block)
+      end
+      result.is_a?(SafeString) ? result : SafeString.new(result.to_s)
+    end
+
+    def self.html_safe_value?(value)
+      value.respond_to?(:html_safe?) && !!value.html_safe?
+    end
+
+    def self.erb_escape(value)
+      return "" if value.nil?
+      return value.to_s if html_safe_value?(value)
+      html_escape(value)
+    end
+
+    class InlineErbContext
+      def initialize(controller = nil)
+        @__rh_controller = controller
+        if controller
+          controller.instance_variables.each do |ivar|
+            next if ivar == :@__rh_controller || ivar == :@_rh_erbout
+            instance_variable_set(ivar, controller.instance_variable_get(ivar))
+          end
+        end
+      end
+
+      def flash
+        @__rh_controller && @__rh_controller.respond_to?(:flash) ? @__rh_controller.flash : {}
+      end
+
+      def tag(*args, **kwargs, &block)
+        if args.empty? && kwargs.empty? && block.nil?
+          ActionView::TagBuilder.new
+        else
+          ActionView::ViewHelpers.tag(*args, **kwargs, &block)
+        end
+      end
+
+      def content_tag(name, content_or_options = nil, options = nil, escape = true, &block)
+        if block
+          body = block.call
+          opts = content_or_options.is_a?(Hash) ? content_or_options : {}
+          if !escape || ActionView::ViewHelpers.html_safe_value?(body)
+            SafeString.new(ActionView::ViewHelpers.content_tag_html(name, body.to_s, opts))
+          else
+            SafeString.new(ActionView::ViewHelpers.content_tag(name, body, opts))
+          end
+        else
+          opts = options.is_a?(Hash) ? options : {}
+          if !escape || ActionView::ViewHelpers.html_safe_value?(content_or_options)
+            SafeString.new(ActionView::ViewHelpers.content_tag_html(name, content_or_options.to_s, opts))
+          else
+            SafeString.new(ActionView::ViewHelpers.content_tag(name, content_or_options, opts))
+          end
+        end
+      end
+
+      def raw(value)
+        ActionView::ViewHelpers.raw(value)
+      end
+
+      def h(value)
+        ActionView::ViewHelpers.html_escape(value)
+      end
+
+      def render(options = nil, locals_arg = nil, **kwargs, &block)
+        ActionView::ViewHelpers.render_view_dynamic(
+          options,
+          locals_arg,
+          controller: @__rh_controller,
+          context: self,
+          **kwargs,
+          &block
+        )
+      end
+
+      def method_missing(name, *args, **kwargs, &block)
+        if ActionView::ViewHelpers.respond_to?(name)
+          ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
+        elsif defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
+          RouteHelpers.public_send(name, *args, **kwargs, &block)
+        else
+          super
+        end
+      end
+
+      def respond_to_missing?(name, include_private = false)
+        ActionView::ViewHelpers.respond_to?(name) ||
+          (defined?(RouteHelpers) && RouteHelpers.respond_to?(name)) ||
+          super
+      end
+    end
+
+    # Build the ERB binding in a helper whose only local is `target` so
+    # caller-provided `locals:` cannot shadow `compiled` or `target` inside
+    # `render_erb_inline`.
+    def self.erb_binding_for(target)
+      target.instance_eval { binding }
+    end
+
+    def self.render_erb_inline(template, locals: {}, context: nil, controller: nil)
+      require "erb"
+      rewritten = rewrite_erb_capture_blocks(template)
+      compiled = ERB.new(rewritten, trim_mode: "-", eoutvar: "@_rh_erbout").src
+      target = context || InlineErbContext.new(controller)
+      b = erb_binding_for(target)
+      locals.each { |k, v| b.local_variable_set(k.to_sym, v) }
+      b.local_variable_set(:_rh_erb_stack, [])
+      had_prev = target.instance_variable_defined?(:@_rh_erbout)
+      prev_buf = had_prev ? target.instance_variable_get(:@_rh_erbout) : nil
+      result = begin
+        eval(compiled, b, "(inline erb)")
+      ensure
+        if had_prev
+          target.instance_variable_set(:@_rh_erbout, prev_buf)
+        elsif target.instance_variable_defined?(:@_rh_erbout)
+          target.remove_instance_variable(:@_rh_erbout)
+        end
+      end
+      SafeString.new(result.to_s)
+    end
+
+    # Translate Rails-style `<%= helper ... do %>...<% end %>` into buffer
+    # capture blocks and HTML-escape ordinary `<%= expr %>` interpolations
+    # (preserving `<%== expr %>` raw output and `SafeString` values) so
+    # stdlib `ERB` compiles inline view templates safely.
+    def self.rewrite_erb_capture_blocks(src)
+      tokens = src.scan(/<%==.*?%>|<%=.*?%>|<%.*?%>|[^<]+|</m)
+      out = +""
+      stack = []
+      tokens.each do |tok|
+        trim = tok.end_with?("-%>")
+        close_tag = trim ? "-%>" : "%>"
+        end_idx = trim ? -4 : -3
+        if tok.start_with?("<%==") && tok.end_with?("%>")
+          inner = tok[4..end_idx].strip
+          out << "<%= (#{inner}).to_s #{close_tag}"
+        elsif tok.start_with?("<%=") && tok.end_with?("%>")
+          inner = tok[3..end_idx].strip
+          if inner.match?(/\bdo(?:\s*\|[^|]*\|)?\z/)
+            stack << :capture
+            out << "<% @_rh_erbout << ActionView::ViewHelpers.erb_escape((#{inner} _rh_erb_stack.push(@_rh_erbout); @_rh_erbout = +\"\" #{close_tag}"
+          else
+            out << "<%= ActionView::ViewHelpers.erb_escape((#{inner})) #{close_tag}"
+          end
+        elsif tok.start_with?("<%") && tok.end_with?("%>") && !tok.start_with?("<%#")
+          inner = tok[2..end_idx].strip
+          if inner == "end" && !stack.empty?
+            kind = stack.pop
+            if kind == :capture
+              out << "<% _rh_cap = @_rh_erbout; @_rh_erbout = _rh_erb_stack.pop; SafeString.new(_rh_cap); end)) #{close_tag}"
+            else
+              out << tok
+            end
+          else
+            # Strip quoted literals and collapse optional loop `do`
+            # (`for x in y do`, `while cond do`, `until cond do`) before
+            # counting openers/closers so a single loop or self-contained
+            # statement (`<% if true; n = 1; end %>`) is counted accurately.
+            cleaned = inner.gsub(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/, "")
+                           .gsub(/\b(?:for|while|until)\b[^\n;]*?\bdo\b/, "for")
+            opens = cleaned.scan(/\b(?:do|if|unless|case|while|until|for|begin)\b/).length
+            closes = cleaned.scan(/\bend\b/).length
+            if opens > closes && inner.match?(/\bdo(?:\s*\|[^|]*\|)?\z|\A(?:if|unless|case|while|until|for|begin)\b/)
+              (opens - closes).times { stack << :plain }
+            end
+            out << tok
+          end
+        else
+          out << tok
+        end
+      end
+      out
+    end
+
     # Block-form `link_to(url, html_options = {}) { ... }` parity on CRuby:
     # when a block is passed, the first argument is the href and the second
     # is the html_options hash; the block's result becomes the link body.
@@ -499,6 +861,54 @@ module ActionView
       else
         _rh_shared_link_to(text_or_href, href_or_opts, opts)
       end
+    end
+  end
+
+  # Mixed into every `Views::*` module on CRuby so runtime `render(...)`
+  # calls inside lowered templates dispatch to `ActionView::ViewHelpers.render_view_dynamic`.
+  module ViewDynamicRender
+    def render(options = nil, locals_arg = nil, **kwargs, &block)
+      caller_dir = if name && name.start_with?("Views::")
+        name.delete_prefix("Views::").split("::").map { |seg|
+          seg.gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
+        }.join("/")
+      end
+      ActionView::ViewHelpers.render_view_dynamic(options, locals_arg, caller_dir: caller_dir, **kwargs, &block)
+    end
+
+    def self.install_on(mod)
+      return unless mod.is_a?(Module)
+      mod.constants(false).each do |const_name|
+        child = mod.const_get(const_name, false)
+        next unless child.is_a?(Module) && !child.is_a?(Class)
+        child.extend(self) unless child.is_a?(self)
+        install_on(child)
+      end
+    end
+  end
+
+  # Rails' `tag.<element>(content, **attrs) { ... }` builder for zero-arg `tag`
+  # calls in CRuby helpers and `ActionView::TestCase`.
+  class TagBuilder
+    VOID_ELEMENTS = %w[area base br col embed hr img input link meta param source track wbr].freeze
+
+    def method_missing(name, content = nil, **attrs, &block)
+      tag_name = ActionView::ViewHelpers.content_tag_name(name.to_s)
+      attr_html = attrs.empty? ? "" : ActionView::ViewHelpers.render_attrs(attrs)
+      if block
+        inner = block.call
+        body = ActionView::ViewHelpers.html_safe_value?(inner) ? inner.to_s : ActionView::ViewHelpers.html_escape(inner.to_s)
+        SafeString.new("<#{tag_name}#{attr_html}>#{body}</#{tag_name}>")
+      elsif content.nil? && VOID_ELEMENTS.include?(tag_name)
+        SafeString.new("<#{tag_name}#{attr_html}>")
+      else
+        body = content.nil? ? "" : (ActionView::ViewHelpers.html_safe_value?(content) ? content.to_s : ActionView::ViewHelpers.html_escape(content.to_s))
+        SafeString.new("<#{tag_name}#{attr_html}>#{body}</#{tag_name}>")
+      end
+    end
+
+    def respond_to_missing?(_name, _include_private = false)
+      true
     end
   end
 end

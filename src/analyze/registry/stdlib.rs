@@ -346,7 +346,44 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("hexdigest", Ty::Str),
         ("hexdigest_from_digest", Ty::Str),
         ("hash_digest_class", Ty::Untyped),
+        ("hash_digest_class=", Ty::Untyped),
     ], &[]);
+    register_stdlib_class(classes, "ActionController::HttpAuthentication::Basic", &[
+        ("user_name_and_password", str_arr()),
+        ("encode_credentials", Ty::Str),
+        ("decode_credentials", Ty::Str),
+    ], &[]);
+    let tempfile = || Ty::Class { id: ClassId(Symbol::from("Tempfile")), args: vec![].into() };
+    let file = || Ty::Class { id: ClassId(Symbol::from("File")), args: vec![].into() };
+    let bool_or_nil = || Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() };
+    let tempfile_class_open = Ty::Fn(Box::new(crate::ty::FnTy {
+        params: Vec::new().into(),
+        ret: std::sync::Arc::new(tempfile()),
+        block: Some(std::sync::Arc::new(tempfile())),
+        effects: Default::default(),
+    }));
+    let tempfile_class_create = Ty::Fn(Box::new(crate::ty::FnTy {
+        params: Vec::new().into(),
+        ret: std::sync::Arc::new(file()),
+        block: Some(std::sync::Arc::new(file())),
+        effects: Default::default(),
+    }));
+    let tempfile_instance_open = Ty::Fn(Box::new(crate::ty::FnTy {
+        params: Vec::new().into(),
+        ret: std::sync::Arc::new(file()),
+        block: None,
+        effects: Default::default(),
+    }));
+    register_stdlib_class(classes, "Tempfile", &[
+        ("new", tempfile()), ("open", tempfile_class_open), ("create", tempfile_class_create),
+    ], &[
+        ("open", tempfile_instance_open),
+        ("path", str_or_nil()), ("to_path", Ty::Str),
+        ("read", Ty::Str), ("write", Ty::Int), ("puts", Ty::Nil), ("print", Ty::Nil),
+        ("rewind", Ty::Int), ("flush", file()), ("binmode", file()),
+        ("close", Ty::Nil), ("close!", Ty::Nil), ("unlink", bool_or_nil()),
+        ("size", Ty::Int), ("pos", Ty::Int),
+    ]);
     register_stdlib_class(classes, "File", &[
         ("read", Ty::Str), ("binread", Ty::Str), ("write", Ty::Int), ("binwrite", Ty::Int),
         ("exist?", Ty::Bool), ("exists?", Ty::Bool), ("file?", Ty::Bool),
@@ -357,7 +394,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         // CRuby: `File.mtime/atime/ctime(path) -> Time`.
         ("mtime", Ty::Time), ("atime", Ty::Time), ("ctime", Ty::Time),
     ], &[
-        ("path", Ty::Str), ("to_path", Ty::Str), ("size", Ty::Int),
+        ("path", Ty::Str), ("to_path", Ty::Str), ("size", Ty::Int), ("pos", Ty::Int),
         ("mtime", Ty::Time), ("atime", Ty::Time), ("ctime", Ty::Time),
     ]);
     register_stdlib_class(classes, "Dir", &[
@@ -1269,7 +1306,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // constructor implementation. The body typer refuses that missing API.
     classes.entry(ClassId(Symbol::from("ActiveStorage::Transformers"))).or_default().is_module = true;
     classes.entry(ClassId(Symbol::from("ActiveStorage::Transformers::Transformer"))).or_default();
+    register_stdlib_class(classes, "ActiveStorage::Analyzer", &[("accept?", Ty::Bool)], &[]);
+    register_stdlib_class(classes, "ActiveStorage::Analyzer::NullAnalyzer", &[("accept?", Ty::Bool)], &[]);
     for (owner, parent) in [
+        ("ActiveStorage::Analyzer::NullAnalyzer", "ActiveStorage::Analyzer"),
         ("ActiveStorage::Transformers::ImageProcessingTransformer", "ActiveStorage::Transformers::Transformer"),
         ("ActiveStorage::Service::GCSService", "ActiveStorage::Service"),
     ] {
@@ -1354,6 +1394,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActionController::InvalidCrossOriginRequest", None),
         ("ActionController::RoutingError", Some(("failures", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }))),
         ("AbstractController::ActionNotFound", None),
+        ("ActionView::Template::Error", None),
+        ("Regexp::TimeoutError", None),
+        ("JSON::JSONError", None),
     ] {
         let mut methods = exception_surface.to_vec();
         methods.extend(extra);

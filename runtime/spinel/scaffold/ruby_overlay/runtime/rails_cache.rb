@@ -52,6 +52,9 @@ module Rails
     # Match Spinel's fragment store: more shards than typical Puma
     # threads, same hash so a room page's keys spread the same way.
     SHARD_COUNT = 32
+    # Cap per-shard entries (32,768 total) so ephemeral keys (e.g., per-IP
+    # rate-limit counters) cannot grow process RSS without bound.
+    MAX_ENTRIES_PER_SHARD = 1024
 
     def initialize
       @shards = []
@@ -119,7 +122,9 @@ module Rails
       expires_at = ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil
       k = key.to_s
       shard = shard_of(k)
-      @mutexes[shard].synchronize { @shards[shard][k] = [s_val, expires_at] }
+      @mutexes[shard].synchronize do
+        store_in_shard(@shards[shard], k, [s_val, expires_at])
+      end
       s_val
     end
 
@@ -139,7 +144,7 @@ module Rails
           @shards[s][k] = [n.to_s.freeze, entry[1]]
           n
         else
-          @shards[s][k] = [amount.to_s.freeze, ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil]
+          store_in_shard(@shards[s], k, [amount.to_s.freeze, ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil])
           amount
         end
       end
@@ -176,15 +181,25 @@ module Rails
         @mutexes[s].synchronize do
           entry = @shards[s][k]
           if entry.nil? || expired?(entry)
-            @shards[s][k] = [encoded, expires_at]
+            store_in_shard(@shards[s], k, [encoded, expires_at])
             stored = true
           end
         end
         return stored
       end
-      @mutexes[s].synchronize { @shards[s][k] = [encoded, expires_at] }
+      @mutexes[s].synchronize { store_in_shard(@shards[s], k, [encoded, expires_at]) }
       value
     end
+
+    def store_in_shard(bucket, key, entry)
+      if !bucket.key?(key) && bucket.size >= MAX_ENTRIES_PER_SHARD
+        now = monotonic_now
+        bucket.delete_if { |_k, v| !v[1].nil? && now >= v[1] }
+        bucket.shift while bucket.size >= MAX_ENTRIES_PER_SHARD
+      end
+      bucket[key] = entry
+    end
+    private :store_in_shard
 
     def delete(key, opts = {})
       k = key.to_s
