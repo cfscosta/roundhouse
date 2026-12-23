@@ -414,7 +414,8 @@ module RequestDispatch
             raw_k, raw_v = pair.split("=", 2)
             dec_k = (URI.decode_www_form_component(raw_k) rescue raw_k)
             dec_v = (URI.decode_www_form_component(raw_v) rescue raw_v)
-            fv = parameter_filter.filter_param(dec_k, dec_v)
+            filter_k = dec_k.include?("[") ? dec_k.tr("[]", ".").squeeze(".").chomp(".") : dec_k
+            fv = parameter_filter.filter_param(filter_k, dec_v)
             fv == dec_v ? pair : "#{raw_k}=#{fv}"
           else
             pair
@@ -455,14 +456,14 @@ module RequestDispatch
           super
         end
       end
-      if defined?(Rails) && Rails.respond_to?(:application) && Rails.application && Rails.application.respond_to?(:executor)
-        Rails.application.executor.wrap(&run_dispatch)
-      else
-        begin
+      begin
+        if defined?(Rails) && Rails.respond_to?(:application) && Rails.application && Rails.application.respond_to?(:executor)
+          Rails.application.executor.wrap(&run_dispatch)
+        else
           run_dispatch.call
-        ensure
-          ActiveSupport.reset_current_attributes!
         end
+      ensure
+        ActiveSupport.reset_current_attributes!
       end
     end
   end
@@ -541,6 +542,10 @@ module RoundhouseAfterTeardown
       yield
     rescue Exception => e
       return e if expected.any? { |k| k.is_a?(Module) && e.is_a?(k) }
+      if e.is_a?(StandardError) && !e.is_a?(Minitest::Assertion)
+        prefix = msg ? "#{msg}.\n" : ""
+        raise Minitest::Assertion, "#{prefix}#{expected.join(', ')} expected, but got #{e.class}: #{e.message}"
+      end
       raise
     end
     raise Minitest::Assertion, (msg || "expected #{expected.join(', ')} to be raised, but nothing was raised")
@@ -1328,7 +1333,9 @@ module RoundhouseTestStubWhere
     if %i[where find_by find_by!].include?(sym) && is_a?(Class) && defined?(ActiveRecord::Base) && self < ActiveRecord::Base
       if val_or_callable.respond_to?(:call) && val_or_callable.respond_to?(:parameters)
         params = val_or_callable.parameters
-        if params.any? { |kind, _| kind == :keyrest || kind == :key || kind == :keyreq }
+        has_kw = params.any? { |kind, _| kind == :keyrest || kind == :key || kind == :keyreq }
+        has_pos = params.any? { |kind, _| kind == :req || kind == :opt || kind == :rest }
+        if has_kw && !has_pos
           orig_callable = val_or_callable
           val_or_callable = lambda do |*a, **kw, &b|
             if kw.empty? && a.length == 1 && a[0].is_a?(Hash) && !a[0].empty? && a[0].keys.all? { |k| k.is_a?(Symbol) }
@@ -1343,6 +1350,18 @@ module RoundhouseTestStubWhere
       end
     end
     if sym == :where && is_a?(Class) && defined?(ActiveRecord::Base) && self < ActiveRecord::Base
+      if val_or_callable.respond_to?(:call)
+        inner_callable = val_or_callable
+        val_or_callable = lambda do |*a, **kw, &b|
+          prev_in = Thread.current[:__rh_in_where_stub]
+          Thread.current[:__rh_in_where_stub] = true
+          begin
+            kw.empty? ? inner_callable.call(*a, &b) : inner_callable.call(*a, **kw, &b)
+          ensure
+            Thread.current[:__rh_in_where_stub] = prev_in
+          end
+        end
+      end
       prev = STUBBED_WHERE[self]
       STUBBED_WHERE[self] = true
       begin
@@ -1360,9 +1379,12 @@ Object.prepend(RoundhouseTestStubWhere) if Object.method_defined?(:stub)
 if defined?(ActiveRecord::Relation)
   module RoundhouseRelationStubWhere
     def where(condition = nil, *args, **kwargs)
-      if !RoundhouseTestStubWhere::STUBBED_WHERE.empty? &&
+      if !Thread.current[:__rh_in_where_stub] &&
+         !RoundhouseTestStubWhere::STUBBED_WHERE.empty? &&
          RoundhouseTestStubWhere::STUBBED_WHERE[@model] &&
-         @wheres.empty? && @joins.empty? && @orders.empty? && !@null
+         @wheres.empty? && @joins.empty? && @orders.empty? &&
+         @limit.nil? && @offset.nil? && @select_sql.nil? && @group_sql.nil? &&
+         @having.empty? && @from.nil? && !@distinct && !@null
         return kwargs.empty? ? @model.where(condition, *args) : (condition.nil? ? @model.where(**kwargs) : @model.where(condition, *args, **kwargs))
       end
       kwargs.empty? ? super(condition, *args) : (condition.nil? ? super(kwargs) : super(condition, *args, kwargs))
