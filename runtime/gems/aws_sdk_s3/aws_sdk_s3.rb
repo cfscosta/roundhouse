@@ -247,7 +247,7 @@ module Aws
         options.each do |option, value|
           name = HEADERS[option]
           if option == :content_type
-            signed["content-type"] = value
+            signed["content-type"] = value.to_s
           elsif option.to_s.start_with?("response_")
             asked << "#{option.to_s.tr("_", "-")}=#{Signer.escape(value)}"
           elsif !name.nil?
