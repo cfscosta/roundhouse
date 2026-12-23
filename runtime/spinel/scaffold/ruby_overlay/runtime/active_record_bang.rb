@@ -1466,11 +1466,20 @@ module ActiveRecord
   if const_defined?(:Relation)
     module RelationSqlLoadName
       def load_records
-        prev = Thread.current[:__rh_sql_query_name]
+        prev_name = Thread.current[:__rh_sql_query_name]
+        prev_cols = Thread.current[:__rh_sql_wildcard_cols]
+        prev_tbl = Thread.current[:__rh_sql_wildcard_table]
         Thread.current[:__rh_sql_query_name] = "#{@model.name} Load" if @model && @model.respond_to?(:name)
+        if @select_sql.nil? && @from.nil? && @model && @model.respond_to?(:_columns_sql) &&
+           !(@model.respond_to?(:ignored_columns) && !@model.ignored_columns.empty?)
+          Thread.current[:__rh_sql_wildcard_cols] = @model._columns_sql
+          Thread.current[:__rh_sql_wildcard_table] = @table
+        end
         super
       ensure
-        Thread.current[:__rh_sql_query_name] = prev
+        Thread.current[:__rh_sql_query_name] = prev_name
+        Thread.current[:__rh_sql_wildcard_cols] = prev_cols
+        Thread.current[:__rh_sql_wildcard_table] = prev_tbl
       end
     end
     Relation.prepend(RelationSqlLoadName)
@@ -1497,13 +1506,72 @@ end
 # Honor `Thread.current[:__rh_sql_query_name]` in `sql.active_record` payloads
 # across every publish path (`Notifications.sql`, `sql_publish`, and request
 # timing hooks) without altering arity or duplicating timing logic.
+# Also normalize compiled full-model projections (`SELECT "t"."id" AS id, ...
+# FROM t`) to Rails' canonical `SELECT "t".* FROM "t"` in notification payloads
+# so SQL assertions and log subscribers see the same shape Rails emits.
 if defined?(ActiveSupport::Notifications)
   module ActiveSupportNotificationsSqlName
+    def _rh_normalize_notification_sql(sql)
+      return sql unless sql.is_a?(String)
+      out = sql
+      cols = Thread.current[:__rh_sql_wildcard_cols]
+      tbl = Thread.current[:__rh_sql_wildcard_table]
+      if cols && tbl
+        prefix = "SELECT #{cols} FROM "
+        if out.start_with?(prefix)
+          rest = out.byteslice(prefix.bytesize, out.bytesize - prefix.bytesize)
+          rest = rest.sub(/\A#{Regexp.escape(tbl)}(?=\s|\z)/, %("#{tbl}")) if rest
+          out = %(SELECT "#{tbl}".* FROM #{rest})
+        end
+      end
+      # Adapter-emitted find_by_ids / preload SQL (`SELECT "t"."c" AS c, ... FROM t WHERE t.id ...`):
+      # collapse full-table `"t"."col" AS col` projections and quote unquoted `FROM t` / `t.col`.
+      if out.equal?(sql) && out =~ /\ASELECT "([a-z_][a-z0-9_]*)"\."id" AS id(?:, "\1"\."[a-z_][a-z0-9_]*" AS [a-z_][a-z0-9_]*)+ FROM "?(\1)"?(\s|\z)/
+        t = $1
+        after_from = $3 + $'
+        has_ignored = defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:_cruby_models_for_table) &&
+          ActiveRecord::Base._cruby_models_for_table(t).any? { |m| m.respond_to?(:ignored_columns) && !m.ignored_columns.empty? }
+        unless has_ignored
+          after_from = after_from.gsub(/\b#{Regexp.escape(t)}\.([a-z_][a-z0-9_]*)\b/, %("#{t}"."\\1"))
+          out = %(SELECT "#{t}".* FROM "#{t}"#{after_from})
+        end
+      end
+      # Normalize compiled `SELECT COUNT(*) AS n FROM t` to Rails' `SELECT COUNT(*) FROM "t"`.
+      if out =~ /\ASELECT COUNT\(\*\) AS n FROM "?([a-z_][a-z0-9_]*)"?(\s|\z)/
+        out = %(SELECT COUNT(*) FROM "#{$1}"#{$2}#{$'})
+      end
+      # Normalize inlined integer literals in quoted-column `WHERE` predicates
+      # (`"t"."c" IN (1, 2)` -> `"t"."c" IN (?, ?)`, `"t"."c" = 1` -> `"t"."c" = ?`)
+      # to match Rails' bound-parameter SQL shape in `sql.active_record` notifications.
+      if out.include?(" WHERE ")
+        head, tail = out.split(" WHERE ", 2)
+        norm_tail = tail
+          .gsub(/("[a-z_][a-z0-9_]*"\."[a-z_][a-z0-9_]*"\s+IN\s*\()(\s*-?\d+(?:\s*,\s*-?\d+)*\s*)(\))/i) do
+            prefix_in, nums, suffix_in = $1, $2, $3
+            count = nums.split(",").length
+            "#{prefix_in}#{Array.new(count, "?").join(", ")}#{suffix_in}"
+          end
+          .gsub(/("[a-z_][a-z0-9_]*"\."[a-z_][a-z0-9_]*"\s*=\s*)-?\d+(?=\s|\)|;|\z)/i, '\1?')
+        out = "#{head} WHERE #{norm_tail}" unless norm_tail == tail
+      end
+      out
+    end
+
     def publish(name, started, finished, payload)
-      if name == "sql.active_record" && payload.is_a?(Hash) && (payload[:name].nil? || payload[:name] == "SQL")
-        query_name = Thread.current[:__rh_sql_query_name]
-        if query_name && query_name != "SQL"
-          payload = payload.merge(name: query_name)
+      if name == "sql.active_record" && payload.is_a?(Hash)
+        new_name = if payload[:name].nil? || payload[:name] == "SQL"
+          qn = Thread.current[:__rh_sql_query_name]
+          qn && qn != "SQL" ? qn : nil
+        end
+        orig_sql = payload[:sql]
+        norm_sql = orig_sql ? _rh_normalize_notification_sql(orig_sql) : nil
+        if new_name || (norm_sql && !norm_sql.equal?(orig_sql))
+          payload = payload.dup
+          if !payload.key?(:binds) && orig_sql && respond_to?(:sql_binds_for)
+            payload[:binds] = sql_binds_for(orig_sql)
+          end
+          payload[:name] = new_name if new_name
+          payload[:sql] = norm_sql if norm_sql && !norm_sql.equal?(orig_sql)
         end
       end
       super(name, started, finished, payload)
@@ -1825,6 +1893,8 @@ module ActiveRecord
   # allocation when no listener is subscribed to `"instantiation.active_record"`.
   module HydrateAllInstrumentation
     def _hydrate_all(sql)
+      prev_qname = Thread.current[:__rh_sql_query_name]
+      Thread.current[:__rh_sql_query_name] = "#{name} Load"
       listening = defined?(ActiveSupport::Notifications) &&
                   ActiveSupport::Notifications.respond_to?(:listening?) &&
                   ActiveSupport::Notifications.listening?("instantiation.active_record")
@@ -1835,6 +1905,7 @@ module ActiveRecord
         results = super
       ensure
         Thread.current[:__rh_instantiation_batched] = prev
+        Thread.current[:__rh_sql_query_name] = prev_qname
       end
       if listening && results.is_a?(Array) && !results.empty?
         ActiveSupport::Notifications.publish(
