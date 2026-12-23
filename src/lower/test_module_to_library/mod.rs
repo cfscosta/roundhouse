@@ -168,10 +168,23 @@ pub fn lower_test_modules_with_inner_opts(
     ruby_family: bool,
 ) -> Vec<LoweredTestModule> {
     lower_test_modules_with_inner_full(
-        test_modules, fixtures, models, extras, route_id_segments, direct_helpers, ruby_family, false,
+        test_modules,
+        fixtures,
+        models,
+        extras,
+        route_id_segments,
+        direct_helpers,
+        ruby_family,
+        false,
+        false,
     )
 }
 
+/// `lower_test_modules_with_inner_opts`, with `cruby` distinguishing CRuby
+/// (`--target ruby`) from Spinel: preserves scoped `has_many` `.create`/`.create!`
+/// chains on the association proxy and raises `Minitest::Assertion` from
+/// inlined assertions and `flunk`, and `native_object_extend` enabling native
+/// `Object#extend` lowering.
 pub fn lower_test_modules_with_inner_full(
     test_modules: &[TestModule],
     fixtures: &[Fixture],
@@ -180,6 +193,7 @@ pub fn lower_test_modules_with_inner_full(
     route_id_segments: &crate::det::HashMap<String, Vec<bool>>,
     direct_helpers: &crate::det::HashSet<String>,
     ruby_family: bool,
+    cruby: bool,
     native_object_extend: bool,
 ) -> Vec<LoweredTestModule> {
     let mut classes: HashMap<ClassId, ClassInfo> = HashMap::default();
@@ -464,7 +478,7 @@ pub fn lower_test_modules_with_inner_full(
             // `lowered_real_blog_typing_residual` enforces a
             // 0-untyped ceiling.
             let mut rewritten = crate::lower::seeds_to_library::
-                rewrite_assoc_create_with_models_in_place(&mut method.body, models, ruby_family);
+                rewrite_assoc_create_with_models_in_place_opts(&mut method.body, models, ruby_family, cruby);
             // A record standing where a route helper wants an id.
             // Type-directed, so it must be here and not back where the
             // `RouteHelpers.` receiver was added: at THAT point a test
@@ -483,9 +497,11 @@ pub fn lower_test_modules_with_inner_full(
             // ExprNode::Raise as its native halt-with-message (Ruby
             // `raise`, Crystal `raise`, TS `throw`, …) — see the
             // issue's "Cross-target benefits" table.
-            rewritten |= inline_assertions::inline_assertions_in_place(&mut method.body, &|name| {
-                test_modules[idx].defines_instance_method(test_modules, name)
-            });
+            rewritten |= inline_assertions::inline_assertions_in_place_opts(
+                &mut method.body,
+                &|name| test_modules[idx].defines_instance_method(test_modules, name),
+                cruby,
+            );
             // Ground `blank?`/`present?`/`presence` by receiver type,
             // AFTER the assertion inlining that wraps them in a `raise
             // … if !(…)` and BEFORE the re-type that stamps the result.
