@@ -90,6 +90,13 @@ class Hash
     reject { |_k, v| v.blank? }
   end
 
+  # ActiveSupport `Hash#except!` (core_ext/hash/except.rb): deletes the given
+  # keys in place and returns self.
+  def except!(*keys)
+    keys.each { |k| delete(k) }
+    self
+  end unless method_defined?(:except!)
+
   # Rails' `Hash#to_query(namespace = nil)` (core_ext/object/to_query.rb),
   # delegating to the ruby family's nested/sorted query serializer.
   def to_query(namespace = nil)

@@ -18617,6 +18617,9 @@ fn expr_mentions_includes(expr: &Expr) -> bool {
                 *found = true;
                 return;
             }
+            // `Preloader.new(..., scope: ...)` stays a `Preloader.new` call rather
+            // than lowering to `Preloading.records`, and still needs the batch
+            // loaders on the target models.
             if method.as_str() == "new"
                 && matches!(&*recv.node, ExprNode::Const { path }
                     if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["ActiveRecord", "Associations", "Preloader"]))
@@ -19570,6 +19573,12 @@ end
             PreloadKind::HasMany { fk, owner_key, target, direct, as_type, scope_chain } => {
                 let collect_keys = collect_owner_keys(owner_key).replace('\n', "\n  ");
                 let load = fk_batch_load_scoped(target, fk, direct.as_ref(), as_type.as_ref(), scope_chain.as_ref());
+                if scope_chain.is_some() || as_type.is_some() {
+                    let _ = write!(
+                        src,
+                        "\ndef self._preload_scoped_{name}?\n  true\nend\n"
+                    );
+                }
                 let _ = write!(
                     src,
                     r#"
@@ -19609,6 +19618,10 @@ end
                 let _ = write!(
                     src,
                     r#"
+def self._preload_scoped_{name}?
+  true
+end
+
 def self._preload_batch_{name}(records)
   ids = []
   records.each do |r|
@@ -19643,6 +19656,12 @@ end
             PreloadKind::HasOne { fk, owner_key, target, direct, as_type, scope_chain } => {
                 let collect_keys = collect_owner_keys(owner_key).replace('\n', "\n  ");
                 let load = fk_batch_load_scoped(target, fk, direct.as_ref(), as_type.as_ref(), scope_chain.as_ref());
+                if scope_chain.is_some() || as_type.is_some() {
+                    let _ = write!(
+                        src,
+                        "\ndef self._preload_scoped_{name}?\n  true\nend\n"
+                    );
+                }
                 let _ = write!(
                     src,
                     r#"
