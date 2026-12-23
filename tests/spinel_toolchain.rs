@@ -186,6 +186,10 @@ mod json_changed_in_place;
 mod webauthn_lib;
 #[path = "spinel_toolchain/webauthn_native.rs"]
 mod webauthn_native;
+#[path = "support/duration_calendar_app.rs"]
+mod duration_calendar_app;
+#[path = "spinel_toolchain/duration_calendar.rs"]
+mod duration_calendar;
 #[path = "support/core_ext_calendar_app.rs"]
 mod core_ext_calendar_app;
 #[path = "spinel_toolchain/core_ext_calendar.rs"]
