@@ -35,47 +35,6 @@ module RoundhouseJsonColumn
     ActiveSupport::JSON.encode_without_escape(hash)
   end
 
-  # Lazy dirty-tracking baseline for JSON / serialized columns on CRuby:
-  # hydration retains the raw stored text without calling `JSON.parse`, and
-  # decodes on demand only when a record is actually dirty-checked or saved.
-  class RawBaseline
-    attr_reader :raw
-
-    def initialize(raw, mode, coder = nil)
-      @raw = raw.is_a?(String) ? raw.dup : raw
-      @mode = mode
-      @coder = coder
-    end
-
-    def decode
-      case @mode
-      when :load
-        RoundhouseJsonColumn.load(@raw)
-      when :load_store
-        RoundhouseJsonColumn.load_store(@raw)
-      when :load_coded
-        RoundhouseJsonColumn.load_coded(@coder, @raw)
-      end
-    end
-  end
-
-  def self.raw_baseline(raw)
-    return nil if raw.nil? || (raw.is_a?(String) && raw.empty?)
-    RawBaseline.new(raw, :load)
-  end
-
-  def self.raw_store_baseline(raw)
-    RawBaseline.new(raw, :load_store)
-  end
-
-  def self.raw_coded_baseline(coder, raw)
-    RawBaseline.new(raw, :load_coded, coder)
-  end
-
-  def self.snap_value(value)
-    value.is_a?(Array) ? value.dup : value
-  end
-
   # The value a record's reads answer, as Rails keeps one per attribute: the same object until the stored text is
   # replaced, so a change made in place on it is the attribute's value. `from` is the text it was decoded from.
   class Held
