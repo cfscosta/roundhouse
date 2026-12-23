@@ -25,6 +25,7 @@ module Paperclip
     def file?: () -> bool
     def present?: () -> bool
     def blank?: () -> bool
+    def presence: () -> Paperclip::Attachment?
     def exists?: (?untyped _style_name) -> bool
     def s3?: () -> bool
     def hash_key: (?untyped style_name) -> String
