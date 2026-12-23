@@ -1607,7 +1607,8 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1353 with `ActiveSupport::Digest` (+8 in active_support_digest.rb: `hash_digest_class` /
     // `hash_digest_class=` hold and call the configurable digest class).
     // MEASURED 1360 with `pick`, `indent`, `advance_time` and the quarter and weekday readers (active_support_ext.rb).
-    const CEILING: usize = 1360;
+    // MEASURED 1362 with `nested_attr_text` (+2, view_helpers.rb): a `data:` value is of any class, as an attribute's is.
+    const CEILING: usize = 1362;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
