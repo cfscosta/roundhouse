@@ -66,7 +66,7 @@ fn last_segment(name: &str) -> &str {
 
 /// Whether `text` holds a `class` or `module` word followed by a constant ending in one of `names`. Read off the text,
 /// so a comment or a string can say yes for nothing.
-fn opens_one_of(text: &str, names: &HashSet<&str>) -> bool {
+pub(crate) fn opens_one_of(text: &str, names: &HashSet<&str>) -> bool {
     ["class", "module"].iter().any(|keyword| {
         text.match_indices(keyword).any(|(at, _)| {
             let path = text[at + keyword.len()..].trim_start();

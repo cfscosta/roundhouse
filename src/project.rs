@@ -16278,6 +16278,32 @@ fn bundled_libraries() -> impl Iterator<Item = (&'static str, &'static str)> {
     BUNDLED.into_iter().chain(crate::gems::PRELOADED.iter().map(|(feature, namespace, _)| (*namespace, *feature)))
 }
 
+/// Those of `names` whose first word (`Gem` of `Gem::Package`) `src` holds, in a comment or a string too.
+fn words_among<'n>(src: &str, names: &[&'n str]) -> Vec<&'n str> {
+    let ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let bytes = src.as_bytes();
+    let mut found: Vec<&'n str> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !ident(&bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let end = bytes[at..].iter().position(|b| !ident(b)).map_or(bytes.len(), |n| at + n);
+        if bytes[at].is_ascii_uppercase() {
+            let word = &src[at..end];
+            let named = |name: &str| name.strip_prefix(word).is_some_and(|rest| !rest.as_bytes().first().is_some_and(ident));
+            for name in names {
+                if named(name) && !found.contains(name) {
+                    found.push(name);
+                }
+            }
+        }
+        at = end;
+    }
+    found
+}
+
 /// Every gap in a tree, as `(file index, require line)`. One walk,
 /// read by both the pass that writes the requires and the gate that
 /// checks a tree for missing ones — a second copy is how the rule
@@ -16292,7 +16318,17 @@ fn bundled_libraries() -> impl Iterator<Item = (&'static str, &'static str)> {
 /// `require "stringio"` mask a missing one in `app/models/story.rb`.)
 fn bundled_require_gaps(files: &[(String, String)]) -> Vec<(usize, String)> {
     let mut gaps = Vec::new();
+    let libraries: Vec<&str> = bundled_libraries().map(|(konst, _)| konst).collect();
+    // Not a search of the tree per library: the runtime is megabytes, and few files name any of them.
+    let named: Vec<(usize, Vec<&str>)> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, (path, _))| path.ends_with(".rb"))
+        .map(|(i, (_, content))| (i, words_among(content, &libraries)))
+        .filter(|(_, words)| !words.is_empty())
+        .collect();
     for (konst, feature) in bundled_libraries() {
+        let naming = || named.iter().filter(move |(_, words)| words.contains(&konst)).map(|(i, _)| (*i, &files[*i].1));
         let require_line = format!("require {feature:?}");
         // CRuby preloads these libraries, so an app's declaration reopens
         // them. Load each package before that declaration on Spinel too.
@@ -16304,15 +16340,12 @@ fn bundled_require_gaps(files: &[(String, String)]) -> Vec<(usize, String)> {
         // stub table and the socket seam in front of spinel's
         // `packages/net`, keeping the package's classes), and every
         // other file naming the constant still needs the require.
-        if !preloaded && files.iter().any(|(p, c)| {
-            p.ends_with(".rb") && defines_constant(c, konst) && !requires_feature(c, &require_line)
-        }) {
+        if !preloaded && naming().any(|(_, c)| defines_constant(c, konst) && !requires_feature(c, &require_line)) {
             continue;
         }
-        for (i, (path, content)) in files.iter().enumerate() {
-            if path.ends_with(".rb")
+        for (i, content) in naming() {
+            if !requires_feature(content, &require_line)
                 && (names_constant(content, konst) || (preloaded && defines_constant(content, konst)))
-                && !requires_feature(content, &require_line)
                 && !gaps.contains(&(i, require_line.clone()))
             {
                 gaps.push((i, require_line.clone()));
@@ -19497,6 +19530,17 @@ mod tests {
         };
         assert!(!test("WebMock.stub_request(:get, \"/\")\n"));
         assert!(test("assert true\n"));
+    }
+
+    #[test]
+    fn words_among_finds_whole_words_wherever_they_stand() {
+        let names = ["Set", "JSON", "CSV"];
+        assert_eq!(words_among("x = Set.new # JSON\nSettings CSVFile MyCSV a_CSV\n", &names), ["Set", "JSON"]);
+        assert_eq!(words_among("::CSV", &names), ["CSV"]);
+        assert_eq!(words_among("Dir.mktmpdir", &["Dir.mktmpdir", "Directory"]), ["Dir.mktmpdir"]);
+        for (konst, _) in bundled_libraries() {
+            assert_eq!(words_among(&format!("  x = {konst}\n"), &[konst]), [konst]);
+        }
     }
 
     #[test]

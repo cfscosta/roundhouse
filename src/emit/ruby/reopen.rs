@@ -111,6 +111,9 @@ impl Edit {
 /// than reopen one: a model that shares a runtime class's name is a
 /// collision this pass leaves as it is.
 pub fn apply_runtime_reopens(files: &mut [(String, String)], models: &HashSet<String>) {
+    if !reopens_any(files, models) {
+        return;
+    }
     let mut shipped: HashMap<String, bool> = HashMap::default();
     let mut runtime: Vec<(usize, Vec<Body>)> = Vec::new();
     for (idx, (path, content)) in files.iter().enumerate() {
@@ -214,6 +217,25 @@ pub fn apply_runtime_reopens(files: &mut [(String, String)], models: &HashSet<St
             *content = drop_parents(content, &parents);
         }
     }
+}
+
+/// Whether an app file opens a class the runtime does. Not left to the pass itself: it parses the whole runtime, and few
+/// apps reopen any of it.
+fn reopens_any(files: &[(String, String)], models: &HashSet<String>) -> bool {
+    let opened: HashSet<String> = files
+        .iter()
+        .filter(|(path, _)| super::class_paths::is_class_file(path) && path.ends_with(".rb"))
+        .flat_map(|(_, content)| scan(content))
+        .map(|body| body.name)
+        .filter(|name| !models.contains(name))
+        .collect();
+    let last: HashSet<&str> = opened.iter().map(|name| name.rsplit("::").next().unwrap_or(name).trim()).collect();
+    files
+        .iter()
+        .filter(|(path, content)| {
+            path.starts_with("runtime/") && path.ends_with(".rb") && crate::emit::audit::opens_one_of(content, &last)
+        })
+        .any(|(_, content)| scan(content).iter().any(|body| opened.contains(&body.name)))
 }
 
 /// Every class and module body in `source`, nested ones included, each
