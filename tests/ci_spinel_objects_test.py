@@ -222,7 +222,7 @@ echo warned >&2
                 "SPINEL_SLOTS_REAL": str(self.real),
                 "SPINEL_SLOTS_DIR": str(self.tmp / "slots"),
                 "RUNS": str(self.tmp / "runs"),
-                **({"SPINEL_OBJECTS_TOOL": str(ROOT / "scripts/ci-spinel-objects.py"), "RH_SPINEL_OBJECTS": str(self.tmp / "store"), "RH_SPINEL_OBJECTS_KEY": "rev-a image"} if store else {}),
+                **({"RH_SPINEL_OBJECTS_TOOL": str(ROOT / "scripts/ci-spinel-objects.py"), "RH_SPINEL_OBJECTS": str(self.tmp / "store"), "RH_SPINEL_OBJECTS_KEY": "rev-a image"} if store else {}),
                 **env,
             },
             capture_output=True,
@@ -265,7 +265,7 @@ echo warned >&2
         subprocess.run(
             ["sh", str(ROOT / "scripts/spinel-slots"), str(moved / "bin/blog.rb"), "--strict-require", "-I", str(moved), "-o", str(moved / "build/bin/blog")],
             cwd=moved,
-            env={**os.environ, "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}", "SPINEL_SLOTS_REAL": str(self.real), "SPINEL_SLOTS_DIR": str(self.tmp / "slots"), "RUNS": str(self.tmp / "runs"), "SPINEL_OBJECTS_TOOL": str(ROOT / "scripts/ci-spinel-objects.py"), "RH_SPINEL_OBJECTS": str(self.tmp / "store"), "RH_SPINEL_OBJECTS_KEY": "rev-b image"},
+            env={**os.environ, "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}", "SPINEL_SLOTS_REAL": str(self.real), "SPINEL_SLOTS_DIR": str(self.tmp / "slots"), "RUNS": str(self.tmp / "runs"), "RH_SPINEL_OBJECTS_TOOL": str(ROOT / "scripts/ci-spinel-objects.py"), "RH_SPINEL_OBJECTS": str(self.tmp / "store"), "RH_SPINEL_OBJECTS_KEY": "rev-b image"},
             capture_output=True,
         )
         self.assertEqual(self.runs(), 5, "these builds name their sources by where they stand")

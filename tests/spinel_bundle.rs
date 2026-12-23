@@ -278,9 +278,13 @@ fn a_named_scratch_directory_is_the_same_place_until_it_is_taken() {
     let second = scratch_dirs::dir_named("rh-scratch-named", &name);
     assert_ne!(first, second);
     assert!(second.is_dir());
+    let token = std::fs::read_to_string(first.join(".scratch-owner")).unwrap();
+    assert!(scratch_dirs::still_owned(&first, &token));
     std::fs::remove_dir_all(&first).unwrap();
+    assert!(!scratch_dirs::still_owned(&first, &token));
     let again = scratch_dirs::dir_named("rh-scratch-named", &name);
     assert_eq!(again, first, "once it is gone the name is free again");
+    assert!(!scratch_dirs::still_owned(&first, &token), "the first maker's exit must leave the next one's tree");
     for dir in [second, again] {
         std::fs::remove_dir_all(dir).unwrap();
     }

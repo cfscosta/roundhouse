@@ -1159,7 +1159,7 @@ jobs:
         run: |
           echo "RH_SPINEL_OBJECTS=$RUNNER_TEMP/spinel-objects" >> "$GITHUB_ENV"
           # Not the harness's compiles alone: `spin build`, `spin test` and the suites that call the compiler themselves reach it through the slots wrapper.
-          echo "SPINEL_OBJECTS_TOOL=$GITHUB_WORKSPACE/scripts/ci-spinel-objects.py" >> "$GITHUB_ENV"
+          echo "RH_SPINEL_OBJECTS_TOOL=$GITHUB_WORKSPACE/scripts/ci-spinel-objects.py" >> "$GITHUB_ENV"
           # Not the restored marks: they name what earlier runs used, and this shard would report all of it as its own.
           rm -rf "$RUNNER_TEMP/spinel-objects/.used" "$RUNNER_TEMP/spinel-objects/.new"
           # Not the revision alone: the runner image's C compiler and libraries are in the binary, and so is the -O the script's shim adds (CI_SPINEL_OPT), which no flag of the harness names.
@@ -2232,7 +2232,7 @@ jobs:
         run: |
           echo "RH_SPINEL_OBJECTS=$RUNNER_TEMP/spinel-objects" >> "$GITHUB_ENV"
           # Not the harness's compiles alone: `spin build`, `spin test` and the suites that call the compiler themselves reach it through the slots wrapper.
-          echo "SPINEL_OBJECTS_TOOL=$GITHUB_WORKSPACE/scripts/ci-spinel-objects.py" >> "$GITHUB_ENV"
+          echo "RH_SPINEL_OBJECTS_TOOL=$GITHUB_WORKSPACE/scripts/ci-spinel-objects.py" >> "$GITHUB_ENV"
           # Not the restored marks: they name what earlier runs used, and this shard would report all of it as its own.
           rm -rf "$RUNNER_TEMP/spinel-objects/.used" "$RUNNER_TEMP/spinel-objects/.new"
           # Not the revision alone: the runner image's C compiler and libraries and the -O0 the shim adds are in the binary too.

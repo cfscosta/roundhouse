@@ -16,7 +16,7 @@ case " $* " in
 esac
 
 # Not a slot for a compile the store already holds: `spin build` and `spin test` name their sources by where they stand, and a test built in the same place from the same files is the same binary (scripts/ci-spinel-objects.py take).
-tool=${SPINEL_OBJECTS_TOOL:-}
+tool=${RH_SPINEL_OBJECTS_TOOL:-}
 pending=
 if [ -n "$tool" ] && [ -n "${RH_SPINEL_OBJECTS:-}" ]; then
   pending=$(mktemp "${TMPDIR:-/tmp}/spinel-objects.XXXXXX")

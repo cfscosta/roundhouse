@@ -136,7 +136,7 @@ def compile_name(real, argv, toolchain, cwd, environ):
         (name, value)
         for name, value in environ.items()
         if (name.startswith(("SPINEL_", "SP_")) or name in ("CC", "CFLAGS", "CPPFLAGS", "LDFLAGS"))
-        and name not in ("SPINEL_SLOTS", "SPINEL_SLOTS_DIR", "SPINEL_SLOTS_REAL", "SPINEL_OBJECTS_TOOL")
+        and name not in ("SPINEL_SLOTS", "SPINEL_SLOTS_DIR", "SPINEL_SLOTS_REAL")
     )
     digest = hashlib.sha256()
     listing = [f"toolchain  {toolchain}", f"flags  {' '.join(asked)}", "inputs  the load graph, in place"]
