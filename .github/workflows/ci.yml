@@ -434,12 +434,12 @@ jobs:
       - name: Restore Spinel compiler cache
         if: steps.sccache.outcome == 'success'
         # Persist only sccache's C compilation store, not build outputs.
-        # A new key saves refreshed entries as the pinned Spinel advances;
         # sccache validates compiler, flags, source and header contents.
+        # Not a key per run: each run saved 265 MB under a new name, 17 of them were 4.5 GB of the repository's 10 GB, and every other cache was dropped within the hour.
         uses: actions/cache@v6
         with:
           path: ${{ env.SCCACHE_DIR }}
-          key: spinel-sccache-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: spinel-sccache-${{ runner.os }}-${{ runner.arch }}-${{ env.SPINEL_REVISION }}
           restore-keys: spinel-sccache-${{ runner.os }}-${{ runner.arch }}-
       - name: Start sccache server
         if: steps.sccache.outcome == 'success'
@@ -2121,6 +2121,8 @@ jobs:
       # run_spinel_slim probes compile alone on PRs and pushes; scheduled
       # Full validation compiles each inside the whole blog's boot instead.
       ROUNDHOUSE_SPINEL_SLIM: ${{ inputs.full && '0' || '1' }}
+      # Not one store for both: Full validation's trees hold the whole blog's boot, and each run would drop the other's binaries as unused.
+      SPINEL_OBJECTS_CACHE: spinel-objects-toolchain-${{ inputs.full && 'full' || 'slim' }}-${{ needs.plan.outputs.spinel-revision }}
     steps:
       # Not left to timeout-minutes: a job stopped there uploads no seconds, so the planner kept the shard as it was. Not earlier than a minute before it: shards that used to pass near 24 minutes would fail.
       - name: Set this shard's deadline
@@ -2174,6 +2176,21 @@ jobs:
           printf '#!/bin/sh\nexec "%s" -O0 "$@"\n' "$PWD/spinel-dist/spinel" > "$RUNNER_TEMP/spinel-shim/spinel"
           chmod +x "$RUNNER_TEMP/spinel-shim/spinel"
           echo "$RUNNER_TEMP/spinel-shim" >> "$GITHUB_PATH"
+      # Not a compile of every tree in every run: on one Spinel revision, a tree that did not change compiles to the binary it did before (tests/support/emit_and_run.rs `objects`).
+      - name: Restore the binaries unchanged trees compiled to
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects
+          key: ${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
+          restore-keys: ${{ env.SPINEL_OBJECTS_CACHE }}-
+      - name: Name what a compile depends on outside its tree
+        run: |
+          echo "RH_SPINEL_OBJECTS=$RUNNER_TEMP/spinel-objects" >> "$GITHUB_ENV"
+          # Not the restored marks: they name what earlier runs used, and this shard would report all of it as its own.
+          rm -rf "$RUNNER_TEMP/spinel-objects/.used" "$RUNNER_TEMP/spinel-objects/.new"
+          # Not the revision alone: the runner image's C compiler and libraries and the -O0 the shim adds are in the binary too.
+          echo "RH_SPINEL_OBJECTS_KEY=$(cat spinel-dist/revision.txt) ${ImageOS:-} ${ImageVersion:-} ${SPINEL_SLOTS_FLAGS:-}" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.spinel-toolchain-plan.outputs.artifact-id }}
@@ -2242,7 +2259,9 @@ jobs:
           alone=$!
           left=$(( CI_SPINEL_DEADLINE - $(date +%s) ))
           # Not run bare: the tests it builds for are charged a share of its CPU seconds, which the plan balances on.
+          # Not groups this shard makes of its own cases: the plan's are the same whichever tests share the shard, and so are their trees.
           [ "$left" -le 0 ] || RH_SPINEL_BUNDLE_COLLECT="$RUNNER_TEMP/bundle-cases" RH_SPINEL_BUNDLE_OUT="$RUNNER_TEMP/spinel-bundles" \
+            RH_SPINEL_BUNDLE_GROUPS="$RUNNER_TEMP/bundle-plan/bundle-groups.json" \
             python3 scripts/ci-plan.py cpu-of --out "$RUNNER_TEMP/spinel-bundles/cpu.json" -- \
             timeout "$left" "$SPINEL_TOOLCHAIN_BIN" --ignored --exact spinel_bundle_build --nocapture || true
           echo "bundled in $(( $(date +%s) - start ))s"
@@ -2287,6 +2306,16 @@ jobs:
           path: ${{ runner.temp }}/spinel-roll
           if-no-files-found: ignore
           retention-days: 3
+      - name: Set aside what this shard compiled
+        if: ${{ always() }}
+        run: python3 scripts/ci-spinel-objects.py pack --store "$RUNNER_TEMP/spinel-objects" --out "$RUNNER_TEMP/spinel-objects-new" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        with:
+          name: spinel-objects-toolchain-${{ matrix.shard }}
+          path: ${{ runner.temp }}/spinel-objects-new
+          if-no-files-found: ignore
+          retention-days: 1
       # Not !cancelled(), as in spinel-framework: a shard past its limit reads as cancelled, and its finished tests' seconds still count.
       - name: Upload recorded test seconds
         if: ${{ always() }}
@@ -4582,6 +4611,39 @@ jobs:
           path: spinel-roll-verdict
           retention-days: 7
 
+  # Not saved by each shard: a test moves between shards as their seconds are rebalanced, and its binary must be where it lands.
+  spinel-objects:
+    name: spinel-objects (toolchain)
+    needs: [plan, spinel-toolchain]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'spinel-toolchain') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SPINEL_OBJECTS_CACHE: spinel-objects-toolchain-${{ inputs.full && 'full' || 'slim' }}-${{ needs.plan.outputs.spinel-revision }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Restore the binaries unchanged trees compiled to
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects
+          key: ${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
+          restore-keys: ${{ env.SPINEL_OBJECTS_CACHE }}-
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: spinel-objects-toolchain-*
+          path: ${{ runner.temp }}/spinel-objects-shards
+      - name: Add what the shards compiled, and drop what was used longest ago
+        id: merge
+        run: python3 scripts/ci-spinel-objects.py merge --store "$RUNNER_TEMP/spinel-objects" --shards "$RUNNER_TEMP/spinel-objects-shards" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Keep the binaries for the next run
+        if: ${{ steps.merge.outputs.changed == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects
+          key: ${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}-${{ github.run_attempt }}
+
   spinel-timings:
     needs: [plan, spinel-framework, spinel-toolchain]
     if: ${{ !cancelled() && needs.plan.result == 'success' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && (contains(fromJSON(needs.plan.outputs.jobs), 'spinel-toolchain') || contains(fromJSON(needs.plan.outputs.jobs), 'spinel-framework')) }}
@@ -4900,7 +4962,7 @@ jobs:
   # Informational validation summary; no branch-protection or merge policy.
   ci-summary:
     name: CI summary
-    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, compare-jruby, build-wasm, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site, spinel-build-baseline, spinel-roll-work, spinel-roll-verdict]
+    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, compare-jruby, build-wasm, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site, spinel-build-baseline, spinel-roll-work, spinel-roll-verdict, spinel-objects]
     # Report selected failures and expected skips; stop on workflow cancellation.
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest

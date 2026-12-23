@@ -453,16 +453,24 @@ fn compile_and_run_contract_env(emitted: PathBuf, errors: Vec<String>, flags: &[
     let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
     let command = std::iter::once(compiler.as_str()).chain(flags.iter().copied())
         .chain(["contract.rb", "-o", "contract"]).collect::<Vec<_>>().join(" ");
-    let compiled = Command::new(&compiler).args(flags).args(["contract.rb", "-o", "contract"])
-        .current_dir(&emitted).output().expect("spawn spinel");
+    let compiled = objects::compile(&emitted, &compiler, flags).expect("spawn spinel");
     std::fs::write(emitted.join("compile.stdout"), &compiled.stdout).expect("write compile stdout");
     std::fs::write(emitted.join("compile.stderr"), &compiled.stderr).expect("write compile stderr");
     if !compiled.status.success() {
         return Run::new(command, emitted, errors, compiled);
     }
     // As `run_ruby`'s script, the consumer runs as a test does.
-    let output = Command::new(emitted.join("contract")).current_dir(&emitted).env("RAILS_ENV", "test")
-        .envs(env.iter().copied()).output().expect("run native consumer");
+    // Not one spawn: a binary taken from the store was just copied, as `bundle::run_shared`'s is, and another test thread's fork can still hold it open for writing.
+    let output = (0..100)
+        .find_map(|_| match Command::new(emitted.join("contract")).current_dir(&emitted).env("RAILS_ENV", "test").envs(env.iter().copied()).output() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                None
+            }
+            result => Some(result),
+        })
+        .expect("native consumer stayed busy")
+        .expect("run native consumer");
     Run::new(format!("{command} && ./contract"), emitted, errors, output)
 }
 
@@ -936,6 +944,126 @@ fn copy_tree(src: &Path, dst: &Path) {
         }
     } else {
         std::fs::copy(src, dst).expect("copy file");
+    }
+}
+
+// Not a compile per run: on a pinned Spinel, an emitted tree that did not change compiles to the binary it did before.
+pub mod objects {
+    use sha2::{Digest, Sha256};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    const OUTPUTS: [&str; 3] = ["contract", "compile.stdout", "compile.stderr"];
+
+    pub fn compile(emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<Output> {
+        let store = std::env::var_os("RH_SPINEL_OBJECTS").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+        let toolchain = std::env::var("RH_SPINEL_OBJECTS_KEY").unwrap_or_default();
+        // Not a store without the toolchain's name: the tree alone would answer for any compiler.
+        assert!(store.is_none() || !toolchain.trim().is_empty(), "RH_SPINEL_OBJECTS needs RH_SPINEL_OBJECTS_KEY, what the build depends on outside the tree");
+        compile_in(store.as_deref(), &toolchain, emitted, compiler, flags)
+    }
+
+    pub fn compile_in(store: Option<&Path>, toolchain: &str, emitted: &Path, compiler: &str, flags: &[&str]) -> std::io::Result<Output> {
+        let run = || Command::new(compiler).args(flags).args(["contract.rb", "-o", "contract"]).current_dir(emitted).output();
+        let Some(store) = store else { return run() };
+        let (key, listing) = key_and_listing(toolchain, emitted, flags)?;
+        let entry = store.join(&key);
+        mark(store, "used", &key);
+        if let Some(output) = restore(&entry, emitted) {
+            eprintln!("spinel objects: reused {key}");
+            return Ok(output);
+        }
+        let output = run()?;
+        // Not a failed compile: a compiler the runner killed for memory exits as a refusal does, and would be kept as one.
+        if output.status.success() && save(store, &entry, emitted, &output, &listing).is_ok() {
+            mark(store, "new", &key);
+        }
+        Ok(output)
+    }
+
+    pub fn key(toolchain: &str, emitted: &Path, flags: &[&str]) -> std::io::Result<String> {
+        key_and_listing(toolchain, emitted, flags).map(|(key, _)| key)
+    }
+
+    // Not the key alone: when a tree that should not have changed compiles again, the listing kept beside each binary says which file did.
+    fn key_and_listing(toolchain: &str, emitted: &Path, flags: &[&str]) -> std::io::Result<(String, String)> {
+        fn hex(digest: &[u8]) -> String {
+            digest.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        fn field(h: &mut Sha256, bytes: &[u8]) {
+            // Not the bytes alone: without its length a field's end could move into the next one.
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        }
+        fn walk(root: &Path, at: &Path, h: &mut Sha256, listing: &mut String) -> std::io::Result<()> {
+            let mut entries = std::fs::read_dir(at)?.collect::<Result<Vec<_>, _>>()?;
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                if at == root && OUTPUTS.iter().any(|name| entry.file_name() == *name) {
+                    continue;
+                }
+                if path.is_dir() {
+                    walk(root, &path, h, listing)?;
+                } else {
+                    let name = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+                    let bytes = std::fs::read(&path)?;
+                    field(h, name.as_bytes());
+                    field(h, &bytes);
+                    listing.push_str(&format!("{}  {name}\n", hex(&Sha256::digest(&bytes))));
+                }
+            }
+            Ok(())
+        }
+        let mut h = Sha256::new();
+        let mut listing = format!("toolchain  {toolchain}\nflags  {}\n", flags.join(" "));
+        field(&mut h, toolchain.as_bytes());
+        field(&mut h, &(flags.len() as u64).to_le_bytes());
+        for flag in flags {
+            field(&mut h, flag.as_bytes());
+        }
+        walk(emitted, emitted, &mut h, &mut listing)?;
+        Ok((hex(&h.finalize()), listing))
+    }
+
+    // Not on a host without Unix modes and exit statuses: there every compile runs, as without a store.
+    #[cfg(not(unix))]
+    fn restore(_entry: &Path, _emitted: &Path) -> Option<Output> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn restore(entry: &Path, emitted: &Path) -> Option<Output> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::ExitStatusExt;
+        let stdout = std::fs::read(entry.join("compile.stdout")).ok()?;
+        let stderr = std::fs::read(entry.join("compile.stderr")).ok()?;
+        let binary = emitted.join("contract");
+        std::fs::copy(entry.join("contract"), &binary).ok()?;
+        // Not the kept file's mode: the shards' binaries reach the store through an artifact, whose upload drops the executable bit.
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).ok()?;
+        Some(Output { status: std::process::ExitStatus::from_raw(0), stdout, stderr })
+    }
+
+    fn save(store: &Path, entry: &Path, emitted: &Path, output: &Output, listing: &str) -> std::io::Result<()> {
+        // Not written in place: another test compiling the same tree would read a binary half copied.
+        let partial = store.join(format!(".partial-{}-{}", std::process::id(), entry.file_name().unwrap_or_default().to_string_lossy()));
+        std::fs::create_dir_all(&partial)?;
+        let written = std::fs::copy(emitted.join("contract"), partial.join("contract"))
+            .and_then(|_| std::fs::write(partial.join("compile.stdout"), &output.stdout))
+            .and_then(|_| std::fs::write(partial.join("compile.stderr"), &output.stderr))
+            .and_then(|_| std::fs::write(partial.join("listing.txt"), listing))
+            .and_then(|_| std::fs::rename(&partial, entry));
+        if written.is_err() {
+            let _ = std::fs::remove_dir_all(&partial);
+        }
+        // Not an error when the entry is there: the other test's binary is this tree's too.
+        if entry.join("contract").is_file() { Ok(()) } else { written }
+    }
+
+    fn mark(store: &Path, what: &str, key: &str) {
+        let dir = store.join(format!(".{what}"));
+        let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(key), ""));
     }
 }
 
@@ -1414,7 +1542,8 @@ pub mod bundle {
         }
         let compiled = std::fs::write(emitted.join("contract.rb"), contract).ok().and_then(|()| {
             let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
-            Command::new(&compiler).args(&cases[0].flags).args(["contract.rb", "-o", "contract"]).current_dir(&emitted).output().ok()
+            let flags: Vec<&str> = cases[0].flags.iter().map(String::as_str).collect();
+            super::objects::compile(&emitted, &compiler, &flags).ok()
         });
         let Some(compiled) = compiled else {
             remove_scratch(&emitted);
@@ -1644,7 +1773,7 @@ pub mod bundle {
     }
 
     /// The cases that may share one build, at most `GROUP` each.
-    fn chunks(cases: &[Case]) -> Vec<Vec<&Case>> {
+    fn chunks<'a>(cases: impl IntoIterator<Item = &'a Case>) -> Vec<Vec<&'a Case>> {
         // Not apart on their edits to the app's files: a test that fails beside a shared build runs again alone
         // (`scripts/ci-plan.py run-tests`), and `merged_edits` refuses what does not compose.
         let mut groups: BTreeMap<(PathBuf, Vec<String>), Vec<&Case>> = BTreeMap::new();
@@ -1682,6 +1811,33 @@ pub mod bundle {
             .map(|chunk| chunk.iter().filter_map(|c| c.test.clone()).collect())
             .collect();
         std::fs::write(out, serde_json::to_string(&units).unwrap()).expect("write bundle plan");
+        let groups: Vec<Vec<&str>> =
+            chunks(&cases).into_iter().filter(|chunk| chunk.len() > 1).map(|chunk| chunk.iter().map(|c| c.key.as_str()).collect()).collect();
+        std::fs::write(groups_path(out), serde_json::to_string(&groups).unwrap()).expect("write bundle groups");
+    }
+
+    pub fn groups_path(plan: &Path) -> PathBuf {
+        plan.with_file_name("bundle-groups.json")
+    }
+
+    // Not `chunks` over a shard's own cases: which cases share a shard moves with their recorded seconds, and the same
+    // code then built other groups, other trees, and nothing an earlier run compiled (`objects`).
+    fn planned_chunks<'a>(cases: &'a [Case], groups: &[Vec<String>]) -> Vec<Vec<&'a Case>> {
+        let by_key: BTreeMap<&str, &Case> = cases.iter().map(|c| (c.key.as_str(), c)).collect();
+        let mut out = Vec::new();
+        let mut taken = std::collections::HashSet::new();
+        for group in groups {
+            // Not a group with a case of another shard's: its tree would be neither the plan's nor this shard's own.
+            let Some(chunk) = group.iter().map(|key| by_key.get(key.as_str()).copied()).collect::<Option<Vec<_>>>() else { continue };
+            taken.extend(chunk.iter().map(|c| c.key.as_str()));
+            out.push(chunk);
+        }
+        out.extend(chunks(cases.iter().filter(|c| !taken.contains(c.key.as_str()))));
+        out
+    }
+
+    pub fn planned_keys(collected: &Path, groups: &[Vec<String>]) -> Vec<Vec<String>> {
+        planned_chunks(&read_cases(collected), groups).into_iter().map(|chunk| chunk.iter().map(|c| c.key.clone()).collect()).collect()
     }
 
     pub fn build_all(collected: &Path, out: &Path) {
@@ -1689,7 +1845,11 @@ pub mod bundle {
         std::fs::create_dir_all(out).expect("bundle out dir");
         let manifest = std::sync::Mutex::new(BTreeMap::new());
         let seconds = std::sync::Mutex::new(BTreeMap::new());
-        let chunks = chunks(&cases);
+        let groups: Vec<Vec<String>> = std::env::var_os("RH_SPINEL_BUNDLE_GROUPS")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        let chunks = planned_chunks(&cases, &groups);
         std::fs::create_dir_all(out.join("done")).expect("bundle done dir");
         let pending: Vec<&str> = chunks.iter().filter(|c| c.len() > 1).flatten().map(|c| c.key.as_str()).collect();
         write_atomic(&out.join("pending.json"), serde_json::to_string(&pending).unwrap().as_bytes());
