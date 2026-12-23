@@ -2477,6 +2477,8 @@ struct ConstTaint {
     /// The constants a [`REFLECTION_METHODS`] call's receiver chain is
     /// rooted at (`Rule.const_set`): owners whose constants it may replace.
     reflected: crate::det::HashSet<String>,
+    /// [`Self::reflected`] without the receivers only a dynamic `send` reaches.
+    reopened: crate::det::HashSet<String>,
     /// The constant a `const_set(:NAME, …)` / `remove_const(:NAME)` call
     /// names, whatever its receiver.
     named_writes: crate::det::HashSet<String>,
@@ -2683,6 +2685,15 @@ const REFLECTION_TARGETS: &[&str] = &[
     "method", "public_method", "singleton_method", "instance_method", "public_instance_method",
 ];
 
+/// `send(kind, …)`, whose name only the run decides: not one that spells out `:const_set`.
+pub(super) fn dynamic_dispatch(call: &ruby_prism::CallNode<'_>) -> bool {
+    matches!(constant_id_str(&call.name()).as_ref(), "send" | "__send__" | "public_send")
+        && call
+            .arguments()
+            .and_then(|a| a.arguments().iter().next())
+            .is_some_and(|first| symbol_value(&first).is_none() && string_value(&first).is_none())
+}
+
 /// True when a `send` / `__send__` / `public_send` call is proven unable to
 /// invoke any constant-reflecting or eval method on its receiver:
 /// - Its first argument is a literal Symbol/String not in [`REFLECTION_TARGETS`].
@@ -2872,6 +2883,8 @@ pub(super) struct TreeTaint {
     pub(super) keys: crate::det::HashSet<String>,
     /// The [`REFLECTION_METHODS`] receivers.
     pub(super) reflected: crate::det::HashSet<String>,
+    /// [`Self::reflected`] without the receivers only a dynamic `send` reaches.
+    pub(super) reopened: crate::det::HashSet<String>,
     /// `ALIAS = H` edges recorded in this file, for cross-file alias closure.
     pub(super) aliases: Vec<(String, String)>,
     /// One-way `source -> target` derived edges recorded in this file.
@@ -2912,6 +2925,7 @@ impl ConstTaint {
             snapshot_aliases: Vec::new(),
             snapshot_derived: Vec::new(),
             reflected: Default::default(),
+            reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
             element_escapes: Default::default(),
@@ -2949,6 +2963,7 @@ impl ConstTaint {
             snapshot_aliases: Vec::new(),
             snapshot_derived: Vec::new(),
             reflected: Default::default(),
+            reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
             element_escapes: Default::default(),
@@ -2962,6 +2977,7 @@ impl ConstTaint {
             snapshot_aliases,
             snapshot_derived,
             reflected,
+            reopened,
             named_writes,
             element_escapes,
             ..
@@ -2973,7 +2989,7 @@ impl ConstTaint {
         snapshot_taint.extend(named_writes.iter().cloned());
         rebinding_tainted.extend(named_writes);
         Self::alias_closure(&mut tainted, &aliases, &derived);
-        TreeTaint { tainted, rebinding_tainted, keys, reflected, aliases, derived, snapshot_taint, snapshot_aliases, snapshot_derived }
+        TreeTaint { tainted, rebinding_tainted, keys, reflected, reopened, aliases, derived, snapshot_taint, snapshot_aliases, snapshot_derived }
     }
 
     /// The names a source that runs at boot may leave with another value:
@@ -3004,6 +3020,7 @@ impl ConstTaint {
             snapshot_aliases: Vec::new(),
             snapshot_derived: Vec::new(),
             reflected: Default::default(),
+            reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: Some(namespaces),
             element_escapes: Default::default(),
@@ -3233,6 +3250,9 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
             }
             if REFLECTION_METHODS.contains(&method.as_ref()) && !send_cannot_reflect(node, false) && !eval_block_is_def_only(node) {
                 if let Some(root) = chain_root(&recv) {
+                    if !dynamic_dispatch(node) {
+                        self.reopened.insert(root.clone());
+                    }
                     // `Object.const_set(:Name, …)` defines or replaces the
                     // one top-level `Name`, not every owner.
                     match named_constant_write(node) {
@@ -3247,6 +3267,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
                 && let Some(name) = string_value(&recv)
             {
                 self.reflected.extend(name.trim_start_matches("::").split("::").map(str::to_string));
+                self.reopened.extend(name.trim_start_matches("::").split("::").map(str::to_string));
             }
         }
         ruby_prism::visit_call_node(self, node);
@@ -3484,6 +3505,11 @@ pub(super) struct ClassConsts {
     /// literal (optionally `.freeze`d) that could not be statically folded into
     /// `lists` (for example `RESERVED = [*OTHER, "x"].freeze`).
     pub(super) runtime_array_names: crate::det::HashSet<String>,
+    /// List and Hash constants this body changes, so that no copy of them is right (`MODES << mode`).
+    pub(super) changed_lists: crate::det::HashSet<String>,
+    /// Lists and Hashes of another owner that do not fold here because the app may change them, or may reach the owner
+    /// by reflection (`EnumConstants::owner_live_list`): read when the validation runs, as Rails reads the same object.
+    pub(super) live_foreign_lists: crate::det::HashSet<String>,
     /// The class sits directly at the top level (`class User`, not
     /// `module Admin; class User` nor `class Admin::User`), so its
     /// lexical scope is only its own body. Set by `ingest_model`;
@@ -3617,6 +3643,9 @@ impl ClassConsts {
         // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
         let value = make_shareable_value(&written).unwrap_or(written);
         if tainted.contains(&name) {
+            if Self::is_array_literal_node(&value) || self.list(&value).is_some() || self.hash_keys_of(&value).is_some() {
+                self.changed_lists.insert(name.clone());
+            }
             // Only an element left: keep the Hash's keys aside until
             // `import` / `owner_constant_keys` checks app-wide key taint.
             if !keys_tainted.contains(&name)
@@ -4131,6 +4160,9 @@ impl ClassConsts {
                     && !(self.regexp_shadowed && table.from_union.contains(&member))
                 {
                     self.regexes.insert(key.clone(), value.clone());
+                }
+                if constants.owner_live_list(&key, owners).is_some_and(|owner| Some(owner.as_str()) != own) {
+                    self.live_foreign_lists.insert(key.clone());
                 }
                 if let Some((owner, member, table)) = constants.owner_immutable_constant(&key, owners)
                     && Some(owner.as_str()) != own

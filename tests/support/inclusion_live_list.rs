@@ -1,0 +1,57 @@
+//! Another owner's list with no fixed copy: `ConfigOperation` dispatches with a guarded `send`, and `Registry` appends to
+//! its own. Answers are Rails 8.1.4.1's, which holds the same object, so a mode added later is in the set.
+
+use super::emit_and_run;
+
+const COLUMNS: &str = "create_table \"articles\", force: :cascade do |t|\n    t.string \"kind\"\n    t.string \"mode\"\n    t.string \"shade\"";
+
+const MODEL: &str = r#"class Article < ApplicationRecord
+  has_many :comments, dependent: :destroy
+  validates :kind, inclusion: { in: ConfigOperation::KINDS }
+  validates :mode, inclusion: { in: Registry::MODES }
+  validates :shade, exclusion: { in: Registry::MODES }
+
+  def self.dispatch(kind) = ConfigOperation.run(kind, "x")
+  def self.allow(mode) = Registry.add(mode)
+"#;
+
+const CONFIG_OPERATION: &str = r#"module ConfigOperation
+  KINDS = %w[tool form].freeze
+
+  def self.run(kind, payload)
+    raise ArgumentError, "unknown: #{kind}" unless KINDS.include?(kind)
+
+    send(kind, payload)
+  end
+
+  def self.tool(payload) = "tool #{payload}"
+  def self.form(payload) = "form #{payload}"
+end
+"#;
+
+const REGISTRY: &str = "class Registry\n  MODES = %w[open]\n\n  def self.add(mode)\n    MODES << mode\n  end\nend\n";
+
+pub fn app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit("db/schema.rb", "create_table \"articles\", force: :cascade do |t|", COLUMNS)
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n", MODEL)
+        .write("app/models/config_operation.rb", CONFIG_OPERATION)
+        .write("app/models/registry.rb", REGISTRY)
+}
+
+pub const SCRIPT: &str = r##"
+def errors_for(kind, mode, shade)
+  article = Article.new(title: "Live", body: "A body long enough to validate.", kind: kind, mode: mode, shade: shade)
+  article.valid?
+  article.errors.to_a
+end
+def check(label, got, want)
+  raise "#{label}: #{got.inspect} (want #{want.inspect})" unless got == want
+end
+check("dispatch", Article.dispatch("tool"), "tool x")
+check("in both sets", errors_for("tool", "open", "late"), [])
+check("in neither", errors_for("other", "late", "open"), ["Kind is not included in the list", "Mode is not included in the list", "Shade is reserved"])
+Article.allow("late")
+check("after the set grew", errors_for("form", "late", "late"), ["Shade is reserved"])
+puts "live in: passed"
+"##;

@@ -328,6 +328,9 @@ impl EnumConstants {
                         (None, None) => "Object",
                     };
                     let last = owner.rsplit("::").next().unwrap_or(owner).to_string();
+                    if !super::super::dynamic_dispatch(&call) {
+                        self.constants.reopened.insert(last.clone());
+                    }
                     self.constants.reflected.insert(last);
                 }
                 let path = node
@@ -547,6 +550,7 @@ impl EnumConstants {
                     self.taint_aliases.extend(scan.aliases);
                     self.taint_derived.extend(scan.derived);
                     self.reflected.extend(scan.reflected);
+                    self.reopened.extend(scan.reopened);
                     self.snapshot_taint.extend(scan.snapshot_taint);
                     self.snapshot_aliases.extend(scan.snapshot_aliases);
                     self.snapshot_derived.extend(scan.snapshot_derived);
@@ -556,6 +560,7 @@ impl EnumConstants {
                 // (`ConstTaint::names_boot_namespace`).
                 SourceKind::Boot => {
                     let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
+                    self.reopened.extend(scan.reopened);
                     self.snapshot_reflected.extend(scan.reflected);
                     let namespaces: crate::det::HashSet<String> = self
                         .values
@@ -569,6 +574,7 @@ impl EnumConstants {
                     self.snapshot_aliases.extend(aliases.iter().cloned());
                     self.snapshot_derived.extend(derived.iter().cloned());
                     self.foreign_key_taint.extend(tainted.iter().cloned());
+                    self.boot_taint.extend(tainted.iter().cloned());
                     self.foreign_taint.extend(tainted);
                     self.foreign_rebinding_taint.extend(rebinding_tainted);
                     self.foreign_aliases.extend(aliases.iter().cloned());

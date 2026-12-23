@@ -12263,6 +12263,16 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         for validation in model.validations() {
             for rule in &validation.rules {
                 if let crate::dialect::ValidationRule::InclusionCall { set } | crate::dialect::ValidationRule::ExclusionCall { set } = rule {
+                    // Not left to the emitters: Rust and Elixir spell a class's constant as if it were a type.
+                    if !matches!(target, BuildTarget::Blog | BuildTarget::Futamura | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Roda)
+                        && matches!(&*set.node, crate::expr::ExprNode::Const { .. }) {
+                        emit::diagnostics::report_unsupported(
+                            set.span,
+                            target.as_str(),
+                            "validates in:",
+                            format!("a list the app may change is read when the validation runs, which the {} emit cannot do", target.as_str()),
+                        );
+                    }
                     visit(set);
                 }
                 if let crate::dialect::ValidationRule::Comparison { checks } = rule {
