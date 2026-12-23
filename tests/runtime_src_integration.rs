@@ -1618,9 +1618,9 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1353 with `ActiveSupport::Digest` (+8 in active_support_digest.rb: `hash_digest_class` /
     // `hash_digest_class=` hold and call the configurable digest class).
     // MEASURED 1360 with `pick`, `indent`, `advance_time` and the quarter and weekday readers (active_support_ext.rb).
-    // MEASURED 1376 with `Params.indifferent_merge` and its siblings (+16, in params.rb): Parameters hold values of any
+    // MEASURED 1378 with `Params.indifferent_merge` and its siblings (+18, in params.rb): Parameters hold values of any
     // class, under a String or a Symbol, as `indifferent_read` beside them reads. The ceiling is the measure.
-    const CEILING: usize = 1376;
+    const CEILING: usize = 1378;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

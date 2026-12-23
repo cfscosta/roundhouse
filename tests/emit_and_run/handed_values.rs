@@ -115,3 +115,20 @@ puts "association passed"
     run.assert_passes();
     assert!(run.stdout.contains("association passed"), "{}", run.stdout);
 }
+
+/// A `permit` result holds Symbols, which a plain `merge` finds: it stays one where no call hands the request's own
+/// params. Spinel refuses the keyed merge on a typed Hash (campfire's `FirstRun`).
+#[test]
+fn a_merge_on_permitted_params_stays_a_merge() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .edit("app/models/article.rb", "  validates :title, presence: true\n", "  validates :title, presence: true\n\n  def self.start(attributes)\n    new(attributes.merge(body: \"A body long enough\"))\n  end\n")
+        .edit("config/routes.rb", "  root \"articles#index\"\n", "  root \"articles#index\"\n  post \"start\", to: \"starts#create\"\n")
+        .write(
+            "app/controllers/starts_controller.rb",
+            "class StartsController < ApplicationController\n  def create\n    Article.start(start_params).save\n    head :ok\n  end\n\n  private\n\n  def start_params\n    params.require(:article).permit(:title)\n  end\nend\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+    let model = std::fs::read_to_string(emitted.join("app/models/article.rb")).expect("article.rb");
+    assert!(!model.contains("indifferent_merge"), "{model}");
+}
