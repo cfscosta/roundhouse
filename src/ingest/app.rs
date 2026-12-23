@@ -13575,19 +13575,75 @@ fn boot_required_files<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Files in a directory `config.autoload_lib(ignore:)` names that the
-/// app's own Ruby loads with a literal top-level `require_relative`, or
-/// with `require` through `lib/`, which Rails puts on the load path, and
-/// the files those load in turn, sorted.
+/// Extract a literal app-relative path from a top-level
+/// `require Rails.root.join("a", "b.rb")(.to_s)` call.
+fn literal_rails_root_require(call: &ruby_prism::CallNode<'_>) -> Option<String> {
+    if call.receiver().is_some()
+        || call.block().is_some()
+        || super::util::constant_id_str(&call.name()) != "require"
+    {
+        return None;
+    }
+    let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+    let [one] = args.as_slice() else { return None };
+    let join_call = match one.as_call_node() {
+        Some(c)
+            if super::util::constant_id_str(&c.name()) == "to_s"
+                && c.arguments().is_none()
+                && c.block().is_none() =>
+        {
+            c.receiver()?.as_call_node()?
+        }
+        Some(c) => c,
+        None => return None,
+    };
+    if super::util::constant_id_str(&join_call.name()) != "join" || join_call.block().is_some() {
+        return None;
+    }
+    let root_call = join_call.receiver()?.as_call_node()?;
+    if super::util::constant_id_str(&root_call.name()) != "root"
+        || root_call.arguments().is_some()
+        || root_call.block().is_some()
+    {
+        return None;
+    }
+    let recv = root_call.receiver()?;
+    let is_rails = recv
+        .as_constant_read_node()
+        .is_some_and(|c| super::util::constant_id_str(&c.name()) == "Rails")
+        || recv.as_constant_path_node().is_some_and(|p| {
+            p.parent().is_none() && p.name().is_some_and(|n| super::util::constant_id_str(&n) == "Rails")
+        });
+    if !is_rails {
+        return None;
+    }
+    let segs: Vec<String> = join_call
+        .arguments()?
+        .arguments()
+        .iter()
+        .map(|arg| super::util::string_value(&arg))
+        .collect::<Option<Vec<_>>>()?;
+    if segs.is_empty() || segs.iter().any(|s| s.is_empty() || s.starts_with('/')) {
+        return None;
+    }
+    Some(segs.join("/"))
+}
+
+/// Files outside the autoloaded roots — either in a directory
+/// `config.autoload_lib(ignore:)` names or in another in-app directory — that
+/// the app's own Ruby loads with a literal top-level `require_relative`,
+/// `require` through `lib/`, or `require Rails.root.join(...)(.to_s)`, and the
+/// files those load in turn, sorted.
 ///
-/// Zeitwerk neither autoloads nor eager loads an ignored file, but Ruby
-/// still loads it when a model requires it, so its constants are defined
-/// for the whole process once the model is. A file nothing requires stays
-/// out of the app.
+/// Zeitwerk neither autoloads nor eager loads such files, but Ruby still loads
+/// them when a model or service requires them, so their constants are defined
+/// for the whole process once the requiring file loads. A file nothing requires
+/// stays out of the app.
 ///
-/// A target must be an existing `.rb` file inside the app, reached
-/// without a symbolic link. A required file outside the ignored
-/// directories is left to the walk that already reads it.
+/// A target must be an existing `.rb` file inside the app, reached without a
+/// symbolic link. Files under already-walked or non-library roots (`app/`,
+/// non-ignored `lib/`, `config/`, `db/`, `test/`, `spec/`, `vendor/`) are left
+/// to the walks that handle them.
 fn required_ignored_lib_files<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
@@ -13595,10 +13651,12 @@ fn required_ignored_lib_files<V: Vfs + ?Sized>(
     ignored_lib_file: &dyn Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
     let lib = dir.join("lib");
+    let excluded_roots = ["app", "lib", "config", "db", "test", "spec", "vendor"].map(|name| dir.join(name));
     let mut out: Vec<PathBuf> = Vec::new();
     let mut pending = app_files;
     pending.sort();
     pending.dedup();
+    let initial_files: crate::det::HashSet<PathBuf> = pending.iter().cloned().collect();
     while let Some(file) = pending.pop() {
         let Ok(source) = vfs.read(&file) else { continue };
         if !source.windows(7).any(|w| w == b"require") {
@@ -13607,18 +13665,26 @@ fn required_ignored_lib_files<V: Vfs + ?Sized>(
         let parsed = super::prism::parse_silent(&source);
         let Some(program) = parsed.node().as_program_node() else { continue };
         for statement in program.statements().body().iter() {
-            let Some((request, relative)) =
-                statement.as_call_node().and_then(|call| super::file_program::literal_require(&call))
-            else {
-                continue;
-            };
-            let base = if relative { file.parent().unwrap_or(dir) } else { lib.as_path() };
+            let Some(call) = statement.as_call_node() else { continue };
+            let (base, request, allow_outside_lib) =
+                if let Some((request, relative)) = super::file_program::literal_require(&call) {
+                    let base = if relative { file.parent().unwrap_or(dir) } else { lib.as_path() };
+                    (base, request, relative)
+                } else if let Some(request) = literal_rails_root_require(&call) {
+                    (dir, request, true)
+                } else {
+                    continue;
+                };
             let Some(mut target) = normalize_engine_library_require(dir, base, &request) else { continue };
             if target.extension().is_none() {
                 target.set_extension("rb");
             }
+            let eligible = ignored_lib_file(&target)
+                || (allow_outside_lib
+                    && !initial_files.contains(&target)
+                    && !excluded_roots.iter().any(|root| target.starts_with(root)));
             if target.extension().is_some_and(|e| e == "rb")
-                && ignored_lib_file(&target)
+                && eligible
                 && !out.contains(&target)
                 && vfs.exists(&target)
                 && !vfs.is_dir(&target)
