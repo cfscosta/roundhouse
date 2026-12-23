@@ -80,3 +80,53 @@ fn loops_the_unroll_cannot_prove_stay_refused() {
         assert!(message.contains("Data.define blocks support only"), "{source}: {message}");
     }
 }
+
+#[test]
+fn data_define_block_in_singleton_class_is_refused() {
+    let source = r##"class Holder
+  class << self
+    STATES = %w[ready].freeze
+    Item = Data.define(:name) do
+      STATES.each { |s| define_method(:"#{s}?") { name == s } }
+    end
+  end
+end
+"##;
+    let message = refusal(source);
+    assert!(
+        message.contains("class << self"),
+        "expected singleton Data.define refusal, got: {message}"
+    );
+}
+
+#[test]
+fn implicit_private_hooks_keep_private_visibility_when_unrolled() {
+    let source = r##"class Hooks
+  NAMES = %i[initialize_copy initialize_dup].freeze
+
+  Item = Data.define(:name) do
+    NAMES.each { |hook| define_method(hook) { |_other| nil } }
+  end
+end
+"##;
+    let mut app = ingest(source, "app/models/hooks.rb");
+    let diagnostics = errors(&mut app);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let item = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "Hooks::Item")
+        .expect("Hooks::Item");
+    for hook in ["initialize_copy", "initialize_dup"] {
+        let m = item
+            .methods
+            .iter()
+            .find(|m| m.name.as_str() == hook)
+            .unwrap_or_else(|| panic!("missing {hook}"));
+        assert_eq!(m.visibility, roundhouse::dialect::MethodVisibility::Private, "{hook}");
+    }
+    let files = roundhouse::emit::ruby::emit_library(&app);
+    let ruby = &files.iter().find(|f| f.path.to_string_lossy().ends_with("hooks.rb")).unwrap().content;
+    assert!(!ruby.contains("public :initialize_copy"), "{ruby}");
+    assert!(ruby.contains("private :initialize_copy"), "{ruby}");
+}

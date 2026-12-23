@@ -4772,6 +4772,12 @@ fn walk_decl_body_hosted<'pr>(
             }
             let name = Symbol::from(constant_id_str(&cw.name()));
             let value = if let Some(call) = super::data_factory::declaration(&stmt) {
+                if matches!(mode, DeclBodyMode::SingletonClass { .. }) {
+                    return Err(IngestError::Unsupported {
+                        file: file.into(),
+                        message: "Data.define block inside `class << self` is not modeled".into(),
+                    });
+                }
                 super::data_factory::head(&call, file)?
             } else {
                 ingest_expr(&cw.value(), file)?

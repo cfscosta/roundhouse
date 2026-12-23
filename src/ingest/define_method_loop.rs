@@ -1013,11 +1013,21 @@ fn unroll_with(
             let mut body = body.clone();
             substitute(&mut body, &plan, key);
             fold_send_names(&mut body);
+            let visibility = if *receiver == MethodReceiver::Instance
+                && matches!(
+                    names[i].as_str(),
+                    "initialize" | "initialize_copy" | "initialize_dup" | "initialize_clone"
+                )
+            {
+                crate::dialect::MethodVisibility::Private
+            } else {
+                crate::dialect::MethodVisibility::Public
+            };
             out.push(MethodDef {
                 name_span: *name_span,
                 name: Symbol::from(names[i].as_str()),
                 receiver: *receiver,
-                visibility: crate::dialect::MethodVisibility::Public,
+                visibility,
                 params: params.clone(),
                 unsupported_formals: None,
                 has_anonymous_block: false,
