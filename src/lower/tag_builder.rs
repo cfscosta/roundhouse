@@ -175,15 +175,21 @@ pub(crate) fn lower_view_tag_builders_in_method(
         return;
     }
     let mut diags = Vec::new();
-    let mut cap_counter: usize = 0;
+    let mut cap_counter = Captures { count: 0, escapes: keep_html_safe };
     rewrite_view_tag_expr(&mut method.body, keep_html_safe, false, &mut cap_counter, &mut diags);
+}
+
+/// The captures one view method has inlined, and whether they escape (`capture_inline::rewrite_node`).
+struct Captures {
+    count: usize,
+    escapes: bool,
 }
 
 fn rewrite_view_tag_expr(
     expr: &mut Expr,
     keep_html_safe: bool,
     in_tag_content: bool,
-    cap_counter: &mut usize,
+    cap_counter: &mut Captures,
     diags: &mut Vec<Diagnostic>,
 ) {
     // Propagate `in_tag_content` only through nested tag content expressions
@@ -623,7 +629,7 @@ fn rewrite_tag_send(
     expr: &mut Expr,
     qualify_capture: bool,
     mark_html_safe: bool,
-    mut cap_counter: Option<&mut usize>,
+    mut cap_counter: Option<&mut Captures>,
     diags: &mut Vec<Diagnostic>,
 ) {
     let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node else {
@@ -1398,19 +1404,18 @@ fn capture_call_with(
     mut block: Expr,
     span: crate::span::Span,
     qualify: bool,
-    cap_counter: Option<&mut usize>,
+    cap_counter: Option<&mut Captures>,
 ) -> Expr {
     if qualify {
-        let idx = match cap_counter {
+        let (idx, escapes) = match cap_counter {
             Some(c) => {
-                let n = *c;
-                *c += 1;
-                n
+                c.count += 1;
+                (c.count - 1, c.escapes)
             }
-            None => 0,
+            None => (0, false),
         };
         let cap = Symbol::from(format!("_cap_{idx}"));
-        crate::lower::capture_inline::inline_concats_in_lambda(&mut block, cap);
+        crate::lower::capture_inline::inline_concats_in_lambda(&mut block, cap, escapes);
     }
     let call = Expr::new(
         span,
@@ -1547,7 +1552,7 @@ fn content_tag_fallback(
     span: crate::span::Span,
     qualify_capture: bool,
     mark_html_safe: bool,
-    cap_counter: Option<&mut usize>,
+    cap_counter: Option<&mut Captures>,
 ) -> Expr {
     let mut sym = Expr::new(
         span,
@@ -1578,7 +1583,7 @@ fn content_tag_fallback_expr(
     span: crate::span::Span,
     qualify_capture: bool,
     mark_html_safe: bool,
-    mut cap_counter: Option<&mut usize>,
+    mut cap_counter: Option<&mut Captures>,
 ) -> Expr {
     let wrap_safe = |call: Expr| if mark_html_safe { html_safe(call, span) } else { call };
     let mut built = match (block, content) {

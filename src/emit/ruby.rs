@@ -26,6 +26,7 @@ pub(crate) mod class_paths;
 pub(crate) mod expr;
 mod inverse_seating;
 mod library;
+pub(crate) use library::{is_view_helper_element, is_view_helper_markup};
 mod par_render;
 pub(crate) use library::install_lookup_indexes;
 pub(crate) use library::app_presents_time_zoned;

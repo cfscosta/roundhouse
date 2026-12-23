@@ -78,8 +78,9 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
 /// must see `tag_builder`'s synthesized `capture` blocks.
 pub fn apply_fused_late_rewrites(app: &mut App) {
     let skip_cache = super::rails_cache::app_binds_cache_store(app);
+    let escapes = app.native_object_extend;
     super::for_each_hook_body(app, &mut |body| {
-        walk_postorder(body, &mut |e| rewrite_late_hook_node(e, skip_cache));
+        walk_postorder(body, &mut |e| rewrite_late_hook_node(e, skip_cache, escapes));
     });
     for view in &mut app.views {
         walk_postorder(&mut view.body, &mut super::attachables_grep::rewrite_node);
@@ -640,11 +641,11 @@ fn rewrite_test_node(e: &mut Expr, skip_string_access: bool, full_messages: &sup
     super::time_calendar::rewrite_find_zone(e);
 }
 
-fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool) {
+fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool, escapes: bool) {
     if !skip_cache {
         super::rails_cache::rewrite_node(e);
     }
-    super::capture_inline::rewrite_node(e);
+    super::capture_inline::rewrite_node(e, escapes);
     super::and_return::rewrite_node(e);
     super::case_lambda::rewrite_node(e);
     super::system_exception::rewrite_node(e);
