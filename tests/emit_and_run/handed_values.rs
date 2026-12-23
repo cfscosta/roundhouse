@@ -85,14 +85,15 @@ fn an_overriding_reader_has_the_columns_type_in_a_query_option() {
     assert!(model.contains("articles_path(page: self.article_id.to_s)") || model.contains("articles_path(page: article_id.to_s)"), "{model}");
 }
 
-/// `association(:x)` on a record nothing types reads the runtime's proxy, which never saw a `belongs_to` loaded.
+/// `association(:x)` on a record nothing types reads the runtime's proxy, which took every association for rich text
+/// on a model whose `respond_to_missing?` answers any predicate.
 #[test]
 fn an_untyped_records_association_answers_whether_it_is_loaded() {
     let run = emit_and_run::real_blog()
         .edit(
             "app/models/comment.rb",
             "  belongs_to :article\n",
-            "  belongs_to :article\n\n  def self.probe(record, name)\n    [record.association(name).loaded?, record.association(name).target&.id]\n  end\n",
+            "  belongs_to :article\n\n  def method_missing(name, *args)\n    name.to_s.end_with?(\"?\") ? false : super\n  end\n\n  def respond_to_missing?(name, include_private = false)\n    name.to_s.end_with?(\"?\") || super\n  end\n\n  def self.probe(record, name)\n    [record.association(name).loaded?, record.association(name).target&.id]\n  end\n",
         )
         .run_ruby(
             r#"article = Article.new(title: "Title", body: "A body long enough")

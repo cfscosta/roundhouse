@@ -1325,10 +1325,7 @@ module ActiveRecord
         @loaded_ivar, @cache_ivar, @reader_name = resolve_slots(@owner, @name)
       end
 
-      # Not the flag alone: a belongs_to keeps none, and its cache is stale once the foreign key changes.
       def loaded?
-        generated = :"#{@reader_name}_loaded?"
-        return !!@owner.public_send(generated) if @owner.class.method_defined?(generated)
         !!@owner.instance_variable_get(@loaded_ivar)
       end
 
@@ -1354,10 +1351,11 @@ module ActiveRecord
       private
 
       def resolve_slots(owner, name)
-        if name.start_with?("rich_text_") && owner.respond_to?(:"#{name}_loaded?")
+        # Not respond_to?: an app's `respond_to_missing?` that takes every predicate made each association rich text.
+        if name.start_with?("rich_text_") && owner.class.method_defined?(:"#{name}_loaded?")
           attr = name.delete_prefix("rich_text_")
           return [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", name]
-        elsif owner.respond_to?(:"rich_text_#{name}_loaded?")
+        elsif owner.class.method_defined?(:"rich_text_#{name}_loaded?")
           return [:"@__rich_text_#{name}_loaded", :"@__rich_text_#{name}", "rich_text_#{name}"]
         end
         [:"@#{name}_loaded", :"@#{name}_cache", name]
