@@ -799,6 +799,7 @@ module Db
     t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
     rows = nil
     names = nil
+    types = nil
     exec_conn = nil
     rowid = nil
     changed = nil
@@ -807,6 +808,7 @@ module Db
         stmt = conn.prepare(s)
         begin
           names = stmt.columns
+          types = stmt.respond_to?(:types) ? stmt.types : nil
           rows = stmt.execute.to_a
           exec_conn = conn
           rowid = conn.last_insert_row_id
@@ -827,7 +829,7 @@ module Db
         end
       end
     end
-    hit = { rows: rows, names: names, eof: true, sql: sql }
+    hit = { rows: rows, names: names, types: types, eof: true, sql: sql }
     { stmt: nil, row: nil, cached: false, replay: hit, pos: 0, sql: sql }
   end
 
@@ -1621,7 +1623,7 @@ module Db
       ensure
         stmt.close if !stmt.nil? && !keep
       end
-      handle[:replay] = { rows: rows, names: hit[:names], eof: !keep, sql: hit[:sql] }
+      handle[:replay] = { rows: rows, names: hit[:names], types: hit[:types], eof: !keep, sql: hit[:sql] }
       if keep
         # The stmt is left on the row after them; the connection's open set
         # owns it until the replay takes it over or is finalized.
@@ -1786,7 +1788,7 @@ module Db
     handle = { stmt: stmt, row: nil, cached: cached, capture: nil, open: open, sql: sql }
     handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if t0
     open[stmt] = handle
-    handle[:capture] = { rows: [], names: stmt.columns, eof: false, sql: sql, gen: qc_generation } if !qcache.nil? && !parameterized
+    handle[:capture] = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation } if !qcache.nil? && !parameterized
     handle
   end
 
@@ -1821,7 +1823,7 @@ module Db
       end
       i += 2
     end
-    handle[:capture] = { rows: [], names: handle[:stmt].columns, eof: false, sql: key, gen: qc_generation } if cacheable
+    handle[:capture] = { rows: [], names: handle[:stmt].columns, types: (handle[:stmt].respond_to?(:types) ? handle[:stmt].types : nil), eof: false, sql: key, gen: qc_generation } if cacheable
     handle
   end
 
@@ -1859,7 +1861,7 @@ module Db
   def self.statement_handle(open, stmt, sql, cached, capture_rows)
     handle = { stmt: stmt, row: nil, cached: cached, capture: nil, open: open, sql: sql }
     open[stmt] = handle
-    handle[:capture] = { rows: [], names: stmt.columns, eof: false, sql: sql, gen: qc_generation } if capture_rows
+    handle[:capture] = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation } if capture_rows
     handle
   end
 
@@ -2013,7 +2015,21 @@ module Db
   # (SqliteAdapter.select_rows) reads through this so model attributes
   # carry real types, matching what ActiveRecord hands the app.
   def self.column_value(handle, i)
-    handle[:row][i]
+    v = handle[:row][i]
+    if v.is_a?(String) && v.encoding == Encoding::BINARY
+      col_type = if handle[:replay]
+        rtypes = handle[:replay][:types]
+        rtypes ? rtypes[i] : nil
+      else
+        stmt = handle[:stmt]
+        stmt && stmt.respond_to?(:types) ? stmt.types[i] : nil
+      end
+      unless col_type && col_type.to_s.casecmp?("blob")
+        utf8 = v.dup.force_encoding(Encoding::UTF_8)
+        return utf8 if utf8.valid_encoding?
+      end
+    end
+    v
   end
 
   def self.column_count(handle)

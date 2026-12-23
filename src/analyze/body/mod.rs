@@ -662,6 +662,10 @@ pub struct BodyTyper<'a> {
     ractor_lowered: bool,
     /// [`crate::app::App::native_object_extend`]: CRuby/JRuby runtime defines `Object#as_json`.
     native_object_extend: bool,
+    /// True when any app model or library class defines an instance `as_json`
+    /// method, so dynamic `x.as_json` on an untyped receiver is not flagged as
+    /// an unsupported ActiveSupport `Object#as_json` extension.
+    app_defines_as_json: bool,
     /// Methods whose value is an ActiveSupport inquirer (see
     /// [`crate::analyze::inquiry`]); empty for the bare constructor,
     /// which the runtime-source typer and tests use.
@@ -689,6 +693,8 @@ pub struct BodyTyper<'a> {
     /// statement in the enclosing `Seq` (so a subsequent read of `Const` is not stamped as
     /// `DiagnosticKind::Unsupported { construct: "constant" }`).
     dynamically_loaded_constants: std::cell::RefCell<crate::det::HashSet<String>>,
+    /// [`Self::strict_descendants`] per class asked about: `classes` does not change while this typer lives.
+    strict_descendants: std::cell::RefCell<HashMap<ClassId, std::sync::Arc<[ClassId]>>>,
 }
 
 impl<'a> BodyTyper<'a> {
@@ -965,6 +971,7 @@ impl<'a> BodyTyper<'a> {
             session_key_types: None,
             ractor_lowered: false,
             native_object_extend: false,
+            app_defines_as_json: false,
             inquirers: None,
             i18n: None,
             helper_modules: None,
@@ -976,7 +983,33 @@ impl<'a> BodyTyper<'a> {
             scope_bindings: std::cell::RefCell::new(None),
             block_selector_param: std::cell::RefCell::new(None),
             dynamically_loaded_constants: std::cell::RefCell::new(crate::det::HashSet::default()),
+            strict_descendants: std::cell::RefCell::new(HashMap::default()),
         }
+    }
+
+    /// The classes whose parent chain reaches `of`, in `classes`' iteration order.
+    pub(super) fn strict_descendants(&self, of: &ClassId) -> std::sync::Arc<[ClassId]> {
+        if let Some(found) = self.strict_descendants.borrow().get(of) {
+            return found.clone();
+        }
+        let classes = self.classes();
+        let below = |id: &ClassId| {
+            let mut seen = crate::det::HashSet::default();
+            let mut current = classes.get(id).and_then(|c| c.parent.clone());
+            while let Some(p) = current {
+                if &p == of {
+                    return true;
+                }
+                if !seen.insert(p.clone()) {
+                    break;
+                }
+                current = classes.get(&p).and_then(|c| c.parent.clone());
+            }
+            false
+        };
+        let found: std::sync::Arc<[ClassId]> = classes.keys().filter(|id| below(id)).cloned().collect();
+        self.strict_descendants.borrow_mut().insert(of.clone(), found.clone());
+        found
     }
 
     /// Retype lambdas stored in this sequence once a later statement has
@@ -1165,6 +1198,11 @@ impl<'a> BodyTyper<'a> {
 
     pub(super) fn with_native_object_extend(mut self, enabled: bool) -> Self {
         self.native_object_extend = enabled;
+        self
+    }
+
+    pub(super) fn with_app_defines_as_json(mut self, defines: bool) -> Self {
+        self.app_defines_as_json = defines;
         self
     }
 
@@ -2253,22 +2291,7 @@ impl<'a> BodyTyper<'a> {
 
     // A value typed `A` may be an instance of a subclass of A, whose own `try`, `respond_to?` or method answers.
     fn descendants_never_answer(&self, of: &ClassId, asked: &Symbol) -> bool {
-        let classes = self.classes();
-        let below = |id: &ClassId| {
-            let mut seen = crate::det::HashSet::default();
-            let mut current = classes.get(id).and_then(|c| c.parent.clone());
-            while let Some(p) = current {
-                if &p == of {
-                    return true;
-                }
-                if !seen.insert(p.clone()) {
-                    break;
-                }
-                current = classes.get(&p).and_then(|c| c.parent.clone());
-            }
-            false
-        };
-        classes.keys().filter(|id| below(id)).all(|id| {
+        self.strict_descendants(of).iter().all(|id| {
             self.never_responds(&Ty::Class { id: id.clone(), args: Vec::new().into() }, asked)
                 && !self.chain_defines(id, &Symbol::from("try"))
                 && !self.chain_defines(id, &Symbol::from("respond_to?"))
@@ -3199,7 +3222,7 @@ impl<'a> BodyTyper<'a> {
                     return ty.clone();
                 }
                 if matches!(&crate::expr::ExprCold::diagnostic(&expr.cold), Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. })
-                    if matches!(construct.as_str(), "Module protocol" | "ActiveModel::Errors" | "ActiveModel::Error" | "Rails" | "ActiveRecord::Base" | "String extension" | "Hash extension" | "not_nil!" | "Object extension" | "Module callback argument" | RUNTIME_MIXIN))
+                    if matches!(construct.as_str(), "Module protocol" | "ActiveModel::Errors" | "ActiveModel::Error" | "Paperclip::Attachment" | "Rails" | "ActiveRecord::Base" | "String extension" | "Hash extension" | "not_nil!" | "Object extension" | "Module callback argument" | RUNTIME_MIXIN))
                     || matches!(&crate::expr::ExprCold::diagnostic(&expr.cold), Some(crate::diagnostic::DiagnosticKind::SendDispatchFailed { .. }))
                 { crate::expr::ExprCold::set_diagnostic(&mut expr.cold, None); }
                 if self.inquirers.is_some()
@@ -4589,7 +4612,7 @@ impl<'a> BodyTyper<'a> {
                 if matches!(dispatched, Ty::Var { .. } | Ty::Untyped) && self.inquirers.is_some()
                     && !self.owns_operator(recv_ty.as_ref(), method, class_object_receiver) {
                     let gap = match super::singleton_of(recv_ty.as_ref()).or(recv_ty.as_ref()) {
-                        Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "ActiveModel::Errors" | "ActiveModel::Error") => Some(id.0.as_str()),
+                        Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "ActiveModel::Errors" | "ActiveModel::Error" | "Paperclip::Attachment") => Some(id.0.as_str()),
                         Some(Ty::Class { id, .. })
                             if matches!(id.0.as_str(), "Rails" | "ActiveRecord::Base")
                                 && !ctx.claimed_macro_template =>
@@ -4630,11 +4653,25 @@ impl<'a> BodyTyper<'a> {
                             && crate::lower::presence_in::grounded_list(&args[0]) => None,
                         _ if method.as_str() == "to_query" && args.is_empty() && block.is_none()
                             && matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped | Ty::Hash { .. })) => None,
-                        _ if matches!(method.as_str(), "to_query" | "instance_values" | "acts_like?" | "presence_in" | "with_options" | "pretty_inspect")
-                            || (method.as_str() == "as_json" && !self.native_object_extend) =>
+                        _ if method.as_str() == "as_json"
+                            && (self.native_object_extend
+                                || (self.app_defines_as_json
+                                    && matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped)))) => None,
+                        // When a polymorphic helper (e.g. `page_slice`) returns a union
+                        // whose members include classes/models defining their own `def as_json`,
+                        // do not stamp ActiveSupport's `Object#as_json` gap on the union call.
+                        _ if method.as_str() == "as_json"
+                            && matches!(
+                                recv_ty.as_ref(),
+                                Some(Ty::Union { variants })
+                                    if !variants.is_empty()
+                                        && variants.iter().any(|v| self.owns_operator(Some(v), method, false))
+                                        && variants.iter().all(|v| matches!(v, Ty::Nil) || self.owns_operator(Some(v), method, false))
+                            ) =>
                         {
-                            Some("Object extension")
+                            None
                         }
+                        _ if matches!(method.as_str(), "to_query" | "instance_values" | "acts_like?" | "presence_in" | "as_json" | "with_options" | "pretty_inspect") => Some("Object extension"),
                         _ => None,
                     };
                     // Not an Object extension under an unseen ancestor: a gem likely defines it, and only a dispatch miss keeps the receiver attribution needs.
@@ -8925,6 +8962,7 @@ mod tests {
             lookup: None,
             models_by_ivar: None,
             hash_readers: Some(&readers),
+            untyped_keys: false,
         };
         let mut out = HashMap::default();
         let body = synth(ExprNode::Seq { exprs: vec![
