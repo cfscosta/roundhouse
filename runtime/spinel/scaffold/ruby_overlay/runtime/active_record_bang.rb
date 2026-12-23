@@ -1026,21 +1026,6 @@ module ActiveRecord
       pair.nil? ? attributes[key] : pair[0]
     end
 
-    # Rails' GlobalID::Identification#to_global_id / #to_gid / #to_sgid.
-    def to_global_id(options = {})
-      app_name = options[:app] || (defined?(Rails) && Rails.respond_to?(:application) && Rails.application.respond_to?(:global_id_app) ? Rails.application.global_id_app : "app")
-      GlobalID::Value.new(app_name, self.class.name, _primary_key_value)
-    end
-    alias_method :to_gid, :to_global_id
-
-    # Rails' `ActiveModel::Naming` / GlobalID helpers above, plus bulk-insert
-    # SQL serialization from `origin/main`.
-    def to_sgid(options = {})
-      purpose = options[:for] || "default"
-      signed = GlobalID.signed(self.class.name, _primary_key_value, purpose)
-      GlobalID::SignedValue.new(signed)
-    end
-
     # Schema column defaults read via `PRAGMA table_info` directly on the raw
     # DB handle (avoiding SQL notification pollution) so newly created records
     # diff `saved_changes` against the table's defaults, matching Rails'
@@ -1359,50 +1344,6 @@ module ActiveRecord
         end
         [:"@#{name}_loaded", :"@#{name}_cache", name]
       end
-    end
-  end
-end
-
-module GlobalID
-  class Value
-    attr_reader :app, :model_name, :model_id
-
-    def initialize(app, model_name, model_id)
-      @app = app.to_s
-      @model_name = model_name.to_s
-      @model_id = model_id
-    end
-
-    def to_s
-      "gid://#{@app}/#{@model_name}/#{@model_id}"
-    end
-
-    def to_param
-      Base64.urlsafe_encode64_nopad(to_s)
-    end
-
-    def ==(other)
-      other.is_a?(Value) && to_s == other.to_s
-    end
-    alias_method :eql?, :==
-
-    def hash
-      to_s.hash
-    end
-  end
-
-  class SignedValue
-    def initialize(token)
-      @token = token.to_s
-    end
-
-    def to_s
-      @token
-    end
-    alias_method :to_param, :to_s
-
-    def ==(other)
-      to_s == other.to_s
     end
   end
 end
@@ -2078,159 +2019,7 @@ module ActiveRecord
   end
 end
 
-# Rails' `GlobalID.app` and `GlobalID::Locator.use` custom locator registry on
-# CRuby, including `BaseLocator`, `UnscopedLocator`, and consultation from
-# `GlobalID::Locator.locate` / `locate_signed` / `ActionText::Attachable.locate`.
-module GlobalID
-  def self.app
-    @app || (defined?(Rails) && Rails.respond_to?(:application) ? Rails.application.global_id_app : "app")
-  end
-
-  def self.app=(name)
-    @app = name.nil? ? nil : name.to_s
-  end
-
-  module Locator
-    class ParsedGid
-      attr_reader :app, :model_name, :model_id
-
-      def initialize(app, model_name, model_id)
-        @app = app.to_s
-        @model_name = model_name.to_s
-        @model_id = model_id.to_s
-      end
-
-      def model_class
-        klass = Object.const_get(@model_name)
-        return klass if klass.is_a?(Class) && defined?(ActiveRecord::Base) && klass < ActiveRecord::Base
-        return klass if klass.is_a?(Class) && defined?(ActiveStorage::Blob) && klass <= ActiveStorage::Blob
-        nil
-      rescue NameError
-        nil
-      end
-
-      def find(_options = {})
-        model_class&.find(GlobalID::Locator.cast_id(@model_id))
-      end
-
-      def to_s
-        "gid://#{@app}/#{@model_name}/#{@model_id}"
-      end
-      alias_method :uri, :to_s
-
-      def ==(other)
-        other.respond_to?(:to_s) && to_s == other.to_s
-      end
-    end
-
-    class BaseLocator
-      def locate(gid, options = {})
-        klass = gid.model_class
-        return nil if klass.nil?
-        id = GlobalID::Locator.cast_id(gid.model_id.to_s)
-        if options.is_a?(Hash) && options[:includes] && klass.respond_to?(:includes)
-          klass.includes(options[:includes]).find(id)
-        else
-          klass.find(id)
-        end
-      end
-
-      def locate_many(gids, options = {})
-        gids.map { |gid| locate(gid, options) }
-      end
-    end
-
-    class UnscopedLocator < BaseLocator
-      def locate(gid, options = {})
-        klass = gid.model_class
-        return nil if klass.nil?
-        if klass.respond_to?(:unscoped)
-          klass.unscoped { super }
-        else
-          super
-        end
-      end
-    end
-
-    class BlockLocator
-      def initialize(block)
-        @block = block
-      end
-
-      def locate(gid, options = {})
-        @block.arity == 1 ? @block.call(gid) : @block.call(gid, options)
-      end
-    end
-
-    class << self
-      def locators
-        @locators ||= {}
-      end
-
-      def use(app, locator = nil, &locator_block)
-        raise ArgumentError, "No locator provided. Pass a locator or a block." unless locator || locator_block
-        locators[app.to_s.downcase] = locator || BlockLocator.new(locator_block)
-      end
-
-      def find_locator(app)
-        locators[app.to_s.downcase]
-      end
-
-      alias_method :_rh_shared_locate, :locate if method_defined?(:locate)
-      alias_method :_rh_shared_locate_signed, :locate_signed if method_defined?(:locate_signed)
-
-      def _rh_parse_gid_input(gid_param)
-        if gid_param.respond_to?(:app) && gid_param.respond_to?(:model_name) && gid_param.respond_to?(:model_id)
-          return ParsedGid.new(gid_param.app, gid_param.model_name, gid_param.model_id)
-        end
-        raw = gid_param.to_s
-        parts = raw.start_with?("gid://") ? parts_from_uri(raw) : parts_from(raw)
-        return nil if parts.nil?
-        ParsedGid.new(parts[0], parts[1], parts[2])
-      end
-
-      def _rh_only_allows?(gid, only)
-        return true if only.nil?
-        allowed = only.is_a?(Array) ? only : [only]
-        klass = gid.model_class
-        allowed.any? do |entry|
-          gid.model_name == entry.name || (klass && entry.is_a?(Module) && klass <= entry)
-        end
-      end
-
-      def locate(gid_param, only: nil, **options)
-        gid = _rh_parse_gid_input(gid_param)
-        return nil if gid.nil?
-        return nil unless _rh_only_allows?(gid, only)
-        if (custom = find_locator(gid.app))
-          return custom.locate(gid, options)
-        end
-        if only.is_a?(Class)
-          # Not `only` for a gid that names its subclass: a subclass with a table of its own has other rows there.
-          return (gid.model_name == only.name ? only : gid.model_class || only).find(cast_id(gid.model_id))
-        end
-        BaseLocator.new.locate(gid, options)
-      end
-
-      def locate_signed(sgid, only: nil, **options)
-        purpose = options[:for]
-        parts = parts_from_signed(sgid, purpose)
-        return nil if parts.nil?
-        gid = ParsedGid.new(parts[0], parts[1], parts[2])
-        return nil unless _rh_only_allows?(gid, only)
-        if (custom = find_locator(gid.app))
-          return custom.locate(gid, options)
-        end
-        if only.is_a?(Class)
-          # Not `only` for a gid that names its subclass: a subclass with a table of its own has other rows there.
-          return (gid.model_name == only.name ? only : gid.model_class || only).find(cast_id(gid.model_id))
-        end
-        BaseLocator.new.locate(gid, options)
-      end
-    end
-  end
-end
-
+# Rails' `ActionText::Attachable.locate` through a custom locator (`GlobalID::Locator.use`, runtime/global_id_cruby.rb).
 if defined?(ActionText::Attachable)
   module ActionText
     module Attachable
@@ -2240,7 +2029,7 @@ if defined?(ActionText::Attachable)
         def locate(model_name, id)
           app = GlobalID.app
           if (custom = GlobalID::Locator.find_locator(app))
-            gid = GlobalID::Locator::ParsedGid.new(app, model_name, id.to_s)
+            gid = GlobalID.new(URI::GID.build(app: app, model_name: model_name, model_id: id))
             begin
               return custom.locate(gid, {})
             rescue ActiveRecord::RecordNotFound

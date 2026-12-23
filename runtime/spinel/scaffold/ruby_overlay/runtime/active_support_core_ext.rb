@@ -451,15 +451,7 @@ class String
   end
 
   def singularize
-    if match?(/([^aeiouy]|qu)ies\z/i)
-      sub(/ies\z/i, "y")
-    elsif match?(/(s|x|z|ch|sh)es\z/i)
-      sub(/es\z/i, "")
-    elsif end_with?("s") && !end_with?("ss")
-      sub(/s\z/i, "")
-    else
-      self
-    end
+    ActiveSupport::Inflector.singularize(self)
   end
 
   # AS `String#first(limit = 1)` / `String#last(limit = 1)` (core_ext/string/access.rb)
@@ -811,6 +803,16 @@ class String
   unless method_defined?(:constantize)
     def constantize
       Object.const_get(self)
+    end
+  end
+
+  unless method_defined?(:safe_constantize)
+    def safe_constantize
+      constantize
+    rescue NameError => e
+      # Not every NameError: one from the body of the file the constant is in is that file's own.
+      raise unless e.name && (to_s.split("::").include?(e.name.to_s) || e.name.to_s == to_s)
+      nil
     end
   end
 end

@@ -21760,6 +21760,8 @@ mod accessor_override;
 mod counter_cache_updates;
 #[path = "emit_and_run/own_presence_method.rs"]
 mod own_presence_method;
+#[path = "emit_and_run/global_id_objects.rs"]
+mod global_id_objects;
 #[path = "emit_and_run/global_id_only.rs"]
 mod global_id_only;
 #[path = "emit_and_run/preloader_scope.rs"]

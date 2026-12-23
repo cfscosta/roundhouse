@@ -35,7 +35,7 @@
 # contract and campfire's `room_from` rescues exactly it.
 require_relative "base64"
 
-module GlobalID
+class GlobalID
   module Locator
     # Rails' `GlobalID::Locator::BaseLocator` / `UnscopedLocator` base classes
     # for custom locators registered with `GlobalID::Locator.use`.

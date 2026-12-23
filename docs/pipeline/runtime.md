@@ -4542,7 +4542,11 @@ JSON-legacy and globalid < 1.0 envelopes are rejected — campfire's own
 `lib/rails_ext` reads the first unverified for mentions, which is the
 path the runtime follows (`SignedGlobalId` unverified read), so a
 mention renders; any other attachable signed by an older install does
-not.
+not. That is the shared reader, which the vectors run. On the CRuby and
+JRuby trees `SignedGlobalID` and `GlobalID::Locator.locate_signed`
+(`runtime/spinel/scaffold/ruby_overlay/runtime/global_id_cruby.rb`) also read the JSON-legacy and
+globalid < 1.0 envelopes, with the same signature, purpose and expiry
+checks; a Marshal payload is still rejected there.
 
 **Not implemented.** CSRF tokens are the session's own, unmasked (see
 `runtime/spinel/request_forgery_protection.rb`'s header), so a form
