@@ -295,8 +295,13 @@ module ActiveRecord
           @detail.full_message.include?(other)
         end
 
-        def match?(pattern, pos = 0)
-          @detail.full_message.match?(pattern, pos)
+        def match?(pattern, type_or_pos = nil)
+          if pattern.is_a?(Symbol)
+            return false unless attribute == pattern
+            return true if type_or_pos.nil?
+            return type == type_or_pos || message == type_or_pos
+          end
+          type_or_pos.nil? ? @detail.full_message.match?(pattern) : @detail.full_message.match?(pattern, type_or_pos)
         end
 
         def =~(pattern)

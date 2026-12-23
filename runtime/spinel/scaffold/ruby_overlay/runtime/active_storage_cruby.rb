@@ -489,8 +489,12 @@ module ActiveStorage
     def upload_without_unfurling(io)
       io.rewind if io.respond_to?(:rewind)
       data = io.is_a?(String) ? io : io.read.to_s
-      @key = Blob.generate_key(@filename, data.bytesize) if @key.nil? || @key.empty?
-      Blob.service.upload(@key, data)
+      if @key.nil? || @key.empty?
+        key = Blob.generate_key(@filename, data.bytesize)
+        key = SecureRandom.base36(28) if Blob.service.exist?(key)
+        @key = key
+      end
+      Blob.service.upload(@key, StringIO.new(data))
       self
     end
 
