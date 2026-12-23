@@ -83,13 +83,10 @@ module ActionView
       SafeString.new(value.to_s)
     end
 
-    # `safe_join` answers a SafeBuffer in Rails, so an `h(...)` of what it
-    # joined (a helper's, or a value handed on) leaves the markup alone.
-    # The parts are joined as the shared body joins them.
-    # Not each part escaped unless html_safe, as Rails does: an app helper's markup reaches here unmarked (the emit
-    # drops its `.html_safe`), and would be escaped.
+    # `safe_join` answers a SafeBuffer in Rails, each part and the separator escaped unless marked.
     def self.safe_join(parts, separator = "")
-      SafeString.new(parts.join(separator))
+      # Not `String#join`'s pieces as they are: a SafeString's own `to_s` is itself, which html_escape reads the mark of.
+      SafeString.new(parts.to_a.flatten.map { |part| html_escape(part) }.join(html_escape(separator)))
     end
 
     # Rails' `content_for?` is `present?`-based: a slot holding only
@@ -101,6 +98,15 @@ module ActionView
     # `empty?` form; blog never deposits whitespace-only slots.
     def self.content_for?(slot)
       !get_slot(slot).strip.empty?
+    end
+
+    # Marked here, not where a helper calls it: a slot nothing filled answers nil.
+    class << self
+      alias_method :__rh_unmarked_content_for_get, :content_for_get
+    end
+    def self.content_for_get(slot)
+      text = __rh_unmarked_content_for_get(slot)
+      text.nil? ? nil : SafeString.new(text)
     end
 
     # FormTagHelper input builders return SafeBuffer in Rails so dynamic calls
