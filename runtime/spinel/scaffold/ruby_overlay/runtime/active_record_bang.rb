@@ -365,6 +365,17 @@ module ActiveRecord
       snap.instance_of?(Hash) && !snap.compare_by_identity? ? snap : {}.merge!(snap)
     end
 
+    # Rails' `ActiveModel::Dirty` per-attribute change readers (`attribute_change_to_be_saved`
+    # and `attribute_previous_change`). Per-column `<col>_change_to_be_saved` and
+    # `<col>_previous_change` methods are synthesized directly by `model_to_library::schema`.
+    def attribute_change_to_be_saved(attr_name)
+      attribute_change(attr_name)
+    end
+
+    def attribute_previous_change(attr_name)
+      saved_change_to_attribute(attr_name)
+    end
+
     # Rails' `ActiveModel::AttributeMethods::BeforeTypeCast#read_attribute_before_type_cast`:
     # returns the raw stored ivar (`@<attr>_raw` for temporal columns, `@<attr>`
     # for serialized / rich-text columns like `ActionText::RichText#body`, or
