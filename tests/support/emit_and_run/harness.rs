@@ -972,10 +972,7 @@ pub mod objects {
         use std::io::Write;
         let Some(mut path) = std::env::var_os("CI_SPINEL_TIMINGS_OUT").filter(|out| !out.is_empty()) else { return };
         path.push(".reused");
-        // Not the tests alone: the framework lane records a suite's seconds under the suite's name, which its executable carries.
-        let exe = std::env::current_exe().ok().and_then(|exe| exe.file_stem().map(|stem| stem.to_string_lossy().into_owned()));
-        let suite = exe.as_deref().and_then(|stem| stem.rsplit_once('-')).map(|(suite, _)| suite);
-        let lines: String = tests.iter().copied().chain(suite).map(|name| format!("{name}\n")).collect();
+        let lines: String = tests.iter().map(|test| format!("{test}\n")).collect();
         let _ = Path::new(&path).parent().map_or(Ok(()), std::fs::create_dir_all);
         // Not a line at a time: tests in other processes append to the file too.
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.as_bytes()));

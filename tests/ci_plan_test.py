@@ -2150,10 +2150,28 @@ class Results(unittest.TestCase):
             {"kind": "toolchain", "name": "new", "seconds": 4, "ok": True, "cpu": 6, "reused": True},
             {"kind": "toolchain", "name": "compiled", "seconds": 300, "ok": True, "cpu": 200},
         ]
+        # As a test stopped at the deadline leaves it: seconds, and no CPU seconds.
+        records.append({"kind": "toolchain", "name": "stopped", "seconds": 4, "ok": True, "cpu": 6, "reused": True})
         previous = {name: 100 for name in ("grown", "compiled")} | {"heavy": 600}
-        merged = ci.merge_timings({"toolchain": previous, "toolchain_cpu": previous}, records)
-        self.assertEqual(merged["toolchain"], {"heavy": 600, "grown": 200, "compiled": 200})
+        merged = ci.merge_timings({"toolchain": {**previous, "stopped": 600}, "toolchain_cpu": previous}, records)
+        self.assertEqual(merged["toolchain"], {"heavy": 600, "grown": 200, "compiled": 200, "stopped": 600})
         self.assertEqual(merged["toolchain_cpu"], {"heavy": 600, "grown": 150, "compiled": 150})
+
+    def test_timed_marks_a_suite_one_of_whose_tests_reused_a_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "records.jsonl"
+            env = {**os.environ, "CI_SPINEL_TIMINGS_OUT": str(out)}
+            Path(f"{out}.reused").write_text("one::a\n")
+            for suite in ("one", "two"):
+                cases = Path(tmp) / suite
+                cases.mkdir()
+                (cases / "k.json").write_text(json.dumps({"test": f"{suite}::a"}))
+                subprocess.run(
+                    ["python3", spec.origin, "timed", "--kind", "framework", "--name", suite, "--charge-cases", str(cases), "--", "true"],
+                    env=env, check=True,
+                )
+            reused = {r["name"]: r.get("reused") for r in map(json.loads, out.read_text().splitlines())}
+            self.assertEqual(reused, {"one": True, "two": None})
 
     def test_run_tests_marks_the_tests_whose_build_was_reused(self):
         with tempfile.TemporaryDirectory() as tmp:
