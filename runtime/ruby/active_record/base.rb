@@ -1381,10 +1381,10 @@ module ActiveRecord
       nil
     end
 
-    # Rails' `restore_attributes`: every pending change written back, the
-    # names it restored. None here, for the same reason.
-    def restore_attributes
-      changes_to_save.keys
+    # Rails' `restore_attributes`: every pending change (or the named subset)
+    # written back, answering the supplied selector (or pending names). None here, for the same reason.
+    def restore_attributes(attributes = nil)
+      attributes.nil? ? changes_to_save.keys : attributes
     end
 
     # `id` never appears in the subclass `attributes` hash, so the

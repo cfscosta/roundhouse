@@ -3476,6 +3476,11 @@ fn emit_valueless_input_field(
     }
     let mut out = Vec::new();
     if ty == "file" {
+        // Rails deletes only the Symbol `:direct_upload`; a String spelling
+        // stays an ordinary attribute, so note it before the keys are merged.
+        let direct_upload_is_string = opts.iter().any(|(k, _)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Str { value } } if value == "direct_upload")
+        });
         // Normalize string keys to symbol keys once so every lookup
         // (`include_hidden`, `multiple`, `name`, `disabled`) and the attribute
         // renderer (`name_id_attrs_for`, `append_attr_parts`, `push_input_tail`)
@@ -3659,6 +3664,27 @@ fn emit_valueless_input_field(
                     ),
                 });
             }
+        }
+        // Rails' `convert_direct_upload_option_to_url`: `direct_upload:` is
+        // no HTML attribute; a truthy one adds the URL activestorage.js reads.
+        if !direct_upload_is_string
+            && let Some(flag) = super::attr_parts::take_opt(&mut opts, "direct_upload")
+            && !is_lit_falsy(&flag)
+        {
+            const KEY: &str = "data-direct-upload-url";
+            let mut url = string_interp(vec![
+                InterpPart::Expr { expr: rails_protocol_expr() },
+                InterpPart::Expr { expr: rails_domain_expr() },
+                InterpPart::Text { value: DIRECT_UPLOAD_URL.to_string() },
+            ]);
+            if !matches!(&*flag.node, ExprNode::Lit { .. }) {
+                let otherwise = opt_value(&opts, KEY).unwrap_or_else(super::nil_lit);
+                url = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If { cond: flag, then_branch: url, else_branch: otherwise },
+                );
+            }
+            opts = assign_opt(&opts, KEY, url);
         }
     }
     let parts = text_field_parts(ty, &opts, None, binding, field_sym.as_str());

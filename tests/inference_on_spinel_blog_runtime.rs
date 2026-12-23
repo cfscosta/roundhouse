@@ -857,7 +857,8 @@ fn untyped_subexpressions_baseline() {
     // +1 on savepoint release error re-raise (`rescue Exception => e ... raise e` in `ensure`) and
     // +2 on body-error guards so deferred touch flushes run inside a protected inner `ensure`
     // before outer savepoint release / `COMMIT` cleanup.
-    const CEILING: usize = 1737;
+    // +3 with `restore_attributes` over a declared default (active_record/).
+    const CEILING: usize = 1740;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

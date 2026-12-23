@@ -57,11 +57,40 @@ const CALLS: &[Call] = &[
     call(Receiver::Array, "extract!", 0..=0, Block::Required, "array_extract!"),
     call(Receiver::String, "from", 1..=1, Block::Never, "string_from"),
     call(Receiver::String, "to", 1..=1, Block::Never, "string_to"),
+    call(Receiver::String, "indent", 1..=3, Block::Never, "indent"),
+    call(Receiver::Integer, "ordinal", 0..=0, Block::Never, "ordinal"),
     call(Receiver::Integer, "multiple_of?", 1..=1, Block::Never, "multiple_of?"),
 ];
 
 pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
-    ground_call(expr) || ground_string_at(expr) || ground_hash_slice_bang(expr) || ground_by_key(expr)
+    ground_call(expr) || ground_string_at(expr) || ground_hash_slice_bang(expr) || ground_by_key(expr) || ground_pick(expr) || ground_overlaps(expr)
+}
+
+/// `rows.pick(:a, :b)` and `rows.pluck(:a, :b)` on an Array the program holds. A query's are SQL.
+fn ground_pick(expr: &mut Expr) -> bool {
+    let (span, support) = (expr.span, active_support(expr));
+    let ExprNode::Send { recv: recv @ Some(_), method, args, block: None, parenthesized } = &mut *expr.node else { return false };
+    if !recv.as_ref().is_some_and(|r| is_in_memory_array(r) && array_answer(r, method, args, false).is_some()) || !matches!(method.as_str(), "pick" | "pluck") {
+        return false;
+    }
+    let receiver = recv.replace(support).expect("matched Some");
+    if method.as_str() == "pick" {
+        let keys = Expr::new(span, ExprNode::Array { elements: std::mem::take(args), style: Default::default() });
+        args.push(keys);
+    }
+    args.insert(0, receiver);
+    *parenthesized = true;
+    true
+}
+
+/// `Range#overlaps?`, Rails' older name for Ruby's own `overlap?`.
+fn ground_overlaps(expr: &mut Expr) -> bool {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &mut *expr.node else { return false };
+    if method.as_str() != "overlaps?" || args.len() != 1 || !matches!(recv.ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == "Range") {
+        return false;
+    }
+    *method = Symbol::from("overlap?");
+    true
 }
 
 fn active_support(expr: &Expr) -> Expr {
@@ -186,6 +215,10 @@ pub(crate) fn array_answer(recv: &Expr, method: &Symbol, args: &[Expr], has_bloc
         // An Integer is no `from(subquery)`, so the scope chain it may be called on does not matter.
         ("from" | "to", [position]) if !has_block && (matches!(position.ty, Some(Ty::Int)) || is_in_memory_array(recv)) => Some(same()),
         _ if !is_in_memory_array(recv) => None,
+        ("pick", [_, ..]) if !has_block && plain(args) => Some(Ty::Untyped),
+        ("pluck", [_, _, ..]) if !has_block && plain(args) => {
+            Some(Ty::Array { elem: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }) })
+        }
         ("extract!", []) if has_block => Some(same()),
         ("minimum" | "maximum", [_]) if !has_block && by_symbol() => Some(Ty::Untyped),
         ("in_order_of", [_, _]) if !has_block && by_symbol() && plain(args) => Some(same()),

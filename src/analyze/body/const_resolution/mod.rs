@@ -156,6 +156,7 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     ("URI", "DEFAULT_PARSER", uri_rfc3986_parser),
     ("URI", "RFC3986_PARSER", uri_rfc3986_parser),
     ("URI", "RFC2396_PARSER", uri_rfc2396_parser),
+    ("URI::MailTo", "EMAIL_REGEXP", regexp_ty),
     // `RbConfig::CONFIG["host_os"]` — a gem's platform branch. Ruby's own on the ruby family, spinel's
     // `builtins/rbconfig.rb` (the machine it compiled for, String values throughout) on spinel.
     ("RbConfig", "CONFIG", str_str_hash),
@@ -199,6 +200,7 @@ const CORE_VALUE_CLASSES: &[(&str, &str)] = &[
     ("Socket", "IO"),
     ("Regexp", "Object"),
     ("Date", "Object"),
+    ("URI::MailTo", "Object"),
     ("Rails::HTML::Sanitizer", "Object"),
 ];
 
@@ -206,11 +208,16 @@ fn encoding_ty() -> Ty {
     Ty::Class { id: ClassId(Symbol::from("Encoding")), args: vec![].into() }
 }
 
+fn regexp_ty() -> Ty {
+    Ty::Class { id: ClassId(Symbol::from("Regexp")), args: vec![].into() }
+}
+
 fn rbs_type_name(ty: &Ty) -> &'static str {
     match ty {
         Ty::Float => "Float",
         Ty::Int => "Integer",
         Ty::Str => "String",
+        Ty::Class { id, .. } if id.0.as_str() == "Regexp" => "Regexp",
         Ty::Class { id, .. } if id.0.as_str() == "Encoding" => "Encoding",
         Ty::Hash { key, value } if matches!((&**key, &**value), (Ty::Str, Ty::Str)) => "Hash[String, String]",
         Ty::Array { elem } if matches!(&**elem, Ty::Str) => "Array[String]",
@@ -2015,6 +2022,45 @@ fn answer_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every declaration of the runtime, with its kind, definitions and ancestors.
+    fn runtime_declarations(sources: impl Iterator<Item = (&'static str, &'static str)>) -> Vec<String> {
+        let mut documents = vec![Document { uri_prefix: CORE_URI, path: "", text: core_rbs(), language: LanguageId::Rbs }];
+        documents.extend(sources.map(|(path, text)| Document { uri_prefix: RUNTIME_URI_PREFIX, path, text, language: LanguageId::Ruby }));
+        let mut graph = index_documents(&documents);
+        Resolver::new(&mut graph).resolve();
+        let name = |id| graph.declarations().get(id).map_or("?", |declaration| declaration.name());
+        let mut out: Vec<String> = graph.declarations().values().filter(|declaration| declaration.kind() != "Method").map(|declaration| {
+            let mut kinds: Vec<_> = declaration.definitions().iter()
+                .filter_map(|id| graph.definitions().get(id))
+                .map(|definition| format!("{} {}", definition.kind(), graph.documents().get(definition.uri_id()).map_or("?", |d| d.uri())))
+                .collect();
+            kinds.sort();
+            let ancestors: Vec<_> = declaration.as_namespace().into_iter()
+                .flat_map(|namespace| namespace.ancestors().iter())
+                .map(|ancestor| if let Ancestor::Complete(id) = ancestor { name(id) } else { "?" })
+                .collect();
+            format!("{} {} {kinds:?} {ancestors:?}", declaration.kind(), declaration.name())
+        }).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn method_bodies_declare_no_constant() {
+        for (path, text) in crate::runtime_files::ruby_sources() {
+            let errors: Vec<_> = ruby_prism::parse(text.as_bytes()).errors().map(|e| String::from_utf8_lossy(e.message()).into_owned()).collect();
+            assert!(errors.is_empty(), "{path}: {errors:?}");
+        }
+        let whole = runtime_declarations(crate::runtime_files::whole_ruby_sources());
+        let kept = runtime_declarations(crate::runtime_files::ruby_sources());
+        let differ: Vec<_> = whole.iter().filter(|d| !kept.contains(d)).chain(kept.iter().filter(|d| !whole.contains(d))).take(20).collect();
+        assert!(differ.is_empty(), "{differ:#?}");
+        assert!(whole.len() > 500, "{}", whole.len());
+        assert!(hoist::value_types(crate::runtime_files::whole_ruby_sources()) == *runtime_value_types());
+        let size = |sources: &mut dyn Iterator<Item = (&'static str, &'static str)>| sources.map(|(_, text)| text.len()).sum::<usize>();
+        assert!(size(&mut crate::runtime_files::ruby_sources()) * 4 < size(&mut crate::runtime_files::whole_ruby_sources()));
+    }
 
     /// Pins the Rubydex workaround in `answer_file` (Shopify/rubydex#1110); keep it after the workaround is removed.
     /// `A::B` names `A`'s own `B` (or an ancestor's short of Object), as Ruby 2.5+ looks it up: a top-level `B` alone
