@@ -19,7 +19,7 @@ module ActiveSupport
       def presence_in(another_object) = in?(another_object) ? self : nil
       def instance_values = instance_variables.to_h { |ivar| [ivar[1..], instance_variable_get(ivar)] }
       def instance_variable_names = instance_variables.map(&:name)
-      def acts_like?(duck) = respond_to?(:"acts_like_#{duck}?") && public_send(:"acts_like_#{duck}?")
+      def acts_like?(duck) = respond_to?(:"acts_like_#{duck}?")
       def duplicable? = true
 
       def with(**attributes)
@@ -95,9 +95,9 @@ module ActiveSupport
       def compact_blank! = delete_if { |_key, value| value.blank? }
       def assert_valid_keys(*keys) = ActiveSupport.assert_valid_keys(self, keys)
       def deep_transform_keys(&block) = ActiveSupport.deep_transform_keys(self, &block)
-      def deep_transform_keys!(&block) = replace(ActiveSupport.deep_transform_keys(self, &block))
+      def deep_transform_keys!(&block) = ActiveSupport.deep_transform_keys!(self, &block)
       def deep_transform_values(&block) = ActiveSupport.deep_transform_values(self, &block)
-      def deep_transform_values!(&block) = replace(ActiveSupport.deep_transform_values(self, &block))
+      def deep_transform_values!(&block) = ActiveSupport.deep_transform_values!(self, &block)
       def deep_stringify_keys = deep_transform_keys(&:to_s)
       def deep_stringify_keys! = deep_transform_keys!(&:to_s)
       def deep_symbolize_keys = deep_transform_keys { |key| key.respond_to?(:to_sym) ? key.to_sym : key }

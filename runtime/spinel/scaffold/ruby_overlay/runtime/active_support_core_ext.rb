@@ -1076,8 +1076,11 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
       end
 
       def deep_transform_keys(&block)
-        return to_enum(:deep_transform_keys) unless block
-        dup.tap { |hash| hash.deep_transform_keys!(&block) }
+        ActiveSupport.deep_transform_keys(to_hash, &block).with_indifferent_access
+      end
+
+      def deep_transform_values(&block)
+        ActiveSupport.deep_transform_values(to_hash, &block).with_indifferent_access
       end
 
       # Rails' `update`: a key already here takes the block's answer for its old and new values.
