@@ -1279,7 +1279,62 @@ fn push_reader(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol) {
                                     }),
                                 ],
                             }),
-                            else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+                            else_branch: {
+                                let carried = Symbol::from("carried");
+                                syn(ExprNode::If {
+                                    cond: syn(ExprNode::Send {
+                                        recv: Some(syn(ExprNode::Send {
+                                            recv: Some(var(&cached)),
+                                            method: Symbol::from("nil?"),
+                                            args: vec![],
+                                            block: None,
+                                            parenthesized: false,
+                                        })),
+                                        method: Symbol::from("!"),
+                                        args: vec![],
+                                        block: None,
+                                        parenthesized: false,
+                                    }),
+                                    then_branch: syn(ExprNode::Seq {
+                                        exprs: vec![
+                                            syn(ExprNode::Assign {
+                                                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: carried.clone() },
+                                                value: syn(ExprNode::Send {
+                                                    recv: Some(var(&cached)),
+                                                    method: Symbol::from("take_staged"),
+                                                    args: vec![],
+                                                    block: None,
+                                                    parenthesized: false,
+                                                }),
+                                            }),
+                                            syn(ExprNode::If {
+                                                cond: syn(ExprNode::Send {
+                                                    recv: Some(syn(ExprNode::Send {
+                                                        recv: Some(var(&carried)),
+                                                        method: Symbol::from("nil?"),
+                                                        args: vec![],
+                                                        block: None,
+                                                        parenthesized: false,
+                                                    })),
+                                                    method: Symbol::from("!"),
+                                                    args: vec![],
+                                                    block: None,
+                                                    parenthesized: false,
+                                                }),
+                                                then_branch: syn(ExprNode::Send {
+                                                    recv: Some(var(&fresh)),
+                                                    method: Symbol::from("stage_blob"),
+                                                    args: vec![var(&carried)],
+                                                    block: None,
+                                                    parenthesized: true,
+                                                }),
+                                                else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+                                            }),
+                                        ],
+                                    }),
+                                    else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+                                })
+                            },
                         }),
                     ],
                 })

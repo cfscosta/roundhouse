@@ -71,10 +71,12 @@ use crate::ident::Symbol;
 use crate::ty::Ty;
 
 /// Past this many unrelated definers, `is_a?` arms stop being an
-/// improvement on the nil guard and start being noise. Nothing in the
-/// corpus reaches it — the widest real set (`to_gid_param`, on every
-/// model) collapses to ONE arm through its common base.
-const MAX_ARMS: usize = 3;
+/// improvement on the nil guard and start being noise. The widest real set
+/// (`to_gid_param`, on every model) collapses to one arm through its common
+/// base, plus one per model that has none: campfire's `Opengraph::Location`,
+/// `Opengraph::Metadata` and `ActionText::Attachment::OpengraphEmbed` are
+/// models descending from nothing, so its cover is four.
+const MAX_ARMS: usize = 4;
 
 pub(crate) fn rewrite_node(
     expr: &mut Expr,

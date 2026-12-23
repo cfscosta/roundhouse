@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -217,9 +218,15 @@ def keep(store, real, argv, pending, cwd=None):
     cwd = cwd or os.getcwd()
     key, _, listing = Path(pending).read_text().partition("\n")
     Path(pending).unlink(missing_ok=True)
-    done = subprocess.run([real, *argv], cwd=cwd, capture_output=True)
-    sys.stdout.buffer.write(done.stdout)
-    sys.stderr.buffer.write(done.stderr)
+    compiler = subprocess.Popen([real, *argv], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # Not left to run on: without the store the wrapper is the compiler itself, so whatever stops a test (its budget, a cancelled job) stops the compile.
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, lambda received, _frame: compiler.send_signal(received))
+    stdout, stderr = compiler.communicate()
+    sys.stdout.buffer.write(stdout)
+    sys.stderr.buffer.write(stderr)
+    # Not a negative status: the shell reports a signalled command as 128 and the signal.
+    done = subprocess.CompletedProcess(compiler.args, compiler.returncode if compiler.returncode >= 0 else 128 - compiler.returncode, stdout, stderr)
     output = Path(cwd, compile_shape(argv)[1])
     # Not a failed compile: a compiler the runner stopped for memory exits as a refusal does, and would be kept as one.
     if done.returncode == 0 and key and output.is_file():

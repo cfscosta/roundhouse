@@ -69,6 +69,9 @@ pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
 }
 
 pub(crate) fn rewrite_node_opts(expr: &mut Expr, skip_string_access: bool) -> bool {
+    if super::core_ext_calls::rewrite_node(expr) {
+        return true;
+    }
     let span = expr.span;
     // AS `String#first` / `String#last`, before the counted-terminal arm
     // below, which answers every other `first(n)` / `last(n)` receiver.

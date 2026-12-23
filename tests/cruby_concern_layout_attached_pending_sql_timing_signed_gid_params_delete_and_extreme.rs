@@ -91,6 +91,8 @@ end
             "app/models/connector.rb",
             r#"class Connector < ApplicationRecord
   has_one_attached :binary
+  attr_reader :seen_in_after_create
+  after_create :inspect_binary
 
   def stage_binary(bytes, sha256)
     self.binary = {
@@ -100,6 +102,12 @@ end
       metadata: { "sha256" => sha256, "version" => 2 },
       identify: false,
     }
+  end
+
+  private
+
+  def inspect_binary
+    @seen_in_after_create = binary.attached?
   end
 end
 "#,
@@ -219,6 +227,7 @@ class NewsControllerTest < ActionDispatch::IntegrationTest
     assert_equal 2, conn.binary.metadata["version"]
 
     conn.save!
+    assert conn.seen_in_after_create, "expected after_create reader to preserve staged blob across ID transition"
     reloaded = Connector.find(conn.id)
     assert reloaded.binary.attached?
     assert_equal "abc123", reloaded.binary.metadata["sha256"]
