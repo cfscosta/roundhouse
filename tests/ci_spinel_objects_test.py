@@ -219,6 +219,7 @@ mkdir -p "$(dirname "$out")"
 cat "$entry" "$(dirname "$entry")/lib.rb" > "$out"
 echo compiled
 echo warned >&2
+echo "wrote $out" >&2
 """
 
     def setUp(self):
@@ -279,6 +280,15 @@ echo warned >&2
         self.assertEqual((len(objects.marked(store, "used")), len(objects.marked(store, "new"))), (1, 1))
         kept = next(p for p in store.iterdir() if (p / "contract").is_file())
         self.assertIn("inputs  the load graph, in place\n", (kept / "listing.txt").read_text())
+
+    def test_a_build_written_elsewhere_takes_the_kept_binary_and_says_where_it_wrote(self):
+        self.build()
+        elsewhere = self.tmp / f"out-{os.getpid()}" / "blog"
+        again = self.compile(self.entry, "--strict-require", "-I", str(self.app), "-o", str(elsewhere))
+        self.assertEqual((again.returncode, self.runs()), (0, 1), again.stderr)
+        self.assertEqual(elsewhere.read_text(), "require_relative 'lib'\nX = 1\n")
+        self.assertIn(f"wrote {elsewhere}\n", again.stderr)
+        self.assertNotIn(str(self.out), again.stderr)
 
     def test_a_loaded_file_a_flag_a_toolchain_or_another_place_compiles_again(self):
         self.build()

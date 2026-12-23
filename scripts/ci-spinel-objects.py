@@ -165,7 +165,8 @@ def compile_name(real, argv, toolchain, cwd, environ):
         digest.update(data)
 
     # Not the tree's place taken out, as the harness does: these builds name their sources by where they stand, so another place is another binary.
-    for text in (toolchain, str(cwd), output, *asked, graph.stdout):
+    # Not where the binary is written: nothing in it says so, and a suite that writes to a directory named for its process would never take one.
+    for text in (toolchain, str(cwd), *asked, graph.stdout):
         field(text)
     for name, value in switches:
         field(name)
@@ -195,13 +196,16 @@ def take(store, real, argv, pending, toolchain, cwd=None, environ=None):
         return 4
     key, listing = named
     entry = Path(store) / key
-    output = Path(cwd, compile_shape(argv)[1])
+    asked = compile_shape(argv)[1]
+    output = Path(cwd, asked)
     if (entry / "contract").is_file():
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(entry / "contract", output)
         output.chmod(0o755)
-        sys.stdout.write((entry / "compile.stdout").read_text(errors="replace"))
-        sys.stderr.write((entry / "compile.stderr").read_text(errors="replace"))
+        # Not the kept text as it is: the compiler says where it wrote, and that was the first build's output.
+        first = (entry / "output").read_text() if (entry / "output").is_file() else asked
+        sys.stdout.write((entry / "compile.stdout").read_text(errors="replace").replace(first, asked))
+        sys.stderr.write((entry / "compile.stderr").read_text(errors="replace").replace(first, asked))
         sys.stderr.write(f"spinel objects: reused {key}\n")
         mark(store, "used", key)
         return 0
@@ -227,6 +231,7 @@ def keep(store, real, argv, pending, cwd=None):
             (partial / "compile.stdout").write_bytes(done.stdout)
             (partial / "compile.stderr").write_bytes(done.stderr)
             (partial / "listing.txt").write_text(listing)
+            (partial / "output").write_text(compile_shape(argv)[1])
             # Not written in place: another compile of the same command would take a binary half copied.
             partial.rename(store / key)
             mark(store, "new", key)
