@@ -42,6 +42,10 @@ pub(crate) fn app() -> emit_and_run::Overlay {
     t.decimal "price", precision: 8, scale: 2
     t.datetime "at"
   end
+  create_table "logs", force: :cascade do |t|
+    t.references "owner", null: false, type: :integer
+    t.string "words"
+  end
   create_table "slips", force: :cascade do |t|
     t.string "owner_id"
     t.string "state"
@@ -61,9 +65,11 @@ end
         .write("app/models/cat.rb", "class Cat < ApplicationRecord\n  default_scope { where(state: \"live\") }\n  alias_attribute :status, :state\nend\n")
         .write("app/models/owner.rb", "class Owner < ApplicationRecord\nend\n")
         .write("app/models/slip.rb", "class Slip < ApplicationRecord\n  belongs_to :owner\n  default_scope { where(state: \"open\") }\n  after_initialize { raise \"no owner yet\" if owner_id.nil? }\nend\n")
+        .write("app/models/words.rb", "class Words\n  def self.dump(value)\n    value.nil? ? nil : value.join(\"|\")\n  end\n\n  def self.load(text)\n    text.nil? ? [] : text.split(\"|\")\n  end\nend\n")
+        .write("app/models/log.rb", "class Log < ApplicationRecord\n  belongs_to :owner, class_name: \"Team\"\n  serialize :words, coder: Words\nend\n")
         .write("app/models/kit.rb", "class Kit < ApplicationRecord\n  after_initialize { raise \"no name yet\" if name.nil? }\nend\n")
         .write("app/models/fish.rb", "class Fish < ApplicationRecord\n  default_scope { where(updated_at: nil) }\n  before_validation { self.name = \"v-#{name}\" }\n\n  def self.import(text)\n    \"own #{text}\"\n  end\nend\n")
-        .write("app/models/loader.rb", "class Loader\n  def self.no_such_column\n    Tag.import([:team_id, :zip], [[1, \"x\"]], validate: false)\n  rescue ActiveRecord::Import::MissingColumnError => e\n    e.message\n  end\n\n  def self.pets\n    Dog.import([{ name: \"h\" }], { validate: false })\n    Fish.bulk_import([:name], [[\"z\"]], validate: false)\n    Fish.unscoped.delete_all\n    Dog.import([:name], [[\"r\"]])\n    Pet.import([Dog.new(name: \"q\")])\n    Pet.import([:name], [Dog.new(name: \"pl\")])\n    Cat.import([{ name: \"c\" }])\n    Cat.import([{ name: \"cs\", state: \"dead\" }])\n    Cat.import([:name], [Cat.new(name: \"cr\", state: \"dead\")])\n    Cat.import([:name, :status], [Cat.new(name: \"ca\", state: \"dead\")])\n    Kit.import([{ name: \"k1\", price: \"1.25\", at: Time.utc(2026, 1, 2, 3, 4, 5) }])\n    Kit.import([{ name: nil }], validate: false)\n    Slip.import([:owner_id], [Slip.new(owner_id: \"o\"), Slip.new(owner_id: \" \")]).failed_instances.length\n  end\nend\n")
+        .write("app/models/loader.rb", "class Loader\n  def self.no_such_column\n    Tag.import([:team_id, :zip], [[1, \"x\"]], validate: false)\n  rescue ActiveRecord::Import::MissingColumnError => e\n    e.message\n  end\n\n  def self.pets\n    Dog.import([{ name: \"h\" }], { validate: false })\n    Fish.bulk_import([:name], [[\"z\"]], validate: false)\n    Fish.unscoped.delete_all\n    Dog.import([:name], [[\"r\"]])\n    Pet.import([Dog.new(name: \"q\")])\n    Pet.import([:name], [Dog.new(name: \"pl\")])\n    Cat.import([{ name: \"c\" }])\n    Cat.import([{ name: \"cs\", state: \"dead\" }])\n    Cat.import([:name], [Cat.new(name: \"cr\", state: \"dead\")])\n    Cat.import([:name, :status], [Cat.new(name: \"ca\", state: \"dead\")])\n    Kit.import([{ name: \"k1\", price: \"1.25\", at: Time.utc(2026, 1, 2, 3, 4, 5) }])\n    Kit.import([{ name: nil }], validate: false)\n    Log.import([{ owner_id: 3, words: [\"a\", \"b\"] }], validate: false)\n    Log.import([Log.new(words: [\"c\"])])\n    Slip.import([:owner_id], [Slip.new(owner_id: \"o\"), Slip.new(owner_id: \" \")]).failed_instances.length\n  end\nend\n")
         .write(
             "app/models/tag.rb",
             r#"class Tag < ApplicationRecord
@@ -196,6 +202,7 @@ check "a default scope's columns", Cat.unscoped.order(:id).map { |cat| [cat.name
 check "a blank text key is none, and a scope's value needs no record", [Slip.unscoped.count, Slip.unscoped.where(state: "open").count], [1, 1]
 Tag.import([{ team_id: team.id, name: "e1", kind: "b", mood: "bad" }, { team_id: team.id, name: "e2", kind: 1, mood: "ng" }], validate: false)
 check "a label or its stored value", Tag.where(name: ["e1", "e2"]).order(:name).map { |tag| [tag.kind, tag.mood] }, [["b", "bad"], ["b", "bad"]]
+check "a coder of the app's own, and a reference left unset", Log.all.map { |log| [log.owner_id, log.words] }, [[3, ["a", "b"]]]
 kit = Kit.find_by(name: "k1")
 check "values cast, and there before after_initialize", [kit.price.to_f, kit.at.utc.to_s, Kit.count], [1.25, "2026-01-02 03:04:05 UTC", 2]
 "##;

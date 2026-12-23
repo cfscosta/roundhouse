@@ -25,6 +25,8 @@ module ActiveRecord
     def self._import_implied_columns: () -> Array[String]
     def self._import_scope_columns: () -> Array[String]
     def self._import_scope_values: () -> Array[untyped]
+    def self._import_coded_columns: () -> Array[String]
+    def self._import_coded_sql: (String column, untyped value) -> String
     def self._import_uuid_key?: () -> bool
     def self._check_import_columns: (Array[String] names) -> void
     def self._check_import_row: (untyped row, Array[String] names, bool extra_keys) -> void

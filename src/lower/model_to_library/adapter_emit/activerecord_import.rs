@@ -15,6 +15,16 @@ pub(super) fn push_import_methods(methods: &mut Vec<MethodDef>, model: &Model, t
     };
     let names = list(columns.iter().map(|c| &c.name).collect());
     methods.push(method(owner, "_import_columns", MethodReceiver::Class, vec![], names, strings.clone()));
+    // What a cast does not store: a `serialize` with a coder of its own, an encrypted column.
+    let coded: crate::det::HashSet<Symbol> = crate::lower::serialize::coded_serialize_decls(model)
+        .into_iter()
+        .map(|d| d.column)
+        .chain(crate::lower::encrypts::encrypted_columns(model))
+        .collect();
+    if columns.iter().any(|c| coded.contains(&c.name)) {
+        let names = list(columns.iter().map(|c| &c.name).filter(|c| coded.contains(*c)).collect());
+        methods.push(method(owner, "_import_coded_columns", MethodReceiver::Class, vec![], names, strings.clone()));
+    }
     if let Some(pairs) = crate::lower::default_scope::static_default_scope(model) {
         let names = list(pairs.iter().map(|(c, _)| c).collect());
         methods.push(method(owner, "_import_scope_columns", MethodReceiver::Class, vec![], names, strings.clone()));

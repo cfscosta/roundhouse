@@ -1760,7 +1760,7 @@ fn unset_key(key: &Symbol, table: Option<&crate::schema::Table>) -> Expr {
         // Not after the nullable arm: a held key counts as nullable, and Spinel's reader answers its 0.
         Some(storage) => send(ivar(&storage), "nil?", vec![]),
         // Rails' presence of the key: a blank String is none.
-        None if column.is_some_and(|c| !matches!(c.col_type, crate::schema::ColumnType::Integer | crate::schema::ColumnType::BigInt)) => {
+        None if column.is_some_and(|c| matches!(super::ty_of_column(&c.col_type), Ty::Str)) => {
             let stripped = send(send(ivar(key), "to_s", vec![]), "strip", vec![]);
             bool_op(BoolOpKind::Or, send(ivar(key), "nil?", vec![]), send(stripped, "empty?", vec![]))
         }

@@ -135,6 +135,20 @@ module ActiveRecord
       []
     end
 
+    # The columns only the model can encode: a coder of the app's own, encryption. The lowering overrides it.
+    def self._import_coded_columns
+      []
+    end
+
+    # These alone go through a record, whose writer has the coder and the key.
+    def self._import_coded_sql(column, value)
+      attrs = {}
+      attrs[column.to_sym] = value
+      record = new(attrs)
+      record._settle_held_columns
+      record._import_value_sql(column)
+    end
+
     def self._import_uuid_key?
       schema_column_types[primary_key.to_sym] == :uuid
     end
@@ -203,6 +217,7 @@ module ActiveRecord
 
     # A given value as the column's type stores it, by the casts of the other bulk writes.
     def self._import_given_sql(column, value)
+      return _import_coded_sql(column, value) if _import_coded_columns.include?(column)
       return "NULL" if value.nil?
       name = column.to_sym
       # Not `_written_sql`, which takes a text enum's String for the stored value: here it may be the label.
