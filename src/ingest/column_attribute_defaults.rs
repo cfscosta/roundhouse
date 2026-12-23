@@ -118,6 +118,10 @@ fn cast_nonliteral_default(mut default: Expr, column: &crate::schema::Column) ->
     use crate::schema::ColumnType;
     use crate::ty::Ty;
 
+    // Not by the element's type: `[1].to_i` is no method, and `to_s` would write the list's text.
+    if column.array {
+        return default;
+    }
     let (base_ty, method): (Ty, Option<&str>) = match column.col_type {
         ColumnType::Integer | ColumnType::BigInt => (Ty::Int, Some("to_i")),
         ColumnType::Float => (Ty::Float, Some("to_f")),

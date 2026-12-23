@@ -2419,12 +2419,20 @@ module ActiveRecord
     # Recorded `includes` run here unless `skip_preloading!` is set.
     def load_records
       return [] if @null
-      records = if @select_sql.nil?
+      records = if @select_sql.nil? && @from.nil?
         @model._hydrate_all(select_sql_with(@model._columns_sql))
       else
+        sql = if @select_sql.nil? && !from_names_table?
+          if rendered_joins.length > 0 || from_contains_join?
+            raise(ArgumentError.new("from(...) without select(...) cannot project wildcard columns over joins when FROM does not name #{@table}"))
+          end
+          select_sql_with("*")
+        else
+          bound_sql
+        end
         hydrated = []
         adapter = ActiveRecord.adapter
-        adapter.each_row(bound_sql) { |row| hydrated << @model.instantiate(row) }
+        adapter.each_row(sql) { |row| hydrated << @model.instantiate(row) }
         hydrated
       end
       if @includes.length > 0 && !@skip_preloading && records.length > 0
@@ -4636,6 +4644,42 @@ module ActiveRecord
           end
           at = src.index(name, at + 1)
         end
+      end
+      false
+    end
+
+    # Whether a raw `@from` clause itself introduces a top-level JOIN outside
+    # any parenthesized subquery (e.g. `"(SELECT ...) AS recent INNER JOIN labels ..."`),
+    # where `SELECT *` would mix columns from joined tables.
+    def from_contains_join?
+      raw = @from
+      return false if raw.nil?
+      src = raw.downcase
+      depth = 0
+      in_single = false
+      in_double = false
+      i = 0
+      len = src.length
+      while i < len
+        ch = src[i].to_s
+        if in_single
+          in_single = false if ch == "'"
+        elsif in_double
+          in_double = false if ch == "\""
+        elsif ch == "'"
+          in_single = true
+        elsif ch == "\""
+          in_double = true
+        elsif ch == "("
+          depth += 1
+        elsif ch == ")"
+          depth -= 1 if depth > 0
+        elsif depth == 0 && ch == "j" && src[i, 4] == "join"
+          left_ok = i == 0 || !word_char?(src[i - 1].to_s)
+          right_ok = i + 4 >= len || !word_char?(src[i + 4].to_s)
+          return true if left_ok && right_ok
+        end
+        i += 1
       end
       false
     end

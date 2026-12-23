@@ -103,6 +103,7 @@ fn forwarded_block_may_be_nil(ty: &Ty) -> bool {
 
 mod class_side_miss;
 mod diagnostic;
+mod imported_errors;
 mod session_keys;
 pub(crate) use session_keys::app_session_key_types;
 pub(crate) use diagnostic::some_operands_take_it;
@@ -3380,6 +3381,17 @@ impl<'a> BodyTyper<'a> {
                     Some(r) => Some(self.analyze_receiver(r, ctx)),
                     None => ctx.self_ty.clone(),
                 };
+                // An untyped `object.errors` whose block imports what it yields (see `imported_errors`).
+                let recv_ty = match recv.as_mut() {
+                    Some(r) => match self.imported_errors_ty(r, recv_ty.as_ref(), method, block.as_ref(), ctx) {
+                        Some(errors) => {
+                            r.ty = Some(errors.clone());
+                            Some(errors)
+                        }
+                        None => recv_ty,
+                    },
+                    None => recv_ty,
+                };
                 // `Time.find_zone("UTC").iso8601(…)`: a lookup by a literal Rails zone name, called on
                 // directly with a method only a zone answers, dispatches on the zone. Where no zone
                 // file resolves, the call is on nil and raises the NoMethodError Rails raises, after
@@ -4128,6 +4140,12 @@ impl<'a> BodyTyper<'a> {
                     self.dispatch_on(recv_ty.as_ref(), method, block_ret.as_ref(), args, instance_receiver
                         || (receiver_is_instance && matches!(recv_ty.as_ref(), Some(Ty::Union { .. }))))
                 });
+                if matches!(dispatched, Ty::Var { .. })
+                    && let Some(r) = recv.as_ref()
+                    && let Some(answer) = crate::lower::core_ext_calls::array_answer(r, method, args, block.is_some())
+                {
+                    dispatched = answer;
+                }
                 if let Some(rel) = self.coerced_operator(recv_ty.as_ref(), method, args) {
                     dispatched = rel;
                 }

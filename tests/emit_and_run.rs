@@ -23206,6 +23206,10 @@ mod controller_append_callbacks;
 mod routing_method_boot_state;
 #[path = "emit_and_run/boot_base_mixins.rs"]
 mod boot_base_mixins;
+#[path = "support/core_ext_calls_app.rs"]
+mod core_ext_calls_app;
+#[path = "emit_and_run/core_ext_calls.rs"]
+mod core_ext_calls;
 #[path = "emit_and_run/array_grep_extract_options.rs"]
 mod array_grep_extract_options;
 #[path = "emit_and_run/load_time_string_definer.rs"]

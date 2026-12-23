@@ -3100,6 +3100,17 @@ impl Analyzer {
             for name in collect_attr_accessor_names(&model.body) {
                 class_ivars.entry(name).or_insert(Ty::Untyped);
             }
+            // A tableless model's `errors` fills `@errors`, which no source
+            // line writes: unseeded, a read of it was nil alone, and
+            // `@errors.blank?` folded to true. A form's subclass carries the
+            // parent's `include` (`inherit_tableless_parents`).
+            let tableless = !self.classes.get(&model.name).is_some_and(|cls| cls.active_record_model)
+                && crate::lower::model_to_library::validations::includes_active_model_validations(model);
+            if tableless {
+                class_ivars.entry(Symbol::from("errors")).or_insert(Ty::Union {
+                    variants: vec![Ty::Class { id: ClassId(Symbol::from("ActiveModel::Errors")), args: vec![].into() }, Ty::Nil].into(),
+                });
+            }
 
             // Phase 0: type the model's `Unknown` body items so the
             // RHS of in-class constant assignments (`FLAGGABLE_DAYS = 7`,
@@ -3190,6 +3201,13 @@ impl Analyzer {
                 // Re-seed ctx with discovered ivars alongside @attributes.
                 // Memoizing ivars become `Union<T, Nil>` to reflect that
                 // the read can be nil before the first assignment.
+                // The framework fills `@errors` for the reader it supplies, which a model's own does not use.
+                // One that forwards to the inherited reader (`def errors; super; end`) answers the same state.
+                let defines_own_errors = model.methods().any(|m| {
+                    m.receiver == crate::dialect::MethodReceiver::Instance
+                        && m.name.as_str() == "errors"
+                        && !expr_calls_super(&m.body)
+                });
                 let mut reseeded = class_ivars;
                 let initialized = ivars_initialized_by(model.methods());
                 for (name, ty) in flow_ivars {
@@ -3199,6 +3217,12 @@ impl Analyzer {
                         ty
                     } else {
                         crate::analyze::body::union_of(ty, Ty::Nil)
+                    };
+                    // The app's own `@errors = nil` adds to what `errors` fills, and does not replace it.
+                    let framework = reseeded.get(&name).filter(|_| tableless && !defines_own_errors && name.as_str() == "errors").cloned();
+                    let union_ty = match framework {
+                        Some(seed) => crate::analyze::body::union_of(seed, union_ty),
+                        None => union_ty,
                     };
                     reseeded.insert(name, union_ty);
                 }

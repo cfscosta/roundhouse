@@ -253,8 +253,76 @@ module ActiveRecord
   
     # Rails' `errors[attribute]` asked with a name the lowering does not see (`object.errors[attribute_name]` in a
     # gem's builder): the accumulator answers it from the details, an Integer index as the Array it is. So does
-    # `messages`, read from code the compiler does not lower (a spec's `errors.messages.dig(:title)`).
+    # `messages`, read from code the compiler does not lower (a spec's `errors.messages.dig(:title)`), and
+    # `Enumerable` iteration (`each`, `map`, `select`, `first`, etc.), which in Rails 8 yields `ActiveModel::Error`
+    # objects (`attribute` Symbol, `type`, `message`, `full_message`) while `to_a`/`full_messages` stay Strings.
     class ErrorMessages < Array
+      class ErrorEntry
+        def initialize(detail)
+          @detail = detail
+        end
+
+        def attribute
+          @detail.attribute.to_sym
+        end
+
+        def type
+          @detail.symbolic ? @detail.kind.to_sym : @detail.kind
+        end
+        alias raw_type type
+
+        def message
+          @detail.message
+        end
+
+        def full_message
+          @detail.full_message
+        end
+
+        def options
+          {}
+        end
+
+        def details
+          { error: type }
+        end
+
+        def to_s
+          @detail.full_message
+        end
+
+        def include?(other)
+          @detail.full_message.include?(other)
+        end
+
+        def match?(pattern, type_or_pos = nil)
+          if pattern.is_a?(Symbol)
+            return false unless attribute == pattern
+            return true if type_or_pos.nil?
+            return type == type_or_pos || message == type_or_pos
+          end
+          type_or_pos.nil? ? @detail.full_message.match?(pattern) : @detail.full_message.match?(pattern, type_or_pos)
+        end
+
+        def =~(pattern)
+          @detail.full_message =~ pattern
+        end
+
+        def start_with?(*prefixes)
+          @detail.full_message.start_with?(*prefixes)
+        end
+
+        def end_with?(*suffixes)
+          @detail.full_message.end_with?(*suffixes)
+        end
+
+        def ==(other)
+          return @detail.full_message == other if other.is_a?(String)
+          return attribute == other.attribute && type == other.type && message == other.message if other.is_a?(ErrorEntry)
+          super
+        end
+      end
+
       def initialize(record, messages)
         super(messages)
         @record = record
@@ -266,8 +334,8 @@ module ActiveRecord
       end
 
       def clear
-        super
         @record.error_details.clear
+        super
         self
       end
 
@@ -279,16 +347,92 @@ module ActiveRecord
         to_a
       end
 
-      def attribute_names
-        @record.error_details.map { |d| d.attribute.to_sym }.uniq
+      def to_a
+        Array.new(self)
       end
 
-      def clear
-        @record.error_details.clear
-        super
+      def each(&block)
+        return enum_for(:each) unless block_given?
+        _error_entries.each(&block)
         self
       end
 
+      def map(&block)
+        return enum_for(:map) unless block_given?
+        _error_entries.map(&block)
+      end
+      alias collect map
+
+      def flat_map(&block)
+        return enum_for(:flat_map) unless block_given?
+        _error_entries.flat_map(&block)
+      end
+
+      def select(&block)
+        return enum_for(:select) unless block_given?
+        _error_entries.select(&block)
+      end
+      alias filter select
+
+      def reject(&block)
+        return enum_for(:reject) unless block_given?
+        _error_entries.reject(&block)
+      end
+
+      def filter_map(&block)
+        entries = _error_entries
+        return entries.filter_map unless block_given?
+        entries.filter_map(&block)
+      end
+
+      def find(*args, &block)
+        entries = _error_entries
+        return entries.find(*args) unless block_given?
+        entries.find(*args, &block)
+      end
+      alias detect find
+
+      def first(*args)
+        _error_entries.first(*args)
+      end
+
+      def group_by(&block)
+        entries = _error_entries
+        return entries.group_by unless block_given?
+        entries.group_by(&block)
+      end
+
+      def each_with_object(memo, &block)
+        entries = _error_entries
+        return entries.each_with_object(memo) unless block_given?
+        entries.each_with_object(memo, &block)
+      end
+
+      def sort_by(&block)
+        entries = _error_entries
+        return entries.sort_by unless block_given?
+        entries.sort_by(&block)
+      end
+
+      def count(*args, &block)
+        block_given? ? _error_entries.count(&block) : super
+      end
+
+      def any?(*args, &block)
+        block_given? ? _error_entries.any?(&block) : super
+      end
+
+      def none?(*args, &block)
+        block_given? ? _error_entries.none?(&block) : super
+      end
+
+      def all?(*args, &block)
+        block_given? ? _error_entries.all?(&block) : super
+      end
+
+      def attribute_names
+        @record.error_details.map { |d| d.attribute.to_sym }.uniq
+      end
       def objects
         @record.error_details
       end
@@ -359,6 +503,7 @@ module ActiveRecord
         end
       end
       alias_method :key?, :include?
+      alias_method :has_key?, :key?
 
       def to_hash(full_messages = false)
         out = {}
@@ -456,6 +601,24 @@ module ActiveRecord
         else
           detail.kind
         end
+      end
+
+      def _error_entries
+        details = @record.error_details
+        entries = details.map { |d| ErrorEntry.new(d) }
+        if length > details.length
+          seen = Hash.new(0)
+          details.each { |d| seen[d.full_message.to_s] += 1 }
+          to_a.each do |msg|
+            key = msg.to_s
+            if seen[key] > 0
+              seen[key] -= 1
+            else
+              entries << ErrorEntry.new(ActiveRecord::ErrorDetail.new("base", key, key, key, false, true))
+            end
+          end
+        end
+        entries
       end
 
       def _resolve_error_symbol(sym, options)
@@ -1613,6 +1776,9 @@ if defined?(Rails::AppPath)
   end
 end
 
+# CRuby query-cache helpers on `ActiveRecord::Base.connection`, delegating to
+# the per-request query cache in `Db` / `ActiveRecord::Base.uncached`, plus
+# `select_one`.
 module ActiveRecord
   module DirtyCreateDefaultsBaseline
     def __track_saved_changes(was_new)
@@ -1968,6 +2134,19 @@ end
 
 module ActiveRecord
   class Connection
+    def clear_query_cache
+      if defined?(::Db) && ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
+        ::Db.query_cache_end
+        ::Db.query_cache_begin
+      end
+      nil
+    end
+
+    def uncached(&block)
+      return nil unless block_given?
+      ActiveRecord::Base.uncached(&block)
+    end
+
     # Rails' `ActiveRecord::ConnectionAdapters::DatabaseStatements#select_one`:
     # returns the first row as a column-name Hash, or `nil` when no row matches.
     def select_one(sql, _name = nil)

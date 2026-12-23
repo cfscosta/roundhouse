@@ -27,6 +27,7 @@ module UpstreamSuiteRequires
     return false if UpstreamSuiteRequires.replaced?(name) && !UpstreamSuiteRequires.staged?(name)
     super
   end
+  private :require
 end
 UpstreamSuiteRequires.replaced = replaced
 UpstreamSuiteRequires.stage = stage
@@ -82,15 +83,18 @@ end
 
 def upstream_suite_run(stage, file, replaced, runner, result)
   path = File.join(stage, file)
-  $LOAD_PATH.unshift(File.dirname(path), path[%r{\A.*?/(?:test|spec)(?=/)}])
+  folders = File.dirname(file).split("/")
+  roots = folders.each_index.select { |i| %w[test spec].include?(folders[i]) }.map { |i| File.join(stage, *folders[0..i]) }
+  $LOAD_PATH.unshift(File.dirname(path), *roots.reverse)
   if runner == "rspec"
     results = upstream_suite_specs(path)
   else
     load path
     results = upstream_suite_results
   end
-  gems = replaced.map { |n| Regexp.escape(n.delete("_")) }.join("|")
-  leaked = $LOADED_FEATURES.grep(%r{/gems/(#{gems})-\d})
+  # Not one spelling: Rails' gems drop the underscore of their require path, and view_component keeps it.
+  gems = replaced.flat_map { |n| [n, n.delete("_"), n.tr("/", "-")] }.uniq.map { |n| Regexp.escape(n) }.join("|")
+  leaked = $LOADED_FEATURES.grep(%r{/gems/(#{gems})-\d+(\.\w+)*(-[^/]+)?/})
   abort "the real gem was loaded:\n#{leaked.first(5).join("\n")}" unless leaked.empty?
   File.write("#{result}.tmp", JSON.generate(results))
   File.rename("#{result}.tmp", result)
