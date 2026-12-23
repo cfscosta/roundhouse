@@ -118,7 +118,6 @@ wrong	assoc:sum(10){}#namesake	(again, Stand, 2 for 1) | (listed, Stand, 1 for 0
 wrong	assoc:sum(10){}#param	(again, Shelf, 2 for 1) | (listed, Shelf, 1 for 0) | (built+again, Shelf, 2 for 1)
 wrong	assoc:sum(10){}#self	(again, Shelf, 2 for 1) | (listed, Shelf, 1 for 0) | (built+again, Shelf, 2 for 1)
 wrong	assoc:sum(:id)#namesake	(loaded, Stand, 0 for 1) | (loaded+built, Stand, 0 for 1) | (empty+loaded, Stand, 0 for 1) | (one+loaded+built, Stand, 0 for 1)
-wrong	assoc:sum(:id)#self	(loaded, Shelf, 0 for 1) | (loaded+built, Shelf, 0 for 1) | (empty+loaded, Shelf, 0 for 1) | (one+loaded+built, Shelf, 0 for 1)
 wrong	assoc:sum{}#concern	(again, Shelf, 2 for 1) | (again, Crate, 2 for 1) | (listed, Shelf, 1 for 0) | (listed, Crate, 1 for 0) | (built+again, Shelf, 2 for 1) | (built+again, Crate, 2 for 1)
 wrong	assoc:sum{}#inline	(again, Shelf, 3 for 2) | (listed, Shelf, 3 for 2) | (built+again, Shelf, 3 for 2)
 wrong	assoc:sum{}#namesake	(again, Stand, 2 for 1) | (listed, Stand, 1 for 0) | (built+again, Stand, 2 for 1)

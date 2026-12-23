@@ -232,7 +232,7 @@ const UNSAVED_COUNTED: &str =
     "takes in the unsaved records in hand, where ActiveRecord queries a list it has not loaded";
 const FROM_LOADED_ROWS: &str = "answered from the rows a loaded list has in hand, where ActiveRecord queries again";
 const SUMMED_IN_HAND: &str =
-    "`sum(:id)` on the model's own read sums the records in hand, the unsaved among them, where ActiveRecord always queries";
+    "where the app defines a method of the list's name, `sum(:id)` on the model's own read sums the records in hand, the unsaved among them";
 
 const KNOWN_RUBY_ASSOCIATION: &[Known] = &[
     known("assoc:size#namesake", BUILT_ON_A_LOADED_LIST),
@@ -252,7 +252,6 @@ const KNOWN_RUBY_ASSOCIATION: &[Known] = &[
     known("assoc:sum(10){}#*", BUILT_ON_A_LOADED_LIST),
     known("assoc:many?#*", UNSAVED_COUNTED),
     known("assoc:pluck#*", UNSAVED_COUNTED),
-    known("assoc:sum(:id)#self", SUMMED_IN_HAND),
     known("assoc:sum(:id)#namesake", SUMMED_IN_HAND),
     known("assoc:exists?#*", FROM_LOADED_ROWS),
     known("assoc:order.*#*", FROM_LOADED_ROWS),
@@ -295,7 +294,6 @@ const KNOWN_RUBY_ASSOCIATION_SELECTS: &[Known] = &[
     known("assoc:empty?#namesake", READ_BESIDE_BUILT),
     known("assoc:exists?#*", FROM_LOADED_ROWS),
     known("assoc:order.*#*", FROM_LOADED_ROWS),
-    known("assoc:sum(:id)#self", SUMMED_IN_HAND),
     known("assoc:sum(:id)#namesake", SUMMED_IN_HAND),
     known("assoc:last#concern", FROM_BUILT),
     known("assoc:last#inline", FROM_BUILT),

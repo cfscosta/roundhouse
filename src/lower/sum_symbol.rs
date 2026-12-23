@@ -5,7 +5,10 @@
 //! `sum_integer(...)`, which answers an Integer as Rails does where
 //! `Relation#sum` answers a Float.
 //!
-//! A bare collection association read is the exception:
+//! A collection association a model reads off itself is the exception,
+//! but for a plain has_many on the Ruby family (no `through:`, no scope, no
+//! reader of the app's own), whose reads are lowered to a query on the
+//! owner's key:
 //! `X.tags.sum(:hotness_mod)` → `X.tags.to_a.sum { |__r| __r.hotness_mod }`
 //! (lobsters' Story#calculated_hotness over its staged/loaded tags). A
 //! collection writer stages a plain Array into the association cache, and
@@ -33,16 +36,23 @@ struct ModelSumInfo {
     integers: Vec<Symbol>,
 }
 
-/// What `rewrite_node` reads of the app: each model's table, collection
-/// associations (`has_many`, HABTM), integer/bigint columns, and whether the
-/// model defines its own `self.sum`.
+/// What `rewrite_node` reads of the app: each model's table, the collection
+/// associations (`has_many`, HABTM) whose cache a writer may have staged as a
+/// plain Array, integer/bigint columns, and whether the model defines its own
+/// `self.sum`.
 pub(crate) struct SumContext {
     models: Vec<ModelSumInfo>,
 }
 
 impl SumContext {
-    pub(crate) fn of(app: &crate::App) -> Self {
+    pub(crate) fn of(app: &crate::App, ruby_family: bool) -> Self {
         use crate::dialect::{Association, MethodReceiver};
+        // A reader the app defines once more (a concern's `def books; super.where(…); end`) is the one Rails sums.
+        let own = if ruby_family && sums_an_own_read(app) {
+            super::scope_chain::build_assoc_registry(&app.models).own_readers(app)
+        } else {
+            Default::default()
+        };
         let models = app
             .models
             .iter()
@@ -50,6 +60,12 @@ impl SumContext {
                 let collections = m
                     .associations()
                     .filter_map(|a| match a {
+                        // Its sum is SQL there, as Rails' is whatever is loaded or built.
+                        Association::HasMany { name, through: None, scope: None, .. }
+                            if ruby_family && !own.contains(&(m.name.clone(), name.clone())) =>
+                        {
+                            None
+                        }
                         Association::HasMany { name, .. } | Association::HasAndBelongsToMany { name, .. } => Some(name.clone()),
                         _ => None,
                     })
@@ -126,6 +142,24 @@ impl SumContext {
         }
         record.is_some_and(|m| self.model(m).is_some_and(|info| info.collections.contains(method)))
     }
+}
+
+/// Whether a body asks `sum` of something it reads off `self`, which may be an
+/// association: the readers the app defines are looked for only then.
+fn sums_an_own_read(app: &crate::App) -> bool {
+    fn asks(e: &Expr) -> bool {
+        let read = |r: &Expr| {
+            matches!(&*r.node, ExprNode::Send { recv, args, block: None, .. }
+                if args.is_empty() && recv.as_ref().is_none_or(|o| matches!(&*o.node, ExprNode::SelfRef)))
+        };
+        let mut found =
+            matches!(&*e.node, ExprNode::Send { recv: Some(r), method, .. } if method.as_str() == "sum" && read(r));
+        e.node.for_each_child(&mut |c| found = found || asks(c));
+        found
+    }
+    let mut found = false;
+    super::for_each_owned_hook_body_ref(app, &mut |_, body| found = found || asks(body));
+    found
 }
 
 /// Strips an optional table prefix (bare or double-quoted) and optional

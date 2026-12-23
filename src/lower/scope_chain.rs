@@ -1936,7 +1936,7 @@ impl AssocRegistry {
     /// that reader is the one Rails calls. A method defined under a name the app computes may be any of them that the
     /// name's texts allow, on a record of the class that defines it. On CRuby a record also answers for itself, stubs
     /// included, as the program runs (`_reader_replaced?`).
-    fn own_readers(&self, app: &crate::App) -> crate::det::HashSet<(ClassId, Symbol)> {
+    pub(super) fn own_readers(&self, app: &crate::App) -> crate::det::HashSet<(ClassId, Symbol)> {
         use crate::dialect::ModelBodyItem;
         /// The calls whose block has the `self` around them. Any other may run its block on another object.
         const LOOPS: &[&str] = &["each", "each_key", "each_pair", "each_value", "each_with_index", "map", "times"];
