@@ -1,5 +1,6 @@
 //! The app and script `emit_and_run::paperclip_store` and its Spinel lane share: files kept on this machine. Every
-//! expected answer is kt-paperclip 8.0.0's, from the same steps. The styles need ImageMagick, so a script asks for none.
+//! expected answer is kt-paperclip 8.0.0's, from the same steps. The styles are asked for only
+//! where ImageMagick is.
 
 use super::emit_and_run;
 
@@ -10,9 +11,17 @@ pub(crate) fn app() -> emit_and_run::Overlay {
         .write("Gemfile.lock", LOCK)
         .write(
             "db/schema.rb",
-            "ActiveRecord::Schema.define do\n  create_table \"docs\", force: :cascade do |t|\n    t.string \"name\"\n    t.string \"file_file_name\"\n    t.string \"file_content_type\"\n    t.integer \"file_file_size\"\n    t.datetime \"file_updated_at\"\n  end\nend\n",
+            "ActiveRecord::Schema.define do\n  create_table \"docs\", force: :cascade do |t|\n    t.string \"name\"\n    t.string \"file_file_name\"\n    t.string \"file_content_type\"\n    t.integer \"file_file_size\"\n    t.datetime \"file_updated_at\"\n  end\n  create_table \"stamps\", force: :cascade do |t|\n    t.string \"name\"\n    t.string \"file_file_name\"\n    t.string \"file_content_type\"\n    t.integer \"file_file_size\"\n    t.datetime \"file_updated_at\"\n  end\nend\n",
         )
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
+        .write(
+            "app/models/stamp.rb",
+            r#"class Stamp < ApplicationRecord
+  has_attached_file :file, path: ":rails_root/tmp/store_probe/stamps/:style.:extension", styles: { small: "4x4>", crop: "4x4#", jpg: ["", :jpg] }
+  validates_attachment_content_type :file, content_type: /\Aimage/
+end
+"#,
+        )
         .write(
             "app/models/doc.rb",
             r#"class Doc < ApplicationRecord
@@ -77,4 +86,13 @@ check "a destroy", [tree.call, Dir.exist?(root + "/2")], [[], false]
 kept = Doc.keep("k.txt", "k")
 check "through create!", File.binread(kept.file.path), "k"
 Doc.find(kept.id).destroy
+
+if ENV["PATH"].to_s.split(":").any? { |folder| File.executable?(folder + "/identify") }
+  png = "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAUAQMAAACOID4VAAAAA1BMVEX/AAAZ4gk3AAAADElEQVQI12NgIB8AAAA8AAE+8fENAAAAAElFTkSuQmCC".unpack1("m").to_s
+  stamp = Stamp.create!(file: Doc.upload("s.png", png))
+  sides = ->(style) { File.binread(stamp.file.path(style)).unpack("@16NN") }
+  check "the styles", [sides.call(:small), sides.call(:crop), File.binread(stamp.file.path(:jpg)).getbyte(0)], [[2, 4], [4, 4], 255]
+  fake = Stamp.new(file: Doc.upload("s.png", "\x89PNG\r\n\x1A\n0000"))
+  check "a picture that is none", [fake.valid?, fake.errors.to_a.uniq], [false, ["File Could not identify image size"]]
+end
 "##;
