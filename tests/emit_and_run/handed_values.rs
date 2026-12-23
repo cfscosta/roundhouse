@@ -132,3 +132,20 @@ fn a_merge_on_permitted_params_stays_a_merge() {
     let model = std::fs::read_to_string(emitted.join("app/models/article.rb")).expect("article.rb");
     assert!(!model.contains("indifferent_merge"), "{model}");
 }
+
+/// `Model.create!` over a permit chain written in the action called a factory only a `<x>_params` helper asked for.
+#[test]
+fn creating_over_an_inline_permit_chain_has_its_factory() {
+    emit_and_run::real_blog()
+        .edit("config/routes.rb", "  root \"articles#index\"\n", "  root \"articles#index\"\n  post \"drafts\", to: \"drafts#create\"\n  post \"soft\", to: \"drafts#soft\"\n")
+        .write(
+            "app/controllers/drafts_controller.rb",
+            "class DraftsController < ApplicationController\n  def create\n    article = Article.create!(params.require(:article).permit(:title, :body))\n    render plain: article.title\n  end\n\n  def soft\n    article = Article.create(params.require(:article).permit(:title, :body))\n    render plain: article.persisted?.to_s\n  end\nend\n",
+        )
+        .write(
+            "test/controllers/drafts_controller_test.rb",
+            "require \"test_helper\"\n\nclass DraftsControllerTest < ActionDispatch::IntegrationTest\n  test \"create\" do\n    post \"/drafts\", params: { article: { title: \"T\", body: \"A body long enough\", id: 99 } }\n    assert_equal \"T\", response.body\n    assert_not_equal 99, Article.order(:id).last.id\n    post \"/soft\", params: { article: { title: \"\", body: \"b\" } }\n    assert_equal \"false\", response.body\n  end\nend\n",
+        )
+        .run_test("test/controllers/drafts_controller_test.rb")
+        .assert_passes();
+}
