@@ -429,6 +429,10 @@ mod interpolated_constantize_app;
 mod built_predicate_send_app;
 #[path = "emit_and_run/built_predicate_send.rs"]
 mod built_predicate_send;
+#[path = "support/built_accessor_send_app.rs"]
+mod built_accessor_send_app;
+#[path = "emit_and_run/built_accessor_send.rs"]
+mod built_accessor_send;
 #[path = "emit_and_run/time_zone_default.rs"]
 mod time_zone_default;
 #[path = "emit_and_run/form_option_presence.rs"]

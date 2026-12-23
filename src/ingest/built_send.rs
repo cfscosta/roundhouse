@@ -117,6 +117,9 @@ fn names_of(app: &App, models: &[ClassId]) -> Vec<String> {
     }
     for model in chain {
         names.extend(model.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
+        for item in &model.body {
+            names.extend(declared_names(app, model, item));
+        }
         let mut pending = crate::analyze::model_includes(model);
         let mut seen = crate::det::HashSet::default();
         while let Some(id) = pending.pop() {
@@ -148,6 +151,29 @@ fn names_of(app: &App, models: &[ClassId]) -> Vec<String> {
     let mut names: Vec<String> = names.into_iter().collect();
     names.sort();
     names
+}
+
+/// Not `model.methods()`: these are written as methods only after this pass runs.
+fn declared_names(app: &App, model: &crate::dialect::Model, item: &ModelBodyItem) -> Vec<String> {
+    let with_writer = |name: &str| vec![name.to_string(), format!("{name}=")];
+    match item {
+        // Not its writer too: that arm is a type error wherever the value sent is not a record.
+        ModelBodyItem::Association { assoc, .. } => vec![assoc.name().as_str().to_string()],
+        ModelBodyItem::Alias { new, .. } => vec![new.as_str().to_string()],
+        ModelBodyItem::Unknown { expr, .. } => {
+            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return Vec::new() };
+            let first = args.first().and_then(|a| match &*a.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                _ => None,
+            });
+            match (method.as_str(), first) {
+                ("alias_attribute", Some(new)) => ATTRIBUTE_AFFIXES.iter().map(|(prefix, suffix)| format!("{prefix}{new}{suffix}")).collect(),
+                ("store_accessor", _) => super::store_accessor::reader_names(model, &app.schema, expr).iter().flat_map(|name| with_writer(name)).collect(),
+                _ => super::app::attr_names(expr).iter().map(|name| name.as_str().to_string()).collect(),
+            }
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn rewrite(e: &mut Expr, names: &[String]) {
@@ -192,6 +218,8 @@ fn rewrite(e: &mut Expr, names: &[String]) {
     let matching: Vec<&String> = names
         .iter()
         .filter(|n| n.len() > prefix.len() + suffix.len() && n.starts_with(&prefix) && n.ends_with(&suffix) && !n.starts_with('['))
+        // Not a writer where nothing is passed: `self.email=` with no value is a syntax error in the emitted Ruby.
+        .filter(|n| asks || public || !rest.is_empty() || !n.ends_with('='))
         .collect();
     if matching.is_empty() {
         return;
