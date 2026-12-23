@@ -23225,6 +23225,8 @@ mod routing_method_boot_state;
 mod boot_base_mixins;
 #[path = "support/duration_calendar_app.rs"]
 mod duration_calendar_app;
+#[path = "emit_and_run/duration_value.rs"]
+mod duration_value;
 #[path = "emit_and_run/duration_calendar.rs"]
 mod duration_calendar;
 #[path = "support/core_ext_calendar_app.rs"]
