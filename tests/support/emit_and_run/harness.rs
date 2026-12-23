@@ -1472,17 +1472,21 @@ pub mod bundle {
                 Edit::Remove { path } => serde_json::json!({"remove": path}),
             })
             .collect();
+        let test = std::thread::current().name().map(String::from);
         // The test's name, so the bundle's compile seconds can be charged to it (#1781).
         let case = serde_json::json!({
             "key": key,
-            "test": std::thread::current().name(),
+            "test": test,
             "base": base_tag(overlay),
             "flags": flags,
             "script": script,
             "edits": edits,
         });
         std::fs::create_dir_all(dir).expect("bundle collect dir");
-        std::fs::write(dir.join(format!("{key}.json")), case.to_string()).expect("write bundle case");
+        // Not the key alone: two tests of one app and script overwrote each other, and the one lost compiled the app again alone.
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        test.hash(&mut h);
+        std::fs::write(dir.join(format!("{key}-{:016x}.json", h.finish())), case.to_string()).expect("write bundle case");
     }
 
     // Not read once per process: the suite starts while the bundle still builds, so a case's file appears later.
@@ -1528,7 +1532,8 @@ pub mod bundle {
 
     struct Case {
         key: String,
-        test: Option<String>,
+        /// Every test that compiles this app with this script.
+        tests: Vec<String>,
         base: PathBuf,
         flags: Vec<String>,
         script: String,
@@ -1552,7 +1557,7 @@ pub mod bundle {
             .collect::<Option<Vec<_>>>()?;
         Some(Case {
             key: v["key"].as_str()?.into(),
-            test: v["test"].as_str().map(String::from),
+            tests: v["test"].as_str().map(String::from).into_iter().collect(),
             base: PathBuf::from(v["base"].as_str()?),
             flags: v["flags"].as_array()?.iter().filter_map(|f| f.as_str().map(String::from)).collect(),
             script: v["script"].as_str()?.into(),
@@ -1660,7 +1665,7 @@ pub mod bundle {
         let compiled = std::fs::write(emitted.join("contract.rb"), contract).ok().and_then(|()| {
             let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
             let flags: Vec<&str> = cases[0].flags.iter().map(String::as_str).collect();
-            let tests: Vec<&str> = cases.iter().filter_map(|case| case.test.as_deref()).collect();
+            let tests: Vec<&str> = cases.iter().flat_map(|case| &case.tests).map(String::as_str).collect();
             super::objects::compile_for(&tests, &emitted, &compiler, &flags).ok()
         });
         let Some(compiled) = compiled else {
@@ -1786,10 +1791,9 @@ pub mod bundle {
     // in well under a second, so without this its recorded seconds hide what its shard paid (#1781).
     fn charge(cases: &[&Case], elapsed: f64, seconds: &Seconds, out: &Path) {
         let mut s = seconds.lock().unwrap();
-        for case in cases {
-            if let Some(test) = &case.test {
-                *s.entry(test.clone()).or_default() += elapsed / cases.len() as f64;
-            }
+        let tests: Vec<&String> = cases.iter().flat_map(|case| &case.tests).collect();
+        for test in &tests {
+            *s.entry(test.to_string()).or_default() += elapsed / tests.len() as f64;
         }
         // Not only once all are built: a suite ends, and is charged its share, while other groups still build.
         write_atomic(&out.join("seconds.json"), serde_json::to_string(&*s).unwrap().as_bytes());
@@ -1816,7 +1820,7 @@ pub mod bundle {
         manifest: &std::sync::Mutex<BTreeMap<String, (String, usize)>>,
         seconds: &Seconds,
     ) {
-        if cases.len() < 2 {
+        if !shares(&cases) {
             settle(out, &cases, None);
             return;
         }
@@ -1829,6 +1833,11 @@ pub mod bundle {
             build(&cases)
         };
         charge(&cases, start.elapsed().as_secs_f64(), seconds, out);
+        // Not taken apart: one app alone has nothing beside it, and would be built again without end.
+        if cases.len() == 1 && !matches!(built, Built::Tree(_)) {
+            settle(out, &cases, None);
+            return;
+        }
         if let Built::EmitErrors = built {
             // Not halved: a case with errors of its own fails every half it is in, and each failed half took the cases beside it alone.
             let isolating = std::time::Instant::now();
@@ -1886,8 +1895,20 @@ pub mod bundle {
         let mut cases: Vec<Case> = std::fs::read_dir(collected)
             .map(|d| d.filter_map(|e| read_case(&e.ok()?.path())).collect())
             .unwrap_or_default();
-        cases.sort_by(|a, b| a.key.cmp(&b.key));
+        cases.sort_by(|a, b| (&a.key, &a.tests).cmp(&(&b.key, &b.tests)));
+        cases.dedup_by(|next, case| {
+            let same = next.key == case.key;
+            if same {
+                case.tests.append(&mut next.tests);
+            }
+            same
+        });
         cases
+    }
+
+    // Not the cases alone: one app that two tests run is worth a shared build of its own.
+    fn shares(chunk: &[&Case]) -> bool {
+        chunk.len() > 1 || chunk.iter().any(|case| case.tests.len() > 1)
     }
 
     /// The cases that may share one build, at most `GROUP` each.
@@ -1925,12 +1946,12 @@ pub mod bundle {
         let cases = read_cases(collected);
         let units: Vec<Vec<String>> = chunks(&cases)
             .into_iter()
-            .filter(|chunk| chunk.len() > 1)
-            .map(|chunk| chunk.iter().filter_map(|c| c.test.clone()).collect())
+            .filter(|chunk| shares(chunk))
+            .map(|chunk| chunk.iter().flat_map(|c| c.tests.clone()).collect())
             .collect();
         std::fs::write(out, serde_json::to_string(&units).unwrap()).expect("write bundle plan");
         let groups: Vec<Vec<&str>> =
-            chunks(&cases).into_iter().filter(|chunk| chunk.len() > 1).map(|chunk| chunk.iter().map(|c| c.key.as_str()).collect()).collect();
+            chunks(&cases).into_iter().filter(|chunk| shares(chunk)).map(|chunk| chunk.iter().map(|c| c.key.as_str()).collect()).collect();
         std::fs::write(groups_path(out), serde_json::to_string(&groups).unwrap()).expect("write bundle groups");
     }
 
@@ -1969,7 +1990,7 @@ pub mod bundle {
             .unwrap_or_default();
         let chunks = planned_chunks(&cases, &groups);
         std::fs::create_dir_all(out.join("done")).expect("bundle done dir");
-        let pending: Vec<&str> = chunks.iter().filter(|c| c.len() > 1).flatten().map(|c| c.key.as_str()).collect();
+        let pending: Vec<&str> = chunks.iter().filter(|c| shares(c)).flatten().map(|c| c.key.as_str()).collect();
         write_atomic(&out.join("pending.json"), serde_json::to_string(&pending).unwrap().as_bytes());
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get());
         let next = std::sync::atomic::AtomicUsize::new(0);

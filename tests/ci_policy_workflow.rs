@@ -359,6 +359,30 @@ fn writebook_conformance_pins_its_app_its_floor_and_its_page() {
 /// for `bin/rh transpile`) to run a few seconds of tests. They now run those
 /// gates from unit-build's archive and emit with build-roundhouse's binary.
 #[test]
+fn every_job_that_takes_the_unit_bundle_tries_a_stalled_download_again() {
+    let ci: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(".github/workflows/ci.yml").unwrap()).unwrap();
+    let source = "${{ needs.unit-build.outputs.unit-test-artifact-id }}";
+    let mut jobs = 0;
+    for (name, job) in ci["jobs"].as_mapping().unwrap() {
+        let Some(steps) = job["steps"].as_sequence() else { continue };
+        let takes: Vec<_> = steps.iter().filter(|step| step["with"]["artifact-ids"].as_str() == Some(source)).collect();
+        if takes.is_empty() {
+            continue;
+        }
+        jobs += 1;
+        assert_eq!(takes.len(), 2, "{name:?}");
+        assert_eq!(takes[0]["with"], takes[1]["with"], "{name:?}");
+        assert_eq!(takes[0]["continue-on-error"].as_bool(), Some(true), "{name:?}: the second attempt decides");
+        assert!(takes[0]["timeout-minutes"].as_u64().unwrap() < 10, "{name:?}");
+        assert_eq!(takes[1]["if"].as_str(), Some("${{ steps.unit-test-bundle.outcome != 'success' }}"), "{name:?}");
+        assert!(takes[1].get("continue-on-error").is_none(), "{name:?}: no tests without the bundle");
+        assert_eq!(takes[0]["id"].as_str(), Some("unit-test-bundle"), "{name:?}");
+    }
+    assert_eq!(jobs, 6);
+}
+
+#[test]
 fn cruby_compare_jobs_run_archived_gates_and_do_not_rebuild_roundhouse() {
     let ci: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(&fs::read_to_string(".github/workflows/ci.yml").unwrap()).unwrap();
