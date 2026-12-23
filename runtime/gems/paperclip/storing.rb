@@ -207,7 +207,7 @@ module Paperclip
         if s3?
           _delete_object(file)
         else
-          File.delete(file) if File.exist?(file)
+          _remove(file)
           _prune(File.dirname(file))
         end
       end
@@ -234,8 +234,11 @@ module Paperclip
 
     def _put_file(to, data)
       FileUtils.mkdir_p(File.dirname(to))
-      File.binwrite(to, data)
-      File.chmod(0o666 & ~File.umask, to)
+      # Not in place: a server may read the path while it is written.
+      part = "#{to}.#{Process.pid}.part"
+      File.binwrite(part, data)
+      File.chmod(0o666 & ~File.umask, part)
+      File.rename(part, to)
       nil
     end
 
@@ -270,6 +273,14 @@ module Paperclip
         end
       end
       ["file_name", "content_type", "file_size", "fingerprint", "updated_at"].each { |column| _write(column, nil) }
+      nil
+    end
+
+    # Another process may have deleted it first.
+    def _remove(file)
+      File.delete(file) if File.exist?(file)
+      nil
+    rescue Errno::ENOENT
       nil
     end
 

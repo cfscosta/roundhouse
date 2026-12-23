@@ -637,7 +637,8 @@ jobs:
         timeout-minutes: 20
         uses: ./.github/actions/ci-apt-install-cached
         with:
-          packages: libvips42
+          # imagemagick: kt-paperclip's own specs (tests/upstream/kt-paperclip) make their styles with it.
+          packages: libvips42 imagemagick
       - name: Install gems used by emitted Ruby and Campfire harness tests
         run: |
           gem install --no-document rails-html-sanitizer sqlite3 bcrypt rack ruby-vips markly faraday faraday-multipart faraday-retry retryable jwt rest-client elastic-apm webauthn
@@ -645,6 +646,8 @@ jobs:
           gem install --no-document net-smtp
           # mocha: an emitted RSpec suite's rspec-mocks chains run through it (tests/emit_and_run/rspec_specs.rs).
           gem install --no-document mocha
+          # rspec: gems' own specs (tests/upstream).
+          gem install --no-document rspec -v 3.13.2
           # The Rails the fixture locks (see generate-fixture), whole: the native Rails controls need
           # actionpack, actionview, actioncable and railties too, and skip without them.
           gem install --no-document rails -v 8.1.4
