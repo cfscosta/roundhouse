@@ -1615,7 +1615,9 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1345 with `lower::core_ext_calls`' helpers (+68, in active_support_ext.rb): `in_groups_of`, `split`,
     // `extract!` and the others hold elements of any class, as `index_by` and `excluding` beside them do. No strict
     // target loads the file.
-    const CEILING: usize = 1345;
+    // MEASURED 1361 with `Params.indifferent_merge` and its siblings (+16, in params.rb): Parameters hold values of any
+    // class, under a String or a Symbol, as `indifferent_read` beside them reads. The ceiling is the measure.
+    const CEILING: usize = 1361;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

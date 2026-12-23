@@ -651,8 +651,8 @@ use app::schema_sql;
 fn a_saved_record_has_its_timestamps() {
     db::setup_test_db(schema_sql::CREATE_TABLES);
     let mut article = Article::new(std::collections::HashMap::new());
-    article.title = "Title".to_string();
-    article.body = "Long enough body text".to_string();
+    article.title = Some("Title".to_string());
+    article.body = Some("Long enough body text".to_string());
     assert!(article.save());
     let count = |filter: &str| {
         let stmt = Db::prepare(&format!("SELECT COUNT(*) FROM articles WHERE {filter}"));
@@ -664,7 +664,7 @@ fn a_saved_record_has_its_timestamps() {
     assert_eq!(count("created_at > '2020' AND updated_at > '2020'"), 1);
     Db::exec("UPDATE articles SET created_at = '2021-01-01 00:00:00', updated_at = '2021-01-01 00:00:00'");
     let mut stored = Article::find(article.id);
-    stored.title = "Another title".to_string();
+    stored.title = Some("Another title".to_string());
     assert!(stored.save());
     assert_eq!(count("title = 'Another title' AND created_at LIKE '2021-01-01%' AND updated_at > '2022'"), 1);
 }
