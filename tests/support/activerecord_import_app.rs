@@ -91,6 +91,7 @@ check "stamped", row.created_at.nil?, false
 
 check "uniqueness is skipped", Tag.import([Tag.new(team: Team.create!(name: "u"), name: "import1")]).num_inserts, 1
 check "the key alone decides", Tag.import([Tag.new(team_id: 999, name: "import2")]).failed_instances.length, 0
+check "a zero key is one", Tag.import([Tag.new(team_id: 0, name: "import0")]).failed_instances.length, 0
 unsaved = Tag.new(team: Team.new(name: "new"), name: "import3")
 Tag.import([unsaved])
 check "an unsaved parent", unsaved.errors.first, "Team must exist"

@@ -8,7 +8,7 @@ use crate::app::App;
 use crate::det::HashSet;
 use crate::diagnostic::Diagnostic;
 use crate::expr::{Expr, ExprNode, Literal};
-use crate::ident::ClassId;
+use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
 
 pub const GEM: &str = "activerecord-import";
@@ -24,10 +24,61 @@ pub fn locked(app: &App) -> bool {
     app.gem_lock.as_ref().is_some_and(|lock| lock.has(GEM))
 }
 
-/// A call the analyzer resolved to the gem's method, not to an `import` of the app's own.
-pub fn is_import(expr: &Expr) -> bool {
-    matches!(&*expr.node, ExprNode::Send { method, .. } if METHODS.contains(&method.as_str()))
-        && matches!(&expr.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == RESULT)
+/// The gem's own entry in a model's class methods.
+pub fn is_seed(name: &Symbol, ty: &Ty) -> bool {
+    METHODS.contains(&name.as_str()) && matches!(ty, Ty::Class { id, .. } if id.0.as_str() == RESULT)
+}
+
+fn named(expr: &Expr) -> bool {
+    matches!((&*expr.node, &expr.ty), (ExprNode::Send { method, .. }, Some(ty)) if is_seed(method, ty))
+}
+
+/// Which calls are the gem's: one the analyzer typed with its Result, and not to an `import` the app wrote, which may
+/// answer that Result too (a wrapper with options of its own).
+struct Calls<'a>(crate::analyze::SourceMethodIndex<'a>);
+
+impl Calls<'_> {
+    fn model(expr: &Expr, owner: Option<&ClassId>) -> Option<ClassId> {
+        let ExprNode::Send { recv, .. } = &*expr.node else { return None };
+        match recv.as_ref().map(|r| (&*r.node, &r.ty)) {
+            None | Some((ExprNode::SelfRef, _)) => owner.cloned(),
+            Some((_, Some(Ty::Class { id, .. }))) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    fn is_gems(&self, expr: &Expr, owner: Option<&ClassId>) -> bool {
+        let ExprNode::Send { method, .. } = &*expr.node else { return false };
+        named(expr) && !Self::model(expr, owner).is_some_and(|id| self.0.class_method(&id, method.as_str()))
+    }
+}
+
+/// Every emitted body, with the class it belongs to where one does.
+fn bodies(app: &App, f: &mut impl FnMut(Option<&ClassId>, &Expr)) {
+    super::for_each_owned_hook_body_ref(app, f);
+    super::for_each_view_and_test_body_ref(app, &mut |body| f(None, body));
+    super::for_each_non_forwarding_body_ref(app, &mut |body| f(None, body));
+}
+
+/// The gem's calls, each with its enclosing class.
+fn each_call(app: &App, f: &mut impl FnMut(&Expr, Option<&ClassId>)) {
+    let calls = Calls(crate::analyze::SourceMethodIndex::new(app));
+    bodies(app, &mut |owner, body| {
+        walk(body, &mut |e| {
+            if calls.is_gems(e, owner) {
+                f(e, owner);
+            }
+        })
+    });
+}
+
+/// Each call no strict target carries.
+pub fn spans(app: &App) -> Vec<crate::span::Span> {
+    let mut out = Vec::new();
+    if locked(app) {
+        each_call(app, &mut |e, _| out.push(e.span));
+    }
+    out
 }
 
 /// Whether the app calls it at all: the runtime file rides the tree only then.
@@ -39,28 +90,19 @@ pub fn mark_imported_models(app: &mut App) {
     if !locked(app) {
         return;
     }
-    super::for_each_emit_body(app, &mut options_as_keywords);
+    let mut braced: HashSet<crate::span::Span> = HashSet::default();
     let mut receivers: HashSet<ClassId> = HashSet::default();
     let mut unknown = false;
-    let mut collect = |body: &Expr, owner: Option<&ClassId>| {
-        walk(body, &mut |e| {
-            if !is_import(e) {
-                return;
+    each_call(app, &mut |e, owner| {
+        braced.insert(e.span);
+        match Calls::model(e, owner) {
+            Some(id) => {
+                receivers.insert(id);
             }
-            let ExprNode::Send { recv, .. } = &*e.node else { return };
-            match recv.as_ref().map(|r| (&*r.node, &r.ty)) {
-                None | Some((ExprNode::SelfRef, _)) if owner.is_some() => {
-                    receivers.extend(owner.cloned());
-                }
-                Some((ExprNode::Const { .. }, Some(Ty::Class { id, .. }))) => {
-                    receivers.insert(id.clone());
-                }
-                _ => unknown = true,
-            }
-        })
-    };
-    super::for_each_owned_hook_body_ref(app, &mut |owner, body| collect(body, owner));
-    super::for_each_view_and_test_body_ref(app, &mut |body| collect(body, None));
+            None => unknown = true,
+        }
+    });
+    super::for_each_emit_body(app, &mut |body| options_as_keywords(body, &braced));
     if receivers.is_empty() && !unknown {
         return;
     }
@@ -99,22 +141,20 @@ pub fn refusals(app: &App) -> Vec<Diagnostic> {
         .filter(|m| super::default_scope::default_scope(m).is_some() && super::default_scope::static_default_scope(m).is_none())
         .map(|m| m.name.clone())
         .collect();
-    crate::lower::for_each_emit_body_ref(app, &mut |body| {
-        walk(body, &mut |e| {
-            if let Some(why) = is_import(e).then(|| refusal(e).or_else(|| scope_refusal(e, &scoped))).flatten() {
-                out.push(Diagnostic::unsupported(e.span, None, GEM, why));
-            }
-        })
+    each_call(app, &mut |e, owner| {
+        if let Some(why) = refusal(e).or_else(|| scope_refusal(e, owner, &scoped)) {
+            out.push(Diagnostic::unsupported(e.span, None, GEM, why));
+        }
     });
     out
 }
 
-fn scope_refusal(call: &Expr, scoped: &HashSet<ClassId>) -> Option<String> {
-    let ExprNode::Send { recv, method, args, .. } = &*call.node else { return None };
-    let Some(Ty::Class { id, .. }) = recv.as_ref().and_then(|r| r.ty.as_ref()) else { return None };
+fn scope_refusal(call: &Expr, owner: Option<&ClassId>, scoped: &HashSet<ClassId>) -> Option<String> {
+    let ExprNode::Send { method, args, .. } = &*call.node else { return None };
+    let id = Calls::model(call, owner)?;
     let rows = args.iter().filter(|a| !matches!(&*a.node, ExprNode::Hash { .. })).last()?;
     let Some(Ty::Array { elem }) = &rows.ty else { return None };
-    (scoped.contains(id) && matches!(&**elem, Ty::Hash { .. } | Ty::Record { .. } | Ty::Array { .. }))
+    (scoped.contains(&id) && matches!(&**elem, Ty::Hash { .. } | Ty::Record { .. } | Ty::Array { .. }))
         .then(|| format!("`{}` given hashes or rows of a model with a computed `default_scope` is not modeled", method.as_str()))
 }
 
@@ -154,9 +194,9 @@ fn walk(e: &Expr, f: &mut impl FnMut(&Expr)) {
 }
 
 /// `import(records, { validate: false })`: the gem reads a trailing Hash, braces or not; the runtime takes keywords.
-fn options_as_keywords(e: &mut Expr) {
-    e.node.for_each_child_mut(&mut options_as_keywords);
-    if !is_import(e) {
+fn options_as_keywords(e: &mut Expr, calls: &HashSet<crate::span::Span>) {
+    e.node.for_each_child_mut(&mut |c| options_as_keywords(c, calls));
+    if !named(e) || !calls.contains(&e.span) {
         return;
     }
     if let ExprNode::Send { args, .. } = &mut *e.node

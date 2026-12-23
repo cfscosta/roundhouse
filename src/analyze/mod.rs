@@ -6649,7 +6649,10 @@ impl Analyzer {
                 let folded = self.concern_folded.entry(id.clone()).or_default();
                 let cls = self.classes.entry(id.clone()).or_default();
                 for (name, ty) in inst {
-                    if cls.class_methods.contains_key(&name) && !folded.1.contains(&name) {
+                    // Not over an entry but the gem's `import`, which is `ActiveRecord::Base`'s: an extension is nearer.
+                    let gem_seed = !cls.source_class_methods.contains(&name)
+                        && cls.class_methods.get(&name).is_some_and(|ty| crate::lower::activerecord_import::is_seed(&name, ty));
+                    if cls.class_methods.contains_key(&name) && !folded.1.contains(&name) && !gem_seed {
                         continue;
                     }
                     cls.class_methods.insert(name.clone(), ty);

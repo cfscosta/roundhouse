@@ -139,7 +139,7 @@ pub(super) fn push_validate_method(
                         vec![match key.filter(|_| imported) {
                             Some(key) => while_importing(
                                 "_import_validating?",
-                                if_with_nil_else(unset_key(key, None), errors_push(key.as_str(), msgs.error(key.as_str(), "blank", &Default::default()))),
+                                if_with_nil_else(unset_key(key, table), errors_push(key.as_str(), msgs.error(key.as_str(), "blank", &Default::default()))),
                                 check,
                             ),
                             None => check,
@@ -316,7 +316,7 @@ pub(super) fn push_validate_method(
                     let by_key = imported.then(|| {
                         let mut message = model_msgs.error(foreign_key.as_str(), "required", &Default::default());
                         message.kind = "blank".to_string();
-                        if_with_nil_else(unset_key(foreign_key, held.as_ref()), errors_push(foreign_key.as_str(), message))
+                        if_with_nil_else(unset_key(foreign_key, table), errors_push(foreign_key.as_str(), message))
                     });
                     // `accepts_nested_attributes_for` (`ingest::nested_attributes`)
                     // builds the record before the save, which writes its id:
@@ -1752,10 +1752,15 @@ fn nil() -> Expr {
     Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
 }
 
-/// The key slot holds none: nil, or the 0 a non-nullable one starts from.
-fn unset_key(key: &Symbol, held: Option<&Symbol>) -> Expr {
+/// The key slot holds none: nil, or the 0 a NOT NULL one starts from. Not the 0 of a nullable key, which was assigned.
+fn unset_key(key: &Symbol, table: Option<&crate::schema::Table>) -> Expr {
+    let column = table.and_then(|t| t.columns.iter().find(|c| c.name == *key));
+    if column.is_some_and(|c| c.nullable) {
+        return send(ivar(key), "nil?", vec![]);
+    }
+    let held = column.filter(|c| c.unset_until_assigned).map(super::schema::col_storage_name);
     match held {
-        Some(storage) => send(ivar(storage), "nil?", vec![]),
+        Some(storage) => send(ivar(&storage), "nil?", vec![]),
         None => {
             let zero = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 0 } });
             bool_op(BoolOpKind::Or, send(ivar(key), "nil?", vec![]), send(ivar(key), "==", vec![zero]))
