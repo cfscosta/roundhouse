@@ -34,11 +34,7 @@ fn app() -> super::emit_and_run::Overlay {
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
 }
 
-/// `Premium` ran the constructor it inherits, which wrote "Special" (#2261).
-#[test]
-fn a_subclass_of_a_subclass_stamps_its_own_name() {
-    let run = app().run_ruby(
-        r##"saved = Premium.create!(name: "p")
+const GRANDCHILD: &str = r##"saved = Premium.create!(name: "p")
 got = [
   Premium.new.type, Special.new.type, Premium.new(type: "Special").type, Premium.new("type" => "Special").type,
   saved.type, Item.find(saved.id).class.name, Special.create!(name: "s").type, *Item.counts
@@ -48,8 +44,20 @@ raise "got #{got.inspect}" unless got == want
 got = [Special::Part.table_name, Premium::Seal.table_name]
 raise "tables #{got.inspect}" unless got == ["item_parts", "parts"]
 puts "grandchild passed"
-"##,
-    );
+"##;
+
+/// `Premium` ran the constructor it inherits, which wrote "Special" (#2261).
+#[test]
+fn a_subclass_of_a_subclass_stamps_its_own_name() {
+    let run = app().run_ruby(GRANDCHILD);
+    run.assert_passes();
+    assert!(run.stdout.contains("grandchild passed"), "{}", run.stdout);
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_subclass_of_a_subclass_stamps_its_own_name_on_spinel() {
+    let run = app().run_spinel_with_db(GRANDCHILD);
     run.assert_passes();
     assert!(run.stdout.contains("grandchild passed"), "{}", run.stdout);
 }
