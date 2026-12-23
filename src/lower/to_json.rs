@@ -65,6 +65,10 @@ fn rewrite_with(expr: &mut Expr, defer: bool) {
     if method.as_str() != "to_json" || (!args.is_empty() && !escape_false) || block.is_some() {
         return;
     }
+    // Not a translation: `lower::i18n_translate` writes a subtree's JSON from the call as it stands.
+    if recv.as_ref().is_some_and(is_translation) {
+        return;
+    }
     // Not yet: a value holding a record, Time or Date is `lower::as_json_poro`'s to write down, which falls back here when it cannot.
     if defer && recv.as_ref().and_then(|r| r.ty.as_ref()).is_some_and(holds_object) {
         return;
@@ -132,6 +136,12 @@ fn module_call(span: crate::span::Span, module: &str, method: &str, arg: Expr) -
     let mut call = Expr::new(span, node);
     call.ty = Some(Ty::Str);
     call
+}
+
+fn is_translation(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv, method, .. }
+        if matches!(method.as_str(), "t" | "translate")
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|p| p.as_str() == "I18n"))))
 }
 
 /// A String, or one that may be nil: `JSON.generate(nil)` is `null`, as `nil.to_json` is.
