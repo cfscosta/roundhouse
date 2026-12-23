@@ -40,7 +40,6 @@ module ActiveRecord
       first = given[0]
       listed = rows.nil? ? nil : columns_or_rows.map { |c| c.to_s }
       from_records = first.is_a?(ActiveRecord::Base)
-      records = given
       if from_records
         names = listed.nil? ? _import_columns : listed
         # Not the uuid column: left out, the database fills it.
@@ -51,8 +50,8 @@ module ActiveRecord
           raise ArgumentError, "Last argument should be a two dimensional array '[[]]'. First element in array was a #{first.class}"
         end
         names = listed.nil? ? first.keys.map { |k| k.to_s } : listed
-        _check_import_columns(names) unless validate
-        records = given.map { |row| _import_record(row, names, !listed.nil?) }
+        _check_import_columns(names)
+        given.each { |row| _check_import_row(row, names, !listed.nil?) }
       end
 
       stamps = []
@@ -63,20 +62,26 @@ module ActiveRecord
       failed = []
       written = []
       tuples = []
-      all_names = names.dup
+      keys = names
+      names = names.map { |c| _resolve_attribute_alias(c) }
       # Not for whole records, which name every column already.
-      implied = from_records && listed.nil? ? [] : _import_implied_columns
-      (implied + stamps).each { |c| all_names << c unless all_names.include?(c) }
-      records.each do |record|
+      implied = from_records && listed.nil? ? [] : _import_implied_columns.reject { |c| names.include?(c) }
+      stamped = stamps.reject { |c| names.include?(c) || implied.include?(c) }
+      # The scope's and the class's own values, not the record's, as the gem adds them.
+      defaults = implied.empty? ? "" : _import_implied_sql(implied, stamps, now)
+      tail = defaults + stamped.map { |c| ",#{_import_stamp_sql(c, now)}" }.join
+      all_names = names + implied + stamped
+      given.each do |row|
+        record = from_records ? row : (validate ? _import_record(row, keys) : nil)
         record._load_import_keys if from_records && Db.adapter_name == "postgresql"
-        # Before the callbacks of the validation: the gem writes a row as given, and a record as they leave it.
-        tuple = from_records ? "" : _import_tuple(record, all_names, names, stamps, now)
         if validate && !record._valid_for_import?(validate_uniqueness)
           raise RecordInvalid, record if raise_error
           failed << record
         else
-          written << record
-          tuples << (from_records ? _import_tuple(record, all_names, names, stamps, now) : tuple)
+          written << record if from_records
+          # A record as the validation's callbacks leave it, a row as given.
+          values = from_records ? _import_record_values(record, names, stamps, now) : _import_row_values(row, keys, names, stamps, now)
+          tuples << "(#{values.join(",")}#{tail})"
         end
       end
 
@@ -84,7 +89,7 @@ module ActiveRecord
       count = 0
       ids = []
       unless tuples.empty? || (all_or_none && !failed.empty?)
-        columns = all_names.map { |c| "\"#{_resolve_attribute_alias(c)}\"" }.join(",")
+        columns = all_names.map { |c| "\"#{c}\"" }.join(",")
         conflict = _import_conflict_sql(on_duplicate_key_update, on_duplicate_key_ignore || ignore, names, stamps)
         head = "INSERT INTO #{table_name} (#{columns}) VALUES "
         size = batch_size.nil? ? tuples.length : batch_size.to_i
@@ -136,22 +141,30 @@ module ActiveRecord
       end
     end
 
-    # One given Hash or Array as a record, so its values are cast as an assignment casts them.
-    def self._import_record(row, names, extra_keys)
-      record = new
+    def self._check_import_row(row, names, extra_keys)
       if row.is_a?(Hash)
-        given = {}
-        row.each { |k, v| given[k.to_s] = v }
-        missing = names.reject { |c| given.key?(c) }
-        extra = extra_keys ? [] : given.keys.reject { |k| names.include?(k) }
+        given = row.keys.map { |k| k.to_s }
+        missing = names.reject { |c| given.include?(c) }
+        extra = extra_keys ? [] : given.reject { |k| names.include?(k) }
         raise ArgumentError, _import_mismatch(names, extra, missing, extra_keys) unless missing.empty? && extra.empty?
-        # Not a String name: the models' sidecars declare a Symbol, which Spinel takes at its word.
-        names.each { |c| record[c.to_sym] = given[c] }
-      else
-        raise ArgumentError, "Number of values (#{row.length}) exceeds number of columns (#{names.length})" if row.length > names.length
-        names.each_with_index { |c, i| record[c.to_sym] = row[i] }
+      elsif row.length > names.length
+        raise ArgumentError, "Number of values (#{row.length}) exceeds number of columns (#{names.length})"
       end
-      record
+    end
+
+    # One given Hash or Array as a record to validate, its values there before `after_initialize` runs.
+    def self._import_record(row, names)
+      attrs = {}
+      _import_given(row, names).each_with_index { |value, i| attrs[names[i].to_sym] = value }
+      new(attrs)
+    end
+
+    # The row's values in the columns' order.
+    def self._import_given(row, names)
+      return names.each_with_index.map { |_c, i| row[i] } unless row.is_a?(Hash)
+      given = {}
+      row.each { |k, v| given[k.to_s] = v }
+      names.map { |c| given[c] }
     end
 
     def self._import_mismatch(names, extra, missing, extra_keys)
@@ -163,21 +176,39 @@ module ActiveRecord
       "Hash key mismatch.\n\nWhen importing an array of hashes, all hashes must have the same keys.\nIf you have records that are missing some values, we recommend you either set default values\nfor the missing keys or group these records into batches by key set before importing.\n\nRequired keys: #{required}\nExtra keys: #{extra.map { |c| c.to_sym }.inspect}\nMissing keys: #{absent}\n"
     end
 
-    def self._import_tuple(record, all_names, names, stamps, now)
+    def self._import_record_values(record, names, stamps, now)
       record._settle_held_columns
-      key = primary_key.to_s
-      values = all_names.map do |c|
-        if !stamps.include?(c)
-          sql = record._import_value_sql(_resolve_attribute_alias(c))
-          c == key && sql == "NULL" ? _import_key_sql : sql
-        elsif !names.include?(c) || record._import_restamps?(c)
-          _import_stamp_sql(c, now)
-        else
-          sql = record._import_value_sql(c)
-          sql == "NULL" ? _import_stamp_sql(c, now) : sql
-        end
+      names.map do |c|
+        sql = stamps.include?(c) && record._import_restamps?(c) ? "NULL" : record._import_value_sql(c)
+        _import_filled_sql(c, sql, stamps, now)
       end
-      "(#{values.join(",")})"
+    end
+
+    def self._import_row_values(row, keys, names, stamps, now)
+      values = _import_given(row, keys)
+      names.each_with_index.map { |c, i| _import_filled_sql(c, _import_given_sql(c, values[i]), stamps, now) }
+    end
+
+    # What a NULL stands for: the key's default, the time a timestamp was not given.
+    def self._import_filled_sql(column, sql, stamps, now)
+      return sql unless sql == "NULL"
+      return _import_stamp_sql(column, now) if stamps.include?(column)
+      column == primary_key.to_s ? _import_key_sql : sql
+    end
+
+    # A given value as the column's type stores it, by the casts of the other bulk writes.
+    def self._import_given_sql(column, value)
+      return "NULL" if value.nil?
+      name = column.to_sym
+      type = schema_column_types[name]
+      json = type == :json || type == :jsonb || schema_json_coder_columns.include?(name)
+      return ActiveRecord.adapter.escape_value(JSON.generate(value)) if json
+      _written_sql(name, value.is_a?(Symbol) ? value.to_s : value)
+    end
+
+    def self._import_implied_sql(implied, stamps, now)
+      fresh = new
+      implied.map { |c| ",#{_import_filled_sql(c, fresh._import_value_sql(c), stamps, now)}" }.join
     end
 
     # Not NULL on PostgreSQL, which takes it as the value; `DEFAULT` is the sequence's next.

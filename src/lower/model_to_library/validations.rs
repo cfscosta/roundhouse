@@ -1755,12 +1755,11 @@ fn nil() -> Expr {
 /// The key slot holds none: nil, or the 0 a NOT NULL one starts from. Not the 0 of a nullable key, which was assigned.
 fn unset_key(key: &Symbol, table: Option<&crate::schema::Table>) -> Expr {
     let column = table.and_then(|t| t.columns.iter().find(|c| c.name == *key));
-    if column.is_some_and(|c| c.nullable) {
-        return send(ivar(key), "nil?", vec![]);
-    }
     let held = column.filter(|c| c.unset_until_assigned).map(super::schema::col_storage_name);
     match held {
+        // Not after the nullable arm: a held key counts as nullable, and Spinel's reader answers its 0.
         Some(storage) => send(ivar(&storage), "nil?", vec![]),
+        None if column.is_some_and(|c| c.nullable) => send(ivar(key), "nil?", vec![]),
         None => {
             let zero = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 0 } });
             bool_op(BoolOpKind::Or, send(ivar(key), "nil?", vec![]), send(ivar(key), "==", vec![zero]))

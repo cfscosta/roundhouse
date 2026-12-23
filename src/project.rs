@@ -10720,9 +10720,6 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActiveRecord::Encryption::Errors::EncryptedContentIntegrity",
     "ActiveRecord::Encryption::Errors::KeyProvider",
     "ActiveRecord::StaleObjectError",
-    // `runtime/gems/activerecord_import/activerecord_import.rb`.
-    "ActiveRecord::Import::MissingColumnError",
-    "ActiveRecord::Import::Result",
     // `runtime/ruby/active_record/preloading.rb`. The two-keyword call
     // lowers away; the class value does not ship on a strict target.
     "ActiveRecord::Associations::Preloader",

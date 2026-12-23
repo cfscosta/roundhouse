@@ -165,7 +165,9 @@ fn refusal(call: &Expr) -> Option<String> {
         return Some(format!("`{}` given a splat or a block is not modeled", method.as_str()));
     }
     for arg in args {
-        if matches!(&*arg.node, ExprNode::KeywordSplat { .. }) {
+        // The mark too: forwarding has put a splat's value in its place.
+        let erased = arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 && !matches!(&*arg.node, ExprNode::Hash { .. });
+        if erased || matches!(&*arg.node, ExprNode::KeywordSplat { .. }) {
             return Some(format!("`{}` given options whose names are not written out is not modeled", method.as_str()));
         }
         let ExprNode::Hash { entries, .. } = &*arg.node else {
