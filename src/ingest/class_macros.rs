@@ -225,8 +225,10 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                             items.extend(replay(&statement, &model.name, &mut defaults));
                         } else {
                             // At the call, not the gem's line: the model's body orders its statements by offset.
-                            if !matches!(&*statement.node, ExprNode::Assign { target: LValue::Const { .. }, .. }) {
-                                statement.span = expr.span;
+                            if let ExprNode::Assign { target: LValue::Const { .. }, value } = &mut *statement.node {
+                                place_captured(value, expr.span);
+                            } else {
+                                statement.span = if reads_captured(&statement, &prefix) { call_end(expr.span) } else { expr.span };
                             }
                             items.push(ModelBodyItem::Unknown { expr: statement, leading_comments: Vec::new(), leading_blank_line: false });
                         }
@@ -464,7 +466,9 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                     .iter()
                     .filter_map(|st| match &*st.node {
                         ExprNode::Assign { target: LValue::Const { path }, value } if path.len() == 1 && path[0].as_str().starts_with(prefix.as_str()) => {
-                            Some((path[0].clone(), value.clone()))
+                            let mut value = value.clone();
+                            place_captured(&mut value, expr.span);
+                            Some((path[0].clone(), value))
                         }
                         _ => None,
                     })
@@ -501,7 +505,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                     // At the call's end, not its start: the body places a captured value's constant at the value,
                     // inside the call, and a replayed statement (`self.default_attributes[:tier] = ROUNDHOUSE_…_1`)
                     // reads it.
-                    let at_end = Expr { span: Span { start: expr.span.end, ..expr.span }, ..st.clone() };
+                    let at_end = Expr { span: call_end(expr.span), ..st.clone() };
                     if is_ivar_write(st) { ivar_writes.push(at_end) } else { replays.push(at_end) }
                 }
                 let attribute_writes = run.out.iter().filter(|st| own_attribute_write(st)).count();
@@ -1478,6 +1482,29 @@ fn assigned_constants(app: &App, ancestors: &[ClassId]) -> HashMap<Symbol, Optio
         }
     }
     out
+}
+
+/// Where what a macro call computes stands in the class's body: after the call's own arguments, which it may read.
+fn call_end(call: Span) -> Span {
+    Span { start: call.end, ..call }
+}
+
+/// A captured value stands at the argument it is. One the macro computes is written in the macro's file, whose
+/// offsets order nothing in this body: it stands at the call's end.
+fn place_captured(value: &mut Expr, call: Span) {
+    if value.span.file != call.file {
+        value.span = call_end(call);
+    }
+}
+
+/// Whether `e` reads a constant an expansion assigned (`slot_prefix`).
+fn reads_captured(e: &Expr, prefix: &str) -> bool {
+    if matches!(&*e.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str().starts_with(prefix)) {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found |= reads_captured(c, prefix));
+    found
 }
 
 fn slot_prefix(class: &str) -> String {
