@@ -39,6 +39,21 @@ pub(crate) fn reads(model: &Model, attribute: &Symbol) -> bool {
     model.body.iter().any(|item| matches!(item, ModelBodyItem::Method { method, .. } if method.name.as_str() == options && method.receiver == crate::dialect::MethodReceiver::Class))
 }
 
+/// A declaration's item, and those written in its place.
+pub type Replaced = (ModelBodyItem, Vec<ModelBodyItem>);
+
+/// The model with each declaration back where its methods were written, every other item as the later passes left it.
+pub(crate) fn as_declared(app: &App, model: &Model) -> Option<Model> {
+    let (_, replaced) = app.paperclip_sources.iter().find(|(name, _)| *name == model.name)?;
+    let mut model = model.clone();
+    for (declaration, written) in replaced {
+        let at = model.body.iter().position(|item| written.contains(item)).unwrap_or(model.body.len());
+        model.body.retain(|item| !written.contains(item));
+        model.body.insert(at.min(model.body.len()), declaration.clone());
+    }
+    Some(model)
+}
+
 pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     if !locked(app) {
         return;
@@ -46,11 +61,10 @@ pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     let schema = app.schema.clone();
     let mut declared = Vec::new();
     for model in &mut app.models {
-        let before = model.body.clone();
-        let count = declared.len();
-        expand_model(model, &schema, &mut declared);
-        if declared.len() > count {
-            app.paperclip_sources.push((model.name.clone(), before));
+        let mut replaced = Vec::new();
+        expand_model(model, &schema, &mut declared, &mut replaced);
+        if !replaced.is_empty() {
+            app.paperclip_sources.push((model.name.clone(), replaced));
         }
     }
     if declared.is_empty() {
@@ -90,7 +104,7 @@ pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     app.boot_program.splice(0..0, boot);
 }
 
-fn expand_model(model: &mut Model, schema: &crate::schema::Schema, declared: &mut Vec<Diagnostic>) {
+fn expand_model(model: &mut Model, schema: &crate::schema::Schema, declared: &mut Vec<Diagnostic>, replaced: &mut Vec<Replaced>) {
     let calls: Vec<(usize, String, Option<Expr>, crate::span::Span)> = model
         .body
         .iter()
@@ -146,15 +160,15 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, declared: &mu
         ));
     }
     for (at, items) in additions.into_iter().rev() {
-        model.body.splice(at..=at, items);
+        replaced.push((model.body.splice(at..=at, items.clone()).next().expect("the declaration's item"), items));
     }
-    expand_validators(model, schema);
+    expand_validators(model, schema, replaced);
 }
 
 /// `validates_attachment_content_type`, `_size` and `_presence`, `validates_attachment` and
 /// `do_not_validate_attachment_file_type`, each for the attachments whose reader is written here. A declaration whole in
 /// the forms below becomes a `validate` where it stood; any other keeps its error.
-fn expand_validators(model: &mut Model, schema: &crate::schema::Schema) {
+fn expand_validators(model: &mut Model, schema: &crate::schema::Schema, replaced: &mut Vec<Replaced>) {
     let mut additions: Vec<(usize, Vec<ModelBodyItem>)> = Vec::new();
     let mut count = 0;
     for (at, item) in model.body.iter().enumerate() {
@@ -193,7 +207,7 @@ fn expand_validators(model: &mut Model, schema: &crate::schema::Schema) {
         }
     }
     for (at, items) in additions.into_iter().rev() {
-        model.body.splice(at..=at, items);
+        replaced.push((model.body.splice(at..=at, items.clone()).next().expect("the declaration's item"), items));
     }
 }
 
@@ -272,8 +286,8 @@ fn validator(model: &Model, name: &str, kind: &Kind, options: &[(Symbol, Expr)],
         }
     }
     // What the gem fills into a message, passed where the message asks for it.
-    let text = options.iter().find_map(|(k, v)| match &*v.node {
-        ExprNode::Lit { value: Literal::Str { value } } if k.as_str() == "message" => Some(value.clone()),
+    let text = given.iter().find_map(|(slot, v)| match &*v.node {
+        ExprNode::Lit { value: Literal::Str { value } } if message.as_ref() == Some(slot) => Some(value.clone()),
         _ => None,
     });
     let filled = |pairs: &[(&str, String)]| {
@@ -314,16 +328,22 @@ fn validator(model: &Model, name: &str, kind: &Kind, options: &[(Symbol, Expr)],
             if within.is_some() && checks.len() > 1 {
                 return None;
             }
+            // Of a Range, the gem takes the end that bounds.
+            let bound_of = |key: &str, slot: &str| match given.iter().any(|(s, v)| s == slot && matches!(&*v.node, ExprNode::Range { .. })) {
+                true if key.starts_with("less") => format!("{slot}.max"),
+                true => format!("{slot}.min"),
+                false => slot.to_string(),
+            };
             let human = |bound: Option<String>| bound.map_or("\"\"".to_string(), |b| format!("Paperclip.human_size({b})"));
-            let least = within.map(|s| format!("{s}.min")).or_else(|| of("greater_than_or_equal_to").or_else(|| of("greater_than")).map(str::to_string));
-            let most = within.map(|s| format!("{s}.max")).or_else(|| of("less_than_or_equal_to").or_else(|| of("less_than")).map(str::to_string));
+            let least = within.map(|s| format!("{s}.min")).or_else(|| ["greater_than_or_equal_to", "greater_than"].iter().find_map(|key| of(key).map(|slot| bound_of(key, slot))));
+            let most = within.map(|s| format!("{s}.max")).or_else(|| ["less_than_or_equal_to", "less_than"].iter().find_map(|key| of(key).map(|slot| bound_of(key, slot))));
             // In the gem's order, whatever the declaration's.
             let mut bounds: Vec<(&str, &str, String)> = Vec::new();
             for (key, operator) in [("less_than", "<"), ("less_than_or_equal_to", "<="), ("greater_than", ">"), ("greater_than_or_equal_to", ">=")] {
                 match (within, key) {
                     (Some(slot), "less_than_or_equal_to") => bounds.push(("in_between", operator, format!("{slot}.max"))),
                     (Some(slot), "greater_than_or_equal_to") => bounds.push(("in_between", operator, format!("{slot}.min"))),
-                    _ => bounds.extend(of(key).map(|slot| (key, operator, slot.to_string()))),
+                    _ => bounds.extend(of(key).map(|slot| (key, operator, bound_of(key, slot)))),
                 }
             }
             for (kind, operator, bound) in bounds {
@@ -369,10 +389,10 @@ fn condition(value: Expr) -> Option<Expr> {
             Some(Expr::new(span, ExprNode::Send { recv: None, method: name.clone(), args: vec![], block: None, parenthesized: false }))
         }
         ExprNode::Lambda { params, body, .. } if params.len() <= 1 => {
-            // A `return` would leave the validation's method, and a block's own name is not the record's.
+            // A `return` or `next` would leave the validation's method, and a block's own name is not the record's.
             fn bars(e: &Expr, param: Option<&Symbol>) -> bool {
                 let mut barred = match &*e.node {
-                    ExprNode::Return { .. } => true,
+                    ExprNode::Return { .. } | ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Redo | ExprNode::Retry => true,
                     ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => param.is_some_and(|p| {
                         params.contains(p)
                             || rest_param.as_ref() == Some(p)

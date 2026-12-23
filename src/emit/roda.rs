@@ -303,8 +303,8 @@ fn emit_models(app: &App) -> Vec<EmittedFile> {
                 naming::snake_case(m.name.0.as_str())
             )),
             // Not the reader written for a `has_attached_file`, whose runtime this tree does not ship.
-            content: match app.paperclip_sources.iter().find(|(name, _)| *name == m.name) {
-                Some((_, body)) => model_for(&Model { body: body.clone(), ..m.clone() }, &app.schema),
+            content: match crate::ingest::paperclip::as_declared(app, m) {
+                Some(declared) => model_for(&declared, &app.schema),
                 None => model_for(m, &app.schema),
             },
         })

@@ -78,18 +78,20 @@ fn a_default_that_reads_a_local_is_reported() {
 #[test]
 fn a_condition_that_returns_is_not_taken() {
     let errors = app()
-        .write("app/models/pic.rb", "class Pic < ApplicationRecord\n  has_attached_file :photo\n  validates_attachment_size :photo, less_than: 4, if: -> { return true }\nend\n")
+        .write("app/models/pic.rb", "class Pic < ApplicationRecord\n  has_attached_file :photo\n  validates_attachment_size :photo, less_than: 4, if: -> { return true }\n  validates_attachment_presence :photo, if: -> { next true }\nend\n")
         .check_errors();
-    assert!(errors.iter().any(|e| e.contains("validates_attachment_size")), "{errors:#?}");
+    for refused in ["validates_attachment_size", "validates_attachment_presence"] {
+        assert!(errors.iter().any(|e| e.contains(refused)), "{refused}: {errors:#?}");
+    }
 }
 
 /// Roda's tree has neither the gem nor its runtime: each declaration stays for a person to convert, as it was written.
 #[test]
 fn a_roda_tree_keeps_the_declarations_to_convert() {
-    let model = "class Upload < ApplicationRecord\n  has_attached_file :photo\n  validates_attachment_size :photo, less_than: 40\n  do_not_validate_attachment_file_type :photo\n\n  def photo?\n    true\n  end\nend\n";
+    let model = "class Upload < ApplicationRecord\n  has_attached_file :photo\n  to_param :photo_file_name\n  validates_attachment_size :photo, less_than: 40\n  do_not_validate_attachment_file_type :photo\n\n  def photo?\n    true\n  end\nend\n";
     let (emitted, _) = app().write("app/models/upload.rb", model).emit(roundhouse::project::BuildTarget::Roda);
     let upload = std::fs::read_to_string(emitted.join("models/upload.rb")).unwrap();
-    for kept in ["# ROUNDHOUSE-TODO: unconverted: has_attached_file", "# ROUNDHOUSE-TODO: unconverted: validates_attachment_size", "# ROUNDHOUSE-TODO: unconverted: do_not_validate_attachment_file_type", "def photo?"] {
+    for kept in ["# ROUNDHOUSE-TODO: unconverted: has_attached_file", "# ROUNDHOUSE-TODO: unconverted: validates_attachment_size", "# ROUNDHOUSE-TODO: unconverted: do_not_validate_attachment_file_type", "def photo?", "def to_param"] {
         assert!(upload.contains(kept), "{kept}: {upload}");
     }
     assert!(!upload.contains("Paperclip::"), "{upload}");

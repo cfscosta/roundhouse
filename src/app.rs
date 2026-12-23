@@ -235,9 +235,9 @@ pub struct App {
     /// Each `has_attached_file` whose reader `ingest::paperclip` wrote, as the error that says what it does not do.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paperclip_attachments: Vec<crate::diagnostic::Diagnostic>,
-    /// The body of each such model as the app wrote it, for a target that converts the declarations by hand (Roda).
+    /// Each such model's declarations and what was written for them, for a target that leaves them to a person (Roda).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paperclip_sources: Vec<(crate::ident::ClassId, Vec<crate::dialect::ModelBodyItem>)>,
+    pub paperclip_sources: Vec<(crate::ident::ClassId, Vec<crate::ingest::paperclip::Replaced>)>,
     /// `RouteHelpers` methods a gem's load generates from its route tables (Devise's `new_session_path(resource_or_scope)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generated_route_helpers: Vec<crate::dialect::MethodDef>,

@@ -475,14 +475,19 @@ module ActiveSupport
     # winning.
     unless kind.nil?
       values = { "attribute" => human, "model" => names.key?("__model") ? names["__model"].to_s : "" }
+      values["value"] = options["__value"].to_s if options.key?("__value")
       options.each { |key, value| values[key] = value }
       text = interpolate(template, values)
     end
+    # Rails compares an error's options without these.
+    implied = 0
+    implied += 1 if options.key?("message")
+    implied += 1 if options.key?("__value")
     full = text
     unless name == "base"
       full = before + human + between + text + after
     end
-    ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.empty? || (options.length == 1 && options.key?("message")))
+    ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.length == implied)
   end
 
   # I18n's interpolation, in one pass as its `gsub` makes: each `%{name}`

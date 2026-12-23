@@ -20,9 +20,16 @@ pub(crate) fn app() -> emit_and_run::Overlay {
     errors.add(:base, :closed, message: "All shut") if name == "base"
     errors.add(:weight, :too_big, message: "over %{count}", count: 3) if name == "counted"
     errors.add(:weight, :odd, message: "bad %{value}") if name == "valued"
+    errors.add(:weight, :odd, message: told_value) if name == "computed"
+    errors.add(:base, :closed, message: "got <%{value}>") if name == "whole"
+    errors.add(:weight, :odd, message: "bad %{value}", count: lighten) if name == "late"
     errors.add(:name, :worded, message: "not this") if name == "translated"
     errors.add(:weight, :worded, message: "but this") if name == "untranslated"
     errors.add(:weight, :too_big, count: lighten, message: "over #{weight}") if name == "ordered"
+  end
+
+  def told_value
+    "saw %{value}"
   end
 
   def lighten
@@ -47,6 +54,12 @@ check "one a method answers", told.call("called"), [["Weight must be under 5"], 
 check "on the record", told.call("base"), [["All shut"], [:closed]]
 check "with an interpolation", told.call("counted"), [["Weight over 3"], [:too_big]]
 check "the attribute's value", told.call("valued"), [["Weight bad 5"], [:odd]]
+check "in a computed message", told.call("computed"), [["Weight saw 5"], [:odd]]
+check "of the record, none", told.call("whole"), [["got <>"], [:closed]]
+check "read after the options", told.call("late"), [["Weight bad 3"], [:odd]]
+odd = Parcel.new(name: "valued", weight: 5)
+odd.valid?
+check "and is no option of the error", odd.errors.added?(:weight, :odd), true
 check "the model's own text for the attribute is first", told.call("translated"), [["Name in the locale"], [:worded]]
 check "but not its text for any", told.call("untranslated"), [["Weight but this"], [:worded]]
 check "the options run in their order", told.call("ordered"), [["Weight over 3"], [:too_big]]

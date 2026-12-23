@@ -38,6 +38,8 @@ pub(crate) fn app() -> emit_and_run::Overlay {
   validates_attachment_content_type :photo, content_type: ["image/png"], not: ["text/plain"], message: "is no %{attribute}, only %{types}", if: ->(r) { r.photo_file_name == "both" }
   validates_attachment_content_type :photo, content_type: [], if: ->(r) { r.photo_file_name == "any" }
   validates_attachment_size :photo, greater_than: 50, less_than: 40, message: "%{count} of %{min} to %{max}, not %{value}", if: -> { photo_file_name == "size" }
+  range_message = "under %{count}"
+  validates_attachment_size :photo, less_than: 1..40, message: range_message, if: -> { photo_file_name == "range" }
   validates_attachment :photo, presence: { if: :never? }, if: :missing?
 
   def never?
@@ -105,6 +107,7 @@ stray = ->(name, type, size) { errors.call(Stray.new(photo_file_name: name, phot
 check "allowed and refused each say so", stray.call("both", "text/plain", 1), ["Photo content type is no Photo content type, only image/png", "Photo content type is no Photo content type, only text/plain", "Photo is no Photo content type, only image/png", "Photo is no Photo content type, only text/plain"]
 check "an empty list allows all", stray.call("any", "text/plain", 1), []
 check "both bounds, in the gem's order", stray.call("size", "a/b", 45), ["Photo 40 Bytes of 50 Bytes to 40 Bytes, not 45", "Photo file size 40 Bytes of 50 Bytes to 40 Bytes, not 45", "Photo 50 Bytes of 50 Bytes to 40 Bytes, not 45", "Photo file size 50 Bytes of 50 Bytes to 40 Bytes, not 45"]
+check "a Range's end is the bound", [stray.call("range", "a/b", 39), stray.call("range", "a/b", 40)], [[], ["Photo under 40 Bytes", "Photo file size under 40 Bytes"]]
 check "the outer condition is the one", stray.call(nil, "none", 1), ["Photo can't be blank"]
 
 scan = Scan.create!(photo_file_name: "a.tar.gz", photo_updated_at: at)
