@@ -340,7 +340,24 @@ module Turbo
         streamable.nil? || streamable == false || (streamable.is_a?(String) && streamable.strip.empty?)
       end
       return nil if parts.empty?
-      Broadcasts.record(action: :refresh, stream: Turbo::Streams::StreamName.stream_name_from(parts), target: "", html: "")
+      attr_html = +""
+      attributes.each do |key, val|
+        next if val.nil? || val == false
+        k = key.to_s.tr("_", "-")
+        v = (val == true ? k : val.to_s)
+          .gsub("&", "&amp;")
+          .gsub("\"", "&quot;")
+          .gsub("<", "&lt;")
+          .gsub(">", "&gt;")
+        attr_html << " #{k}=\"#{v}\""
+      end
+      Broadcasts.record(
+        action: :refresh,
+        stream: Turbo::Streams::StreamName.stream_name_from(parts),
+        target: "",
+        html: "",
+        attributes: attr_html
+      )
     end
 
     def self.broadcast_refresh_later_to(*streamables, **attributes)
