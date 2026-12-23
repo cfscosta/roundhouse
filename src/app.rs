@@ -235,6 +235,9 @@ pub struct App {
     /// Each `has_attached_file` whose reader `ingest::paperclip` wrote, as the error that says what it does not do.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paperclip_attachments: Vec<crate::diagnostic::Diagnostic>,
+    /// Some attachment's files are stored by the emitted app (`runtime/gems/paperclip/storing.rb`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paperclip_stores: bool,
     /// Each such model's declarations and what was written for them, for a target that leaves them to a person (Roda).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paperclip_sources: Vec<(crate::ident::ClassId, Vec<crate::ingest::paperclip::Replaced>)>,
@@ -1630,6 +1633,7 @@ impl App {
             gem_route_gaps: Vec::new(),
             sitemap_gaps: Vec::new(),
             paperclip_attachments: Vec::new(),
+            paperclip_stores: false,
             paperclip_sources: Vec::new(),
             generated_route_helpers: Vec::new(),
             importmap: None,

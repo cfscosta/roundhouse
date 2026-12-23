@@ -1307,6 +1307,10 @@ mod errors_message;
 mod paperclip_app;
 #[path = "spinel_toolchain/paperclip.rs"]
 mod paperclip;
+#[path = "support/paperclip_store_app.rs"]
+mod paperclip_store_app;
+#[path = "spinel_toolchain/paperclip_store.rs"]
+mod paperclip_store;
 #[path = "spinel_toolchain/count_column.rs"]
 mod count_column;
 #[path = "support/optimistic_locking_app.rs"]
