@@ -202,6 +202,10 @@ mod core_ext_calls;
 mod to_json_escapes_app;
 #[path = "spinel_toolchain/to_json_escapes.rs"]
 mod to_json_escapes;
+#[path = "support/helper_escaping_app.rs"]
+mod helper_escaping_app;
+#[path = "spinel_toolchain/helper_escaping.rs"]
+mod helper_escaping;
 #[path = "support/view_component_gem.rs"]
 mod view_component_gem;
 #[path = "spinel_toolchain/view_component.rs"]

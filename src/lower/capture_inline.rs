@@ -21,7 +21,9 @@
 use crate::expr::{Expr, ExprNode, LValue};
 use crate::ident::{Symbol, VarId};
 
-pub(crate) fn rewrite_node(expr: &mut Expr) {
+/// `escapes`: the target's Strings carry Rails' mark at run time (`App::native_object_extend`), so what the block
+/// hands over is escaped unless marked, and what it built is marked. Elsewhere the text is taken as it is.
+pub(crate) fn rewrite_node(expr: &mut Expr, escapes: bool) {
     let is_capture = matches!(
         &*expr.node,
         ExprNode::Send { recv: None, method, args, block: Some(block), .. }
@@ -38,8 +40,11 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     let ExprNode::Lambda { body, .. } = &*block.node else { unreachable!() };
     let cap = Symbol::from("_cap");
     let mut body = body.clone();
-    let appended = rewrite_concats(&mut body, &cap);
-    let read = Expr::new(span, ExprNode::Var { id: VarId(0), name: cap.clone() });
+    let appended = rewrite_concats(&mut body, &cap, escapes);
+    let mut read = Expr::new(span, ExprNode::Var { id: VarId(0), name: cap.clone() });
+    if escapes {
+        read = send(Some(read), "html_safe", vec![], span);
+    }
     let assign_cap = |value: Expr| {
         Expr::new(
             span,
@@ -64,7 +69,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
             _ => vec![body.clone()],
         };
         let value = stmts.pop().expect("non-empty");
-        stmts.push(assign_cap(to_s_call(value, span)));
+        stmts.push(assign_cap(captured_text(value, span, escapes)));
         stmts.push(read);
         *expr.node = ExprNode::Seq { exprs: stmts };
         return;
@@ -76,17 +81,18 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     *expr.node = ExprNode::Seq { exprs: vec![init, body, read] };
 }
 
-fn to_s_call(e: Expr, span: crate::span::Span) -> Expr {
-    Expr::new(
-        span,
-        ExprNode::Send {
-            recv: Some(e),
-            method: Symbol::from("to_s"),
-            args: vec![],
-            block: None,
-            parenthesized: true,
-        },
-    )
+fn send(recv: Option<Expr>, method: &str, args: Vec<Expr>, span: crate::span::Span) -> Expr {
+    Expr::new(span, ExprNode::Send { recv, method: Symbol::from(method), args, block: None, parenthesized: true })
+}
+
+fn captured_text(e: Expr, span: crate::span::Span, escapes: bool) -> Expr {
+    // Marked as it is written: `html_escape` would hand it straight back.
+    let marked = matches!(&*e.node, ExprNode::Send { recv: Some(_), method, args, .. } if method.as_str() == "html_safe" && args.is_empty());
+    if !escapes || marked {
+        return send(Some(e), "to_s", vec![], span);
+    }
+    let helpers = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] });
+    send(Some(helpers), "html_escape", vec![e], span)
 }
 
 /// Rewrite `concat(...)` / `ActionView::ViewHelpers.concat(...)` inside a
@@ -94,13 +100,13 @@ fn to_s_call(e: Expr, span: crate::span::Span) -> Expr {
 /// variable, returning `true` when at least one `concat` was rewritten.
 /// Leaves the surrounding `ActionView::ViewHelpers.capture { ... }` intact so
 /// the accumulator stays block-scoped and works in expression position.
-pub(crate) fn inline_concats_in_lambda(block: &mut Expr, cap: Symbol) -> bool {
+pub(crate) fn inline_concats_in_lambda(block: &mut Expr, cap: Symbol, escapes: bool) -> bool {
     let ExprNode::Lambda { body, .. } = &mut *block.node else {
         return false;
     };
     let span = block.span;
     let mut inner = body.clone();
-    if !rewrite_concats(&mut inner, &cap) {
+    if !rewrite_concats(&mut inner, &cap, escapes) {
         return false;
     }
     let init = Expr::new(
@@ -117,7 +123,7 @@ pub(crate) fn inline_concats_in_lambda(block: &mut Expr, cap: Symbol) -> bool {
 
 /// Answers whether any `concat` was rewritten — the caller needs that
 /// to decide between the buffer and the block's return value.
-fn rewrite_concats(e: &mut Expr, cap: &Symbol) -> bool {
+fn rewrite_concats(e: &mut Expr, cap: &Symbol, escapes: bool) -> bool {
     // Do not reach into an inner `capture` block: its `concat` belongs to the
     // inner capture, which rewrites itself bottom-up.
     if matches!(
@@ -128,7 +134,7 @@ fn rewrite_concats(e: &mut Expr, cap: &Symbol) -> bool {
     }
     let mut found = false;
     e.node.for_each_child_mut(&mut |c| {
-        if rewrite_concats(c, cap) {
+        if rewrite_concats(c, cap, escapes) {
             found = true;
         }
     });
@@ -157,23 +163,14 @@ fn rewrite_concats(e: &mut Expr, cap: &Symbol) -> bool {
     let node = std::mem::replace(&mut *e.node, ExprNode::Seq { exprs: vec![] });
     let ExprNode::Send { args, .. } = node else { unreachable!() };
     let arg = args.into_iter().next().unwrap();
-    let to_s = Expr::new(
-        span,
-        ExprNode::Send {
-            recv: Some(arg),
-            method: Symbol::from("to_s"),
-            args: vec![],
-            block: None,
-            parenthesized: false,
-        },
-    );
+    let text = captured_text(arg, span, escapes);
     let cap_ref = Expr::new(span, ExprNode::Var { id: VarId(0), name: cap.clone() });
     let concat = Expr::new(
         span,
         ExprNode::Send {
             recv: Some(cap_ref),
             method: Symbol::from("+"),
-            args: vec![to_s],
+            args: vec![text],
             block: None,
             parenthesized: false,
         },
