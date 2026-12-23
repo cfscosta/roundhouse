@@ -56,4 +56,5 @@ fn active_supports_tests_match_their_ledger() {
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "{text}");
     assert!(text.contains("activesupport/test/number_helper_test.rb: 24/24 pass"), "{text}");
+    assert!(text.contains("test/cases/signed_global_id_test.rb: 27/27 pass"), "{text}");
 }
