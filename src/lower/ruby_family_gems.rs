@@ -88,6 +88,7 @@ pub fn without_unshipped_gems(app: &App, target: BuildTarget) -> Option<App> {
         .map(|gem| (gem, "only the ruby and jruby trees ship"))
         .chain(spin_packaged.iter().map(|gem| (gem, "only the ruby, jruby and spinel trees ship")))
         .filter(|((root, _, _), _)| !(target == BuildTarget::Spinel && matches!(*root, "Faye" | "EventMachine")))
+        .filter(|((root, _, _), _)| !crate::lower::gem_refusal::app_defines_root(app, root))
         .filter(|((root, _, _), _)| crate::lower::gem_refusal::mentions(app, root))
         .collect();
     let audits = target != BuildTarget::Spinel && app.models.iter().any(|m| m.body.iter().any(is_audit_macro));
@@ -114,4 +115,22 @@ pub fn without_unshipped_gems(app: &App, target: BuildTarget) -> Option<App> {
         );
     }
     Some(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn app_owned_class_sharing_gem_root_is_not_refused() {
+        let tree: std::collections::HashMap<PathBuf, Vec<u8>> = [
+            (PathBuf::from("app/models/ed25519.rb"), b"class Ed25519\n  def self.value\n    42\n  end\nend\n".to_vec()),
+            (PathBuf::from("app/models/caller.rb"), b"class Caller\n  def self.run\n    ::Ed25519.value\n  end\nend\n".to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        let app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
+        assert!(without_unshipped_gems(&app, BuildTarget::Python).is_none());
+    }
 }
