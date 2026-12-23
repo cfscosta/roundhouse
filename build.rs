@@ -124,15 +124,66 @@ fn embed_runtime_files() {
         .expect("write runtime_files.rs");
     // The browser analyzer also needs framework and Spinel shim
     // declarations. Exclude emit scaffolds and tests from its table.
-    let ruby = entries.iter().filter(|(path, _)| {
+    let ruby: Vec<_> = entries.iter().filter(|(path, _)| {
         (path.starts_with("runtime/ruby/") || path.starts_with("runtime/spinel/"))
             && path.ends_with(".rb")
             && !path
                 .split('/')
                 .any(|part| part == "test" || part == "scaffold")
-    });
-    std::fs::write(dest.join("runtime_const_sources.rs"), runtime_table(ruby))
+    }).collect();
+    std::fs::write(dest.join("runtime_const_sources.rs"), runtime_table(ruby.iter().copied()))
         .expect("write runtime_const_sources.rs");
+    let mut declarations = String::from("&[\n");
+    for (rel, abs) in ruby {
+        let text = std::fs::read_to_string(abs).expect("read a runtime file");
+        writeln!(declarations, "    ({rel:?}, {:?}),", without_method_bodies(&text)).expect("format a runtime file");
+    }
+    declarations.push_str("]\n");
+    std::fs::write(dest.join("runtime_declarations.rs"), declarations).expect("write runtime_declarations.rs");
+}
+
+/// `text` with every multi-line `def` emptied. Goes by layout, an `end` at the
+/// indent of its `def`: `method_bodies_declare_no_constant` holds that to the
+/// parsed original for each runtime file.
+fn without_method_bodies(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() / 4);
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        out.push_str(line);
+        out.push('\n');
+        let code = line.trim_start();
+        let Some(signature) = code.strip_prefix("def ") else { continue };
+        if is_whole_def(signature) {
+            continue;
+        }
+        let end = format!("{}end", &line[..line.len() - code.len()]);
+        let mut rest = lines.clone();
+        if let Some(found) = rest.find(|l| l.strip_prefix(&end).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))) {
+            out.push_str(found);
+            out.push('\n');
+            lines = rest;
+        }
+    }
+    out
+}
+
+/// Whether the line of `def <signature>` holds all of it: `def a; 1; end`, `def a = 1`.
+fn is_whole_def(signature: &str) -> bool {
+    let code = signature.trim_end();
+    if code.ends_with(" end") || code.ends_with(";end") {
+        return true;
+    }
+    let head = code.find(['(', ' ']).unwrap_or(code.len());
+    let mut rest = &code[head..];
+    if rest.starts_with('(') {
+        let mut depth = 0;
+        let close = rest.find(|c| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            depth == 0
+        });
+        rest = close.map_or("", |at| &rest[at + 1..]);
+    }
+    rest.trim_start().starts_with("= ")
 }
 
 fn runtime_table<'a>(entries: impl Iterator<Item = &'a (String, PathBuf)>) -> String {
