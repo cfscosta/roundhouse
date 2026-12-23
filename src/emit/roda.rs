@@ -302,7 +302,11 @@ fn emit_models(app: &App) -> Vec<EmittedFile> {
                 "models/{}.rb",
                 naming::snake_case(m.name.0.as_str())
             )),
-            content: model_for(m, &app.schema),
+            // Not the reader written for a `has_attached_file`, whose runtime this tree does not ship.
+            content: match app.paperclip_sources.iter().find(|(name, _)| *name == m.name) {
+                Some((_, body)) => model_for(&Model { body: body.clone(), ..m.clone() }, &app.schema),
+                None => model_for(m, &app.schema),
+            },
         })
         .collect()
 }
@@ -550,14 +554,6 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                     "  # ROUNDHOUSE-TODO: unconverted scope :{} (map to a Sequel dataset method)",
                     scope.name
                 ));
-            }
-            // Written for a `has_attached_file`, over a runtime this tree does not ship: the declaration instead, once.
-            ModelBodyItem::Method { method, .. } if crate::ingest::paperclip::written(model, method) => {
-                if let Some((name, options)) = crate::ingest::paperclip::declaration(method) {
-                    for l in format!("has_attached_file :{name}, {}", emit_expr(options)).lines() {
-                        lines.push(format!("  # ROUNDHOUSE-TODO: unconverted: {l}"));
-                    }
-                }
             }
             ModelBodyItem::Method { method, .. } => {
                 // Plain instance methods carry over verbatim — Sequel

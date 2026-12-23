@@ -447,14 +447,18 @@ module ActiveSupport
   # "ar_messages" or "am_messages" (<scope>.errors.messages.<kind>),
   # "attributes.<attr>" (errors.attributes.<attr>.<kind>) and "messages"
   # (errors.messages.<kind>), each with ".one" / ".other" / ".zero" plural
-  # forms. A String `message` is used as given. The attribute is named by
+  # forms. A String `message` is used as given; `options["message"]` stands
+  # in for all but the model's own text for that attribute, as in Rails.
+  # The attribute is named by
   # the model's translated names (`names`), else humanized. Answers the
   # error's detail; the call site pushes it and its full message onto the
   # record's errors.
   def self.error_detail(name, kind, message, options, site, names, overrides, before, between, after)
     count = options["count"]
-    if kind.nil? || !message.nil?
+    if kind.nil?
       template = message.to_s
+    elsif options.key?("message")
+      template = error_template(overrides, name + "." + kind, count) || options["message"].to_s
     else
       scoped = overrides["__scope"] == "activemodel" ? "am_messages" : "ar_messages"
       template = error_template(overrides, name + "." + kind, count) ||
@@ -478,7 +482,7 @@ module ActiveSupport
     unless name == "base"
       full = before + human + between + text + after
     end
-    ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.empty?)
+    ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.empty? || (options.length == 1 && options.key?("message")))
   end
 
   # I18n's interpolation, in one pass as its `gsub` makes: each `%{name}`

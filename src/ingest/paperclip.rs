@@ -39,32 +39,6 @@ pub(crate) fn reads(model: &Model, attribute: &Symbol) -> bool {
     model.body.iter().any(|item| matches!(item, ModelBodyItem::Method { method, .. } if method.name.as_str() == options && method.receiver == crate::dialect::MethodReceiver::Class))
 }
 
-/// The attachment and options of a method written here to hold them.
-pub(crate) fn declaration(method: &crate::dialect::MethodDef) -> Option<(&str, &Expr)> {
-    let name = method.name.as_str().strip_prefix('_')?.strip_suffix("_attachment_options")?;
-    match &*method.body.node {
-        ExprNode::OpAssign { value, .. } => Some((name, value)),
-        ExprNode::Seq { exprs } => match exprs.as_slice() {
-            [only] => match &*only.node {
-                ExprNode::OpAssign { value, .. } => Some((name, value)),
-                _ => None,
-            },
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Whether the method was written here for one of the model's attachments.
-pub(crate) fn written(model: &Model, method: &crate::dialect::MethodDef) -> bool {
-    let own = method.name.as_str();
-    model.body.iter().any(|item| {
-        let ModelBodyItem::Method { method: holder, .. } = item else { return false };
-        let Some((name, _)) = declaration(holder) else { return false };
-        own == holder.name.as_str() || own.strip_suffix(['?', '=']).unwrap_or(own) == name || own.starts_with(&format!("_validate_{name}_attachment_"))
-    })
-}
-
 pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     if !locked(app) {
         return;
@@ -72,7 +46,12 @@ pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     let schema = app.schema.clone();
     let mut declared = Vec::new();
     for model in &mut app.models {
+        let before = model.body.clone();
+        let count = declared.len();
         expand_model(model, &schema, &mut declared);
+        if declared.len() > count {
+            app.paperclip_sources.push((model.name.clone(), before));
+        }
     }
     if declared.is_empty() {
         return;
@@ -250,6 +229,8 @@ fn combined(options: Vec<(Symbol, Expr)>) -> Option<Vec<(Kind, Vec<(Symbol, Expr
             ExprNode::Hash { .. } => options_of(std::slice::from_ref(value))?,
             _ => return None,
         };
+        // The outer condition takes the place of the validator's own, as the gem merges them.
+        own.retain(|(k, _)| !conditions.iter().any(|(outer, _)| outer == k));
         own.extend(conditions.iter().cloned());
         out.push((kind, own));
     }
@@ -290,7 +271,20 @@ fn validator(model: &Model, name: &str, kind: &Kind, options: &[(Symbol, Expr)],
             _ => return None,
         }
     }
-    let says = |default: &str| message.clone().unwrap_or_else(|| default.to_string());
+    // What the gem fills into a message, passed where the message asks for it.
+    let text = options.iter().find_map(|(k, v)| match &*v.node {
+        ExprNode::Lit { value: Literal::Str { value } } if k.as_str() == "message" => Some(value.clone()),
+        _ => None,
+    });
+    let filled = |pairs: &[(&str, String)]| {
+        let mut out = message.as_ref().map(|m| format!(", message: {m}")).unwrap_or_default();
+        for (name, value) in pairs {
+            if text.as_ref().is_some_and(|t| t.contains(&format!("%{{{name}}}"))) {
+                out.push_str(&format!(", {name}: {value}"));
+            }
+        }
+        out
+    };
     let method = format!("_validate_{name}_attachment_{count}");
     let body = match kind {
         Kind::Presence => format!("    errors.add(:{name}, :blank{}) if {name}.blank?\n", message.as_ref().map(|m| format!(", message: {m}")).unwrap_or_default()),
@@ -299,13 +293,15 @@ fn validator(model: &Model, name: &str, kind: &Kind, options: &[(Symbol, Expr)],
                 return None;
             }
             let column = format!("{name}_content_type");
-            let bad = checks
-                .iter()
-                .map(|(key, slot)| format!("{}Paperclip.type_among?(value, [{slot}].flatten)", if *key == "not" { "" } else { "!" }))
-                .collect::<Vec<_>>()
-                .join(" || ");
-            let says = says("\"is invalid\"");
-            format!("    value = {column}\n    return if value.nil?\n    if {bad}\n      errors.add(:{column}, :invalid, message: {says})\n      errors.add(:{name}, {says})\n    end\n")
+            let mut lines = format!("    value = {column}\n    return if value.nil?\n");
+            // The gem asks the allowed ones first, then the refused, and each says so.
+            for (key, holds) in [("content_type", "unless Paperclip.type_allowed?"), ("not", "if Paperclip.type_among?")] {
+                let Some((_, slot)) = checks.iter().find(|(k, _)| *k == key) else { continue };
+                let extra = filled(&[("types", format!("Paperclip.type_names([{slot}].flatten)")), ("value", "value".to_string())]);
+                lines.push_str(&format!("    errors.add(:{column}, :invalid{extra}) {holds}(value, [{slot}].flatten)\n"));
+            }
+            lines.push_str(&format!("    errors[:{column}].each {{ |said| errors.add(:{name}, said) }}\n"));
+            lines
         }
         Kind::Size => {
             if checks.is_empty() {
@@ -313,23 +309,38 @@ fn validator(model: &Model, name: &str, kind: &Kind, options: &[(Symbol, Expr)],
             }
             let column = format!("{name}_file_size");
             let mut lines = format!("    value = {column}\n    return if value.nil?\n");
-            for (key, slot) in &checks {
-                let mut check = |holds: String, kind: &str, text: String| {
-                    let says = says(&text);
-                    lines.push_str(&format!("    unless {holds}\n      errors.add(:{name}, :{kind}, message: {says})\n      errors.add(:{column}, :{kind}, message: {says})\n    end\n"));
-                };
-                let than = |words: &str| format!("\"must be {words} \" + Paperclip.human_size({slot})");
-                match *key {
-                    "less_than" => check(format!("value < {slot}"), key, than("less than")),
-                    "less_than_or_equal_to" => check(format!("value <= {slot}"), key, than("less than or equal to")),
-                    "greater_than" => check(format!("value > {slot}"), key, than("greater than")),
-                    "greater_than_or_equal_to" => check(format!("value >= {slot}"), key, than("greater than or equal to")),
-                    _ => {
-                        // Two checks in the gem, of which only one can fail.
-                        let text = format!("\"must be in between \" + Paperclip.human_size({slot}.min) + \" and \" + Paperclip.human_size({slot}.max)");
-                        check(format!("value <= {slot}.max && value >= {slot}.min"), "in_between", text);
-                    }
+            let of = |key: &str| checks.iter().find(|(k, _)| *k == key).map(|(_, slot)| slot.as_str());
+            let within = of("in");
+            if within.is_some() && checks.len() > 1 {
+                return None;
+            }
+            let human = |bound: Option<String>| bound.map_or("\"\"".to_string(), |b| format!("Paperclip.human_size({b})"));
+            let least = within.map(|s| format!("{s}.min")).or_else(|| of("greater_than_or_equal_to").or_else(|| of("greater_than")).map(str::to_string));
+            let most = within.map(|s| format!("{s}.max")).or_else(|| of("less_than_or_equal_to").or_else(|| of("less_than")).map(str::to_string));
+            // In the gem's order, whatever the declaration's.
+            let mut bounds: Vec<(&str, &str, String)> = Vec::new();
+            for (key, operator) in [("less_than", "<"), ("less_than_or_equal_to", "<="), ("greater_than", ">"), ("greater_than_or_equal_to", ">=")] {
+                match (within, key) {
+                    (Some(slot), "less_than_or_equal_to") => bounds.push(("in_between", operator, format!("{slot}.max"))),
+                    (Some(slot), "greater_than_or_equal_to") => bounds.push(("in_between", operator, format!("{slot}.min"))),
+                    _ => bounds.extend(of(key).map(|slot| (key, operator, slot.to_string()))),
                 }
+            }
+            for (kind, operator, bound) in bounds {
+                let extra = match (&message, kind) {
+                    (Some(_), _) => filled(&[
+                        ("count", human(Some(bound.clone()))),
+                        ("min", human(least.clone())),
+                        ("max", human(most.clone())),
+                        ("value", "value".to_string()),
+                    ]),
+                    // Its text is the gem's, not one of Rails'.
+                    (None, "in_between") => {
+                        format!(", message: \"must be in between %{{min}} and %{{max}}\", min: {}, max: {}", human(least.clone()), human(most.clone()))
+                    }
+                    (None, _) => format!(", count: {}", human(Some(bound.clone()))),
+                };
+                lines.push_str(&format!("    unless value {operator} {bound}\n      errors.add(:{name}, :{kind}{extra})\n      errors.add(:{column}, :{kind}{extra})\n    end\n"));
             }
             lines
         }
@@ -358,6 +369,27 @@ fn condition(value: Expr) -> Option<Expr> {
             Some(Expr::new(span, ExprNode::Send { recv: None, method: name.clone(), args: vec![], block: None, parenthesized: false }))
         }
         ExprNode::Lambda { params, body, .. } if params.len() <= 1 => {
+            // A `return` would leave the validation's method, and a block's own name is not the record's.
+            fn bars(e: &Expr, param: Option<&Symbol>) -> bool {
+                let mut barred = match &*e.node {
+                    ExprNode::Return { .. } => true,
+                    ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => param.is_some_and(|p| {
+                        params.contains(p)
+                            || rest_param.as_ref() == Some(p)
+                            || extra_params.iter().any(|extra| extra.name == *p)
+                            || block_param.as_ref() == Some(p)
+                            || block_locals.contains(p)
+                    }),
+                    ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => param == Some(name),
+                    ExprNode::MultiAssign { targets, .. } => targets.iter().any(|t| matches!(t, LValue::Var { name, .. } if param == Some(name))),
+                    _ => false,
+                };
+                e.node.for_each_child(&mut |child| barred |= bars(child, param));
+                barred
+            }
+            if bars(body, params.first()) {
+                return None;
+            }
             let mut body = body.clone();
             if let Some(param) = params.first() {
                 fn record(e: &mut Expr, name: &Symbol) {

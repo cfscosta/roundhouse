@@ -5,7 +5,16 @@
 module Paperclip
   # A validator's `content_type:`: a String is the type, a Regexp matches it.
   def self.type_among?(type, given)
-    given.any? { |one| one.is_a?(Regexp) ? one.match?(type.to_s) : one.to_s == type.to_s }
+    given.compact.any? { |one| one.is_a?(Regexp) ? one.match?(type.to_s) : one.to_s == type.to_s }
+  end
+
+  # An empty list allows every type.
+  def self.type_allowed?(type, given)
+    given.compact.empty? || type_among?(type, given)
+  end
+
+  def self.type_names(given)
+    given.compact.map { |one| one.to_s }.join(", ")
   end
 
   def self.human_size(size)
