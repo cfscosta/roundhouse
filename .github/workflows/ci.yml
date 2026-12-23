@@ -1097,6 +1097,7 @@ jobs:
       MAKEFLAGS: "-j4"
       # Not the test profile's opt-level 1, as in spinel-toolchain: Spinel and cc are the run here.
       CARGO_PROFILE_TEST_OPT_LEVEL: "0"
+      SPINEL_OBJECTS_CACHE: spinel-objects-framework-${{ needs.plan.outputs.spinel-revision }}
     steps:
       - uses: actions/checkout@v7
       - name: Check out spinel-pg (pinned)
@@ -1133,6 +1134,21 @@ jobs:
           slots=$(awk -v cores="$(nproc)" '/^MemTotal:/ { n = int($2 / 1024 / 1024 / 3.5); if (n < 1) n = 1; if (n > cores) n = cores; print n }' /proc/meminfo)
           { echo "SPINEL_SLOTS_REAL=$PWD/spinel-dist/spinel-real"; echo "SPINEL_SLOTS=$slots"; echo "SPINEL_SLOTS_DIR=$RUNNER_TEMP/spinel-slots"; } >> "$GITHUB_ENV"
           echo "$PWD/spinel-dist" >> $GITHUB_PATH
+      # Not a compile of every tree in every run, as in spinel-toolchain: most suites stopped at this lane's budget were compiling a tree an earlier run had compiled.
+      - name: Restore the binaries unchanged trees compiled to
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects
+          key: ${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
+          restore-keys: ${{ env.SPINEL_OBJECTS_CACHE }}-
+      - name: Name what a compile depends on outside its tree
+        run: |
+          echo "RH_SPINEL_OBJECTS=$RUNNER_TEMP/spinel-objects" >> "$GITHUB_ENV"
+          # Not the restored marks: they name what earlier runs used, and this shard would report all of it as its own.
+          rm -rf "$RUNNER_TEMP/spinel-objects/.used" "$RUNNER_TEMP/spinel-objects/.new"
+          # Not the revision alone: the runner image's C compiler and libraries are in the binary, and so is the -O the script's shim adds (CI_SPINEL_OPT), which no flag of the harness names.
+          echo "RH_SPINEL_OBJECTS_KEY=$(cat spinel-dist/revision.txt) ${ImageOS:-} ${ImageVersion:-} -O${CI_SPINEL_OPT-0}" >> "$GITHUB_ENV"
       # Full runs select all native suites; targeted runs select their owners.
       # Continue after a failing suite without losing its failure status.
       - name: Run selected native framework checks
@@ -1178,6 +1194,19 @@ jobs:
           path: ${{ runner.temp }}/spinel-roll
           if-no-files-found: ignore
           retention-days: 3
+      # Not this shard's failure: its tests have their answer, and what is lost is a later run's saved compile.
+      - name: Set aside what this shard compiled
+        if: ${{ always() }}
+        continue-on-error: true
+        run: python3 scripts/ci-spinel-objects.py pack --store "$RUNNER_TEMP/spinel-objects" --out "$RUNNER_TEMP/spinel-objects-new" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        continue-on-error: true
+        with:
+          name: spinel-objects-framework-${{ matrix.shard }}
+          path: ${{ runner.temp }}/spinel-objects-new
+          if-no-files-found: ignore
+          retention-days: 1
       # Not !cancelled(): a job past its limit reads as cancelled, and its finished suites' seconds still count.
       - name: Upload recorded test seconds
         if: ${{ always() }}
@@ -2306,11 +2335,14 @@ jobs:
           path: ${{ runner.temp }}/spinel-roll
           if-no-files-found: ignore
           retention-days: 3
+      # Not this shard's failure: its tests have their answer, and what is lost is a later run's saved compile.
       - name: Set aside what this shard compiled
         if: ${{ always() }}
+        continue-on-error: true
         run: python3 scripts/ci-spinel-objects.py pack --store "$RUNNER_TEMP/spinel-objects" --out "$RUNNER_TEMP/spinel-objects-new" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: ${{ always() }}
+        continue-on-error: true
         with:
           name: spinel-objects-toolchain-${{ matrix.shard }}
           path: ${{ runner.temp }}/spinel-objects-new
@@ -4613,16 +4645,24 @@ jobs:
 
   # Not saved by each shard: a test moves between shards as their seconds are rebalanced, and its binary must be where it lands.
   spinel-objects:
-    name: spinel-objects (toolchain)
-    needs: [plan, spinel-toolchain]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'spinel-toolchain') }}
+    name: spinel-objects (${{ matrix.kind }})
+    needs: [plan, spinel-toolchain, spinel-framework]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (contains(fromJSON(needs.plan.outputs.jobs), 'spinel-toolchain') || contains(fromJSON(needs.plan.outputs.jobs), 'spinel-framework')) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [toolchain, framework]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      SPINEL_OBJECTS_CACHE: spinel-objects-toolchain-${{ inputs.full && 'full' || 'slim' }}-${{ needs.plan.outputs.spinel-revision }}
+      # Not one store for both lanes, nor for both kinds of toolchain run: Full validation's toolchain trees hold the whole blog's boot, and each would drop the others' binaries as unused.
+      SPINEL_OBJECTS_CACHE: spinel-objects-${{ matrix.kind }}${{ matrix.kind == 'toolchain' && (inputs.full && '-full' || '-slim') || '' }}-${{ needs.plan.outputs.spinel-revision }}
+      PLANNED: ${{ contains(fromJSON(needs.plan.outputs.jobs), format('spinel-{0}', matrix.kind)) }}
     steps:
       - uses: actions/checkout@v7
+        if: ${{ env.PLANNED == 'true' }}
       - name: Restore the binaries unchanged trees compiled to
+        if: ${{ env.PLANNED == 'true' }}
         continue-on-error: true
         uses: actions/cache/restore@v6
         with:
@@ -4630,11 +4670,13 @@ jobs:
           key: ${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
           restore-keys: ${{ env.SPINEL_OBJECTS_CACHE }}-
       - uses: actions/download-artifact@v8
+        if: ${{ env.PLANNED == 'true' }}
         with:
-          pattern: spinel-objects-toolchain-*
+          pattern: spinel-objects-${{ matrix.kind }}-*
           path: ${{ runner.temp }}/spinel-objects-shards
       - name: Add what the shards compiled, and drop what was used longest ago
         id: merge
+        if: ${{ env.PLANNED == 'true' }}
         run: python3 scripts/ci-spinel-objects.py merge --store "$RUNNER_TEMP/spinel-objects" --shards "$RUNNER_TEMP/spinel-objects-shards" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Keep the binaries for the next run
         if: ${{ steps.merge.outputs.changed == 'true' }}
