@@ -153,6 +153,8 @@ module ActionText
     def self.live_close_length: (String html, Integer at, Integer length, Integer open_length, Integer fallback_close_length) -> Integer
     def self.replace_tag_name: (String raw, String new_name) -> String
     def self.set_attribute: (String raw, String key, String value) -> String
+    def self.parse_selectors: (String selector) -> Array[Selector]
+    def self.matches_any?: (String name, Hash[String, String] attrs, Array[Selector] matchers) -> bool
     def self.parse_selector: (String selector) -> Selector
     def self.element_name?: (String text) -> bool
     def self.not_names: (String text) -> Array[String]

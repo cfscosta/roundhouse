@@ -2658,6 +2658,39 @@ fn emits_namespaced_controllers(target: BuildTarget) -> bool {
     matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel)
 }
 
+/// A model with a `lock_version` on a target whose runtime does not compare it: its saves would overwrite each other.
+fn report_optimistic_locking(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    for model in &app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        if let Some(column) = crate::lower::model_to_library::adapter_emit::locking::lock_column(&app.models, model, table) {
+            emit::diagnostics::report_unsupported(
+                model.span,
+                target.as_str(),
+                "optimistic locking",
+                format!("`{}` locks on `{}`, which the {} runtime does not compare", model.name.0.as_str(), column.name.as_str(), target.as_str()),
+            );
+        }
+    }
+}
+
+/// The gem's bulk insert on a target whose runtime has none.
+fn report_activerecord_import(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    for span in crate::lower::activerecord_import::spans(app) {
+        emit::diagnostics::report_unsupported(
+            span,
+            target.as_str(),
+            crate::lower::activerecord_import::GEM,
+            format!("activerecord-import's bulk insert is the Ruby-family runtime's; the {} runtime ships none", target.as_str()),
+        );
+    }
+}
+
 /// Only the Ruby response layer normalizes the writer's charset and nil
 /// behavior. A source override is the app's method, not this runtime surface.
 fn report_controller_content_type_writers(app: &App, target: BuildTarget) {
@@ -4495,6 +4528,8 @@ fn target_files_inner(
     report_config_for(app, target);
     report_i18n_table_sites(app, target);
     report_controller_content_type_writers(app, target);
+    report_optimistic_locking(app, target);
+    report_activerecord_import(app, target);
     report_controller_layouts(app, target);
     // Snapshot the optional measurement override at the target boundary. The
     // lowerers receive a value; they never consult process-global environment.
@@ -9418,6 +9453,7 @@ fn apply_views_aggregator(files: &mut [(String, String)]) {
          # Each file pulls its own dependencies, so the order here is only\n\
          # for legibility (partials first).\n",
     );
+    let has_views = !views.is_empty();
     for path in views {
         // `app/views/x/y.rb` -> require_relative "views/x/y" (relative to
         // `app/views.rb`, whose directory is `app/`).
@@ -9427,6 +9463,11 @@ fn apply_views_aggregator(files: &mut [(String, String)]) {
             .strip_suffix(".rb")
             .unwrap_or(path);
         writeln!(body, "require_relative {anchor:?}").unwrap();
+    }
+    if has_views {
+        body.push_str(
+            "\nActionView::ViewDynamicDispatch.install_on(Views) if defined?(Views) && defined?(ActionView::ViewDynamicDispatch)\n",
+        );
     }
 
     for (path, content) in files.iter_mut() {
@@ -10187,6 +10228,41 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
             .strip_suffix(".rb")
             .unwrap_or(path);
         writeln!(body, "require_relative {anchor:?}").unwrap();
+    }
+
+    let helper_index_owners: std::collections::BTreeSet<_> = app
+        .helper_method_index
+        .values()
+        .filter(|owner| !app.controllers.iter().any(|c| &c.name == *owner))
+        .collect();
+    let helper_consts: Vec<String> = app
+        .library_classes
+        .iter()
+        .filter(|lc| lc.is_module && (app.helper_modules.contains(&lc.name) || helper_index_owners.contains(&lc.name)))
+        .map(|lc| lc.name.0.as_str().to_string())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let helper_method_owners: Vec<(String, String)> = app
+        .helper_method_index
+        .iter()
+        .filter(|(_, owner)| !app.controllers.iter().any(|c| &c.name == *owner))
+        .map(|(method, owner)| (method.as_str().to_string(), owner.0.as_str().to_string()))
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_iter()
+        .collect();
+    if !helper_consts.is_empty() || !helper_method_owners.is_empty() {
+        body.push_str(
+            "\nif defined?(ActionController::Base) && ActionController::Base.respond_to?(:register_helpers)\n  ActionController::Base.register_helpers(*[\n",
+        );
+        for name in &helper_consts {
+            writeln!(body, "    ({name} if defined?({name})),").unwrap();
+        }
+        body.push_str("  ].compact, method_owners: {\n");
+        for (method, owner) in &helper_method_owners {
+            writeln!(body, "    {method:?} => ({owner} if defined?({owner})),").unwrap();
+        }
+        body.push_str("  })\nend\n");
     }
 
     if let Some((_, content)) = files.iter_mut().find(|(p, _)| p == "app/models.rb") {
@@ -13457,6 +13533,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_spinel_sql_functions(&mut files, app)?;
     apply_pagination_demand(&mut files)?;
     apply_pagy_demand(&mut files, app)?;
+    apply_gem_runtime_demand(&mut files, app)?;
     apply_pay_demand(&mut files, app)?;
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
@@ -13618,6 +13695,26 @@ fn apply_pagy_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(),
         if let Some(limit) = app.pagy.limit {
             src.push_str(&format!("\nPagy.default_limit = {limit}\n"));
         }
+    }
+    Ok(())
+}
+
+/// The gems whose runtime under `runtime/gems/` ships for what the app uses, on the Ruby family and Spinel alike. Not
+/// `GEM_PACKAGES`, which are Spinel's alone and ship on the lockfile's word.
+fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    let gems = [
+        ("activerecord_import", crate::lower::activerecord_import::called(app)),
+        ("paperclip", crate::ingest::paperclip::used(app)),
+    ];
+    for (gem, _) in gems.into_iter().filter(|(_, used)| *used) {
+        let dir = format!("runtime/gems/{gem}");
+        crate::runtime_files::walk_into(&dir, &format!("{dir}/"), files)?;
+        // After Active Record, which each reads or reopens.
+        let (_, active_record) = files
+            .iter_mut()
+            .find(|(p, _)| p == "runtime/active_record.rb")
+            .ok_or("spinel tree has no runtime/active_record.rb to load a gem's runtime after")?;
+        active_record.push_str(&format!("require_relative \"gems/{gem}/{gem}\"\n"));
     }
     Ok(())
 }

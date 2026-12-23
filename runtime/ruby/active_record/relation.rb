@@ -178,23 +178,15 @@ module ActiveRecord
     def initialize(model, scoped = true)
       @model = model
       @table = model._table_sql
-      @wheres = []
-      @joins = []
-      @orders = []
+      _start_lists
       # Rails' `reordering_value`: set by `reorder`, so a merge of this
       # relation replaces the receiver's ordering instead of extending it.
       @reordering = false
-      @groups = []
-      @havings = []
       @select_sql = nil
       @distinct = false
       @optimizer_hints = ""
-      # `annotate`'s comments, as given (Rails' `annotate_values`).
-      @annotations = []
       @limit = nil
       @offset = nil
-      @includes = []
-      @references = []
       @skip_preloading = false
       # Rails' NullRelation flag: `Model.none` and `where(id: [])` must not
       # hit the database. Chain methods call `unload_records`, which keeps
@@ -204,33 +196,15 @@ module ActiveRecord
       @none = false
       @records = nil
       @scope_attributes = {}
-      @where_cols = []
-      # Parallel to `@wheres`: true when that clause forced NullRelation
-      # (`none` / empty IN). Unscope clears `@null` only when none remain —
-      # never by scanning SQL text (a value like title "1=0" must not stick).
-      @where_null = []
       @opaque_wheres = false
-      @hash_columns = []
       @from = nil
       # The name a relation given to `from` goes by there (`from(rel, :recent)`).
       @from_name = nil
-      @ctes = []
       # `readonly`: every record this relation loads is read-only.
       @readonly = false
       # `lock`'s clause (`FOR UPDATE`), after the LIMIT/OFFSET; "" for
       # none, and on SQLite, which takes none (connection.rb's `lock`).
       @lock_clause = ""
-      # Which of the lists below `spawn` left shared with another relation
-      # (see `spawn`): the where clauses (with their columns and null
-      # flags), joins, orders, groups, havings, CTEs, includes, references.
-      @shared_wheres = false
-      @shared_joins = false
-      @shared_orders = false
-      @shared_groups = false
-      @shared_havings = false
-      @shared_ctes = false
-      @shared_includes = false
-      @shared_references = false
       @friendly = false
       # The record whose has_many this relation was built off, and the
       # association's name (`_inversed_from`); nil for any other relation.
@@ -246,6 +220,40 @@ module ActiveRecord
         scope.copy_query_state_to(self)
         @inherited_scope = true
       end
+    end
+
+    # The empty lists a new relation starts from, each its own. The CRuby
+    # and JRuby trees start every relation from one empty list instead
+    # (active_record_relation_ext.rb).
+    def _start_lists
+      @wheres = []
+      @where_cols = []
+      # Parallel to `@wheres`: true when that clause forced NullRelation
+      # (`none` / empty IN). Unscope clears `@null` only when none remain —
+      # never by scanning SQL text (a value like title "1=0" must not stick).
+      @where_null = []
+      @joins = []
+      @orders = []
+      @groups = []
+      @havings = []
+      @ctes = []
+      @includes = []
+      @references = []
+      # `annotate`'s comments, as given (Rails' `annotate_values`).
+      @annotations = []
+      @hash_columns = []
+      # Which of these lists `spawn` left shared with another relation
+      # (see `spawn`): the where clauses (with their columns and null
+      # flags), joins, orders, groups, havings, CTEs, includes, references.
+      @shared_wheres = false
+      @shared_joins = false
+      @shared_orders = false
+      @shared_groups = false
+      @shared_havings = false
+      @shared_ctes = false
+      @shared_includes = false
+      @shared_references = false
+      nil
     end
 
     # The innermost `scoping { … }` relation of exactly this model on
@@ -3700,6 +3708,7 @@ module ActiveRecord
     # `sanitize_sql_for_assignment` writes it: `?` (an Array as its list)
     # or `:name` from a Hash. Returns the affected-row count.
     def update_all(updates)
+      raise ArgumentError, "Empty list of attributes to change" if updates.respond_to?(:empty?) && updates.empty?
       return 0 if @null
       set_sql = if updates.is_a?(Array)
         # The binds `where` substitutes: positional `?` (an Array bind as
@@ -3719,6 +3728,11 @@ module ActiveRecord
             @model._written_sql(key, val)
           end
           parts.push("#{key} = #{written}")
+        end
+        # Only for the Hash form, as in Rails: SQL text is written as given.
+        lock = @model._lock_column
+        unless lock == "" || updates.key?(lock.to_sym) || updates.key?(lock)
+          parts.push(@model._lock_bump_sql)
         end
         parts.join(", ")
       else
@@ -3745,6 +3759,7 @@ module ActiveRecord
       parts.push("updated_at = #{now}") if @model.schema_columns.include?(:updated_at)
       parts.push("#{name} = #{now}") unless name.nil?
       return 0 if parts.empty?
+      parts.push(@model._lock_bump_sql) unless @model._lock_column == ""
       update_all(parts.join(", "))
     end
 

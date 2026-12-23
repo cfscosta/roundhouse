@@ -130,6 +130,18 @@ module ActiveRecord
       rh_shared_integer_list_predicate(qcol, vals, limit)
     end
 
+    # Rails' FROZEN_EMPTY_ARRAY: what a relation answers for a list nothing was added to.
+    NO_LIST = [].freeze
+
+    # A page builds about ten relations, and most of a relation's twelve lists are never written. All start from
+    # one empty list, marked shared as `spawn` marks a fork's, so the first write to a list copies it (`own_wheres`,
+    # `own_orders`, …). `@annotations` and `@hash_columns` have no mark: a new list takes their place before each write.
+    def _start_lists
+      @wheres = @where_cols = @where_null = @joins = @orders = @groups = NO_LIST
+      @havings = @ctes = @includes = @references = @annotations = @hash_columns = NO_LIST
+      share_lists
+    end
+
     # Rails' 2-argument `from(sql_string, subquery_name)`: delegate Relation
     # sources and 1-arg calls to the shared `from!` so `@from_name` and
     # `from_names_table?` stay intact, and wrap a String + subquery_name here.
@@ -379,6 +391,22 @@ module ActiveRecord
     def select(*specs, &block)
       return to_a.select(&block) if specs.empty? && block_given?
       rh_shared_select(*specs)
+    end
+
+    # Rails' `FinderMethods#first(limit = nil)` and `#last(limit = nil)`:
+    # the shared runtime splits counted forms into `first_n` / `last_n` for
+    # strict targets, while dynamic call sites and tests invoke `first(n)` /
+    # `last(n)` directly on CRuby.
+    alias_method :rh_shared_first, :first
+
+    def first(limit = nil)
+      limit.nil? ? rh_shared_first : first_n(limit)
+    end
+
+    alias_method :rh_shared_last, :last
+
+    def last(limit = nil)
+      limit.nil? ? rh_shared_last : last_n(limit)
     end
 
     # Rails' `Calculations#pluck`: decode table-qualified column specs such as
@@ -1340,8 +1368,13 @@ module ActiveRecord
         source = @_relation_source
         return source unless source.is_a?(Array)
         relation = ActiveRecord::Relation._association_relation(@_assoc_owner, @_assoc_name, source)
-        @_relation_source = relation unless frozen?
-        relation
+        @_relation_source = relation
+      end
+
+      # Built before the proxy is frozen: it could not be kept after, and a `reset` would be lost with it.
+      def freeze
+        _relation
+        super
       end
 
       # A copy shares the Relation, so a record written through one is seen by the other.

@@ -518,7 +518,7 @@ module ActiveRecord
       @error_details ||= []
     end
 
-    # The Dirty baseline every hydrated row takes (`_note_hydrated`), copied as a table: the shared body
+    # The Dirty baseline a hydrated row takes through `_note_hydrated`, copied as a table: the shared body
     # (connection.rb) builds the copy key by key, hashing and storing each column of each row again, and a
     # page hydrates many rows (Campfire's room page about 130). That copy is always a plain Hash;
     # `transform_values` keeps an identity Hash's comparison and the indifferent Hash answers its own class,
@@ -528,6 +528,27 @@ module ActiveRecord
     def _attributes_snapshot
       snap = attributes.transform_values { |value| value.is_a?(Array) ? value.dup : value }
       snap.instance_of?(Hash) && !snap.compare_by_identity? ? snap : {}.merge!(snap)
+    end
+
+    # `_note_hydrated` with the row's `attributes` in hand, kept as the baseline without a copy. The model's
+    # factories call it where the compiler sees that `attributes` builds a new Hash of plain values at each call
+    # (src/emit/ruby/record_reads.rs).
+    def _note_hydrated_as(row)
+      @__last_saved_attributes = row
+      @__touched_updated_at = nil
+      @__unloaded_writes = nil
+      nil
+    end
+
+    # Rails' `ActiveModel::Dirty` per-attribute change readers (`attribute_change_to_be_saved`
+    # and `attribute_previous_change`). Per-column `<col>_change_to_be_saved` and
+    # `<col>_previous_change` methods are synthesized directly by `model_to_library::schema`.
+    def attribute_change_to_be_saved(attr_name)
+      attribute_change(attr_name)
+    end
+
+    def attribute_previous_change(attr_name)
+      saved_change_to_attribute(attr_name)
     end
 
     # Rails' `ActiveModel::AttributeMethods::BeforeTypeCast#read_attribute_before_type_cast`:
@@ -668,6 +689,33 @@ module ActiveRecord
     # base class name stored in polymorphic `*_type` columns.
     def self.polymorphic_name
       respond_to?(:base_class) ? base_class.name : name
+    end
+
+    # Rails' `ActiveRecord::Base#association(name)` for preloaded-state inspection
+    # (`record.association(:items).loaded?`, `.target`, `.reader`, `.reset`), backed
+    # by the `@<name>_loaded`/`@<name>_cache` or `@__rich_text_<attr>*` slots emitted
+    # by model lowering.
+    def association(name)
+      ActiveRecord::Associations::AssociationProxy.new(self, name)
+    end
+
+    # Turbo::Broadcastable instance helpers delegating to `Turbo::StreamsChannel`.
+    def broadcast_refresh(**attributes)
+      broadcast_refresh_to(self, **attributes)
+    end
+
+    def broadcast_refresh_later(**attributes)
+      broadcast_refresh_later_to(self, **attributes)
+    end
+
+    def broadcast_refresh_to(*streamables, **attributes)
+      return nil unless defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_refresh_to(*streamables, **attributes)
+    end
+
+    def broadcast_refresh_later_to(*streamables, **attributes)
+      return nil unless defined?(::Turbo::StreamsChannel)
+      ::Turbo::StreamsChannel.broadcast_refresh_later_to(*streamables, **attributes)
     end
 
     # Rails / turbo-rails `Turbo::Broadcastable::ClassMethods#suppressing_turbo_broadcasts`:
@@ -967,6 +1015,51 @@ module ActiveRecord
       end unless method_defined?(:delete)
     end
   end
+
+  module Associations
+    class AssociationProxy
+      def initialize(owner, name)
+        @owner = owner
+        @name = name.to_s
+        @loaded_ivar, @cache_ivar, @reader_name = resolve_slots(@owner, @name)
+      end
+
+      def loaded?
+        !!@owner.instance_variable_get(@loaded_ivar)
+      end
+
+      def target
+        loaded? ? @owner.instance_variable_get(@cache_ivar) : nil
+      end
+
+      def target=(value)
+        @owner.instance_variable_set(@cache_ivar, value)
+        @owner.instance_variable_set(@loaded_ivar, true)
+      end
+
+      def reader
+        @owner.public_send(@reader_name)
+      end
+
+      def reset
+        @owner.instance_variable_set(@loaded_ivar, false)
+        @owner.instance_variable_set(@cache_ivar, nil)
+        nil
+      end
+
+      private
+
+      def resolve_slots(owner, name)
+        if name.start_with?("rich_text_") && owner.respond_to?(:"#{name}_loaded?")
+          attr = name.delete_prefix("rich_text_")
+          return [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", name]
+        elsif owner.respond_to?(:"rich_text_#{name}_loaded?")
+          return [:"@__rich_text_#{name}_loaded", :"@__rich_text_#{name}", "rich_text_#{name}"]
+        end
+        [:"@#{name}_loaded", :"@#{name}_cache", name]
+      end
+    end
+  end
 end
 
 # Rails' `ActiveModel::Type` namespace (e.g. `ActiveModel::Type::Boolean.new.cast`),
@@ -1248,6 +1341,33 @@ if defined?(ActiveSupport)
       end
     end
     ActiveSupport::TimeZone.prepend(ActiveSupportTimeZoneLocalTag)
+  end
+
+  # CRuby NFC normalization before shared `ActiveSupport::Inflector.transliterate`
+  # so decomposed Latin sequences like `"e\u0301"` transliterate as `"e"`, matching
+  # Rails 8.1 / I18n, without depending on `unicode_normalize` in strict targets.
+  # Loaded here (after `active_support_ext.rb` defines `ActiveSupport::Inflector`).
+  if ActiveSupport.const_defined?(:Inflector) && ActiveSupport::Inflector.respond_to?(:transliterate)
+    module ActiveSupport::Inflector
+      class << self
+        alias_method :rh_shared_transliterate, :transliterate unless method_defined?(:rh_shared_transliterate)
+
+        def transliterate(string, replacement = "?")
+          s = string.to_s
+          if s.valid_encoding?
+            if s.encoding == Encoding::UTF_8
+              s = s.unicode_normalize(:nfc)
+            elsif s.encoding.ascii_compatible?
+              begin
+                s = s.encode(Encoding::UTF_8).unicode_normalize(:nfc)
+              rescue Encoding::UndefinedConversionError, Encoding::InvalidByteSequenceError
+              end
+            end
+          end
+          rh_shared_transliterate(s, replacement)
+        end
+      end
+    end
   end
 end
 

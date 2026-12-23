@@ -318,6 +318,120 @@ module ActiveSupport
   end
 end
 
+module ActionView
+  # Dynamic helper fallback for `Views::*` modules on CRuby when a template
+  # calls `send(helper_name, ...)` (e.g. `send(:check_box_tag, ...)` or
+  # `send(:radio_button_tag, ...)`). Consults the app-helper proxy first so app
+  # overrides take precedence over framework helpers, matching static dispatch.
+  module ViewDynamicDispatch
+    def method_missing(name, *args, **kwargs, &block)
+      if defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_app_helpers_proxy)
+        proxy = ActionController::Base.rh_app_helpers_proxy
+        return proxy.public_send(name, *args, **kwargs, &block) if proxy.respond_to?(name)
+      end
+      if ActionView::ViewHelpers.respond_to?(name)
+        return ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
+      end
+      super
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      (defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_app_helpers_proxy) && ActionController::Base.rh_app_helpers_proxy.respond_to?(name)) ||
+        ActionView::ViewHelpers.respond_to?(name) ||
+        super
+    end
+
+    def self.install_on(mod)
+      return unless mod.is_a?(Module)
+      mod.constants(false).each do |const_name|
+        child = mod.const_get(const_name, false)
+        next unless child.is_a?(Module) && !child.is_a?(Class)
+        child.extend(self) unless child.is_a?(self)
+        install_on(child)
+      end
+    end
+  end
+end
+
+# Rails' `ApplicationController.helpers` class-level proxy: exposes registered
+# `app/helpers/*` (and included lib helper owner) module functions according to
+# the compiler's `helper_method_index`, falling back to `ActionView::ViewHelpers`
+# and `RouteHelpers` for callers that hold a reference
+# (`helpers = ApplicationController.helpers; helpers.foo(...)`).
+# `ActionController::Base.helpers` itself returns `ActionView::ViewHelpers`,
+# matching Rails where app helpers are mounted on `ApplicationController`.
+module ActionController
+  class HelperProxy
+    def initialize(modules, method_owners = {})
+      @modules = modules
+      @method_owners = method_owners
+    end
+
+    def method_missing(name, *args, **kwargs, &block)
+      owner = @method_owners[name.to_s]
+      if owner && owner.respond_to?(name)
+        return owner.public_send(name, *args, **kwargs, &block)
+      end
+      @modules.each do |mod|
+        return mod.public_send(name, *args, **kwargs, &block) if mod.respond_to?(name)
+      end
+      if ActionView::ViewHelpers.respond_to?(name)
+        return ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
+      end
+      if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
+        return RouteHelpers.public_send(name, *args, **kwargs, &block)
+      end
+      super
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      owner = @method_owners[name.to_s]
+      (owner && owner.respond_to?(name)) ||
+        @modules.any? { |mod| mod.respond_to?(name) } ||
+        ActionView::ViewHelpers.respond_to?(name) ||
+        (defined?(RouteHelpers) && RouteHelpers.respond_to?(name)) ||
+        super
+    end
+  end
+
+  class Base
+    def self.rh_helper_modules
+      @rh_helper_modules ||= []
+    end
+
+    def self.rh_helper_method_owners
+      @rh_helper_method_owners ||= {}
+    end
+
+    def self.register_helpers(*mods, method_owners: nil)
+      list = ActionController::Base.rh_helper_modules
+      mods.each { |m| list << m if m && !list.include?(m) }
+      if method_owners.is_a?(Hash)
+        owners = ActionController::Base.rh_helper_method_owners
+        method_owners.each { |k, v| owners[k.to_s] = v if v }
+      end
+      ActionController::Base.instance_variable_set(:@rh_helpers_proxy, nil)
+    end
+
+    def self.rh_app_helpers_proxy
+      proxy = ActionController::Base.instance_variable_get(:@rh_helpers_proxy)
+      if proxy.nil?
+        proxy = HelperProxy.new(
+          ActionController::Base.rh_helper_modules,
+          ActionController::Base.rh_helper_method_owners
+        )
+        ActionController::Base.instance_variable_set(:@rh_helpers_proxy, proxy)
+      end
+      proxy
+    end
+
+    def self.helpers
+      return ActionView::ViewHelpers if equal?(ActionController::Base)
+      ActionController::Base.rh_app_helpers_proxy
+    end
+  end
+end
+
 module I18n
   def self.localize(object, format: :default, locale: nil)
     ActionView::ViewHelpers.localize(object, format: format, locale: locale)

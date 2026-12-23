@@ -1600,7 +1600,8 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1276 with `increment` / `decrement` and their bang forms (+17, in active_record/connection.rb): a column
     // named at run time holds an Integer, a Float or a decimal, and the amount added is any of them, so the sum, the
     // difference handed to `update_counters` and what that writes stay untyped. The ceiling is the measure.
-    const CEILING: usize = 1276;
+    // 1277 with `update_all` refusing an empty argument: it takes a Hash, an Array or SQL, and asks each `empty?`.
+    const CEILING: usize = 1277;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

@@ -7369,6 +7369,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                     &private_helper_methods,
                     &route_helpers,
                     &url_helper_classes,
+                    &controller_names,
                     rewrite_request,
                     &own_methods,
                     &own_params,
@@ -7386,6 +7387,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 &private_helper_methods,
                 &route_helpers,
                 &url_helper_classes,
+                &controller_names,
                 rewrite_request,
                 &own_methods,
                 &own_params,
@@ -8205,6 +8207,8 @@ fn is_framework_view_helper(name: &str) -> bool {
             // file. campfire's quick-boost forms carry the emoji this
             // way, one per reaction on every message.
             | "hidden_field_tag"
+            | "check_box_tag"
+            | "radio_button_tag"
             | "text_field_tag"
             | "password_field_tag"
             | "file_field_tag"
@@ -8795,6 +8799,30 @@ fn ground_helper_super(body: &mut Expr, name: &Symbol, params: &[crate::dialect:
     walk(body, name, params, simple);
 }
 
+/// `<AppController>.helpers` — e.g. `ApplicationController.helpers` or a
+/// subclass controller in `app.controllers`. Excludes `ActionController::Base`
+/// (which in Rails carries framework helpers only, without `app/helpers/*`)
+/// and non-controller classes whose names happen to end in `Controller`.
+fn is_app_controller_dot_helpers(
+    node: &ExprNode,
+    controller_names: &crate::det::HashSet<&ClassId>,
+) -> bool {
+    if let ExprNode::Send { recv: Some(r), method, args, block, .. } = node {
+        if method.as_str() == "helpers" && args.is_empty() && block.is_none() {
+            if let ExprNode::Const { path } = &*r.node {
+                let joined: String = path
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                return controller_names.contains(&ClassId(Symbol::from(joined)));
+            }
+        }
+    }
+    false
+}
+
 /// `<Const ending in Base>.helpers` — the Rails idiom
 /// `ActionController::Base.helpers.image_path(...)` used to reach view
 /// helpers from a model. Collapses to the ViewHelpers module so the
@@ -9000,12 +9028,30 @@ fn rewrite_helper_calls(
     private_helpers: &crate::det::HashSet<(ClassId, Symbol)>,
     route_helpers: &crate::det::HashSet<Symbol>,
     url_helper_classes: &crate::det::HashSet<Symbol>,
+    controller_names: &crate::det::HashSet<&ClassId>,
     rewrite_request: bool,
     own_methods: &crate::det::HashSet<Symbol>,
     own_params: &crate::det::HashSet<Symbol>,
     view_visible: &std::collections::BTreeSet<Symbol>,
     view_context: &crate::det::HashSet<Symbol>,
 ) {
+    // `<AppController>.helpers.<app_helper>(…)` (e.g.
+    // `ApplicationController.helpers.step_duration(seconds)`): rewrite the
+    // receiver directly to the defining app helper module. Saved references
+    // (`h = ApplicationController.helpers`) fall through to the runtime
+    // `ApplicationController.helpers` proxy on CRuby, which dispatches via
+    // the same `helper_method_index`. `ActionController::Base.helpers` is
+    // deliberately left to Case 1 (`ActionView::ViewHelpers`) to match Rails.
+    if let ExprNode::Send { recv: Some(r), method, .. } = &mut *expr.node {
+        if is_app_controller_dot_helpers(&r.node, controller_names) {
+            if let Some(module) = index.get(method) {
+                *r.node = ExprNode::Const {
+                    path: module.0.as_str().split("::").map(Symbol::from).collect(),
+                };
+            }
+        }
+    }
+
     expr.node.for_each_child_mut(&mut |c| {
         rewrite_helper_calls(
             c,
@@ -9013,6 +9059,7 @@ fn rewrite_helper_calls(
             private_helpers,
             route_helpers,
             url_helper_classes,
+            controller_names,
             rewrite_request,
             own_methods,
             own_params,
@@ -13869,6 +13916,156 @@ fn render_library_method(s: &mut String, m: &MethodDef, body_pad: &str) {
     }
 }
 
+/// Concern flattening (`ingest::app`) renames an overridden concern method
+/// `foo` to `__super_<foo>` (or `__super2_<foo>`, ...) so the overriding
+/// definition can chain into it. If the renamed concern method itself still
+/// calls `super` (targeting the superclass's `foo`), bare `super` would search
+/// the superclass for `__super_<foo>` and raise `NoMethodError`. Detect that
+/// shape and return the original method name `foo`.
+fn renamed_concern_super_origin<'a>(lc: &LibraryClass, m: &'a MethodDef) -> Option<&'a str> {
+    if m.receiver != MethodReceiver::Instance || lc.parent.is_none() {
+        return None;
+    }
+    let rest = m.name.as_str().strip_prefix("__super")?;
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    let orig = rest.strip_prefix('_')?;
+    if orig.is_empty() {
+        return None;
+    }
+    lc.methods
+        .iter()
+        .any(|other| other.receiver == MethodReceiver::Instance && other.name.as_str() == orig)
+        .then_some(orig)
+}
+
+fn expr_contains_super(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Super { .. });
+    if !found {
+        e.node.for_each_child(&mut |c| {
+            if !found && expr_contains_super(c) {
+                found = true;
+            }
+        });
+    }
+    found
+}
+
+fn rewrite_renamed_concern_super(
+    e: &mut Expr,
+    class_name: &ClassId,
+    orig_method: &str,
+    params: &[crate::dialect::Param],
+    block_param: Option<&crate::dialect::Param>,
+) {
+    if let ExprNode::Super { args, block: super_block } = &*e.node {
+        let span = e.span;
+        let mut const_path: Vec<Symbol> = vec![Symbol::from("")];
+        const_path.extend(
+            class_name
+                .0
+                .as_str()
+                .trim_start_matches("::")
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .map(Symbol::from),
+        );
+        let owner = Expr::new(span, ExprNode::Const { path: const_path });
+        let superclass = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(owner),
+                method: Symbol::from("superclass"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let unbound = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(superclass),
+                method: Symbol::from("instance_method"),
+                args: vec![Expr::new(
+                    span,
+                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from(orig_method) } },
+                )],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let mut call_args = vec![Expr::new(span, ExprNode::SelfRef)];
+        let is_forwarding = args.is_none() && params.iter().any(|p| p.forwarding);
+        let block = if let Some(b) = super_block {
+            let mut cloned = b.clone();
+            rewrite_renamed_concern_super(&mut cloned, class_name, orig_method, params, block_param);
+            Some(cloned)
+        } else if is_forwarding {
+            None
+        } else {
+            block_param.and_then(|bp| {
+                (!bp.name.as_str().is_empty()).then(|| {
+                    Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: bp.name.clone() })
+                })
+            })
+        };
+        match args {
+            Some(explicit) => {
+                let mut cloned = explicit.clone();
+                for arg in &mut cloned {
+                    rewrite_renamed_concern_super(arg, class_name, orig_method, params, block_param);
+                }
+                call_args.extend(cloned);
+            }
+            None if is_forwarding => {
+                call_args.push(Expr::new(span, ExprNode::ForwardArgs));
+            }
+            None => {
+                let var = |n: &Symbol| {
+                    Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: n.clone() })
+                };
+                let mut kw_entries: Vec<(Expr, Expr)> = Vec::new();
+                for p in params {
+                    if p.keyword {
+                        if p.rest {
+                            if !p.name.as_str().is_empty() {
+                                kw_entries.push((
+                                    Expr::new(span, ExprNode::KeywordSplat { value: var(&p.name) }),
+                                    Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                                ));
+                            }
+                        } else {
+                            kw_entries.push((
+                                Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: p.name.clone() } }),
+                                var(&p.name),
+                            ));
+                        }
+                    } else if p.rest {
+                        if !p.name.as_str().is_empty() {
+                            call_args.push(Expr::new(span, ExprNode::Splat { value: var(&p.name) }));
+                        }
+                    } else if !p.name.as_str().is_empty() {
+                        call_args.push(var(&p.name));
+                    }
+                }
+                if !kw_entries.is_empty() {
+                    call_args.push(Expr::new(span, ExprNode::Hash { entries: kw_entries, kwargs: true }));
+                }
+            }
+        }
+        *e.node = ExprNode::Send {
+            recv: Some(unbound),
+            method: Symbol::from("bind_call"),
+            args: call_args,
+            block,
+            parenthesized: true,
+        };
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| {
+        rewrite_renamed_concern_super(c, class_name, orig_method, params, block_param);
+    });
+}
+
 /// Assemble a library class's Ruby file with its requires and declarations.
 /// Reattach lifted Data methods by declaration span, preserving the factory's
 /// position and including dependencies from its methods and parameter defaults.
@@ -15296,16 +15493,24 @@ fn emit_library_class_decl_inner(
             writeln!(s, "{body_pad}end").unwrap();
             return;
         }
+        let mut owned: Option<MethodDef> = None;
         if lc.data_define().is_some_and(|(_, span)| m.name_span.file == span.file && m.name_span.start >= span.start && m.name_span.end <= span.end) {
-            let mut m = m.clone();
-            m.body = top_level(&m.body);
-            for param in m.params.iter_mut().chain(m.block_param.iter_mut()) {
+            let mut copy = m.clone();
+            copy.body = top_level(&copy.body);
+            for param in copy.params.iter_mut().chain(copy.block_param.iter_mut()) {
                 param.default = param.default.as_ref().map(&top_level);
             }
-            render_library_method(s, &m, &body_pad);
-        } else {
-            render_library_method(s, m, &body_pad);
+            owned = Some(copy);
         }
+        if let Some(orig) = renamed_concern_super_origin(lc, m)
+            && expr_contains_super(&owned.as_ref().unwrap_or(m).body)
+        {
+            let copy = owned.get_or_insert_with(|| m.clone());
+            let params = copy.params.clone();
+            let block_param = copy.block_param.clone();
+            rewrite_renamed_concern_super(&mut copy.body, &lc.name, orig, &params, block_param.as_ref());
+        }
+        render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
     };
     let render_body = |s: &mut String, items: &[(u32, BodyItem<'_>)]| {
         for (_, item) in items {
