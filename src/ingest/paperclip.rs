@@ -55,25 +55,34 @@ pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
     let mut statements = Vec::new();
     for (path, environment) in config_files(vfs, dir) {
         let Ok(text) = vfs.read_to_string(&path) else { continue };
-        for set in defaults_in(&text) {
-            // Each environment file runs only in its own, after `application.rb`, whose value it replaces.
-            statements.push(match &environment {
-                Some(name) => format!("if Rails.env.to_s == {name:?}\n  {set}\nend"),
-                None => set,
-            });
-        }
+        let set = match defaults_in(&text) {
+            Ok(Some(set)) => set,
+            Ok(None) => continue,
+            Err(why) => {
+                app.paperclip_attachments.push(Diagnostic::unsupported(
+                    crate::span::Span::synthetic(),
+                    None,
+                    "config.paperclip_defaults",
+                    format!("the one in {} {why}", path.strip_prefix(dir).unwrap_or(&path).display()),
+                ));
+                continue;
+            }
+        };
+        // Each environment file runs only in its own, after `application.rb`, whose value it replaces.
+        statements.push(match &environment {
+            Some(name) => format!("if Rails.env.to_s == {name:?}\n{set}\nend"),
+            None => set,
+        });
     }
-    let label = "<paperclip_defaults>";
+    let mut boot = Vec::new();
     for source in statements {
         let result = super::prism::parse_silent(source.as_bytes());
         let root = result.node();
         let Some(program) = root.as_program_node() else { continue };
-        for stmt in program.statements().body().iter() {
-            if let Ok(expr) = super::ingest_expr(&stmt, label) {
-                app.boot_program.push(expr);
-            }
-        }
+        boot.extend(program.statements().body().iter().filter_map(|stmt| super::ingest_expr(&stmt, "<paperclip_defaults>").ok()));
     }
+    // Ahead of the initializers, which may read an attachment.
+    app.boot_program.splice(0..0, boot);
 }
 
 fn expand_model(model: &mut Model, schema: &crate::schema::Schema, declared: &mut Vec<Diagnostic>) {
@@ -154,6 +163,7 @@ fn with_locals_written_out(mut options: Expr, model: &Model, at: usize) -> Optio
     fn writes(expr: &Expr, name: &Symbol) -> usize {
         let mut count = usize::from(match &*expr.node {
             ExprNode::Assign { target: LValue::Var { name: n, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name: n, .. }, .. } => n == name,
+            ExprNode::MultiAssign { targets, .. } => targets.iter().any(|t| matches!(t, LValue::Var { name: n, .. } if n == name)),
             _ => false,
         });
         expr.node.for_each_child(&mut |child| count += writes(child, name));
@@ -216,16 +226,38 @@ fn config_files<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<(std::path::PathBuf
     out
 }
 
-/// Each `config.paperclip_defaults =` of one file as a boot statement, in order, under the conditions it was written in.
-fn defaults_in(text: &str) -> Vec<String> {
+/// What one file does to `config.paperclip_defaults`, as Ruby to run at boot: each assignment, inside the `if` and
+/// `unless` it was written in, whose conditions are asked once. An error where that reads a local of the file's.
+fn defaults_in(text: &str) -> Result<Option<String>, String> {
     use super::prism_api::PrismLocation;
-    fn text_of<'a>(node: &ruby_prism::Node<'_>, src: &'a str) -> &'a str {
-        let location = node.location();
-        &src[location.start_offset()..location.end_offset()]
+    use ruby_prism::Node;
+    struct Reader<'a> {
+        src: &'a str,
+        local: bool,
     }
-    fn walk<'pr>(stmts: Vec<ruby_prism::Node<'pr>>, src: &str, guards: &[String], out: &mut Vec<String>) {
-        let under = |guard: String| guards.iter().cloned().chain([guard]).collect::<Vec<_>>();
-        for stmt in stmts {
+    impl Reader<'_> {
+        fn text(&mut self, node: &Node<'_>) -> String {
+            fn reads_a_local(e: &Expr, bound: &[Symbol]) -> bool {
+                if let ExprNode::Var { name, .. } = &*e.node {
+                    return !bound.contains(name);
+                }
+                let mut bound = bound.to_vec();
+                if let ExprNode::Lambda { params, .. } = &*e.node {
+                    bound.extend(params.iter().cloned());
+                }
+                let mut found = false;
+                e.node.for_each_child(&mut |c| found |= reads_a_local(c, &bound));
+                found
+            }
+            self.local |= super::ingest_expr(node, "<paperclip_defaults>").is_ok_and(|e| reads_a_local(&e, &[]));
+            let location = node.location();
+            self.src[location.start_offset()..location.end_offset()].to_string()
+        }
+        fn statements(&mut self, stmts: Vec<Node<'_>>) -> Option<String> {
+            let found: Vec<String> = stmts.into_iter().filter_map(|stmt| self.statement(stmt)).collect();
+            (!found.is_empty()).then(|| found.join("\n"))
+        }
+        fn statement(&mut self, stmt: Node<'_>) -> Option<String> {
             let body = stmt
                 .as_class_node()
                 .and_then(|c| c.body())
@@ -236,43 +268,40 @@ fn defaults_in(text: &str) -> Vec<String> {
                     call.block()?.as_block_node()?.body()
                 });
             if let Some(body) = body {
-                walk(super::util::flatten_statements(body), src, guards, out);
-                continue;
+                return self.statements(super::util::flatten_statements(body));
             }
-            // `if`, `elsif` and `else`, `unless` and its `else`: each arm under what leads to it.
-            let (condition, holds, arm, rest) = if let Some(cond) = stmt.as_if_node() {
-                (cond.predicate(), true, cond.statements(), cond.subsequent())
+            let (word, condition, arm, rest) = if let Some(cond) = stmt.as_if_node() {
+                ("if", cond.predicate(), cond.statements(), cond.subsequent())
             } else if let Some(cond) = stmt.as_unless_node() {
-                (cond.predicate(), false, cond.statements(), cond.else_clause().map(|e| e.as_node()))
+                ("unless", cond.predicate(), cond.statements(), cond.else_clause().map(|e| e.as_node()))
             } else {
-                let Some(call) = stmt.as_call_node() else { continue };
+                let call = stmt.as_call_node()?;
                 if super::util::constant_id_str(&call.name()) != "paperclip_defaults=" {
-                    continue;
+                    return None;
                 }
-                let config = call.receiver().and_then(|r| r.as_call_node()).is_some_and(|c| super::util::constant_id_str(&c.name()) == "config");
-                let Some(value) = call.arguments().and_then(|a| a.arguments().iter().next()).filter(|_| config) else { continue };
-                let set = format!("Paperclip::Attachment.defaults = ({})", text_of(&value, src));
-                out.push(guards.iter().rev().fold(set, |inner, guard| format!("if {guard}\n{inner}\nend")));
-                continue;
+                let config = call.receiver()?.as_call_node()?;
+                (super::util::constant_id_str(&config.name()) == "config").then_some(())?;
+                let value = call.arguments()?.arguments().iter().next()?;
+                return Some(format!("Paperclip::Attachment.defaults = ({})", self.text(&value)));
             };
-            let condition = text_of(&condition, src);
-            let (then_guard, else_guard) = (format!("({condition})"), format!("!({condition})"));
-            let (first, second) = if holds { (then_guard, else_guard) } else { (else_guard, then_guard) };
-            if let Some(arm) = arm {
-                walk(arm.body().iter().collect(), src, &under(first), out);
+            let arm = arm.and_then(|a| self.statements(a.body().iter().collect()));
+            let rest = rest.and_then(|rest| match rest.as_else_node() {
+                Some(tail) => tail.statements().and_then(|s| self.statements(s.body().iter().collect())),
+                None => self.statement(rest),
+            });
+            if arm.is_none() && rest.is_none() {
+                return None;
             }
-            if let Some(rest) = rest {
-                match rest.as_else_node() {
-                    Some(tail) => walk(tail.statements().map(|s| s.body().iter().collect()).unwrap_or_default(), src, &under(second), out),
-                    None => walk(vec![rest], src, &under(second), out),
-                }
-            }
+            let condition = self.text(&condition);
+            let otherwise = rest.map(|r| format!("\nelse\n{r}")).unwrap_or_default();
+            Some(format!("{word} ({condition})\n{}{otherwise}\nend", arm.unwrap_or_else(|| "nil".to_string())))
         }
     }
     let parsed = super::prism::parse_silent(text.as_bytes());
-    let mut out = Vec::new();
-    if let Some(program) = parsed.node().as_program_node() {
-        walk(program.statements().body().iter().collect(), text, &[], &mut out);
+    let mut reader = Reader { src: text, local: false };
+    let found = parsed.node().as_program_node().and_then(|program| reader.statements(program.statements().body().iter().collect()));
+    if found.is_some() && reader.local {
+        return Err("reads a local variable of the file, which a boot statement has not".to_string());
     }
-    out
+    Ok(found)
 }
