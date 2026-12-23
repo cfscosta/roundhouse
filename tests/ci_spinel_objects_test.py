@@ -120,6 +120,35 @@ class Merge(unittest.TestCase):
             os.utime(store / ".used" / "old", (1000, 1000))
             self.assertTrue(objects.merge(store, shards, now=1000 + objects.REFRESH_SECONDS + 1)["refreshed"])
 
+    def test_a_branch_keeps_only_what_main_does_not_hold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base, added, shards = Path(directory) / "base", Path(directory) / "added", Path(directory) / "shards"
+            entry(base, "mains", used=100)
+            entry(base, "landed", used=100)
+            entry(added, "landed", used=100)
+            entry(added, "earlier", used=100)
+            self.shard(shards, "spinel-objects-toolchain-0", ["mains", "earlier", "fresh", "mains-too"], new=["fresh", "mains-too"])
+            entry(base, "mains-too")
+            result = objects.merge(added, shards, now=200, base=base)
+            self.assertEqual(result, {"reused": 3, "added": 1, "kept": 2, "dropped": 0, "refreshed": False})
+            self.assertEqual(names(added), ["earlier", "fresh"])
+            self.assertEqual(names(base), ["landed", "mains", "mains-too"], "main's store is read, not written")
+            self.assertEqual((base / ".used" / "mains").stat().st_mtime, 100)
+
+    def test_a_shard_reads_what_its_branch_added_beside_mains(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, added = Path(directory) / "store", Path(directory) / "added"
+            entry(store, "mains")
+            entry(store, "both")
+            entry(added, "both", used=100)
+            entry(added, "branch", used=100)
+            (added / "both" / "contract").write_text("the branch's copy")
+            self.assertEqual(objects.add(store, added), 1)
+            self.assertEqual(names(store), ["both", "branch", "mains"])
+            self.assertEqual((store / "both" / "contract").read_text(), "both")
+            self.assertFalse((store / ".used").exists(), "the branch's marks are not this shard's")
+            self.assertEqual(objects.add(store, Path(directory) / "absent"), 0)
+
     def test_without_shards_or_a_restored_store_there_is_nothing_to_keep(self):
         with tempfile.TemporaryDirectory() as directory:
             result = objects.merge(Path(directory) / "store", Path(directory) / "absent")

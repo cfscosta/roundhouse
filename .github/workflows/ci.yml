@@ -1155,8 +1155,18 @@ jobs:
           path: ${{ runner.temp }}/spinel-objects
           key: ${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
           restore-keys: ${{ env.SPINEL_OBJECTS_CACHE }}-
+      # Not a whole store of its own for each pull request: one is several hundred megabytes, and a few of them at once pushed the repository's cache past its 10 GB, where it drops what runs still use.
+      - name: Restore the binaries this branch added
+        if: ${{ github.ref != 'refs/heads/main' }}
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects-added
+          key: added-${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
+          restore-keys: added-${{ env.SPINEL_OBJECTS_CACHE }}-
       - name: Name what a compile depends on outside its tree
         run: |
+          python3 scripts/ci-spinel-objects.py add --store "$RUNNER_TEMP/spinel-objects" --added "$RUNNER_TEMP/spinel-objects-added"
           echo "RH_SPINEL_OBJECTS=$RUNNER_TEMP/spinel-objects" >> "$GITHUB_ENV"
           # Not the harness's compiles alone: `spin build`, `spin test` and the suites that call the compiler themselves reach it through the slots wrapper.
           echo "RH_SPINEL_OBJECTS_TOOL=$GITHUB_WORKSPACE/scripts/ci-spinel-objects.py" >> "$GITHUB_ENV"
@@ -2228,8 +2238,18 @@ jobs:
           path: ${{ runner.temp }}/spinel-objects
           key: ${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
           restore-keys: ${{ env.SPINEL_OBJECTS_CACHE }}-
+      # Not a whole store of its own for each pull request: one is several hundred megabytes, and a few of them at once pushed the repository's cache past its 10 GB, where it drops what runs still use.
+      - name: Restore the binaries this branch added
+        if: ${{ github.ref != 'refs/heads/main' }}
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects-added
+          key: added-${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
+          restore-keys: added-${{ env.SPINEL_OBJECTS_CACHE }}-
       - name: Name what a compile depends on outside its tree
         run: |
+          python3 scripts/ci-spinel-objects.py add --store "$RUNNER_TEMP/spinel-objects" --added "$RUNNER_TEMP/spinel-objects-added"
           echo "RH_SPINEL_OBJECTS=$RUNNER_TEMP/spinel-objects" >> "$GITHUB_ENV"
           # Not the harness's compiles alone: `spin build`, `spin test` and the suites that call the compiler themselves reach it through the slots wrapper.
           echo "RH_SPINEL_OBJECTS_TOOL=$GITHUB_WORKSPACE/scripts/ci-spinel-objects.py" >> "$GITHUB_ENV"
@@ -4670,6 +4690,14 @@ jobs:
           path: ${{ runner.temp }}/spinel-objects
           key: ${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
           restore-keys: ${{ env.SPINEL_OBJECTS_CACHE }}-
+      - name: Restore the binaries this branch added
+        if: ${{ env.PLANNED == 'true' && github.ref != 'refs/heads/main' }}
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects-added
+          key: added-${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}
+          restore-keys: added-${{ env.SPINEL_OBJECTS_CACHE }}-
       - uses: actions/download-artifact@v8
         if: ${{ env.PLANNED == 'true' }}
         with:
@@ -4678,14 +4706,29 @@ jobs:
       - name: Add what the shards compiled, and drop what was used longest ago
         id: merge
         if: ${{ env.PLANNED == 'true' }}
-        run: python3 scripts/ci-spinel-objects.py merge --store "$RUNNER_TEMP/spinel-objects" --shards "$RUNNER_TEMP/spinel-objects-shards" | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          # Not main's store written from a branch: a branch keeps what it compiled beside it, and reads both.
+          BRANCH: ${{ github.ref != 'refs/heads/main' }}
+        run: |
+          if [ "$BRANCH" = true ]; then
+            python3 scripts/ci-spinel-objects.py merge --store "$RUNNER_TEMP/spinel-objects-added" --base "$RUNNER_TEMP/spinel-objects" --shards "$RUNNER_TEMP/spinel-objects-shards" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            python3 scripts/ci-spinel-objects.py merge --store "$RUNNER_TEMP/spinel-objects" --shards "$RUNNER_TEMP/spinel-objects-shards" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Keep the binaries for the next run
-        if: ${{ steps.merge.outputs.changed == 'true' }}
+        if: ${{ steps.merge.outputs.changed == 'true' && github.ref == 'refs/heads/main' }}
         continue-on-error: true
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/spinel-objects
           key: ${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Keep the binaries this branch added for its next run
+        if: ${{ steps.merge.outputs.changed == 'true' && github.ref != 'refs/heads/main' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/spinel-objects-added
+          key: added-${{ env.SPINEL_OBJECTS_CACHE }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   spinel-timings:
     needs: [plan, spinel-framework, spinel-toolchain]

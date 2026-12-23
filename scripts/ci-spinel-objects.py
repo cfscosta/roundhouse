@@ -33,9 +33,27 @@ def pack(store, out):
     return len(used) - len(new), len(new)
 
 
-def merge(store, shards, keep=KEEP, now=None):
+def add(store, added):
+    store, added = Path(store), Path(added)
+    store.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    for entry in sorted(p for p in added.iterdir() if p.is_dir() and not p.name.startswith(".")) if added.is_dir() else []:
+        if not (store / entry.name).exists():
+            shutil.move(str(entry), str(store / entry.name))
+            moved += 1
+    return moved
+
+
+def merge(store, shards, keep=KEEP, now=None, base=None):
     store = Path(store)
     store.mkdir(parents=True, exist_ok=True)
+
+    def held(key):
+        return base is not None and (Path(base) / key / "contract").is_file()
+
+    # Not kept twice: once main's store holds an entry, a branch's copy of it is only size.
+    for entry in [p for p in store.iterdir() if p.is_dir() and not p.name.startswith(".") and held(p.name)]:
+        shutil.rmtree(entry)
     now = time.time() if now is None else now
     (store / ".used").mkdir(exist_ok=True)
     added = 0
@@ -44,7 +62,7 @@ def merge(store, shards, keep=KEEP, now=None):
         listing = shard / "used.txt"
         used.update(listing.read_text().split() if listing.is_file() else [])
         for entry in sorted(p for p in shard.iterdir() if p.is_dir()):
-            if not (store / entry.name / "contract").is_file() and (entry / "contract").is_file():
+            if not held(entry.name) and not (store / entry.name / "contract").is_file() and (entry / "contract").is_file():
                 shutil.copytree(entry, store / entry.name, dirs_exist_ok=True)
                 # Not left as the artifact gave it: its upload drops the executable bit.
                 (store / entry.name / "contract").chmod(0o755)
@@ -71,7 +89,7 @@ def merge(store, shards, keep=KEEP, now=None):
     for marker in (store / ".used").iterdir():
         if marker.name not in kept:
             marker.unlink()
-    reused = sum(1 for key in used if key in kept) - added
+    reused = sum(1 for key in used if key in kept or held(key)) - added
     return {"reused": max(reused, 0), "added": added, "kept": len(kept), "dropped": len(entries) - len(kept), "refreshed": refreshed}
 
 
@@ -228,6 +246,10 @@ def main():
     mer.add_argument("--store", required=True)
     mer.add_argument("--shards", required=True)
     mer.add_argument("--keep", type=int, default=KEEP)
+    mer.add_argument("--base")
+    joi = sub.add_parser("add")
+    joi.add_argument("--store", required=True)
+    joi.add_argument("--added", required=True)
     for name in ("take", "keep"):
         one = sub.add_parser(name)
         one.add_argument("--real", required=True)
@@ -247,10 +269,13 @@ def main():
         reused, compiled = pack(args.store, args.out)
         print(f"{reused} compiles took a kept binary, {compiled} ran")
         return 0
-    result = merge(args.store, args.shards, args.keep)
+    if args.command == "add":
+        print(f"{add(args.store, args.added)} binaries this branch added")
+        return 0
+    result = merge(args.store, args.shards, args.keep, base=args.base)
     print(
         f"Spinel binaries: {result['reused']} compiles took a kept binary, {result['added']} ran and were kept; "
-        f"the store holds {result['kept']} ({result['dropped']} dropped)."
+        f"{'what this branch added' if args.base else 'the store'} holds {result['kept']} ({result['dropped']} dropped)."
     )
     if path := os.environ.get("GITHUB_OUTPUT"):
         with open(path, "a") as f:

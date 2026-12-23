@@ -252,8 +252,12 @@ its seconds.
 
 `spinel-objects` gathers what the shards compiled into one store per Spinel
 revision, of at most 300 binaries, and drops those used longest ago. A pull
-request reads the store `main` saved and saves its own, so a second push
-that leaves a test's tree as it was takes the first push's binary. Only a
+request reads the store `main` saved and saves beside it only what it
+compiled itself (`ci-spinel-objects.py add`, `merge --base`), so a second
+push that leaves a test's tree as it was takes the first push's binary. It
+does not save a whole store of its own: one is several hundred megabytes,
+and a few open pull requests' stores at once took the repository's cache
+past its 10 GB, where GitHub drops caches that runs still read. Only a
 compile that succeeded is kept. Full validation has a store of its own: its
 trees hold the whole blog's boot.
 
