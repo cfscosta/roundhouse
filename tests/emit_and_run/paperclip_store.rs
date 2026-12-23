@@ -13,6 +13,9 @@ fn a_storage_the_runtime_lacks_stays_reported() {
     let bucket = "class Doc < ApplicationRecord\n  has_attached_file :file, storage: :s3, bucket: \"b\"\nend\n";
     let errors = app().write("app/models/doc.rb", bucket).check_errors();
     assert!(errors.iter().any(|e| e.contains("storing its file under `storage:` is not modeled")), "{errors:#?}");
+    let style = "class Doc < ApplicationRecord\n  has_attached_file :file, styles: { thumb: { geometry: \"4x4\", processors: [:mine] } }\nend\n";
+    let errors = app().write("app/models/doc.rb", style).check_errors();
+    assert!(errors.iter().any(|e| e.contains("storing its file under a style's `processors:` is not modeled")), "{errors:#?}");
 }
 
 /// Another target's tree has no such runtime, which `check` does not see.
