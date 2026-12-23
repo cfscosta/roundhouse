@@ -2892,6 +2892,17 @@ module RequestDispatch
     ""
   end
 
+  # Overridden in test_support_cruby.rb to defer malformed JSON parse errors
+  # until `params` is actually read (matching Rails' lazy `request_parameters`
+  # so endpoints like MCP that parse `request.raw_post` directly still run).
+  def bad_json_params(merged)
+    merged
+  end
+
+  def defer_bad_json?
+    false
+  end
+
   def form_body?(headers)
     type = +""
     headers.each { |k, v| type = v.to_s if env_key(k.to_s) == "CONTENT_TYPE" }
@@ -3133,7 +3144,7 @@ module RequestDispatch
     # Rails' `params.merge!(path_parameters)`: the route's own segments win over both.
     path_params.each { |k, v| merged[k.to_s] = v }
     RouteTable.route_defaults(defaults, merged, path_params)
-    controller.params  = merged
+    controller.params  = bad_json ? bad_json_params(merged) : merged
     controller.path_parameters = path_params
     controller.session = @__session ||= ActionDispatch::Session.new
     # Not the last request's Flash itself: Rails carries only what it set (`to_persisted`), so a shown message is gone on the next page.
@@ -3322,7 +3333,7 @@ module RequestDispatch
     rescues = Rails.application.config_test_show_exceptions != "none"
     handled_error = false
     begin
-      raise ActionController::BadRequest.new("Invalid JSON body") if bad_json
+      raise ActionController::BadRequest.new("Invalid JSON body") if bad_json && !defer_bad_json?
       if Db.in_lease?
         cached = Db.query_cache_enabled?
         Db.query_cache_begin unless cached

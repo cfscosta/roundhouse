@@ -82,7 +82,7 @@ pub fn rewrite_assoc_create(expr: &Expr) -> Expr {
 }
 
 pub fn rewrite_assoc_create_with_models(expr: &Expr, models: &[crate::dialect::Model]) -> Expr {
-    crate::lower::controller_to_library::util::map_expr(expr, &|e| assoc_create_rewrite(e, models, false))
+    crate::lower::controller_to_library::util::map_expr(expr, &|e| assoc_create_rewrite(e, models, false, false))
 }
 
 /// In-place twin. Returns whether any node changed so the test
@@ -100,8 +100,17 @@ pub fn rewrite_assoc_create_with_models_in_place(
     models: &[crate::dialect::Model],
     owner_objects: bool,
 ) -> bool {
+    rewrite_assoc_create_with_models_in_place_opts(expr, models, owner_objects, false)
+}
+
+pub fn rewrite_assoc_create_with_models_in_place_opts(
+    expr: &mut Expr,
+    models: &[crate::dialect::Model],
+    owner_objects: bool,
+    keep_scoped_creates: bool,
+) -> bool {
     crate::lower::controller_to_library::util::map_expr_mut(expr, &|e| {
-        assoc_create_rewrite(e, models, owner_objects)
+        assoc_create_rewrite(e, models, owner_objects, keep_scoped_creates)
     })
 }
 
@@ -109,6 +118,7 @@ fn assoc_create_rewrite(
     e: &Expr,
     models: &[crate::dialect::Model],
     owner_objects: bool,
+    keep_scoped_creates: bool,
 ) -> Option<Expr> {
     // (target class, declared foreign key, owner column it matches).
     // The key and column are the declaration's own: a `foreign_key:` or
@@ -164,6 +174,21 @@ fn assoc_create_rewrite(
         _ => return None,
     };
     let declared = declared_target(&parent_class, assoc_method.as_str());
+    if keep_scoped_creates
+        && matches!(outer_method_str, "create" | "create!")
+        && declared.is_some()
+        && models.iter().find(|m| m.name.0.as_str() == parent_class).is_some_and(|m| {
+            m.associations().any(|a| {
+                matches!(
+                    a,
+                    crate::dialect::Association::HasMany { name, through: None, scope: Some(_), .. }
+                        if name == assoc_method
+                )
+            })
+        })
+    {
+        return None;
+    }
     // The name-derived fallback below guesses an undeclared association
     // of a MODEL. A parent that is no model (a test class's own helper,
     // `saved_search_class.create!(..)` with `saved_search_class`
