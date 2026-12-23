@@ -1547,7 +1547,11 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     for (_, _, entries) in &support_batches {
         app_files.extend(entries.iter().filter(|entry| !ignored_lib_file(entry)).cloned());
     }
+    if let Ok(boot_sources) = boot_source_files(vfs, dir, &crate::det::HashSet::default()) {
+        app_files.extend(boot_sources);
+    }
     let required_lib_files = required_ignored_lib_files(vfs, dir, app_files, &ignored_lib_file);
+    let required_lib_set: crate::det::HashSet<PathBuf> = required_lib_files.iter().cloned().collect();
     // Last, so a file a support root already reached is ingested once.
     support_batches.push((
         String::new(),
@@ -1734,7 +1738,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                 && sub != "extras"
                 && !gem_libs.iter().any(|lib| support_dir.starts_with(lib));
             let (ingested, mut aliases) = super::inherited_alias::capturing(|| {
-                if autoloaded {
+                if autoloaded || required_lib_set.contains(&entry) {
                     super::library_class::ingest_app_library_classes(&source, &path_str)
                 } else {
                     ingest_library_classes(&source, &path_str)
@@ -13617,13 +13621,17 @@ fn literal_rails_root_require(call: &ruby_prism::CallNode<'_>) -> Option<String>
     if !is_rails {
         return None;
     }
-    let segs: Vec<String> = join_call
+    let raw_segs: Vec<String> = join_call
         .arguments()?
         .arguments()
         .iter()
         .map(|arg| super::util::string_value(&arg))
         .collect::<Option<Vec<_>>>()?;
-    if segs.is_empty() || segs.iter().any(|s| s.is_empty() || s.starts_with('/')) {
+    if raw_segs.iter().any(|s| s.starts_with('/')) {
+        return None;
+    }
+    let segs: Vec<String> = raw_segs.into_iter().filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
         return None;
     }
     Some(segs.join("/"))

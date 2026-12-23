@@ -105,3 +105,48 @@ raise "tok=#{TokenIssuer.issue("abc").inspect}" unless TokenIssuer.issue("abc") 
         );
     run.assert_passes();
 }
+
+#[test]
+fn rails_root_join_allows_empty_segments_constant_only_targets_and_boot_sources() {
+    let run = emit_and_run::real_blog()
+        .write(
+            "config/application.rb",
+            r#"require Rails.root.join("tools", "", "boot_constants.rb").to_s
+
+module Blog
+  class Application < Rails::Application
+  end
+end
+"#,
+        )
+        .write(
+            "config/initializers/extra_tools.rb",
+            r#"require Rails.root.join("tools", "init_helper.rb").to_s
+"#,
+        )
+        .write("tools/boot_constants.rb", "CLI_LIMIT = 42\n")
+        .write(
+            "tools/init_helper.rb",
+            r#"module InitHelper
+  def self.value
+    CLI_LIMIT + 1
+  end
+end
+"#,
+        )
+        .write(
+            "app/services/boot_probe.rb",
+            r#"class BootProbe
+  def self.answer
+    InitHelper.value
+  end
+end
+"#,
+        )
+        .run_ruby(
+            r##"
+raise "ans=#{BootProbe.answer.inspect}" unless BootProbe.answer == 43
+"##,
+        );
+    run.assert_passes();
+}
