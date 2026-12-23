@@ -16,13 +16,18 @@ if [ "${WRITE:-false}" != true ]; then
   exit 0
 fi
 
-issue=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
-  --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+# Not the first one alone: one opened by hand, or by two rolls that each found none, would stay open after the pin moved.
+issues=$(gh issue list --state open --search "\"$title\" in:title" --limit 100 --json number,title \
+  --jq ".[] | select(.title == \"$title\") | .number" | sort -n)
+issue=$(printf '%s\n' "$issues" | head -n 1)
 
 if [ "${ADVANCE:-}" != true ]; then
   # Not a comment each time: a roll every three hours would bury the latest answer.
   if [ -n "$issue" ]; then
     gh issue edit "$issue" --body-file "$report"
+    for other in $(printf '%s\n' "$issues" | tail -n +2); do
+      gh issue close "$other" --comment "The roll's latest answer is kept in #$issue."
+    done
   else
     gh issue create --title "$title" --body-file "$report"
   fi
@@ -30,7 +35,9 @@ if [ "${ADVANCE:-}" != true ]; then
 fi
 
 close_issue() {
-  [ -z "$issue" ] || gh issue close "$issue" --comment "The pin moved to \`$CANDIDATE\` ($RUN_URL)."
+  for open in $issues; do
+    gh issue close "$open" --comment "The pin moved to \`$CANDIDATE\` ($RUN_URL)."
+  done
 }
 
 git config user.name "github-actions[bot]"

@@ -16556,7 +16556,7 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
     let needs_nokogiri = files
         .iter()
         .any(|(p, c)| {
-            p.starts_with("app/") && p.ends_with(".rb") && (c.contains("Nokogiri::") || c.contains("Nokogiri."))
+            (p.starts_with("app/") || p == "config/initializers.rb") && p.ends_with(".rb") && (c.contains("Nokogiri::") || c.contains("Nokogiri."))
         });
     if needs_nokogiri {
         let facade = files
@@ -20534,6 +20534,40 @@ mod tests {
             assert!(get(&used, "spin.toml").contains("spinel-webauthn"), "{path}");
             assert!(used.iter().any(|(p, _)| p == "spin.lock"), "{path}");
         }
+    }
+
+    /// The boot program reads Nokogiri as the app's classes do, and the façade answers nothing there.
+    #[test]
+    fn spin_shape_swaps_the_nokogiri_facade_for_the_boot_programs_use_too() {
+        let makefile = "SPINEL ?= spinel\n\
+             RBS_SRC  := $(shell find sig -type f -name '*.rbs' 2>/dev/null)\n\
+             RBS_FLAG := $(if $(wildcard sig),--rbs sig)\n\
+             $(BUILD)/blog: $(RUBY_SRC) $(RBS_SRC)\n\
+             \t@mkdir -p $(BUILD)\n\
+             \t$(SPINEL) main.rb $(RBS_FLAG) -o $@\n\
+             $(BUILD)/test/%: test/%.rb $(RUBY_SRC)\n\
+             \t$(SPINEL) --rbs sig $(SPINEL_TEST_FLAGS) $< -o $@\n\
+             SPINEL_TESTS := \\\n\
+             \ttest/models/article_test \\\n\
+             \ttest/models/comment_test \\\n\
+             \ttest/controllers/articles_controller_test \\\n\
+             \ttest/controllers/comments_controller_test\n";
+        let tree = |path: &str, text: &str| {
+            vec![
+                ("Makefile".to_string(), makefile.to_string()),
+                ("main.rb".to_string(), "Main.run\n".to_string()),
+                ("runtime/nokogiri_facade.rb".to_string(), "module Nokogiri\nend\n".to_string()),
+                (path.to_string(), text.to_string()),
+            ]
+        };
+        let get = |out: &Vec<(String, String)>, p: &str| out.iter().find(|(q, _)| q == p).unwrap().1.clone();
+        for path in ["app/models/page.rb", "config/initializers.rb"] {
+            let used = spin_shape(tree(path, "PARSER = Nokogiri::VERSION\n")).unwrap();
+            assert!(get(&used, "runtime/nokogiri_facade.rb").contains("require \"nokogiri\""), "{path}");
+            assert!(get(&used, "spin.toml").contains("spinel-nokogiri"), "{path}");
+        }
+        let without = spin_shape(tree("config/initializers.rb", "PARSER = 1\n")).unwrap();
+        assert!(!get(&without, "spin.toml").contains("spinel-nokogiri"));
     }
 
     /// A declared variant (`ActiveStorage::Variation.new(` in an emitted

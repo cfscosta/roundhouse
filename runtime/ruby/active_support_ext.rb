@@ -447,7 +447,9 @@ module ActiveSupport
   # "ar_messages" or "am_messages" (<scope>.errors.messages.<kind>),
   # "attributes.<attr>" (errors.attributes.<attr>.<kind>) and "messages"
   # (errors.messages.<kind>), each with ".one" / ".other" / ".zero" plural
-  # forms. A String `message` is used as given. The attribute is named by
+  # forms. A String `message` is used as given; `options["message"]` stands
+  # in for all but the model's own text for that attribute, as in Rails.
+  # The attribute is named by
   # the model's translated names (`names`), else humanized. Answers the
   # error's detail; the call site pushes it and its full message onto the
   # record's errors.
@@ -455,6 +457,8 @@ module ActiveSupport
     count = options["count"]
     if kind.nil?
       template = message.to_s
+    elsif options.key?("message")
+      template = error_template(overrides, name + "." + kind, count) || options["message"].to_s
     else
       scoped = overrides["__scope"] == "activemodel" ? "am_messages" : "ar_messages"
       template = error_template(overrides, name + "." + kind, count) ||
@@ -471,14 +475,19 @@ module ActiveSupport
     # winning.
     unless kind.nil?
       values = { "attribute" => human, "model" => names.key?("__model") ? names["__model"].to_s : "" }
+      values["value"] = options["__value"].to_s if options.key?("__value")
       options.each { |key, value| values[key] = value }
       text = interpolate(template, values)
     end
+    # Rails compares an error's options without these.
+    implied = 0
+    implied += 1 if options.key?("message")
+    implied += 1 if options.key?("__value")
     full = text
     unless name == "base"
       full = before + human + between + text + after
     end
-    ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.empty?)
+    ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.length == implied)
   end
 
   # I18n's interpolation, in one pass as its `gsub` makes: each `%{name}`
