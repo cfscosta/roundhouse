@@ -1877,9 +1877,11 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     Ok(mut classes) => {
                         append_marker_concerns(&mut classes, &source, &path_str);
                         if is_helper_module {
-                            app.helper_modules.extend(classes.iter().map(|lc| lc.name.clone()));
+                            app.helper_modules.extend(
+                                classes.iter().filter(|lc| lc.is_module).map(|lc| lc.name.clone()),
+                            );
                         }
-                        for lc in classes.iter().filter(|_| is_helper_module) {
+                        for lc in classes.iter().filter(|lc| is_helper_module && lc.is_module) {
                             // Rails resolves a helper's `include`d
                             // modules into the same view surface —
                             // lobsters' ApplicationHelper includes
@@ -3023,6 +3025,36 @@ end
     }
     app.views.extend(view_lookup.select(&app, dir, &walked, &ingested));
 
+    // Synthesize turbo-rails' built-in `layouts/turbo_rails/frame.html.erb`
+    // when a controller declares `layout "turbo_rails/frame"` and the host app
+    // does not supply its own override.
+    let uses_turbo_frame_layout = app.controllers.iter().any(|c| {
+        matches!(
+            &c.layout,
+            crate::dialect::LayoutDecl::Declared(call)
+                if matches!(
+                    &call.value,
+                    crate::dialect::LayoutValue::Name { name } if name.as_str() == "turbo_rails/frame"
+                )
+        )
+    });
+    if uses_turbo_frame_layout
+        && !app
+            .views
+            .iter()
+            .any(|v| v.name.as_str() == "layouts/turbo_rails/frame" && v.format.as_str() == "html")
+    {
+        const TURBO_FRAME_LAYOUT: &str = "<html>\n  <head>\n    <%= csrf_meta_tags %>\n    <%= yield :head %>\n  </head>\n  <body>\n    <%= yield %>\n  </body>\n</html>\n";
+        if let Some(view) = unwrap_or_record(ingest_template(
+            TURBO_FRAME_LAYOUT,
+            Path::new("layouts/turbo_rails/frame.html.erb"),
+            "app/views/layouts/turbo_rails/frame.html.erb",
+            ViewEngine::Erb.compile_fn(),
+        ))? {
+            app.views.push(view);
+        }
+    }
+
     // Shared test-support modules — `test/test_helpers/*.rb`, mixed
     // into every test case by the app's own `test/test_helper.rb`
     // (`include SessionTestHelper, MentionTestHelper, TurboTestHelper`).
@@ -4000,6 +4032,7 @@ end
                 matches!(item, crate::dialect::ModelBodyItem::Validation { span, .. } if *span == diagnostic.span)))
     });
     super::acts_as_votable::expand_acts_as_votable(&mut app)?;
+    super::paperclip::expand(&mut app, vfs, dir);
     // After the splice: `include Discard::Model` can arrive through a concern.
     super::discard::expand_discard_models(&mut app)?;
     // After the splice (a concern's `included do` can write it), before a concern's own `to_param` is copied in.
@@ -4059,7 +4092,7 @@ end
     // the controller that called it directly.
     super::allow_browser::lower_allow_browser(&mut app);
     super::controller_csp::expand(&mut app);
-    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores, &const_resolver.for_sources(&sources), &sources);
+    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores.clone(), &const_resolver.for_sources(&sources), &sources);
     // The concern that wraps the pagy gem's `pagy` in a bounds check.
     super::pagy::lower_pagy(&mut app)?;
     super::invisible_captcha::lower_invisible_captcha(&mut app);
@@ -4103,6 +4136,10 @@ end
     super::class_attribute::expand(&mut app, &concern_class_method_spans, &framework_shadow_scopes);
     super::controller_class_methods::splice(&mut app, &concern_class_method_spans);
     expand_class_body_macros(&mut app)?;
+    // Re-run rate_limit lowering for any `rate_limit(...)` calls produced by expanded controller concern macros.
+    let macro_sources = std::mem::take(&mut app.sources);
+    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores, &splice_resolver, &macro_sources);
+    app.sources = macro_sources;
     // After the splice: a guard constant may live on an ancestor or arrive with a concern.
     super::caches_page::expand(&mut app);
     // After the splice and the macros: a concern's action, or one a macro synthesizes, gates its permit too.
@@ -4154,6 +4191,9 @@ end
     // After every association splice, the late one above included: the
     // splice rehomes a defaulted key first.
     resolve_inverse_foreign_keys(&mut app);
+    // After every splice, since a concern's `included do` declares default
+    // scopes too, and before anything reads a model's scopes.
+    crate::lower::default_scope::name_relation_scopes(&mut app);
     super::model_delegate::lower_model_delegates(&mut app);
     super::on_load_reopen::drain_pending(&mut app);
     // `numericality:` on an untyped attribute is decided per target
@@ -4384,8 +4424,29 @@ fn reconcile_controller_helper_methods(app: &mut App) {
             .or_default()
             .extend(crate::lower::controller_to_library::controller_helper_method_names(controller));
     }
-    app.helper_method_index
-        .retain(|name, owner| still_pure.get(owner).is_none_or(|names| names.contains(name)));
+    // A controller `helper_method` overridden in another controller subclass
+    // (e.g. `ApplicationController#vloops_area?` returning false and subclass
+    // overrides returning true) is polymorphic per request and cannot collapse
+    // into a single static `<OwnerController>.<name>` class-side clone. Drop it
+    // from `helper_method_index` so views dispatch to the active controller.
+    let controller_names: HashSet<&crate::ident::ClassId> =
+        app.controllers.iter().map(|c| &c.name).collect();
+    let mut def_counts: HashMap<Symbol, usize> = HashMap::default();
+    for controller in &app.controllers {
+        let mut seen: HashSet<&Symbol> = HashSet::default();
+        for item in &controller.body {
+            let crate::dialect::ControllerBodyItem::Action { action, .. } = item else { continue };
+            if seen.insert(&action.name) {
+                *def_counts.entry(action.name.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    app.helper_method_index.retain(|name, owner| {
+        if controller_names.contains(owner) && def_counts.get(name).copied().unwrap_or(0) > 1 {
+            return false;
+        }
+        still_pure.get(owner).is_none_or(|names| names.contains(name))
+    });
 }
 
 /// Each test module's own classes, appended to the app's library classes
@@ -4880,8 +4941,8 @@ fn drop_discarded_permits(body: &mut crate::expr::Expr) {
 }
 
 /// Each model's [`crate::dialect::Model::mixin_sends`]: the Dirty spellings the instance methods of the modules it
-/// includes send, through the modules those include, and the ones a library class sends that name one of its
-/// columns (a service object's `run.answered_at_will_change!`).
+/// includes send, through the modules those include, and the ones a library class, a controller, a view or a test sends that
+/// name one of its columns (a service object's `run.answered_at_will_change!`).
 fn record_mixin_sends(app: &mut App) {
     use crate::dialect::MethodReceiver;
     use crate::expr::{Expr, ExprNode};
@@ -4903,11 +4964,43 @@ fn record_mixin_sends(app: &mut App) {
             by.entry(&c.name).or_default().push(c);
             by
         });
+    fn walk_method(method: &crate::dialect::MethodDef, out: &mut crate::det::HashSet<crate::ident::Symbol>) {
+        method.params.iter().filter_map(|p| p.default.as_ref()).chain([&method.body]).for_each(|e| walk(e, out));
+    }
     let mut library_sends = crate::det::HashSet::default();
-    for class in &app.library_classes {
-        for method in &class.methods {
-            walk(&method.body, &mut library_sends);
+    let inner = app.test_modules.iter().flat_map(|module| &module.inner_classes);
+    for method in app.library_classes.iter().chain(inner).flat_map(|class| &class.methods) {
+        walk_method(method, &mut library_sends);
+    }
+    for controller in &app.controllers {
+        for action in controller.actions() {
+            action.formal_params().iter().filter_map(|p| p.default.as_ref()).chain([&action.body]).for_each(|e| walk(e, &mut library_sends));
         }
+        for method in controller.class_methods() {
+            walk_method(method, &mut library_sends);
+        }
+        for item in &controller.body {
+            match item {
+                crate::dialect::ControllerBodyItem::Filter { filter, .. } => {
+                    [&filter.if_cond_expr, &filter.unless_cond_expr].into_iter().flatten().for_each(|e| walk(e, &mut library_sends));
+                }
+                // A filter given as a block or a lambda.
+                crate::dialect::ControllerBodyItem::Unknown { expr, .. } => walk(expr, &mut library_sends),
+                _ => {}
+            }
+        }
+    }
+    for view in &app.views {
+        walk(&view.body, &mut library_sends);
+    }
+    for module in &app.test_modules {
+        module
+            .setup
+            .iter()
+            .chain(module.constants.iter().map(|(_, v)| v))
+            .chain(module.tests.iter().map(|t| &t.body))
+            .for_each(|e| walk(e, &mut library_sends));
+        module.helpers.iter().for_each(|m| walk_method(m, &mut library_sends));
     }
     let mut found: Vec<Vec<crate::ident::Symbol>> = Vec::new();
     for model in &app.models {
@@ -6780,8 +6873,6 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         crate::ident::ClassId,
         crate::det::HashSet<crate::ident::Symbol>,
     > = HashMap::default();
-    let mut module_includes: HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> =
-        HashMap::default();
     // An `included do … delegate … end` runs in the includer: its forwarders are the controller's (`controller_delegates`).
     // So does its `alias_method :to, :from` of two literal symbols (#2349): lowering copies the controller's `from`.
     // One block's calls keep their source order.
@@ -6864,7 +6955,6 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             methods.extend(opened);
         }
         module_constants.entry(lc.name.clone()).or_default().extend(lc.constants.iter().map(|(n, _)| n.clone()));
-        module_includes.entry(lc.name.clone()).or_default().extend(lc.includes.iter().cloned());
         // An opening read while the module isn't a concern yet: its
         // statements ahead of its `extend ActiveSupport::Concern`, or all of
         // them without one, include as plain ones. A statement without a
@@ -6882,7 +6972,12 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             concerns.insert(lc.name.clone());
         }
     }
-    let filter_edges = filter_dependency_edges(app, &module_includes);
+    // `include A, B` inside a concern runs B's hook first too.
+    let hook_edges: HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> = module_statements
+        .iter()
+        .map(|(m, statements)| (m.clone(), statements.iter().flat_map(|group| group.iter().rev().cloned()).collect()))
+        .collect();
+    let filter_edges = filter_dependency_edges(app, &hook_edges);
     let ancestry = Ancestry {
         statements: &module_statements,
         concerns: &concerns,
@@ -6964,6 +7059,22 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         (levels.into_iter().rev().flatten().collect::<Vec<_>>(), library)
     };
 
+    // The modules whose hooks the superclasses ran that a handler is looked
+    // for in: the controllers above, up to a class in lib/, which has none
+    // of its own here and hides the ones above it.
+    let hooked_above = |name: &crate::ident::ClassId| {
+        let mut seen: Vec<&crate::ident::ClassId> = Vec::new();
+        let mut found: crate::det::HashSet<crate::ident::ClassId> = crate::det::HashSet::default();
+        let mut parent = controller_parent.get(name);
+        while let Some((p, groups)) = parent.and_then(|p| Some((p, controller_groups.get(p)?))).filter(|(p, _)| !seen.contains(p)) {
+            seen.push(p);
+            let groups: Vec<_> = groups.iter().map(|(_, group)| group.clone()).collect();
+            found.extend(ancestry.of_statements(&groups, &crate::det::HashSet::default()));
+            parent = controller_parent.get(p);
+        }
+        found
+    };
+
     // controller -> (spliced method -> the module it came from). Built
     // alongside the splice and stored on the App: the copy is typed
     // against the includer's ivar environment, which is the wrong
@@ -7018,6 +7129,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         // what the superclass's chain has already.
         let (inherited_order, from_library) = inherited_of(&controller.name);
         let inherited: crate::det::HashSet<crate::ident::ClassId> = inherited_order.iter().cloned().collect();
+        let hooked_above = hooked_above(&controller.name);
         let (prepended, included): (Vec<_>, Vec<_>) = statements.iter().partition(|(at, _)| is_prepend(&controller.body[*at]));
         let groups = |of: Vec<&(usize, Vec<crate::ident::ClassId>)>| of.into_iter().map(|(_, group)| group.clone()).collect::<Vec<_>>();
         let (prepended, included) = (groups(prepended), groups(included));
@@ -7066,7 +7178,13 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     // controller's own is: an `Unknown` item holding the
                     // call, which `block_form_filter` lowers and
                     // `build_sourced_filter_chain` chains.
-                    let crate::expr::ExprNode::Send { .. } = &*call.node else { continue };
+                    let crate::expr::ExprNode::Send { method, .. } = &*call.node else { continue };
+                    // A concern a superclass has runs its block there
+                    // alone: registered here again, its handler would go
+                    // ahead of the superclass's own.
+                    if method.as_str() == "rescue_from" && hooked_above.contains(module) {
+                        continue;
+                    }
                     filters.push((*at, module.clone(), ControllerBodyItem::Unknown {
                         expr: call.clone(),
                         leading_comments: Vec::new(),
@@ -8043,9 +8161,10 @@ fn filter_dependency_edges(
 /// dependent's. A module already registered (Ruby `include` is
 /// idempotent) is not registered again.
 ///
-/// The dependency list is a module's `includes` as ingested — a flat
-/// list, so a multi-argument `include` INSIDE a concern is walked as
-/// written rather than reversed; the grouping isn't kept at that level.
+/// A module's dependencies are walked in the order the edges give them:
+/// the controller splice gives them in hook order, a multi-argument
+/// `include` inside a concern reversed as well; the class-body expansion
+/// gives the flat list as ingested.
 pub(super) fn filter_registration_order(
     include_groups: &[Vec<crate::ident::ClassId>],
     module_includes: &HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,
@@ -9094,6 +9213,16 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
         }
     }
 
+    let mut module_constants: HashMap<ClassId, crate::det::HashSet<crate::Symbol>> = HashMap::default();
+    for lc in &app.library_classes {
+        if !lc.constants.is_empty() {
+            let entry = module_constants.entry(lc.name.clone()).or_default();
+            for (cname, _) in &lc.constants {
+                entry.insert(cname.clone());
+            }
+        }
+    }
+
     for controller in &mut app.controllers {
         let includes = &surfaces.controllers[&controller.name].direct_includes;
         if includes.is_empty() {
@@ -9208,7 +9337,8 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
             }
             // A keyword shape that can't be bound (see `substitute_params`) refuses the macro, like any other
             // statement that isn't filter DSL.
-            let Some(body) = substitute_params(macro_def, args) else {
+            let module_consts = module_constants.get(&module).map(|owned| (&module, owned));
+            let Some(body) = substitute_params(macro_def, args, module_consts) else {
                 survey::record(&IngestError::Unsupported {
                     file: format!("{}", controller.name.0.as_str()),
                     message: format!(
@@ -9224,6 +9354,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
                 &body,
                 &module,
                 &macros,
+                module_consts,
                 &shadowed_macros,
                 &mut Vec::new(),
             )
@@ -9373,6 +9504,7 @@ fn expand_nested_filter_macros(
     body: &crate::expr::Expr,
     module: &crate::ident::ClassId,
     macros: &HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>>,
+    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
     shadowed: &crate::det::HashSet<crate::ident::Symbol>,
     stack: &mut Vec<crate::ident::Symbol>,
 ) -> Option<crate::expr::Expr> {
@@ -9384,6 +9516,7 @@ fn expand_nested_filter_macros(
         body: &Expr,
         module: &crate::ident::ClassId,
         macros: &HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>>,
+        module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
         shadowed: &crate::det::HashSet<crate::ident::Symbol>,
         stack: &mut Vec<crate::ident::Symbol>,
         remaining: &mut usize,
@@ -9418,12 +9551,12 @@ fn expand_nested_filter_macros(
                 return None;
             }
             stack.push(method.clone());
-            let Some(nested) = substitute_params(def, args) else {
+            let Some(nested) = substitute_params(def, args, module_consts) else {
                 stack.pop();
                 return None;
             };
             let expanded =
-                expand_statements(&nested, module, macros, shadowed, stack, remaining);
+                expand_statements(&nested, module, macros, module_consts, shadowed, stack, remaining);
             stack.pop();
             out.extend(expanded?);
         }
@@ -9431,7 +9564,7 @@ fn expand_nested_filter_macros(
     }
 
     let mut remaining = MAX_EXPANSION_STATEMENTS;
-    let exprs = expand_statements(body, module, macros, shadowed, stack, &mut remaining)?;
+    let exprs = expand_statements(body, module, macros, module_consts, shadowed, stack, &mut remaining)?;
     Some(Expr::new(body.span, ExprNode::Seq { exprs }))
 }
 
@@ -9577,6 +9710,7 @@ fn method_stores_keyword_rest(method: &crate::dialect::MethodDef) -> bool {
 fn substitute_params(
     macro_def: &crate::dialect::MethodDef,
     args: &[crate::expr::Expr],
+    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
 ) -> Option<crate::expr::Expr> {
     use crate::expr::ExprNode;
 
@@ -9590,12 +9724,26 @@ fn substitute_params(
         expr.node.for_each_child_mut(&mut |child| replace(child, bindings));
     }
 
+    let qualify_default = |default: &crate::expr::Expr| -> crate::expr::Expr {
+        let mut expr = default.clone();
+        if let Some((module, owned)) = module_consts {
+            qualify_macro_module_consts(&mut expr, module, owned);
+        }
+        expr
+    };
+
     let span = macro_def.body.span;
     // `options = actions.extract_options!` on the `*actions` parameter:
     // the trailing Hash of the call is the options, everything before it
     // the actions. Bound here because after substitution the receiver is
     // an Array literal and `actions` below must not still hold the Hash.
     let mut body = macro_def.body.clone();
+    // Qualify bare constants owned by the concern module in the macro's own
+    // body BEFORE substituting call-site arguments, so a caller-supplied
+    // constant with the same name keeps resolving in the caller's scope.
+    if let Some((module, owned)) = module_consts {
+        qualify_macro_module_consts(&mut body, module, owned);
+    }
     let mut extracted: Vec<(crate::ident::Symbol, crate::expr::Expr)> = Vec::new();
     if let (ExprNode::Seq { exprs }, Some((rest_index, rest))) = (
         &mut *body.node,
@@ -9678,7 +9826,7 @@ fn substitute_params(
         !extracted.iter().any(|(n, _)| n == &p.name) && ((p.keyword && !p.rest) || p.from_keyword)
     });
     let mut bindings: Vec<(crate::ident::Symbol, crate::expr::Expr)> = if has_named_keyword {
-        bind_params_by_name(macro_def, args, &extracted, span)?
+        bind_params_by_name(macro_def, args, &extracted, span, module_consts)?
     } else {
         macro_def
             .params
@@ -9693,7 +9841,7 @@ fn substitute_params(
                         ExprNode::KeywordSplat { value } => value.clone(),
                         _ => a.clone(),
                     },
-                    None if p.default.is_some() => p.default.clone().expect("checked"),
+                    None if p.default.is_some() => qualify_default(p.default.as_ref().expect("checked")),
                     // `p.rest` alone doesn't say which: `library_class`'s
                     // `body_forwards_rest` keeps a literally-forwarded
                     // `**kwrest` as `Param::keyword(name, None); p.rest =
@@ -9798,8 +9946,17 @@ fn bind_params_by_name(
     args: &[crate::expr::Expr],
     extracted: &[(crate::ident::Symbol, crate::expr::Expr)],
     span: crate::span::Span,
+    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
 ) -> Option<Vec<(crate::ident::Symbol, crate::expr::Expr)>> {
     use crate::expr::{Expr, ExprNode, Literal};
+
+    let qualify_default = |default: &Expr| -> Expr {
+        let mut expr = default.clone();
+        if let Some((module, owned)) = module_consts {
+            qualify_macro_module_consts(&mut expr, module, owned);
+        }
+        expr
+    };
 
     let remaining: Vec<&crate::dialect::Param> = macro_def
         .params
@@ -9860,7 +10017,7 @@ fn bind_params_by_name(
                 positional_bindings.push((p.name.clone(), for_leading_and_rest[cursor].clone()));
                 cursor += 1;
             } else if let Some(default) = &p.default {
-                positional_bindings.push((p.name.clone(), default.clone()));
+                positional_bindings.push((p.name.clone(), qualify_default(default)));
             } else {
                 return None; // a required positional the call doesn't supply
             }
@@ -9883,7 +10040,7 @@ fn bind_params_by_name(
                 positional_bindings.push((p.name.clone(), positional_args[cursor].clone()));
                 cursor += 1;
             } else if let Some(default) = &p.default {
-                positional_bindings.push((p.name.clone(), default.clone()));
+                positional_bindings.push((p.name.clone(), qualify_default(default)));
             } else {
                 return None; // a required positional the call doesn't supply
             }
@@ -9946,7 +10103,7 @@ fn bind_params_by_name(
                 keyword_bindings.push((p.name.clone(), v.clone()));
             }
             None => match &p.default {
-                Some(default) => keyword_bindings.push((p.name.clone(), default.clone())),
+                Some(default) => keyword_bindings.push((p.name.clone(), qualify_default(default))),
                 None => return None, // a required keyword the call omits
             },
         }
@@ -10742,6 +10899,11 @@ fn expand_macro_filters(
             };
             &substituted
         };
+        // A conditional filter whose predicate folded to false (`after_action :x if false`)
+        // reduces to `nil` — a no-op statement inside the macro body.
+        if matches!(&*candidate.node, ExprNode::Lit { value: crate::expr::Literal::Nil }) {
+            continue;
+        }
         if let Some(filters) = filter_from_send(candidate, module) {
             out.extend(filters.into_iter().map(MacroFilterItem::Filter));
             seen_filter = true;
@@ -10798,9 +10960,60 @@ fn expand_macro_filters(
             seen_filter = true;
             continue;
         }
+        // `rate_limit(...)` expanded from a concern macro (e.g. `ConnectorBinaryDownload#limit_binary_downloads`):
+        // fold literal string interpolations (`"#{name}_ip"` -> `"sap_ip"`) before handing it to `lower_rate_limit`.
+        // Constants owned by `module` were already qualified before parameter substitution so caller arguments stay intact.
+        if matches!(
+            &*candidate.node,
+            ExprNode::Send { recv: None, method, block: None, .. } if method.as_str() == "rate_limit"
+        ) {
+            let mut expanded_rate_limit = candidate.clone();
+            fold_macro_string_interps(&mut expanded_rate_limit);
+            out.push(MacroFilterItem::Block(expanded_rate_limit));
+            seen_filter = true;
+            continue;
+        }
         return Err(MacroExpansionRefusal::NotFilterDsl);
     }
     if out.is_empty() { Err(MacroExpansionRefusal::NotFilterDsl) } else { Ok(out) }
+}
+
+fn fold_macro_string_interps(expr: &mut crate::expr::Expr) {
+    use crate::expr::{ExprNode, InterpPart, Literal};
+    expr.node.for_each_child_mut(&mut fold_macro_string_interps);
+    if let ExprNode::StringInterp { parts } = &*expr.node {
+        let mut out = String::new();
+        for part in parts {
+            match part {
+                InterpPart::Text { value } => out.push_str(value),
+                InterpPart::Expr { expr: inner } => match &*inner.node {
+                    ExprNode::Lit { value: Literal::Str { value } } => out.push_str(value),
+                    ExprNode::Lit { value: Literal::Sym { value } } => out.push_str(value.as_str()),
+                    ExprNode::Lit { value: Literal::Int { value } } => out.push_str(&value.to_string()),
+                    _ => return,
+                },
+            }
+        }
+        *expr.node = ExprNode::Lit { value: Literal::Str { value: out } };
+    }
+}
+
+fn qualify_macro_module_consts(
+    expr: &mut crate::expr::Expr,
+    module: &ClassId,
+    owned: &crate::det::HashSet<crate::Symbol>,
+) {
+    use crate::expr::ExprNode;
+    expr.node.for_each_child_mut(&mut |c| qualify_macro_module_consts(c, module, owned));
+    if let ExprNode::Const { path } = &mut *expr.node
+        && path.len() == 1
+        && owned.contains(&path[0])
+    {
+        let mut qualified: Vec<crate::Symbol> =
+            module.0.as_str().split("::").map(crate::Symbol::from).collect();
+        qualified.push(path[0].clone());
+        *path = qualified;
+    }
 }
 
 /// Replace every `Var` read in `expr` naming one of `by_name`'s locals,
@@ -12925,7 +13138,7 @@ fn record_library_ingest_failure(app: &mut App, path: &str, err: &IngestError) {
 /// The classes of `classes` the file declares in `outer`'s body: named
 /// under it, or written inside it with a rooted name (`class ::Parser`
 /// in a model is top-level, though only this walk reaches it). The
-/// generated base of a kept `class X < Struct.new(...)` is kept with it,
+/// generated base of a kept `class X < Struct.new(...)` or `class X < Data.define(...)` is kept with it,
 /// whatever its name.
 fn nested_under(
     source: &[u8],
@@ -12936,13 +13149,9 @@ fn nested_under(
     let parsed = super::prism::parse_silent(source);
     let inside = super::util::declared_inside(&parsed.node(), outer.0.as_str());
     let declared = |name: &str| name.starts_with(&prefix) || inside.contains(name);
-    let struct_owner = |c: &crate::dialect::LibraryClass| match &c.origin {
-        Some(crate::dialect::LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner.as_str().to_string()),
-        _ => None,
-    };
     classes
         .into_iter()
-        .filter(|c| declared(c.name.0.as_str()) || struct_owner(c).is_some_and(|owner| declared(&owner)))
+        .filter(|c| declared(c.name.0.as_str()) || c.generated_base_owner().is_some_and(|owner| declared(owner.as_str())))
         .collect()
 }
 
@@ -12951,17 +13160,14 @@ fn nested_under(
 /// Struct.new(:tag)` beside `class Pair < Struct.new(:value)`, in this opening of the owner or another), the two
 /// would be one class and the later `initialize` would replace the earlier. Ruby's base is anonymous, so it takes
 /// the first of `XStruct2`, `XStruct3`, … that nothing names, and the classes that inherit it follow (#2562).
+/// The `XData` of a `class X < Data.define(…)` moves the same way.
 ///
 /// Every name is compared as the constant path Ruby resolves it to: what a reopened `Object` declares (`class Object;
 /// PairStruct2 = 5; end`, a class or module in its body, or a struct subclass whose base is `Object::PairStruct`) is
 /// recorded under `Object::` and is the top-level name, and a file of constants alone writes its constants at the
 /// top level.
 fn rename_colliding_struct_bases(app: &mut App, initializer_defined: &[crate::dialect::LibraryClass]) {
-    use crate::dialect::{LibraryClass, LibraryClassOrigin};
-    let owner_of = |lc: &LibraryClass| match &lc.origin {
-        Some(LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner.clone()),
-        _ => None,
-    };
+    let owner_of = |lc: &crate::dialect::LibraryClass| lc.generated_base_owner().cloned();
     let canonical = |name: &str| name.strip_prefix("Object::").unwrap_or(name).to_string();
     let mut taken: HashSet<String> = HashSet::default();
     // A class or module's own name (a generated base's is what may move) and its constants: the support files' and,
@@ -15131,7 +15337,11 @@ fn synthesize_rails_health_controller(app: &mut crate::App) {
     let routed = crate::lower::routes::flatten_routes_reachable(app)
         .iter()
         .any(|r| r.controller.0.as_str() == RAILS_HEALTH_CONTROLLER);
-    if !routed || app.controllers.iter().any(|c| c.name.0.as_str() == RAILS_HEALTH_CONTROLLER) {
+    let inherited = app
+        .controllers
+        .iter()
+        .any(|c| c.parent.as_ref().is_some_and(|p| p.0.as_str() == RAILS_HEALTH_CONTROLLER));
+    if (!routed && !inherited) || app.controllers.iter().any(|c| c.name.0.as_str() == RAILS_HEALTH_CONTROLLER) {
         return;
     }
     // The JSON arm is Rails' `render json: { status: "up", timestamp:

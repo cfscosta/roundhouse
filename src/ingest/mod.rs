@@ -31,6 +31,7 @@ pub(crate) mod gem_package_settings;
 mod graphql_ruby;
 mod guarded_include;
 mod lock_versions;
+pub(crate) mod paperclip;
 mod ruby_conditions;
 pub(crate) mod validates_with;
 pub(crate) mod enumerable_many;
@@ -236,6 +237,7 @@ pub use library_class::{
     ingest_nested_library_classes, ClassKind,
 };
 pub use model::ingest_model;
+pub(crate) use model::scope_tail_to_relation;
 pub use roda_app::{ingest_roda_app_with_vfs, is_roda_app};
 pub use routes::ingest_routes;
 pub use schema::{

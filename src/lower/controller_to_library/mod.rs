@@ -327,6 +327,20 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     extras: Vec<(ClassId, crate::analyze::ClassInfo)>,
     opts: LowerControllerOptions,
 ) -> Vec<LibraryClass> {
+    lower_controllers_with_arel_views_assocs_routes_and_relation_slots(
+        controllers,
+        extras,
+        opts,
+        None,
+    )
+}
+
+pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots(
+    controllers: &[Controller],
+    extras: Vec<(ClassId, crate::analyze::ClassInfo)>,
+    opts: LowerControllerOptions,
+    relation_arg_slots: Option<&crate::lower::arel::RelationArgCalleeSlots>,
+) -> Vec<LibraryClass> {
     let LowerControllerOptions {
         ruby_read_values,
         carry_nested_params,
@@ -362,7 +376,8 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     // Each unique resource yields one `<Resource>Params` synthesized
     // class plus the (resource, fields, class_id) record we need to
     // rewrite controller bodies + register the class with the typer.
-    let mut params_specs = self::params::collect_specs(controllers);
+    let mut params_specs =
+        self::params::collect_specs_with_strict_expect(controllers, format_breadth.json_any);
     params_specs.mark_file_fields(models);
     params_specs.carry_nested(carry_nested_params, true);
     self::typed_update::mark_model_resources(&mut params_specs, models, schema);
@@ -423,12 +438,6 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
 
     let mut classes: crate::det::HashMap<ClassId, crate::analyze::ClassInfo> =
         crate::det::HashMap::default();
-    // Register synthesized Params classes so dispatch on
-    // `<Resource>Params.from_raw(@params)` and the typed factory
-    // accessors resolves through the body-typer.
-    for params_lc in &params_lcs {
-        classes.insert(params_lc.name.clone(), self::params::params_class_info(params_lc));
-    }
     // Framework runtime stubs (ViewHelpers, RouteHelpers, Inflector,
     // String, Broadcasts, FormBuilder, ErrorCollection). Same set
     // the view lowerer registers — controller actions call into the
@@ -442,7 +451,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             if let Some(sig) = &m.signature {
                 match m.receiver {
                     MethodReceiver::Instance => {
-                        info.instance_methods.insert(m.name.clone(), sig.clone());
+                        info.instance_methods.insert(m.name.clone(), analyzed_record_return(controller, &m.name, sig));
                         info.instance_method_kinds.insert(m.name.clone(), m.kind);
                     }
                     MethodReceiver::Class => {
@@ -456,6 +465,11 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
         // surface in every action body, and the typer needs signatures
         // to dispatch through SelfRef.
         insert_baseline_controller_methods(&mut info);
+        // Not each controller alone: an action calls the helpers its parent controller defines (`current_company`), whose
+        // answers the retyping would otherwise lose.
+        if let Some(parent) = controller.parent.as_ref().filter(|p| controllers.iter().any(|c| &c.name == *p)) {
+            info.parent = Some(parent.clone());
+        }
         // Tag baseline entries that lacked an explicit kind as Method
         // (render/redirect_to/head/params are all real method calls).
         for name in info.instance_methods.keys().cloned().collect::<Vec<_>>() {
@@ -468,6 +482,12 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     }
     for (id, info) in extras {
         classes.insert(id, info);
+    }
+    // Register synthesized Params classes AFTER `extras` so the full
+    // synthesized surface (`from_raw`, `to_h`, `to_hash`, `slice`, …) wins
+    // over any minimal `<Resource>Params` stub carried from `model_registry`.
+    for params_lc in &params_lcs {
+        classes.insert(params_lc.name.clone(), self::params::params_class_info(params_lc));
     }
 
     // Jbuilder LCs (`Views::Articles.<action>_json`). The
@@ -632,9 +652,13 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             let refined_across_methods = refined_result_methods.contains(&method.name);
             if let Some(schema) = schema {
                 if !refined_across_methods {
-                    rewritten |= crate::lower::arel::rewrite_arel_in_expr_with_ruby_values(
+                    let default_slots = crate::lower::arel::RelationArgCalleeSlots::default();
+                    let arg_slots = relation_arg_slots.unwrap_or(&default_slots);
+                    rewritten |= crate::lower::arel::rewrite_arel_in_expr_with_ruby_values_and_arg_slots(
                         &mut method.body, schema, &classes, assocs, ruby_read_values.then_some(&string_enums),
                         &relation_scope_names,
+                        arg_slots,
+                        Some((&controller.name, method.receiver)),
                         crate::lower::arel::SqliteVisitor { param_binds },
                     );
                 }
@@ -991,6 +1015,16 @@ pub(crate) fn alias_methods(controller: &Controller) -> impl Iterator<Item = (Sy
     })
 }
 
+/// The method `name` is in the controller itself: an alias is followed to
+/// what `apply_alias_methods` copies for it.
+fn own_method<'a>(controller: &'a Controller, name: &Symbol) -> Option<&'a Action> {
+    let copied = alias_method_pairs(controller)
+        .into_iter()
+        .rev()
+        .fold(name.clone(), |name, (new_name, old_name)| if new_name == name { old_name } else { name });
+    [&copied, name].into_iter().find_map(|name| controller.actions().find(|a| &a.name == name))
+}
+
 fn apply_alias_methods(controller: &Controller, methods: &mut Vec<MethodDef>) {
     for (new_name, old_name) in alias_method_pairs(controller) {
         let Some(old) = methods.iter().find(|m| m.name == old_name).cloned() else {
@@ -1309,7 +1343,7 @@ fn build_methods(
         // so no ancestor can speak for it.
         let settled: crate::det::HashSet<Symbol> = privs
             .iter()
-            .filter(|a| self::params::first_permit_in(&a.body).is_some())
+            .filter(|a| self::params::first_permit_in_with(&a.body, params_specs.strict_dynamic_expect).is_some())
             .map(|a| a.name.clone())
             .collect();
         let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
@@ -1354,10 +1388,52 @@ fn build_methods(
     // filter falls through to the preamble, which emits them in
     // declaration order.
     //
+    // Actions this controller reaches only through its parent. Rails
+    // dispatches them; the `case` in `synthesize_process_action` has to
+    // carry an arm or they fall off the end and answer 200. Nearest
+    // ancestor wins, and anything this controller defines itself (public
+    // OR private — a private override is still the method Ruby finds)
+    // is not inherited.
+    let own_names: crate::det::HashSet<Symbol> =
+        controller.actions().map(|a| a.name.clone()).collect();
+    // The ROUTES decide, not visibility. "Public" in this IR means
+    // "declared above the `private` marker", and lobsters'
+    // ApplicationController declares `authenticate_user`,
+    // `require_logged_in_user` and a dozen other FILTER TARGETS that
+    // way — gating on visibility put a dispatch arm for every one of
+    // them into 25 controllers. An action is what the router can send
+    // here; anything else is a method that happens to be public.
+    //
+    // `routed` is this controller's routed action names, already
+    // plumbed here for the format dispatch. `None` means the caller had
+    // no route table, and then nothing is inherited — declining is the
+    // previous behavior, and guessing without the router is what put
+    // `when :authenticate_user` in 25 files.
+    let mut inherited: Vec<Symbol> = Vec::new();
+    if let Some(routed) = routed {
+        let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        for ancestor in ancestor_chain(controller, all_controllers).iter().rev() {
+            let (ancestor_pubs, _) = split_public_private_actions(ancestor);
+            for a in ancestor_pubs {
+                if !routed.contains(&a.name)
+                    || own_names.contains(&a.name)
+                    || !seen.insert(a.name.clone())
+                {
+                    continue;
+                }
+                inherited.push(a.name.clone());
+            }
+        }
+    }
+    inherited.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
     // Nor in a controller another controller inherits from: the subclass
     // inherits the action with the filter already spliced in, runs the
     // same filter again from its own chain, and the splice is the parent's
     // target even where the subclass overrides it (#2688).
+    // Nor in a controller that dispatches inherited actions: inlining only
+    // reaches own `publics`, so an inherited action (such as `HealthController
+    // < Rails::HealthController` inheriting `#show`) would miss own filters.
     let has_descendants = all_controllers
         .iter()
         .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
@@ -1382,6 +1458,7 @@ fn build_methods(
     let inlining_ordered = own_filter_inlining_is_ordered(controller, &privs)
         && !has_descendants
         && !pa_hooked
+        && inherited.is_empty()
         && !spliced_halt_meets_an_after_filter(controller, all_controllers, &privs);
     let own_skipped = own_skipped_before_targets(controller);
     // `before_action :only_by_admins` that says no through
@@ -1422,13 +1499,22 @@ fn build_methods(
     // Every own method counts, routed or not, and so do its parameter
     // defaults. A dynamic send whose name is not a literal
     // (`send(params[:step])`) may reach any of them, so it keeps every
-    // target.
+    // target. A handler of `rescue_from`, here or above, calls the method it
+    // names or those its block does, and an alias needs the method it copies.
     let mut called_by_bodies: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     let mut sends_dynamically = false;
     for a in publics.iter().chain(helper_publics.iter()).chain(privs.iter()) {
         collect_self_send_names(&a.body, &mut called_by_bodies, &mut sends_dynamically);
         for default in a.formal_params().iter().filter_map(|p| p.default.as_ref()) {
             collect_self_send_names(default, &mut called_by_bodies, &mut sends_dynamically);
+        }
+    }
+    for handler in collect_rescue_handlers(controller, all_controllers, format_breadth) {
+        collect_self_send_names(&handler.body, &mut called_by_bodies, &mut sends_dynamically);
+    }
+    for (new_name, old_name) in alias_method_pairs(controller).into_iter().rev() {
+        if called_by_bodies.contains(&new_name) {
+            called_by_bodies.insert(old_name);
         }
     }
     let filter_target_names: crate::det::HashSet<&Symbol> = before_filters
@@ -1452,45 +1538,6 @@ fn build_methods(
         })
         .cloned()
         .collect();
-
-    // Actions this controller reaches only through its parent. Rails
-    // dispatches them; the `case` in `synthesize_process_action` has to
-    // carry an arm or they fall off the end and answer 200. Nearest
-    // ancestor wins, and anything this controller defines itself (public
-    // OR private — a private override is still the method Ruby finds)
-    // is not inherited.
-    let own_names: crate::det::HashSet<Symbol> =
-        controller.actions().map(|a| a.name.clone()).collect();
-    // The ROUTES decide, not visibility. "Public" in this IR means
-    // "declared above the `private` marker", and lobsters'
-    // ApplicationController declares `authenticate_user`,
-    // `require_logged_in_user` and a dozen other FILTER TARGETS that
-    // way — gating on visibility put a dispatch arm for every one of
-    // them into 25 controllers. An action is what the router can send
-    // here; anything else is a method that happens to be public.
-    //
-    // `routed` is this controller's routed action names, already
-    // plumbed here for the format dispatch. `None` means the caller had
-    // no route table, and then nothing is inherited — declining is the
-    // previous behavior, and guessing without the router is what put
-    // `when :authenticate_user` in 25 files.
-    let mut inherited: Vec<Symbol> = Vec::new();
-    if let Some(routed) = routed {
-        let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
-        for ancestor in ancestor_chain(controller, all_controllers).iter().rev() {
-            let (ancestor_pubs, _) = split_public_private_actions(ancestor);
-            for a in ancestor_pubs {
-                if !routed.contains(&a.name)
-                    || own_names.contains(&a.name)
-                    || !seen.insert(a.name.clone())
-                {
-                    continue;
-                }
-                inherited.push(a.name.clone());
-            }
-        }
-    }
-    inherited.sort_by(|a, b| a.as_str().cmp(b.as_str()));
 
     // Routed actions nothing defines: no public method on this
     // controller or an ancestor (a template-only action already has a
@@ -1627,6 +1674,7 @@ fn build_methods(
             &missing,
             controller.csp_header,
             /*emit_entry_guards=*/ !wrapped_pa,
+            format_breadth.json_any,
         );
         // Assembly adds expressions after action lowering. Route-helper
         // rewriting is idempotent and must still cover the final dispatcher;
@@ -2688,17 +2736,7 @@ fn build_filter_preamble(
         }
         Some(f)
     };
-    // Rails' `forgery_protection_strategy` is a class attribute: the last `protect_from_forgery` up the chain sets
-    // it for the one callback, wherever that callback sits; the implicit default is `:exception`.
-    let forgery_strategy = chain
-        .iter()
-        .copied()
-        .chain(std::iter::once(controller))
-        .flat_map(|c| c.filters())
-        .filter_map(|f| f.forgery_strategy.as_ref())
-        .last()
-        .map(|s| s.as_str().to_string())
-        .unwrap_or_default();
+    let forgery_strategy = forgery_strategy(controller, &chain);
     let push_call = |f: &Filter, preamble: &mut Vec<PreambleStmt>| {
         let Some(f) = narrow(f) else { return };
         let f = &f;
@@ -2708,7 +2746,7 @@ fn build_filter_preamble(
             // answers 422 on a forged request — so the chain halts
             // after it.
             if f.target.as_str() == VERIFY_AUTHENTICITY_TOKEN {
-                let handler = match forgery_strategy.as_str() {
+                let handler = match forgery_strategy {
                     "null_session" => Some("verify_authenticity_token_or_null_session"),
                     "reset_session" => Some("verify_authenticity_token_or_reset_session"),
                     _ => None,
@@ -3116,10 +3154,14 @@ fn resolve_formats_only_render(e: &mut Expr, template: &Symbol) {
 /// The ancestors' `<x>_params` helpers `controller` reaches and does not
 /// declare a permit list for itself, nearest ancestor first: the
 /// inherited half of the helper set its call sites are rewritten with.
-pub(super) fn inherited_params_helpers(controller: &Controller, all: &[Controller]) -> Vec<Action> {
+pub(super) fn inherited_params_helpers(
+    controller: &Controller,
+    all: &[Controller],
+    strict_dynamic_expect: bool,
+) -> Vec<Action> {
     let settled: crate::det::HashSet<Symbol> = controller
         .actions()
-        .filter(|a| self::params::first_permit_in(&a.body).is_some())
+        .filter(|a| self::params::first_permit_in_with(&a.body, strict_dynamic_expect).is_some())
         .map(|a| a.name.clone())
         .collect();
     let mut seen: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
@@ -3264,11 +3306,12 @@ fn overlaid(controller: &Controller, all: &[Controller]) -> bool {
         .any(|c| c.actions().any(|a| a.name.as_str() == name))
 }
 
-fn ancestor_chain<'a>(controller: &Controller, all: &'a [Controller]) -> Vec<&'a Controller> {
+pub(crate) fn ancestor_chain<'a>(controller: &Controller, all: &'a [Controller]) -> Vec<&'a Controller> {
     let mut chain: Vec<&'a Controller> = Vec::new();
     let mut cur = controller.parent.as_ref();
     while let Some(pid) = cur {
-        if chain.len() >= 8 {
+        // As long as the whole list: it goes round.
+        if chain.len() >= all.len() {
             break;
         }
         let Some(p) = all.iter().find(|c| &c.name == pid) else { break };
@@ -3492,17 +3535,37 @@ fn answers_within(
     found
 }
 
+/// Rails' `forgery_protection_strategy` is a class attribute: the last
+/// `protect_from_forgery` up the chain sets it for the one callback, wherever
+/// that callback sits; the implicit default is `:exception`.
+pub(crate) fn forgery_strategy<'a>(controller: &'a Controller, ancestors: &[&'a Controller]) -> &'a str {
+    ancestors
+        .iter()
+        .copied()
+        .chain(std::iter::once(controller))
+        .flat_map(|c| c.filters())
+        .filter_map(|f| f.forgery_strategy.as_ref())
+        .last()
+        .map_or("exception", |s| s.as_str())
+}
+
 /// The body a receiverless call of `name` runs on this controller: its own
 /// method's, or its nearest ancestor's (`ancestors` is root first, as
 /// [`ancestor_chain`] gives them). One that calls `super` brings the next
-/// one with it.
+/// one with it. Above them all the runtime has a `verify_authenticity_token`,
+/// which answers 422 under most strategies: under the others it answers
+/// nothing, and a check for an answer finds none.
 fn visit_method(controller: &Controller, ancestors: &[&Controller], name: &Symbol, visit: &mut dyn FnMut(&Expr)) {
     for c in std::iter::once(controller).chain(ancestors.iter().rev().copied()) {
         let Some(m) = c.actions().find(|m| &m.name == name) else { continue };
         visit(&m.body);
         if !calls_super(&m.body) {
-            break;
+            return;
         }
+    }
+    if name.as_str() == VERIFY_AUTHENTICITY_TOKEN {
+        let head = ExprNode::Send { recv: None, method: Symbol::from("head"), args: vec![], block: None, parenthesized: true };
+        visit(&Expr::new(Span::synthetic(), head));
     }
 }
 
@@ -3684,7 +3747,7 @@ fn insert_baseline_controller_methods(info: &mut crate::analyze::ClassInfo) {
 /// and `with:` naming a handler method. A block PARAMETER binds the
 /// exception; a `with:` handler is called with it when the method takes
 /// one, and bare when it does not — Rails allows both arities and the
-/// method is on this controller, so the arity is known here.
+/// method is on this controller or above it, so the arity is known here.
 ///
 /// Anything else — a splat of classes, a String class name, a `with:`
 /// whose value is not a Symbol — is left alone rather than guessed at:
@@ -3700,10 +3763,30 @@ fn collect_rescue_handlers(
     // Inherited declarations precede subclass declarations; last wins.
     let mut chain = ancestor_chain(controller, all_controllers);
     chain.push(controller);
-    for c in chain {
-        let handler_arity = |name: &Symbol| -> Option<usize> {
-            c.actions().find(|a| &a.name == name).map(|a| a.params.fields.len())
+    // The method a `with:` names is called on this controller: its own, or
+    // the nearest ancestor's, whichever class declares the handler. Rails
+    // calls it bare where its arity is 0 and hands it the exception
+    // otherwise, so an optional parameter, a rest or `(...)` takes it.
+    let takes_exception = |name: &Symbol| {
+        let arity = |c: &&Controller| -> Option<(usize, bool)> {
+            if let Some(a) = own_method(c, name) {
+                let optional = !a.opt_params.is_empty()
+                    || a.rest_param.is_some()
+                    || a.anonymous_formal == Some(crate::dialect::AnonymousFormal::Forwarding);
+                return Some((a.params.fields.len(), optional));
+            }
+            // `attr_reader :handler` is a method of no parameters, and the
+            // nearest class's reader is what Rails calls.
+            collect_attr_accessor_methods(c).into_iter().find(|m| &m.name == name).map(|m| (m.params.len(), false))
         };
+        chain.iter().rev().find_map(|c| arity(&c)).is_some_and(|(required, optional)| match required {
+            0 => optional,
+            // Two required parameters raise in Rails, which hands the handler
+            // one exception; here the call stays bare, as on main.
+            required => required == 1,
+        })
+    };
+    for &c in &chain {
         // A declaration under a class-body `if`/`unless Rails.env.<env>?` is registered or not as the class loads; the
         // environment does not change after, so its handler re-raises where the condition says it was never declared.
         let mut guards: Vec<Expr> = Vec::new();
@@ -3772,8 +3855,7 @@ fn collect_rescue_handlers(
             }
             let body = match (&with, block) {
                 (Some(name), _) => {
-                    let takes_exception = handler_arity(name) == Some(1);
-                    let args = if takes_exception {
+                    let args = if takes_exception(name) {
                         vec![Expr::new(
                             span,
                             ExprNode::Var { id: crate::ident::VarId(0), name: exc.clone() },
@@ -3859,6 +3941,52 @@ fn rails_env_guard(cond: &Expr) -> Option<Expr> {
 
 /// `framework`, plus each ivar the analyzer typed where `body` reads it (the union of its reads, unresolved ones left
 /// out); the framework's own entries stand.
+/// A private helper's declared answer is gradual (`Untyped`); the analyzer typed its body. Where that is a record or
+/// nil (`@current_company ||= …`), the retyping takes it, so a call's association reads resolve to their owner.
+// Not the emitted signature: a strict target's helper keeps the gradual answer it is declared with.
+fn analyzed_record_return(controller: &Controller, name: &Symbol, sig: &Ty) -> Ty {
+    let Ty::Fn(f) = sig else { return sig.clone() };
+    if !matches!(*f.ret, Ty::Untyped) {
+        return sig.clone();
+    }
+    let Some(action) = controller.actions().find(|a| &a.name == name) else { return sig.clone() };
+    // Not with an early `return`: the body's type is only its last value's, which leaves the returned ones out.
+    if has_return(&action.body) {
+        return sig.clone();
+    }
+    let Some(body_ty) = action.body.ty.clone() else { return sig.clone() };
+    let record = |t: &Ty| matches!(t, Ty::Class { .. });
+    let ok = match &body_ty {
+        Ty::Class { .. } => true,
+        Ty::Union { variants } => variants.iter().any(record) && variants.iter().all(|v| record(v) || matches!(v, Ty::Nil)),
+        _ => false,
+    };
+    if !ok {
+        return sig.clone();
+    }
+    let mut f = f.clone();
+    f.ret = std::sync::Arc::new(body_ty);
+    Ty::Fn(f)
+}
+
+fn has_return(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Return { .. } => return true,
+        ExprNode::Lambda { .. } => return false,
+        // Not skipped with the other lambdas: a `return` in a call's own block leaves the method.
+        ExprNode::Send { block: Some(b), method, .. } if !matches!(method.as_str(), "lambda" | "define_method") => {
+            if matches!(&*b.node, ExprNode::Lambda { body, .. } if has_return(body)) {
+                return true;
+            }
+        }
+        ExprNode::Apply { block: Some(b), .. } | ExprNode::Super { block: Some(b), .. } if matches!(&*b.node, ExprNode::Lambda { body, .. } if has_return(body)) => return true,
+        _ => {}
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || has_return(c));
+    found
+}
+
 fn with_analyzed_ivar_reads(
     framework: &crate::det::HashMap<Symbol, Ty>,
     body: &Expr,
@@ -4152,7 +4280,7 @@ fn action_to_method(
         // The request's path parameters, which its views take: the same Hash the runtime's `path_parameters` is.
         Ty::Hash { key: Ty::Str.into(), value: Ty::Str.into() }
     } else if !is_public && method_name.ends_with("_params") {
-        let spec = self::params::first_permit_in(&a.body)
+        let spec = self::params::first_permit_in_with(&a.body, params_specs.strict_dynamic_expect)
             .and_then(|(resource, fields, nested)| params_specs.find(&resource, &fields, &nested));
         if let Some(spec) = spec {
             Ty::Class { id: spec.class_id.clone(), args: vec![].into() }
@@ -4625,7 +4753,7 @@ fn lower_action_body(
     let with_nested_params = self::params::rewrite_nested_lookups(
         &with_response_location, params_privs, &json_privs, params_specs,
     );
-    let with_params = rewrite_params(&with_nested_params);
+    let with_params = rewrite_params(&with_nested_params, format_breadth.json_any);
     // After bare `params.expect(...)` / `params.require(:r).permit(...)`
     // canonicalize via `rewrite_params`, replace each permit chain with
     // the typed factory `<Resource>Params.from_raw(@params)`. The

@@ -190,26 +190,228 @@ pub(super) fn rewrite_render_to_views(
     // resource name (`HomeController` → module "Home" → "home").
     let current_action = current_action.to_string();
     let controller_name = crate::naming::snake_case(&module_name_owned);
-    // Not in a helper method: Rails' bare `render` names the request's action, which a helper does not know.
-    let named;
-    let expr = if is_action {
-        named = map_expr(expr, &|e| match &*e.node {
-            ExprNode::Send { recv: None, method, args, block: None, .. }
-                if method.as_str() == "render" && (args.is_empty() || only_format_marker(args)) =>
-            {
-                let mut named = vec![Expr::new(e.span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(current_action.as_str()) } })];
-                named.extend(args.iter().cloned());
-                Some(Expr::new(e.span, ExprNode::Send {
+    // Expand `render` with no template (inside an action) and `render action_name` /
+    // `render self.action_name` (inside an action or helper) into explicit template
+    // render calls so the view-dispatch pass below lowers each arm with its own
+    // ivars, flash, and layout wrapping.
+    let is_action_name_expr = |arg: &Expr| -> bool {
+        matches!(
+            &*arg.node,
+            ExprNode::Send { recv, method, args, block: None, .. }
+                if method.as_str() == "action_name"
+                    && args.is_empty()
+                    && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+        )
+    };
+    let named = map_expr(expr, &|e| match &*e.node {
+        ExprNode::Send { recv: None, method, args, block: None, .. }
+            if is_action
+                && method.as_str() == "render"
+                && (args.is_empty() || only_format_marker(args)) =>
+        {
+            let mut named = vec![Expr::new(
+                e.span,
+                ExprNode::Lit { value: Literal::Sym { value: Symbol::from(current_action.as_str()) } },
+            )];
+            named.extend(args.iter().cloned());
+            Some(Expr::new(
+                e.span,
+                ExprNode::Send {
                     recv: None,
                     method: method.clone(),
                     args: named,
                     block: None,
                     parenthesized: false,
-                }))
+                },
+            ))
+        }
+        ExprNode::Send { recv: None, method, args, block: None, .. }
+            if (method.as_str() == "render" || method.as_str() == "render_to_string")
+                && !args.is_empty()
+                && is_action_name_expr(&args[0])
+                && has_own_module =>
+        {
+            if is_action {
+                let mut named = vec![Expr::new(
+                    args[0].span,
+                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from(current_action.as_str()) } },
+                )];
+                named.extend(args[1..].iter().cloned());
+                return Some(Expr::new(
+                    e.span,
+                    ExprNode::Send {
+                        recv: None,
+                        method: method.clone(),
+                        args: named,
+                        block: None,
+                        parenthesized: true,
+                    },
+                ));
             }
-            _ => None,
-        });
-        &named
+            let mut stems: Vec<String> = view_ivars
+                .keys()
+                .filter(|(m, stem)| {
+                    m == &module_name_owned
+                        && !stem.ends_with("_json")
+                        && !stem.ends_with("_turbo_stream")
+                        && !stem.ends_with("_svg")
+                        && !stem.ends_with("_js")
+                        && !stem.ends_with("_css")
+                        && !stem.ends_with("_md")
+                        && !stem.ends_with("_rss")
+                        && !stem.ends_with("_atom")
+                        && !stem.ends_with("_xml")
+                })
+                .map(|(_, stem)| stem.clone())
+                .collect();
+            stems.sort();
+            stems.dedup();
+            if stems.is_empty() {
+                return None;
+            }
+            let mut arms: Vec<crate::expr::Arm> = stems
+                .into_iter()
+                .map(|stem| {
+                    let mut arm_args = vec![Expr::new(
+                        args[0].span,
+                        ExprNode::Lit { value: Literal::Sym { value: Symbol::from(stem.as_str()) } },
+                    )];
+                    arm_args.extend(args[1..].iter().cloned());
+                    crate::expr::Arm {
+                        pattern: crate::expr::Pattern::Lit { value: Literal::Str { value: stem } },
+                        guard: None,
+                        body: Expr::new(
+                            e.span,
+                            ExprNode::Send {
+                                recv: None,
+                                method: method.clone(),
+                                args: arm_args,
+                                block: None,
+                                parenthesized: true,
+                            },
+                        ),
+                    }
+                })
+                .collect();
+            arms.push(crate::expr::Arm {
+                pattern: crate::expr::Pattern::Wildcard,
+                guard: None,
+                body: Expr::new(
+                    e.span,
+                    ExprNode::Raise {
+                        value: Expr::new(
+                            e.span,
+                            ExprNode::Send {
+                                recv: Some(typed_exception_const(&["ActionView", "MissingTemplate"], e.span)),
+                                method: Symbol::from("new"),
+                                args: vec![Expr::new(
+                                    e.span,
+                                    ExprNode::Send {
+                                        recv: Some(args[0].clone()),
+                                        method: Symbol::from("to_s"),
+                                        args: Vec::new(),
+                                        block: None,
+                                        parenthesized: true,
+                                    },
+                                )],
+                                block: None,
+                                parenthesized: true,
+                            },
+                        ),
+                    },
+                ),
+            });
+            Some(Expr::new(
+                e.span,
+                ExprNode::Case {
+                    scrutinee: args[0].clone(),
+                    arms,
+                },
+            ))
+        }
+        _ => None,
+    });
+    let expr = &named;
+    // Dynamic positional template (`render template, status: :unprocessable_entity`
+    // in a controller helper such as `def form_error(error, template)`): expand to
+    // a `case template.to_s` over this controller's own action templates, with the
+    // original call as the `else` fallback so a variable holding an already-rendered
+    // HTML body string still passes through untouched.
+    let dynamic_expanded;
+    let expr = if has_own_module {
+        let mut own_templates: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for (mod_name, stem) in view_ivars.keys() {
+            if mod_name == &module_name_owned
+                && !stem.starts_with('_')
+                && !stem.ends_with("_turbo_stream")
+                && !stem.ends_with("_json")
+                && !stem.ends_with("_svg")
+                && !stem.ends_with("_js")
+                && !stem.ends_with("_css")
+                && !stem.ends_with("_md")
+                && !stem.ends_with("_rss")
+                && !stem.ends_with("_atom")
+                && !stem.ends_with("_xml")
+            {
+                own_templates.insert(stem.as_str());
+            }
+        }
+        if !own_templates.is_empty() {
+            dynamic_expanded = map_expr(expr, &|e| match &*e.node {
+                ExprNode::Send { recv: None, method, args, block: None, .. }
+                    if method.as_str() == "render"
+                        && !args.is_empty()
+                        && matches!(&*args[0].node, ExprNode::Var { .. }) =>
+                {
+                    let scrutinee = Expr::new(
+                        e.span,
+                        ExprNode::Send {
+                            recv: Some(args[0].clone()),
+                            method: Symbol::from("to_s"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    );
+                    let mut arms: Vec<crate::expr::Arm> = own_templates
+                        .iter()
+                        .map(|stem| {
+                            let mut arm_args = vec![Expr::new(
+                                e.span,
+                                ExprNode::Lit { value: Literal::Sym { value: Symbol::from(*stem) } },
+                            )];
+                            arm_args.extend(args.iter().skip(1).cloned());
+                            crate::expr::Arm {
+                                pattern: crate::expr::Pattern::Lit {
+                                    value: Literal::Str { value: (*stem).to_string() },
+                                },
+                                guard: None,
+                                body: Expr::new(
+                                    e.span,
+                                    ExprNode::Send {
+                                        recv: None,
+                                        method: method.clone(),
+                                        args: arm_args,
+                                        block: None,
+                                        parenthesized: true,
+                                    },
+                                ),
+                            }
+                        })
+                        .collect();
+                    arms.push(crate::expr::Arm {
+                        pattern: crate::expr::Pattern::Wildcard,
+                        guard: None,
+                        body: e.clone(),
+                    });
+                    Some(Expr::new(e.span, ExprNode::Case { scrutinee, arms }))
+                }
+                _ => None,
+            });
+            &dynamic_expanded
+        } else {
+            expr
+        }
     } else {
         expr
     };
@@ -1915,7 +2117,7 @@ fn match_params_helper<'a>(
     params_specs: &'a ParamsSpecs,
 ) -> Option<&'a ParamsSpec> {
     if let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*arg.node {
-        if matches!(method.as_str(), "except" | "compact") {
+        if matches!(method.as_str(), "except" | "slice" | "compact") {
             return match_params_helper(recv, helper_specs, params_specs);
         }
         if method.as_str() == "from_raw" {
@@ -2678,7 +2880,7 @@ pub(super) fn rewrite_request_format(expr: &Expr) -> Expr {
 // And bare `params` references (with no method call) lower to `@params`.
 // ---------------------------------------------------------------------------
 
-pub(super) fn rewrite_params(expr: &Expr) -> Expr {
+pub(super) fn rewrite_params(expr: &Expr, preserve_scalar_expect: bool) -> Expr {
     map_expr(expr, &|e| match &*e.node {
         // `params.expect(...)` — recognized first so the recv is still
         // the original params receiver, before recursive rewrites change it.
@@ -2686,7 +2888,7 @@ pub(super) fn rewrite_params(expr: &Expr) -> Expr {
             if method.as_str() == "expect"
                 && is_bare_params(recv) =>
         {
-            Some(rewrite_expect(args, block.as_ref(), *parenthesized, e.span))
+            Some(rewrite_expect(args, block.as_ref(), *parenthesized, e.span, preserve_scalar_expect))
         }
         ExprNode::Send { recv: Some(recv), method, args, .. }
             if method.as_str() == "expect"
@@ -2695,6 +2897,17 @@ pub(super) fn rewrite_params(expr: &Expr) -> Expr {
             let [arg] = args.as_slice() else { return None };
             let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
             params_expect_array(entries, e.span)
+        }
+        // Chained `params[:a][:b]...` — Rails' `ActionController::Parameters`
+        // accesses nested hashes indifferently, while `@params` holds plain
+        // String-keyed hashes. Matched top-down before single-level `params[:k]`
+        // so nested Symbol keys stringify at every depth (`@params["comment"]["images"]`).
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "[]"
+                && args.len() == 1
+                && is_params_index_chain(recv) =>
+        {
+            rewrite_params_index_chain(e, preserve_scalar_expect)
         }
         // Not left to the emitter's typed key coercion: a guard or filter body spliced in after analysis reaches it with `@params` typed as the controller's ivar, not the String-keyed store.
         ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized }
@@ -3819,6 +4032,12 @@ pub(crate) fn read_of(a: &Expr, method: &str) -> Expr {
 /// shape heuristic already covers for the ivar and `Model.find(…)`
 /// forms it can see.
 fn records_a_model(arg: &Expr) -> bool {
+    // A bare constant (`TagCards::PAGE_SIZE`, `Board::VISIBILITIES`, a class
+    // name) is never a record instance, even if its inferred type carries a
+    // class placeholder.
+    if matches!(&*arg.node, ExprNode::Const { .. }) {
+        return false;
+    }
     fn is_record(t: &crate::ty::Ty) -> bool {
         match t {
             crate::ty::Ty::Class { .. } => true,
@@ -4068,6 +4287,62 @@ fn is_bare_params(e: &Expr) -> bool {
     )
 }
 
+/// True when `e` is a `params[k1][k2]...` chain of depth >= 1 (so indexing it
+/// again produces depth >= 2) whose keys are simple literals/vars/ivars/consts.
+fn is_params_index_chain(e: &Expr) -> bool {
+    let mut cur = e;
+    let mut depth = 0usize;
+    while let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*cur.node {
+        if method.as_str() != "[]" || args.len() != 1 {
+            return false;
+        }
+        if !matches!(&*args[0].node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. }) {
+            return false;
+        }
+        depth += 1;
+        cur = r;
+    }
+    depth >= 1 && is_bare_params(cur)
+}
+
+/// Rewrite `params[:a][:b]...` → `@params["a"]["b"]...`, stringifying every
+/// Symbol key along the chain when at least one key at any depth is a Symbol.
+fn rewrite_params_index_chain(e: &Expr, preserve_scalar_expect: bool) -> Option<Expr> {
+    let mut steps: Vec<(crate::span::Span, Expr, bool)> = Vec::new();
+    let mut cur = e;
+    let mut any_sym = false;
+    while let ExprNode::Send { recv: Some(r), method, args, block: None, parenthesized } = &*cur.node {
+        if method.as_str() != "[]" || args.len() != 1 {
+            return None;
+        }
+        let arg = if let Some(sym) = sym_arg(&args[0]) {
+            any_sym = true;
+            Expr::new(args[0].span, ExprNode::Lit { value: Literal::Str { value: sym } })
+        } else {
+            rewrite_params(&args[0], preserve_scalar_expect)
+        };
+        steps.push((cur.span, arg, *parenthesized));
+        cur = r;
+    }
+    if steps.len() < 2 || !any_sym || !is_bare_params(cur) {
+        return None;
+    }
+    let mut acc = Expr::new(cur.span, ExprNode::Ivar { name: Symbol::from("params") });
+    for (span, arg, parenthesized) in steps.into_iter().rev() {
+        acc = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(acc),
+                method: Symbol::from("[]"),
+                args: vec![arg],
+                block: None,
+                parenthesized,
+            },
+        );
+    }
+    Some(acc)
+}
+
 /// Lower `params.expect(...)` based on its argument shape:
 /// - `params.expect(:id)` → `@params[:id].to_i`
 /// - `params.expect(post: [:title, :body])` → `@params.require(:post).permit(:title, :body)`
@@ -4081,11 +4356,17 @@ fn rewrite_expect(
     block: Option<&Expr>,
     parenthesized: bool,
     span: Span,
+    preserve_scalar_expect: bool,
 ) -> Expr {
     if args.len() == 1 {
         let arg = &args[0];
-        // Single-symbol form → @params[:sym].to_i
-        if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node {
+        // Single-symbol ID form (`params.expect(:id)`, `params.expect(:article_id)`) → @params[:sym].to_i.
+        // On CRuby/JRuby (where `Hash#expect` is in the overlay), non-ID scalars (`params.expect(:board)`)
+        // stay `@params.expect(:sym)` so they preserve String values and raise ParameterMissing when absent.
+        // Spinel and strict targets keep the legacy `.to_i` lowering for every single-symbol expect.
+        if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node
+            && (!preserve_scalar_expect || value.as_str() == "id" || value.as_str().ends_with("_id"))
+        {
             return params_index_to_i(value, span);
         }
         // Single-keyword-hash form → @params.require(:k).permit(:f1, :f2, ...)
@@ -4107,8 +4388,8 @@ fn rewrite_expect(
         ExprNode::Send {
             recv: Some(recv),
             method: Symbol::from("expect"),
-            args: args.iter().map(rewrite_params).collect(),
-            block: block.map(rewrite_params),
+            args: args.iter().map(|a| rewrite_params(a, preserve_scalar_expect)).collect(),
+            block: block.map(|b| rewrite_params(b, preserve_scalar_expect)),
             parenthesized,
         },
     )
@@ -4233,7 +4514,7 @@ fn single_resource_hash(entries: &[(Expr, Expr)]) -> Option<(Symbol, Vec<Symbol>
         _ => return None,
     };
     let fields = match &*v.node {
-        ExprNode::Array { elements, .. } => {
+        ExprNode::Array { elements, .. } if !elements.is_empty() => {
             let mut out = Vec::with_capacity(elements.len());
             for el in elements {
                 match &*el.node {
