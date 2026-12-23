@@ -1614,6 +1614,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(app.current_attribute_refusals.iter().cloned());
     out.extend(app.gem_route_gaps.iter().cloned());
     out.extend(app.sitemap_gaps.iter().cloned());
+    out.extend(app.paperclip_attachments.iter().cloned());
     // after_initialize bodies are the app's own code run at boot
     // (`ingest::after_initialize`): checked like a model method, not under
     // the library policy, so a call with no runtime behind it is an error.

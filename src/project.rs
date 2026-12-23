@@ -13457,6 +13457,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_spinel_sql_functions(&mut files, app)?;
     apply_pagination_demand(&mut files)?;
     apply_pagy_demand(&mut files, app)?;
+    apply_paperclip_demand(&mut files, app)?;
     apply_pay_demand(&mut files, app)?;
     // Not a program's anchor: this tree writes no gem file programs.
     rewrite_carried_requires(&mut files, app, |_| None);
@@ -13619,6 +13620,22 @@ fn apply_pagy_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(),
             src.push_str(&format!("\nPagy.default_limit = {limit}\n"));
         }
     }
+    Ok(())
+}
+
+/// The paperclip gem's reading side (`runtime/gems/paperclip/`), for an app with a `has_attached_file`. Not one of
+/// `GEM_PACKAGES`: those are Spinel's alone and ship on the lockfile's word, and the Ruby family needs this one too.
+fn apply_paperclip_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    if !crate::ingest::paperclip::used(app) {
+        return Ok(());
+    }
+    const DIR: &str = "runtime/gems/paperclip";
+    crate::runtime_files::walk_into(DIR, &format!("{DIR}/"), files)?;
+    let (_, active_record) = files
+        .iter_mut()
+        .find(|(p, _)| p == "runtime/active_record.rb")
+        .ok_or("spinel tree has no runtime/active_record.rb to load paperclip after")?;
+    active_record.push_str("require_relative \"gems/paperclip/paperclip\"\n");
     Ok(())
 }
 

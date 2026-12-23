@@ -1,0 +1,50 @@
+module Paperclip
+  class Attachment
+    DEFAULT_OPTIONS: Hash[Symbol, untyped]
+    TOKENS: Array[String]
+
+    def self.defaults: () -> Hash[Symbol, untyped]
+    def self.defaults=: (Hash[Symbol, untyped] options) -> Hash[Symbol, untyped]
+    def initialize: (String name, untyped instance, Hash[Symbol, untyped] options) -> void
+    def name: () -> String
+    def instance: () -> untyped
+    def options: () -> Hash[Symbol, untyped]
+    def url: (?untyped style_name, ?untyped options) -> String
+    def expiring_url: (?untyped _time, ?untyped style_name) -> String
+    def path: (?untyped style_name) -> String?
+    def to_s: (?untyped style_name) -> String
+    def as_json: (?untyped _options) -> String
+    def default_style: () -> untyped
+    def styles: () -> untyped
+    def original_filename: () -> untyped
+    def size: () -> untyped
+    def content_type: () -> untyped
+    def fingerprint: () -> untyped
+    def created_at: () -> Integer?
+    def updated_at: () -> Integer?
+    def file?: () -> bool
+    def present?: () -> bool
+    def blank?: () -> bool
+    def exists?: (?untyped _style_name) -> bool
+    def s3?: () -> bool
+    def hash_key: (?untyped style_name) -> String
+    def bucket_name: () -> String
+    def s3_host_name: () -> String
+    def s3_host_alias: () -> String
+    def _style: (untyped style_name) -> String
+    def _with_storage: (Hash[Symbol, untyped] options) -> Hash[Symbol, untyped]
+    def _path_option: () -> String
+    def _called: (untyped option) -> untyped
+    def _credential: (Symbol key) -> untyped
+    def _default_url: () -> String
+    def _read: (String attribute) -> untyped
+    def _epoch: (untyped time) -> Integer?
+    def _escape: (String url) -> String
+    def _interpolate: (String pattern, String style) -> String
+    def _token: (String token, String style) -> String
+    def _key: (String style) -> String
+    def _basename: () -> String
+    def _extension: (String style) -> String
+    def _id_partition: (untyped id) -> String
+  end
+end

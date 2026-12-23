@@ -17134,6 +17134,10 @@ end
 mod pagy;
 #[path = "emit_and_run/pagy9.rs"]
 mod pagy9;
+#[path = "support/paperclip_app.rs"]
+mod paperclip_app;
+#[path = "emit_and_run/paperclip.rs"]
+mod paperclip;
 #[path = "support/preload_scope_order_app.rs"]
 mod preload_scope_order_app;
 #[path = "emit_and_run/preload_scope_order.rs"]
