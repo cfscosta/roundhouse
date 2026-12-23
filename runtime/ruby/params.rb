@@ -444,6 +444,72 @@ module Params
     key.is_a?(Symbol) ? hash.fetch(key.to_s, default) : hash.fetch(key, default)
   end
 
+  # Not the String for an empty Hash, which may be a `permit` result: those hold Symbols, and a read finds either.
+  def self.held_key(hash, key)
+    return key if !key.is_a?(Symbol) || hash.key?(key)
+    text = key.to_s
+    return text if hash.key?(text)
+    held = hash.keys.first
+    held.nil? || held.is_a?(Symbol) ? key : text
+  end
+
+  # Not `dup`: a store into it counts as one into the caller's Hash, which Spinel refuses when that one is typed.
+  def self.copied(hash)
+    out = {}
+    hash.each { |key, value| out[key] = value }
+    out
+  end
+
+  def self.indifferent_merge(hash, other)
+    raise NoMethodError, "undefined method 'merge' for nil" if hash.nil?
+    out = Params.copied(hash)
+    other.each { |key, value| out[Params.held_key(hash, key)] = value }
+    out
+  end
+
+  def self.indifferent_defaults(hash, defaults)
+    raise NoMethodError, "undefined method 'reverse_merge' for nil" if hash.nil?
+    out = Params.copied(hash)
+    defaults.each do |key, value|
+      held = Params.held_key(hash, key)
+      out[held] = value unless hash.key?(held)
+    end
+    out
+  end
+
+  def self.indifferent_except(hash, keys)
+    raise NoMethodError, "undefined method 'except' for nil" if hash.nil?
+    out = Params.copied(hash)
+    keys.each { |key| out.delete(Params.held_key(hash, key)) }
+    out
+  end
+
+  def self.indifferent_slice(hash, keys)
+    raise NoMethodError, "undefined method 'slice' for nil" if hash.nil?
+    out = {}
+    keys.each do |key|
+      held = Params.held_key(hash, key)
+      out[held] = hash[held] if hash.key?(held)
+    end
+    out
+  end
+
+  def self.indifferent_values_at(hash, keys)
+    raise NoMethodError, "undefined method 'values_at' for nil" if hash.nil?
+    keys.map { |key| hash[Params.held_key(hash, key)] }
+  end
+
+  def self.indifferent_dig(hash, keys)
+    raise NoMethodError, "undefined method 'dig' for nil" if hash.nil?
+    value = hash
+    keys.each do |key|
+      return nil if value.nil?
+      raise TypeError, "#{value.class} does not have #dig method" unless value.is_a?(Hash)
+      value = value[Params.held_key(value, key)]
+    end
+    value
+  end
+
   # `params.permit(*names)` over names a program computes (Symbols or Strings): the scalars under them.
   def self.permitted_names(hash, names)
     Params.allowed_scalars(hash, names.map { |name| name.to_s })

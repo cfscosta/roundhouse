@@ -757,7 +757,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         if !arg_name.is_empty() {
             // A partial under `layouts/` keeps its `String` slot whether or
             // not it carries the yield (`body_arg`), as before this change.
-            typed.push((arg_name.clone(), record_arg_ty(dir, body_arg || is_layout, &known_models)));
+            typed.push((arg_name.clone(), partial_record_ty(lx.app, &view.name, &arg_name, dir, body_arg || is_layout, &known_models)));
         }
         for iv in &closure_ivars {
             // The record arg already covers a same-named ivar (a `_form`
@@ -5306,6 +5306,44 @@ pub(crate) fn ivar_ty(name: &str, known_models: &[String]) -> crate::ty::Ty {
         }
     } else {
         Ty::Untyped
+    }
+}
+
+/// [`record_arg_ty`], unless the render sites hand the partial another model's record: `calendars/_event`, given a
+/// collection of events, takes an `Event`, and declared a `Calendar` it answered 500 on Spinel (#1594).
+pub(crate) fn partial_record_ty(
+    app: &App,
+    view: &Symbol,
+    arg: &str,
+    dir: &str,
+    is_layout: bool,
+    known_models: &[String],
+) -> crate::ty::Ty {
+    use crate::ty::Ty;
+    let by_dir = record_arg_ty(dir, is_layout, known_models);
+    let Ty::Class { id: dir_model, .. } = &by_dir else { return by_dir };
+    // Not where the local is named for that model too: the render sites' types hold only the last site's.
+    if ivar_ty(arg, known_models) == by_dir {
+        return by_dir;
+    }
+    let handed = app.partial_local_types.get(view).and_then(|locals| locals.get(&Symbol::from(arg)));
+    let Some(Ty::Class { id, .. }) = handed.map(Ty::peel_nilable) else { return by_dir };
+    // Not a subclass's record, which the directory's model already covers.
+    let mut ancestor = Some(id);
+    let mut depth = 0;
+    while let Some(class) = ancestor
+        && depth < 32
+    {
+        if class == dir_model {
+            return by_dir;
+        }
+        ancestor = app.models.iter().find(|m| m.name == *class).and_then(|m| m.parent.as_ref());
+        depth += 1;
+    }
+    if known_models.iter().any(|m| m == id.0.as_str()) {
+        Ty::Class { id: id.clone(), args: vec![].into() }
+    } else {
+        by_dir
     }
 }
 
