@@ -15,19 +15,43 @@ use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
 
 /// The class-level lists of column names a record's reads consult.
-const NAME_LISTS: [&str; 2] = ["schema_columns", "schema_attribute_api_names"];
+const NAME_LISTS: [&str; 6] = [
+    "schema_columns",
+    "schema_attribute_api_names",
+    "schema_boolean_columns",
+    "schema_time_columns",
+    "schema_date_columns",
+    "schema_decimal_columns",
+];
 
 /// `library`: the app's modules and other classes, which may override what a model answers.
 pub(super) fn apply(lcs: &mut [LibraryClass], library: &[LibraryClass]) {
     let builds_its_table = models_building_their_table(lcs, library);
+    let lazy_json_models = models_eligible_for_lazy_json_snapshot(lcs, library);
     for lc in lcs.iter_mut() {
         let keeps_the_row = builds_its_table.contains(&lc.name);
+        let mut synthesize_snapshot: Option<MethodDef> = None;
         for method in &mut lc.methods {
             freeze_name_list(method);
             compare_a_symbol_by_its_name(method);
             if keeps_the_row && method.receiver == MethodReceiver::Class && matches!(method.name.as_str(), "from_row" | "from_stmt") {
                 keep_the_row_attributes_built(&mut method.body);
             }
+            if method.receiver == MethodReceiver::Instance
+                && method.name.as_str() == "_attributes_snapshot"
+                && method.name_span.is_synthetic()
+            {
+                rewrite_json_loads_to_raw_baselines(&mut method.body);
+            }
+        }
+        if lazy_json_models.contains(&lc.name)
+            && !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "_attributes_snapshot")
+            && let Some(attrs) = lc.methods.iter().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attributes")
+        {
+            synthesize_snapshot = build_lazy_json_snapshot(attrs);
+        }
+        if let Some(snap) = synthesize_snapshot {
+            lc.methods.push(snap);
         }
     }
 }
@@ -94,20 +118,144 @@ fn names_attributes(call: &Expr) -> bool {
 
 /// `{ "id" => @id, "title" => @title }`, every value of a type that is no Array, or an enum's label
 /// (`ActiveRecord.enum_label(…)`, a String or nil whose type the constants' lowering drops).
-fn is_scalar_table(body: &Expr) -> bool {
+fn is_scalar_value(value: &Expr) -> bool {
     fn is_scalar(ty: &Ty) -> bool {
         match ty {
             Ty::Union { variants } => variants.iter().all(is_scalar),
             ty => ty.is_scalar() || matches!(ty, Ty::Time | Ty::Nil),
         }
     }
-    let is_label = |value: &Expr| {
-        matches!(&*value.node, ExprNode::Send { recv: Some(recv), method, .. }
-            if matches!(method.as_str(), "enum_label" | "enum_label_str")
-                && matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveRecord"))
-    };
+    let is_label = matches!(&*value.node, ExprNode::Send { recv: Some(recv), method, .. }
+        if matches!(method.as_str(), "enum_label" | "enum_label_str")
+            && matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveRecord"));
+    value.ty.as_ref().is_some_and(is_scalar) || is_label
+}
+
+fn is_scalar_table(body: &Expr) -> bool {
     let ExprNode::Hash { entries, kwargs: false } = &*body.node else { return false };
-    entries.iter().all(|(_, value)| value.ty.as_ref().is_some_and(is_scalar) || is_label(value))
+    entries.iter().all(|(_, value)| is_scalar_value(value))
+}
+
+fn json_baseline_method(e: &Expr) -> Option<&'static str> {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node else {
+        return None;
+    };
+    let ExprNode::Const { path } = &*recv.node else { return None };
+    if path.len() != 1 || path[0].as_str() != "RoundhouseJsonColumn" {
+        return None;
+    }
+    match (method.as_str(), args.len()) {
+        ("load", 1) => Some("raw_baseline"),
+        ("load_store", 1) => Some("raw_store_baseline"),
+        ("load_coded", 2) => Some("raw_coded_baseline"),
+        _ => None,
+    }
+}
+
+fn has_json_load_call(e: &Expr) -> bool {
+    if json_baseline_method(e).is_some() {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |child| found |= has_json_load_call(child));
+    found
+}
+
+fn rewrite_json_loads_to_raw_baselines(e: &mut Expr) -> bool {
+    if let Some(replacement) = json_baseline_method(e) {
+        if let ExprNode::Send { method, .. } = &mut *e.node {
+            *method = Symbol::from(replacement);
+        }
+        return true;
+    }
+    let mut changed = false;
+    e.node.for_each_child_mut(&mut |child| changed |= rewrite_json_loads_to_raw_baselines(child));
+    changed
+}
+
+fn models_eligible_for_lazy_json_snapshot(lcs: &[LibraryClass], library: &[LibraryClass]) -> HashSet<ClassId> {
+    let is_synth_json_attrs = |m: &MethodDef| {
+        m.receiver == MethodReceiver::Instance
+            && m.name.as_str() == "attributes"
+            && m.name_span.is_synthetic()
+            && has_json_load_call(&m.body)
+    };
+    let mut models: HashSet<ClassId> = lcs
+        .iter()
+        .filter(|lc| lc.methods.iter().any(is_synth_json_attrs))
+        .map(|lc| lc.name.clone())
+        .collect();
+    if models.is_empty() {
+        return models;
+    }
+    let all = || lcs.iter().chain(library);
+    let parent_of = |id: &ClassId| all().find(|c| c.name == *id && c.parent.is_some()).and_then(|c| c.parent.clone());
+    let blocks_snapshot = |m: &MethodDef| {
+        m.receiver == MethodReceiver::Instance
+            && match m.name.as_str() {
+                "attributes" => !m.name_span.is_synthetic(),
+                "_attributes_snapshot" => !m.name_span.is_synthetic(),
+                _ => false,
+            }
+    };
+    for lc in all() {
+        if !lc.methods.iter().any(blocks_snapshot) && !lc.unknown_calls.iter().any(names_attributes) {
+            continue;
+        }
+        if lc.is_module {
+            return HashSet::default();
+        }
+        let mut at = Some(lc.name.clone());
+        for _ in 0..32 {
+            let Some(id) = at else { break };
+            models.remove(&id);
+            at = parent_of(&id);
+        }
+    }
+    models
+}
+
+fn wrap_snap_value(val: Expr) -> Expr {
+    let span = val.span;
+    let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] });
+    Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(recv),
+            method: Symbol::from("snap_value"),
+            args: vec![val],
+            block: None,
+            parenthesized: true,
+        },
+    )
+}
+
+fn build_lazy_json_snapshot(attrs: &MethodDef) -> Option<MethodDef> {
+    let mut body = attrs.body.clone();
+    let hash_expr = match &mut *body.node {
+        ExprNode::Hash { .. } => &mut body,
+        ExprNode::Seq { exprs } => exprs.last_mut()?,
+        _ => return None,
+    };
+    let ExprNode::Hash { entries, kwargs: false } = &mut *hash_expr.node else {
+        return None;
+    };
+    let mut rewrote_any = false;
+    for (_, val) in entries.iter_mut() {
+        if rewrite_json_loads_to_raw_baselines(val) {
+            rewrote_any = true;
+        } else if !is_scalar_value(val) {
+            let orig = std::mem::replace(val, Expr::new(val.span, ExprNode::Lit { value: Literal::Nil }));
+            *val = wrap_snap_value(orig);
+        }
+    }
+    if !rewrote_any {
+        return None;
+    }
+    let mut snap = attrs.clone();
+    snap.name = Symbol::from("_attributes_snapshot");
+    snap.body = body;
+    Some(snap)
 }
 
 /// `instance._note_hydrated` -> `instance._note_hydrated_as(instance.attributes)`.

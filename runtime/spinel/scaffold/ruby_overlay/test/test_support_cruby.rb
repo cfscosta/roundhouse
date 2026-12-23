@@ -136,7 +136,7 @@ module RoundhouseSelectorAssertions
   def css_select(*args)
     raise ArgumentError, "you at least need a selector argument" if args.empty?
     values = args.dup
-    root = values.first.is_a?(String) ? (@__select_root || document_root_element) : values.shift
+    root = values.first.is_a?(String) ? document_root_element : values.shift
     selector = values.shift.to_s
     ctx = SubstitutionContext.new
     selector = ctx.substitute!(selector, values)
@@ -384,10 +384,65 @@ module RequestDispatch
   prepend RoundhouseSelectorAssertions
 
   module CrubyControllerInstrumentation
+    def _rh_log_request_start(controller)
+      return unless defined?(Rails) && Rails.respond_to?(:logger)
+      logger = Rails.logger
+      return unless logger && logger.respond_to?(:info)
+      return if logger.respond_to?(:info?) && !logger.info?
+      req = controller.respond_to?(:request) ? controller.request : nil
+      return unless req
+      filters = if Rails.respond_to?(:application) && Rails.application
+        if Rails.application.respond_to?(:config) && Rails.application.config.respond_to?(:filter_parameters)
+          Rails.application.config.filter_parameters
+        elsif Rails.application.respond_to?(:config_filter_parameters)
+          Rails.application.config_filter_parameters
+        else
+          []
+        end
+      else
+        []
+      end
+      parameter_filter = defined?(ActiveSupport::ParameterFilter) ? ActiveSupport::ParameterFilter.new(filters) : nil
+      verb = req.respond_to?(:request_method) ? req.request_method : "GET"
+      path_only = req.respond_to?(:path) ? req.path.to_s : "/"
+      qs = req.respond_to?(:query_string) ? req.query_string.to_s : ""
+      fullpath = if qs.empty? || parameter_filter.nil?
+        qs.empty? ? path_only : "#{path_only}?#{qs}"
+      else
+        filtered_qs = qs.split("&", -1).map do |pair|
+          if pair.include?("=")
+            raw_k, raw_v = pair.split("=", 2)
+            dec_k = (URI.decode_www_form_component(raw_k) rescue raw_k)
+            dec_v = (URI.decode_www_form_component(raw_v) rescue raw_v)
+            filter_k = dec_k.include?("[") ? dec_k.tr("[]", ".").squeeze(".").chomp(".") : dec_k
+            fv = parameter_filter.filter_param(filter_k, dec_v)
+            fv == dec_v ? pair : "#{raw_k}=#{fv}"
+          else
+            pair
+          end
+        end.join("&")
+        "#{path_only}?#{filtered_qs}"
+      end
+      logger.info(%(Started #{verb} "#{fullpath}"))
+      raw_params = if controller.respond_to?(:params) && controller.params && !controller.params.is_a?(RoundhouseBadJsonParams)
+        p = controller.params
+        p.respond_to?(:to_unsafe_h) ? p.to_unsafe_h : (p.is_a?(Hash) ? p : nil)
+      end
+      if raw_params && !raw_params.empty?
+        filtered = parameter_filter ? parameter_filter.filter(raw_params) : raw_params
+        logger.info("  Parameters: #{filtered.inspect}")
+      end
+    rescue StandardError
+      nil
+    end
+
     def dispatch_controller_action(controller, action)
       @html_document = nil
       @__select_root = nil
-      begin
+      prev_executor_depth = Thread.current[:__rh_executor_depth] || 0
+      Thread.current[:__rh_executor_depth] = prev_executor_depth + 1
+      run_dispatch = lambda do
+        _rh_log_request_start(controller)
         if ActiveSupport::Notifications.process_listening?
           processing = ActiveSupport::Notifications.start_processing(controller.class.name, action.to_s)
           action_exception = nil
@@ -402,8 +457,16 @@ module RequestDispatch
         else
           super
         end
+      end
+      begin
+        if defined?(Rails) && Rails.respond_to?(:application) && Rails.application && Rails.application.respond_to?(:executor)
+          Rails.application.executor.wrap(&run_dispatch)
+        else
+          run_dispatch.call
+        end
       ensure
-        ActiveSupport.reset_current_attributes!
+        Thread.current[:__rh_executor_depth] = prev_executor_depth
+        ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
       end
     end
   end
@@ -454,6 +517,10 @@ require_relative "../runtime/active_support_testing_time_helpers"
 # need not call super. Prepended to each test class, this runs the hook
 # once that teardown returns or raises, so a stub cannot outlive its
 # test into the next one's fixture reset (which runs before `setup`).
+module Minitest
+  class Assertion < RuntimeError; end unless const_defined?(:Assertion)
+end
+
 module RoundhouseAfterTeardown
   def setup
     ActiveSupport.reset_current_attributes!
@@ -470,6 +537,26 @@ module RoundhouseAfterTeardown
     ActiveSupport.reset_current_attributes!
     after_teardown
   end
+
+  def assert_raises(*expected, &block)
+    raise ArgumentError, "assert_raises requires a block" unless block
+    msg = expected.last.is_a?(String) ? expected.pop : nil
+    expected = [StandardError] if expected.empty?
+    begin
+      yield
+    rescue Exception => e
+      if expected.any? { |k| k.is_a?(Module) && e.is_a?(k) }
+        return e unless e.is_a?(Minitest::Assertion) && expected.none? { |k| k == Minitest::Assertion || k == RuntimeError }
+      end
+      if e.is_a?(StandardError) && !e.is_a?(Minitest::Assertion)
+        prefix = msg ? "#{msg}.\n" : ""
+        raise Minitest::Assertion, "#{prefix}#{expected.join(', ')} expected, but got #{e.class}: #{e.message}"
+      end
+      raise
+    end
+    raise Minitest::Assertion, (msg || "expected #{expected.join(', ')} to be raised, but nothing was raised")
+  end
+  alias assert_raise assert_raises
 end
 
 # CRuby `ActiveJob::TestHelper#enqueued_jobs` / `#performed_jobs` /
@@ -906,6 +993,77 @@ if defined?(Broadcasts)
   end
 end
 
+# Rails' `ActionView::TestCase` view-rendering surface on CRuby:
+# `render(inline: / partial: / layout:)`, `flash`, `tag`, `content_tag`, `raw`,
+# `h`, and populating `@__response` so `assert_select` inspects rendered output.
+module ActionView
+  class TestCase
+    include RequestDispatch if defined?(RequestDispatch)
+    attr_reader :rendered
+
+    def flash
+      ActionController::Current.controller.flash
+    end
+
+    def tag(*args, **kwargs, &block)
+      if args.empty? && kwargs.empty? && block.nil?
+        ActionView::TagBuilder.new
+      else
+        ActionView::ViewHelpers.tag(*args, **kwargs, &block)
+      end
+    end
+
+    def content_tag(name, content_or_options = nil, options = nil, escape = true, &block)
+      if block
+        body = block.call
+        opts = content_or_options.is_a?(Hash) ? content_or_options : {}
+        if !escape || ActionView::ViewHelpers.html_safe_value?(body)
+          SafeString.new(ActionView::ViewHelpers.content_tag_html(name, body.to_s, opts))
+        else
+          SafeString.new(ActionView::ViewHelpers.content_tag(name, body, opts))
+        end
+      else
+        opts = options.is_a?(Hash) ? options : {}
+        if !escape || ActionView::ViewHelpers.html_safe_value?(content_or_options)
+          SafeString.new(ActionView::ViewHelpers.content_tag_html(name, content_or_options.to_s, opts))
+        else
+          SafeString.new(ActionView::ViewHelpers.content_tag(name, content_or_options, opts))
+        end
+      end
+    end
+
+    def raw(value)
+      ActionView::ViewHelpers.raw(value)
+    end
+
+    def h(value)
+      ActionView::ViewHelpers.html_escape(value)
+    end
+
+    def render(options = nil, locals_arg = nil, **kwargs, &block)
+      html = ActionView::ViewHelpers.render_view_dynamic(
+        options,
+        locals_arg,
+        controller: ActionController::Current.controller,
+        context: self,
+        **kwargs,
+        &block
+      )
+      @rendered = html
+      @__response = ActionResponse.new(
+        status: 200,
+        body: html.to_s,
+        location: nil,
+        flash: flash,
+        cookies: ActionController::CookieJar.new
+      )
+      @html_document = nil
+      @rh_nokogiri_doc = nil if instance_variable_defined?(:@rh_nokogiri_doc)
+      html
+    end
+  end
+end
+
 # Provide `Minitest::Assertion` on CRuby so tests rescuing assertion errors or
 # checking `assert_raises(Minitest::Assertion)` resolve the constant cleanly.
 unless defined?(Minitest::Assertion)
@@ -1261,4 +1419,187 @@ if defined?(RequestDispatch)
       JSON.generate(body_params)
     end
   end
+end
+
+# Delegate `controller_path` from the fresh `ActionController::Base` installed by
+# `ActionView::TestCase#setup` back to the test instance when the test defines
+# `controller_path` (e.g. `define_singleton_method(:controller_path) { path }` in
+# helper unit tests).
+if defined?(ActionView::TestCase)
+  module ActionView
+    class TestCase
+      alias_method :__rh_shared_view_setup, :setup unless method_defined?(:__rh_shared_view_setup)
+
+      def setup
+        __rh_shared_view_setup
+        test_case = self
+        ctrl = ActionController::Current.controller
+        if ctrl && !ctrl.respond_to?(:__rh_view_test_case_delegated)
+          ctrl.define_singleton_method(:__rh_view_test_case_delegated) { true }
+          ctrl.define_singleton_method(:controller_path) do
+            test_case.respond_to?(:controller_path) ? test_case.controller_path : super()
+          end
+        end
+      end
+    end
+  end
+end
+
+# Defer malformed JSON body parse errors until `params` is actually accessed,
+# matching Rails' lazy `ActionDispatch::Request#request_parameters` parsing so
+# endpoints that read `request.raw_post` directly (e.g. JSON-RPC / MCP) run and
+# render their own parse-error response while actions reading `params` still
+# raise `ActionController::BadRequest` -> HTTP 400.
+class RoundhouseBadJsonParams
+  IMPLICIT_COERCIONS = %i[to_ary to_str to_hash to_io marshal_dump _dump].freeze
+
+  def initialize(fallback)
+    @fallback = fallback
+  end
+
+  def __rh_bad_json_params?
+    true
+  end
+
+  def inspect
+    "#<RoundhouseBadJsonParams>"
+  end
+
+  def _raise_bad_json!
+    raise ActionController::BadRequest.new("Invalid JSON body")
+  end
+
+  def [](_k); _raise_bad_json!; end
+  def []=(_k, _v); _raise_bad_json!; end
+  def fetch(*_a, **_kw); _raise_bad_json!; end
+  def dig(*_a); _raise_bad_json!; end
+  def key?(_k); _raise_bad_json!; end
+  def include?(_k); _raise_bad_json!; end
+  def require(*_a); _raise_bad_json!; end
+  def expect(*_a); _raise_bad_json!; end
+  def permit(*_a); _raise_bad_json!; end
+  def slice(*_a); _raise_bad_json!; end
+  def except(*_a); _raise_bad_json!; end
+  def keys; _raise_bad_json!; end
+  def values; _raise_bad_json!; end
+  def empty?; _raise_bad_json!; end
+  def to_h; _raise_bad_json!; end
+  def to_unsafe_h; _raise_bad_json!; end
+  def each(&_b); _raise_bad_json!; end
+  def method_missing(_m, *_a, **_kw, &_b); _raise_bad_json!; end
+  def respond_to_missing?(m, _p = false); !IMPLICIT_COERCIONS.include?(m); end
+end
+
+if defined?(Params)
+  class << Params
+    unless method_defined?(:__rh_shared_wrap_for_bad_json)
+      alias_method :__rh_shared_wrap_for_bad_json, :wrap
+
+      def wrap(params, request, key, use_include, include, exclude)
+        return params if params.is_a?(RoundhouseBadJsonParams)
+        __rh_shared_wrap_for_bad_json(params, request, key, use_include, include, exclude)
+      end
+    end
+  end
+end
+
+if defined?(RequestDispatch)
+  module RequestDispatch
+    def bad_json_params(merged)
+      RoundhouseBadJsonParams.new(merged)
+    end
+
+    def defer_bad_json?
+      true
+    end
+  end
+end
+
+# In Rails' test environment, `ActiveSupport::ErrorReporter#report` with no
+# subscribers does not write `error.message` to `Rails.logger` (so code that
+# intentionally logs a redacted summary and then calls `Rails.error.report`
+# never leaks raw exception messages into the logger).
+if defined?(ActiveSupport::ErrorReporter)
+  class ActiveSupport::ErrorReporter
+    private
+
+    def log_unsubscribed(_error, _severity)
+      nil
+    end
+  end
+end
+
+# Route compiler-lowered `ActiveRecord::Relation.new(Model).where(...)` back
+# through `Model.where(...)` while a test actively stubs `:where` on `Model`
+# via Minitest's `Model.stub(:where, ...)`. Zero overhead when no `:where`
+# stub is active.
+module RoundhouseTestStubWhere
+  STUBBED_WHERE = {}.compare_by_identity
+
+  def stub(name, val_or_callable, *block_args, **block_kwargs, &block)
+    sym = name.to_sym
+    if %i[where find_by find_by!].include?(sym) && is_a?(Class) && defined?(ActiveRecord::Base) && self < ActiveRecord::Base
+      if val_or_callable.respond_to?(:call) && val_or_callable.respond_to?(:parameters)
+        params = val_or_callable.parameters
+        has_kw = params.any? { |kind, _| kind == :keyrest || kind == :key || kind == :keyreq }
+        has_pos = params.any? { |kind, _| kind == :req || kind == :opt || kind == :rest }
+        if has_kw && !has_pos
+          orig_callable = val_or_callable
+          val_or_callable = lambda do |*a, **kw, &b|
+            if kw.empty? && a.length == 1 && a[0].is_a?(Hash) && !a[0].empty? && a[0].keys.all? { |k| k.is_a?(Symbol) }
+              orig_callable.call(**a[0], &b)
+            elsif kw.empty?
+              orig_callable.call(*a, &b)
+            else
+              orig_callable.call(*a, **kw, &b)
+            end
+          end
+        end
+      end
+    end
+    if sym == :where && is_a?(Class) && defined?(ActiveRecord::Base) && self < ActiveRecord::Base
+      if val_or_callable.respond_to?(:call)
+        target_model = self
+        inner_callable = val_or_callable
+        val_or_callable = lambda do |*a, **kw, &b|
+          active = (Thread.current[:__rh_in_where_stub] ||= {}.compare_by_identity)
+          prev_in = active[target_model]
+          active[target_model] = true
+          begin
+            kw.empty? ? inner_callable.call(*a, &b) : inner_callable.call(*a, **kw, &b)
+          ensure
+            prev_in ? (active[target_model] = prev_in) : active.delete(target_model)
+          end
+        end
+      end
+      prev = STUBBED_WHERE[self]
+      STUBBED_WHERE[self] = true
+      begin
+        super(name, val_or_callable, *block_args, **block_kwargs, &block)
+      ensure
+        prev ? (STUBBED_WHERE[self] = prev) : STUBBED_WHERE.delete(self)
+      end
+    else
+      super(name, val_or_callable, *block_args, **block_kwargs, &block)
+    end
+  end
+end
+Object.prepend(RoundhouseTestStubWhere) if Object.method_defined?(:stub)
+
+if defined?(ActiveRecord::Relation)
+  module RoundhouseRelationStubWhere
+    def where(condition = nil, *args, **kwargs)
+      active = Thread.current[:__rh_in_where_stub]
+      if !(active && active[@model]) &&
+         !RoundhouseTestStubWhere::STUBBED_WHERE.empty? &&
+         RoundhouseTestStubWhere::STUBBED_WHERE[@model] &&
+         @wheres.empty? && @joins.empty? && @orders.empty? &&
+         @limit.nil? && @offset.nil? && @select_sql.nil? && @groups.empty? &&
+         @havings.empty? && @from.nil? && !@distinct && !@null
+        return kwargs.empty? ? @model.where(condition, *args) : (condition.nil? ? @model.where(**kwargs) : @model.where(condition, *args, **kwargs))
+      end
+      kwargs.empty? ? super(condition, *args) : (condition.nil? ? super(kwargs) : super(condition, *args, kwargs))
+    end
+  end
+  ActiveRecord::Relation.prepend(RoundhouseRelationStubWhere)
 end

@@ -946,6 +946,12 @@ module ActiveRecord
 
     def self.column_names
       ignored = ignored_columns
+      reset = @__cruby_column_names_reset ||
+        (respond_to?(:__cruby_table_reset?) && respond_to?(:table_name) && __cruby_table_reset?(table_name))
+      if !reset && respond_to?(:schema_columns) && !(cols = schema_columns).empty?
+        names = (@__cruby_schema_column_names ||= cols.map(&:to_s).freeze)
+        return ignored.empty? ? names : names.reject { |name| ignored.include?(name) }.freeze
+      end
       names = _shared_column_names
       ignored.empty? ? names : names.reject { |name| ignored.include?(name) }
     end
@@ -1013,6 +1019,7 @@ module ActiveRecord
           end
         else
           prev = previous[key]
+          prev = prev.decode if defined?(RoundhouseJsonColumn::RawBaseline) && prev.is_a?(RoundhouseJsonColumn::RawBaseline)
           prev = touched if key == "updated_at" && !touched.nil?
           changes[key] = [prev, value] if prev != value || (!forced.nil? && forced.include?(key))
         end
@@ -1020,25 +1027,40 @@ module ActiveRecord
       changes
     end
 
+    def __track_saved_changes(was_new)
+      previous = @__last_saved_attributes
+      current = attributes
+      forced = @__forced_changes
+      changes = {}
+      has_raw_baseline = defined?(RoundhouseJsonColumn::RawBaseline)
+      current.each do |key, value|
+        prev = previous.nil? ? nil : previous[key]
+        prev = prev.decode if has_raw_baseline && prev.is_a?(RoundhouseJsonColumn::RawBaseline)
+        changes[key] = [prev, value] if prev != value || (!forced.nil? && forced.include?(key))
+      end
+      @__before_last_save = previous
+      @__last_saved_attributes = _attributes_snapshot
+      @__touched_updated_at = nil
+      @__unloaded_writes = nil
+      @__forced_changes = nil
+      @saved_changes = changes
+      @id_previously_changed = was_new
+      nil
+    end
+
+    def attribute_previously_was(name)
+      key = name.to_s
+      pair = saved_changes[key]
+      before = _before_last_save
+      value = pair.nil? ? (before.nil? ? nil : before[key]) : pair[0]
+      value = value.decode if defined?(RoundhouseJsonColumn::RawBaseline) && value.is_a?(RoundhouseJsonColumn::RawBaseline)
+      _cast_dirty_temporal(key, value.is_a?(Array) || value.is_a?(String) ? value.dup : value)
+    end
+
     def attribute_was(name)
       key = name.to_s
       pair = changes_to_save[key]
       pair.nil? ? attributes[key] : pair[0]
-    end
-
-    # Rails' GlobalID::Identification#to_global_id / #to_gid / #to_sgid.
-    def to_global_id(options = {})
-      app_name = options[:app] || (defined?(Rails) && Rails.respond_to?(:application) && Rails.application.respond_to?(:global_id_app) ? Rails.application.global_id_app : "app")
-      GlobalID::Value.new(app_name, self.class.name, _primary_key_value)
-    end
-    alias_method :to_gid, :to_global_id
-
-    # Rails' `ActiveModel::Naming` / GlobalID helpers above, plus bulk-insert
-    # SQL serialization from `origin/main`.
-    def to_sgid(options = {})
-      purpose = options[:for] || "default"
-      signed = GlobalID.signed(self.class.name, _primary_key_value, purpose)
-      GlobalID::SignedValue.new(signed)
     end
 
     # Schema column defaults read via `PRAGMA table_info` directly on the raw
@@ -1259,11 +1281,36 @@ module ActiveRecord
   # for statically synthesized selected-alias readers (`RH_SELECTED_ALIAS_READERS`).
   module DynamicSelectedAliases
     def _note_unloaded(row)
-      super
+      klass = self.class
+      col_set = klass.instance_variable_get(:@__cruby_schema_col_set)
+      non_pk_pairs = klass.instance_variable_get(:@__cruby_schema_non_pk_pairs)
+      if col_set.nil? || non_pk_pairs.nil?
+        schema = klass.schema_columns
+        pk = klass.primary_key
+        col_set = {}
+        non_pk_pairs = []
+        schema.each do |c|
+          s = c.to_s.freeze
+          col_set[s] = true
+          non_pk_pairs << [c, s].freeze unless s == pk
+        end
+        col_set.freeze
+        non_pk_pairs.freeze
+        klass.instance_variable_set(:@__cruby_schema_col_set, col_set)
+        klass.instance_variable_set(:@__cruby_schema_non_pk_pairs, non_pk_pairs)
+      end
+
+      missing = nil
+      non_pk_pairs.each do |pair|
+        unless row.key?(pair[1])
+          (missing ||= []) << pair[0]
+        end
+      end
+      @__unloaded_columns = missing
+
       @__selected_aliases = nil
-      schema = self.class.schema_columns
       row.each_key do |k|
-        unless schema.include?(k.to_sym)
+        unless col_set.key?(k)
           @__selected_aliases = row
           break
         end
@@ -1363,50 +1410,6 @@ module ActiveRecord
   end
 end
 
-module GlobalID
-  class Value
-    attr_reader :app, :model_name, :model_id
-
-    def initialize(app, model_name, model_id)
-      @app = app.to_s
-      @model_name = model_name.to_s
-      @model_id = model_id
-    end
-
-    def to_s
-      "gid://#{@app}/#{@model_name}/#{@model_id}"
-    end
-
-    def to_param
-      Base64.urlsafe_encode64_nopad(to_s)
-    end
-
-    def ==(other)
-      other.is_a?(Value) && to_s == other.to_s
-    end
-    alias_method :eql?, :==
-
-    def hash
-      to_s.hash
-    end
-  end
-
-  class SignedValue
-    def initialize(token)
-      @token = token.to_s
-    end
-
-    def to_s
-      @token
-    end
-    alias_method :to_param, :to_s
-
-    def ==(other)
-      to_s == other.to_s
-    end
-  end
-end
-
 # Rails' `ActiveModel::Type` namespace (e.g. `ActiveModel::Type::Boolean.new.cast`),
 # mirroring `ActiveRecord::Type` on CRuby.
 module ActiveModel
@@ -1466,11 +1469,20 @@ module ActiveRecord
   if const_defined?(:Relation)
     module RelationSqlLoadName
       def load_records
-        prev = Thread.current[:__rh_sql_query_name]
+        prev_name = Thread.current[:__rh_sql_query_name]
+        prev_cols = Thread.current[:__rh_sql_wildcard_cols]
+        prev_tbl = Thread.current[:__rh_sql_wildcard_table]
         Thread.current[:__rh_sql_query_name] = "#{@model.name} Load" if @model && @model.respond_to?(:name)
+        if @select_sql.nil? && @from.nil? && @model && @model.respond_to?(:_columns_sql) &&
+           !(@model.respond_to?(:ignored_columns) && !@model.ignored_columns.empty?)
+          Thread.current[:__rh_sql_wildcard_cols] = @model._columns_sql
+          Thread.current[:__rh_sql_wildcard_table] = @table
+        end
         super
       ensure
-        Thread.current[:__rh_sql_query_name] = prev
+        Thread.current[:__rh_sql_query_name] = prev_name
+        Thread.current[:__rh_sql_wildcard_cols] = prev_cols
+        Thread.current[:__rh_sql_wildcard_table] = prev_tbl
       end
     end
     Relation.prepend(RelationSqlLoadName)
@@ -1497,13 +1509,72 @@ end
 # Honor `Thread.current[:__rh_sql_query_name]` in `sql.active_record` payloads
 # across every publish path (`Notifications.sql`, `sql_publish`, and request
 # timing hooks) without altering arity or duplicating timing logic.
+# Also normalize compiled full-model projections (`SELECT "t"."id" AS id, ...
+# FROM t`) to Rails' canonical `SELECT "t".* FROM "t"` in notification payloads
+# so SQL assertions and log subscribers see the same shape Rails emits.
 if defined?(ActiveSupport::Notifications)
   module ActiveSupportNotificationsSqlName
+    def _rh_normalize_notification_sql(sql)
+      return sql unless sql.is_a?(String)
+      out = sql
+      cols = Thread.current[:__rh_sql_wildcard_cols]
+      tbl = Thread.current[:__rh_sql_wildcard_table]
+      if cols && tbl
+        prefix = "SELECT #{cols} FROM "
+        if out.start_with?(prefix)
+          rest = out.byteslice(prefix.bytesize, out.bytesize - prefix.bytesize)
+          rest = rest.sub(/\A#{Regexp.escape(tbl)}(?=\s|\z)/, %("#{tbl}")) if rest
+          out = %(SELECT "#{tbl}".* FROM #{rest})
+        end
+      end
+      # Adapter-emitted find_by_ids / preload SQL (`SELECT "t"."c" AS c, ... FROM t WHERE t.id ...`):
+      # collapse full-table `"t"."col" AS col` projections and quote unquoted `FROM t` / `t.col`.
+      if out.equal?(sql) && out =~ /\ASELECT "([a-z_][a-z0-9_]*)"\."id" AS id(?:, "\1"\."[a-z_][a-z0-9_]*" AS [a-z_][a-z0-9_]*)+ FROM "?(\1)"?(\s|\z)/
+        t = $1
+        after_from = $3 + $'
+        has_ignored = defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:_cruby_models_for_table) &&
+          ActiveRecord::Base._cruby_models_for_table(t).any? { |m| m.respond_to?(:ignored_columns) && !m.ignored_columns.empty? }
+        unless has_ignored
+          after_from = after_from.gsub(/\b#{Regexp.escape(t)}\.([a-z_][a-z0-9_]*)\b/, %("#{t}"."\\1"))
+          out = %(SELECT "#{t}".* FROM "#{t}"#{after_from})
+        end
+      end
+      # Normalize compiled `SELECT COUNT(*) AS n FROM t` to Rails' `SELECT COUNT(*) FROM "t"`.
+      if out =~ /\ASELECT COUNT\(\*\) AS n FROM "?([a-z_][a-z0-9_]*)"?(\s|\z)/
+        out = %(SELECT COUNT(*) FROM "#{$1}"#{$2}#{$'})
+      end
+      # Normalize inlined integer literals in quoted-column `WHERE` predicates
+      # (`"t"."c" IN (1, 2)` -> `"t"."c" IN (?, ?)`, `"t"."c" = 1` -> `"t"."c" = ?`)
+      # to match Rails' bound-parameter SQL shape in `sql.active_record` notifications.
+      if out.include?(" WHERE ")
+        head, tail = out.split(" WHERE ", 2)
+        norm_tail = tail
+          .gsub(/("[a-z_][a-z0-9_]*"\."[a-z_][a-z0-9_]*"\s+IN\s*\()(\s*-?\d+(?:\s*,\s*-?\d+)*\s*)(\))/i) do
+            prefix_in, nums, suffix_in = $1, $2, $3
+            count = nums.split(",").length
+            "#{prefix_in}#{Array.new(count, "?").join(", ")}#{suffix_in}"
+          end
+          .gsub(/("[a-z_][a-z0-9_]*"\."[a-z_][a-z0-9_]*"\s*=\s*)-?\d+(?=\s|\)|;|\z)/i, '\1?')
+        out = "#{head} WHERE #{norm_tail}" unless norm_tail == tail
+      end
+      out
+    end
+
     def publish(name, started, finished, payload)
-      if name == "sql.active_record" && payload.is_a?(Hash) && (payload[:name].nil? || payload[:name] == "SQL")
-        query_name = Thread.current[:__rh_sql_query_name]
-        if query_name && query_name != "SQL"
-          payload = payload.merge(name: query_name)
+      if name == "sql.active_record" && payload.is_a?(Hash)
+        new_name = if payload[:name].nil? || payload[:name] == "SQL"
+          qn = Thread.current[:__rh_sql_query_name]
+          qn && qn != "SQL" ? qn : nil
+        end
+        orig_sql = payload[:sql]
+        norm_sql = orig_sql ? _rh_normalize_notification_sql(orig_sql) : nil
+        if new_name || (norm_sql && !norm_sql.equal?(orig_sql))
+          payload = payload.dup
+          if !payload.key?(:binds) && orig_sql && respond_to?(:sql_binds_for)
+            payload[:binds] = sql_binds_for(orig_sql)
+          end
+          payload[:name] = new_name if new_name
+          payload[:sql] = norm_sql if norm_sql && !norm_sql.equal?(orig_sql)
         end
       end
       super(name, started, finished, payload)
@@ -1517,6 +1588,29 @@ end
 # day/month/year boundary helpers, matching Rails' `TimeWithZone`. Loaded here
 # (after `active_support_ext.rb` and `active_support_calendar.rb`).
 if defined?(ActiveSupport)
+  # Cache parsed TZif `TimeZoneData` objects on CRuby so repeated `in_time_zone`
+  # calls do not re-open and re-parse `/usr/share/zoneinfo/...` on every timestamp.
+  # Keyed by `[tzdir, iana]` so tests overriding `ENV["TZDIR"]` stay isolated, and
+  # only valid `TimeZoneData` instances are cached (invalid names still raise).
+  if ActiveSupport.respond_to?(:find_zone!)
+    module ActiveSupportFindZoneCache
+      ZONE_CACHE = {}
+      ZONE_CACHE_MUTEX = Mutex.new
+
+      def find_zone!(zone)
+        raw = zone.to_s
+        iana = ActiveSupport::ZONE_NAMES[raw] || raw
+        dir = ENV["TZDIR"] || "/usr/share/zoneinfo"
+        key = "#{dir}\0#{iana}"
+        hit = ZONE_CACHE_MUTEX.synchronize { ZONE_CACHE[key] }
+        return hit unless hit.nil?
+        data = super(zone)
+        ZONE_CACHE_MUTEX.synchronize { ZONE_CACHE[key] ||= data }
+      end
+    end
+    ActiveSupport.singleton_class.prepend(ActiveSupportFindZoneCache)
+  end
+
   module ActiveSupport
     def self.local_time_in_zone(zone, y, mo, d, h, mi, s, nsec)
       guess = Time.utc(y, mo, d, h, mi, s).to_i
@@ -1576,6 +1670,20 @@ if defined?(ActiveSupport)
         return local_time_in_zone(cz, y, mo, d, h, mi, s, nsec)
       end
       Time.at(Time.utc(y, mo, d, h, mi, s).to_i - t.utc_offset, nsec, :nsec).getlocal(t.utc_offset)
+    end
+
+    def self.civil_time(t, y, mo, d, h, mi, s, nsec)
+      time_in_zone_of(t, y, mo, d, h, mi, s, nsec)
+    end
+
+    def self.elapsed(t, seconds)
+      return t if seconds == 0
+      moved = t + seconds
+      zone = t.instance_variable_defined?(:@__rh_zone) ? t.instance_variable_get(:@__rh_zone) : nil
+      return present_in_zone(moved, zone) unless zone.nil?
+      zone = current_zone
+      return moved if t.utc? || zone.nil? || zone.offset_at(t.to_i) != t.utc_offset
+      present_in_zone(moved, zone)
     end
 
     def self.days_since(t, n = 1)
@@ -1805,6 +1913,32 @@ if defined?(Rails::AppPath)
   end
 end
 
+# Distinguish post-COMMIT SQL notification failures from SQLite COMMIT
+# failures: once COMMIT succeeds, run commit bookkeeping before raising any
+# SQL subscriber exception.
+module ActiveRecord
+  module TransactionCommitNotification
+    def transaction(*args, **kwargs, &block)
+      already = Fiber[:rh_capture_commit_notify_error]
+      return super if already
+      Fiber[:rh_capture_commit_notify_error] = true
+      Fiber[:rh_commit_notify_error] = nil
+      begin
+        result = super
+        err = Fiber[:rh_commit_notify_error]
+        Fiber[:rh_commit_notify_error] = nil
+        raise err if err
+        result
+      ensure
+        Fiber[:rh_capture_commit_notify_error] = false
+        Fiber[:rh_commit_notify_error] = nil
+      end
+    end
+  end
+
+  Base.singleton_class.prepend(TransactionCommitNotification) unless Base.singleton_class.ancestors.include?(TransactionCommitNotification)
+end
+
 # CRuby query-cache helpers on `ActiveRecord::Base.connection`, delegating to
 # the per-request query cache in `Db` / `ActiveRecord::Base.uncached`, plus
 # `select_one`.
@@ -1825,6 +1959,8 @@ module ActiveRecord
   # allocation when no listener is subscribed to `"instantiation.active_record"`.
   module HydrateAllInstrumentation
     def _hydrate_all(sql)
+      prev_qname = Thread.current[:__rh_sql_query_name]
+      Thread.current[:__rh_sql_query_name] = "#{name} Load"
       listening = defined?(ActiveSupport::Notifications) &&
                   ActiveSupport::Notifications.respond_to?(:listening?) &&
                   ActiveSupport::Notifications.listening?("instantiation.active_record")
@@ -1835,6 +1971,7 @@ module ActiveRecord
         results = super
       ensure
         Thread.current[:__rh_instantiation_batched] = prev
+        Thread.current[:__rh_sql_query_name] = prev_qname
       end
       if listening && results.is_a?(Array) && !results.empty?
         ActiveSupport::Notifications.publish(
@@ -1958,159 +2095,7 @@ module ActiveRecord
   end
 end
 
-# Rails' `GlobalID.app` and `GlobalID::Locator.use` custom locator registry on
-# CRuby, including `BaseLocator`, `UnscopedLocator`, and consultation from
-# `GlobalID::Locator.locate` / `locate_signed` / `ActionText::Attachable.locate`.
-module GlobalID
-  def self.app
-    @app || (defined?(Rails) && Rails.respond_to?(:application) ? Rails.application.global_id_app : "app")
-  end
-
-  def self.app=(name)
-    @app = name.nil? ? nil : name.to_s
-  end
-
-  module Locator
-    class ParsedGid
-      attr_reader :app, :model_name, :model_id
-
-      def initialize(app, model_name, model_id)
-        @app = app.to_s
-        @model_name = model_name.to_s
-        @model_id = model_id.to_s
-      end
-
-      def model_class
-        klass = Object.const_get(@model_name)
-        return klass if klass.is_a?(Class) && defined?(ActiveRecord::Base) && klass < ActiveRecord::Base
-        return klass if klass.is_a?(Class) && defined?(ActiveStorage::Blob) && klass <= ActiveStorage::Blob
-        nil
-      rescue NameError
-        nil
-      end
-
-      def find(_options = {})
-        model_class&.find(GlobalID::Locator.cast_id(@model_id))
-      end
-
-      def to_s
-        "gid://#{@app}/#{@model_name}/#{@model_id}"
-      end
-      alias_method :uri, :to_s
-
-      def ==(other)
-        other.respond_to?(:to_s) && to_s == other.to_s
-      end
-    end
-
-    class BaseLocator
-      def locate(gid, options = {})
-        klass = gid.model_class
-        return nil if klass.nil?
-        id = GlobalID::Locator.cast_id(gid.model_id.to_s)
-        if options.is_a?(Hash) && options[:includes] && klass.respond_to?(:includes)
-          klass.includes(options[:includes]).find(id)
-        else
-          klass.find(id)
-        end
-      end
-
-      def locate_many(gids, options = {})
-        gids.map { |gid| locate(gid, options) }
-      end
-    end
-
-    class UnscopedLocator < BaseLocator
-      def locate(gid, options = {})
-        klass = gid.model_class
-        return nil if klass.nil?
-        if klass.respond_to?(:unscoped)
-          klass.unscoped { super }
-        else
-          super
-        end
-      end
-    end
-
-    class BlockLocator
-      def initialize(block)
-        @block = block
-      end
-
-      def locate(gid, options = {})
-        @block.arity == 1 ? @block.call(gid) : @block.call(gid, options)
-      end
-    end
-
-    class << self
-      def locators
-        @locators ||= {}
-      end
-
-      def use(app, locator = nil, &locator_block)
-        raise ArgumentError, "No locator provided. Pass a locator or a block." unless locator || locator_block
-        locators[app.to_s.downcase] = locator || BlockLocator.new(locator_block)
-      end
-
-      def find_locator(app)
-        locators[app.to_s.downcase]
-      end
-
-      alias_method :_rh_shared_locate, :locate if method_defined?(:locate)
-      alias_method :_rh_shared_locate_signed, :locate_signed if method_defined?(:locate_signed)
-
-      def _rh_parse_gid_input(gid_param)
-        if gid_param.respond_to?(:app) && gid_param.respond_to?(:model_name) && gid_param.respond_to?(:model_id)
-          return ParsedGid.new(gid_param.app, gid_param.model_name, gid_param.model_id)
-        end
-        raw = gid_param.to_s
-        parts = raw.start_with?("gid://") ? parts_from_uri(raw) : parts_from(raw)
-        return nil if parts.nil?
-        ParsedGid.new(parts[0], parts[1], parts[2])
-      end
-
-      def _rh_only_allows?(gid, only)
-        return true if only.nil?
-        allowed = only.is_a?(Array) ? only : [only]
-        klass = gid.model_class
-        allowed.any? do |entry|
-          gid.model_name == entry.name || (klass && entry.is_a?(Module) && klass <= entry)
-        end
-      end
-
-      def locate(gid_param, only: nil, **options)
-        gid = _rh_parse_gid_input(gid_param)
-        return nil if gid.nil?
-        return nil unless _rh_only_allows?(gid, only)
-        if (custom = find_locator(gid.app))
-          return custom.locate(gid, options)
-        end
-        if only.is_a?(Class)
-          # Not `only` for a gid that names its subclass: a subclass with a table of its own has other rows there.
-          return (gid.model_name == only.name ? only : gid.model_class || only).find(cast_id(gid.model_id))
-        end
-        BaseLocator.new.locate(gid, options)
-      end
-
-      def locate_signed(sgid, only: nil, **options)
-        purpose = options[:for]
-        parts = parts_from_signed(sgid, purpose)
-        return nil if parts.nil?
-        gid = ParsedGid.new(parts[0], parts[1], parts[2])
-        return nil unless _rh_only_allows?(gid, only)
-        if (custom = find_locator(gid.app))
-          return custom.locate(gid, options)
-        end
-        if only.is_a?(Class)
-          # Not `only` for a gid that names its subclass: a subclass with a table of its own has other rows there.
-          return (gid.model_name == only.name ? only : gid.model_class || only).find(cast_id(gid.model_id))
-        end
-        BaseLocator.new.locate(gid, options)
-      end
-    end
-  end
-end
-
+# Rails' `ActionText::Attachable.locate` through a custom locator (`GlobalID::Locator.use`, runtime/global_id_cruby.rb).
 if defined?(ActionText::Attachable)
   module ActionText
     module Attachable
@@ -2120,7 +2105,7 @@ if defined?(ActionText::Attachable)
         def locate(model_name, id)
           app = GlobalID.app
           if (custom = GlobalID::Locator.find_locator(app))
-            gid = GlobalID::Locator::ParsedGid.new(app, model_name, id.to_s)
+            gid = GlobalID.new(URI::GID.build(app: app, model_name: model_name, model_id: id))
             begin
               return custom.locate(gid, {})
             rescue ActiveRecord::RecordNotFound
@@ -2181,5 +2166,48 @@ module ActiveRecord
     def select_one(sql, _name = nil)
       select_all(sql).to_a.first
     end
+  end
+end
+
+# Lazy dirty-tracking baseline for JSON / serialized columns on CRuby/JRuby:
+# kept in the CRuby overlay so `ruby_overlay/runtime/json_column.rb` preserves
+# exact method-surface parity with Spinel's `runtime/spinel/json_column.rb`.
+module RoundhouseJsonColumn
+  class RawBaseline
+    attr_reader :raw
+
+    def initialize(raw, mode, coder = nil)
+      @raw = raw.is_a?(String) ? raw.dup : raw
+      @mode = mode
+      @coder = coder
+    end
+
+    def decode
+      case @mode
+      when :load
+        RoundhouseJsonColumn.load(@raw)
+      when :load_store
+        RoundhouseJsonColumn.load_store(@raw)
+      when :load_coded
+        RoundhouseJsonColumn.load_coded(@coder, @raw)
+      end
+    end
+  end
+
+  def self.raw_baseline(raw)
+    return nil if raw.nil? || (raw.is_a?(String) && raw.empty?)
+    RawBaseline.new(raw, :load)
+  end
+
+  def self.raw_store_baseline(raw)
+    RawBaseline.new(raw, :load_store)
+  end
+
+  def self.raw_coded_baseline(coder, raw)
+    RawBaseline.new(raw, :load_coded, coder)
+  end
+
+  def self.snap_value(value)
+    value.is_a?(Array) ? value.dup : value
   end
 end

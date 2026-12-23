@@ -1143,7 +1143,7 @@ end
 # name is half the URI. A fuller GlobalID — `Locator.locate`, which the
 # subscribe side needs to turn a name back into a record — would earn its
 # own file; minting alone does not.
-module GlobalID
+class GlobalID
   def self.app
     Rails.application.global_id_app
   end

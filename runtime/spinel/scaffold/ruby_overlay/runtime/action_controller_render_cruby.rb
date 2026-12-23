@@ -42,6 +42,26 @@ module ActionController
         super(resolved_body, status: status, content_type: content_type, location: location)
       end
     end
+
+    # CRuby `ActionController::Base#render_unsupported_browser`: render
+    # `public/406-unsupported-browser.html` with status 406 and emit
+    # `render_template.action_view` like Rails' ActionPack default
+    # `allow_browser` block (for both HTML and JSON requests).
+    def render_unsupported_browser
+      raise AbstractController::DoubleRenderError if @_performed
+      started = ActiveSupport::Notifications.render_start
+      path = if defined?(Rails) && Rails.respond_to?(:root) && Rails.root
+        Rails.root.join("public/406-unsupported-browser.html").to_s
+      else
+        "public/406-unsupported-browser.html"
+      end
+      @_status = 406
+      @_body = File.file?(path) ? File.read(path) : ""
+      @_content_type = "text/html; charset=utf-8"
+      @_performed = true
+      ActiveSupport::Notifications.render_finish("render_template.action_view".freeze, path, started)
+      nil
+    end
   end
 
   Base.prepend(RenderBodyKwargCruby) if defined?(Base)
@@ -218,156 +238,5 @@ if defined?(ActiveRecord::Base) && !ActiveRecord::Base.respond_to?(:suppressing_
         Thread.current[:__rh_suppressing_turbo_broadcasts] == true
       end
     end
-  end
-end
-
-# Rails' `GlobalID.app` and `GlobalID::Locator.use(app, locator)` with
-# `BaseLocator` / `UnscopedLocator` so custom app locators intercept
-# `GlobalID::Locator.locate` and `locate_signed` (e.g. request-scoped caches).
-module GlobalID
-  def self.app
-    if instance_variable_defined?(:@app) && !@app.nil?
-      @app
-    elsif defined?(Rails) && Rails.respond_to?(:application) && Rails.application.respond_to?(:global_id_app)
-      Rails.application.global_id_app
-    else
-      "app"
-    end
-  end unless respond_to?(:app)
-
-  def self.app=(name)
-    @app = name.to_s
-  end unless respond_to?(:app=)
-
-  class ResolvedGID
-    attr_reader :app, :model_name, :model_id, :uri
-
-    def initialize(app:, model_name:, model_id:)
-      @app = app.to_s
-      @model_name = model_name.to_s
-      @model_id = model_id.to_s
-      @uri = "gid://#{@app}/#{@model_name}/#{@model_id}"
-    end
-
-    def to_s
-      @uri
-    end
-
-    def model_class
-      Object.const_get(@model_name)
-    end
-
-    def find(options = {})
-      klass = model_class
-      id = @model_id.match?(/\A-?\d+\z/) ? @model_id.to_i : @model_id
-      klass.find(id)
-    end
-  end
-
-  module Locator
-    def self._rh_resolve_model_class(model_name)
-      klass = Object.const_get(model_name)
-      klass.respond_to?(:find) ? klass : nil
-    rescue NameError
-      nil
-    end
-    class BaseLocator
-      def locate(gid, options = {})
-        gid.find(options)
-      end
-
-      def locate_many(gids, options = {})
-        gids.map { |gid| locate(gid, options) }
-      end
-    end
-
-    class UnscopedLocator < BaseLocator
-      def locate(gid, options = {})
-        klass = gid.model_class
-        id = gid.model_id.match?(/\A-?\d+\z/) ? gid.model_id.to_i : gid.model_id
-        if klass.respond_to?(:unscoped)
-          klass.unscoped { klass.find(id) }
-        else
-          klass.find(id)
-        end
-      end
-    end
-
-    module CustomLocatorDispatch
-      # Not a registry of its own: `ActionText::Attachable.locate` and `locators.delete` use `active_record_bang.rb`'s.
-      def _rh_custom_locator_for(app_name)
-        find_locator(app_name)
-      end
-
-      def _rh_dispatch_custom_locator(app_name, model_name, model_id, options = {})
-        locator = _rh_custom_locator_for(app_name)
-        return :__rh_no_custom_locator if locator.nil?
-        gid = GlobalID::ResolvedGID.new(app: app_name, model_name: model_name, model_id: model_id)
-        if locator.respond_to?(:locate)
-          locator.locate(gid, options)
-        elsif locator.respond_to?(:call)
-          locator.call(gid)
-        else
-          :__rh_no_custom_locator
-        end
-      end
-
-      def locate(gid_param, only: nil, **options)
-        uri_str = if gid_param.respond_to?(:uri)
-          gid_param.uri.to_s
-        elsif gid_param.is_a?(String) && gid_param.start_with?("gid://")
-          gid_param
-        end
-        if uri_str
-          parts = uri_str.delete_prefix("gid://").split("/", 3)
-          if parts.length == 3
-            app_name, model_name, model_id = parts
-            if only.nil? || Array(only).any? { |c| c.name == model_name }
-              res = _rh_dispatch_custom_locator(app_name, model_name, model_id, options)
-              return res unless res.equal?(:__rh_no_custom_locator)
-              if only.nil?
-                klass = GlobalID::Locator._rh_resolve_model_class(model_name)
-                return klass ? klass.find(model_id.match?(/\A-?\d+\z/) ? model_id.to_i : model_id) : nil
-              end
-            end
-          end
-        end
-        if only.nil?
-          parts = respond_to?(:parts_from) ? parts_from(gid_param) : nil
-          if parts && parts.length >= 3
-            res = _rh_dispatch_custom_locator(parts[0], parts[1], parts[2], options)
-            return res unless res.equal?(:__rh_no_custom_locator)
-            klass = GlobalID::Locator._rh_resolve_model_class(parts[1])
-            return klass ? klass.find(parts[2].match?(/\A-?\d+\z/) ? parts[2].to_i : parts[2]) : nil
-          end
-          return nil
-        end
-        parts = respond_to?(:parts_from) ? parts_from(gid_param) : nil
-        if parts && parts.length >= 3 && Array(only).any? { |c| c.name == parts[1] }
-          res = _rh_dispatch_custom_locator(parts[0], parts[1], parts[2], options)
-          return res unless res.equal?(:__rh_no_custom_locator)
-        end
-        super(gid_param, only: only)
-      end
-
-      def locate_signed(sgid, only: nil, **opts)
-        purpose = opts[:for]
-        parts = respond_to?(:parts_from_signed) ? parts_from_signed(sgid, purpose) : nil
-        if parts && parts.length >= 3
-          if only.nil? || Array(only).any? { |c| c.name == parts[1] }
-            res = _rh_dispatch_custom_locator(parts[0], parts[1], parts[2], opts)
-            return res unless res.equal?(:__rh_no_custom_locator)
-            if only.nil?
-              klass = GlobalID::Locator._rh_resolve_model_class(parts[1])
-              return klass ? klass.find(parts[2].match?(/\A-?\d+\z/) ? parts[2].to_i : parts[2]) : nil
-            end
-          end
-        end
-        return nil if only.nil?
-        super(sgid, only: only, **opts)
-      end
-    end
-
-    singleton_class.prepend(CustomLocatorDispatch)
   end
 end

@@ -252,6 +252,14 @@ module ActiveRecord
   # any reflective access to ivars.
   class Base
     # Escape existing markers before adding markers to LIKE wildcards.
+    # Default when not running inside `suppressing_turbo_broadcasts`. The CRuby
+    # overlay overrides this to read the per-thread suppression flag so
+    # `broadcasts_refreshes` callbacks honor `Model.suppressing_turbo_broadcasts`
+    # even when `Turbo::StreamsChannel` is stubbed in tests.
+    def self.suppressing_turbo_broadcasts?
+      false
+    end
+
     def self.sanitize_sql_like(value, escape_character = "\\")
       source = value
       if escape_character != "%" && escape_character != "_" && !escape_character.empty?
@@ -1373,10 +1381,10 @@ module ActiveRecord
       nil
     end
 
-    # Rails' `restore_attributes`: every pending change written back, the
-    # names it restored. None here, for the same reason.
-    def restore_attributes
-      changes_to_save.keys
+    # Rails' `restore_attributes`: every pending change (or the named subset)
+    # written back, answering the supplied selector (or pending names). None here, for the same reason.
+    def restore_attributes(attributes = nil)
+      attributes.nil? ? changes_to_save.keys : attributes
     end
 
     # `id` never appears in the subclass `attributes` hash, so the

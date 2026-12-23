@@ -93,6 +93,14 @@ module ActiveStorage
       end
     end
 
+    def self.find(id)
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT " + columns("b") + ' FROM "active_storage_blobs" b WHERE b.id = ' +
+        ActiveRecord.adapter.escape_value(id) + " LIMIT 1"
+      )
+      rows.length == 0 ? nil : from_row(rows[0])
+    end
+
     def persisted?
       !@id.nil? && @id != 0
     end
@@ -102,7 +110,7 @@ module ActiveStorage
       data = @pending_upload_data
       if !data.nil?
         @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, data.bytesize) : SecureRandom.base36(28) if @key.nil? || @key.empty?
-        Blob.service.upload(@key, data)
+        Blob.service.upload(@key, StringIO.new(data), checksum: @checksum)
       elsif @key.nil? || @key.empty?
         @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, @byte_size.to_i) : SecureRandom.base36(28)
       end
@@ -380,9 +388,7 @@ module ActiveStorage
         dims = defined?(ImageAnalyzer) && ImageAnalyzer.respond_to?(:dimensions) ? ImageAnalyzer.dimensions(data, ctype) : [0, 0]
         meta = metadata.is_a?(BlobMetadata) ? metadata : BlobMetadata.new(dims[0], dims[1])
         checksum = Digest::MD5.base64digest(data)
-        blob = Blob.new(0, key, fname, ctype, data.bytesize, meta, checksum)
-        blob.instance_variable_set(:@pending_upload_data, data)
-        blob
+        Blob.new(0, key, fname, ctype, data.bytesize, meta, checksum)
       end
 
       # ActiveRecord-compatible `Blob.find_by(id: ...)` / `find_by(key: ...)`
@@ -422,6 +428,36 @@ module ActiveStorage
         sql << " LIMIT 1"
         rows = adapter.select_rows(sql)
         rows.empty? ? nil : from_row(rows[0])
+      end
+
+      # CRuby override of `Blob.from_io_hash` supporting `metadata:` and
+      # `identify:` options in addition to `io:`, `filename:`, and `content_type:`.
+      def from_io_hash(value)
+        value.each_key do |key|
+          name = key.to_s
+          return nil unless name == "io" || name == "filename" || name == "content_type" || name == "metadata" || name == "identify"
+        end
+        io = value[:io]
+        io = value["io"] if io.nil?
+        raw_name = value[:filename]
+        raw_name = value["filename"] if raw_name.nil?
+        return nil if io.nil? || raw_name.nil?
+        filename = raw_name.to_s
+        raw_type = value[:content_type]
+        raw_type = value["content_type"] if raw_type.nil?
+        content_type = raw_type.nil? ? ActiveStorage.content_type_for_filename(filename) : raw_type.to_s
+        data = io.is_a?(String) ? io : io.read.to_s
+        blob = Blob.create_and_upload!(data, filename, content_type)
+        raw_meta = value[:metadata]
+        raw_meta = value["metadata"] if raw_meta.nil?
+        if raw_meta.is_a?(Hash) && !raw_meta.empty?
+          merged = blob.metadata.to_h
+          raw_meta.each { |k, v| merged[k.to_s] = v }
+          meta = BlobMetadata.from_hash(merged)
+          ActiveRecord.adapter.update("active_storage_blobs", blob.id, { "metadata" => meta.to_json })
+          blob.instance_variable_set(:@metadata, meta)
+        end
+        blob
       end
     end
     def _assign_blob_update_attrs(attrs)
@@ -763,6 +799,8 @@ end
 
 module ActionText
   module Attachable
+    LOCATOR_NAME = "attachable" unless const_defined?(:LOCATOR_NAME)
+
     # Rails' `ActionText::Attachable.from_attachable_sgid(sgid, options = {})`:
     # resolves a signed attachable SGID to its record (including
     # `ActiveStorage::Blob` and app models via `Attachable.locate`).

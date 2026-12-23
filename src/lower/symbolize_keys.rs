@@ -60,16 +60,17 @@ pub(crate) fn app_defines_as_json(app: &App) -> bool {
 }
 
 pub fn apply_symbolize_keys_grounding(app: &mut App) {
+    let preserve_native_keys = app.native_object_extend;
     let custom_as_json = app_defines_as_json(app);
-    super::for_each_hook_body(app, &mut |e| rewrite_with_as_json(e, custom_as_json));
+    super::for_each_hook_body(app, &mut |e| rewrite_with_options(e, preserve_native_keys, custom_as_json));
     for view in &mut app.views {
-        rewrite_with_as_json(&mut view.body, custom_as_json);
+        rewrite_with_options(&mut view.body, preserve_native_keys, custom_as_json);
     }
 }
 
-fn rewrite_with_as_json(expr: &mut Expr, custom_as_json: bool) {
-    expr.node.for_each_child_mut(&mut |c| rewrite_with_as_json(c, custom_as_json));
-    rewrite_node_with_as_json(expr, true, custom_as_json);
+fn rewrite_with_options(expr: &mut Expr, preserve_native_keys: bool, custom_as_json: bool) {
+    expr.node.for_each_child_mut(&mut |c| rewrite_with_options(c, preserve_native_keys, custom_as_json));
+    rewrite_node_with_options(expr, true, preserve_native_keys, custom_as_json);
 }
 
 /// Whether the untyped guard applies: only the targets that ship the
@@ -280,10 +281,15 @@ fn plain_hash_guard(expr: &Expr, r: &Expr, converted: Expr) -> Expr {
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool) {
-    rewrite_node_with_as_json(expr, untyped_guard, false);
+    rewrite_node_with_options(expr, untyped_guard, false, false);
 }
 
-pub(crate) fn rewrite_node_with_as_json(expr: &mut Expr, untyped_guard: bool, custom_as_json: bool) {
+pub(crate) fn rewrite_node_with_options(
+    expr: &mut Expr,
+    untyped_guard: bool,
+    preserve_native_keys: bool,
+    custom_as_json: bool,
+) {
     // A `**h.symbolize_keys` argument that `lower::forwarding` made
     // positional is marked on the node in argument position, and the
     // Ruby emitter writes the `**` back from that mark. Whatever replaces
@@ -510,7 +516,11 @@ pub(crate) fn rewrite_node_with_as_json(expr: &mut Expr, untyped_guard: bool, cu
             if method.as_str() == "stringify_keys" && args.is_empty() =>
         {
             match r.ty.as_ref() {
-                Some(Ty::Hash { key, .. }) if **key == Ty::Str => Some(r.clone()),
+                // On CRuby/JRuby (`preserve_native_keys`), keep `.stringify_keys`
+                // rather than erasing it on a `Hash[String, _]` type: an untyped
+                // value's `.to_h` may carry symbol keys at runtime, and Rails'
+                // `stringify_keys` also returns a distinct Hash copy.
+                Some(Ty::Hash { key, .. }) if **key == Ty::Str && !preserve_native_keys => Some(r.clone()),
                 Some(Ty::Hash { key, value }) if **key == Ty::Sym => {
                     let value = value.clone();
                     let mut call = active_support_call(expr.span, "stringify_keys", r.clone());
@@ -537,7 +547,7 @@ pub(crate) fn rewrite_node_with_as_json(expr: &mut Expr, untyped_guard: bool, cu
                 other => other,
             };
             match hash_ty {
-                Some(Ty::Hash { key, .. }) if **key == Ty::Sym && matches!(r.ty, Some(Ty::Hash { .. })) => {
+                Some(Ty::Hash { key, .. }) if **key == Ty::Sym && matches!(r.ty, Some(Ty::Hash { .. })) && !(preserve_native_keys && method.as_str() == "symbolize_keys") => {
                     Some(r.clone())
                 }
                 // A String-keyed receiver: the real conversion, through

@@ -3816,7 +3816,7 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
     let Some(lock) = app.gem_lock.as_ref() else { return };
     let census = crate::gems::GemCensus::of(lock);
     let carried = crate::gems::native_extension_gem_namespaces(app);
-    let unknown: crate::det::HashSet<&str> = census
+    let mut unknown: crate::det::HashSet<&str> = census
         .unknown()
         .map(|gem| gem.name.as_str())
         .chain(
@@ -3828,6 +3828,20 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
         .filter(|gem| !carried.contains(&crate::gems::namespace_of(gem)))
         .filter(|gem| !app.extension_gems.iter().any(|e| e == *gem))
         .collect();
+    // `rack` is Framework so `auto_source_gems` does not compile it from source,
+    // but Spinel only ships the Rack constants in `spinel_carried_constants()`
+    // (`Rack::Utils`, `Rack::BodyProxy`, `Rack::Request`, `Rack::Response`). Keep
+    // unported `Rack::*` constants (such as `Rack::Builder`) refused on Spinel
+    // unless `rack` itself is compiled from source.
+    if lock.dependencies.iter().any(|d| d == "rack")
+        && !lock.is_source("rack")
+        && !lock.is_in_repo("rack")
+        && !lock.is_from_git("rack")
+        && !app.extension_gems.iter().any(|g| g == "rack")
+        && !carried.contains("Rack")
+    {
+        unknown.insert("rack");
+    }
     if unknown.is_empty() {
         return;
     }
@@ -6483,6 +6497,22 @@ fn ruby_family_runtime_files(
             .map_err(|e| format!("read runtime/spinel/module_delegate.rb: {e}"))?,
     ));
 
+    // The extras façades (Markdowner and the rest of
+    // `facades::EXTRAS_FACADES`): CRuby has the real gems and stdlib and
+    // the vendored source runs as written, so put the verbatim
+    // source-shape emit back over the scaffold base's raising façade.
+    // Not after the gem list below: a façade does not name the gem its original uses.
+    emit::ruby::restore_extras_facades(&mut files, app);
+
+    // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
+    // tests (`require Rails.root.join("db/migrate/...")`) can load and
+    // execute them against `ActiveRecord::Migration` at runtime.
+    // Not after the gem list below either: a migration may be all that names a gem.
+    let migrate_dir = fixture.join("db/migrate");
+    if migrate_dir.is_dir() {
+        walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
+    }
+
     // Gem façades are SPINEL-ONLY: spinel AOT can't link the native
     // gems, so it ships loudly-raising stubs. On the ruby family the
     // real gems (markly / nokogiri / mail) ARE available — main.rb
@@ -6519,16 +6549,13 @@ fn ruby_family_runtime_files(
     // conditional on the app naming the constant, not on the require
     // graph's shape (which is what kept the blog's JRuby tree booting
     // with no jars).
-    // A demand-gated require (`gems::DEMAND_REQUIRES`) whose constant no
-    // app body names stays out of the list.
+    // A demand-gated require (`gems::DEMAND_REQUIRES`) for a gem the app
+    // neither declares nor names stays out of the list.
     fn expr_names_const(e: &crate::expr::Expr, konst: &str) -> bool {
         if let crate::expr::ExprNode::Const { path } = &*e.node {
-            let root = match path.as_slice() {
-                [first, second, ..] if first.as_str().is_empty() => Some(second.as_str()),
-                [first, ..] => Some(first.as_str()),
-                [] => None,
-            };
-            if root == Some(konst) {
+            let written = path.iter().map(|segment| segment.as_str()).collect::<Vec<_>>().join("::");
+            let rest = written.trim_start_matches("::").strip_prefix(konst);
+            if rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("::")) {
                 return true;
             }
         }
@@ -6542,16 +6569,20 @@ fn ruby_family_runtime_files(
     }
     let undemanded: Vec<&str> = DEMAND_REQUIRES
         .iter()
-        .filter(|(_, konst)| {
+        .filter(|(_, konst, gem)| {
+            // Not every spec the lock resolves: Bundler requires the Gemfile's own gems, and rubyzip is there for selenium.
+            let declared = app.gem_lock.as_ref().is_some_and(|lock| lock.dependencies.iter().any(|name| name == gem));
+            // Not the runtime or the scaffold's own files (`cable.rb`): they name several of these for the apps that use them.
             let in_files = files.iter().any(|(p, c)| {
-                (p.starts_with("app/") || p == "config/initializers.rb")
+                ["app/", "lib/", "config/", "db/", "test/"].iter().any(|dir| p.starts_with(dir))
+                    && p != "test/test_support_cruby.rb"
                     && p.ends_with(".rb")
-                    && names_constant(c, konst)
+                    && mentions_constant(c, konst)
             });
             let in_boot = app.boot_program.iter().any(|stmt| expr_names_const(stmt, konst));
-            !in_files && !in_boot
+            !declared && !in_files && !in_boot
         })
-        .map(|(require, _)| *require)
+        .map(|(require, _, _)| *require)
         .collect();
     let gem_facades = match flavor {
         RubyFlavor::CRuby => format!(
@@ -6569,7 +6600,7 @@ fn ruby_family_runtime_files(
              require_relative \"module_delegate\"\n\
              require_relative \"open_telemetry_facade\"\n\
              {}{}",
-            gem_require_block(&undemanded, &lock_gated_requires(app)),
+            gem_require_block(&[], &undemanded, &lock_gated_requires(app)),
             WEB_PUSH_STUB_REOPEN
         ),
         RubyFlavor::JRuby => {
@@ -6594,7 +6625,7 @@ fn ruby_family_runtime_files(
                  require_relative \"open_telemetry_facade\"\n\
                  {}{}",
                 markly_require,
-                gem_require_block(&[&["markly"][..], &undemanded].concat(), &lock_gated_requires(app)),
+                gem_require_block(&["markly"], &undemanded, &lock_gated_requires(app)),
                 WEB_PUSH_STUB_REOPEN
             )
         }
@@ -6608,12 +6639,6 @@ fn ruby_family_runtime_files(
         push_jruby_markly_shim(&mut files)?;
     }
 
-    // Same reasoning for the extras façades (Markdowner and the rest of
-    // `facades::EXTRAS_FACADES`): CRuby has the real gems and stdlib and
-    // the vendored source runs as written, so put the verbatim
-    // source-shape emit back over the scaffold base's raising façade.
-    emit::ruby::restore_extras_facades(&mut files, app);
-
     crate::runtime_files::walk_into("runtime/spinel/scaffold/ruby_overlay",
         "",
         &mut files,
@@ -6625,13 +6650,6 @@ fn ruby_family_runtime_files(
     // and Railties, which the standalone Ruby/JRuby tree does not load). Ship
     // Roundhouse's pure-Ruby `runtime/gems/rails_pulse` package instead.
     apply_ruby_gem_package(&mut files, app, "rails_pulse")?;
-    // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
-    // tests (`require Rails.root.join("db/migrate/...")`) can load and
-    // execute them against `ActiveRecord::Migration` at runtime.
-    let migrate_dir = fixture.join("db/migrate");
-    if migrate_dir.is_dir() {
-        walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
-    }
     // `CableSolid`: config/cable.yml's solid_cable, over the sqlite3 gem
     // the CRuby Db shim loads. JRuby has no sqlite3 gem, so its tree
     // keeps the façade and broadcasts stay in each process there.
@@ -9843,7 +9861,12 @@ fn apply_boot_program(files: &mut Vec<(String, String)>, app: &App, target: Requ
             files.retain(|(p, _)| p != "config/initializers.rb");
             for (path, content) in files.iter_mut() {
                 if path == "boot.rb" {
-                    *content = content.replace("\nrequire_relative \"config/initializers\"\n", "");
+                    *content = content
+                        .replace(
+                            "\nRails::Application.with_initializer_key_generator_digest { require_relative \"config/initializers\" }\n",
+                            "",
+                        )
+                        .replace("\nrequire_relative \"config/initializers\"\n", "");
                 }
             }
         }
@@ -9854,15 +9877,44 @@ fn apply_boot_program(files: &mut Vec<(String, String)>, app: &App, target: Requ
          # The app's own statements from config/initializers/ (generated — see\n\
          # ingest::boot_program), in Rails' load order.\n",
     );
+    fn references_active_support_digest(expr: &crate::expr::Expr) -> bool {
+        let mut found = false;
+        fn visit(e: &crate::expr::Expr, found: &mut bool) {
+            if *found {
+                return;
+            }
+            if let crate::expr::ExprNode::Const { path } = &*e.node
+                && path
+                    .iter()
+                    .map(|s| s.as_str())
+                    .skip_while(|s| s.is_empty())
+                    .eq(["ActiveSupport", "Digest"])
+            {
+                *found = true;
+                return;
+            }
+            e.node.for_each_child(&mut |child| visit(child, found));
+        }
+        visit(expr, &mut found);
+        found
+    }
+    if statements.iter().any(|stmt| references_active_support_digest(stmt)) {
+        src.push_str("require_relative \"../runtime/active_support_digest\"\n");
+    }
     for stmt in statements {
         src.push_str(&crate::emit::ruby::expr::emit_expr(stmt));
         src.push('\n');
     }
     files.retain(|(p, _)| p != "config/initializers.rb");
     files.push(("config/initializers.rb".to_string(), src));
+    let boot_line = if ruby_family {
+        "\nRails::Application.with_initializer_key_generator_digest { require_relative \"config/initializers\" }\n"
+    } else {
+        "\nrequire_relative \"config/initializers\"\n"
+    };
     for (path, content) in files.iter_mut() {
         if path == "boot.rb" && !content.contains("require_relative \"config/initializers\"") {
-            content.push_str("\nrequire_relative \"config/initializers\"\n");
+            content.push_str(boot_line);
         }
     }
 }
@@ -10209,6 +10261,109 @@ fn gem_literally_required(app: &App) -> crate::det::HashSet<String> {
     out
 }
 
+fn normalize_relative_rb_path(from_file: &str, rel: &str) -> String {
+    let dir = from_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let mut parts: Vec<&str> = if dir.is_empty() { Vec::new() } else { dir.split('/').collect() };
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut joined = parts.join("/");
+    if !joined.ends_with(".rb") {
+        joined.push_str(".rb");
+    }
+    joined
+}
+
+fn order_models_before_split_requires(models: Vec<String>, files: &[(String, String)]) -> Vec<String> {
+    use crate::det::HashMap;
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let n = models.len();
+    if n < 2 {
+        return models;
+    }
+    let index_by_path: HashMap<&str, usize> =
+        models.iter().enumerate().map(|(i, p)| (p.as_str(), i)).collect();
+    let content_by_path: HashMap<&str, &str> = files
+        .iter()
+        .filter_map(|(p, c)| index_by_path.contains_key(p.as_str()).then_some((p.as_str(), c.as_str())))
+        .collect();
+
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_degree: Vec<usize> = vec![0; n];
+    let mut any_edge = false;
+
+    for (i, path) in models.iter().enumerate() {
+        let Some(&content) = content_by_path.get(path.as_str()) else { continue };
+        let mut seen_decl = false;
+        for line in content.lines() {
+            if line.starts_with("class ") || line.starts_with("module ") {
+                seen_decl = true;
+                continue;
+            }
+            if !seen_decl {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("require_relative \"")
+                && let Some(rel) = rest.strip_suffix('"')
+                && !rel.contains('"')
+            {
+                let target = normalize_relative_rb_path(path, rel);
+                if let Some(&j) = index_by_path.get(target.as_str())
+                    && j != i
+                    && !edges[i].contains(&j)
+                {
+                    edges[i].push(j);
+                    in_degree[j] += 1;
+                    any_edge = true;
+                }
+            }
+        }
+    }
+
+    if !any_edge {
+        return models;
+    }
+
+    let mut heap: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    for (i, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            heap.push(Reverse(i));
+        }
+    }
+    let mut emitted = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    while order.len() < n {
+        let u = match heap.pop() {
+            Some(Reverse(u)) => u,
+            None => (0..n).find(|&i| !emitted[i]).unwrap(),
+        };
+        if emitted[u] {
+            continue;
+        }
+        emitted[u] = true;
+        order.push(u);
+        for &v in &edges[u] {
+            if !emitted[v] && in_degree[v] > 0 {
+                in_degree[v] -= 1;
+                if in_degree[v] == 0 {
+                    heap.push(Reverse(v));
+                }
+            }
+        }
+    }
+
+    let mut slots: Vec<Option<String>> = models.into_iter().map(Some).collect();
+    order.into_iter().map(|i| slots[i].take().unwrap()).collect()
+}
+
 fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
     use std::fmt::Write;
 
@@ -10228,6 +10383,12 @@ fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
         .filter(|path| models.contains(path))
         .collect();
     models.retain(|path| !gem_first.contains(path));
+    // If model file A splits its class body to `require_relative` model file B
+    // (because B reads a constant A defines above the split), A must precede B
+    // in `app/models.rb`; loading B first triggers B's top-level require of A,
+    // which then hits A's mid-file require of B as a circular no-op before B's
+    // module is defined. Keep alphabetical order everywhere else.
+    let models = order_models_before_split_requires(models, files);
     let models: Vec<String> = gem_first.into_iter().chain(models).collect();
 
     let mut body = String::from(
@@ -10766,6 +10927,8 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionDispatch::Http::Parameters::ParseError",
     "AbstractController::ActionNotFound",
     "ActionView::MissingTemplate",
+    "ActionView::Template",
+    "ActionView::Template::Error",
     // `runtime/ruby/action_view/base.rb`: a component render's buffer and lookup context, and its collection's iteration.
     "ActionView::OutputBuffer",
     "ActionView::LookupContext",
@@ -10824,6 +10987,8 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     // `runtime/ruby/active_storage.rb`. Registering a nested error also
     // resolves its enclosing namespace as a value, which needs the same
     // runtime availability policy as the error itself.
+    "ActiveStorage::Analyzer",
+    "ActiveStorage::Analyzer::NullAnalyzer",
     "ActiveStorage::Transformers",
     "ActiveStorage::Transformers::Transformer",
     "ActiveStorage::Transformers::ImageProcessingTransformer",
@@ -10869,8 +11034,9 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
             return Some("ruby_family_runtime_constant");
         }
         // `Observable` is `require "observer"`, which `SPINEL_LACKS` keeps
-        // out of the spinel boot.rb.
-        return if matches!(name, "JSON::GeneratorError" | "Observable") {
+        // out of the spinel boot.rb. `URI::MailTo` is omitted by spinel's
+        // `packages/uri`.
+        return if matches!(name, "JSON::GeneratorError" | "Observable" | "URI::MailTo") {
             Some("bundled_constant")
         } else {
             None
@@ -10886,7 +11052,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
     }
     let bundled = matches!(
         name,
-        "URI::Generic" | "URI::HTTP" | "URI::HTTPS" | "URI::Error" | "URI::InvalidURIError" | "Net::OpenTimeout" | "Net::ReadTimeout"
+        "URI::Generic" | "URI::HTTP" | "URI::HTTPS" | "URI::MailTo" | "URI::Error" | "URI::InvalidURIError" | "Net::OpenTimeout" | "Net::ReadTimeout"
         | "SocketError"
         | "Net::HTTPRedirection" | "Net::HTTPOK" | "StringIO" | "OpenSSL::OpenSSLError"
         | "Net::HTTPSuccess" | "Net::HTTPBadResponse" | "Zlib::DataError" | "OpenSSL::Random"
@@ -10909,10 +11075,10 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "SolidQueue::Queue" | "SolidQueue::Semaphore" | "SolidQueue::Semaphore::Relation"
         // ruby-vips on the ruby family, spinel-ruby-vips on spinel.
         | "Vips::Image"
-        | "Rails::HTML5::SafeListSanitizer" | "JSON" | "JSON::ParserError"
+        | "Rails::HTML5::SafeListSanitizer" | "JSON" | "JSON::ParserError" | "JSON::JSONError"
         | "Struct" | "Mutex" | "Queue" | "SizedQueue"
         | "Thread::Queue" | "Thread::SizedQueue" | "Thread::Mutex"
-        | "ThreadError" | "ClosedQueueError" | "RegexpError" | "Comparable" | "Enumerable"
+        | "ThreadError" | "ClosedQueueError" | "RegexpError" | "Regexp::TimeoutError" | "Comparable" | "Enumerable"
         | "LoadError" | "Proc" | "Range" | "Method" | "Gem::Version"
         | "Gem::Package" | "Gem::Package::TarWriter" | "Gem::Package::TarReader"
         | "Gem::Package::TarReader::Entry"
@@ -10937,9 +11103,10 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "Zip" | "Zip::File" | "Zip::Entry" | "Zip::EntryInputStream" | "Zip::InputStream"
         | "Zip::BufferIO" | "Zip::OutputStream"
         | "Zip::Error" | "Zip::CompressionMethodError" | "Zip::EntryNameError"
-        // `runtime/ruby/active_support_ext.rb` ships to the ruby family
-        // and spinel only.
+        // `runtime/ruby/active_support_ext.rb` and `runtime/ruby/active_support_digest.rb`
+        // ship to the ruby family and spinel only.
         | "ActiveSupport::JSON" | "ActiveSupport::Deprecation" | "ActiveSupport::Deprecation::DeprecatedConstantAccessor"
+        | "ActiveSupport::Digest"
         // `runtime/ruby/action_controller/metal.rb`.
         | "ActionController::Metal" | "ActionController::UrlFor" | "ActionController::Redirecting" | "AbstractController::Callbacks"
         | "ActionView::Rendering"
@@ -11063,6 +11230,16 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     // `lower::string_core_ext`'s grounded `String#parameterize`: `runtime/ruby/inflector_ext.rb`, which no strict
     // target loads (its body is Regexp `gsub`s).
     ("Inflector", "parameterize"),
+    ("ActiveSupport", "pick"),
+    ("ActiveSupport", "indent"),
+    ("ActiveSupport", "ordinal"),
+    // `lower::number_to_fs`' formats: `runtime/ruby/active_support_number_helper.rb`, which no strict target loads.
+    ("ActiveSupport::NumberHelper", "number_to_currency"),
+    ("ActiveSupport::NumberHelper", "number_to_percentage"),
+    ("ActiveSupport::NumberHelper", "number_to_phone"),
+    ("ActiveSupport::NumberHelper", "number_to_rounded"),
+    ("ActiveSupport::NumberHelper", "number_to_human"),
+    ("ActiveSupport::NumberHelper", "number_to_human_size"),
     ("ActiveSupport", "errors_attribute_names"),
     ("ActiveSupport", "errors_delete"),
     ("ActiveSupport", "errors_details"),
@@ -11463,6 +11640,47 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         {
             emit::diagnostics::report_unsupported(expr.span, target, "OpenSSL::Cipher.new",
                 "OpenSSL::Cipher.new requires a literal aes-128-gcm or aes-256-gcm on spinel");
+        }
+        // Pinned spinel-nokogiri v0.3.1 defines `Nokogiri::XML::Node#initialize(ref)`
+        // for a single internal handle, not Ruby Nokogiri's `Node.new(name, document)`.
+        if target == "spinel"
+            && let crate::expr::ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node
+            && (method.as_str() == "new"
+                || (matches!(method.as_str(), "send" | "public_send" | "__send__")
+                    && args.first().and_then(|a| match &*a.node {
+                        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
+                        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
+                        _ => None,
+                    }) == Some("new")))
+            && recv.decisions & crate::expr::CLASS_OBJECT_VALUE != 0
+            && recv.ty.as_ref().is_some_and(|ty| {
+                let is_node = std::cell::Cell::new(false);
+                ty.map_class_ids(&|id| {
+                    is_node.set(
+                        is_node.get()
+                            || (id.0.as_str() == "Nokogiri::XML::Node"
+                                && !["new", method.as_str()]
+                                    .iter()
+                                    .any(|m| crate::analyze::source_class_method(app, id, m))
+                                && !app.library_classes.iter().any(|c| {
+                                    c.name == *id
+                                        && c.methods.iter().any(|m| {
+                                            m.name.as_str() == "initialize"
+                                                && m.receiver == crate::dialect::MethodReceiver::Instance
+                                        })
+                                })),
+                    );
+                    id.clone()
+                });
+                is_node.get()
+            })
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span,
+                target,
+                "Nokogiri::XML::Node.new",
+                "Nokogiri::XML::Node.new is not supported by spinel-nokogiri on spinel",
+            );
         }
         if target != "jruby" {
             report_not_nil(expr, app, target);
@@ -13240,6 +13458,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         "active_support_configuration_file",
         "hash_deep_merge",
         "security_utils",
+        "active_support_digest",
         "params",
         "action_text",
         "active_storage",
@@ -13984,7 +14203,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 9] = [
+    const TEST_GEMS: [(Marker, &str, &str); 10] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -14009,6 +14228,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
         (Marker::Constant("WebAuthn"), "webauthn", "webauthn"),
         (Marker::Constant("OneLogin"), "ruby-saml", "onelogin/ruby-saml"),
         (Marker::Constant("Zip"), "rubyzip", "zip"),
+        (Marker::Constant("Marcel"), "marcel", "marcel"),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
@@ -14379,10 +14599,12 @@ fn spinel_sql_functions_file(app: &App) -> Option<String> {
 /// `lock_gated` appends a project's extension requires
 /// ([`lock_gated_requires`]) after the compiler's own list, in extension
 /// order, skipping one the list already has.
-fn gem_require_block(exclude: &[&str], lock_gated: &[&crate::extensions::LockGatedRequire]) -> String {
-    let mut requires: Vec<&str> = GEM_REQUIRES.iter().copied().filter(|g| !exclude.contains(g)).collect();
+fn gem_require_block(replaced: &[&str], undemanded: &[&str], lock_gated: &[&crate::extensions::LockGatedRequire]) -> String {
+    let mut requires: Vec<&str> =
+        GEM_REQUIRES.iter().copied().filter(|g| !replaced.contains(g) && !undemanded.contains(g)).collect();
     for row in lock_gated {
-        if !exclude.contains(&row.gem.as_str()) && !requires.contains(&row.require.as_str()) {
+        // Not held to `undemanded`: an extension that names the gem is its demand.
+        if !replaced.contains(&row.gem.as_str()) && !requires.contains(&row.require.as_str()) {
             requires.push(&row.require);
         }
     }
@@ -15715,6 +15937,16 @@ fn defined_guard_covers(src: &str, konst: &str) -> Option<Vec<(usize, usize)>> {
     Some(covers.ranges)
 }
 
+/// Is `konst` a whole word on a line of `src` that is not a comment? Not `names_constant`: that misses some uses so as
+/// not to count a definition, and a gem left out for one is a NameError, where one loaded for nothing costs its load.
+fn mentions_constant(src: &str, konst: &str) -> bool {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    src.contains(konst)
+        && src.lines().filter(|line| !line.trim_start().starts_with('#')).any(|line| {
+            line.match_indices(konst).any(|(at, _)| !word(line[..at].chars().next_back()) && !word(line[at + konst.len()..].chars().next()))
+        })
+}
+
 fn names_constant(src: &str, konst: &str) -> bool {
     // Most files never mention this name. Reject those with the optimized
     // substring search before walking/decoding every line of the runtime.
@@ -16249,7 +16481,24 @@ fn write_bundled_requires(files: &mut [(String, String)]) {
     for (i, require_line) in bundled_require_gaps(files) {
         insert_require_line(&mut files[i].1, &require_line);
     }
+    load_decimal_format(files);
     apply_bundled_gem_wiring(files);
+}
+
+/// Load `runtime/active_support_bigdecimal.rb` from the boot of a tree that uses BigDecimal. Not from every boot:
+/// the file would compile the bigdecimal package into an app that has no decimal.
+fn load_decimal_format(files: &mut [(String, String)]) {
+    const FORMAT: &str = "runtime/active_support_bigdecimal";
+    let decimal = files.iter().any(|(path, content)| {
+        path.ends_with(".rb") && *path != format!("{FORMAT}.rb") && content.lines().any(|line| line.trim() == "require \"bigdecimal\"")
+    });
+    let shipped = files.iter().any(|(path, _)| *path == format!("{FORMAT}.rb"));
+    let line = format!("require_relative \"{FORMAT}\"");
+    if let Some((_, boot)) = files.iter_mut().find(|(path, _)| path == "boot.rb").filter(|_| decimal && shipped)
+        && !boot.contains(&line)
+    {
+        insert_require_line(boot, &line);
+    }
 }
 
 /// Write `line` (a `require`) at the top of a Ruby file, after its
@@ -17997,10 +18246,28 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         if [".yml", ".yaml", ".json"].iter().any(|ext| stripped.ends_with(ext)) {
             return true;
         }
-        // Non-Ruby data, template, and helper script files under `config/` and
-        // `script/` (e.g. `config/board_usage.md`, `script/docker-address-pools`)
-        // read via `Rails.root.join(...)`.
-        (rel.starts_with("config/") || rel.starts_with("script/")) && !lower.ends_with(".rb")
+        // Non-Ruby data, template, documentation, and helper script files under
+        // `config/`, `script/`, `docs/`, and `images/` read via `Rails.root.join(...)`.
+        (rel.starts_with("config/")
+            || rel.starts_with("script/")
+            || rel.starts_with("docs/")
+            || rel.starts_with("images/"))
+            && !lower.ends_with(".rb")
+    }
+    fn is_secret_data_entry(rel: &str, name: &str, is_dir: bool) -> bool {
+        if !is_secret_data_name(name) {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !is_dir
+            && (rel.starts_with("images/") || rel.starts_with("script/"))
+            && !lower.contains('.')
+            && lower.contains("credential")
+            && !is_secret_data_name(&lower.replace("credential", ""))
+        {
+            return false;
+        }
+        true
     }
     let canonical_root = fs::canonicalize(root).ok();
     let mut stack = vec![(root.to_path_buf(), String::new())];
@@ -18010,11 +18277,12 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || is_secret_data_name(&name) {
+            let rel = format!("{prefix}{name}");
+            let Ok(ty) = entry.file_type() else { continue };
+            let entry_is_dir = ty.is_dir() || (ty.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
+            if name.starts_with('.') || is_secret_data_entry(&rel, &name, entry_is_dir) {
                 continue;
             }
-            let Ok(ty) = entry.file_type() else { continue };
-            let rel = format!("{prefix}{name}");
             // A symlinked data file is carried by its contents when it
             // resolves to a regular file inside the app; a link that leaves
             // the app (or a symlinked directory) is not followed.
@@ -18025,13 +18293,14 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
                 fs::canonicalize(entry.path()).ok().and_then(|target| {
                     let inside = canonical_root.as_ref().and_then(|r| target.strip_prefix(r).ok())?;
                     let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                    let inside_rel = parts.join("/");
                     let excluded = parts.iter().enumerate().any(|(i, part)| {
+                        let part_is_dir = i + 1 < parts.len();
                         part.starts_with('.')
-                            || is_secret_data_name(part)
-                            || (i + 1 < parts.len() && SKIP_DIRS.contains(&part.as_str()))
+                            || is_secret_data_entry(&inside_rel, part, part_is_dir)
+                            || (part_is_dir && SKIP_DIRS.contains(&part.as_str()))
                             || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
                     });
-                    let inside_rel = parts.join("/");
                     let last = parts.last()?;
                     if !excluded
                         && !inside_rel.eq_ignore_ascii_case("config/database.yml")
@@ -19857,6 +20126,7 @@ mod tests {
         app.routes.entries.push(crate::dialect::RouteSpec::Root {
             target: "articles#index".to_string(),
             as_name: None,
+            constraints: Default::default(),
         });
 
         let mut files = vec![
@@ -19938,6 +20208,7 @@ mod tests {
         app.routes.entries.push(crate::dialect::RouteSpec::Root {
             target: "widgets#index".to_string(),
             as_name: None,
+            constraints: Default::default(),
         });
         let mut files = scaffold();
         apply_route_table_root(&mut files, &app);
