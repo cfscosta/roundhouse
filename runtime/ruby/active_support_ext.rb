@@ -453,7 +453,7 @@ module ActiveSupport
   # record's errors.
   def self.error_detail(name, kind, message, options, site, names, overrides, before, between, after)
     count = options["count"]
-    if kind.nil?
+    if kind.nil? || !message.nil?
       template = message.to_s
     else
       scoped = overrides["__scope"] == "activemodel" ? "am_messages" : "ar_messages"

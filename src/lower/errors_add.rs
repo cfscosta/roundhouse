@@ -537,7 +537,7 @@ fn dynamic_add(expr: &mut Expr, labels: &Labels) -> bool {
         return false;
     }
     let span = expr.span;
-    let (kind, message, options) = match &args[1..] {
+    let (kind, mut message, options) = match &args[1..] {
         [] => (Some("invalid".to_string()), None, None),
         [Expr { node, .. }] if matches!(&**node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
             let ExprNode::Lit { value: Literal::Sym { value } } = &**node else { unreachable!() };
@@ -552,14 +552,19 @@ fn dynamic_add(expr: &mut Expr, labels: &Labels) -> bool {
         },
         _ => return false,
     };
-    // Options as a String-keyed Hash; `message:` (Rails' override) isn't taken.
+    // Options as a String-keyed Hash, but `message:`, whose String Rails puts in the text's place, the kind kept.
     let mut entries = Vec::new();
     if let Some(opts) = options {
         let ExprNode::Hash { entries: given, .. } = &*opts.node else { unreachable!() };
         for (k, v) in given {
             let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return false };
             if key.as_str() == "message" {
-                return false;
+                // Not a Symbol, which names another text to look up, nor a lambda.
+                if kind.is_none() || !matches!(v.ty, Some(crate::ty::Ty::Str)) && !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } }) {
+                    return false;
+                }
+                message = Some(v.clone());
+                continue;
             }
             // Interpolated as text, as I18n does; `count:` also picks the plural form.
             let mut text = Expr::new(span, ExprNode::Send { recv: Some(v.clone()), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false });
