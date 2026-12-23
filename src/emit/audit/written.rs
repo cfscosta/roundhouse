@@ -41,8 +41,10 @@ pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String
         held.entry(lc.name.0.as_str()).or_default().push(lc);
     }
     let mixed_in = index.mixed_in();
+    let names: HashSet<&str> = held.keys().map(|name| last_segment(name)).collect();
     let mut out = Vec::new();
-    for (path, text) in files.iter().filter(|(path, _)| path.ends_with(".rb")) {
+    // Not every file: only calls written in a class of `held` are kept, and most of the tree is a runtime that opens none.
+    for (path, text) in files.iter().filter(|(path, text)| path.ends_with(".rb") && opens_one_of(text, &names)) {
         let parsed = ruby_prism::parse(text.as_bytes());
         let mut reader = Reader::new(index, &mixed_in, text);
         reader.visit(&parsed.node());
@@ -56,6 +58,22 @@ pub(super) fn findings(index: &Index, classes: &[LibraryClass], files: &[(String
         }
     }
     out
+}
+
+fn last_segment(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// Whether `text` holds a `class` or `module` word followed by a constant ending in one of `names`. Read off the text,
+/// so a comment or a string can say yes for nothing.
+fn opens_one_of(text: &str, names: &HashSet<&str>) -> bool {
+    ["class", "module"].iter().any(|keyword| {
+        text.match_indices(keyword).any(|(at, _)| {
+            let path = text[at + keyword.len()..].trim_start();
+            let end = path.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(path.len());
+            names.contains(last_segment(&path[..end]))
+        })
+    })
 }
 
 /// Where the source wrote `call`: the same call in the method as it was

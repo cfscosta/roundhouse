@@ -286,6 +286,68 @@ fn delete_sigs(content: &str, names: &HashSet<&str>) -> String {
     out
 }
 
+/// How many files use each name.
+#[derive(Default)]
+struct Usage {
+    ids: crate::det::HashMap<String, usize>,
+    files: Vec<usize>,
+}
+
+impl Usage {
+    fn has(&self, name: &str) -> bool {
+        self.ids.get(name).is_some_and(|&id| self.files[id] > 0)
+    }
+}
+
+/// What the shake reads off one file: the names it uses, and the methods it defines that may be dropped.
+#[derive(Default)]
+struct FileRead {
+    uses: Vec<usize>,
+    defs: Vec<String>,
+}
+
+impl FileRead {
+    fn of(path: &str, content: &str, synth_shakeable: &HashSet<String>, usage: &mut Usage) -> FileRead {
+        let is_rb = path.ends_with(".rb") || path.ends_with(".ru");
+        let runtime = path.ends_with(".rb") && is_framework_runtime(path);
+        let model = path.ends_with(".rb") && super::class_paths::is_class_file(path);
+        let mut names = HashSet::default();
+        let mut defs = Vec::new();
+        for line in content.lines() {
+            let defined = if is_rb { def_line_name(line) } else { sig_line_name(line) };
+            tokens(line, &mut names, defined);
+            if let Some(name) = defined
+                && (runtime || model)
+                && !EXEMPT.contains(&name)
+                && (!model || synth_shakeable.contains(name))
+            {
+                defs.push(name.to_owned());
+            }
+        }
+        let uses = names.into_iter().map(|name| {
+            let id = match usage.ids.get(name) {
+                Some(&id) => id,
+                None => {
+                    usage.files.push(0);
+                    usage.ids.insert(name.to_owned(), usage.files.len() - 1);
+                    usage.files.len() - 1
+                }
+            };
+            usage.files[id] += 1;
+            id
+        }).collect();
+        FileRead { uses, defs }
+    }
+
+    /// The file was rewritten.
+    fn again(&mut self, (path, content): &(String, String), synth_shakeable: &HashSet<String>, usage: &mut Usage) {
+        for &id in &self.uses {
+            usage.files[id] -= 1;
+        }
+        *self = FileRead::of(path, content, synth_shakeable, usage);
+    }
+}
+
 /// Shake the finished ruby-family file set in place. `synth_shakeable`
 /// is the union of the lowerer's shakeable synthesized model-method
 /// names (from `lower::model_to_library::shakeable_synthesized_names`);
@@ -306,81 +368,34 @@ pub fn shake_tree(
             || (path.ends_with(".rb")
                 && (is_framework_runtime(path) || super::class_paths::is_class_file(path)))
     }).collect();
-    let mut stable_usage: HashSet<String> = HashSet::default();
+    // Usage universe: every token on every line of every file, EXCEPT the
+    // name being introduced on a def/sig line itself. Only membership
+    // matters: neither how often a file uses a name nor on which line
+    // affects whether a method is unreachable.
+    let mut usage = Usage::default();
+    // Not read again on each pass: a pass changes a few files, and the runtime is megabytes.
+    let mut reads: Vec<FileRead> = files.iter().zip(&rescan).map(|((path, content), &rescan)| {
+        let is_rb = path.ends_with(".rb") || path.ends_with(".ru");
+        if rescan || is_rb { FileRead::of(path, content, synth_shakeable, &mut usage) } else { FileRead::default() }
+    }).collect();
     let mut total_runtime = 0usize;
     let mut total_synth = 0usize;
-    for pass in 0..10 {
-        // Usage universe: every token on every line of every file,
-        // EXCEPT the name being introduced on a def/sig line itself.
-        // Borrow tokens from the current files; the drop sets own their
-        // names, so these borrows end before any file is rewritten.
-        // Only membership matters: occurrence counts and per-line
-        // deduplication do not affect whether a method is unreachable.
-        let mut usage = HashSet::default();
-        let mut stable_tokens = HashSet::default();
-        for ((path, content), &rescan) in files.iter().zip(&rescan) {
-            let is_rb = path.ends_with(".rb") || path.ends_with(".ru");
-            if !rescan && (pass != 0 || !is_rb) {
-                continue;
-            }
-            let out = if rescan { &mut usage } else { &mut stable_tokens };
-            for line in content.lines() {
-                let defined = if is_rb {
-                    def_line_name(line)
-                } else {
-                    sig_line_name(line)
-                };
-                tokens(line, out, defined);
-            }
-        }
-
-        // Collect the per-file drop sets.
-        let mut drops: Vec<(usize, HashSet<String>, bool)> = Vec::new();
-        for (idx, (path, content)) in files.iter().enumerate() {
-            if !path.ends_with(".rb") {
-                continue;
-            }
-            let runtime = is_framework_runtime(path);
-            let model = super::class_paths::is_class_file(path);
-            if !runtime && !model {
-                continue;
-            }
-            let mut dead: HashSet<String> = HashSet::default();
-            for line in content.lines() {
-                if let Some(name) = def_line_name(line) {
-                    if EXEMPT.contains(&name) {
-                        continue;
-                    }
-                    if model && !synth_shakeable.contains(name) {
-                        continue;
-                    }
-                    if !usage.contains(name)
-                        && !stable_tokens.contains(name)
-                        && !stable_usage.contains(name)
-                    {
-                        dead.insert(name.to_owned());
-                    }
-                }
-            }
-            if !dead.is_empty() {
-                drops.push((idx, dead, runtime));
-            }
-        }
+    for _ in 0..10 {
+        // Every drop set before any rewrite: a pass judges the tree it began with.
+        let drops: Vec<(usize, HashSet<String>)> = reads.iter().enumerate().filter_map(|(idx, read)| {
+            let dead: HashSet<String> = read.defs.iter().filter(|name| !usage.has(name)).cloned().collect();
+            (!dead.is_empty()).then_some((idx, dead))
+        }).collect();
         if drops.is_empty() {
             break;
         }
-        if pass == 0 {
-            // Own each distinct stable name only if rewrites require
-            // another pass. Nothing is cached across invocations.
-            stable_usage = stable_tokens.into_iter().map(str::to_owned).collect();
-        }
-
-        for (idx, dead, runtime) in drops {
+        for (idx, dead) in drops {
             let dead_refs: HashSet<&str> = dead.iter().map(|s| s.as_str()).collect();
             let (new_content, removed) = delete_defs(&files[idx].1, &dead_refs);
             if removed > 0 {
                 files[idx].1 = new_content;
-                if runtime {
+                reads[idx].again(&files[idx], synth_shakeable, &mut usage);
+                if is_framework_runtime(&files[idx].0) {
                     total_runtime += removed;
                 } else {
                     total_synth += removed;
@@ -392,6 +407,7 @@ pub fn shake_tree(
                 );
                 if let Some(sig_idx) = files.iter().position(|(p, _)| *p == sig_path) {
                     files[sig_idx].1 = delete_sigs(&files[sig_idx].1, &dead_refs);
+                    reads[sig_idx].again(&files[sig_idx], synth_shakeable, &mut usage);
                 }
             }
         }
