@@ -65,6 +65,18 @@ pub(crate) fn pluralize_call_args_valid(args: &[Expr]) -> bool {
 
 pub(crate) fn pluralize_helper_call(count: Expr, word: Expr, plural: Option<Expr>) -> Expr {
     let span = count.span;
+    // A word written out whose plural is more than an `s` is settled here: the strict targets' runtime only adds one.
+    let plural = plural.or_else(|| match &*word.node {
+        ExprNode::Lit { value: Literal::Str { value } } => {
+            let many = crate::naming::pluralize(value);
+            (many != format!("{value}s")).then(|| {
+                let mut e = Expr::new(word.span, ExprNode::Lit { value: Literal::Str { value: many } });
+                e.ty = Some(crate::ty::Ty::Str);
+                e
+            })
+        }
+        _ => None,
+    });
     let mut label = if plural.is_some() {
         match &*count.node {
             ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } } => {
