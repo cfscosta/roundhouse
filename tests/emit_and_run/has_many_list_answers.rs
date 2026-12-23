@@ -12,7 +12,32 @@ fn app() -> emit_and_run::Overlay {
   self.abstract_class = true
 end
 "##)
+        .write("app/models/listing.rb", r##"module Listing
+  extend ActiveSupport::Concern
+
+  def opening(count)
+    books.first(count).map(&:title)
+  end
+
+  def closing(count)
+    books.last(count).map(&:title)
+  end
+
+  def shelve(title)
+    books.build(title: title)
+  end
+
+  def stock(title)
+    books.create!(title: title)
+  end
+
+  def take_in(book)
+    books << book
+  end
+end
+"##)
         .write("app/models/shelf.rb", r##"class Shelf < ApplicationRecord
+  include Listing
   has_many :books
 
   def titles
@@ -97,6 +122,7 @@ end
 end
 "##)
         .write("app/models/crate.rb", r##"class Crate < ApplicationRecord
+  include Listing
   has_many :books
 end
 "##)
@@ -201,6 +227,52 @@ end
     loaded.load
     [shelf.limited(1, 2), shelf.limited(3, 2), shelf.limited(0, 2), Book.order(:id).limit(1).first(2).map(&:title),
       loaded.first(2).map(&:title), loaded.first(5).map(&:title), loaded.map(&:title)]
+  end
+
+  def self.counted(owner)
+    [owner.opening(1), owner.opening(2), owner.opening(9), owner.closing(1), owner.closing(2), owner.closing(9)]
+  end
+
+  def self.built_on(owner)
+    owner.shelve("x")
+    owner.shelve("y")
+    counted(owner)
+  end
+
+  def self.crate_of_one
+    crate = Crate.create!(label: "one")
+    Book.create!(title: "only", pages: 1, crate: crate)
+    Crate.find(crate.id)
+  end
+
+  # The owner is not saved in either, but has an id: one is given it, the other is destroyed.
+  def self.owners_with_an_id
+    crate = crate_of_one
+    given = Crate.new(id: crate.id)
+    crate.destroy
+    [given.opening(2), given.closing(2), crate.opening(2), crate.closing(2)]
+  end
+
+  def self.built_on_a_given_id
+    given = Crate.new(id: crate_of_one.id)
+    given.shelve("x")
+    [given.opening(9), given.closing(9)]
+  end
+
+  def self.created_on(owner)
+    owner.stock("made")
+    counted(owner)
+  end
+
+  def self.saved_on_unsaved
+    crate = Crate.new
+    crate.take_in(Book.create!(title: "saved", pages: 1))
+    crate.shelve("x")
+    counted(crate)
+  end
+
+  def self.newest_opening
+    Shelf.order(:id).last.books.first(2).map(&:title)
   end
 end
 "##)
@@ -359,6 +431,50 @@ fn first_n_keeps_within_the_relations_own_limit() {
 #[ignore = "requires the Spinel toolchain"]
 fn first_n_keeps_within_the_relations_own_limit_on_spinel() {
     let run = app().run_spinel_with_db(LIMITS);
+    run.assert_passes();
+    assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+}
+
+const BUILT: &str = r##"shelf = Probe.three
+got = nil
+log = Db.capture_sql { got = shelf.opening(2) }
+raise "nothing built: #{got.inspect}, #{log.inspect}" unless got == ["a", "b"] && log.length == 1 && log[0].include?("LIMIT 2")
+log = Db.capture_sql { got = Probe.newest_opening }
+raise "an owner that is a call: #{got.inspect}, #{log.inspect}" unless got == ["a", "b"] && log.length == 2
+got = Probe.built_on(shelf)
+want = [["a"], ["a", "b"], ["a", "b", "c", "x", "y"], ["y"], ["x", "y"], ["a", "b", "c", "x", "y"]]
+raise "three and two built: #{got.inspect}, Rails #{want.inspect}" unless got == want
+got = Probe.built_on(Probe.crate_of_one)
+want = [["only"], ["only", "x"], ["only", "x", "y"], ["y"], ["x", "y"], ["only", "x", "y"]]
+raise "one and two built: #{got.inspect}, Rails #{want.inspect}" unless got == want
+got = Probe.built_on(Crate.new)
+want = [["x"], ["x", "y"], ["x", "y"], ["y"], ["x", "y"], ["x", "y"]]
+raise "an unsaved owner's: #{got.inspect}, Rails #{want.inspect}" unless got == want
+got = Probe.owners_with_an_id
+raise "a new owner given an id, a destroyed one: #{got.inspect}, Rails four times [\"only\"]" unless got == [["only"], ["only"], ["only"], ["only"]]
+got = Probe.built_on_a_given_id
+raise "one built on a new owner given an id: #{got.inspect}, Rails twice [\"only\", \"x\"]" unless got == [["only", "x"], ["only", "x"]]
+got = Probe.created_on(Probe.crate_of_one)
+want = [["only"], ["only", "made"], ["only", "made"], ["made"], ["only", "made"], ["only", "made"]]
+raise "a record created on the list: #{got.inspect}, Rails #{want.inspect}" unless got == want
+got = Probe.saved_on_unsaved
+want = [["saved"], ["saved", "x"], ["saved", "x"], ["x"], ["saved", "x"], ["saved", "x"]]
+raise "a saved record on an unsaved owner: #{got.inspect}, Rails #{want.inspect}" unless got == want
+puts "probe passed"
+"##;
+
+/// The rows first, then the records built, `n` in all; with none built, the query is the counted one it was.
+#[test]
+fn first_n_and_last_n_count_the_records_built_on_the_list() {
+    let run = app().run_ruby(BUILT);
+    run.assert_passes();
+    assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn first_n_and_last_n_count_the_records_built_on_the_list_on_spinel() {
+    let run = app().run_spinel_with_db(BUILT);
     run.assert_passes();
     assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
 }

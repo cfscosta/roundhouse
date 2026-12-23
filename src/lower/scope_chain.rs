@@ -4350,6 +4350,25 @@ pub(crate) fn counted_terminal(method: &Symbol, args: &[Expr], block: Option<&Ex
         .map(Symbol::from)
 }
 
+/// The first mention of an association's `owner` in an answer that names it
+/// many times over, and what every later one reads. Rails reads it once, and
+/// an owner that is a call (`Author.first`, a has_one reader, a helper) is
+/// read once here too: its first mention assigns it to a local
+/// (`(owner = …).is_a?`). The local is named by the call's place, as
+/// `memoize_finder_owner`'s: no other call assigns it.
+fn owner_read_once(owner: &Expr, aname: &Symbol, span: crate::span::Span) -> (Expr, Expr) {
+    if owner_repeats_safely(owner) {
+        return (owner.clone(), owner.clone());
+    }
+    let name = Symbol::from(format!("__rh_{aname}_{}_owner", span.start));
+    let mut bound = syn(span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
+    bound.ty = owner.ty.clone();
+    let target = crate::expr::LValue::Var { id: crate::ident::VarId(0), name };
+    let mut assign = syn(span, ExprNode::Assign { target, value: owner.clone() });
+    assign.ty = owner.ty.clone();
+    (assign, bound)
+}
+
 /// `@room` names the model `Room` — the naming convention
 /// `apply_route_param_lowering`'s third signal and the view lowerer's
 /// `ivar_ty` already commit to, used here as the middle rung between a
@@ -7218,22 +7237,8 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             // search can list.
                             if let Some(model) = counted_model {
                                 let ty = expr.ty.clone();
-                                // The answer names the owner many times over. Rails reads it once, and an owner
-                                // that is a call (`Author.first`, a has_one reader, a helper) is read once here too:
-                                // its first mention, the condition's first operand, which always runs, assigns it to
-                                // a local (`(owner = …).is_a?`), and every other mention reads that local. The local
-                                // is named by the call's place, as `memoize_finder_owner`'s: no other call assigns it.
-                                let (first, rest) = if owner_repeats_safely(ir) {
-                                    (ir.clone(), ir.clone())
-                                } else {
-                                    let name = Symbol::from(format!("__rh_{aname}_{}_owner", span.start));
-                                    let mut bound = syn(span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
-                                    bound.ty = ir.ty.clone();
-                                    let target = crate::expr::LValue::Var { id: crate::ident::VarId(0), name };
-                                    let mut assign = syn(span, ExprNode::Assign { target, value: ir.clone() });
-                                    assign.ty = ir.ty.clone();
-                                    (assign, bound)
-                                };
+                                // The condition's first operand, which always runs, is the owner's first mention.
+                                let (first, rest) = owner_read_once(ir, aname, span);
                                 let read = |m: String| put(span, Some(rest.clone()), Symbol::from(m), vec![], None, false);
                                 let either = |op, left, right| {
                                     syn(span, ExprNode::BoolOp { op, surface: crate::expr::BoolOpSurface::Symbol, left, right })
@@ -7283,6 +7288,18 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                     None,
                                     true,
                                 );
+                                return None;
+                            }
+                            // `first(n)` and `last(n)` too, with their count.
+                            if held
+                                && let Some(counted) = counted_terminal(&method, &args, block.as_ref())
+                                && matches!(counted.as_str(), "first_n" | "last_n")
+                            {
+                                let (first, rest) = owner_read_once(ir, aname, span);
+                                let mut seed = seed;
+                                replace_owner(&mut seed, ir, &rest);
+                                let with_count = std::iter::once(seed).chain(args).collect();
+                                *expr = put(span, Some(first), Symbol::from(format!("__{aname}_{counted}")), with_count, None, true);
                                 return None;
                             }
                             if let Some(aname) = extracted {

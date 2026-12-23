@@ -228,8 +228,6 @@ fn view_probes_answer_as_actionview_on_ruby() {
 /// its list (`differential_probes::associations`): each cause, on the
 /// operations it reaches.
 const BUILT_ON_A_LOADED_LIST: &str = "a loaded list answers from the rows it loaded: a record built on it since is not among them";
-const BUILT_AND_QUERIED: &str = "in a concern two models include, and in a body that also builds on a list, chains on one or \
-     `includes` it, the list is asked as a query, which has no record built on it";
 const UNSAVED_COUNTED: &str =
     "takes in the unsaved records in hand, where ActiveRecord queries a list it has not loaded";
 const FROM_LOADED_ROWS: &str = "answered from the rows a loaded list has in hand, where ActiveRecord queries again";
@@ -252,14 +250,6 @@ const KNOWN_RUBY_ASSOCIATION: &[Known] = &[
     known("assoc:ids#*", BUILT_ON_A_LOADED_LIST),
     known("assoc:sum{}#*", BUILT_ON_A_LOADED_LIST),
     known("assoc:sum(10){}#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:where+last(1)#*", BUILT_ON_A_LOADED_LIST),
-    known("assoc:first(2)#concern", BUILT_AND_QUERIED),
-    known("assoc:first(2)#inline", BUILT_AND_QUERIED),
-    known("assoc:last(1)#concern", BUILT_AND_QUERIED),
-    known("assoc:last(1)#inline", BUILT_AND_QUERIED),
-    known("assoc:last(2)#concern", BUILT_AND_QUERIED),
-    known("assoc:last(2)#inline", BUILT_AND_QUERIED),
-    known("assoc:where+last(1)#*", BUILT_AND_QUERIED),
     known("assoc:many?#*", UNSAVED_COUNTED),
     known("assoc:pluck#*", UNSAVED_COUNTED),
     known("assoc:sum(:id)#self", SUMMED_IN_HAND),
@@ -272,6 +262,7 @@ const KNOWN_RUBY_ASSOCIATION: &[Known] = &[
 /// then fewer.
 const NOT_KEPT: &str = "a list read once is not kept: unless `includes` loaded it, the next read queries again";
 const READ_BESIDE_BUILT: &str = "a record built on the list settles the answer, and the rows are read all the same";
+const FROM_BUILT: &str = "answered from the records built on the list without reading its rows, which ActiveRecord loads";
 const WITHOUT_A_KEY: &str =
     "an unsaved owner's list answers without a query, where ActiveRecord asks one that finds nothing";
 
@@ -306,8 +297,13 @@ const KNOWN_RUBY_ASSOCIATION_SELECTS: &[Known] = &[
     known("assoc:order.*#*", FROM_LOADED_ROWS),
     known("assoc:sum(:id)#self", SUMMED_IN_HAND),
     known("assoc:sum(:id)#namesake", SUMMED_IN_HAND),
-    known("assoc:last#concern", "`last` answers the record built on the list without reading the rows, which ActiveRecord loads"),
-    known("assoc:last#inline", "as at `concern`"),
+    known("assoc:last#concern", FROM_BUILT),
+    known("assoc:last#inline", FROM_BUILT),
+    known("assoc:last(1)#concern", FROM_BUILT),
+    known("assoc:last(1)#inline", FROM_BUILT),
+    known("assoc:last(2)#concern", FROM_BUILT),
+    known("assoc:last(2)#inline", FROM_BUILT),
+    known("assoc:where+last(1)#*", FROM_BUILT),
     known("assoc:exists?#*", WITHOUT_A_KEY),
     known("assoc:ids#*", WITHOUT_A_KEY),
 ];
