@@ -23,6 +23,7 @@ ny = ActiveSupport::TimeZone["America/New_York"]
 dst_gap = ny.parse("2024-03-10 02:30:00")
 check("TimeZone#parse DST gap", dst_gap.strftime("%Y-%m-%d %H:%M:%S %z"), "2024-03-10 03:30:00 -0400")
 prev_zone = Time.zone.name
+check("Time.zone is named as config.time_zone names it", prev_zone, "Tokyo")
 Time.zone = "Tokyo"
 check("Time.zone= preserves Rails name", Time.zone.name, "Tokyo")
 Time.zone = "America/Sao_Paulo"
@@ -40,6 +41,17 @@ replaced = frag.replace("h2, h3") { |node| "<strong data-tag=\"#{node.name}\">#{
 check("ActionText comma replace", replaced.to_html.include?("<strong data-tag=\"h2\">One</strong>") && replaced.to_html.include?("<strong data-tag=\"h3\">Two</strong>") && replaced.to_html.include?("<h4>Three</h4>"), true)
 quoted_frag = ActionText::Fragment.wrap("<a href='('>A</a><p>P</p>")
 check("ActionText quoted paren comma css", quoted_frag.css("a[href='('], p").map(&:name), ["a", "p"])
+
+excluding = ActionText::Fragment.wrap("<a>A</a><b>B</b><p>P</p>")
+check("ActionText :not list beside a name", excluding.css("hr, :not(a, b)").map(&:name), ["p"])
+check("ActionText chained :not", excluding.css(":not(a):not(b)").map(&:name), ["p"])
+refused = begin
+  excluding.css(":not(.note)")
+  nil
+rescue RuntimeError => e
+  e.message
+end
+check("ActionText :not of a class is refused", refused.to_s.include?("unsupported selector"), true)
 
 # 3. Rails.application.key_generator (cached across calls + invalidates on in-place mutation)
 mutable_secret = +"secret-one"
@@ -149,6 +161,7 @@ fn runtime_parity_time_zone_actiontext_ar_as_executor_json_on_ruby() {
             "  has_many :comments, dependent: :destroy\n",
             "  has_many :comments, dependent: :destroy\n  has_rich_text :notes\n",
         )
+        .edit("config/application.rb", "    config.load_defaults 8.1\n", "    config.load_defaults 8.1\n    config.time_zone = \"Tokyo\"\n")
         .write("lib/runtime_probe.rb", PROBE)
         .run_ruby(SCRIPT);
     run.assert_passes();
