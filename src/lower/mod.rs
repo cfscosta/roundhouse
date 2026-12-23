@@ -150,6 +150,7 @@ pub mod expect_string_key;
 pub(crate) mod forgery_strategy;
 pub mod defined_ivar_memo;
 pub mod defined_const_fold;
+mod csp_targets;
 mod diverging_args;
 pub mod controller_class_render;
 pub mod dirty_predicate_kwargs;
@@ -912,6 +913,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     diverging_args::apply(app);
     ran!("diverging_args");
     let mut diags = unported_rails_subclasses::apply_unported_rails_subclass_drop(app);
+    diags.extend(csp_targets::apply(app, target));
     ran!("unported_rails_subclasses");
     spliced_concern_bodies::apply_spliced_concern_body_prune(app);
     ran!("spliced_concern_bodies");
