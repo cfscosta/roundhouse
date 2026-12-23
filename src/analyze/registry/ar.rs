@@ -124,6 +124,22 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
 }
 
+/// `Paperclip::Attachment`, for an app with a `has_attached_file`: the surface the shipped runtime declares, so a call
+/// beyond it (`reprocess!`) is an error.
+pub(in crate::analyze) fn register_paperclip(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("../../../runtime/gems/paperclip/paperclip.rbs");
+    let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    let id = ClassId(Symbol::from("Paperclip::Attachment"));
+    let Some(methods) = parsed.get(&id) else { return };
+    let self_ty = Ty::Class { id: id.clone(), args: vec![].into() };
+    let cls = classes.entry(id).or_default();
+    cls.class_methods.entry(Symbol::from("new")).or_insert(self_ty);
+    cls.class_methods.entry(Symbol::from("defaults=")).or_insert(Ty::Untyped);
+    for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_') && !matches!(m.as_str(), "defaults" | "defaults=")) {
+        cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+    }
+}
+
 /// activerecord-import's class methods, which every model answers in an app that locks the gem.
 pub(in crate::analyze) fn activerecord_import_methods() -> Vec<(Symbol, Ty)> {
     let result = Ty::Class { id: ClassId(Symbol::from(crate::lower::activerecord_import::RESULT)), args: vec![].into() };

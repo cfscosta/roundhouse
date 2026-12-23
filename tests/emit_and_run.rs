@@ -17140,6 +17140,10 @@ end
 mod pagy;
 #[path = "emit_and_run/pagy9.rs"]
 mod pagy9;
+#[path = "support/paperclip_app.rs"]
+mod paperclip_app;
+#[path = "emit_and_run/paperclip.rs"]
+mod paperclip;
 #[path = "support/preload_scope_order_app.rs"]
 mod preload_scope_order_app;
 #[path = "emit_and_run/preload_scope_order.rs"]
@@ -21745,6 +21749,8 @@ mod global_id_only;
 mod preloader_scope;
 #[path = "emit_and_run/where_associated.rs"]
 mod where_associated;
+#[path = "emit_and_run/broadcast_render_streamables.rs"]
+mod broadcast_render_streamables;
 #[path = "emit_and_run/reset_counters.rs"]
 mod reset_counters;
 #[path = "emit_and_run/console_only_definitions.rs"]

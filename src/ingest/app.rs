@@ -4032,6 +4032,7 @@ end
                 matches!(item, crate::dialect::ModelBodyItem::Validation { span, .. } if *span == diagnostic.span)))
     });
     super::acts_as_votable::expand_acts_as_votable(&mut app)?;
+    super::paperclip::expand(&mut app, vfs, dir);
     // After the splice: `include Discard::Model` can arrive through a concern.
     super::discard::expand_discard_models(&mut app)?;
     // After the splice (a concern's `included do` can write it), before a concern's own `to_param` is copied in.

@@ -1158,7 +1158,8 @@ module ActionController
       end
 
       def merge(other)
-        other_h = other.is_a?(Parameters) ? other.to_unsafe_h : other.to_h
+        # Not `to_unsafe_h` for Parameters: the result keeps this side's permission, so an unpermitted operand has to raise here.
+        other_h = other.to_h
         sub = self.class.new(@parameters.merge(other_h.transform_keys(&:to_s)))
         sub.permit! if @permitted
         sub

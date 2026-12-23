@@ -2,7 +2,7 @@
 # The activerecord-import gem (2.x): `Model.import` / `import!`, which it also names `bulk_import` / `bulk_import!`, one
 # INSERT for many records, hashes or rows. Not Active Record's own bulk writes (`insert_all`, `upsert_all`), which are
 # in active_record/connection.rb and share nothing with it but the escapes. Shipped only for an app that locks the gem
-# and calls it (`project::apply_activerecord_import_demand`).
+# and calls it (`project::apply_gem_runtime_demand`).
 #
 # No save, create or commit callback runs. Validation (on unless `validate: false`) runs the validation callbacks, skips
 # uniqueness, and reads a required `belongs_to` off its key alone. PostgreSQL answers the ids and marks each record

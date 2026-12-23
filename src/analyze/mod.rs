@@ -1244,6 +1244,9 @@ impl Analyzer {
         }
         registry::ar::register_action_text(&mut classes);
         registry::ar::register_action_cable(&mut classes);
+        if crate::ingest::paperclip::used(app) {
+            registry::ar::register_paperclip(&mut classes);
+        }
         if crate::lower::activerecord_import::locked(app) {
             registry::ar::register_activerecord_import(&mut classes);
         }
