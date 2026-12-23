@@ -6771,7 +6771,7 @@ fn item_expr(item: &crate::dialect::ControllerBodyItem) -> Option<&crate::expr::
 
 /// The methods an `attr_reader`, `attr_writer` or `attr_accessor` of literal symbols defines: `a` for a reader,
 /// `a=` for a writer.
-pub(super) fn attr_names(call: &crate::expr::Expr) -> Vec<Symbol> {
+fn attr_names(call: &crate::expr::Expr) -> Vec<Symbol> {
     let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*call.node else { return Vec::new() };
     let (reader, writer) = match method.as_str() {
         "attr_reader" => (true, false),

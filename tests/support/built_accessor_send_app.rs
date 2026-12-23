@@ -6,7 +6,9 @@ use super::emit_and_run;
 const BODY: &str = r#"  validates :title, presence: true
 
   COLS = %w[devices theme].freeze
+  LISTED = %i[permissions_first permissions_second].freeze
   attr_accessor :permissions_devices
+  attr_accessor *LISTED
   alias_attribute :permissions_heading, :title
   has_many :permissions_comments, class_name: "Comment", foreign_key: :article_id
 
@@ -30,8 +32,9 @@ const BODY: &str = r#"  validates :title, presence: true
 
 pub const SCRIPT: &str = r#"a = Article.new(title: "Heading", body: "A body long enough")
 a.permissions_theme = "dark"
-got = [a.fill_permissions, a.permission("heading"), a.permission("comments").to_a]
-raise "got #{got.inspect}" unless got == [["invisible", "dark"], "Heading", []]
+a.permissions_first = 1
+got = [a.fill_permissions, a.permission("first"), a.permission("heading"), a.permission("comments").to_a]
+raise "got #{got.inspect}" unless got == [["invisible", "dark"], 1, "Heading", []]
 refused = begin
   a.permission("missing")
   false

@@ -169,7 +169,12 @@ fn declared_names(app: &App, model: &crate::dialect::Model, item: &ModelBodyItem
             match (method.as_str(), first) {
                 ("alias_attribute", Some(new)) => ATTRIBUTE_AFFIXES.iter().map(|(prefix, suffix)| format!("{prefix}{new}{suffix}")).collect(),
                 ("store_accessor", _) => super::store_accessor::reader_names(model, &app.schema, expr).iter().flat_map(|name| with_writer(name)).collect(),
-                _ => super::app::attr_names(expr).iter().map(|name| name.as_str().to_string()).collect(),
+                ("attr_reader" | "attr_writer" | "attr_accessor", _) => crate::lower::model_to_library::markers::accessor_names(model, args)
+                    .iter()
+                    .flat_map(|name| with_writer(name.as_str()))
+                    .filter(|name| method.as_str() == "attr_accessor" || name.ends_with('=') == (method.as_str() == "attr_writer"))
+                    .collect(),
+                _ => Vec::new(),
             }
         }
         _ => Vec::new(),
