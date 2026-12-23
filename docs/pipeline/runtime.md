@@ -1140,15 +1140,17 @@ so it stays visible. Neither is a receiver that is not an `Array` —
 `ActiveSupport.many?` names an Array parameter, and a Relation has its
 own surface.
 
-### `hash.to_json` becomes `JSON.generate(hash)`
+### `hash.to_json` becomes `JsonBuilder.escape_html_entities(JSON.generate(hash))`
 
 `Hash#to_json` is a core_ext reopen — Ruby's json library adds it,
 ActiveSupport replaces it — and a reopened builtin is the one shape no
 strict target can host and spinel cannot dispatch on. `lower::to_json`
 rewrites it to the bundled JSON package every emitted tree already
-requires, which takes the same collection and answers the same String.
+requires, and escapes `<`, `>` and `&` in what it answers, as Rails does:
+a page that writes `<script>var x = <%= raw data.to_json %></script>`
+depends on it. `to_json(escape: false)` is `JSON.generate` alone.
 
-The gate is the receiver's type: `Ty::Hash` or `Ty::Array` only. A MODEL
+The gate is the receiver's type: a Hash, an Array or a String. A MODEL
 receiver is deliberately excluded — `record.to_json` is Rails'
 `as_json`-then-encode, which the `as_json_*` passes own and which
 answers the model's declared shape rather than its ivars — and so is an

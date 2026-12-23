@@ -17171,6 +17171,10 @@ mod yield_partial_render;
 mod string_bytes;
 #[path = "emit_and_run/class_body_unknown_call.rs"]
 mod class_body_unknown_call;
+#[path = "support/to_json_escapes_app.rs"]
+mod to_json_escapes_app;
+#[path = "emit_and_run/to_json_escapes.rs"]
+mod to_json_escapes;
 #[path = "emit_and_run/string_to_d.rs"]
 mod string_to_d;
 #[path = "emit_and_run/current_delegate_method.rs"]
