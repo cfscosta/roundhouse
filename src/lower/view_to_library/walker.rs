@@ -958,8 +958,10 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     let mut grounded;
     if ctx.ground_blank_calls && matches!(&*inner.node, ExprNode::Send { args, .. } if !args.is_empty()) {
         grounded = inner.clone();
-        if let ExprNode::Send { args, .. } = &mut *grounded.node {
-            args.iter_mut().for_each(|a| super::predicates::ground_blank_calls(a, ctx.app_has_own_blank));
+        if let ExprNode::Send { args, method, .. } = &mut *grounded.node {
+            // Not the condition of a `link_to_if`: it is written as an `if`, whose predicates are grounded as every other's.
+            let condition = usize::from(matches!(method.as_str(), "link_to_if" | "link_to_unless"));
+            args.iter_mut().skip(condition).for_each(|a| super::predicates::ground_blank_calls(a, ctx.app_has_own_blank));
         }
         inner = &grounded;
     }
