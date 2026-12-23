@@ -252,8 +252,12 @@ its seconds.
 
 `spinel-objects` gathers what the shards compiled into one store per Spinel
 revision, of at most 300 binaries, and drops those used longest ago. A pull
-request reads the store `main` saved and saves its own, so a second push
-that leaves a test's tree as it was takes the first push's binary. Only a
+request reads the store `main` saved and saves beside it only what it
+compiled itself (`ci-spinel-objects.py add`, `merge --base`), so a second
+push that leaves a test's tree as it was takes the first push's binary. It
+does not save a whole store of its own: one is several hundred megabytes,
+and a few open pull requests' stores at once took the repository's cache
+past its 10 GB, where GitHub drops caches that runs still read. Only a
 compile that succeeded is kept. Full validation has a store of its own: its
 trees hold the whole blog's boot.
 
@@ -273,8 +277,15 @@ compiler cache once per Spinel revision for the same reason: one per run was
 
 `spinel-framework` keeps its binaries the same way, in a store of its own.
 
-Not covered yet: the tests that build through `spin build` or `spin test`,
-and the suites that call the compiler themselves. A roll's second run on the pinned revision compiles
+A build through `spin build` or `spin test`, and a suite that calls the
+compiler itself with a full path, is kept where the compiler is called, in
+the slots wrapper (`scripts/spinel-slots`, `ci-spinel-objects.py take` and
+`keep`). Such a build names its sources by where they stand (`__FILE__`,
+raise frames), so its binary is only for a tree in the same place: the name
+holds the directory, and the harness puts a test's tree in a directory named
+for its inputs when the store is on (`scratch::dir_named`), not for the
+process. A command the wrapper does not know the outputs of (a flag outside
+its list, no `-o`) compiles as before. A roll's second run on the pinned revision compiles
 without the store, which holds the candidate's binaries.
 
 ## Request full, Spinel, focus, or fresh validation

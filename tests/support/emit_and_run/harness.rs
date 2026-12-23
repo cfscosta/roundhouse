@@ -521,9 +521,37 @@ impl Overlay {
         (emitted, errors)
     }
 
+    // Not a name of this process where binaries are kept between runs: a build through spin names its sources by where
+    // they stand (`__FILE__`, raise frames), so only a tree in the same place can take the binary an earlier run kept.
+    fn scratch(&self) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        if std::env::var_os("RH_SPINEL_OBJECTS").is_none() {
+            return scratch_dir();
+        }
+        let mut h = Sha256::new();
+        let mut field = |bytes: &[u8]| {
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        };
+        // Not an empty app's own scratch base: it is another directory each time, and holds nothing.
+        field(if self.scratch_base { &b"<empty>"[..] } else { self.base.as_os_str().as_encoded_bytes() });
+        field(&[self.observe_boot as u8, self.rbs as u8]);
+        for edit in &self.edits {
+            match edit {
+                Edit::Write { path, content } => [b"w" as &[u8], path.as_bytes(), content.as_slice()].iter().for_each(|part| field(part)),
+                Edit::Replace { path, find, replace } => {
+                    [b"r" as &[u8], path.as_bytes(), find.as_bytes(), replace.as_bytes()].iter().for_each(|part| field(part))
+                }
+                Edit::Remove { path } => [b"d" as &[u8], path.as_bytes()].iter().for_each(|part| field(part)),
+            }
+        }
+        let name: String = h.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect();
+        scratch::dir_named("roundhouse-emit-and-run", &name)
+    }
+
     /// Copy the fixture and apply the edits: the scratch dir and the app in it.
     fn materialize(self) -> (PathBuf, PathBuf) {
-        let scratch = scratch_dir();
+        let scratch = self.scratch();
         let source = scratch.join("app");
         copy_tree(&self.base, &source);
         if self.scratch_base {
