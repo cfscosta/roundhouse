@@ -203,6 +203,7 @@ pub mod kwsplat;
 pub mod arel_sql_order;
 pub mod literal_append;
 pub mod html_safe;
+pub(crate) mod markup_text;
 pub mod rails_cache;
 pub mod session_options;
 pub mod status_literal;

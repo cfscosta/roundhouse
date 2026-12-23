@@ -17177,6 +17177,10 @@ mod preload_scope_order;
 mod yield_partial_render;
 #[path = "emit_and_run/string_bytes.rs"]
 mod string_bytes;
+#[path = "support/helper_escaping_app.rs"]
+mod helper_escaping_app;
+#[path = "emit_and_run/helper_escaping.rs"]
+mod helper_escaping;
 #[path = "emit_and_run/class_body_unknown_call.rs"]
 mod class_body_unknown_call;
 #[path = "support/to_json_escapes_app.rs"]
@@ -23231,6 +23235,8 @@ mod routing_method_boot_state;
 mod boot_base_mixins;
 #[path = "support/duration_calendar_app.rs"]
 mod duration_calendar_app;
+#[path = "emit_and_run/duration_value.rs"]
+mod duration_value;
 #[path = "emit_and_run/duration_calendar.rs"]
 mod duration_calendar;
 #[path = "support/core_ext_calendar_app.rs"]

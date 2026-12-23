@@ -7059,6 +7059,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
     let helper_modules: BTreeSet<ClassId> =
         app.helper_method_index.values().cloned().collect();
     PLAIN_HELPERS.with(|p| *p.borrow_mut() = plain_text_helpers(&app.library_classes, &helper_modules, &app.html_safe_method_owners));
+    MARKS_AT_RUN_TIME.with(|m| m.set(app.native_object_extend));
     ELEMENT_HELPERS.with(|p| *p.borrow_mut() = element_helpers(&app.library_classes, &helper_modules, &app.html_safe_whole_defs, &app.helper_method_index));
     HELPER_METHODS.with(|p| {
         // Every opening of a module, not the last one's alone.
@@ -7386,6 +7387,9 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                     &app.view_visible_controller_methods,
                     if is_helper_module { &view_context_helpers } else { &no_view_context },
                 );
+                if is_helper_module && app.native_object_extend {
+                    mark_markup(default, app);
+                }
                 ground_string_pluralize(default, app_defines_pluralize);
                 if let Some(ivars) = ivars {
                     rewrite_helper_ivars(default, ivars);
@@ -7404,6 +7408,9 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 &app.view_visible_controller_methods,
                 if is_helper_module { &view_context_helpers } else { &no_view_context },
             );
+            if is_helper_module && app.native_object_extend {
+                mark_markup(&mut m.body, app);
+            }
             ground_string_pluralize(&mut m.body, app_defines_pluralize);
             // A CONTROLLER IVAR read in a helper body. Rails mixes
             // helpers into the view instance, which carries the
@@ -8323,6 +8330,8 @@ thread_local! {
     /// Each helper module's own methods, and the module whose method body is being rewritten.
     static HELPER_METHODS: std::cell::RefCell<HashMap<String, std::collections::HashSet<String>>> = Default::default();
     static CURRENT_HELPER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Whether a String keeps Rails' html-safe mark at run time (`App::native_object_extend`).
+    static MARKS_AT_RUN_TIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A helper's return as a template sees it.
@@ -8580,10 +8589,10 @@ fn plain_text_helpers(
 /// wrap must NOT apply to these — escaping a safe buffer ships literal
 /// `&lt;img&gt;` markup. Plain-string helpers (truncate,
 /// time_ago_in_words) stay wrapped: their escape is Rails-correct.
-/// Treating every app-helper as safe is a simplification (Rails escapes
-/// an app helper that returns a plain string); the corpus' helpers all
-/// return tag-helper compositions, and per-method safety inference can
-/// refine this when a counterexample shows up.
+/// An app helper is one only where every return is known to be markup
+/// (`element_helpers`): on CRuby and JRuby the mark it carries decides the
+/// rest at run time, and elsewhere `lower::markup_text` has made each
+/// helper answer either markup or text.
 fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
     let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node else {
         return false;
@@ -8612,8 +8621,13 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
         };
         args = rest;
     }
+    // The mark itself decides where there is one: `def shout(text) = text.upcase` is text a user wrote.
+    if MARKS_AT_RUN_TIME.with(|m| m.get()) {
+        return ELEMENT_HELPERS.with(|h| h.borrow().contains(&(joined, method.as_str().to_string())));
+    }
     match PLAIN_HELPERS.with(|p| p.borrow().get(&(joined.clone(), method.as_str().to_string())).cloned()) {
-        None => true,
+        // Not taken as markup unread: `lower::markup_text` recorded every helper that answers it.
+        None => ELEMENT_HELPERS.with(|h| h.borrow().contains(&(joined, method.as_str().to_string()))),
         Some(HelperReturn::Plain) => false,
         Some(HelperReturn::Args(idxs)) => idxs.iter().all(|&i| {
             args.get(i).is_some_and(|a| {
@@ -8625,8 +8639,60 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
     }
 }
 
+/// Mark what a helper body builds with a framework helper, a template or an app method that marked its result: the
+/// runtime's own answer plain Strings, and the page escapes what is not marked.
+fn mark_markup(e: &mut Expr, app: &App) {
+    let settled = matches!(&*e.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_safe" | "raw"))
+        || matches!(&*e.node, ExprNode::StringInterp { .. });
+    e.node.for_each_child_mut(&mut |c| {
+        // The text of an interpolation, or what is marked already, needs no mark of its own.
+        if settled && answers_markup(c, app) {
+            c.node.for_each_child_mut(&mut |inner| mark_markup(inner, app));
+        } else {
+            mark_markup(c, app);
+        }
+    });
+    if !settled && answers_markup(e, app) {
+        let inner = std::mem::replace(e, Expr::new(e.span, ExprNode::Seq { exprs: vec![] }));
+        let (span, ty) = (inner.span, inner.ty.clone());
+        *e = Expr::new(span, ExprNode::Send { recv: Some(inner), method: Symbol::from("html_safe"), args: vec![], block: None, parenthesized: false });
+        e.ty = ty;
+    }
+}
+
+fn answers_markup(e: &Expr, app: &App) -> bool {
+    let ExprNode::Send { recv, method, .. } = &*e.node else { return false };
+    let Some(r) = recv else { return method.as_str() == "render" };
+    if let ExprNode::Const { path } = &*r.node {
+        let joined = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+        if joined == "ERB::Util" {
+            return matches!(method.as_str(), "html_escape" | "h" | "html_escape_once");
+        }
+        if joined == "ActionView::ViewHelpers" {
+            return method.as_str() != "raw" && (is_view_helper_element(method.as_str()) || is_view_helper_markup(method.as_str()));
+        }
+        if joined.starts_with("Views::") {
+            return true;
+        }
+    }
+    // A model's `.html_safe` is erased (`lower::html_safe`), which recorded the method.
+    matches!(&r.ty, Some(crate::ty::Ty::Class { id, .. })
+        if app.html_safe_method_owners.contains(&(id.0.as_str().to_string(), method.as_str().to_string())))
+}
+
+/// The framework helpers beside the elements whose answer Rails marks safe.
+pub(crate) fn is_view_helper_markup(method: &str) -> bool {
+    matches!(
+        method,
+        "auto_link" | "sanitize" | "sanitize_with" | "sanitize_allowing" | "sanitize_action_text_content" | "simple_format"
+            | "highlight" | "strip_tags" | "csrf_meta_tags" | "csp_meta_tag" | "javascript_importmap_tags"
+            | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "image_tag_around"
+            | "button_to_html" | "render_yield" | "get_yield" | "get_slot" | "html_escape"
+    )
+}
+
 /// The framework helpers that answer an element (a safe buffer), not text.
-fn is_view_helper_element(method: &str) -> bool {
+pub(crate) fn is_view_helper_element(method: &str) -> bool {
     matches!(
         method,
             "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "button_to_raw" | "mail_to" | "image_tag" | "content_tag"

@@ -35,6 +35,16 @@ module ActiveSupport
 
     def parts = @parts.dup
 
+    # Rails' `Duration.build`: a length in seconds, told as the largest units it holds.
+    def self.build(value)
+      rest = value
+      parts = UNIT_SECONDS.each_with_object({}) do |(unit, seconds), held|
+        count, rest = unit == :seconds ? [rest, 0] : rest.divmod(seconds)
+        held[unit] = count unless count.zero?
+      end
+      new(value, parts)
+    end
+
     def self.time_plus(time, other) = other.is_a?(Duration) ? other.moved(time, 1) : time + other
     def self.time_minus(time, other) = other.is_a?(Duration) ? other.moved(time, -1) : time - other
     def self.after_time(time, duration) = duration.moved(time, 1)
@@ -146,6 +156,15 @@ module ActiveSupport
       other.is_a?(Duration) ? @seconds == other.seconds : @seconds == other
     end
 
+    # Not `==`: Rails tells `1.minute` from 60 as a Hash's key, and takes two Durations of one length for the same.
+    def eql?(other) = other.is_a?(Duration) && self == other
+    def hash = @seconds.hash
+
+    # Rails hands these to the value too.
+    def abs = @seconds.abs
+    def as_json(*) = to_i
+    def to_json(*args) = to_i.to_json(*args)
+
     # Numeric comparison protocol: `Time.current - created_at <=
     # 14.days` has a Float receiver, and Ruby's numeric `<=>` resolves
     # an unknown operand through its `coerce` — pair the duration up as
@@ -170,6 +189,7 @@ module ActiveSupport
     def -(other) = self + -other
     def *(other) = Duration.new(@seconds * Duration.value_of(other), @parts.transform_values { |count| count * Duration.value_of(other) })
     def /(other) = other.is_a?(Duration) ? @seconds / other.seconds : Duration.new(@seconds / other, @parts.transform_values { |count| count / other })
+    def %(other) = Duration.build(@seconds % Duration.value_of(other))
     def -@ = Duration.new(-@seconds, @parts.transform_values(&:-@))
 
     def inspect
@@ -240,4 +260,13 @@ class Time
   def before?(other)
     self < other
   end
+end
+
+# `date + duration` where the lowering could not type the duration: Ruby's own takes a number of days.
+class Date
+  module DurationArithmetic
+    def +(other) = other.is_a?(ActiveSupport::Duration) ? other.moved(self, 1) : super
+    def -(other) = other.is_a?(ActiveSupport::Duration) ? other.moved(self, -1) : super
+  end
+  prepend DurationArithmetic
 end

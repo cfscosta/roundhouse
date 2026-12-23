@@ -25,7 +25,8 @@
 //! a score, `"~"`, or `"&nbsp;".html_safe`; the two unmarked branches
 //! are a number and a tilde, so not escaping them renders identically.
 //! A method mixing marked markup with genuinely escapable user text
-//! would need per-branch tracking, and no corpus method does.
+//! would need per-branch tracking, which a view helper gets
+//! (`lower::markup_text`); a model's method is still taken whole.
 //!
 //! Views and CONTROLLERS are deliberately left alone, for the same
 //! reason in two places: a mark written at a call site is answered by
@@ -123,6 +124,9 @@ pub fn apply_html_safe_lowering(app: &mut App) {
             }
         }
     }
+    if !app.native_object_extend {
+        super::markup_text::apply(app);
+    }
     let components = components(app);
     // CRuby and JRuby (`app.native_object_extend`) ship `SafeString`
     // (`String#html_safe` / `html_safe?` + SafeString-aware `html_escape`),
@@ -140,6 +144,7 @@ pub fn apply_html_safe_lowering(app: &mut App) {
             !from_source_gem(&app.sources, m) && !(preserve_helpers && from_view_helper(&app.sources, m))
         }) {
             rewrite(&mut m.body);
+            m.params.iter_mut().filter_map(|p| p.default.as_mut()).for_each(rewrite);
         }
     }
     // A TEST's mark builds an argument (campfire's
@@ -180,7 +185,7 @@ fn from_source_gem(sources: &[crate::span::SourceFile], m: &crate::dialect::Meth
         .is_some_and(|f| crate::ingest::absence_guards::is_source_gem_path(&f.path))
 }
 
-fn from_view_helper(sources: &[crate::span::SourceFile], m: &crate::dialect::MethodDef) -> bool {
+pub(super) fn from_view_helper(sources: &[crate::span::SourceFile], m: &crate::dialect::MethodDef) -> bool {
     (m.name_span.file.0 as usize)
         .checked_sub(1)
         .and_then(|i| sources.get(i))
@@ -540,6 +545,9 @@ fn rewrite(expr: &mut Expr) {
     // the type-gated passes downstream give up on a value they could
     // read before.
     let ty = expr.ty.clone().or_else(|| inner.ty.clone());
+    if inner.hint().is_some() {
+        expr.set_hint(*inner.hint());
+    }
     *expr.node = *inner.node;
     expr.ty = ty;
 }
