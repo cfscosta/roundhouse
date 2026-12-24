@@ -61,6 +61,7 @@ module CgiIo
     params = decoded || {}
     body_params = {}
 
+    override = nil
     raw_body = ""
     # Not for every method: a declined request's env goes on to the host Rails app, which must still find its body unread.
     if method == "POST" || method == "PATCH" || method == "PUT"
@@ -76,18 +77,22 @@ module CgiIo
         ""
       end
       body_len = raw_body.bytesize
-      if body_len > 0 && ctype.start_with?("application/x-www-form-urlencoded")
+      # Compare the media type only. Keep the original boundary for multipart.
+      media_type = ctype.partition(";").first.strip.downcase
+      if body_len > 0 && media_type == "application/x-www-form-urlencoded"
         form_params = ParamBuilder.from_query_string(raw_body)
         bad_request = true if form_params.nil?
         body_params = form_params || {}
-      elsif body_len > 0 && ctype.start_with?("multipart/form-data")
+        override = body_params["_method"]
+      elsif body_len > 0 && media_type == "multipart/form-data"
         # File parts land in the params tree as UploadedFile objects
         # under their bracket-nested name, the way Rack nests them; see
         # runtime/multipart.rb.
         form = ActionDispatch::Http::Multipart.parse(raw_body, ctype)
         form.fields.each { |k, v| assign_form_pair(body_params, k, v) }
+        override = body_params["_method"]
         form.file_parts.each { |part| assign_form_pair(body_params, part.name, part.file) }
-      elsif body_len > 0 && ctype.start_with?("application/json")
+      elsif body_len > 0 && media_type.start_with?("application/json")
         # `@rails/request.js` with `contentType: "application/json"`
         # (campfire's link unfurl): Rails parses the object into params,
         # keeping its nesting and its types; a body that is not an object
@@ -108,18 +113,11 @@ module CgiIo
       params = body_params.merge(params)
     end
 
-    # Rails-style method override: a POST with hidden `_method=delete` (or
-    # patch / put) is treated as that verb for routing purposes. Browsers
-    # can't emit DELETE/PATCH directly from a form, so Rails renders these
-    # forms as method="post" with a hidden input; the dispatch layer
-    # rewrites the verb here. Only honored from POST → {PATCH,PUT,DELETE};
-    # GETs ignore the override.
-    if method == "POST"
-      override = params.delete("_method")
-      if !override.nil?
-        upcased = override.to_s.upcase
-        method = upcased if upcased == "PATCH" || upcased == "PUT" || upcased == "DELETE"
-      end
+    # Rack reads the override from a POST form, never the query or JSON.
+    # Leave the merged params and the body-only hash available to the app.
+    if method == "POST" && override.is_a?(String)
+      verb = override.upcase
+      method = verb if verb == "PATCH" || verb == "PUT" || verb == "DELETE"
     end
 
     cookies = parse_cookies(env["HTTP_COOKIE"])

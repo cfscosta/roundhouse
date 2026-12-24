@@ -123,17 +123,6 @@ module Main
     request = env["roundhouse.parsed_request"] ||= CgiIo.parse_request(env, stdin)
     # Not beside the controller below: a request constraint reads the session before its route is chosen.
     Main.restore_session(env, request[:cookies] || {})
-    # Browser forms can only GET/POST; a hidden `_method` field carries
-    # the real verb (PATCH/DELETE) — the same override Rails' middleware
-    # stack performs. Done here, after the body parse, so every serving
-    # shape (CGI, Rack, spinel's sphttp) honors it; Rack::MethodOverride
-    # can't be used because it consumes the non-rewindable rack.input.
-    if request[:method] == "POST"
-      override = request[:params]["_method"].to_s.upcase
-      if override == "PUT" || override == "PATCH" || override == "DELETE"
-        request[:method] = override
-      end
-    end
     # Infer the response format while retaining the full request path.
     # Router.match owns suffix matching and the literal-path fallback;
     # stripping here would make an explicit `/feed.json` route unreachable.

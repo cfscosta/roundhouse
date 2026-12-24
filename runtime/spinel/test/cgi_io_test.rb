@@ -213,4 +213,29 @@ class CgiIoTest < Minitest::Test
     assert_equal({ "ids" => nil, "article" => { "title" => "two" } }, req[:params])
     assert_equal({ "ids" => ["1", "2"], "article" => { "title" => "one" } }, req[:body_params])
   end
+
+  def test_only_a_post_form_body_can_override_the_verb
+    parse = lambda do |method, query, body, type = "application/x-www-form-urlencoded"|
+      env = { "REQUEST_METHOD" => method, "QUERY_STRING" => query,
+              "CONTENT_TYPE" => type, "CONTENT_LENGTH" => body.bytesize.to_s }
+      CgiIo.parse_request(env, StringIO.new(body))
+    end
+
+    conflict = parse.call("POST", "_method=delete", "_method=patch")
+    assert_equal "PATCH", conflict[:method]
+    assert_equal "patch", conflict[:body_params]["_method"]
+    assert_equal "delete", conflict[:params]["_method"]
+    assert_equal "POST", parse.call("POST", "_method=delete", "")[:method]
+    assert_equal "PUT", parse.call("POST", "", "_method=put")[:method]
+    assert_equal "PATCH", parse.call("POST", "", "_method=patch", "APPLICATION/X-WWW-FORM-URLENCODED; charset=utf-8")[:method]
+    assert_equal "POST", parse.call("POST", "", "_method=patch", "application/x-www-form-urlencoded-extra")[:method]
+    multipart = "--part\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\ndelete\r\n--part--\r\n"
+    assert_equal "DELETE", parse.call("POST", "_method=put", multipart, "multipart/form-data; boundary=part")[:method]
+    assert_equal "GET", parse.call("GET", "_method=delete", "")[:method]
+    assert_equal "PATCH", parse.call("PATCH", "", "_method=delete")[:method]
+    json = parse.call("POST", "", '{"_method":"DELETE"}', "application/json")
+    assert_equal "POST", json[:method]
+    assert_equal "DELETE", json[:params]["_method"]
+    assert parse.call("POST", "bad=%zz", "_method=put")[:bad_request]
+  end
 end
