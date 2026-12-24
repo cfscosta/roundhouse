@@ -79,6 +79,39 @@ fn a_new_file_is_served_from_public() {
         .assert_passes();
 }
 
+/// The declaration an environment picks, each with its own path, and styles a lambda of several steps answers.
+#[test]
+fn a_declaration_in_each_branch_is_one_attachment() {
+    let doc = r#"class Doc < ApplicationRecord
+  doc_path = ":rails_root/tmp/store_branch/:id/:style/:filename"
+  if Rails.env.production?
+    has_attached_file :file, path: "/nowhere/:filename"
+  else
+    has_attached_file :file, path: doc_path, styles: lambda { |a|
+      if a.content_type&.start_with?("image/")
+        { thumb: "1x1" }
+      else
+        {}
+      end
+    }
+  end
+
+  validates_attachment_content_type :file, content_type: "text/plain"
+
+  def self.keep(name, text)
+    create!(file: ActionDispatch::Http::UploadedFile.new(text, name, "text/plain"))
+  end
+end
+"#;
+    app()
+        .write("app/models/doc.rb", doc)
+        .run_ruby("doc = Doc.keep(\"n.txt\", \"hi\")\nraise doc.file.path unless File.binread(doc.file.path) == \"hi\" && doc.file.path.end_with?(\"/tmp/store_branch/1/original/n.txt\")\ndoc.destroy\n")
+        .assert_passes();
+    let one_only = "class Doc < ApplicationRecord\n  if Rails.env.test?\n    has_attached_file :file\n  end\nend\n";
+    let errors = app().write("app/models/doc.rb", one_only).check_errors();
+    assert!(errors.iter().any(|e| e.contains("has_attached_file")), "{errors:#?}");
+}
+
 /// Another target's tree has no such runtime, which `check` does not see.
 #[test]
 fn a_strict_target_reports_the_attachment() {
