@@ -152,6 +152,24 @@ pub(crate) enum RuntimeRelation {
 /// would call `initialize` with an argument it may not take, or hydration
 /// would run a writer that reads a column whose default was skipped.
 pub(crate) fn hydration_keeps_defaults(app: &crate::App) -> HashSet<ClassId> {
+    let mut keeps = hydration_keeps_defaults_hard(app);
+    for model in &app.models {
+        if model.body.iter().any(|item| {
+            matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
+                if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0)
+        }) {
+            keeps.insert(model.name.clone());
+        }
+    }
+    keeps
+}
+
+/// Structural blockers that prevent skipping `initialize` during CRuby direct
+/// hydration even with a runtime class-body guard: prepends, subclasses, custom
+/// `new`, aliased `initialize`/writers, or a dynamic default scope. Models
+/// excluded from `hydration_keeps_defaults` *solely* for `REPLAYED_CLASS_BODY`
+/// can still use CRuby direct hydration behind a runtime method-identity guard.
+pub(crate) fn hydration_keeps_defaults_hard(app: &crate::App) -> HashSet<ClassId> {
     use crate::analyze::forwarding::ConstructorContract;
     let constructors = crate::analyze::forwarding::constructor_contracts(app);
     let own_new = |model: &ClassId| {
@@ -172,15 +190,15 @@ pub(crate) fn hydration_keeps_defaults(app: &crate::App) -> HashSet<ClassId> {
         .iter()
         .filter(|model| {
             !crate::analyze::model_prepends(model).is_empty()
-                || model.body.iter().any(|item| {
-                    matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
-                        if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0)
-                })
                 || app.module_mixins.iter().any(|mixin| {
                     mixin.kind == crate::app::MixinKind::Prepend && mixin.target.as_str() == model.name.0.as_str()
                 })
                 || app.library_classes.iter().any(|lc| below(lc, &model.name))
                 || own_new(&model.name)
+                || matches!(
+                    crate::lower::default_scope::default_scope(model),
+                    Some(crate::lower::default_scope::DefaultScope::Dynamic(_))
+                )
                 || model.body.iter().any(|item| {
                     matches!(item, crate::dialect::ModelBodyItem::Alias { new, .. }
                         if new.as_str() == "initialize" || new.as_str().ends_with('='))

@@ -1414,6 +1414,201 @@ module ActiveRecord
   end
   Relation.prepend(RelationInstantiationInstrumentation)
 
+  # Level-wise cross-branch preloader for CRuby nested `includes` trees: merges
+  # identical target models reached across sibling branches at the same depth
+  # (e.g. `from_node: { parent: :items }, to_node: { parent: :items }`) into one
+  # `IN (...)` batch per `(model, association)` and shares `bt_group` batches
+  # across Hash branches with identical owners.
+  module PreloaderBatch
+    def self.run(root_model, root_records, root_specs)
+      return nil if root_records.nil? || root_records.empty? || root_specs.nil? || root_specs.empty?
+      frontier = [[root_model, root_records, root_specs]]
+      until frontier.empty?
+        by_model = {}
+        frontier.each do |entry|
+          (by_model[entry[0]] ||= []) << entry
+        end
+        next_frontier = []
+        by_model.each do |model, entries|
+          targets = model.respond_to?(:_rh_preload_targets) ? model._rh_preload_targets : nil
+          if targets.nil?
+            entries.each do |entry|
+              model.preload_associations(entry[1], entry[2]) if model.respond_to?(:preload_associations)
+            end
+            next
+          end
+          bt_groups = model.respond_to?(:_rh_preload_bt_groups) ? model._rh_preload_bt_groups : nil
+          assoc_owners = {}
+          assoc_seen = {}
+          assoc_nested = {}
+          eager_calls = []
+          entries.each do |entry|
+            recs = entry[1]
+            next if recs.nil? || recs.empty?
+            collect_specs(recs, entry[2], assoc_owners, assoc_seen, assoc_nested, eager_calls)
+          end
+
+          # Execute multi-association belongs_to groups sharing identical owners in one SQL query.
+          consumed = {}
+          if bt_groups && !bt_groups.empty?
+            grouped_by_idx = {}
+            assoc_owners.each_key do |sym|
+              gidx = bt_groups[sym]
+              (grouped_by_idx[gidx] ||= []) << sym unless gidx.nil?
+            end
+            grouped_by_idx.each do |gidx, syms|
+              next if syms.length < 2
+              # Partition by identical owner lists (preserving object identity) so we never
+              # preload an association onto records whose branch did not ask for it.
+              owner_buckets = []
+              syms.each do |sym|
+                owners = assoc_owners[sym]
+                bucket = owner_buckets.find { |b| same_owner_list?(b[0], owners) }
+                if bucket
+                  bucket[1] << sym
+                else
+                  owner_buckets << [owners, [sym]]
+                end
+              end
+              owner_buckets.each do |owners, group_syms|
+                next if group_syms.length < 2
+                group_method = :"_preload_batch_bt_group_#{gidx}"
+                next unless model.respond_to?(group_method)
+                model.public_send(group_method, owners, group_syms)
+                group_syms.each do |sym|
+                  consumed[sym] = true
+                  nested = assoc_nested[sym]
+                  next if nested.nil? || nested.empty?
+                  target_cls = targets[sym]
+                  next if target_cls.nil?
+                  loaded_targets = collect_loaded_belongs_to(owners, sym)
+                  next_frontier << [target_cls, loaded_targets, nested] unless loaded_targets.empty?
+                end
+              end
+            end
+          end
+
+          assoc_owners.each do |sym, owners|
+            next if consumed[sym]
+            nested = assoc_nested[sym]
+            batch_method = :"_preload_batch_#{sym}"
+            if targets.key?(sym) && model.respond_to?(batch_method)
+              loaded = model.public_send(batch_method, owners)
+              next if nested.nil? || nested.empty? || loaded.nil? || loaded.empty?
+              target_cls = targets[sym]
+              if target_cls
+                next_frontier << [target_cls, loaded, nested]
+              else
+                loaded.group_by(&:class).each do |cls, grp|
+                  next_frontier << [cls, grp, nested] if cls.respond_to?(:preload_associations)
+                end
+              end
+            elsif model.respond_to?(:_preload_dispatch)
+              model._preload_dispatch(owners, sym, nested.nil? || nested.empty? ? nil : nested)
+            end
+          end
+
+          eager_calls.each do |call|
+            model._eager_dispatch(call[2], call[0], call[1]) if model.respond_to?(:_eager_dispatch)
+          end
+        end
+        frontier = next_frontier
+      end
+      nil
+    end
+
+    def self.collect_specs(recs, specs, assoc_owners, assoc_seen, assoc_nested, eager_calls)
+      specs.each do |spec|
+        if spec.is_a?(Hash)
+          spec.each do |name, nested|
+            sym = name.is_a?(Symbol) ? name : name.to_sym
+            if nested.is_a?(ActiveRecord::EagerFilter)
+              eager_calls << [sym, nested, recs]
+            else
+              add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested)
+            end
+          end
+        elsif spec.is_a?(Array)
+          collect_specs(recs, spec, assoc_owners, assoc_seen, assoc_nested, eager_calls)
+        elsif !spec.nil?
+          sym = spec.is_a?(Symbol) ? spec : spec.to_sym
+          add_assoc_branch(sym, recs, nil, assoc_owners, assoc_seen, assoc_nested)
+        end
+      end
+    end
+    private_class_method :collect_specs
+
+    def self.add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested)
+      owners = assoc_owners[sym]
+      if owners.nil?
+        seen = {}
+        owners = []
+        recs.each do |r|
+          oid = r.object_id
+          unless seen.key?(oid)
+            seen[oid] = true
+            owners << r
+          end
+        end
+        assoc_owners[sym] = owners
+        assoc_seen[sym] = seen
+      else
+        seen = assoc_seen[sym]
+        recs.each do |r|
+          oid = r.object_id
+          unless seen.key?(oid)
+            seen[oid] = true
+            owners << r
+          end
+        end
+      end
+      unless nested.nil?
+        list = (assoc_nested[sym] ||= [])
+        if nested.is_a?(Array)
+          list.concat(nested)
+        else
+          list << nested
+        end
+      end
+    end
+    private_class_method :add_assoc_branch
+
+    def self.same_owner_list?(a, b)
+      return true if a.equal?(b)
+      return false unless a.length == b.length
+      i = 0
+      n = a.length
+      while i < n
+        return false unless a[i].equal?(b[i])
+        i += 1
+      end
+      true
+    end
+    private_class_method :same_owner_list?
+
+    def self.collect_loaded_belongs_to(owners, sym)
+      cache_ivar = :"@#{sym}_cache"
+      loaded_m = :"#{sym}_loaded?"
+      seen = {}
+      out = []
+      owners.each do |r|
+        t = if r.instance_variable_defined?(cache_ivar)
+          r.instance_variable_get(cache_ivar)
+        elsif r.respond_to?(loaded_m) && r.public_send(loaded_m)
+          r.public_send(sym)
+        end
+        next if t.nil?
+        oid = t.object_id
+        unless seen.key?(oid)
+          seen[oid] = true
+          out << t
+        end
+      end
+      out
+    end
+    private_class_method :collect_loaded_belongs_to
+  end
+
   module Associations
     # CRuby reopen of `ActiveRecord::Associations::Preloader` adding support for
     # Rails' optional `scope:` Relation keyword (omitted from the shared

@@ -16402,6 +16402,9 @@ fn emit_library_class_decl_inner(
         if super::record_reads::marks_as_written(lc, m) {
             writeln!(s, "{body_pad}alias_method :_attributes_as_written, :attributes").unwrap();
         }
+        if super::record_reads::marks_direct_hydration_baseline(m) {
+            writeln!(s, "{body_pad}_rh_record_direct_hydration_baseline").unwrap();
+        }
     };
     let render_body = |s: &mut String, items: &[(crate::class_body::BodyPlace, BodyItem<'_>)]| {
         for (_, item) in items {
@@ -20832,6 +20835,19 @@ fn order_literal(scope_body: &Expr) -> Option<&str> {
 fn preload_methods_source(lc: &LibraryClass, model: &crate::dialect::Model, app: &App) -> String {
     let targets = preload_targets(lc, model, app);
     let mut src = String::new();
+    let fk_read = |fk: &str| -> String {
+        let has_synth_reader = lc.methods.iter().any(|m| {
+            m.receiver == MethodReceiver::Instance
+                && m.name.as_str() == fk
+                && m.name_span.is_synthetic()
+                && m.params.is_empty()
+        });
+        if has_synth_reader {
+            format!("r.{fk}")
+        } else {
+            format!("r[:{fk}]")
+        }
+    };
 
     // Batch loaders + belongs_to cache setters.
     for (name, kind) in &targets {
@@ -20841,6 +20857,7 @@ fn preload_methods_source(lc: &LibraryClass, model: &crate::dialect::Model, app:
             // rest and answers both for the next level, in one Array typed
             // from `by_id.values` (Spinel can't add a separately built one).
             PreloadKind::BelongsTo { fk, target, table, key_list, default_scoped } => {
+                let read_fk = fk_read(fk);
                 let load = if *default_scoped {
                     // Not what a `scoping { … }` around it narrows to: Rails' preloader reads no current scope.
                     format!("ActiveRecord::Relation.new({target}).drop_inherited_scope!.where({{id: ids}}).to_a")
@@ -20856,7 +20873,7 @@ def self._preload_batch_{name}(records)
   ids = []
   records.each do |r|
     unless r.{name}_loaded?
-      v = r[:{fk}]
+      v = {read_fk}
       ids << v unless v.nil? || v == 0
     end
   end
@@ -20873,7 +20890,7 @@ def self._preload_batch_{name}(records)
       held = r.{name}
       out << held unless held.nil?
     else
-      r._preload_{name}(by_id[r[:{fk}]])
+      r._preload_{name}(by_id[{read_fk}])
     end
   end
   out
@@ -21459,25 +21476,17 @@ end
     }
     bt_groups.retain(|(_, _, _, _, members)| members.len() >= 2);
     for (idx, (target, table, key_list, default_scoped, members)) in bt_groups.iter().enumerate() {
-        let raw_table = app
-            .models
-            .iter()
-            .find(|m| m.name.0.as_str() == target)
-            .map_or_else(
-                || table.replace("\\\"", ""),
-                |m| m.table.0.as_str().to_string(),
-            );
-        let quoted_table = format!("\\\"{}\\\"", raw_table.replace('"', "\"\""));
         let mut collect_arms = String::new();
         let mut seat_arms = String::new();
         for (name, fk) in members {
+            let read_fk = fk_read(fk);
             let _ = write!(
                 collect_arms,
-                "      when :{name}\n        unless r.{name}_loaded?\n          v = r[:{fk}]\n          ids << v unless v.nil? || v == 0\n        end\n"
+                "      when :{name}\n        unless r.{name}_loaded?\n          v = {read_fk}\n          ids << v unless v.nil? || v == 0\n        end\n"
             );
             let _ = write!(
                 seat_arms,
-                "      when :{name}\n        r._preload_{name}(by_id[r[:{fk}]]) unless r.{name}_loaded?\n"
+                "      when :{name}\n        r._preload_{name}(by_id[{read_fk}]) unless r.{name}_loaded?\n"
             );
         }
         let load = if *default_scoped {
@@ -21486,7 +21495,7 @@ end
             )
         } else {
             format!(
-                "    adapter = ActiveRecord.adapter\n    adapter.each_row(\"SELECT {quoted_table}.* FROM {quoted_table} WHERE {quoted_table}.\\\"id\\\" IN (\" + Db.{key_list}(ids) + \")\") do |row|\n      rec = {target}.instantiate(row)\n      by_id[rec.id] = rec\n    end"
+                "    {target}._hydrate_all(\"SELECT \" + {target}._columns_sql + \" FROM {table} WHERE {table}.id IN (\" + Db.{key_list}(ids) + \")\").each do |rec|\n      by_id[rec.id] = rec\n    end"
             )
         };
         let _ = write!(
