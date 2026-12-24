@@ -2336,10 +2336,15 @@ pub(super) fn rewrite_form_object_reads(
                 );
             }
             if method.as_str() == "object_name" && !model_name.is_empty() {
-                return Expr::new(
-                    e.span,
-                    ExprNode::Lit { value: Literal::Str { value: model_name.to_string() } },
-                );
+                let name = Expr::new(e.span, ExprNode::Lit { value: Literal::Str { value: model_name.to_string() } });
+                if !super::form_builder::named_when_run(model_name) {
+                    return name;
+                }
+                // Not the literal: written into the page as one, it would go unescaped with what is put in it.
+                return Expr {
+                    ty: Some(crate::ty::Ty::Str),
+                    ..Expr::new(e.span, ExprNode::Send { recv: Some(name), method: Symbol::from("to_s"), args: Vec::new(), block: None, parenthesized: false })
+                };
             }
         }
         let mut out = e.clone();

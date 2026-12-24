@@ -3118,6 +3118,11 @@ fn emit_fields_for(
 const CHILD_INDEX_MARK: &str = "rhnestedchild+indexmark";
 const CHILD_INDEX_ID_MARK: &str = "rhnestedchild_indexmark";
 
+/// Whether a builder's names hold a mark: what stands there is known when the page is written.
+pub(super) fn named_when_run(model_name: &str) -> bool {
+    model_name.contains(CHILD_INDEX_MARK) || model_name.contains(BUILDER_NAME_MARK)
+}
+
 /// Rails' `fields_for_with_nested_attributes` for a has_many: each child of the association (or the one record or
 /// collection given) under `parent[assoc_attributes][i]`, `i` the explicit `child_index:` or the builder's count,
 /// with the persisted child's hidden id after its fields.
