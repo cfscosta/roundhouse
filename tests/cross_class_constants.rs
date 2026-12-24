@@ -1564,3 +1564,18 @@ fn a_send_guarded_by_a_constant_list_is_no_reflection() {
         "mutating constant ignored by presence validator must not raise a gap: {gaps_ignored:?}"
     );
 }
+
+/// A controller is read after the models have taken their lists, so the one it appends to was copied. A frozen list it
+/// only assigns to a local still folds.
+#[test]
+fn a_list_a_controller_changes_is_not_copied() {
+    let registry = "class Registry\n  MODES = %w[open]\n  KINDS = %w[a b].freeze\nend\n";
+    let model = "class Widget < ApplicationRecord\n  validates :mode, inclusion: { in: Registry::MODES }\n  validates :kind, inclusion: { in: Registry::KINDS }\nend\n";
+    let controller = "class ModesController < ApplicationController\n  def create\n    kinds = Registry::KINDS\n    Registry::MODES << params[:mode] if kinds.any?\n    head :ok\n  end\nend\n";
+    let files = [("app/models/registry.rb", registry), ("app/models/widget.rb", model)];
+    let (app, gaps) = ingest(&files);
+    assert!(copied(&app, "Widget", "mode") && copied(&app, "Widget", "kind"), "{gaps:?}");
+    let (app, gaps) = ingest(&[files[0], files[1], ("app/controllers/modes_controller.rb", controller)]);
+    assert!(!copied(&app, "Widget", "mode") && rules(&app, "Widget", "mode").len() == 1, "{gaps:?}");
+    assert!(copied(&app, "Widget", "kind"), "{gaps:?}");
+}

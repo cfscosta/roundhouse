@@ -1338,6 +1338,24 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             enum_constants.record_boot(&text, &file.display().to_string());
         }
     }
+    // Controllers and helpers are read after the models, too late for a list one of them appends to: a validation has copied it by then.
+    let changeable = enum_constants.unfrozen_list_names();
+    if !changeable.is_empty() {
+        for root in &roots {
+            for sub in ["controllers", "helpers"] {
+                let tree = dir.join(root).join(sub);
+                if !vfs.is_dir(&tree) {
+                    continue;
+                }
+                for entry in read_rb_files(vfs, &tree)? {
+                    let Ok(source) = vfs.read(&entry) else { continue };
+                    if changeable.iter().any(|name| source.windows(name.len()).any(|at| at == name.as_bytes())) {
+                        enum_constants.record_list_changes(&source, &changeable);
+                    }
+                }
+            }
+        }
+    }
     enum_constants.finish();
     model_bases.resolve_abstract_bases(&enum_constants, &mut base_pairs);
     let base_prefixes = super::model::inherited_table_prefixes(&class_prefixes, &base_pairs);
