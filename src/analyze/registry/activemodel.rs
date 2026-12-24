@@ -28,6 +28,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("invalid?", Ty::Bool),
             ("validate", Ty::Bool),
             ("validate!", Ty::Bool),
+            ("validation_context", Ty::Union { variants: vec![Ty::Sym, Ty::Nil].into() }),
             ("errors", errors_ty.clone()),
         ] {
             validations.instance_methods.insert(Symbol::from(m), ty);

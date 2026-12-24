@@ -31,7 +31,7 @@ pub(super) fn push_validate_method(
     table: Option<&crate::schema::Table>,
     schema: &crate::schema::Schema,
 ) {
-    let model_msgs = Messages(Some(model), None);
+    let model_msgs = Messages(Some(model), None, None);
     let mut stmts: Vec<Expr> = Vec::new();
     // The strict targets' uniqueness probes (`adapter_emit::uniqueness`),
     // added beside `validate`, which calls them.
@@ -52,7 +52,7 @@ pub(super) fn push_validate_method(
         match item {
             crate::dialect::ModelBodyItem::Validation { validation: v, .. } => {
                 // The validation's own `message:` replaces every error's default.
-                let msgs = Messages(Some(model), v.message.as_deref());
+                let msgs = Messages(Some(model), v.message.as_deref(), v.message_key.as_ref().map(|s| s.as_str()));
                 // Column type from the model's attributes row (when present).
                 // Lets the per-rule generator skip dead `is_a?(Array)` branches
                 // for fields the schema declares as `Str` — tsc narrows
@@ -411,7 +411,7 @@ fn secure_password_checks(model: &Model) -> Vec<Expr> {
     let mut out = Vec::new();
     for attr in crate::lower::secure_password::secure_password_attrs(&model.body) {
         let human = model.human_attribute_name(attr.as_str());
-        let msgs = Messages(Some(model), None);
+        let msgs = Messages(Some(model), None, None);
         let plain = ivar(&attr);
         let digest = ivar(&crate::lower::secure_password::digest_column(model, &attr));
         let confirmation = ivar(&Symbol::from(format!("{}_confirmation", attr.as_str())));
@@ -671,6 +671,51 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
     };
     let span = model.span;
     let errors_read = || Expr::new(span, ExprNode::Ivar { name: Symbol::from("errors") });
+    let defines_instance = |name: &str| {
+        model.body.iter().any(|item| matches!(
+            item,
+            crate::dialect::ModelBodyItem::Method { method, .. }
+                if method.name.as_str() == name && method.receiver == MethodReceiver::Instance
+        ))
+    };
+    let ctx_ty = Ty::Union { variants: vec![Ty::Sym, Ty::Nil].into() };
+    let ctx_param = || crate::dialect::Param::with_default(
+        Symbol::from("context"),
+        Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+    );
+    let ctx_opt_sig = || {
+        Ty::Fn(Box::new(crate::ty::FnTy {
+            params: vec![crate::ty::Param {
+                name: Symbol::from("context"),
+                ty: ctx_ty.clone().into(),
+                kind: crate::ty::ParamKind::Optional,
+            }]
+            .into(),
+            block: None,
+            ret: std::sync::Arc::new(Ty::Bool),
+            effects: crate::effect::EffectSet::pure(),
+        }))
+    };
+    let ctx_var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("context") });
+    if !defines("validation_context") {
+        methods.push(MethodDef {
+            visibility: crate::dialect::MethodVisibility::Public,
+            unsupported_formals: None,
+            has_anonymous_block: false,
+            name_span: crate::span::Span::synthetic(),
+            name: Symbol::from("validation_context"),
+            receiver: MethodReceiver::Instance,
+            params: Vec::new(),
+            body: Expr::new(span, ExprNode::Ivar { name: Symbol::from("validation_context") }),
+            signature: Some(fn_sig(vec![], ctx_ty.clone())),
+            effects: EffectSet::default(),
+            enclosing_class: Some(model.name.0.clone()),
+            kind: AccessorKind::Method,
+            is_async: false,
+            mutates_self: false,
+            block_param: None,
+        });
+    }
     if !defines("valid?") {
         // `before_validation :sanitize_fields` runs INSIDE `valid?` for
         // an ActiveModel class (`ActiveModel::Validations::Callbacks`),
@@ -683,7 +728,24 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
         // Ordered first, which is what the name says and what the
         // sanitize case needs — the presence checks below must see the
         // sanitized values.
-        let mut body_stmts: Vec<Expr> = Vec::new();
+        let prev_var = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("__prev_validation_context") });
+        let ok_var = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("__valid_result") });
+        let mut body_stmts: Vec<Expr> = vec![
+            Expr::new(
+                span,
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("__prev_validation_context") },
+                    value: Expr::new(span, ExprNode::Ivar { name: Symbol::from("validation_context") }),
+                },
+            ),
+            Expr::new(
+                span,
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Ivar { name: Symbol::from("validation_context") },
+                    value: ctx_var(),
+                },
+            ),
+        ];
         // Asked of the model BODY, not of `methods`: this pass runs
         // before `push_callback_methods` synthesizes the callback (847
         // vs 890 in mod.rs), so the method does not exist yet — and
@@ -728,14 +790,28 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             ),
             Expr::new(
                 span,
-                ExprNode::Send {
-                    recv: Some(errors_read()),
-                    method: Symbol::from("empty?"),
-                    args: vec![],
-                    block: None,
-                    parenthesized: false,
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("__valid_result") },
+                    value: Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(errors_read()),
+                            method: Symbol::from("empty?"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: false,
+                        },
+                    ),
                 },
             ),
+            Expr::new(
+                span,
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Ivar { name: Symbol::from("validation_context") },
+                    value: prev_var,
+                },
+            ),
+            ok_var,
         ]);
         let body = seq(body_stmts);
         methods.push(MethodDef {
@@ -745,9 +821,9 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             name_span: crate::span::Span::synthetic(),
             name: Symbol::from("valid?"),
             receiver: MethodReceiver::Instance,
-            params: Vec::new(),
+            params: vec![ctx_param()],
             body,
-            signature: Some(fn_sig(vec![], Ty::Bool)),
+            signature: Some(ctx_opt_sig()),
             effects: EffectSet::default(),
             enclosing_class: Some(model.name.0.clone()),
             kind: AccessorKind::Method,
@@ -756,22 +832,15 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             block_param: None,
         });
     }
-    let defines_instance = |name: &str| {
-        model.body.iter().any(|item| matches!(
-            item,
-            crate::dialect::ModelBodyItem::Method { method, .. }
-                if method.name.as_str() == name && method.receiver == MethodReceiver::Instance
-        ))
-    };
     if !defines_instance("invalid?") {
         let valid_call = Expr::new(
             span,
             ExprNode::Send {
                 recv: None,
                 method: Symbol::from("valid?"),
-                args: Vec::new(),
+                args: vec![ctx_var()],
                 block: None,
-                parenthesized: false,
+                parenthesized: true,
             },
         );
         let body = Expr::new(
@@ -789,9 +858,9 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             name_span: crate::span::Span::synthetic(),
             name: Symbol::from("invalid?"),
             receiver: MethodReceiver::Instance,
-            params: Vec::new(),
+            params: vec![ctx_param()],
             body,
-            signature: Some(fn_sig(vec![], Ty::Bool)),
+            signature: Some(ctx_opt_sig()),
             effects: EffectSet::default(),
             enclosing_class: Some(model.name.0.clone()),
             kind: AccessorKind::Method,
@@ -814,7 +883,7 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             vec![message, Expr::new(span, ExprNode::SelfRef)],
         );
         let body = Expr::new(span, ExprNode::If {
-            cond: send(None, "valid?", vec![]),
+            cond: send(None, "valid?", vec![ctx_var()]),
             then_branch: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }),
             else_branch: send(None, "raise", vec![error]),
         });
@@ -825,9 +894,9 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             name_span: crate::span::Span::synthetic(),
             name: Symbol::from("validate!"),
             receiver: MethodReceiver::Instance,
-            params: Vec::new(),
+            params: vec![ctx_param()],
             body,
-            signature: Some(fn_sig(vec![], Ty::Bool)),
+            signature: Some(ctx_opt_sig()),
             effects: EffectSet::default(),
             enclosing_class: Some(model.name.0.clone()),
             kind: AccessorKind::Method,
@@ -2471,7 +2540,6 @@ fn inline_comparison_check(msgs: Messages, attr: &Symbol, checks: &[(Symbol, Exp
     // `ActiveSupport.blank?`, not `blank?` on the value: Spinel's Date answers no `blank?`.
     let support = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] });
     let blank = bool_op(BoolOpKind::Or, send(value(), "nil?", vec![]), send(support, "blank?", vec![value()]));
-    let blank_err = errors_push(attr.as_str(), msgs.error(attr.as_str(), "blank", &Default::default()));
     let mut stmts = Vec::new();
     for (i, (option, bound)) in checks.iter().enumerate() {
         let name = format!("__comparison_bound_{i}");
@@ -2496,7 +2564,11 @@ fn inline_comparison_check(msgs: Messages, attr: &Symbol, checks: &[(Symbol, Exp
         // Rails resolves the first bound before it asks whether the value is blank, and a blank value ends the
         // checks there with `:blank` (`validate_each` returns), so only the first check asks.
         let decided = if i == 0 {
-            Expr::new(Span::synthetic(), ExprNode::If { cond: blank.clone(), then_branch: blank_err.clone(), else_branch: compare })
+            let mut blank_msg = msgs.error(attr.as_str(), "blank", &ErrorOpts::count(COUNT));
+            fill_count(&mut blank_msg.full, COUNT, &count);
+            fill_count(&mut blank_msg.bare, COUNT, &count);
+            let blank_err = errors_push(attr.as_str(), blank_msg);
+            Expr::new(Span::synthetic(), ExprNode::If { cond: blank.clone(), then_branch: blank_err, else_branch: compare })
         } else {
             compare
         };
@@ -3155,7 +3227,7 @@ fn format_float(n: f64) -> String {
 #[derive(Clone, Copy, Default)]
 /// The second field is a validation's own `message:` String, used in
 /// place of each error's default (see [`Messages::error`]).
-pub(crate) struct Messages<'a>(pub(crate) Option<&'a Model>, pub(crate) Option<&'a str>);
+pub(crate) struct Messages<'a>(pub(crate) Option<&'a Model>, pub(crate) Option<&'a str>, pub(crate) Option<&'a str>);
 
 use crate::i18n::ErrorOpts;
 
@@ -3166,20 +3238,22 @@ impl Messages<'_> {
         // validation's own `message:`, which the lookup uses after a
         // model-specific translation, as Rails' `generate_message` does.
         let overridden;
-        let opts = match (self.1, &opts.message) {
-            (Some(message), None) => {
+        let (opts, lookup_kind) = match (self.1, self.2, &opts.message) {
+            (_, _, Some(_)) => (opts, kind),
+            (Some(message), _, None) => {
                 overridden = ErrorOpts { message: Some(message.to_string()), ..opts.clone() };
-                &overridden
+                (&overridden, kind)
             }
-            _ => opts,
+            (None, Some(message_key), None) => (opts, message_key),
+            (None, None, None) => (opts, kind),
         };
         let default = crate::i18n::ModelI18n::default();
         let i18n = self.0.map(|m| &m.i18n).unwrap_or(&default);
         let parts = |p| value_parts_expr(p, attr);
         Message {
-            full: parts(i18n.full_error(attr, kind, opts)),
+            full: parts(i18n.full_error(attr, lookup_kind, opts)),
             kind: kind.to_string(),
-            bare: parts(i18n.error(attr, kind, opts)),
+            bare: parts(i18n.error(attr, lookup_kind, opts)),
             // The others carry `count:`, `value:` or `attribute:` beside the type in Rails' `details`.
             optionless: matches!(kind, "blank" | "present" | "required" | "accepted" | "password_too_long"),
         }

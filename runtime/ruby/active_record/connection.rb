@@ -2683,14 +2683,14 @@ module ActiveRecord
     # transaction the save joins it. The body is base.rb's `save`,
     # restated here rather than wrapped because `transaction` is a
     # ruby-family method the strict targets' base does not have.
-    def save
+    def save(validate: true, context: nil)
       status = false
       @_save_halted = false
       self.class.transaction do
         begin
           # Ahead of valid?, as base.rb's save explains.
           _autosave_belongs_to
-          ok = valid?
+          ok = validate ? valid?(context) : true
           status = ok ? save_after_validation : false
         rescue ActiveRecord::RecordInvalid
           # Rails' save answers false for a RecordInvalid raised inside its transaction (an associated record's save
@@ -2713,18 +2713,37 @@ module ActiveRecord
     # can: the validations and after_validation are skipped and the
     # record is invalid with no errors. Rails clears the errors ahead
     # of that hook, so a halt also drops the previous run's.
-    def valid?
-      @errors = []
-      @error_details = []
-      return false if _halted_by_abort { before_validation }
-      validate
-      ok = @errors.empty?
-      after_validation
-      ok
+    def validation_context
+      @validation_context
     end
 
-    def save!
-      return self if save
+    def valid?(context = nil)
+      current_context = @validation_context
+      begin
+        @validation_context = context || (new_record? ? :create : :update)
+        @errors = []
+        @error_details = []
+        return false if _halted_by_abort { before_validation }
+        validate
+        ok = @errors.empty?
+        after_validation
+        ok
+      ensure
+        @validation_context = current_context
+      end
+    end
+
+    def invalid?(context = nil)
+      !valid?(context)
+    end
+
+    def validate!(context = nil)
+      raise RecordInvalid, self unless valid?(context)
+      true
+    end
+
+    def save!(validate: true, context: nil)
+      return self if save(validate: validate, context: context)
       raise RecordNotSaved.new("Failed to save the record", self) if @_save_halted
       raise RecordInvalid, self
     end

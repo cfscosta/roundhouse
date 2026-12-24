@@ -1633,6 +1633,10 @@ module ActiveRecord
     # adds is on the record but does not change what `valid?` returns.
     # The ruby family restates this in connection.rb so that a
     # before_validation `throw :abort` halts it.
+    def validation_context
+      nil
+    end
+
     def valid?
       @errors = []
       @error_details = []

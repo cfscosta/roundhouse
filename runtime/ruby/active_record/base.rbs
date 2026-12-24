@@ -390,6 +390,7 @@ module ActiveRecord
     def fill_timestamps: (bool creating) -> void
     def stamps_timestamps?: () -> bool
 
+    def validation_context: () -> Symbol?
     def valid?: () -> bool
     def invalid?: () -> bool
     def validate!: () -> bool

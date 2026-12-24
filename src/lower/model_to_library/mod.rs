@@ -3401,6 +3401,11 @@ fn build_class_info_with_finder_inputs(
     insert_default(&mut info.instance_methods, "valid?", fn_sig(vec![], Ty::Bool));
     insert_default(
         &mut info.instance_methods,
+        "validation_context",
+        fn_sig(vec![], Ty::Union { variants: vec![Ty::Sym, Ty::Nil].into() }),
+    );
+    insert_default(
+        &mut info.instance_methods,
         "reload",
         fn_sig(vec![], owner_ty.clone()),
     );
