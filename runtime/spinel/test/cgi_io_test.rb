@@ -196,4 +196,21 @@ class CgiIoTest < Minitest::Test
     assert_equal body, req[:raw_body]
     assert_equal "hello", req[:params]["message"]["body"]
   end
+
+  def test_parse_request_rejects_conflicting_form_shapes
+    body = "ids=1&ids[]=2"
+    env = { "REQUEST_METHOD" => "PATCH", "PATH_INFO" => "/articles",
+            "CONTENT_TYPE" => "application/x-www-form-urlencoded", "CONTENT_LENGTH" => body.bytesize.to_s }
+    assert CgiIo.parse_request(env, StringIO.new(body))[:bad_request]
+  end
+
+  def test_query_keys_override_body_without_changing_request_parameters
+    body = "ids[]=1&ids[]=2&article[title]=one"
+    env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/articles", "QUERY_STRING" => "ids&article[title]=two",
+            "CONTENT_TYPE" => "application/x-www-form-urlencoded", "CONTENT_LENGTH" => body.bytesize.to_s }
+    req = CgiIo.parse_request(env, StringIO.new(body))
+    refute req[:bad_request]
+    assert_equal({ "ids" => nil, "article" => { "title" => "two" } }, req[:params])
+    assert_equal({ "ids" => ["1", "2"], "article" => { "title" => "one" } }, req[:body_params])
+  end
 end

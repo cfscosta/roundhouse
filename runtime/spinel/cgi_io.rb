@@ -25,6 +25,7 @@ require "cgi/escape"
 
 require "json"
 require_relative "http_headers"
+require_relative "param_builder"
 
 module CgiIo
   REASON_PHRASES = {
@@ -47,16 +48,18 @@ module CgiIo
   # Returns: { method:, path:, params:, body_params:, cookies:, accept:,
   # bad_request: }. `body_params` holds the body's params alone (Rails'
   # `request_parameters`), which ParamsWrapper copies from. `bad_request`
-  # is true for a JSON body that does not parse, which Rails answers 400.
+  # is true for malformed query, form or JSON input, which Rails answers 400.
   def self.parse_request(env, stdin)
     method = (env["REQUEST_METHOD"] || "GET").upcase
     path   = env["PATH_INFO"] || "/"
     query  = env["QUERY_STRING"] || ""
 
-    params = {}
+    # Use the same bracket grammar as the native HTTP server. A bare
+    # key has a nil value and conflicting container types are malformed.
+    decoded = query.empty? ? {} : ParamBuilder.from_query_string(query)
+    bad_request = decoded.nil?
+    params = decoded || {}
     body_params = {}
-    bad_request = false
-    parse_form_into(query, params) unless query.empty?
 
     raw_body = ""
     # Not for every method: a declined request's env goes on to the host Rails app, which must still find its body unread.
@@ -74,7 +77,9 @@ module CgiIo
       end
       body_len = raw_body.bytesize
       if body_len > 0 && ctype.start_with?("application/x-www-form-urlencoded")
-        parse_form_into(raw_body, body_params)
+        form_params = ParamBuilder.from_query_string(raw_body)
+        bad_request = true if form_params.nil?
+        body_params = form_params || {}
       elsif body_len > 0 && ctype.start_with?("multipart/form-data")
         # File parts land in the params tree as UploadedFile objects
         # under their bracket-nested name, the way Rack nests them; see
@@ -98,8 +103,9 @@ module CgiIo
           bad_request = true
         end
       end
-      # Merged `params` is body ∪ query (query already landed above).
-      body_params.each { |k, v| params[k] = v }
+      # Rails merges request_parameters.merge(query_parameters), even
+      # when a bare query key overrides a value in the form.
+      params = body_params.merge(params)
     end
 
     # Rails-style method override: a POST with hidden `_method=delete` (or
