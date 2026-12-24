@@ -2396,7 +2396,7 @@ impl<'a> BodyTyper<'a> {
                 && variants.iter().all(|ty| self.owns_operator(Some(ty), method, class_object)),
             Some(class_ty @ Ty::Class { id, .. }) => {
                 // Comparable's operator, over the instance's own `<=>`.
-                if !class_object && self.comparable_view(Some(class_ty), method).is_some() {
+                if !class_object && self.comparable_owner(Some(class_ty), method) {
                     return true;
                 }
                 let mut current = Some(id);

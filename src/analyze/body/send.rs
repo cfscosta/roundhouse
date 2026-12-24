@@ -1929,17 +1929,44 @@ impl<'a> BodyTyper<'a> {
         })
     }
 
-    /// What an `include Comparable` instance answers `method` as: a Bool,
-    /// when nothing nearer the instance defines `method` and the app
-    /// defines the `<=>` Comparable reads, on the class, an ancestor or a
-    /// module either includes. Without that `<=>`, Ruby's comparison
-    /// raises, so the call stays unknown. Only the methods Spinel's
-    /// Comparable answers as CRuby's does on such a class. The strict
-    /// targets refuse the class's `def <=>` itself.
-    pub(super) fn comparable_view(&self, recv_ty: Option<&Ty>, method: &Symbol) -> Option<Ty> {
+    /// What an `include Comparable` instance answers `method` as against
+    /// `operand`: a Bool, when the instance answers it through Comparable
+    /// ([`Self::comparable_owner`]) and the operand is one the app's `<=>`
+    /// can read: of the receiver's class hierarchy, or not known. Any
+    /// other operand stays unknown: the `<=>` would read a method the
+    /// operand lacks.
+    pub(super) fn comparable_view(&self, recv_ty: Option<&Ty>, method: &Symbol, operand: Option<&Ty>) -> Option<Ty> {
         let Some(Ty::Class { id, .. }) = recv_ty else { return None };
-        if !COMPARABLE_VIEW_METHODS.contains(&method.as_str()) {
+        if !self.comparable_owner(recv_ty, method) {
             return None;
+        }
+        let related = |from: &ClassId, to: &ClassId| {
+            let mut current = Some(from);
+            for _ in 0..32 {
+                let Some(cid) = current else { return false };
+                if cid == to {
+                    return true;
+                }
+                current = self.classes().get(cid).and_then(|c| c.parent.as_ref());
+            }
+            false
+        };
+        let accepted = crate::emit::shared::operand::is_gradual_operand(operand)
+            || matches!(operand, Some(Ty::Class { id: other, .. }) if related(other, id) || related(id, other));
+        accepted.then_some(Ty::Bool)
+    }
+
+    /// Whether an `include Comparable` instance answers `method` through
+    /// Comparable: nothing nearer the instance defines `method`, and the
+    /// app defines the instance `<=>` Comparable reads, on the class, an
+    /// ancestor or a module either includes. Without that `<=>`, Ruby's
+    /// comparison raises. Only the methods Spinel's Comparable answers as
+    /// CRuby's does on such a class. The strict targets refuse the class's
+    /// `def <=>` itself.
+    pub(super) fn comparable_owner(&self, recv_ty: Option<&Ty>, method: &Symbol) -> bool {
+        let Some(Ty::Class { id, .. }) = recv_ty else { return false };
+        if !COMPARABLE_VIEW_METHODS.contains(&method.as_str()) {
+            return false;
         }
         let classes = self.classes();
         let spaceship = Symbol::from("<=>");
@@ -1950,25 +1977,26 @@ impl<'a> BodyTyper<'a> {
         let mut seen = 0;
         while let Some(cid) = current {
             seen += 1;
-            let info = classes.get(&cid)?;
+            let Some(info) = classes.get(&cid) else { return false };
             if seen > 64 || (info.open && !(comparable && has_spaceship)) {
-                return None;
+                return false;
             }
             if !comparable && defines(info, method) {
-                return None;
+                return false;
             }
             has_spaceship |= defines(info, &spaceship);
             for module in &info.includes {
-                if !comparable && module_has_comparable(classes, module, 0) {
+                if !comparable && module_has_comparable(classes, module) {
                     comparable = true;
                 } else if !comparable && classes.get(module).is_some_and(|m| defines(m, method)) {
-                    return None;
+                    return false;
                 }
-                has_spaceship |= module.0.as_str() != "Comparable" && self.lookup_in_module(module, &spaceship).is_some();
+                // An instance method: a module's `self.<=>` is not the instance's.
+                has_spaceship |= module.0.as_str() != "Comparable" && self.instance_method_in_module(module, &spaceship).is_some();
             }
             current = info.parent.clone();
         }
-        (comparable && has_spaceship).then_some(Ty::Bool)
+        comparable && has_spaceship
     }
 
     /// What an `include Enumerable` instance answers `method` as: the
@@ -2120,7 +2148,10 @@ impl<'a> BodyTyper<'a> {
             }
         }
         // Not on a class object: `Clock < Base` there is Module#<, the subclass relation.
-        if instance_receiver && let Some(ty) = self.comparable_view(recv_ty, method) {
+        if instance_receiver
+            && let [operand] = args
+            && let Some(ty) = self.comparable_view(recv_ty, method, operand.ty.as_ref())
+        {
             return ty;
         }
         if let Some(view) = self.enumerable_view(recv_ty, method) {
@@ -5739,11 +5770,24 @@ fn module_has_enumerable(classes: &crate::det::HashMap<ClassId, ClassInfo>, modu
             && classes.get(module).is_some_and(|m| m.includes.iter().any(|inner| module_has_enumerable(classes, inner, depth + 1))))
 }
 
-/// `Comparable` itself, or a module that includes it, at any depth.
-fn module_has_comparable(classes: &crate::det::HashMap<ClassId, ClassInfo>, module: &ClassId, depth: usize) -> bool {
-    module.0.as_str() == "Comparable"
-        || (depth < 16
-            && classes.get(module).is_some_and(|m| m.includes.iter().any(|inner| module_has_comparable(classes, inner, depth + 1))))
+/// `Comparable` itself, or a module that includes it, up to 16 includes
+/// deep. Each module is read once, so includes shared by several modules
+/// cost no more than one visit.
+fn module_has_comparable(classes: &crate::det::HashMap<ClassId, ClassInfo>, module: &ClassId) -> bool {
+    let mut stack = vec![(module.clone(), 0usize)];
+    let mut seen = crate::det::HashSet::default();
+    while let Some((id, depth)) = stack.pop() {
+        if id.0.as_str() == "Comparable" {
+            return true;
+        }
+        if depth >= 16 || !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(m) = classes.get(&id) {
+            stack.extend(m.includes.iter().map(|inner| (inner.clone(), depth + 1)));
+        }
+    }
+    false
 }
 
 /// Comparable's methods that Spinel answers on an app class including it exactly as CRuby does
