@@ -385,11 +385,13 @@ module RequestDispatch
   def patch: (String path, ?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
   def put: (String path, ?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
   def head: (String path, ?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
+  def options: (String path, ?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
   def follow_redirect!: (?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
   def delete: (String path, ?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
   def xhr_headers: (Hash[untyped, untyped] headers, bool xhr) -> Hash[untyped, untyped]
 
   def open_session: () -> ActionDispatch::Integration::Session
+  def session: () -> ActionDispatch::Session
   def status: () -> Integer
   def env_key: (String name) -> String
 

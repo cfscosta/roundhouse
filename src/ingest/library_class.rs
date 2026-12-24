@@ -3228,7 +3228,7 @@ fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>, enclosing: &[ruby_pr
                 // class of their own (`struct_constant_shell`), as for a
                 // `class X < Struct.new(…)`.
                 own_initialize = statements.body().iter().any(|stmt| {
-                    stmt.as_def_node().is_some_and(|def| def.receiver().is_none() && constant_id_str(&def.name()) == "initialize")
+                    struct_block_def(&stmt).is_some_and(|def| def.receiver().is_none() && constant_id_str(&def.name()) == "initialize")
                 });
                 // Not one whose block also reaches `@a` for a member `a`: a Struct
                 // member is no instance variable in Ruby, and the generated class
@@ -3246,7 +3246,7 @@ fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>, enclosing: &[ruby_pr
                 if own_initialize
                     && !keyword_init
                     && !positional_written
-                    && statements.body().iter().any(|stmt| stmt.as_def_node().is_some_and(|def| initialize_passes_keywords_to_super(&def)))
+                    && statements.body().iter().any(|stmt| struct_block_def(&stmt).is_some_and(|def| initialize_passes_keywords_to_super(&def)))
                 {
                     return None;
                 }
@@ -3257,6 +3257,18 @@ fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>, enclosing: &[ruby_pr
         }
     };
     Some(StructConstant { name: Symbol::from(""), members, keyword_init, positional_written, own_initialize, body })
+}
+
+/// The method `stmt` defines: `def m`, or one a visibility word wraps (`private def m`).
+fn struct_block_def<'pr>(stmt: &ruby_prism::Node<'pr>) -> Option<ruby_prism::DefNode<'pr>> {
+    if let Some(def) = stmt.as_def_node() {
+        return Some(def);
+    }
+    let call = stmt.as_call_node()?;
+    if call.receiver().is_some() || !matches!(constant_id_str(&call.name()).as_ref(), "private" | "public" | "protected") {
+        return None;
+    }
+    call.arguments()?.arguments().iter().find_map(|arg| arg.as_def_node())
 }
 
 fn struct_block_declaration(stmt: &ruby_prism::Node<'_>) -> bool {
