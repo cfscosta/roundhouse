@@ -474,6 +474,7 @@ fn calls(
 
 /// One error per unclaimed statement of every model.
 pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
+    use crate::diagnostic::Severity;
     let mut out = Vec::new();
     let resolver = app.const_resolver.for_sources(&app.sources);
     for model in &app.models {
@@ -483,7 +484,13 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
             !model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
                 if expr.span == call.span && crate::ingest::validate_block::expands(app, model, expr)))
         });
-        out.extend(diagnostics_for_calls(model, unclaimed));
+        // Not an error in a gem: its conditions mostly pick what this app is not (Mongoid's scopes, a controller's helpers).
+        let (in_a_gem, refused): (Vec<_>, Vec<_>) = unclaimed.into_iter().partition(|call| {
+            call.reason.as_deref() == Some(IN_A_CONDITION)
+                && app.source_path(call.span.file).is_some_and(crate::ingest::absence_guards::is_source_gem_path)
+        });
+        out.extend(diagnostics_for_calls(model, refused));
+        out.extend(diagnostics_for_calls(model, in_a_gem).into_iter().map(|d| Diagnostic { severity: Severity::Warning, ..d }));
     }
     out.extend(subclasses::diagnostics(app));
     // The caller keeps the earlier, more specific error at a declaration's span.
@@ -508,14 +515,7 @@ fn diagnostics_for_calls(model: &Model, calls: Vec<Unclaimed>) -> Vec<Diagnostic
                 detail.push_str(": ");
                 detail.push_str(reason);
             }
-            let mut diagnostic = Diagnostic::unsupported(call.span, None, call.name.as_str(), detail);
-            // Not an error in a gem: its conditions mostly pick what this app is not (Mongoid's scopes, a controller's helpers).
-            if call.reason.as_deref() == Some(IN_A_CONDITION)
-                && crate::ingest::sources::path_of(call.span.file).is_some_and(|path| crate::ingest::absence_guards::is_source_gem_path(&path))
-            {
-                diagnostic.severity = crate::diagnostic::Severity::Warning;
-            }
-            diagnostic
+            Diagnostic::unsupported(call.span, None, call.name.as_str(), detail)
         })
         .collect()
 }
