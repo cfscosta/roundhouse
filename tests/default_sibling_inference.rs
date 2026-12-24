@@ -28,6 +28,14 @@ class Labels
     render(3)
   end
 
+  def pick(value = tag(1))
+    value
+  end
+
+  def tag(name)
+    name
+  end
+
   def self.pick(value = tag(:known))
     value
   end
@@ -171,7 +179,20 @@ fn ordinary_defaults_combine_forwarded_and_literal_evidence() {
         matches!(t, Ty::Union { variants } if variants.len() == 2 && variants.contains(&Ty::Int) && variants.contains(&Ty::Str)),
         "{t:?}"
     );
-    assert_eq!(param(&app, "Labels", "tag"), &Ty::Sym);
+}
+
+#[test]
+fn same_named_default_calls_keep_their_receiver_side() {
+    use roundhouse::dialect::MethodReceiver;
+
+    let app = analyzed();
+    let labels = app.library_classes.iter().find(|c| c.name.0.as_str() == "Labels").unwrap();
+    // The public parameter map collapses both sides. Each identity
+    // method's body exposes the parameter type inferred for that side.
+    for (side, expected) in [(MethodReceiver::Instance, Ty::Int), (MethodReceiver::Class, Ty::Sym)] {
+        let tag = labels.methods.iter().find(|m| m.receiver == side && m.name.as_str() == "tag").unwrap();
+        assert_eq!(tag.body.ty, Some(expected), "{side:?}");
+    }
 }
 
 #[test]
