@@ -81,8 +81,9 @@ fn infix_strength(method: &str) -> Option<u8> {
 pub fn grouped_operand(parent: &str, operand: &Expr, right: bool, emitted: String) -> String {
     let ExprNode::Send { recv: Some(_), method, args, block: None, .. } = &*operand.node else { return emitted };
     let (Some(outer), Some(inner)) = (infix_strength(parent), infix_strength(method.as_str())) else { return emitted };
-    // A target may write the operator as a call, which needs none.
-    if args.len() != 1 || !emitted.contains(&format!(" {} ", method.as_str())) || is_wrapped(&emitted) {
+    // A target may write the operator as a call, which needs none. Crystal's floored `/` is infix still.
+    let infix = emitted.contains(&format!(" {} ", method.as_str())) || method.as_str() == "/" && emitted.contains(" // ");
+    if args.len() != 1 || !infix || is_wrapped(&emitted) {
         return emitted;
     }
     // The bitwise operators' strength against the others is not the same in every target.
@@ -109,8 +110,16 @@ fn is_wrapped(s: &str) -> bool {
         return false;
     }
     let mut depth = 0i32;
+    // Not the parentheses of a String in the text.
+    let (mut quoted, mut escaped) = (false, false);
     for (i, c) in s.char_indices() {
+        if quoted {
+            quoted = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+            continue;
+        }
         match c {
+            '"' => quoted = true,
             '(' => depth += 1,
             ')' => depth -= 1,
             _ => {}
@@ -125,6 +134,14 @@ fn is_wrapped(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrapper_encloses_the_whole_text() {
+        assert!(is_wrapped("(a + (b))"));
+        assert!(is_wrapped("(\")\" + a)"));
+        assert!(!is_wrapped("(a) + (b)"));
+        assert!(!is_wrapped("(\"(\".size | 1) + b(2)"));
+    }
 
     #[test]
     fn missing_var_and_untyped_are_gradual() {

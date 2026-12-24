@@ -1571,7 +1571,8 @@ pub(super) fn emit_send(
     // `Send { recv: a, method: "==", args: [b] }`. Emit them infix.
     if let (Some(r), Some(op)) = (recv, binary_op(method)) {
         if args.len() == 1 {
-            let lhs = crate::emit::shared::operand::grouped_operand(method, r, false, emit_expr(ctx, r));
+            let bare = emit_expr(ctx, r);
+            let lhs = crate::emit::shared::operand::grouped_operand(method, r, false, bare.clone());
             let grouped_rhs = crate::emit::shared::operand::grouped_operand(method, &args[0], true, args_s[0].clone());
             // An ordering against a nullable column reads its value
             // (callers test nil first), and an Integer side widens to
@@ -1656,7 +1657,7 @@ pub(super) fn emit_send(
                 };
             }
             if let Some(divides) = crate::emit::shared::operand::floors(method, r, &args[0]) {
-                return format!("{}({}, {})", if divides { "RhFloorDiv" } else { "RhFloorMod" }, emit_expr(ctx, r), args_s[0]);
+                return format!("{}({}, {})", if divides { "RhFloorDiv" } else { "RhFloorMod" }, bare, args_s[0]);
             }
             return format!("{lhs} {op} {grouped_rhs}");
         }

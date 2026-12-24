@@ -66,11 +66,14 @@ fn an_integer_s_division_floors() {
     ];
     for (target, want) in cases {
         let (dir, errors) = emit_and_run::real_blog()
-            .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  def zz_half = (id - 9) / 2\n")
+            .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  def zz_half = (id - 9) / 2\n  def zz_twice = 3 * (id / 4)\n")
             .emit(target);
         assert!(errors.is_empty(), "{target:?}: {errors:?}");
         let mut text = String::new();
         text_of(&dir, &mut text);
         assert!(text.contains(want), "{target:?}: no `{want}`");
+        if target == BuildTarget::Crystal {
+            assert!(text.contains("3_i64 * (id.not_nil! // 4_i64)"), "a floored quotient is an operand like another");
+        }
     }
 }
