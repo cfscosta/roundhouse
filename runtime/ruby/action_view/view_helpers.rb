@@ -1883,7 +1883,14 @@ module ActionView
     # check box's id. A character past ASCII is kept: Rails drops the
     # ones that are no letter.
     def self.sanitized_id_value(text)
-      text.chars.map { |c| id_value_char(c) }.join("").downcase
+      # Not `chars`, which C# has no emit for.
+      out = ""
+      i = 0
+      while i < text.length
+        out = out + id_value_char(text[i, 1].to_s)
+        i += 1
+      end
+      out.downcase
     end
 
     def self.id_value_char(c)
