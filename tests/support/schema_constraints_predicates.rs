@@ -865,6 +865,22 @@ end
     assert!(periods_ddl.contains("CHECK (strftime('%d', month) = '01')"), "{periods_ddl}");
     assert!(render_schema_statements_for(&sqlite_periods, Dialect::Postgres).is_err());
 
+    // Non-deterministic clock-reading `strftime` calls and trimming over non-Rails-stored decimal
+    // columns stay refused at ingest.
+    for bad in [
+        "t.string :code\n    t.check_constraint \"strftime('%Y') > '2000'\", name: \"c\"",
+        "t.string :code\n    t.check_constraint \"strftime('%Y', 'now') > '2000'\", name: \"c\"",
+        "t.string :code\n    t.check_constraint \"strftime('%Y', code, 'localtime') > '2000'\", name: \"c\"",
+        "t.decimal :amount\n    t.check_constraint \"trim(amount) <> '0'\", name: \"c\"",
+        "t.decimal :amount\n    t.check_constraint \"ltrim(amount) <> '0'\", name: \"c\"",
+        "t.decimal :amount\n    t.check_constraint \"rtrim(amount) <> '0'\", name: \"c\"",
+    ] {
+        let schema_src = format!(
+            "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table :items, force: :cascade do |t|\n    {bad}\n  end\nend\n"
+        );
+        assert!(app_schema(&schema_src, Some(SQLITE)).is_err(), "expected refusal for:\n{bad}");
+    }
+
     // Verify SQLite actually enforces all three CHECKs as emitted.
     let notes_ddl = sqlite_ddl(&app_schema(trimmed, Some(SQLITE)).unwrap());
     let script = format!(
