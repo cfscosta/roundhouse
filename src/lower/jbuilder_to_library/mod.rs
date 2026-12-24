@@ -88,9 +88,11 @@ use crate::ident::{ClassId, Symbol, VarId};
 use crate::span::Span;
 
 mod block_exit;
+mod late_value;
 mod record_partial;
 mod record_value;
 
+use late_value::Late;
 use record_partial::Unresolved;
 use record_value::{RecordShapes, RecordValue};
 
@@ -397,6 +399,7 @@ fn build_library_class(
         record_sites: std::rc::Rc::new(record_partial::record_sites(&view.body, &app.models)),
         arg_model: arg_model.clone(),
         item_models: Default::default(),
+        late: std::rc::Rc::new(late_value::plan(&rewritten)),
         span_types: std::rc::Rc::new(record_value::span_types(&view.body)),
         record_shapes: std::rc::Rc::new(RecordShapes::build(app)),
     };
@@ -739,6 +742,7 @@ struct Ctx {
     arg_model: Option<String>,
     // Not `span_types`: the analyzer types no parameter of a `json` block.
     item_models: crate::det::HashMap<Symbol, String>,
+    late: std::rc::Rc<crate::det::HashMap<usize, Late>>,
     /// The analyzer's type of each expression of the template as
     /// written, by span (`record_value::span_types`): the walk reads a
     /// copy whose ivars are locals, which carries no types.
@@ -1419,8 +1423,18 @@ fn refuse_block_exit(span: Span) -> Expr {
 /// written, so it runs as it does under Jbuilder.
 fn array_valued_appends(stmts: &[&Expr], ctx: &Ctx) -> Vec<Expr> {
     let mut out = Vec::new();
-    for stmt in stmts {
+    for (i, stmt) in stmts.iter().enumerate() {
         let start = out.len();
+        if let (Some(Late::AfterRest), Some(value)) = (late_of(stmt, ctx), plain_array_value(stmt)) {
+            let (bind, read) = bind_late_value(value, ctx);
+            out.push(bind);
+            out.extend(array_valued_appends(&stmts[i + 1..], ctx));
+            out.extend(plain_array_appends(&read, stmt.span, ctx));
+            for e in &mut out[start..] {
+                e.inherit_span(stmt.span);
+            }
+            return out;
+        }
         if is_array_value(stmt) {
             out.extend(array_value_appends(stmt, ctx));
         } else if let JbStmt::Cond { cond, then_branch, else_branch } = classify(stmt) {
@@ -1475,14 +1489,55 @@ fn nil_collection_guard(value: &Expr, ctx: &Ctx, emit: impl FnOnce(Expr) -> Vec<
     out
 }
 
+fn plain_array_appends(value: &Expr, span: Span, ctx: &Ctx) -> Vec<Expr> {
+    let record = pair_record(value, ctx);
+    nil_collection_guard(value, ctx, |read| match record {
+        Some(record) => record_value_or_refusal(read, record.as_ref(), span, ctx),
+        None => vec![io_append_call(&ctx.accumulator, json_builder_encode(read))],
+    })
+}
+
+fn late_of(stmt: &Expr, ctx: &Ctx) -> Option<Late> {
+    ctx.late.get(&(stmt as *const Expr as usize)).copied()
+}
+
+fn bind_late_value(value: &Expr, ctx: &Ctx) -> (Expr, Expr) {
+    let n = ctx.temps.get();
+    ctx.temps.set(n + 1);
+    let name = fresh_local(&format!("jb_late{n}"), ctx);
+    let bind = Expr::new(
+        Span::synthetic(),
+        ExprNode::Assign {
+            target: LValue::Var { id: VarId(0), name: name.clone() },
+            value: rewrite_h_escape(&rewrite_route_helpers(value, ctx)),
+        },
+    );
+    let mut read = var_ref(name);
+    read.span = value.span;
+    read.ty = value.ty.clone();
+    (bind, read)
+}
+
+fn refuse_late_value(span: Span) -> Expr {
+    crate::ingest::survey::record(&crate::ingest::IngestError::Unsupported {
+        file: String::new(),
+        message: "jbuilder: a value the template changes after handing it to `json`, from outside the call's own statements"
+            .to_string(),
+    });
+    unsupported_stmt(
+        span,
+        "jbuilder value changed later",
+        "Jbuilder serializes the value when the template ends; only a change in the statements that follow the call in its own block is lowered",
+    )
+}
+
 /// What one array statement of a [`conditional_array`] appends.
 fn array_value_appends(stmt: &Expr, ctx: &Ctx) -> Vec<Expr> {
+    if late_of(stmt, ctx) == Some(Late::Refused) {
+        return vec![refuse_late_value(stmt.span)];
+    }
     if let Some(value) = plain_array_value(stmt) {
-        let record = pair_record(value, ctx);
-        return nil_collection_guard(value, ctx, |read| match record {
-            Some(record) => record_value_or_refusal(read, record.as_ref(), stmt.span, ctx),
-            None => vec![io_append_call(&ctx.accumulator, json_builder_encode(read))],
-        });
+        return plain_array_appends(value, stmt.span, ctx);
     }
     match classify(stmt) {
         JbStmt::ArrayPartial { collection, partial_path, item_var } => {
@@ -1543,6 +1598,34 @@ fn emit_pairs(
         if statement_leaves_block(stmt, src) {
             out.push(refuse_block_exit(src.span));
             continue;
+        }
+        match (late_of(src, ctx), stmt) {
+            (Some(Late::Refused), _) => {
+                out.push(refuse_late_value(src.span));
+                continue;
+            }
+            (Some(Late::AfterRest), JbStmt::Pair { key, value }) => {
+                let n = ctx.temps.get();
+                ctx.temps.set(n + 1);
+                let (bind, read) = bind_late_value(value, ctx);
+                out.push(bind);
+                let cap = format!("__jb_io{n}");
+                out.push(assign_accumulator_string_new(&cap));
+                // Not into `io` with the value inserted before it: a mark taken in the rest would no longer hold.
+                let rest = Ctx { accumulator: cap.clone(), ..ctx.clone() };
+                emit_pairs(&classified[i + 1..], &raw_stmts[i + 1..], &rest, out, Sep::After);
+                push_separator(out, ctx, sep);
+                out.push(io_append_lit(&ctx.accumulator, &format!("\"{}\":", key.as_str())));
+                push_pair_value(&read, src, ctx, out);
+                let mut rest = var_ref(Symbol::from(cap.as_str()));
+                rest.set_hint(Some(IrHint::StringBuilderResult));
+                out.push(io_append_call(&ctx.accumulator, rest));
+                for e in &mut out[start..] {
+                    e.inherit_span(src.span);
+                }
+                return Sep::After;
+            }
+            _ => {}
         }
         match stmt {
             JbStmt::Extract { obj, attrs } => {
@@ -1944,6 +2027,9 @@ fn emit_pairs(
                     "jbuilder call with unrecognised arguments",
                     "the key, its arguments or its block do not match a lowered shape (options that are not literals or that are only known at run time, a non-literal `set!` key, a block that names its own builder)",
                 ));
+            }
+            JbStmt::Unknown if !ctx.late.is_empty() && !mentions_json(src) => {
+                out.push(rewrite_h_escape(&rewrite_route_helpers(src, ctx)));
             }
             JbStmt::Unknown => {
                 out.push(io_append_lit(&ctx.accumulator, ""));

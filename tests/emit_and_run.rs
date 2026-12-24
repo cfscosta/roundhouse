@@ -22128,6 +22128,8 @@ mod jbuilder_cases;
 mod jbuilder_extract_temporal;
 #[path = "emit_and_run/jbuilder_block_next.rs"]
 mod jbuilder_block_next;
+#[path = "emit_and_run/jbuilder_late_values.rs"]
+mod jbuilder_late_values;
 #[path = "support/jbuilder_dynamic_partial.rs"]
 mod jbuilder_dynamic_partial;
 #[path = "emit_and_run/jbuilder_dynamic_partial.rs"]
