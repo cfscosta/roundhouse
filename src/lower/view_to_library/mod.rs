@@ -502,6 +502,12 @@ fn plain_text(view: &View, mut lc: LibraryClass) -> LibraryClass {
     }
     fn unescape(e: &mut Expr) {
         e.node.for_each_child_mut(&mut |c| unescape(c));
+        if let ExprNode::Send { recv: Some(_), method, .. } = &mut *e.node
+            && let Some(own) = super::markup_text::of_twin(method.as_str())
+        {
+            *method = Symbol::from(own);
+            return;
+        }
         let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node else { return };
         let helpers = matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"]));
         if !helpers || method.as_str() != "html_escape" || args.len() != 1 {
@@ -7791,7 +7797,7 @@ pub(super) struct ViewCtx {
 /// each class's or module's parent, included modules and own methods,
 /// and the names it gets from anything other than a `def`.
 #[derive(Default)]
-pub(super) struct HtmlSafeMarks {
+pub(crate) struct HtmlSafeMarks {
     classes: crate::det::HashMap<String, MarkClass>,
     marked: crate::det::HashSet<(String, String, bool)>,
     /// The ones a view calls through their escaped copy (`App::html_safe_twins`).
@@ -8058,7 +8064,7 @@ fn association_shadows(a: &crate::dialect::Association, shadows: &mut crate::det
 }
 
 impl HtmlSafeMarks {
-    fn of(app: &App) -> Self {
+    pub(crate) fn of(app: &App) -> Self {
         let mut classes: crate::det::HashMap<String, MarkClass> = crate::det::HashMap::default();
         let singleton = |m: &crate::dialect::MethodDef| m.receiver == crate::dialect::MethodReceiver::Class;
         for m in &app.models {
@@ -8161,6 +8167,40 @@ impl HtmlSafeMarks {
         self.resolves_in(&self.twins, class, method, singleton)
     }
 
+    /// Whether a bare `method` in `class` is Action View's helper: the class, or one it inherits from, includes a module of
+    /// Rails' helpers, and nothing before that one defines the name.
+    pub(crate) fn reaches_view_helper(&self, class: &str, method: &str, singleton: bool) -> bool {
+        let mut order = Vec::new();
+        self.lookup_order(class, singleton, Via::Class, &mut order);
+        for (c, via) in &order {
+            let Some(k) = self.classes.get(c) else {
+                if *via == Via::Class {
+                    continue;
+                }
+                return c.starts_with("ActionView::Helpers");
+            };
+            let side = singleton && *via == Via::Class;
+            if k.opaque || k.shadows.contains(method) || k.defines.contains(&(method.to_string(), side)) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Whether a class under `class` defines `method` itself, out of `set`: what an object typed `class` answers is then not known.
+    fn overridden_outside(&self, set: &crate::det::HashSet<(String, String, bool)>, class: &str, method: &str, singleton: bool) -> bool {
+        let own = (method.to_string(), singleton);
+        self.classes.iter().any(|(name, k)| {
+            let (defined, shadowed) = (k.defines.contains(&own), k.shadows.contains(method));
+            if name == class || !(defined || shadowed) || !shadowed && set.contains(&(name.clone(), own.0.clone(), singleton)) {
+                return false;
+            }
+            let mut order = Vec::new();
+            self.lookup_order(name, singleton, Via::Class, &mut order);
+            order.iter().any(|(c, _)| c == class)
+        })
+    }
+
     fn resolves_in(&self, set: &crate::det::HashSet<(String, String, bool)>, class: &str, method: &str, singleton: bool) -> bool {
         let mut order = Vec::new();
         self.lookup_order(class, singleton, Via::Class, &mut order);
@@ -8183,7 +8223,7 @@ impl HtmlSafeMarks {
                 continue;
             }
             if k.defines.contains(&(method.to_string(), singleton)) {
-                return set.contains(&(c.clone(), method.to_string(), singleton));
+                return set.contains(&(c.clone(), method.to_string(), singleton)) && !self.overridden_outside(set, class, method, singleton);
             }
         }
         false

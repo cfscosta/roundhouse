@@ -51,6 +51,12 @@ const MODEL: &str = r##"  def m_plus = "<b>x</b>".html_safe + title
   def self.k_mixed(t) = t.length > 1 ? t : "<b>s</b>".html_safe
   def m_deep = m_part + "<br>"
   def m_deep_len = m_part.length.to_s + title
+  def m_local
+    value = title
+    value = "<b>x</b>".html_safe if body.present?
+    value
+  end
+  def m_bang! = body.blank? ? title : "<b>a</b>".html_safe
 "##;
 
 const PRESENTER: &str = r##"class ArticlePresenter
@@ -65,6 +71,53 @@ const PRESENTER: &str = r##"class ArticlePresenter
 
   def joined = "<h1>".html_safe + @article.title + "</h1>".html_safe
   def self.for(article) = new(article)
+end
+
+class BasePresenter
+  attr_reader :article
+
+  def initialize(article)
+    @article = article
+  end
+
+  def image_tag = article.title
+  def badge = article.title
+  def tag = article
+end
+
+class FancyPresenter < BasePresenter
+  def helper_name
+    "".html_safe
+    image_tag
+  end
+
+  def badge
+    return super if article.body.blank?
+    "<b>f</b>".html_safe
+  end
+
+  def tag_title
+    "".html_safe
+    tag.title
+  end
+
+  def swapped = article.body.blank? ? "<b>base</b>".html_safe : article.title
+end
+
+class PlainPresenter < FancyPresenter
+  def swapped = "<plain>"
+end
+
+class HelpfulPresenter
+  include ActionView::Helpers::TagHelper
+
+  def initialize(article)
+    @article = article
+  end
+
+  def wrapped = "<i>".html_safe + content_tag(:b, @article.title) + @article.title
+
+  def self.pick(article, plain) = plain ? PlainPresenter.new(article) : FancyPresenter.new(article)
 end
 "##;
 
@@ -112,6 +165,15 @@ const VIEW: &str = r##"[plus]<%= @article.m_plus %>
 [cond]<%= @article.m_mixed if @article.title %>
 [deep]<%= @article.m_deep %>
 [deep_len]<%= @article.m_deep_len %>
+[local]<%= @article.m_local %>
+[local_json]<%= raw(@article.m_local.to_json) %>
+[bang]<%= @article.m_bang! %>
+[helper_name]<%= FancyPresenter.new(@article).helper_name %>
+[super]<%= FancyPresenter.new(@article).badge %>
+[tag_title]<%= FancyPresenter.new(@article).tag_title %>
+[swapped]<%= PlainPresenter.new(@article).swapped %>
+[picked]<%= HelpfulPresenter.pick(@article, true).swapped %>
+[wrapped]<%= HelpfulPresenter.new(@article).wrapped %>
 "##;
 
 const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
@@ -151,6 +213,15 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [cond]&lt;u&gt;t&lt;/u&gt;
 [deep]<b>&lt;u&gt;t&lt;/u&gt;</b>&lt;u&gt;t&lt;/u&gt;&lt;br&gt;
 [deep_len]47&lt;u&gt;t&lt;/u&gt;
+[local]&lt;u&gt;t&lt;/u&gt;
+[local_json]"\u003cu\u003et\u003c/u\u003e"
+[bang]&lt;u&gt;t&lt;/u&gt;
+[helper_name]&lt;u&gt;t&lt;/u&gt;
+[super]&lt;u&gt;t&lt;/u&gt;
+[tag_title]&lt;u&gt;t&lt;/u&gt;
+[swapped]&lt;plain&gt;
+[picked]&lt;plain&gt;
+[wrapped]<i><b>&lt;u&gt;t&lt;/u&gt;</b>&lt;u&gt;t&lt;/u&gt;
 [plus]<b>x</b>&lt;a
 [shovel]<b>x</b>&lt;a
 [buffer]<i>&lt;a</i>
@@ -188,6 +259,15 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [cond]&lt;a
 [deep]<b>&lt;a</b>&lt;a&lt;br&gt;
 [deep_len]17&lt;a
+[local]&lt;a
+[local_json]"\u003ca"
+[bang]&lt;a
+[helper_name]&lt;a
+[super]&lt;a
+[tag_title]&lt;a
+[swapped]&lt;plain&gt;
+[picked]&lt;plain&gt;
+[wrapped]<i><b>&lt;a</b>&lt;a
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
@@ -196,6 +276,7 @@ pub fn app() -> emit_and_run::Overlay {
         .write("app/models/article_presenter.rb", PRESENTER)
         .write("app/controllers/markups_controller.rb", CONTROLLER)
         .write("app/views/markups/show.html.erb", VIEW)
+        .write("app/views/markups/note.text.erb", "<%= @article.m_mixed %>\n")
         .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  get \"/markups/:id\", to: \"markups#show\"\n")
 }
 
@@ -203,6 +284,7 @@ pub fn script() -> String {
     format!(
         "page = [\"<u>t</u>\", \"<a\"].map {{ |title| Views::Markups.show(Article.new(title: title, body: \"\")) }}.join\nwant = {WANT:?}\n\
          page.lines.zip(want.lines).each {{ |got, line| raise \"want #{{line}}got  #{{got}}\" unless got == line }}\n\
-         raise \"size\" unless page.lines.size == want.lines.size\nputs \"model markup passed\"\n"
+         raise \"size\" unless page.lines.size == want.lines.size\n\
+         note = Views::Markups.note_text(Article.new(title: \"<a\", body: \"\"))\nraise note unless note == \"<a\\n\"\nputs \"model markup passed\"\n"
     )
 }
