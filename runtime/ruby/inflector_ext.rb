@@ -25,6 +25,12 @@ module Inflector
     text.gsub(pattern, "")
   end
 
+  # Over the shared one, which only adds an `s`: the strict targets that
+  # load it have no `pluralize_word`.
+  def self.pluralize_formatted(count, word)
+    pluralize_formatted_with(count, word, nil)
+  end
+
   # Count-labeling `pluralize(count, singular, plural)` on Ruby-family
   # targets: nil or false falls back to the runtime's default Rails
   # inflection rules (`pluralize_word`), while explicit strings (including
