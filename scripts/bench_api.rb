@@ -39,6 +39,9 @@ module PairedBench
           raise Error, 'choose one body format for a write request'
         end
         raise Error, 'expected a success status' unless (200..299).cover?(c.fetch('status', 200))
+        if c['status'] == 204 && !c.fetch('keys', []).empty?
+          raise Error, 'a response with status 204 cannot require JSON keys'
+        end
         c.fetch('headers_env', {}).each do |name, key|
           unless name.match?(/\A[a-z0-9-]+\z/i) && key.is_a?(String) && !ENV.fetch(key).empty?
             raise Error, 'expected a header name and a nonempty environment variable'

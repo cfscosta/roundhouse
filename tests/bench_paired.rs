@@ -167,6 +167,7 @@ def serve(server, missing)
       payload = client.read(headers['content-length'].to_i)
       status = missing && line.include?('/missing') ? '404 Not Found' : '200 OK'
       body = case line.split[1]
+      when '/empty' then status = '204 No Content'; ''
       when '/wrong' then missing ? '{"id":2}' : '{"id":1}'
       when '/redirect' then status = '302 Found'; '{}'
       when '/unauthorized' then status = '401 Unauthorized'; '{}'
@@ -313,6 +314,8 @@ fn api_parity_requires_success_authentication_and_matching_rows_before_timing() 
         {"path":"/upload","method":"POST","fields":{"name":"sample-title"},"uploads":{"file":"sample.txt"}}]"#;
     let verified = compare(writes, true);
     let refused = compare(writes, false);
+    let empty = compare(r#"[{"path":"/empty","status":204}]"#, true);
+    let impossible = compare(r#"[{"path":"/empty","status":204,"keys":["id"]}]"#, true);
     let bad: Vec<_> = ["/wrong", "/unauthorized", "/redirect", "/malformed"].iter()
         .map(|path| compare(&format!(r#"[{{"path":"{path}"}}]"#), false)).collect();
     let timed = compare(r#"[{"path":"/api","query":{"ids[]":[1,2]},
@@ -321,6 +324,9 @@ fn api_parity_requires_success_authentication_and_matching_rows_before_timing() 
     let _ = child.wait();
     assert!(verified.status.success(), "{}", String::from_utf8_lossy(&verified.stderr));
     assert_eq!(refused.status.code(), Some(2));
+    assert!(empty.status.success(), "{}", String::from_utf8_lossy(&empty.stderr));
+    assert_eq!(impossible.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&impossible.stderr).contains("204 cannot require JSON keys"));
     for failure in bad {
         assert_eq!(failure.status.code(), Some(2));
         assert!(!String::from_utf8_lossy(&failure.stderr).contains("warming up"));

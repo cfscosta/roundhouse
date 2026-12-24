@@ -84,7 +84,8 @@ scripts/bench-paired --reference http://127.0.0.1:4000 \
 Each case requires HTTP 200 by default. Set `status` for another successful
 response. Except for 204, both servers must return JSON with the same keys,
 values, array order and JSON types. Object member order may differ. The
-optional `keys` array requires top-level fields on both sides. A difference
+optional `keys` array requires top-level fields on both sides. For HTTP 204,
+omit `keys` or leave it empty because the response has no body. A difference
 during preflight or sampling fails the run. Use unique names for cases
 that share a path.
 
