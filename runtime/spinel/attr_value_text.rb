@@ -46,6 +46,9 @@ module ActionView
         return attr_value_text(name, v.is_a?(Hash) ? [v] : v)
       end
       return ActiveSupport::JSON.encode(v) if v.is_a?(Array) || v.is_a?(Hash) || v.is_a?(Time)
+      # JSON Strings, quotes and all. Asked of `defined?` first: a Spinel tree may load no Date.
+      return "\"#{v.strftime("%Y-%m-%dT%H:%M:%S.%L%:z")}\"" if defined?(DateTime) && v.is_a?(DateTime)
+      return ActiveSupport::JSON.encode(v.to_s) if v.is_a?(Range) || defined?(Date) && v.is_a?(Date)
       v.to_s
     end
 
