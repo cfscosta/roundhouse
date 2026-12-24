@@ -22,6 +22,10 @@ end
     record.try(:completed?)
   end
 
+  def self.take(records)
+    records.shift.try(:completed?)
+  end
+
   def self.titled(record)
     record.try(:title?)
   end
@@ -34,6 +38,8 @@ pub const ASSERTIONS: &str = r#"raise "override" unless Probe.completed(Gadget.n
 raise "base" unless Probe.completed(Widget.new(completed: true)) == true
 raise "sibling" unless Probe.completed(OrdinaryWidget.new(completed: true)) == true
 raise "false" unless Probe.completed(OrdinaryWidget.new(completed: false)) == false
+records = [Widget.new(completed: true), Widget.new(completed: false)]
+raise "receiver evaluated twice" unless Probe.take(records) == true && records.size == 1
 raise "nil" unless Probe.completed(nil).nil?
 raise "unrelated" unless Probe.completed(Probe.new).nil?
 raise "string" unless Probe.titled(OrdinaryWidget.new(title: "Draft")) == true

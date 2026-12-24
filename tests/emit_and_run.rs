@@ -24176,6 +24176,23 @@ fn inherited_column_predicates_survive_try_on_ruby() {
     try_column_predicates::app().run_ruby(try_column_predicates::ASSERTIONS).assert_passes();
 }
 
+#[test]
+fn try_checks_a_column_predicate_beyond_the_arm_limit() {
+    let mut app = try_column_predicates::app();
+    let mut tables = String::new();
+    for name in ["Book", "Task", "Note", "Part"] {
+        let stem = name.to_lowercase();
+        tables.push_str(&format!("  create_table \"{stem}s\" do |t|\n    t.boolean \"completed\"\n  end\n"));
+        app = app.write(&format!("app/models/{stem}.rb"), &format!("class {name} < ApplicationRecord\nend\n"));
+    }
+    let widgets = "  create_table \"widgets\"";
+    app.edit("db/schema.rb", widgets, &format!("{tables}{widgets}"))
+        .run_ruby(r#"raise "nonresponder" unless Probe.completed(Probe.new).nil?
+raise "responder" unless Probe.completed(Part.new(completed: false)) == false
+"#)
+        .assert_passes();
+}
+
 #[path = "support/column_attribute_default_app.rs"]
 mod column_attribute_default_app;
 #[path = "emit_and_run/column_attribute_default.rs"]

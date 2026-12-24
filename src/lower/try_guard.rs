@@ -127,7 +127,7 @@ pub(crate) fn rewrite_node(
     // Evaluate non-trivial `try` arguments before any availability check on
     // CRuby/JRuby so side effects (`card.try(:missing, counter += 1)`) run
     // eagerly as Ruby method call evaluation requires.
-    let mut arg_binds: Vec<Expr> = Vec::new();
+    let mut bindings: Vec<Expr> = Vec::new();
     if !bang && dynamic_respond_to {
         if let ExprNode::Send { args: call_args, .. } = &mut *call.node {
             for (idx, arg) in call_args.iter_mut().enumerate() {
@@ -141,7 +141,7 @@ pub(crate) fn rewrite_node(
                         arg,
                         Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: tmp.clone() }),
                     );
-                    arg_binds.push(Expr::new(
+                    bindings.push(Expr::new(
                         span,
                         ExprNode::Assign {
                             target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: tmp },
@@ -227,47 +227,59 @@ pub(crate) fn rewrite_node(
                 && is_sql_alias_ident
                 && may_be_ar_model(recv.ty.as_ref())
                 && !arms.iter().any(|c| matches!(c.as_str(), "ApplicationRecord" | "ActiveRecord::Base"));
-            if add_dynamic_alias_branch && !is_cheap {
+            // The guard and the call must see the same value. In particular,
+            // records.shift.try(:completed?) consumes just one record, before
+            // any arguments are evaluated.
+            let recv = if is_cheap {
+                recv
+            } else {
                 let held = Symbol::from(format!("__rh_try_{}", span.start));
-                let read = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: held.clone() });
+                let mut read = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: held.clone() });
+                read.ty = recv.ty.clone();
                 let bind = Expr::new(
                     span,
                     ExprNode::Assign {
-                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: held.clone() },
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: held },
                         value: recv,
                     },
                 );
+                bindings.insert(0, bind);
                 if let ExprNode::Send { recv: Some(r), .. } = &mut *call.node {
-                    *r = read();
-                    if let [klass] = arms.as_slice() {
-                        r.ty = Some(Ty::Class { id: crate::ident::ClassId(klass.clone()), args: Vec::new().into() });
-                    }
+                    *r = read.clone();
                 }
-                let test = arms
-                    .into_iter()
-                    .map(|klass| is_a(span, &read(), &klass))
-                    .reduce(|l, r| {
-                        Expr::new(
-                            span,
-                            ExprNode::BoolOp {
-                                op: BoolOpKind::Or,
-                                surface: BoolOpSurface::Symbol,
-                                left: l,
-                                right: r,
-                            },
-                        )
-                    })
-                    .expect("non-empty");
+                read
+            };
+            // Under a one-class test the call's receiver IS that class:
+            // the narrowing is the guard that makes the call resolve.
+            if let ([klass], ExprNode::Send { recv: Some(r), .. }) = (arms.as_slice(), &mut *call.node) {
+                r.ty = Some(Ty::Class { id: crate::ident::ClassId(klass.clone()), args: Vec::new().into() });
+            }
+            let test = arms
+                .into_iter()
+                .map(|klass| is_a(span, &recv, &klass))
+                .reduce(|l, r| {
+                    Expr::new(
+                        span,
+                        ExprNode::BoolOp {
+                            op: BoolOpKind::Or,
+                            surface: BoolOpSurface::Symbol,
+                            left: l,
+                            right: r,
+                        },
+                    )
+                })
+                .expect("non-empty");
+            let else_branch = if add_dynamic_alias_branch {
                 let alias_cond = Expr::new(
                     span,
                     ExprNode::BoolOp {
                         op: BoolOpKind::And,
                         surface: BoolOpSurface::Symbol,
-                        left: is_a(span, &read(), &Symbol::from("ActiveRecord::Base")),
+                        left: is_a(span, &recv, &Symbol::from("ActiveRecord::Base")),
                         right: Expr::new(
                             span,
                             ExprNode::Send {
-                                recv: Some(read()),
+                                recv: Some(recv.clone()),
                                 method: Symbol::from("has_attribute?"),
                                 args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: name.clone() } })],
                                 block: None,
@@ -279,109 +291,39 @@ pub(crate) fn rewrite_node(
                 let alias_read = Expr::new(
                     span,
                     ExprNode::Send {
-                        recv: Some(read()),
+                        recv: Some(recv),
                         method: Symbol::from("[]"),
                         args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: name.clone() } })],
                         block: None,
                         parenthesized: false,
                     },
                 );
-                let else_alias = Expr::new(
+                Expr::new(
                     span,
                     ExprNode::If {
                         cond: alias_cond,
                         then_branch: alias_read,
                         else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
                     },
-                );
-                let guard = Expr::new(
-                    span,
-                    ExprNode::If {
-                        cond: test,
-                        then_branch: call,
-                        else_branch: else_alias,
-                    },
-                );
-                Expr::new(span, ExprNode::Seq { exprs: vec![bind, guard] })
-            } else {
-                // Under a one-class test the call's receiver IS that class:
-                // the narrowing is the guard that makes the call resolve.
-                if let ([klass], ExprNode::Send { recv: Some(r), .. }) = (arms.as_slice(), &mut *call.node) {
-                    r.ty = Some(Ty::Class { id: crate::ident::ClassId(klass.clone()), args: Vec::new().into() });
-                }
-                let test = arms
-                    .into_iter()
-                    .map(|klass| is_a(span, &recv, &klass))
-                    .reduce(|l, r| {
-                        Expr::new(
-                            span,
-                            ExprNode::BoolOp {
-                                op: BoolOpKind::Or,
-                                surface: BoolOpSurface::Symbol,
-                                left: l,
-                                right: r,
-                            },
-                        )
-                    })
-                    .expect("non-empty");
-                let else_branch = if add_dynamic_alias_branch {
-                    let alias_cond = Expr::new(
-                        span,
-                        ExprNode::BoolOp {
-                            op: BoolOpKind::And,
-                            surface: BoolOpSurface::Symbol,
-                            left: is_a(span, &recv, &Symbol::from("ActiveRecord::Base")),
-                            right: Expr::new(
-                                span,
-                                ExprNode::Send {
-                                    recv: Some(recv.clone()),
-                                    method: Symbol::from("has_attribute?"),
-                                    args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: name.clone() } })],
-                                    block: None,
-                                    parenthesized: true,
-                                },
-                            ),
-                        },
-                    );
-                    let alias_read = Expr::new(
-                        span,
-                        ExprNode::Send {
-                            recv: Some(recv),
-                            method: Symbol::from("[]"),
-                            args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: name.clone() } })],
-                            block: None,
-                            parenthesized: false,
-                        },
-                    );
-                    Expr::new(
-                        span,
-                        ExprNode::If {
-                            cond: alias_cond,
-                            then_branch: alias_read,
-                            else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
-                        },
-                    )
-                } else {
-                    Expr::new(span, ExprNode::Lit { value: Literal::Nil })
-                };
-                Expr::new(
-                    span,
-                    ExprNode::If {
-                        cond: test,
-                        then_branch: call,
-                        else_branch,
-                    },
                 )
-            }
+            } else {
+                Expr::new(span, ExprNode::Lit { value: Literal::Nil })
+            };
+            Expr::new(
+                span,
+                ExprNode::If {
+                    cond: test,
+                    then_branch: call,
+                    else_branch,
+                },
+            )
         }
-        // On CRuby/JRuby, when no class in the app or runtime statically
-        // defines `name` (e.g. a dynamically selected SQL alias such as
-        // `card.try(:inbox_team_id)` exposed via `method_missing`), guard
-        // with `respond_to?` instead of blindly calling `recv.name` so a
-        // receiver lacking the dynamic attribute returns nil as Rails does.
+        // CRuby/JRuby can ask about dynamic attributes (e.g. a selected
+        // SQL alias) and predicates whose definers exceeded MAX_ARMS.
+        // A column on many tables still need not exist on this receiver.
         None if !bang
             && dynamic_respond_to
-            && !definers.contains_key(&name)
+            && (!definers.contains_key(&name) || name.as_str().ends_with('?'))
             && !core_receiver
             && runtime_definers(name.as_str()).is_empty() =>
         {
@@ -471,9 +413,9 @@ pub(crate) fn rewrite_node(
             },
         ),
     };
-    if !arg_binds.is_empty() {
-        arg_binds.push(replaced);
-        replaced = Expr::new(span, ExprNode::Seq { exprs: arg_binds });
+    if !bindings.is_empty() {
+        bindings.push(replaced);
+        replaced = Expr::new(span, ExprNode::Seq { exprs: bindings });
     }
     // Whatever shape it took, the whole answers what the `try` did.
     if replaced.ty.is_none() {
