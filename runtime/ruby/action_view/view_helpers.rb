@@ -600,6 +600,16 @@ module ActionView
     # unchanged from before.
     def self.truncate(s, length: 30, omission: "...", separator: nil)
       return s if s.length <= length
+      truncate_cut(s, length, omission, separator)
+    end
+
+    def self.truncate_safe(s, length: 30, omission: "...", separator: nil)
+      return s if s.length <= length
+      html_escape(truncate_cut(s, length, omission, separator))
+    end
+
+    # Positional: Go and Rust don't bind keywords in a call one runtime method makes to another.
+    def self.truncate_cut(s, length, omission, separator)
       cutoff = length - omission.length
       return omission if cutoff <= 0
       unless separator.nil?

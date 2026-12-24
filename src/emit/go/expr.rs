@@ -3579,7 +3579,7 @@ fn try_expand_truncate_kwargs(
     method: &str,
     args: &[Expr],
 ) -> Option<Vec<String>> {
-    if method != "truncate" {
+    if !matches!(method, "truncate" | "truncate_safe") {
         return None;
     }
     let r = recv?;

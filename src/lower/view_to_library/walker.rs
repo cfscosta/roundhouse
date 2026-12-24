@@ -2087,6 +2087,22 @@ pub(super) fn html_safe_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         .then(|| e.clone())
 }
 
+/// Not [`html_safe_value`], which takes a method with one marked branch: another branch's text may be a user's.
+pub(super) fn truncate_safe_text(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return None };
+    let Some(r) = recv else {
+        return (method.as_str() == "raw" && args.len() == 1 && !ctx.is_local("raw") && !ctx.app_helper_names.contains("raw")).then(|| args[0].clone());
+    };
+    if method.as_str() == "html_safe" && args.is_empty() {
+        return Some(r.clone());
+    }
+    let (classes, singleton) = receiver_classes(r)?;
+    classes
+        .iter()
+        .all(|c| ctx.html_safe_methods.resolves_whole(c, method.as_str(), singleton))
+        .then(|| e.clone())
+}
+
 /// The classes a receiver can be, when they are all known, and whether
 /// the call is on the class itself: a constant (`Formatting.label`) is
 /// that class, singleton; a typed receiver is its class, or the non-nil
@@ -2129,7 +2145,7 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         return Some(marked);
     }
     match (method.as_str(), args.len()) {
-        ("html_escape", 1) if matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) => {
+        ("html_escape", 1) | ("truncate_safe", _) if matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) => {
             Some(e.clone())
         }
         // `simple_format`'s `sanitize: false` form, the one it lowers to,
@@ -3749,6 +3765,7 @@ mod tests {
             classes: [("Hat".to_string(), class(&["to_html_label"])), ("Badge".to_string(), class(&["to_html_label"]))]
                 .into_iter()
                 .collect(),
+            whole: Default::default(),
             marked: [("Hat".to_string(), "to_html_label".to_string(), false)].into_iter().collect(),
         });
         ctx

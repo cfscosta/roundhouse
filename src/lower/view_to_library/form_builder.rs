@@ -1766,8 +1766,7 @@ fn is_escape_call(e: &Expr) -> bool {
             matches!(method.as_str(), "h" | "html_escape") && args.len() == 1
         }
         ExprNode::Send { recv: Some(r), method, args, block: None, .. } => {
-            matches!(method.as_str(), "h" | "html_escape")
-                && args.len() == 1
+            (matches!(method.as_str(), "h" | "html_escape") && args.len() == 1 || method.as_str() == "truncate_safe")
                 && matches!(&*r.node, ExprNode::Const { path }
                     if matches!(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice(), ["ERB", "Util"] | ["ActionView", "ViewHelpers"]))
         }

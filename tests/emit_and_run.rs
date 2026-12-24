@@ -17430,6 +17430,8 @@ mod helper_text_methods;
 mod pluralize_words;
 #[path = "emit_and_run/javascript_include_tag_extname.rs"]
 mod javascript_include_tag_extname;
+#[path = "emit_and_run/truncate_html_safe.rs"]
+mod truncate_html_safe;
 #[path = "emit_and_run/current_delegate_method.rs"]
 mod current_delegate_method;
 

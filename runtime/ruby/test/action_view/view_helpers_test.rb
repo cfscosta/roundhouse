@@ -140,6 +140,11 @@ class ViewHelpersTest < Minitest::Test
   # The previous nil-handling came with html_escape's nil-handling;
   # both are now caller responsibility.
 
+  def test_truncate_safe_escapes_only_a_cut_text
+    assert_equal "<b>a</b>", ViewHelpers.truncate_safe("<b>a</b>", length: 8)
+    assert_equal "&lt;b...", ViewHelpers.truncate_safe("<b>a</b>", length: 5)
+  end
+
   def test_truncate_custom_omission
     assert_equal "abc[…]", ViewHelpers.truncate("abcdefghij", length: 6, omission: "[…]")
   end
