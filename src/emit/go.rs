@@ -87,6 +87,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
     // emitted). Per-class tables are set by `emit_library_class`.
     expr::set_all_nullable_columns(nullable_column_go_tys(app));
     expr::reset_error_classes();
+    expr::set_emits_app(false);
 
     // Hand-written runtime — copied verbatim under `app/v2/`.
     // Emitted FIRST so the transpiled framework runtime files can
@@ -503,6 +504,7 @@ func main() {\n\
             }
         }
 
+        expr::set_emits_app(true);
         for lc in &lowered_models {
             let class_text = match library::emit_library_class_with_registry(lc, &variadic_ctors, &ar_chain) {
                 Ok(s) => s,

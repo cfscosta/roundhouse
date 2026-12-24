@@ -1220,3 +1220,143 @@ func TestNullableCase(t *testing.T) {
 }
 "#);
 }
+
+#[test]
+#[ignore]
+fn or_keeps_a_zero_or_empty_left() {
+    let app = emit_and_run::real_blog()
+        .edit(
+            "db/schema.rb",
+            "  create_table \"articles\"",
+            "  create_table \"notes\", force: :cascade do |t|\n    t.string \"name\", null: false\n    t.string \"nick\"\n    t.integer \"qty\", null: false, default: 0\n    t.boolean \"on\"\n  end\n\n  create_table \"articles\"",
+        )
+        .write(
+            "app/models/note.rb",
+            r##"class Note < ApplicationRecord
+  def bump
+    @bumped = "ran"
+    "fb"
+  end
+
+  def zero_or
+    x = name.length - name.length
+    x || 42
+  end
+
+  def kept_runs_nothing
+    x = name.length
+    y = x || bump.length
+    "#{y}#{@bumped}"
+  end
+
+  def empty_or
+    x = name[0, 0].to_s
+    x || "fallback"
+  end
+
+  def past_end_or
+    name[9] || "z"
+  end
+
+  def float_or
+    x = 0.0
+    x || 1.5
+  end
+
+  def qty_or
+    qty || 9
+  end
+
+  def unread_fallback
+    other = 5
+    qty || other
+  end
+
+  def nick_or
+    nick || bump
+  end
+
+  def on_or
+    on || "off"
+  end
+
+  def hash_or
+    h = { "a" => 0, "b" => 2 }
+    "#{h["a"] || 42} #{h["z"] || 42}"
+  end
+
+  def text_or
+    h = { "a" => "", "b" => "x" }
+    "[#{h["a"] || "none"}] [#{h["z"] || "none"}]"
+  end
+
+  def flag_or
+    h = { "a" => false, "b" => true }
+    h["a"] || true
+  end
+
+  def array_or
+    a = [0, 5]
+    "#{a[0] || 42} #{a[9] || 42} #{a[-1] || 42}"
+  end
+
+  def maybe_or
+    x = name.length > 2 ? 0 : nil
+    x || 42
+  end
+end
+"##,
+        );
+    assert_probe_passes(app, "TestOrKeepsZero", r#"package v2
+
+import (
+	"fmt"
+	"testing"
+)
+
+func TestOrKeepsZero(t *testing.T) {
+	check := func(name string, got, want interface{}) {
+		if got != want {
+			t.Errorf("%s: got %#v, want %#v", name, got, want)
+		}
+	}
+	n := &Note{Name: "Hi"}
+	check("zero", n.ZeroOr(), int64(0))
+	check("empty", n.EmptyOr(), "")
+	check("past the end", n.PastEndOr(), "z")
+	check("float", n.FloatOr(), 0.0)
+	check("qty", n.QtyOr(), int64(0))
+	check("unread", n.UnreadFallback(), int64(0))
+	check("on", n.OnOr(), "off")
+	check("hash", n.HashOr(), "0 42")
+	check("text", n.TextOr(), "[] [none]")
+	check("flag", n.FlagOr(), true)
+	check("array", n.ArrayOr(), "0 42 5")
+	check("maybe nil", n.MaybeOr(), int64(42))
+	check("maybe 0", (&Note{Name: "Hiya"}).MaybeOr(), int64(0))
+	n.KeptRunsNothing()
+	check("kept", fmt.Sprint(n.Bumped), fmt.Sprint((&Note{}).Bumped))
+	n.Nick = OptString("")
+	check("nick", n.NickOr(), "")
+	check("kept", fmt.Sprint(n.Bumped), fmt.Sprint((&Note{}).Bumped))
+	n.Nick = nil
+	check("no nick", n.NickOr(), "fb")
+	check("ran", fmt.Sprint(n.Bumped), "ran")
+}
+"#);
+}
+
+#[test]
+fn or_on_a_string_that_may_be_nil_is_reported() {
+    let reports = |body: &str| {
+        let model = format!("class Note < ApplicationRecord\n  def label\n    {body}\n  end\nend\n");
+        let schema = "ActiveRecord::Schema.define do\n  create_table \"notes\" do |t|\n    t.string \"name\", null: false\n  end\nend\n";
+        let tree = [("db/schema.rb", schema), ("app/models/note.rb", &model)].map(|(p, s)| (p.into(), s.as_bytes().to_vec()));
+        let mut app = roundhouse::ingest::ingest_app_from_tree(tree.into_iter().collect()).expect("ingest");
+        roundhouse::session::analyze_and_lower(&mut app);
+        let (_, diagnostics) = roundhouse::emit::diagnostics::scope(|| go::emit(&app));
+        diagnostics.iter().filter(|d| d.message.contains("`||` on a String")).count()
+    };
+    assert_eq!(reports("x = name.length > 2 ? \"\" : nil\n    x || \"none\""), 1);
+    assert_eq!(reports("name || \"none\""), 0);
+}

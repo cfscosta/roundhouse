@@ -486,43 +486,15 @@ pub(super) fn emit_expr(ctx: &EmitCtx, e: &Expr) -> String {
         }
         ExprNode::BoolOp { op, left, right, .. } => {
             use crate::expr::BoolOpKind;
-            // Ruby `||` returns the first truthy operand; Go's `||`
-            // requires bool operands. For non-bool operand types
-            // (`slots[k] || ""`, `attrs["id"] || 0`, …), use `cmp.Or`
-            // (Go 1.22+) which returns the first non-zero value.
-            // Trigger when EITHER side is a known primitive (Str, Sym,
-            // Int, Float). Both-Bool falls through to Go's bool `||`.
-            // Both-Untyped also falls through (no signal that either
-            // is meant numerically); the catch-all `||` emit there
-            // still produces invalid Go for now but the case isn't
-            // observed in framework Ruby today.
             if matches!(op, BoolOpKind::Or) {
-                let primitive_kind = |t: &Option<Ty>| {
-                    matches!(t, Some(Ty::Str | Ty::Sym | Ty::Int | Ty::Float))
-                };
-                // A conditional whose branches are both non-nil scalars is
-                // truthy in Ruby whichever runs, 0 and "" included, so `||`
-                // never takes its fallback; `cmp.Or` would, on Go's zero.
-                if let ExprNode::If { then_branch, else_branch, .. } = &*left.node
-                    && primitive_kind(&then_branch.ty)
-                    && primitive_kind(&else_branch.ty)
-                {
-                    return emit_expr_as_value(ctx, left);
-                }
                 // A nullable column's pointer field: nil takes the fallback,
                 // any stored value (0 included) is itself, as in Ruby.
                 // Not with a nullable column on the right too: the function answers the left's scalar, and the right is a pointer.
                 if let Some(ptr) = nullable_read_go_ty(left)
                     && let Some(scalar) = ptr.strip_prefix('*')
-                    && (primitive_kind(&right.ty) || matches!(right.ty, Some(Ty::Bool)))
                     && nullable_read_go_ty(right).is_none()
                 {
-                    let right_go = match right.ty {
-                        Some(Ty::Str | Ty::Sym) => "string",
-                        Some(Ty::Int) => "int64",
-                        Some(Ty::Float) => "float64",
-                        _ => "bool",
-                    };
+                    let right_go = super::ty::go_ty_stub(right.ty.as_ref());
                     // Not the left's scalar when the right is another type: Ruby answers either, so Go holds both.
                     let result = if right_go == scalar { scalar } else { "interface{}" };
                     let set = if scalar == "bool" { "p != nil && *p" } else { "p != nil" };
@@ -541,12 +513,8 @@ pub(super) fn emit_expr(ctx: &EmitCtx, e: &Expr) -> String {
                         emit_expr_as_value(ctx, right)
                     );
                 }
-                if primitive_kind(&left.ty) || primitive_kind(&right.ty) {
-                    return format!(
-                        "cmp.Or({}, {})",
-                        emit_expr_as_value(ctx, left),
-                        emit_expr_as_value(ctx, right)
-                    );
+                if let Some(or) = emit_scalar_or(ctx, e, left, right) {
+                    return or;
                 }
                 let left_go = super::ty::go_ty_stub(left.ty.as_ref());
                 if left_go.starts_with("map[") || left_go.starts_with("[]") {
@@ -591,6 +559,8 @@ pub(super) fn emit_expr(ctx: &EmitCtx, e: &Expr) -> String {
                         let value = emit_expr_as_value(ctx, expr);
                         args.push(if is_time(expr) {
                             format!("RhTimeToS({value})")
+                        } else if matches!(&*expr.node, ExprNode::BoolOp { .. }) && is_boxed_scalar(expr.ty.as_ref()) {
+                            format!("RhNilBlank({value})")
                         } else {
                             value
                         });
@@ -676,6 +646,133 @@ pub(super) fn emit_expr(ctx: &EmitCtx, e: &Expr) -> String {
         ExprNode::Let { .. } => emit_expr_as_value(ctx, e),
         other => crate::emit::diagnostics::report_unsupported(e.span, "go2", other.kind_str(), ""),
     }
+}
+
+fn is_scalar(ty: Option<&Ty>) -> bool {
+    matches!(ty, Some(Ty::Str | Ty::Sym | Ty::Int | Ty::Float))
+}
+
+fn is_never_falsy(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::If { then_branch, else_branch, .. } => is_never_falsy(then_branch) && is_never_falsy(else_branch),
+        // Not the analyzer's String alone: a String's index read is nil past the end
+        ExprNode::Send { recv: Some(r), method, .. } if is_string_index(r, method.as_str()) => false,
+        _ => is_scalar(e.ty.as_ref()),
+    }
+}
+
+fn is_string_index(recv: &Expr, method: &str) -> bool {
+    matches!(method, "[]" | "slice" | "byteslice") && recv.ty.as_ref().is_some_and(Ty::is_stringish)
+}
+
+fn reads_local(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Var { .. });
+    e.node.for_each_child(&mut |c| found = found || reads_local(c));
+    found
+}
+
+fn emit_scalar_or(ctx: &EmitCtx, e: &Expr, left: &Expr, right: &Expr) -> Option<String> {
+    let left_boxed = is_boxed_scalar(left.ty.as_ref());
+    if !(is_never_falsy(left) || is_scalar(right.ty.as_ref()) || left_boxed) {
+        return None;
+    }
+    if is_never_falsy(left) && !reads_local(right) {
+        return Some(emit_expr_as_value(ctx, left));
+    }
+    let left_s = emit_expr_as_value(ctx, left);
+    let right_s = emit_expr_as_value(ctx, right);
+    let left_go = super::ty::go_ty_stub(left.ty.as_ref());
+    let right_go = super::ty::go_ty_stub(right.ty.as_ref());
+    // Not the bare literal: it boxes as Go's `int`, and a narrowed read asserts int64
+    let boxed_right = if right_go == "int64" && matches!(&*right.node, ExprNode::Lit { .. }) { format!("int64({right_s})") } else { right_s.clone() };
+    let core_go = left.ty.as_ref().and_then(union_non_nil_core).map(|t| super::ty::go_ty_stub(Some(t)));
+    let result = match &core_go {
+        Some(core) if *core == right_go => core.clone(),
+        _ => "interface{}".to_string(),
+    };
+    let fallback = if result == "interface{}" { &boxed_right } else { &right_s };
+
+    if is_never_falsy(left) {
+        // Not the left alone: a local only the right reads would be declared and unused, which Go rejects
+        return Some(format!("func() {result} {{ if v := {left_s}; true {{ return v }}; return {fallback} }}()"));
+    }
+    // Not the element's zero value for a miss: a stored 0 or "" is truthy
+    if let ExprNode::Send { recv: Some(r), method, args, .. } = &*left.node
+        && method.as_str() == "[]"
+        && args.len() == 1
+        && let Some(elem) = core_go.as_deref().filter(|go| matches!(*go, "string" | "int64" | "float64" | "bool"))
+    {
+        let recv_s = emit_expr_as_value(ctx, r);
+        let index_s = emit_expr_as_value(ctx, &args[0]);
+        let truthy = if elem == "bool" { " && v" } else { "" };
+        match r.ty.as_ref().and_then(union_non_nil_core) {
+            // Not a nilable String element: the map holds its nil as "", as a String local does
+            Some(Ty::Hash { value, .. }) if super::ty::go_ty_stub(Some(value)) == elem && union_non_nil_core(value) == Some(&**value) => {
+                return Some(format!("func() {result} {{ if v, ok := {recv_s}[{index_s}]; ok{truthy} {{ return v }}; return {fallback} }}()"));
+            }
+            Some(Ty::Array { elem: element }) if matches!(args[0].ty, Some(Ty::Int)) && super::ty::go_ty_stub(Some(element)) == elem => {
+                let hit = if elem == "bool" { "_rh_i >= 0 && _rh_i < int64(len(_rh_a)) && _rh_a[_rh_i]" } else { "_rh_i >= 0 && _rh_i < int64(len(_rh_a))" };
+                return Some(format!(
+                    "func() {result} {{ _rh_a, _rh_i := {recv_s}, int64({index_s}); if _rh_i < 0 {{ _rh_i += int64(len(_rh_a)) }}; if {hit} {{ return _rh_a[_rh_i] }}; return {fallback} }}()"
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Some(match left_go.as_str() {
+        "string" => {
+            warn_empty_string_or(e, left, right);
+            // Not `cmp.Or` for a right that runs something: Go evaluates both arguments
+            if result == "string" && is_plain_operand(right) {
+                format!("cmp.Or({left_s}, {right_s})")
+            } else {
+                format!("func() {result} {{ if v := {left_s}; v != \"\" {{ return v }}; return {fallback} }}()")
+            }
+        }
+        "bool" => format!("func() {result} {{ if v := {left_s}; v {{ return v }}; return {fallback} }}()"),
+        "interface{}" => match &core_go {
+            Some(core) if left_boxed && *core == result => {
+                // Not one assertion for a number: a caller's literal boxes as Go's `int`
+                let kept = match core.as_str() {
+                    "int64" => "case int64: return v; case int: return int64(v)",
+                    "float64" => "case float64: return v; case int64: return float64(v); case int: return float64(v)",
+                    _ => "case bool: if v { return v }",
+                };
+                format!("func() {result} {{ switch v := any({left_s}).(type) {{ {kept} }}; return {fallback} }}()")
+            }
+            _ if is_plain_operand(right) => format!("RhOr({left_s}, {boxed_right})"),
+            _ => format!("func() interface{{}} {{ if v := {left_s}; RhTruthy(v) {{ return v }}; return {boxed_right} }}()"),
+        },
+        _ => return None,
+    })
+}
+
+fn warn_empty_string_or(e: &Expr, left: &Expr, right: &Expr) {
+    let helper = matches!(&*left.node, ExprNode::Send { recv: Some(r), .. } if matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "ViewHelpers")));
+    // Not a one-character read: a present one is never empty, so "" is only its nil
+    let one_char = matches!(&*left.node, ExprNode::Send { recv: Some(r), method, args, .. }
+        if is_string_index(r, method.as_str()) && args.len() == 1 && matches!(args[0].ty, Some(Ty::Int)));
+    let to_empty = matches!(&*right.node, ExprNode::Lit { value: Literal::Str { value } } if value.is_empty());
+    if helper || one_char || to_empty || e.span.is_synthetic() || !EMITS_APP.with(std::cell::Cell::get) {
+        return;
+    }
+    let mut d = crate::diagnostic::Diagnostic::unsupported(
+        e.span,
+        Some(crate::ident::Symbol::from("go2")),
+        "`||` on a String that may be nil",
+        "Go holds that nil as an empty String, so an empty String takes the fallback too, where Ruby keeps it",
+    );
+    d.severity = crate::diagnostic::Severity::Warning;
+    crate::emit::diagnostics::push(d);
+}
+
+thread_local! {
+    static EMITS_APP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn set_emits_app(app: bool) {
+    EMITS_APP.with(|c| c.set(app));
 }
 
 // Not the zero value for nil, as a String's "" is: 0, 0.0 and false are values of their own, so the value travels as `interface{}`
@@ -2313,6 +2410,9 @@ pub(super) fn emit_send(
             }
             if is_time(r) {
                 return format!("RhTimeToS({recv_s})");
+            }
+            if matches!(&*r.node, ExprNode::BoolOp { .. }) && is_boxed_scalar(r.ty.as_ref()) {
+                return format!("fmt.Sprintf(\"%v\", RhNilBlank({recv_s}))");
             }
             return match r.ty.as_ref() {
                 Some(Ty::Str | Ty::Sym) => recv_s,
