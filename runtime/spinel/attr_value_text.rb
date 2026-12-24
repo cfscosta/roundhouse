@@ -38,5 +38,22 @@ module ActionView
       end
       tokens.join(" ")
     end
+
+    # Rails' rule for a value under `data:`: what is not a String, a Symbol or a number is its JSON, which a Stimulus
+    # value reads. Under `aria:` a list or a Hash is the tokens a `class:` one is.
+    def self.nested_attr_text(name, v)
+      if name.start_with?("aria-")
+        return attr_value_text(name, v.is_a?(Hash) ? [v] : v)
+      end
+      return ActiveSupport::JSON.encode(v) if v.is_a?(Array) || v.is_a?(Hash) || v.is_a?(Time)
+      v.to_s
+    end
+
+    # The shared one, over a Time's own text with its milliseconds, which `to_s` drops and `time_field` writes.
+    def self.temporal_attr(name, kind, value)
+      return "" if value.nil?
+      text = temporal_text(kind, value.is_a?(Time) ? value.strftime("%Y-%m-%d %H:%M:%S.%L") : value.to_s)
+      text == "" ? "" : " #{name}=\"#{html_escape(text)}\""
+    end
   end
 end

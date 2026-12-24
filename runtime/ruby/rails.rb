@@ -246,6 +246,10 @@ module Rails
     Application.new
   end
 
+  def self.backtrace_cleaner
+    BacktraceCleaner.new
+  end
+
   # Rails' `Rails.configuration`, the application's config.
   def self.configuration
     Rails.application.config
@@ -736,6 +740,12 @@ module Rails
     # it once it drains jobs. With no file, or no task that runs in
     # process, there is nothing to start.
     def start_recurring_tasks
+      nil
+    end
+
+    # `Rails.application.load_seed` runs the app's `db/seeds.rb`. Default is a
+    # no-op; apps that emit `db/seeds.rb` reopen this method to run `Seeds.run`.
+    def load_seed
       nil
     end
 

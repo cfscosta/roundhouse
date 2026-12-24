@@ -206,10 +206,18 @@ mod core_ext_calls;
 mod form_choice_fields_app;
 #[path = "spinel_toolchain/form_choice_fields.rs"]
 mod form_choice_fields;
+#[path = "support/temporal_fields_app.rs"]
+mod temporal_fields_app;
+#[path = "spinel_toolchain/temporal_fields.rs"]
+mod temporal_fields;
 #[path = "support/to_json_escapes_app.rs"]
 mod to_json_escapes_app;
 #[path = "spinel_toolchain/to_json_escapes.rs"]
 mod to_json_escapes;
+#[path = "support/data_attribute_app.rs"]
+mod data_attribute_app;
+#[path = "spinel_toolchain/data_attribute_values.rs"]
+mod data_attribute_values;
 #[path = "support/helper_escaping_app.rs"]
 mod helper_escaping_app;
 #[path = "spinel_toolchain/helper_escaping.rs"]

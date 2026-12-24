@@ -17,13 +17,23 @@
 module ActiveRecord
   class Base
     def as_json(options = {})
+      opts = options.is_a?(Hash) ? options : {}
+      only_opt = opts.key?(:only) ? opts[:only] : opts["only"]
+      except_opt = opts.key?(:except) ? opts[:except] : opts["except"]
+      methods_opt = opts.key?(:methods) ? opts[:methods] : opts["methods"]
+      include_opt = opts.key?(:include) ? opts[:include] : opts["include"]
+
       names =
-        if options && options[:only]
-          options[:only].map { |n| n.to_s }
+        if !only_opt.nil?
+          Array(only_opt).map(&:to_s)
         else
-          (self.class.schema_columns + self.class.schema_attribute_api_names).map { |n| n.to_s }
+          (self.class.schema_columns + self.class.schema_attribute_api_names).map(&:to_s)
         end
-      declared = self.class.schema_attribute_api_names.map { |n| n.to_s }
+      unless except_opt.nil?
+        excluded = Array(except_opt).map(&:to_s)
+        names = names.reject { |n| excluded.include?(n) }
+      end
+      declared = self.class.schema_attribute_api_names.map(&:to_s)
       h = {}
       # A column a partial `select` left out is not among Rails'
       # `attribute_names`, so it gets no key and its reader, which
@@ -49,11 +59,57 @@ module ActiveRecord
           # Date-only JSON is YYYY-MM-DD. DateTime is a distinct
           # timestamp domain despite being a Ruby subclass of Date.
           # Not the Time itself: Rails' as_json answers each value as JSON reads it, a Time as `xmlschema(3)`.
-          h[n] = value.instance_of?(Date) ? value.iso8601 : (value.is_a?(Time) ? ActiveSupport::JSON.time_json(value) : value)
+          h[n] = _as_json_value(value)
+        end
+      end
+      unless methods_opt.nil?
+        Array(methods_opt).each do |m|
+          m_name = m.to_s
+          h[m_name] = _as_json_value(send(m)) if respond_to?(m)
+        end
+      end
+      unless include_opt.nil?
+        _as_json_include_pairs(include_opt).each do |assoc_name, sub_opts|
+          next unless respond_to?(assoc_name)
+          assoc_val = send(assoc_name)
+          h[assoc_name.to_s] = if assoc_val.nil?
+            nil
+          elsif assoc_val.is_a?(ActiveRecord::Base)
+            sub_opts.empty? ? assoc_val.as_json : assoc_val.as_json(sub_opts)
+          elsif assoc_val.respond_to?(:to_a) && !assoc_val.is_a?(Hash)
+            assoc_val.to_a.map { |rec| rec.respond_to?(:as_json) ? (sub_opts.empty? ? rec.as_json : rec.as_json(sub_opts)) : _as_json_value(rec) }
+          elsif assoc_val.respond_to?(:as_json)
+            sub_opts.empty? ? assoc_val.as_json : assoc_val.as_json(sub_opts)
+          else
+            _as_json_value(assoc_val)
+          end
         end
       end
       h
     end
+
+    def _as_json_value(value)
+      if value.instance_of?(Date)
+        value.iso8601
+      elsif value.is_a?(Time)
+        ActiveSupport::JSON.time_json(value)
+      else
+        value
+      end
+    end
+    private :_as_json_value
+
+    def _as_json_include_pairs(include_opt)
+      case include_opt
+      when Hash
+        include_opt.map { |k, v| [k, v.is_a?(Hash) ? v : {}] }
+      when Array
+        include_opt.flat_map { |item| _as_json_include_pairs(item) }
+      else
+        [[include_opt, {}]]
+      end
+    end
+    private :_as_json_include_pairs
 
     # The shared runtime's super(only:) seam reads raw storage and
     # already handles timestamp JSON. Native Date must instead follow

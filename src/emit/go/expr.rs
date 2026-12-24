@@ -1571,7 +1571,9 @@ pub(super) fn emit_send(
     // `Send { recv: a, method: "==", args: [b] }`. Emit them infix.
     if let (Some(r), Some(op)) = (recv, binary_op(method)) {
         if args.len() == 1 {
-            let lhs = emit_expr(ctx, r);
+            let bare = emit_expr(ctx, r);
+            let lhs = crate::emit::shared::operand::grouped_operand(method, r, false, bare.clone());
+            let grouped_rhs = crate::emit::shared::operand::grouped_operand(method, &args[0], true, args_s[0].clone());
             // An ordering against a nullable column reads its value
             // (callers test nil first), and an Integer side widens to
             // float64 against a Float literal bound: Go compares neither
@@ -1581,7 +1583,7 @@ pub(super) fn emit_send(
                 let int_lhs = nullable_field_go_ty(r).as_deref() == Some("*int64") || matches!(r.ty.as_ref(), Some(Ty::Int));
                 let float_rhs = matches!(&*args[0].node, ExprNode::Lit { value: Literal::Float { .. } });
                 let lhs_v = if int_lhs && float_rhs { format!("float64({lhs_v})") } else { lhs_v };
-                return format!("{lhs_v} {op} {}", args_s[0]);
+                return format!("{lhs_v} {op} {grouped_rhs}");
             }
             // A number column against a Float literal (numericality's
             // `equal_to:` / `other_than:`): an Integer side widens as for an
@@ -1654,7 +1656,10 @@ pub(super) fn emit_send(
                     format!("({rhs} == nil || {lhs} != *{rhs})")
                 };
             }
-            return format!("{lhs} {} {}", op, args_s[0]);
+            if let Some(divides) = crate::emit::shared::operand::floors(method, r, &args[0]) {
+                return format!("{}({}, {})", if divides { "RhFloorDiv" } else { "RhFloorMod" }, bare, args_s[0]);
+            }
+            return format!("{lhs} {op} {grouped_rhs}");
         }
     }
 
@@ -4776,7 +4781,7 @@ fn static_is_a(r: &Expr, r_s: &str, class: &str) -> Option<String> {
 /// pointer, so unbox it (nil stays nil). Keyed by name because these
 /// are hand-written runtime functions, not LibraryClass methods with
 /// a param table.
-const UNTYPED_ARG_HELPERS: &[&str] = &["encode_value", "optional_value_attr", "value_attr", "color_value_attr", "color_field_value_attr", "datetime_local_value_attr"];
+const UNTYPED_ARG_HELPERS: &[&str] = &["encode_value", "optional_value_attr", "value_attr", "color_value_attr", "color_field_value_attr", "datetime_local_value_attr", "temporal_attr"];
 
 /// Unbox a nullable-column argument at an `interface{}` seam, in
 /// place — the call itself still renders through the normal path (its

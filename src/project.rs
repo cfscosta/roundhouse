@@ -30,7 +30,7 @@ use zip::write::SimpleFileOptions;
 
 use crate::App;
 use crate::emit::{self, EmittedFile};
-use crate::gems::{DEMAND_REQUIRES, GEM_REQUIRES, Marker, VARIATION_MARKER, compiler_runtime_gems};
+use crate::gems::{DEMAND_REQUIRES, GEM_REQUIRES, LOCKED_COMPANIONS, Marker, VARIATION_MARKER, compiler_runtime_gems};
 use crate::ingest::ingest_app;
 
 pub use crate::build_target::{BuildTarget, ParamBindCapability};
@@ -1496,7 +1496,7 @@ fn report_roda_form_fields(app: &App, target: BuildTarget) {
             return;
         }
         if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
-            && matches!(method.as_str(), "color_field" | "datetime_local_field" | "datetime_field")
+            && matches!(method.as_str(), "color_field" | "datetime_local_field" | "datetime_field" | "date_field" | "month_field" | "week_field" | "time_field")
             && names_builder(recv, builders)
             && !e.span.is_synthetic()
         {
@@ -1533,7 +1533,7 @@ fn report_roda_form_fields(app: &App, target: BuildTarget) {
 /// `form.datetime_local_field` on a datetime or date column formats the
 /// column's text (`ViewHelpers.datetime_local_value_attr`), which starts
 /// `YYYY-MM-DD HH:MM:SS` on the targets measured against Rails 8.1.4:
-/// the ruby family, Crystal, Go and Python (a datetime column; an app with
+/// the ruby family, Spinel, Crystal, Go and Python (a datetime column; an app with
 /// a Date-only column is refused off the ruby family before this, by
 /// `reject_unsupported_dates`). TypeScript's record reads the
 /// column as a `Date`, whose text is not that (`Sun Nov 01 2026 …`, in
@@ -1547,19 +1547,21 @@ fn report_datetime_local_reads(app: &App, target: BuildTarget) {
             | BuildTarget::Ruby
             | BuildTarget::Jruby
             | BuildTarget::Roda
+            | BuildTarget::Spinel
             | BuildTarget::Futamura
-            | BuildTarget::Crystal
-            | BuildTarget::Go
-            | BuildTarget::Python
     ) {
         return;
     }
-    for span in crate::analyze::datetime_local_time_reads(app) {
+    let measured = matches!(target, BuildTarget::Crystal | BuildTarget::Go | BuildTarget::Python);
+    for (span, method, ruby_only) in crate::analyze::datetime_local_time_reads(app) {
+        if measured && !ruby_only {
+            continue;
+        }
         emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
             span,
             Some(crate::ident::Symbol::from(target.as_str())),
             "form builder field",
-            "`form.datetime_local_field` on a datetime or date column: this target's record doesn't read the column as the text the lowering formats into Rails' value",
+            format!("`form.{method}` on a datetime or date column: this target's record doesn't read the column as the text the lowering formats into Rails' value"),
         ));
     }
 }
@@ -6659,6 +6661,8 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    apply_database_config_options(&mut files, app);
+    apply_seeds_boot_require(&mut files);
     // paper_trail hooks deeply into ActiveRecord internals; ship Roundhouse's
     // pure-Ruby `runtime/gems/paper_trail` package on Ruby/JRuby trees.
     apply_ruby_gem_package(&mut files, app, "paper_trail")?;
@@ -6750,7 +6754,7 @@ fn ruby_family_runtime_files(
     rack_mounts::apply(&mut files, app, true)?;
     apply_cable_strip(&mut files, app)?;
     apply_makefile_test_list_stems(&mut files, &test_stems);
-    apply_runtime_gem_wiring(&mut files, app)?;
+    apply_runtime_gem_wiring(&mut files, app, flavor)?;
     apply_lock_gated_gem_wiring(&mut files, app)?;
     // The general unknown-gem fallback remains CRuby-only. Extension facts
     // above explicitly select native gems for both Ruby-family targets.
@@ -8876,6 +8880,105 @@ fn apply_database_pool_sizes(files: &mut [(String, String)], app: &App) {
         }
         generated.push_str(&format!("{indent}end\n{indent}{TAIL_MARK}"));
         content.replace_range(mark..end, &generated);
+    }
+}
+
+/// Inject `config/database.yml`'s primary `timeout:` and `pragmas:` options
+/// into `runtime/active_record_db_config_cruby.rb` (for `HashConfig#configuration_hash`)
+/// and `runtime/db*.rb` (for SQLite's `busy_handler_timeout`).
+fn apply_database_config_options(files: &mut [(String, String)], app: &App) {
+    if !app.database_timeouts.is_empty() || !app.database_pragma_options.is_empty() {
+        const MARK: &str = "# >>> generated: database-config-options\n";
+        const TAIL_MARK: &str = "# <<< generated: database-config-options\n";
+        let mut envs: Vec<String> = app
+            .database_timeouts
+            .iter()
+            .map(|(e, _)| e.clone())
+            .chain(app.database_pragma_options.iter().map(|(e, _)| e.clone()))
+            .collect();
+        envs.sort();
+        envs.dedup();
+        for (path, content) in files.iter_mut() {
+            if path != "runtime/active_record_db_config_cruby.rb" {
+                continue;
+            }
+            let Some(mark) = content.find(MARK) else { continue };
+            let line_start = content[..mark].rfind('\n').map_or(0, |i| i + 1);
+            let indent = content[line_start..mark].to_string();
+            let Some(rel_end) = content[mark..].find(TAIL_MARK) else { continue };
+            let end = mark + rel_end + TAIL_MARK.len();
+            let mut generated = format!("{MARK}{indent}case env\n");
+            for env in &envs {
+                let names = if env == "development" {
+                    format!("{}, \"\"", crate::emit::ruby::expr::ruby_str_literal(env))
+                } else {
+                    crate::emit::ruby::expr::ruby_str_literal(env)
+                };
+                generated.push_str(&format!("{indent}when {names}\n"));
+                if let Some((_, timeout)) = app.database_timeouts.iter().find(|(e, _)| e == env) {
+                    generated.push_str(&format!("{indent}  opts[:timeout] = {timeout}\n"));
+                }
+                if let Some((_, pragmas)) = app.database_pragma_options.iter().find(|(e, _)| e == env) {
+                    let pairs: Vec<String> = pragmas
+                        .iter()
+                        .map(|(k, v)| {
+                            let val = match v {
+                                crate::database::PragmaValue::Bool(b) => b.to_string(),
+                                crate::database::PragmaValue::Int(n) => n.to_string(),
+                                crate::database::PragmaValue::Str(s) => crate::emit::ruby::expr::ruby_str_literal(s),
+                            };
+                            format!("{} => {val}", crate::emit::ruby::expr::ruby_str_literal(k))
+                        })
+                        .collect();
+                    generated.push_str(&format!("{indent}  opts[:pragmas] = {{ {} }}\n", pairs.join(", ")));
+                }
+            }
+            generated.push_str(&format!("{indent}end\n{indent}{TAIL_MARK}"));
+            content.replace_range(mark..end, &generated);
+        }
+    }
+    if !app.database_timeouts.is_empty() {
+        const MARK: &str = "# >>> generated: database-timeout\n";
+        const TAIL_MARK: &str = "# <<< generated: database-timeout\n";
+        for (path, content) in files.iter_mut() {
+            if !path.starts_with("runtime/db") || !path.ends_with(".rb") {
+                continue;
+            }
+            let Some(mark) = content.find(MARK) else { continue };
+            let line_start = content[..mark].rfind('\n').map_or(0, |i| i + 1);
+            let indent = content[line_start..mark].to_string();
+            let Some(rel_end) = content[mark..].find(TAIL_MARK) else { continue };
+            let end = mark + rel_end + TAIL_MARK.len();
+            let mut generated = format!("{MARK}{indent}case Rails.env_name.to_s\n");
+            for (env, ms) in &app.database_timeouts {
+                let names = if env == "development" {
+                    format!("{}, \"\"", crate::emit::ruby::expr::ruby_str_literal(env))
+                } else {
+                    crate::emit::ruby::expr::ruby_str_literal(env)
+                };
+                generated.push_str(&format!("{indent}when {names}\n{indent}  busy_timeout = {ms}\n"));
+            }
+            generated.push_str(&format!("{indent}end\n{indent}{TAIL_MARK}"));
+            content.replace_range(mark..end, &generated);
+        }
+    }
+}
+
+/// Require `db/seeds.rb` from `boot.rb` when the app ships seeds, so
+/// `Rails.application.load_seed` reaches `Seeds.run` in both serving and tests.
+fn apply_seeds_boot_require(files: &mut [(String, String)]) {
+    if !files.iter().any(|(p, _)| p == "db/seeds.rb") {
+        return;
+    }
+    let req = "require_relative \"db/seeds\"\n";
+    let anchor = "require_relative \"app/models\"\n";
+    for (path, boot) in files.iter_mut() {
+        if path != "boot.rb" || boot.contains(req) {
+            continue;
+        }
+        if let Some(at) = boot.find(anchor) {
+            boot.insert_str(at + anchor.len(), req);
+        }
     }
 }
 
@@ -11052,7 +11155,41 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // `Observable` is `require "observer"`, which `SPINEL_LACKS` keeps
         // out of the spinel boot.rb. `URI::MailTo` is omitted by spinel's
         // `packages/uri`.
-        return if matches!(name, "JSON::GeneratorError" | "Observable" | "URI::MailTo") {
+        return if matches!(
+            name,
+            "JSON::GeneratorError"
+                | "Observable"
+                | "URI::MailTo"
+                | "Date::Infinity"
+                | "Net::HTTPAccepted"
+                | "Net::HTTPNoContent"
+                | "Net::HTTPPartialContent"
+                | "Net::HTTPMovedPermanently"
+                | "Net::HTTPFound"
+                | "Net::HTTPSeeOther"
+                | "Net::HTTPNotModified"
+                | "Net::HTTPTemporaryRedirect"
+                | "Net::HTTPPermanentRedirect"
+                | "Net::HTTPBadRequest"
+                | "Net::HTTPUnauthorized"
+                | "Net::HTTPForbidden"
+                | "Net::HTTPNotFound"
+                | "Net::HTTPMethodNotAllowed"
+                | "Net::HTTPNotAcceptable"
+                | "Net::HTTPRequestTimeout"
+                | "Net::HTTPConflict"
+                | "Net::HTTPGone"
+                | "Net::HTTPPreconditionFailed"
+                | "Net::HTTPPayloadTooLarge"
+                | "Net::HTTPUnprocessableEntity"
+                | "Net::HTTPUnprocessableContent"
+                | "Net::HTTPTooManyRequests"
+                | "Net::HTTPInternalServerError"
+                | "Net::HTTPNotImplemented"
+                | "Net::HTTPBadGateway"
+                | "Net::HTTPServiceUnavailable"
+                | "Net::HTTPGatewayTimeout"
+        ) {
             Some("bundled_constant")
         } else {
             None
@@ -11076,6 +11213,16 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "Net::HTTPClientException" | "Net::HTTPFatalError" | "Net::ProtocolError"
         | "Net::ProtoFatalError" | "Net::ProtoServerError" | "Net::ProtoRetriableError"
         | "Net::WriteTimeout" | "Net::HTTPInformation" | "Net::HTTPClientError" | "Net::HTTPServerError"
+        | "Net::HTTPCreated" | "Net::HTTPAccepted" | "Net::HTTPNoContent" | "Net::HTTPPartialContent"
+        | "Net::HTTPMovedPermanently" | "Net::HTTPFound" | "Net::HTTPSeeOther" | "Net::HTTPNotModified"
+        | "Net::HTTPTemporaryRedirect" | "Net::HTTPPermanentRedirect"
+        | "Net::HTTPBadRequest" | "Net::HTTPUnauthorized" | "Net::HTTPForbidden" | "Net::HTTPNotFound"
+        | "Net::HTTPMethodNotAllowed" | "Net::HTTPNotAcceptable" | "Net::HTTPRequestTimeout"
+        | "Net::HTTPConflict" | "Net::HTTPGone" | "Net::HTTPPreconditionFailed" | "Net::HTTPPayloadTooLarge"
+        | "Net::HTTPUnprocessableEntity" | "Net::HTTPUnprocessableContent" | "Net::HTTPTooManyRequests"
+        | "Net::HTTPInternalServerError" | "Net::HTTPNotImplemented" | "Net::HTTPBadGateway"
+        | "Net::HTTPServiceUnavailable" | "Net::HTTPGatewayTimeout"
+        | "Date::Infinity"
         // `packages/strscan` and `packages/zlib` on spinel; no strict runtime carries either.
         | "StringScanner" | "Zlib::GzipWriter" | "Zlib::Deflate" | "Zlib::GzipReader" | "Zlib::Error"
         | "Zlib::BEST_COMPRESSION" | "Zlib::MAX_WBITS" | "Zlib::FINISH"
@@ -11856,9 +12003,17 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         // and Spinel (`spinel-nokogiri`), while `Loofah::VERSION` and
         // `Rails::HTML::Sanitizer::VERSION` exist only on Ruby/JRuby.
         if let crate::expr::ExprNode::Const { path } = &*expr.node {
-            let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect();
+            let rooted = matches!(path.first().map(|s| s.as_str()), Some("" | "Object"));
+            let app_defines_const = |owner: &str, name: &str| -> bool {
+                let suffix = format!("::{owner}");
+                let matches_owner = |cls: &str| cls == owner || (!rooted && cls.ends_with(&suffix));
+                app.library_classes
+                    .iter()
+                    .any(|c| matches_owner(c.name.0.as_str()) && c.constants.iter().any(|(k, _)| k.as_str() == name))
+            };
+            let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| matches!(*s, "" | "Object")).collect();
             match segs.as_slice() {
-                ["Nokogiri", "VERSION"] if !matches!(target, "jruby" | "spinel") => {
+                ["Nokogiri", "VERSION"] if !matches!(target, "jruby" | "spinel") && !app_defines_const("Nokogiri", "VERSION") => {
                     emit::diagnostics::report_unsupported(
                         expr.span,
                         target,
@@ -11866,7 +12021,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                         format!("Nokogiri::VERSION is a gem version constant, which the {target} runtime does not supply"),
                     );
                 }
-                ["Loofah", "VERSION"] if target != "jruby" => {
+                ["Loofah", "VERSION"] if target != "jruby" && !app_defines_const("Loofah", "VERSION") => {
                     emit::diagnostics::report_unsupported(
                         expr.span,
                         target,
@@ -11874,12 +12029,29 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                         format!("Loofah::VERSION is a gem version constant, which the {target} runtime does not supply"),
                     );
                 }
-                ["Rails", "HTML", "Sanitizer", "VERSION"] if target != "jruby" => {
+                ["Rails", "HTML", "Sanitizer", "VERSION"] if target != "jruby" && !app_defines_const("Rails::HTML::Sanitizer", "VERSION") => {
                     emit::diagnostics::report_unsupported(
                         expr.span,
                         target,
                         "bundled_constant",
                         format!("Rails::HTML::Sanitizer::VERSION is a gem version constant, which the {target} runtime does not supply"),
+                    );
+                }
+                ["BigDecimal", mode @ (
+                    "ROUND_UP"
+                    | "ROUND_DOWN"
+                    | "ROUND_HALF_UP"
+                    | "ROUND_HALF_DOWN"
+                    | "ROUND_HALF_EVEN"
+                    | "ROUND_CEILING"
+                    | "ROUND_FLOOR"
+                    | "ROUND_MODE"
+                )] if target != "jruby" && !app_defines_const("BigDecimal", mode) => {
+                    emit::diagnostics::report_unsupported(
+                        expr.span,
+                        target,
+                        "bundled_constant",
+                        format!("BigDecimal::{mode} is a bundled bigdecimal constant, which the {target} runtime does not supply"),
                     );
                 }
                 _ => {}
@@ -13803,6 +13975,8 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // is read in later, by `ruby_family_runtime_files`.
     apply_database_pragmas(&mut files, app);
     apply_database_pool_sizes(&mut files, app);
+    apply_database_config_options(&mut files, app);
+    apply_seeds_boot_require(&mut files);
     apply_database_routes(&mut files, app);
     apply_attachable_locate(&mut files, app);
     // Same reason: both lanes require `runtime/job_registry.rb`.
@@ -13831,7 +14005,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // it has to read the FINAL file set, not the fixture.
     apply_makefile_asset_list(&mut files, app);
     apply_makefile_stylesheet_list(&mut files, app);
-    apply_test_gem_wiring(&mut files);
+    apply_test_gem_wiring(&mut files, app.gem_lock.as_ref());
     apply_spinel_sql_functions(&mut files, app)?;
     apply_pagination_demand(&mut files)?;
     apply_pagy_demand(&mut files, app)?;
@@ -14219,7 +14393,7 @@ fn patch_webmock_api_include(helper: &mut String) {
 /// the same behaviour built at its own transport seam; nothing here
 /// pretends otherwise. Same seam the tree already uses for sqlite3 and
 /// bcrypt.
-fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
+fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate::gems::Lockfile>) {
     // (marker a test body writes, gem, the require that gives it)
     //
     // WebMock is named as a CONSTANT (`WebMock.stub_request`), so the
@@ -14238,7 +14412,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 10] = [
+    const TEST_GEMS: [(Marker, &str, &str); 12] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -14264,6 +14438,8 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
         (Marker::Constant("OneLogin"), "ruby-saml", "onelogin/ruby-saml"),
         (Marker::Constant("Zip"), "rubyzip", "zip"),
         (Marker::Constant("Marcel"), "marcel", "marcel"),
+        (Marker::Constant("Net::SSH"), "net-ssh", "net/ssh"),
+        (Marker::Constant("Ed25519"), "ed25519", "ed25519"),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
@@ -14352,7 +14528,18 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
              # tree runs where the gems are NOT already installed.\n\
              group :test do\n",
         );
-        for (gem, _) in &needed {
+        let mut declared: Vec<&str> = needed.iter().map(|(gem, _)| *gem).collect();
+        for (gem, companions) in LOCKED_COMPANIONS {
+            if !declared.contains(gem) {
+                continue;
+            }
+            for companion in *companions {
+                if !declared.contains(companion) && lock.is_some_and(|l| l.has(companion)) {
+                    declared.push(companion);
+                }
+            }
+        }
+        for gem in &declared {
             if gemfile.contains(&format!("gem {gem:?}")) {
                 continue;
             }
@@ -14752,7 +14939,11 @@ fn ensure_runtime_gem_declaration(gemfile: &mut String, gem: &str, declaration: 
 /// seam — `spin_shape` swaps `runtime/bcrypt_facade.rb` for the real spin
 /// package and adds it to the manifest. This is the CRuby half of that
 /// same decision, which had no half until now.
-fn apply_runtime_gem_wiring(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+fn apply_runtime_gem_wiring(
+    files: &mut Vec<(String, String)>,
+    app: &App,
+    flavor: RubyFlavor,
+) -> Result<(), String> {
     // `app/` only. The runtime tree names several of these itself (the
     // façade lists all nine), and a scan that saw those would declare
     // every gem for every app — the same self-fulfilling wiring the
@@ -14769,6 +14960,23 @@ fn apply_runtime_gem_wiring(files: &mut Vec<(String, String)>, app: &App) -> Res
         });
         if demanded {
             needed.push(gem);
+        }
+    }
+    // The optional gems a demanded gem loads by itself, when the app's
+    // lockfile carries them (net-ssh's ed25519 key support). Published
+    // bcrypt_pbkdf 1.1.2 ships only MRI/native builds without a `-java`
+    // gem variant, which fails `jruby -S bundle install`, so keep it CRuby-only.
+    for (gem, companions) in LOCKED_COMPANIONS {
+        if !needed.contains(gem) {
+            continue;
+        }
+        for companion in *companions {
+            if flavor == RubyFlavor::JRuby && *companion == "bcrypt_pbkdf" {
+                continue;
+            }
+            if !needed.contains(companion) && app.gem_lock.as_ref().is_some_and(|lock| lock.has(companion)) {
+                needed.push(companion);
+            }
         }
     }
     // A project's extension rows, after the compiler's and in extension
@@ -14793,6 +15001,11 @@ fn apply_runtime_gem_wiring(files: &mut Vec<(String, String)>, app: &App) -> Res
         && !needed.contains(&"redis")
     {
         needed.push("redis");
+    }
+    if flavor == RubyFlavor::JRuby {
+        if let Some((_, gemfile)) = files.iter_mut().find(|(path, _)| path == "Gemfile") {
+            lift_out_of_test_group(gemfile, "bcrypt_pbkdf");
+        }
     }
     let gated = lock_gated_requires(app);
     if needed.is_empty() && gated.is_empty() {
@@ -17348,6 +17561,7 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
         }
     }
 
+    crate::spinel_signatures::loosen(&mut files);
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
 }
@@ -19659,7 +19873,7 @@ mod tests {
             ),
             ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
         ];
-        apply_test_gem_wiring(&mut files);
+        apply_test_gem_wiring(&mut files, None);
         let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
         assert!(
             !gemfile.contains("webmock"),
@@ -19671,7 +19885,7 @@ mod tests {
             "class ArticleTest < TestBase\n  def test_x\n    WebMock.stub_request(:get, \"/\")\n  end\nend\n"
                 .to_string();
         files[2].1 = "source \"https://rubygems.org\"\n".to_string();
-        apply_test_gem_wiring(&mut files);
+        apply_test_gem_wiring(&mut files, None);
         let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
         assert!(gemfile.contains("webmock"), "a test body's demand stands:\n{gemfile}");
     }
@@ -19687,7 +19901,7 @@ mod tests {
                 ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
                 ("Gemfile.lock".to_string(), "GEM\n".to_string()),
             ];
-            apply_test_gem_wiring(&mut files);
+            apply_test_gem_wiring(&mut files, None);
             files.iter().any(|(p, _)| p == "Gemfile.lock")
         };
         assert!(!test("WebMock.stub_request(:get, \"/\")\n"));
@@ -19893,6 +20107,8 @@ mod tests {
             ("JWT.encode({ a: 1 }, \"k\", \"HS256\")", "jwt"),
             ("RestClient.get(\"http://example.test\")", "rest-client"),
             ("WebAuthn.generate_user_id", "webauthn"),
+            ("Net::SSH.start(\"h\", \"u\") { |ssh| ssh.exec!(\"true\") }", "net-ssh"),
+            ("Ed25519::SigningKey.new(seed).verify_key", "ed25519"),
         ] {
             let mut files = vec![
                 ("test/test_helper.rb".to_string(), "require_relative \"../boot\"\n".to_string()),
@@ -19903,16 +20119,82 @@ mod tests {
                 ("app/models/article.rb".to_string(), format!("class Article\n  def x\n    {body}\n  end\nend\n")),
                 ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
             ];
-            apply_test_gem_wiring(&mut files);
+            apply_test_gem_wiring(&mut files, None);
             let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
             assert!(!gemfile_declares_outside_test_group(gemfile, gem), "{gem}: the test wiring alone: {gemfile}");
-            apply_runtime_gem_wiring(&mut files, &App::new()).unwrap();
+            apply_runtime_gem_wiring(&mut files, &App::new(), RubyFlavor::CRuby).unwrap();
             let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
             assert!(gemfile_declares_outside_test_group(gemfile, gem), "{gem}: {gemfile}");
             assert_eq!(gemfile.matches(&format!("gem {gem:?}")).count(), 1, "{gem}: declared once: {gemfile}");
             assert!(!gemfile.contains("group :test"), "{gem}: the emptied group stays: {gemfile}");
             assert!(!gemfile.contains("Test-only gems"), "{gem}: its comment stays: {gemfile}");
         }
+    }
+
+    /// net-ssh reads an ed25519 key only with ed25519 and bcrypt_pbkdf
+    /// installed, and no app body names either: an app naming `Net::SSH`
+    /// declares each companion its lockfile carries, and only those.
+    #[test]
+    fn net_ssh_declares_the_companions_its_lock_carries() {
+        let declared = |lock: Option<&str>, flavor: RubyFlavor| {
+            let mut files = vec![
+                (
+                    "app/services/remote_shell.rb".to_string(),
+                    "class RemoteShell\n  def run(host)\n    Net::SSH.start(host, \"u\") { |ssh| ssh.exec!(\"true\") }\n  end\nend\n".to_string(),
+                ),
+                ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
+            ];
+            let mut app = App::new();
+            app.gem_lock = lock.map(crate::gems::Lockfile::parse);
+            apply_runtime_gem_wiring(&mut files, &app, flavor).unwrap();
+            let gemfile = files.iter().find(|(p, _)| p == "Gemfile").unwrap().1.clone();
+            ["net-ssh", "ed25519", "bcrypt_pbkdf"].into_iter().filter(|g| gemfile.contains(&format!("gem {g:?}"))).collect::<Vec<_>>()
+        };
+        assert_eq!(declared(None, RubyFlavor::CRuby), ["net-ssh"]);
+        let full = "GEM\n  specs:\n    bcrypt_pbkdf (1.1.2)\n    ed25519 (1.4.0)\n    net-ssh (7.3.10)\n\nDEPENDENCIES\n  bcrypt_pbkdf\n  ed25519\n  net-ssh\n";
+        assert_eq!(declared(Some(full), RubyFlavor::CRuby), ["net-ssh", "ed25519", "bcrypt_pbkdf"]);
+        assert_eq!(declared(Some(full), RubyFlavor::JRuby), ["net-ssh", "ed25519"]);
+        let ssh_only = "GEM\n  specs:\n    net-ssh (7.3.10)\n\nDEPENDENCIES\n  net-ssh\n";
+        assert_eq!(declared(Some(ssh_only), RubyFlavor::CRuby), ["net-ssh"]);
+
+        // Test-only Net::SSH demand also declares lock-carried companions in group :test on CRuby,
+        // and strips bcrypt_pbkdf on JRuby.
+        let lock = crate::gems::Lockfile::parse(full);
+        let mut test_files = vec![
+            ("test/test_helper.rb".to_string(), "require_relative \"../boot\"\n".to_string()),
+            (
+                "test/models/ssh_test.rb".to_string(),
+                "class SshTest < TestBase\n  def test_x\n    Net::SSH.start(\"h\", \"u\")\n  end\nend\n".to_string(),
+            ),
+            ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
+        ];
+        apply_test_gem_wiring(&mut test_files, Some(&lock));
+        let test_gemfile = &test_files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
+        for gem in ["net-ssh", "ed25519", "bcrypt_pbkdf"] {
+            assert!(test_gemfile.contains(&format!("gem {gem:?}")), "test-only {gem}: {test_gemfile}");
+        }
+        let mut jruby_app = App::new();
+        jruby_app.gem_lock = Some(lock);
+        apply_runtime_gem_wiring(&mut test_files, &jruby_app, RubyFlavor::JRuby).unwrap();
+        let jruby_gemfile = &test_files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
+        assert!(jruby_gemfile.contains("gem \"net-ssh\""), "{jruby_gemfile}");
+        assert!(jruby_gemfile.contains("gem \"ed25519\""), "{jruby_gemfile}");
+        assert!(!jruby_gemfile.contains("gem \"bcrypt_pbkdf\""), "{jruby_gemfile}");
+    }
+
+    /// The boot requires `net/ssh` and `ed25519` only for an app that names
+    /// the constant: `Net::HTTP` alone is not net-ssh's.
+    #[test]
+    fn net_ssh_and_ed25519_are_demand_gated_requires() {
+        for (konst, require, gem) in [("Net::SSH", "net/ssh", "net-ssh"), ("Ed25519", "ed25519", "ed25519")] {
+            assert!(DEMAND_REQUIRES.contains(&(require, konst, gem)), "{require}");
+            assert!(GEM_REQUIRES.contains(&require), "{require}");
+        }
+        assert!(names_constant("Net::SSH.start(host, user) do |ssh|\n", "Net::SSH"));
+        assert!(names_constant("rescue Net::SSH::AuthenticationFailed\n", "Net::SSH"));
+        assert!(names_constant("key = Net::SSH::KeyFactory.load_data_private_key(data, nil, false)\n", "Net::SSH"));
+        assert!(!names_constant("Net::HTTP.get(uri)\n", "Net::SSH"));
+        assert!(!names_constant("x = Foo::Net::SSH.start(h)\n", "Net::SSH"));
     }
 
     /// Only a gem the test groups alone declare is lifted, and a group keeps
@@ -19940,6 +20222,8 @@ mod tests {
             ("client = ::RestClient", "rest-client", "rest-client"),
             ("WebAuthn.generate_user_id", "webauthn", "webauthn"),
             ("Zip::File.open(\"a.zip\") { |z| z }", "rubyzip", "zip"),
+            ("Ed25519::SigningKey.new(seed).verify_key", "ed25519", "ed25519"),
+            ("Net::SSH.start(\"h\", \"u\")", "net-ssh", "net/ssh"),
         ] {
             let mut files = vec![
                 ("test/test_helper.rb".to_string(), "require_relative \"../boot\"\n".to_string()),
@@ -19949,7 +20233,7 @@ mod tests {
                 ),
                 ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
             ];
-            apply_test_gem_wiring(&mut files);
+            apply_test_gem_wiring(&mut files, None);
             let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
             assert!(gemfile.contains(&format!("{gem:?}")), "{gem}: {gemfile}");
             let helper = &files.iter().find(|(p, _)| p == "test/test_helper.rb").unwrap().1;
@@ -19974,7 +20258,7 @@ mod tests {
             ),
             ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
         ];
-        apply_test_gem_wiring(&mut files);
+        apply_test_gem_wiring(&mut files, None);
         let helper = &files.iter().find(|(p, _)| p == "test/test_helper.rb").unwrap().1;
         let boot = helper.find("require_relative \"../boot\"\n").expect("boot");
         let vips = helper.find("require \"vips\"\n").expect("vips require");
