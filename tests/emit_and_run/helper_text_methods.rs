@@ -164,3 +164,22 @@ fn spinel_reports_the_ones_it_has_no_runtime_for() {
         assert!(!errors.iter().any(|e| e.contains(&format!("`{name}` has "))), "{name}: {errors:#?}");
     }
 }
+
+/// `check` refused this one where the helper itself was let through, though the emit runs both.
+#[test]
+fn a_module_a_helper_includes_calls_simple_format() {
+    let app = || {
+        emit_and_run::real_blog()
+            .write("lib/formatting.rb", "module Formatting\n  def paragraph(text) = simple_format(text)\nend\n")
+            .write("app/helpers/application_helper.rb", "module ApplicationHelper\n  include Formatting\nend\n")
+            .write("app/views/articles/show.html.erb", "<%= paragraph(@article.title) %>\n")
+    };
+    let run = app().run_ruby(
+        "page = Views::Articles.show(Article.new(title: \"a\\n\\n<b>b</b><script>x</script>\", body: \"A body long enough.\"))\n\
+         raise page unless page == \"<p>a</p>\\n\\n<p><b>b</b>x</p>\\n\"\nputs \"included passed\"\n",
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("included passed"), "{}", run.stdout);
+    let (_, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.iter().any(|e| e.contains("simple_format")), "{errors:#?}");
+}
