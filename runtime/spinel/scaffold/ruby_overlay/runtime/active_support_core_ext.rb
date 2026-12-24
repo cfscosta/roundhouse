@@ -200,6 +200,8 @@ class SafeString < String
   end
 
   def html_safe
+    return self if @html_safe
+    return dup.html_safe if frozen?
     @html_safe = true
     self
   end
@@ -591,12 +593,14 @@ end
 class Array
   # AS `to_sentence` with its three connector options, :en defaults:
   # "a", "a and b", "a, b, and c".
-  def to_sentence(words_connector: ", ", two_words_connector: " and ", last_word_connector: ", and ")
+  def to_sentence(options = {})
+    options.assert_valid_keys(:words_connector, :two_words_connector, :last_word_connector, :locale)
+    raise ArgumentError, "to_sentence reads no locale here: pass its connectors instead of locale:" if options.key?(:locale)
     case length
-    when 0 then ""
-    when 1 then self[0].to_s
-    when 2 then "#{self[0]}#{two_words_connector}#{self[1]}"
-    else "#{self[0..-2].join(words_connector)}#{last_word_connector}#{self[-1]}"
+    when 0 then +""
+    when 1 then "#{self[0]}"
+    when 2 then "#{self[0]}#{options.fetch(:two_words_connector, " and ")}#{self[1]}"
+    else "#{self[0..-2].join(options.fetch(:words_connector, ", "))}#{options.fetch(:last_word_connector, ", and ")}#{self[-1]}"
     end
   end
 
@@ -799,7 +803,8 @@ end
 class String
   unless method_defined?(:camelize)
     def camelize(first_letter = :upper)
-      s = sub(/^[a-z\d]*/) { |m| first_letter == :lower ? m : m.capitalize }
+      raise ArgumentError, "Invalid option, use either :upper or :lower." unless first_letter == :upper || first_letter == :lower
+      s = first_letter == :lower ? sub(/\A\w/) { |m| m.downcase } : sub(/^[a-z\d]*/) { |m| m.capitalize }
       s.gsub(%r{(?:_|(/))([a-z\d]*)}i) { "#{$1}#{$2.capitalize}" }.gsub("/", "::")
     end
   end
@@ -814,7 +819,7 @@ class String
   unless method_defined?(:humanize)
     def humanize(capitalize: true, keep_id_suffix: false)
       s = tr("_", " ").lstrip
-      s = s.delete_suffix(" id") unless keep_id_suffix
+      s = s.delete_suffix(" id") if !keep_id_suffix && end_with?("_id")
       s = s.downcase
       capitalize ? s.sub(/\A[[:alpha:]]/) { |m| m.upcase } : s
     end
@@ -1956,7 +1961,10 @@ module ActiveSupport
     # short 32-hex-char SHA-256 digest used for cache keys and view digests.
     class Digest
       class << self
-        attr_writer :hash_digest_class
+        def hash_digest_class=(klass)
+          raise ArgumentError, "#{klass} is expected to implement hexdigest class method" unless klass.respond_to?(:hexdigest)
+          @hash_digest_class = klass
+        end
 
         def hash_digest_class
           @hash_digest_class ||= ::Digest::SHA256
@@ -2525,6 +2533,8 @@ if defined?(Rails::Application)
 end
 
 module ActiveSupport
+  SafeBuffer = ::SafeString unless const_defined?(:SafeBuffer, false)
+
   # Rails' `ActiveSupport::CurrentAttributes.reset_all`: reset every
   # thread-local CurrentAttributes instance (stored by `ingest::current_attributes`
   # under `:__current_attrs_*`) after each request and around each test.
@@ -2540,5 +2550,105 @@ module ActiveSupport
       end
     end
     nil
+  end
+
+  # Extend `ActiveSupport::TimeZoneInfo` on CRuby with TZInfo period/offset
+  # conversion methods used by scheduling gems (e.g. `et-orbi` / `fugit`).
+  class TimeZoneInfo
+    def _tzinfo_real
+      return @__tzinfo_real if defined?(@__tzinfo_real)
+      @__tzinfo_real = begin
+        require "tzinfo" unless defined?(::TZInfo::Timezone)
+        ::TZInfo::Timezone.get(@name)
+      rescue LoadError, StandardError
+        nil
+      end
+    end
+
+    def utc_to_local(time)
+      if (real = _tzinfo_real)
+        return real.utc_to_local(time)
+      end
+      zone = ActiveSupport::TimeZone.lookup(@name)
+      t = time.respond_to?(:to_time) ? time.to_time : time
+      if zone && zone.respond_to?(:at)
+        zoned = zone.at(t.utc)
+        return Time.utc(zoned.year, zoned.month, zoned.day, zoned.hour, zoned.min, zoned.sec, zoned.usec)
+      end
+      offset = zone ? zone.utc_offset : 0
+      Time.utc(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec) + offset
+    end
+
+    def local_to_utc(time, dst = nil)
+      if (real = _tzinfo_real)
+        return dst.nil? ? real.local_to_utc(time) : real.local_to_utc(time, dst)
+      end
+      zone = ActiveSupport::TimeZone.lookup(@name)
+      t = time.respond_to?(:to_time) ? time.to_time : time
+      if zone && zone.respond_to?(:local)
+        zoned = zone.local(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec)
+        return zoned.respond_to?(:getutc) ? zoned.getutc : Time.at(zoned.to_i, zoned.usec).utc
+      end
+      offset = zone ? zone.utc_offset : 0
+      Time.utc(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec) - offset
+    end
+
+    def period_for_utc(time)
+      if (real = _tzinfo_real)
+        return real.period_for_utc(time)
+      end
+      nil
+    end
+
+    def period_for_local(time, dst = nil)
+      if (real = _tzinfo_real)
+        return dst.nil? ? real.period_for_local(time) : real.period_for_local(time, dst)
+      end
+      nil
+    end
+  end
+end
+
+# ActiveSupport's `DateAndTime::Calculations#next_occurring` / `#prev_occurring`.
+module RoundhouseDayOfWeekCalculations
+  DAYS_INTO_WEEK = {
+    sunday: 0, monday: 1, tuesday: 2, wednesday: 3,
+    thursday: 4, friday: 5, saturday: 6
+  }.freeze
+
+  def next_occurring(day_of_week)
+    target = DAYS_INTO_WEEK.fetch(day_of_week.to_sym)
+    delta = (target - wday) % 7
+    delta = 7 if delta == 0
+    is_a?(::Date) ? self + delta : ActiveSupport.days_since(self, delta)
+  end
+
+  def prev_occurring(day_of_week)
+    target = DAYS_INTO_WEEK.fetch(day_of_week.to_sym)
+    delta = (wday - target) % 7
+    delta = 7 if delta == 0
+    is_a?(::Date) ? self - delta : ActiveSupport.days_ago(self, delta)
+  end
+end
+
+::Date.include(RoundhouseDayOfWeekCalculations) unless ::Date.method_defined?(:next_occurring)
+::Time.include(RoundhouseDayOfWeekCalculations) unless ::Time.method_defined?(:next_occurring)
+if defined?(ActiveSupport::TimeWithZone) && !ActiveSupport::TimeWithZone.method_defined?(:next_occurring)
+  ActiveSupport::TimeWithZone.include(RoundhouseDayOfWeekCalculations)
+end
+
+module ActiveSupport
+  # Prepended, not reopened: the shared `filter_hash` may load after this file.
+  module IndifferentParameterFilter
+    private
+
+    def filter_hash(params, full_parent_key, original_params)
+      filtered = super
+      params.is_a?(HashWithIndifferentAccess) ? HashWithIndifferentAccess.new(filtered) : filtered
+    end
+  end
+
+  class ParameterFilter
+    prepend IndifferentParameterFilter
   end
 end

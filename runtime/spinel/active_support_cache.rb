@@ -56,6 +56,9 @@ module ActiveSupport
       return ActiveSupport::Cache.append_cache_key(+"", key) if key.is_a?(Array)
       return ActiveSupport::Cache.retrieve_cache_key(key.to_a) if key.is_a?(Hash)
       return "" if key.nil?
+      return key.to_s if key.is_a?(Integer)
+      # A Set, a Range, an Enumerator: its elements.
+      return ActiveSupport::Cache.retrieve_cache_key(key.to_a) if key.respond_to?(:to_a)
       key.to_s
     end
 

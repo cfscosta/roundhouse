@@ -1838,8 +1838,9 @@ module ActiveSupport
   # Elements go through `to_s`, as Rails' `join` does.
   def self.to_sentence(list, words_connector, two_words_connector, last_word_connector)
     n = list.length
-    return "" if n == 0
-    return list[0].to_s if n == 1
+    return +"" if n == 0
+    # Not `to_s`: a String answers itself, and the caller's `<<` would write into the list.
+    return "#{list[0]}" if n == 1
     return "#{list[0]}#{two_words_connector}#{list[1]}" if n == 2
     head = +""
     i = 0

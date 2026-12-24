@@ -3186,6 +3186,12 @@ fn nested_dependencies(kid: &LibraryClass, kids: &[&LibraryClass]) -> BTreeSet<S
         requires.extend(nested_names_in_paths(outer, &header, &names).into_iter()
             .filter(|name| name.as_str() != kid.name.0.as_str()));
     }
+    // Not so for a namespace that assigns a segment of this kid's name: the kid's header looks that constant up.
+    let name = kid.name.0.as_str();
+    requires.extend(name.match_indices("::").filter_map(|(end, _)| {
+        let (owner, _) = name[..end].rsplit_once("::")?;
+        (names.contains(owner) && program_writes_constant(&name[..end], kids.iter().copied())).then(|| owner.to_string())
+    }));
     requires
 }
 
@@ -3481,6 +3487,31 @@ fn within_namespaces(block: String, parent: &str, child: &str, classes: &[Librar
     if between.is_empty() || opens("module") || opens("class") {
         return block;
     }
+    // Not `module Parts` for a segment the program assigns (`Parts = Gizmo`): Ruby finds the class it holds there, a TypeError.
+    let alias = (0..between.len())
+        .find(|&i| program_writes_constant(&format!("{parent}::{}", between[..=i].join("::")), classes))
+        .unwrap_or(between.len());
+    let (between, path) = between.split_at(alias);
+    let block = if path.is_empty() {
+        block
+    } else {
+        let simple = segments[segments.len() - 1];
+        let names_it = |rest: &str| rest.strip_prefix(simple).is_some_and(|after| after.is_empty() || after.starts_with([' ', ';']));
+        let path = path.join("::");
+        // Not the first line alone: a `Data.define` class is assigned, then reopened.
+        block
+            .lines()
+            .map(|line| match line.split_once(' ') {
+                Some((keyword @ ("class" | "module"), rest)) if names_it(rest) => format!("{keyword} {path}::{rest}"),
+                _ if line.starts_with(&format!("{simple} = ")) => format!("{path}::{line}"),
+                _ => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if between.is_empty() {
+        return block;
+    }
     let mut out = String::new();
     let mut name = parent.to_string();
     for (i, seg) in between.iter().enumerate() {
@@ -3497,6 +3528,16 @@ fn within_namespaces(block: String, parent: &str, child: &str, classes: &[Librar
         }
     }
     out
+}
+
+fn program_writes_constant<'a>(name: &str, classes: impl IntoIterator<Item = &'a LibraryClass>) -> bool {
+    let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
+    classes.into_iter().any(|class| {
+        class.constants.iter().any(|(constant, _)| {
+            (class.name.0.as_str() == owner && constant.as_str() == last)
+                || (class.is_file_constants() && constant.as_str() == name)
+        })
+    })
 }
 
 /// Every constant the shipped Ruby runtime defines, qualified: each
@@ -7266,12 +7307,17 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
     // called bare, so a receiver never reaches one. The index names one
     // module per method, so a second helper defining it is only in
     // `app.helper_modules`.
-    let app_defines_pluralize = app.models.iter().any(|m| m.methods().any(|d| d.name.as_str() == "pluralize"))
-        || lcs
-            .iter()
-            .chain(app.library_classes.iter())
-            .filter(|lc| !helper_modules.contains(&lc.name) && !app.helper_modules.contains(&lc.name))
-            .any(|lc| lc.methods.iter().any(|m| m.name.as_str() == "pluralize"));
+    let defined = |name: &str, in_helpers: bool| {
+        app.models.iter().any(|m| m.methods().any(|d| d.name.as_str() == name))
+            || lcs
+                .iter()
+                .chain(app.library_classes.iter())
+                .filter(|lc| in_helpers || (!helper_modules.contains(&lc.name) && !app.helper_modules.contains(&lc.name)))
+                .any(|lc| lc.methods.iter().any(|m| m.name.as_str() == name))
+    };
+    let app_defines_pluralize = defined("pluralize", false);
+    let inflections: Vec<&'static str> =
+        crate::lower::string_core_ext::INFLECTION_ONLY_NAMES.iter().copied().filter(|name| !defined(name, true)).collect();
     let app_framework_helper_names: BTreeSet<String> = app
         .models
         .iter()
@@ -7548,6 +7594,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                     mark_markup(default, app);
                 }
                 ground_string_pluralize(default, app_defines_pluralize);
+                ground_open_inflections(default, &inflections);
                 if let Some(ivars) = ivars {
                     rewrite_helper_ivars(default, ivars);
                 }
@@ -7569,6 +7616,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 mark_markup(&mut m.body, app);
             }
             ground_string_pluralize(&mut m.body, app_defines_pluralize);
+            ground_open_inflections(&mut m.body, &inflections);
             // A CONTROLLER IVAR read in a helper body. Rails mixes
             // helpers into the view instance, which carries the
             // controller's assigns, so `@room` there IS the
@@ -9297,6 +9345,38 @@ fn ground_string_pluralize(expr: &mut Expr, app_defines_pluralize: bool) {
         block: None,
         parenthesized: true,
     };
+}
+
+/// The no-argument inflections (`humanize`, `titleize`, …) on a receiver of no settled type, as
+/// [`ground_string_pluralize`] does `pluralize`: Spinel's String has none of them. A typed String was grounded by
+/// `lower::string_core_ext`. `names` are those no class of the app defines.
+fn ground_open_inflections(expr: &mut Expr, names: &[&'static str]) {
+    expr.node.for_each_child_mut(&mut |c| ground_open_inflections(c, names));
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node else { return };
+    if !args.is_empty() || !names.contains(&method.as_str()) || !r.ty.as_ref().is_some_and(pluralize_receiver_may_be_string) {
+        return;
+    }
+    let constant = |name: &str| Expr::new(expr.span, ExprNode::Const { path: vec![Symbol::from(name)] });
+    let word = std::mem::replace(r, constant("ActiveSupport"));
+    args.push(if matches!(word.ty, Some(crate::ty::Ty::Str)) {
+        word
+    } else {
+        // Not the word itself: the inflections answer for a number too, where Ruby has no such method.
+        let name = Expr::new(expr.span, ExprNode::Lit { value: Literal::Str { value: method.to_string() } });
+        Expr::new(
+            expr.span,
+            ExprNode::Send {
+                recv: Some(constant("Inflector")),
+                method: Symbol::from("inflection_receiver"),
+                args: vec![word, name],
+                block: None,
+                parenthesized: true,
+            },
+        )
+    });
+    if let ExprNode::Send { parenthesized, .. } = &mut *expr.node {
+        *parenthesized = true;
+    }
 }
 
 /// A String or a value of no settled type, possibly nilable (a Hash read
@@ -14951,15 +15031,7 @@ fn emit_library_class_decl_inner(
         // A segment the program assigns (`Parts = Gizmo` in `module
         // Net::Widget`) is whatever that constant holds, often a class:
         // neither it nor anything below it is a namespace to declare.
-        let written = |name: &str| {
-            let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
-            classes.iter().chain(&app.library_classes).any(|class| {
-                class.constants.iter().any(|(constant, _)| {
-                    (class.name.0.as_str() == owner && constant.as_str() == last)
-                        || (class.is_file_constants() && constant.as_str() == name)
-                })
-            })
-        };
+        let written = |name: &str| program_writes_constant(name, classes.iter().chain(&app.library_classes));
         for end in 2..outer_segments.len() {
             let prefix = outer_segments[..end].join("::");
             if written(&prefix) {

@@ -2370,11 +2370,14 @@ fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
             let ty = var.ty.clone().map(|t| Ty::Union { variants: vec![t, Ty::Nil].into() });
             with_ty(send_method(Expr { ty, ..var }, "nil?", Vec::new()), Ty::Bool)
         };
-        // Rails renders nothing for an empty Hash either — and on CRuby, any
+        // Rails renders nothing for an empty Hash or Array either — and on CRuby, any
         // mixed query key receiving an empty Array or Hash renders nothing too.
         let omitted = |k: &QueryKey| -> Expr {
-            if k.hash {
-                let empty = with_ty(send_method(var_ref(&k.name), "empty?", Vec::new()), Ty::Bool);
+            if k.hash || (k.array && !cruby) {
+                let var = var_ref(&k.name);
+                // `var_ref` types by name, a String here, and C# and Elixir test an empty String another way.
+                let var = if k.array { with_ty(var, Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }) } else { var };
+                let empty = with_ty(send_method(var, "empty?", Vec::new()), Ty::Bool);
                 return with_ty(
                     Expr::new(
                         Span::synthetic(),
@@ -2536,6 +2539,7 @@ fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
                     parenthesized: false,
                 },
             );
+            let mapped = with_ty(mapped, Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
             let joined = send_method(mapped, "join", vec![lit_str(between)]);
             let mut parts: Vec<InterpPart> = Vec::new();
             match separator {

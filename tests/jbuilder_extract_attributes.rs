@@ -37,6 +37,11 @@ const ACTIONS: &[(&str, &str)] = &[
     ("guarded_merge", "json.merge!({ \"size\" => 0 })\njson.call(@widget, params[:field]) if params[:field]"),
     ("literal_set_elsewhere", "json.size 0\njson.extract!(@widget, :size, params[:field])"),
     ("repeated_literal", "json.call(@widget, :id, :id, *@none)"),
+    ("repeated_names", "json.call(@widget, :id, :name, :id)"),
+    ("interpolated", "json.extract!(@widget, \"n#{@suffix}\")"),
+    ("splat_one", "json.call(@widget, *@one)"),
+    ("splat_one_param", "json.call(@widget, *params[:field])"),
+    ("shadowed", "__val0 = \"v\"\n__col1 = \"c\"\n__jb_key0 = \"k\"\njson.rows([@widget]) { |w| json.id w.id }\njson.kept [__val0, __col1, __jb_key0].join"),
     // A name argument that assigns the receiver's ivar: the record is
     // the one the receiver read, first.
     ("receiver_assigned", "json.extract!(@widget, (@widget = Widget.new(name: \"name\")).name)"),
@@ -51,6 +56,8 @@ fn app() -> emit_and_run::Overlay {
             "splat_ivar" | "found_record" => "\n    @attrs = %i[name size]",
             "in_block" => "\n    @field = params[:field]",
             "splat_nil" | "repeated_literal" => "\n    @none = nil",
+            "interpolated" => "\n    @suffix = \"ame\"",
+            "splat_one" => "\n    @one = :name",
             _ => "",
         };
         controller.push_str(&format!(
@@ -170,6 +177,12 @@ fn jbuilder_extract_with_names_known_at_run_time_renders_as_rails_does() {
   ["/widgets/1/guarded_merge", "", %({{"title":"t","size":0,"done":true}})],
   ["/widgets/1/guarded_merge", "field=name", %({{"title":"t","size":0,"name":"alpha","done":true}})],
   ["/widgets/1/receiver_assigned", "", %({{"title":"t","name":"alpha","done":true}})],
+  ["/widgets/1/repeated_literal", "", %({{"title":"t","id":1,"done":true}})],
+  ["/widgets/1/repeated_names", "", %({{"title":"t","id":1,"name":"alpha","done":true}})],
+  ["/widgets/1/interpolated", "", %({{"title":"t","name":"alpha","done":true}})],
+  ["/widgets/1/splat_one", "", %({{"title":"t","name":"alpha","done":true}})],
+  ["/widgets/1/splat_one_param", "field=name", %({{"title":"t","name":"alpha","done":true}})],
+  ["/widgets/1/shadowed", "", %({{"title":"t","rows":[{{"id":1}}],"kept":"vck","done":true}})],
 ].each do |path, query, want|
   got = probe(path, query)
   raise "#{{path}}?#{{query}}: #{{got.inspect}}" unless got == [200, want]
@@ -206,9 +219,8 @@ fn jbuilder_extract_with_a_run_time_name_another_statement_sets_is_refused() {
   raise "#{{path}}?#{{query}} was not refused: #{{probe(path, query).inspect}}" if message.nil?
   raise "#{{path}}?#{{query}}: #{{message}}" unless message.include?("extract! with dynamic attributes not supported") && message.include?("is also set by another statement")
 end
-# A literal name another statement sets, or a literal name given twice,
-# is refused where it stands.
-[["/widgets/1/literal_set_elsewhere", "field=name"], ["/widgets/1/repeated_literal", ""]].each do |path, query|
+# A literal name another statement sets is refused where it stands.
+[["/widgets/1/literal_set_elsewhere", "field=name"]].each do |path, query|
   message = refusal(path, query)
   raise "#{{path}}: #{{message.inspect}}" unless message.to_s.include?("extract! with dynamic attributes not supported (all targets)")
 end
@@ -308,4 +320,16 @@ puts "ALL OK"
 "##
         ))
         .assert_passes();
+}
+
+/// A list of names known at run time keeps `list || []`, which TypeScript has, where only a value that may be one name
+/// needs Ruby's splat.
+#[test]
+fn jbuilder_extract_with_a_list_of_names_lowers_on_typescript() {
+    let (_emitted, errors) = emit_and_run::real_blog()
+        .edit("app/controllers/articles_controller.rb", "  def show\n", "  def show\n    @names = %i[id title]\n")
+        .write("app/views/articles/_article.json.jbuilder", "json.extract! article, :id\n")
+        .write("app/views/articles/show.json.jbuilder", "json.extract!(@article, *@names)\n")
+        .emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
 }
