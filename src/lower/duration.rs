@@ -111,24 +111,89 @@ pub(crate) fn apply_duration_lowering_for(app: &mut App, target: BuildTarget) {
     });
 }
 
-/// Not only the four readers `Time` has: a unit an app or gem class defines too (et-orbi's `EoTime#seconds`, fugit's `@t.seconds`).
+/// Not only the four readers `Time` has: a unit an app or gem class defines too
+/// (et-orbi's `EoTime#seconds`, fugit's `@t.seconds`, `Data.define(:weeks)`,
+/// `Struct.new(:minutes)`, `attr_reader :hours`, or a table column of that name).
 pub(crate) fn app_defined_units(app: &App) -> BTreeSet<String> {
+    fn record_unit(out: &mut BTreeSet<String>, name: &str) {
+        if is_duration_unit(name) {
+            out.insert(name.to_string());
+        }
+    }
+    fn record_factory_args(out: &mut BTreeSet<String>, expr: &Expr) {
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node
+            && let ExprNode::Const { path } = &*recv.node
+            && let Some(last) = path.last().map(|s| s.as_str())
+            && ((last == "Data" && method.as_str() == "define")
+                || (last == "Struct" && method.as_str() == "new"))
+        {
+            for arg in args {
+                match &*arg.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => record_unit(out, value.as_str()),
+                    ExprNode::Lit { value: Literal::Str { value } } => record_unit(out, value.as_str()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    fn record_attr_call(out: &mut BTreeSet<String>, expr: &Expr) {
+        if let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+            && matches!(method.as_str(), "attr_reader" | "attr_accessor")
+        {
+            for arg in args {
+                match &*arg.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => record_unit(out, value.as_str()),
+                    ExprNode::Lit { value: Literal::Str { value } } => record_unit(out, value.as_str()),
+                    _ => {}
+                }
+            }
+        }
+    }
     let mut out = BTreeSet::new();
     for lc in &app.library_classes {
         for m in &lc.methods {
-            if m.receiver == crate::dialect::MethodReceiver::Instance && is_duration_unit(m.name.as_str()) {
-                out.insert(m.name.as_str().to_string());
+            if m.receiver == crate::dialect::MethodReceiver::Instance {
+                record_unit(&mut out, m.name.as_str());
             }
+        }
+        match &lc.origin {
+            Some(crate::dialect::LibraryClassOrigin::DataDefine { members, .. })
+            | Some(crate::dialect::LibraryClassOrigin::StructConstant { members, .. })
+            | Some(crate::dialect::LibraryClassOrigin::StructSuperclass { members, .. }) => {
+                for m in members {
+                    record_unit(&mut out, m.as_str());
+                }
+            }
+            _ => {}
+        }
+        for (_, value) in &lc.constants {
+            record_factory_args(&mut out, value);
+        }
+        for call in &lc.unknown_calls {
+            record_attr_call(&mut out, call);
         }
     }
     for model in &app.models {
         for item in &model.body {
-            if let crate::dialect::ModelBodyItem::Method { method, .. } = item
-                && method.receiver == crate::dialect::MethodReceiver::Instance
-                && is_duration_unit(method.name.as_str())
-            {
-                out.insert(method.name.as_str().to_string());
+            match item {
+                crate::dialect::ModelBodyItem::Method { method, .. }
+                    if method.receiver == crate::dialect::MethodReceiver::Instance =>
+                {
+                    record_unit(&mut out, method.name.as_str());
+                }
+                crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
+                    record_attr_call(&mut out, expr);
+                    if let ExprNode::Assign { target: LValue::Const { .. }, value } = &*expr.node {
+                        record_factory_args(&mut out, value);
+                    }
+                }
+                _ => {}
             }
+        }
+    }
+    for table in app.schema.tables.values() {
+        for col in &table.columns {
+            record_unit(&mut out, col.name.as_str());
         }
     }
     out
@@ -417,9 +482,7 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
             };
             let operands = vec![take(recv), take(&mut args[0])];
             *expr.node = duration_call(expr.span, helper, operands);
-            if recv_is_definitely_time {
-                expr.ty = Some(Ty::Time);
-            }
+            expr.ty = if recv_is_definitely_time { Some(Ty::Time) } else { known(expr.ty.take()) };
             return;
         }
         let dur = take(&mut args[0]);
@@ -485,7 +548,7 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
             block: None,
             parenthesized: true,
         };
-        expr.ty = ty;
+        expr.ty = known(ty);
         return;
     }
 
@@ -578,6 +641,12 @@ fn duration_call(span: crate::span::Span, method: &str, args: Vec<Expr>) -> Expr
     let mut duration = Expr::new(span, ExprNode::Const { path });
     duration.ty = Some(Ty::Class { id: ClassId(Symbol::from("ActiveSupport::Duration")), args: vec![].into() });
     ExprNode::Send { recv: Some(duration), method: Symbol::from(method), args, block: None, parenthesized: true }
+}
+
+// Not the unknown the source's sum had: a check of the lowered tree reads that as a method `Duration` lacks. Not `Untyped`
+// either, which would say it of what is called on the sum.
+fn known(ty: Option<Ty>) -> Option<Ty> {
+    ty.filter(|t| !matches!(t, Ty::Var { .. }))
 }
 
 fn is_typed_duration(expr: &Expr) -> bool {

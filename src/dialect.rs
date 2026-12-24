@@ -783,6 +783,11 @@ pub struct Validation {
     /// the default message for every error the rules record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// A literal Symbol `message:` from the rule's own hash, naming the I18n
+    /// error key used to look up the message while keeping the validator's
+    /// own error type in `errors.details`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_key: Option<Symbol>,
 }
 
 /// Inclusive or exclusive numeric range from `inclusion: { in: 1..3 }`.
@@ -1321,6 +1326,12 @@ pub struct LibraryClass {
     /// `include_statements`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include_statements: Vec<u32>,
+    /// What this opening ran, in run order: see [`crate::class_body`].
+    /// `Vec::new()` for a class with no source body of its own. A pass that
+    /// gives a class a constant, class variable, call or `include` written in
+    /// source follows it with `class_body::record` or `record_at`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ran: Vec<crate::class_body::BodyStatement>,
     /// All instance + class methods in the class. `attr_reader` /
     /// `attr_writer` / `attr_accessor` are lowered to synthetic
     /// `MethodDef`s at ingest time (not preserved as attr declarations

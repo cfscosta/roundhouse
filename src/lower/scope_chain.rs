@@ -4746,6 +4746,21 @@ pub(crate) fn owner_name_class(owner: &Expr) -> Option<ClassId> {
     Some(ClassId(Symbol::from(crate::naming::camelize(name).as_str())))
 }
 
+/// `<attrs>.except(:a, …)`, or `attrs` when there is nothing to leave out.
+fn except_keys(span: crate::span::Span, attrs: Expr, names: &[Symbol]) -> Expr {
+    if names.is_empty() {
+        return attrs;
+    }
+    let args = names.iter().map(|name| syn(span, ExprNode::Lit { value: Literal::Sym { value: name.clone() } })).collect();
+    syn(span, ExprNode::Send { recv: Some(attrs), method: Symbol::from("except"), args, block: None, parenthesized: true })
+}
+
+/// `<attrs>.merge(entries)`.
+fn merge_last(span: crate::span::Span, attrs: Expr, entries: Vec<(Expr, Expr)>) -> Expr {
+    let args = vec![syn(span, ExprNode::Hash { entries, kwargs: true })];
+    syn(span, ExprNode::Send { recv: Some(attrs), method: Symbol::from("merge"), args, block: None, parenthesized: true })
+}
+
 /// The `(owner model, target, foreign key)` a `<owner>.<has_many>` read
 /// resolves to — the three rungs above (a stamped model, or the model
 /// the owner's name gives, is read up its superclass chain, and the
@@ -7192,6 +7207,16 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 ),
                             };
                             let preset: Vec<(Expr, Expr)> = std::iter::once(fk_entry).chain(type_entry.clone()).collect();
+                            // With the key (not the owner) as the preset, a caller's `<belongs_to>: other` would be assigned
+                            // after the column and win. Rails sets the owner's key last, so it is dropped.
+                            let dropped = if inverse.is_none() {
+                                ctx.assocs.belongs_to_names_for_fk(&target, &fk)
+                            } else {
+                                Vec::new()
+                            };
+                            let names_owner = |key: &Expr| {
+                                matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if dropped.contains(value))
+                            };
                             let merged: Option<Vec<Expr>> = if args.is_empty() {
                                 Some(vec![syn(
                                     span,
@@ -7199,8 +7224,13 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 )])
                             } else if args.len() == 1 {
                                 match &*args[0].node {
-                                    ExprNode::Hash { entries, kwargs: true } => {
+                                    ExprNode::Hash { entries, kwargs: true }
+                                        // Not `evaluates_without_effects`, whose `merge` may be the app's: this value is not run at all.
+                                        if entries.iter().all(|(k, v)| !names_owner(k) || matches!(&*v.node,
+                                            ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } | ExprNode::SelfRef)) =>
+                                    {
                                         let mut entries = entries.clone();
+                                        entries.retain(|(k, _)| !names_owner(k));
                                         entries.extend(preset.clone());
                                         Some(vec![syn(
                                             span,
@@ -7268,6 +7298,11 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                     ExprNode::Array { .. }
                                     | ExprNode::Splat { .. }
                                     | ExprNode::KeywordSplat { .. } => None,
+                                    // Not the literal without that entry: its value runs code, which Ruby runs too.
+                                    ExprNode::Hash { entries, kwargs: true } => {
+                                        let hash = syn(span, ExprNode::Hash { entries: entries.clone(), kwargs: false });
+                                        Some(vec![merge_last(span, except_keys(span, hash, &dropped), preset.clone())])
+                                    }
                                     _ if ctx.controller_body => None,
                                     // The owner is read after the value
                                     // here, before it in Ruby: only a
@@ -7288,47 +7323,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                         None
                                     }
                                     _ => {
-                                        // With the key (not the owner) as the
-                                        // preset, a caller's `<belongs_to>:
-                                        // other` would be assigned after the
-                                        // column and win. Rails sets the
-                                        // owner's key last, so it is dropped.
-                                        let mut attrs = args[0].clone();
-                                        let dropped = if inverse.is_none() {
-                                            ctx.assocs.belongs_to_names_for_fk(&target, &fk)
-                                        } else {
-                                            Vec::new()
-                                        };
-                                        if !dropped.is_empty() {
-                                            attrs = syn(
-                                                span,
-                                                ExprNode::Send {
-                                                    recv: Some(attrs),
-                                                    method: Symbol::from("except"),
-                                                    args: dropped
-                                                        .into_iter()
-                                                        .map(|name| {
-                                                            syn(span, ExprNode::Lit { value: Literal::Sym { value: name } })
-                                                        })
-                                                        .collect(),
-                                                    block: None,
-                                                    parenthesized: true,
-                                                },
-                                            );
-                                        }
-                                        Some(vec![syn(
-                                            span,
-                                            ExprNode::Send {
-                                                recv: Some(attrs),
-                                                method: Symbol::from("merge"),
-                                                args: vec![syn(
-                                                    span,
-                                                    ExprNode::Hash { entries: preset.clone(), kwargs: true },
-                                                )],
-                                                block: None,
-                                                parenthesized: true,
-                                            },
-                                        )])
+                                        Some(vec![merge_last(span, except_keys(span, args[0].clone(), &dropped), preset.clone())])
                                     }
                                 }
                             } else {

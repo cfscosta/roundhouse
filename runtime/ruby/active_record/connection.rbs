@@ -321,10 +321,14 @@ module ActiveRecord
     def self.encode_written: (String | Symbol column, untyped value) -> untyped
     def self._written_sql: (String | Symbol column, untyped value) -> String
     def self._written_text_sql: (Symbol column, String text) -> String
-    def save: () -> bool
+    def save: (?validate: bool, ?context: Symbol?) -> bool
     def error_full_messages_for: (String attribute) -> Array[String]
-    def valid?: () -> bool
-    def save!: () -> Base
+    @validation_context: Symbol?
+    def validation_context: () -> Symbol?
+    def valid?: (?Symbol? context) -> bool
+    def invalid?: (?Symbol? context) -> bool
+    def validate!: (?Symbol? context) -> bool
+    def save!: (?validate: bool, ?context: Symbol?) -> Base
     def destroy: () -> (Base | false)
     def destroy!: () -> Base
     def save_after_validation: () -> bool

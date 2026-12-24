@@ -734,6 +734,10 @@ mod routing_redirect_host;
 mod time_find_zone;
 #[path = "emit_and_run/time_zone_missing_zonefile.rs"]
 mod time_zone_missing_zonefile;
+#[path = "emit_and_run/param_collections.rs"]
+mod param_collections;
+#[path = "support/param_collections_app.rs"]
+mod param_collections_app;
 #[path = "emit_and_run/rails_nilable_receivers.rs"]
 mod rails_nilable_receivers;
 #[path = "support/rails_nilable_receivers_app.rs"]
@@ -2916,11 +2920,7 @@ raise "visibility: #{Article.visibility("private")}" unless [Article.visibility(
 raise "visibility missing: #{Article.visibility("nope")}" unless Article.visibility("nope") == "Translation missing: en.visibility.nope"
 raise "visibility default: #{Article.visibility_or("nope")}" unless Article.visibility_or("nope") == "Unknown" && Article.visibility_or("public") == "Everyone"
 raise "letters: #{Article.letters("inbox", 2)}" unless Article.letters("inbox", 2) == "2 letters" && Article.letters("inbox", 1) == "1 letter"
-begin
-  Article.visibility("")
-  raise "subtree did not raise"
-rescue NotImplementedError
-end
+SUBTREE_CHECK
 raise "missing: #{Article.missing_text(false).inspect}" unless Article.missing_text(false) == ["Translation missing: en.no.such.key", "Translation missing: en.shop.nope"]
 calls = []
 raise "unread: #{calls.inspect}" unless Article.unread_option(calls) == "Hello world" && calls == [1]
@@ -2931,15 +2931,24 @@ raise "ordered: #{ordered} #{calls.inspect}" unless ordered == "Hi ab" && calls 
 puts "translate passed"
 "#;
 
+const TRANSLATE_SUBTREE_CRUBY: &str = r#"raise "subtree: #{Article.visibility("").inspect}" unless Article.visibility("") == { public: "Everyone", private: "Only me", notice_html: "<b>Note</b> %{name}" }"#;
+const TRANSLATE_SUBTREE_STRICT: &str = r#"begin
+  Article.visibility("")
+  raise "subtree did not raise"
+rescue NotImplementedError
+end"#;
+
 #[test]
 fn i18n_t_answers_the_locale() {
-    translate_app().run_ruby(TRANSLATE_ASSERTIONS).assert_passes();
+    let script = TRANSLATE_ASSERTIONS.replace("SUBTREE_CHECK", TRANSLATE_SUBTREE_CRUBY);
+    translate_app().run_ruby(&script).assert_passes();
 }
 
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn i18n_t_answers_the_locale_on_spinel() {
-    translate_app().run_spinel(TRANSLATE_ASSERTIONS).assert_passes();
+    let script = TRANSLATE_ASSERTIONS.replace("SUBTREE_CHECK", TRANSLATE_SUBTREE_STRICT);
+    translate_app().run_spinel(&script).assert_passes();
 }
 
 #[test]
@@ -22151,6 +22160,14 @@ mod untyped_calendar;
 mod route_record_to_param;
 #[path = "emit_and_run/module_factory.rs"]
 mod module_factory;
+#[path = "support/rack_escape_html.rs"]
+mod rack_escape_html;
+
+#[test]
+fn rack_escape_html_runs_with_the_rack_gem() {
+    rack_escape_html::app().run_ruby(rack_escape_html::ASSERTIONS).assert_passes();
+}
+
 #[path = "emit_and_run/spinel_unknown_gem.rs"]
 mod spinel_unknown_gem;
 #[path = "emit_and_run/json_column_name.rs"]
@@ -23468,6 +23485,8 @@ mod rails_settings_cached;
 mod simple_form;
 #[path = "emit_and_run/classvar_block_initializers.rs"]
 mod classvar_block_initializers;
+#[path = "emit_and_run/schema_conditions.rs"]
+mod schema_conditions;
 #[path = "emit_and_run/conditional_model_declaration.rs"]
 mod conditional_model_declaration;
 #[path = "emit_and_run/concern_class_settings.rs"]
@@ -23528,6 +23547,10 @@ mod routing_method_boot_state;
 mod boot_base_mixins;
 #[path = "support/duration_calendar_app.rs"]
 mod duration_calendar_app;
+#[path = "support/relation_extremes_app.rs"]
+mod relation_extremes_app;
+#[path = "emit_and_run/relation_extremes.rs"]
+mod relation_extremes;
 #[path = "emit_and_run/duration_value.rs"]
 mod duration_value;
 #[path = "emit_and_run/duration_calendar.rs"]
@@ -23572,6 +23595,8 @@ mod serializable_resource_as_json;
 mod belongs_to_target;
 #[path = "emit_and_run/has_one_writer.rs"]
 mod has_one_writer;
+#[path = "emit_and_run/seed_helpers.rs"]
+mod seed_helpers;
 #[path = "emit_and_run/has_one_attribute.rs"]
 mod has_one_attribute;
 #[path = "emit_and_run/has_one_validate.rs"]
@@ -24707,6 +24732,8 @@ gem_reader!(a_relative_name_the_app_shadows_is_not_the_view_context, memoized_re
 gem_reader!(a_rooted_name_is_the_view_context_beside_a_shadow, memoized_reader::ROOTED_BESIDE_SHADOW);
 #[path = "emit_and_run/handed_values.rs"]
 mod handed_values;
+#[path = "emit_and_run/written_forms.rs"]
+mod written_forms;
 /// `class ::GemPresenter::Base` is that class, whatever module it is written in.
 gem_reader!(an_absolute_owner_is_declared_from_inside_another_module, memoized_reader::ABSOLUTE_OWNER);
 

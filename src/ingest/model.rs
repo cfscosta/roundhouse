@@ -66,6 +66,18 @@ pub(super) fn ingest_model_with_enum_constants(
     model_bases: &super::library_class::ModelBases,
 ) -> IngestResult<Option<Model>> {
     super::sources::register(file, &String::from_utf8_lossy(source));
+    ingest_registered_model(source, file, schema, prefixes, base_prefixes, enum_constants, model_bases)
+}
+
+fn ingest_registered_model(
+    source: &[u8],
+    file: &str,
+    schema: &Schema,
+    prefixes: &TablePrefixes,
+    base_prefixes: &TablePrefixes,
+    enum_constants: &EnumConstants,
+    model_bases: &super::library_class::ModelBases,
+) -> IngestResult<Option<Model>> {
     let result = super::prism::parse(source, file);
     let root = result.node();
     // Scope-aware: a model declared as `module Admin; class Report`
@@ -158,6 +170,9 @@ pub(super) fn ingest_model_with_enum_constants(
     };
 
     let attributes = if let Some(table) = schema.tables.get(&Symbol::from(table_name.as_str())) {
+        if let Some(settled) = class.body().and_then(|body| super::schema_conditions::settled(source, body, table, table_decl.as_ref().map(|(_, at)| *at), class_name.as_str(), enum_constants)) {
+            return ingest_registered_model(&settled, file, schema, prefixes, base_prefixes, enum_constants, model_bases);
+        }
         row_from_table(table)
     } else {
         Row::closed()
@@ -1174,6 +1189,7 @@ pub(super) fn ingest_model_body_items(
                             if_cond: None,
                             unless_cond: None,
                             message: None,
+                            message_key: None,
                         })
                         .collect()
                 } else {
@@ -1833,6 +1849,7 @@ pub(super) fn ingest_model_body_item(
                         if_cond: and_guard(on_guard, if_cond),
                         unless_cond,
                         message: None,
+                        message_key: None,
                     },
                     leading_comments,
                     leading_blank_line: false,
@@ -2487,6 +2504,7 @@ pub(super) fn expand_enum_decl(
                         if_cond: None,
                         unless_cond,
                         message: None,
+                        message_key: None,
                     },
                     leading_comments: Vec::new(),
                     leading_blank_line: false,
@@ -6684,6 +6702,7 @@ fn unrolled_validations(expr: &Expr) -> Option<Vec<crate::dialect::Validation>> 
                 if_cond: if_cond.clone(),
                 unless_cond: unless_cond.clone(),
                 message: message.clone(),
+                message_key: None,
             })
             .collect(),
     )

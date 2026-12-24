@@ -35,7 +35,9 @@ pub(super) fn splice(app: &mut App) {
         // An `include` in the block mixes into the includer, and the module
         // it names runs its own block there in turn, as on a model.
         let mut includes: Vec<ClassId> = lc.includes.clone();
-        let mut added: Vec<(ClassId, Span)> = Vec::new();
+        let mut added: Vec<(ClassId, Span, usize)> = Vec::new();
+        // The class's own include that brought each of `includes`.
+        let mut through: Vec<usize> = (0..includes.len()).collect();
         let mut k = 0;
         while k < includes.len() {
             let module = includes[k].clone();
@@ -59,7 +61,8 @@ pub(super) fn splice(app: &mut App) {
                     let id = ClassId(Symbol::from(segs.join("::")));
                     if !includes.contains(&id) {
                         includes.push(id.clone());
-                        added.push((id, expr.span));
+                        through.push(through[k - 1]);
+                        added.push((id, expr.span, through[k - 1]));
                     }
                 }
             }
@@ -148,10 +151,12 @@ pub(super) fn splice(app: &mut App) {
             }
         }
         let lc = &mut app.library_classes[i];
-        for (id, span) in added {
+        for (id, span, own) in added {
             crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, lc.includes.len(), span);
             lc.includes.push(id);
             lc.include_spans.push(span);
+            let at = lc.include_spans.get(own).filter(|own| !own.is_synthetic()).map_or(u32::MAX, |own| own.end);
+            crate::class_body::record_at(lc, at);
         }
         // After the block's accessors: an `attr_reader` the block declares
         // after its def replaces the def on the includer, as it does here,

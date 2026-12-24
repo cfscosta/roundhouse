@@ -709,6 +709,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             includes: Vec::new(),
             include_spans: Vec::new(),
             include_statements: Vec::new(),
+            ran: Vec::new(),
             methods,
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
@@ -796,6 +797,7 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -4949,7 +4951,9 @@ fn lower_action_body(
     // `params_privs` replaced with its parent's helper is not that class.
     // Nor is a helper a subclass overrides: an inherited action runs this
     // body with the subclass's helper.
+    // Not `privs` alone: a public method no route reaches is a helper too.
     let json_privs: Vec<Action> = privs.iter()
+        .chain(controller.actions().filter(|a| !privs.iter().any(|p| p.name == a.name)))
         .chain(params_privs.iter().filter(|a| !controller.actions().any(|own| own.name == a.name)))
         .filter(|a| !overridden_below.contains(&a.name))
         .cloned().collect();

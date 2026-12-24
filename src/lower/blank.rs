@@ -1237,6 +1237,22 @@ fn try_rewrite_compact_blank(
     defs: &AppDefinitions,
     diags: &mut Vec<Diagnostic>,
 ) -> bool {
+    // Which of an Array and a Hash a parameter holds is known when the request comes.
+    if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node
+        && method.as_str() == "compact_blank"
+        && args.is_empty()
+        && r.ty.as_ref().is_some_and(crate::analyze::is_param_value)
+    {
+        let value = r.clone();
+        *expr.node = ExprNode::Send {
+            recv: Some(Expr::new(expr.span, ExprNode::Const { path: vec![Symbol::new("ActiveSupport")] })),
+            method: Symbol::new("compact_blank"),
+            args: vec![value],
+            block: None,
+            parenthesized: true,
+        };
+        return true;
+    }
     enum Shape {
         Array { elem: Ty },
         Hash { key: Ty, value: Ty },

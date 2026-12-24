@@ -220,6 +220,7 @@ pub fn jbuilder_signature_classes(views: &[View], app: &App) -> Vec<LibraryClass
                 includes: Vec::new(),
                 include_spans: Vec::new(),
                 include_statements: Vec::new(),
+                ran: Vec::new(),
                 methods: vec![method],
                 nullable_columns: Vec::new(),
                 unopened_name_segments: Vec::new(),
@@ -421,6 +422,7 @@ fn build_library_class(
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods: vec![method],
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -918,8 +920,8 @@ fn walk_cached_template(body: &Expr, ctx: &Ctx) -> Option<Vec<Expr>> {
 
     let n = ctx.temps.get();
     ctx.temps.set(n + 1);
-    let key_var = Symbol::from(format!("__jb_key{n}"));
-    let hit_var = Symbol::from(format!("__jb_hit{n}"));
+    let key_var = fresh_local(&format!("__jb_key{n}"), ctx);
+    let hit_var = fresh_local(&format!("__jb_hit{n}"), ctx);
     let cap = format!("__jb_io{n}");
     let cap_ctx = Ctx { accumulator: cap.clone(), ..ctx.clone() };
 
@@ -1421,7 +1423,7 @@ fn nil_collection_guard(value: &Expr, ctx: &Ctx, emit: impl FnOnce(Expr) -> Vec<
         _ => {
             let n = ctx.temps.get();
             ctx.temps.set(n + 1);
-            let name = Symbol::from(format!("__val{n}"));
+            let name = fresh_local(&format!("__val{n}"), ctx);
             out.push(Expr::new(
                 Span::synthetic(),
                 ExprNode::Assign { target: LValue::Var { id: VarId(0), name: name.clone() }, value: prepared },
@@ -1562,7 +1564,7 @@ fn emit_pairs(
                         _ => {
                             let n = ctx.temps.get();
                             ctx.temps.set(n + 1);
-                            let val = Symbol::from(format!("__val{n}"));
+                            let val = fresh_local(&format!("__val{n}"), ctx);
                             out.push(Expr::new(
                                 Span::synthetic(),
                                 ExprNode::Assign { target: LValue::Var { id: VarId(0), name: val.clone() }, value: arg },
@@ -1959,14 +1961,41 @@ enum ExtractArg<'a> {
 /// one cannot be a name (a Hash, a literal that is not a plain method
 /// name).
 fn extract_args(args: &[Expr]) -> Option<Vec<ExtractArg<'_>>> {
-    args.iter()
+    let mut named: Vec<Symbol> = Vec::new();
+    let args: Option<Vec<ExtractArg<'_>>> = args
+        .iter()
         .map(|a| match &*a.node {
+            // `*@one` over a lone name passes that name.
+            ExprNode::Splat { value } if matches!(value.ty, Some(crate::ty::Ty::Sym | crate::ty::Ty::Str)) => Some(ExtractArg::One(value)),
             ExprNode::Splat { value } => Some(ExtractArg::Splat(value)),
             ExprNode::Lit { .. } => literal_attribute_names(std::slice::from_ref(a)).map(|mut n| ExtractArg::Name(n.remove(0))),
-            ExprNode::Hash { .. } | ExprNode::Array { .. } | ExprNode::StringInterp { .. } => None,
+            ExprNode::Hash { .. } | ExprNode::Array { .. } => None,
             _ => Some(ExtractArg::One(a)),
         })
-        .collect()
+        .collect();
+    // A literal name given twice is one pair, where it was first.
+    args.map(|args| {
+        args.into_iter()
+            .filter(|a| match a {
+                ExtractArg::Name(n) if named.contains(n) => false,
+                ExtractArg::Name(n) => {
+                    named.push(n.clone());
+                    true
+                }
+                _ => true,
+            })
+            .collect()
+    })
+}
+
+/// Whether a value of type `ty` may be one Symbol or String rather than a list of them.
+fn may_be_lone_name(ty: Option<&crate::ty::Ty>) -> bool {
+    use crate::ty::Ty;
+    match ty {
+        None | Some(Ty::Untyped | Ty::Var { .. } | Ty::Sym | Ty::Str) => true,
+        Some(Ty::Union { variants }) => variants.iter().any(|v| may_be_lone_name(Some(v))),
+        _ => false,
+    }
 }
 
 /// The literal names among `extract!`'s arguments.
@@ -2109,11 +2138,6 @@ fn mark_dynamic_extracts(classified: &[JbStmt<'_>], raw_stmts: &[&Expr], ctx: &C
     if literals.iter().any(|l| taken.iter().chain(&written).any(|k| k == l.as_str())) {
         return;
     }
-    // A literal name given twice is one pair in Jbuilder, and the
-    // literals ahead of the first run-time name are written as they come.
-    if literals.iter().enumerate().any(|(i, l)| literals[..i].contains(l)) {
-        return;
-    }
     // Only a name the record answers can reach a pair: any other raises
     // before it, as in Rails.
     let answers = |k: &String| names.iter().chain(&undispatched).any(|n| n.as_str() == k);
@@ -2208,14 +2232,17 @@ fn emit_dynamic_extract(
             ExtractArg::Splat(e) => {
                 let name = fresh_local(&format!("jb_names{n}_{i}"), ctx);
                 let value = rewrite_h_escape(&rewrite_route_helpers(e, ctx));
-                let empty = Expr::new(Span::synthetic(), ExprNode::Array { elements: Vec::new(), style: Default::default() });
-                out.push(assign(
-                    &name,
+                let array = |elements| Expr::new(Span::synthetic(), ExprNode::Array { elements, style: Default::default() });
+                // Not `value || []` where the value may be a lone name, which Ruby's splat passes as one.
+                let names = if may_be_lone_name(e.ty.as_ref()) {
+                    array(vec![Expr::new(Span::synthetic(), ExprNode::Splat { value })])
+                } else {
                     Expr::new(
                         Span::synthetic(),
-                        ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left: value, right: empty },
-                    ),
-                ));
+                        ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: Default::default(), left: value, right: array(Vec::new()) },
+                    )
+                };
+                out.push(assign(&name, names));
                 Some(name)
             }
         });
@@ -3541,7 +3568,14 @@ fn literal_attribute_names(args: &[Expr]) -> Option<Vec<Symbol>> {
             }
             _ => None,
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()
+        // A name given twice is one pair, where it was first.
+        .map(|names| names.into_iter().fold(Vec::new(), |mut kept, n| {
+            if !kept.contains(&n) {
+                kept.push(n);
+            }
+            kept
+        }))
 }
 
 fn is_plain_method_name(name: &str) -> bool {
@@ -3675,7 +3709,7 @@ fn record_value_or_refusal(value: Expr, record: Option<&RecordValue>, span: Span
     };
     let n = ctx.temps.get();
     ctx.temps.set(n + 1);
-    let rec = Symbol::from(format!("__rec{n}"));
+    let rec = fresh_local(&format!("__rec{n}"), ctx);
     let object = |model: &str| -> Result<Expr, &'static str> {
         let (stmt, inner) = extract(&rec, model)?;
         Ok(seq(emit_object_filled(&[&stmt], &inner).0))
@@ -4097,7 +4131,7 @@ fn emit_array_block(collection: &Expr, item_var: &Symbol, body: &Expr, ctx: &Ctx
     );
     let n = ctx.temps.get();
     ctx.temps.set(n + 1);
-    let col = Symbol::from(format!("__col{n}"));
+    let col = fresh_local(&format!("__col{n}"), ctx);
     let bind = Expr::new(
         Span::synthetic(),
         ExprNode::Assign {
@@ -5819,7 +5853,12 @@ fn rewrite_ivars_to_locals(expr: &Expr) -> Expr {
             }
         }
         // `*@names` in a call's arguments (`json.extract!(r, *@names)`).
-        ExprNode::Splat { value } => ExprNode::Splat { value: rewrite_ivars_to_locals(value) },
+        ExprNode::Splat { value } => {
+            let mut names = rewrite_ivars_to_locals(value);
+            // `extract!(record, *@names)` turns on whether the value is a list or one name.
+            names.ty = value.ty.clone();
+            ExprNode::Splat { value: names }
+        }
         other => other.clone(),
     };
     let mut out = Expr::new(expr.span, new_node);

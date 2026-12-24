@@ -82,6 +82,7 @@ module Rack
     def self.select_best_encoding: (Array[String] available_encodings, Array[[String?, Float]] accept_encoding) -> String?
     def self.unescape_path: (String s) -> String
     def self.path_hex_value: (Integer b) -> Integer
+    def self.escape_html: (::Object? value) -> String
     def self.escape: (untyped s) -> String
     def self.unescape: (String s) -> String
     def self.parse_query: (String? qs) -> Hash[String, (String | Array[String?])?]

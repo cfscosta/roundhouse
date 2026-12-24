@@ -343,3 +343,19 @@ fn a_macros_constants_and_class_state_keep_the_order_it_ran_them_in() {
         .run_ruby("want = [[1, \"1\", \"1!\"], [2, \"2\", \"2!\"]]\n[StepChild, StepFar, StepOwn, StepMixed].each do |c|\n  got = [c.new.one, c.new.two]\n  raise \"#{c}: #{got.inspect}\" unless got == want\nend\nputs \"ok\"\n")
         .assert_passes();
 }
+
+/// A macro that uses a method it has just defined, or asks for one it defines next. The values are Ruby's.
+#[test]
+fn a_macro_uses_the_methods_it_has_defined_by_then() {
+    for (define, call) in [("class_eval { def label = 4 }", "new.label"), ("attr_accessor :label", "new.label.inspect")] {
+        let want = if define.starts_with("attr") { "\"nil\"" } else { "4" };
+        let run = |body: String, want: &str| {
+            emit_and_run::empty_app()
+                .write("app/models/gauge.rb", &format!("class Gauge\n  def self.install(given)\n    define_method(:held) {{ given }}\n{body}  end\n\n  def self.seen\n    @seen\n  end\n\n  install 1\nend\n"))
+                .run_ruby(&format!("got = [Gauge.seen, Gauge.new.held, Gauge.new.respond_to?(:label)]\nraise got.inspect unless got == [{want}, 1, true]\nputs \"ok\"\n"))
+                .assert_passes();
+        };
+        run(format!("    {define}\n    @seen = {call}\n"), want);
+        run(format!("    @seen = instance_methods(false).include?(:label)\n    {define}\n"), "false");
+    }
+}

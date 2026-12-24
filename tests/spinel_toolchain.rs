@@ -40,6 +40,15 @@ mod json_flash_contract;
 mod response_content_type_contract;
 #[path = "spinel_toolchain/response_content_type.rs"]
 mod response_content_type;
+#[path = "support/rack_escape_html.rs"]
+mod rack_escape_html;
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn rack_escape_html_runs_with_the_shared_port() {
+    rack_escape_html::app().run_spinel_slim(&[], rack_escape_html::ASSERTIONS).assert_passes();
+}
+
 #[path = "spinel_toolchain/rack_mounts.rs"]
 mod rack_mounts;
 #[path = "support/time_change_usec.rs"]
@@ -566,6 +575,14 @@ mod gem_reopen_source;
 mod gem_nested_once_contract;
 #[path = "spinel_toolchain/gem_nested_once.rs"]
 mod gem_nested_once;
+#[path = "support/relation_extremes_app.rs"]
+mod relation_extremes_app;
+#[path = "spinel_toolchain/relation_extremes.rs"]
+mod relation_extremes;
+#[path = "support/param_collections_app.rs"]
+mod param_collections_app;
+#[path = "spinel_toolchain/param_collections.rs"]
+mod param_collections;
 #[path = "support/rails_nilable_receivers_app.rs"]
 mod rails_nilable_receivers_app;
 #[path = "spinel_toolchain/rails_nilable_receivers.rs"]

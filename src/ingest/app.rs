@@ -856,7 +856,7 @@ pub fn ingest_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
                 .into_iter()
                 .filter(|g| !auto.contains(g))
                 .collect();
-                if more.is_empty() || auto.len() >= 32 {
+                if more.is_empty() {
                     super::prism::rewind(strict);
                     if let (Some(source), IngestError::Unsupported { file, .. }) = (source, &err) {
                         super::sources::register(file, &source);
@@ -871,7 +871,7 @@ pub fn ingest_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
         };
         let (more, extensions) = super::auto_source_gems::candidates_with_extensions(&app, vfs, dir);
         let more: Vec<String> = more.into_iter().filter(|g| !auto.contains(g)).collect();
-        if more.is_empty() || auto.len() >= 32 {
+        if more.is_empty() {
             if let Some(lock) = app.gem_lock.as_ref() {
                 let roots = crate::i18n::gems::gem_roots(vfs, dir);
                 for gem in &extensions {
@@ -3217,7 +3217,7 @@ end
     // The rest of `test/test_helpers/` and `test/support/`: modules one test
     // class includes itself (or calls directly by constant name), plus any
     // top-level helper module defined directly in `test/test_helper.rb`.
-    let included_test_helpers = ingest_included_test_helper_files(vfs, dir, &shared_test_helpers, &test_files)?;
+    let included_test_helpers = ingest_included_test_helper_files(vfs, dir, &shared_test_helpers.modules, &test_files)?;
     // The app-wide `setup` and `teardown` the same file declares — see
     // `ingest_test_case_setup` / `ingest_test_case_teardown`.
     let (test_case_setup, test_case_teardown): (Option<crate::expr::Expr>, Option<crate::expr::Expr>) = {
@@ -3283,15 +3283,16 @@ end
                         continue;
                     }
                     let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs, _)| cs.iter())).collect();
-                    let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers, &modules);
+                    let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers.modules, &modules);
                     splice_test_helpers(&mut tm, &helpers);
                     carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &reopened_bases.nested);
+                    carry_shared_helper_nested_classes(&mut tm, &shared_test_helpers.nested);
                     // The helper's other classes ride along, the reopened
                     // Rails bases among them: a module they include for
                     // every test case is spliced, not emitted, so the
                     // `include` would name nothing.
                     for ic in &mut tm.inner_classes {
-                        let keep: Vec<bool> = ic.includes.iter().map(|i| !shared_test_helpers.iter().any(|lc| &lc.name == i)).collect();
+                        let keep: Vec<bool> = ic.includes.iter().map(|i| !shared_test_helpers.modules.iter().any(|lc| &lc.name == i)).collect();
                         let mut k = keep.iter();
                         ic.includes.retain(|_| *k.next().unwrap_or(&true));
                         if ic.include_spans.len() == keep.len() {
@@ -3440,7 +3441,7 @@ end
                 // A module every test case already includes, included
                 // again: a no-op in Ruby, and spliced rather than
                 // carried here, so the `include` would name nothing.
-                tm.includes.retain(|i| !shared_test_helpers.iter().any(|lc| &lc.name == i));
+                tm.includes.retain(|i| !shared_test_helpers.modules.iter().any(|lc| &lc.name == i));
                 // The app-wide setup and teardown first: what they call is
                 // reached, so the helper splice below copies it.
                 if let Some(case_setup) = &test_case_setup {
@@ -3455,10 +3456,11 @@ end
                 // a name they define is not copied over from those.
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
                 let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs, _)| cs.iter())).collect();
-                let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers, &modules);
+                let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers.modules, &modules);
                 splice_test_helpers(&mut tm, &helpers);
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
                 carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &reopened_bases.nested);
+                carry_shared_helper_nested_classes(&mut tm, &shared_test_helpers.nested);
                 app.test_modules.push(tm);
             }
         }
@@ -3496,6 +3498,11 @@ end
             if let Some(expr) =
                 unwrap_or_record(ingest_ruby_program(&source, &seeds_path.display().to_string()))?
             {
+                let mut expr = expr;
+                if let Some(helpers) = super::seed_helpers::hoist(&mut expr) {
+                    app.seed_helper_spans = helpers.methods.iter().map(|m| if m.name_span.is_synthetic() { m.body.span } else { m.name_span }).collect();
+                    app.library_classes.push(helpers);
+                }
                 app.seeds = Some(expr);
             }
         }
@@ -5710,7 +5717,7 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
             // already is; a `prepend`'s are `ordered` from the start.
             let run_order: &[crate::ident::ClassId] = if prepended { &fresh } else { &seed_order };
             // Where each block runs, for the emitter: its statements keep the
-            // Concern's spans (`App::block_position`). Only for an `include`
+            // Concern's spans (`App::included_blocks`). Only for an `include`
             // the model's file writes: one a macro's body writes (devise's
             // `devise :…`) stands where the macro call does, beside the
             // macro's own statements, so its place among them is not read.
@@ -19830,8 +19837,12 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
     }
     // A reopened method whose `super` reaches a farther reopened base's
     // definition of the name (`IntegrationTest#value` calling
-    // `ActiveSupport::TestCase#value`): the splice copies the nearer one
-    // alone onto the test, so its `super` would have no target.
+    // `ActiveSupport::TestCase#value`): `splice_test_helpers` chains the
+    // call through a private `__super_<name>` copy whenever every calling
+    // definition in the chain has forwardable parameters and the farthest
+    // reopened base terminates without calling `super` again. Anything
+    // outside that (e.g., `super` in a parameter default, forwarding `...`,
+    // anonymous `&`, or a non-terminating chain) stays refused.
     let base = |lc: &LibraryClass| lc.name.0.as_str().trim_start_matches("::").to_string();
     // Only the definition the splice keeps: a base's last `def` of a name,
     // across its openings (`reopened` is in source order). A default runs
@@ -19848,27 +19859,75 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
             if redefined {
                 continue;
             }
+            let mut chain: Vec<(String, &crate::dialect::MethodDef)> = Vec::new();
             let mut current = RAILS_TEST_BASES.iter().find(|(b, _)| *b == base(lc)).map(|(_, parent)| parent.to_string());
             while let Some(name) = current.filter(|n| !n.is_empty()) {
-                if reopened.iter().any(|far| base(far) == name && far.methods.iter().any(|f| f.receiver == MethodReceiver::Instance && f.name == m.name)) {
+                if let Some(far_m) = reopened
+                    .iter()
+                    .rev()
+                    .filter(|far| base(far) == name)
+                    .find_map(|far| {
+                        far.methods
+                            .iter()
+                            .rev()
+                            .find(|f| f.receiver == MethodReceiver::Instance && f.name == m.name)
+                    })
+                {
+                    chain.push((name.clone(), far_m));
+                }
+                current = RAILS_TEST_BASES.iter().find(|(b, _)| *b == name).map(|(_, parent)| parent.to_string());
+            }
+            if let Some((first_far_name, _)) = chain.first() {
+                let mut chainable = can_redirect_test_helper_super(m);
+                if chainable {
+                    let mut terminated = false;
+                    for (_, far_m) in &chain {
+                        if !reaches_super(far_m) {
+                            terminated = true;
+                            break;
+                        }
+                        if !can_redirect_test_helper_super(far_m) {
+                            chainable = false;
+                            break;
+                        }
+                    }
+                    chainable &= terminated;
+                }
+                if !chainable {
                     super::prism::push(crate::diagnostic::Diagnostic::unsupported(
                         m.name_span,
                         None,
                         "test helper super",
                         format!(
-                            "`{}#{}` calls `super` into `{name}#{}`, which test_helper.rb also reopens: each test gets the nearer method alone, so its `super` would reach nothing",
+                            "`{}#{}` calls `super` into `{first_far_name}#{}`, which test_helper.rb also reopens: each test gets the nearer method alone, so its `super` would reach nothing",
                             base(lc),
                             m.name.as_str(),
                             m.name.as_str()
                         ),
                     ));
-                    break;
                 }
-                current = RAILS_TEST_BASES.iter().find(|(b, _)| *b == name).map(|(_, parent)| parent.to_string());
             }
         }
     }
     Ok(ReopenedTestBases { bases: reopened, nested })
+}
+
+fn carry_shared_helper_nested_classes(
+    tm: &mut TestModule,
+    nested: &[(String, LibraryClass)],
+) {
+    if nested.is_empty() {
+        return;
+    }
+    let candidates: Vec<(&str, &LibraryClass)> = nested
+        .iter()
+        .filter(|(_, lc)| {
+            !tm.inner_classes.iter().any(|c| c.name == lc.name)
+                && !tm.constants.iter().any(|(n, _)| *n == lc.name.0)
+        })
+        .map(|(owner, lc)| (owner.as_str(), lc))
+        .collect();
+    carry_nested_classes_from_candidates(tm, &candidates);
 }
 
 /// Carry nested classes/structs defined inside reopened Rails test bases
@@ -19903,6 +19962,13 @@ fn carry_reopened_base_nested_classes(
         .filter(|(base, _)| ancestors.iter().any(|a| a == base))
         .map(|(base, lc)| (base.as_str(), lc))
         .collect();
+    carry_nested_classes_from_candidates(tm, &candidates);
+}
+
+fn carry_nested_classes_from_candidates(
+    tm: &mut TestModule,
+    candidates: &[(&str, &LibraryClass)],
+) {
     if candidates.is_empty() {
         return;
     }
@@ -20144,21 +20210,27 @@ fn is_context_free_helper_default(e: &crate::expr::Expr) -> bool {
     }
 }
 
+struct SharedTestHelpers {
+    modules: Vec<LibraryClass>,
+    nested: Vec<(String, LibraryClass)>,
+}
+
 fn ingest_test_helper_modules<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
-) -> IngestResult<Vec<LibraryClass>> {
+) -> IngestResult<SharedTestHelpers> {
     let helper_files = test_helper_dir_files(vfs, dir)?;
     if helper_files.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SharedTestHelpers { modules: Vec::new(), nested: Vec::new() });
     }
 
     let wanted = test_case_wide_includes(vfs, dir)?;
     if wanted.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SharedTestHelpers { modules: Vec::new(), nested: Vec::new() });
     }
 
     let mut out: Vec<LibraryClass> = Vec::new();
+    let mut nested: Vec<(String, LibraryClass)> = Vec::new();
     for entry in helper_files {
         let Some(source) = read_or_ledger(vfs, &entry)? else { continue };
         let Some(classes) =
@@ -20167,13 +20239,35 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
             continue;
         };
         for mut lc in classes {
-            if wanted.iter().any(|w| w == &lc.name.0) {
+            let name = lc.name.0.as_str().trim_start_matches("::").to_string();
+            if wanted.iter().any(|w| w.as_str().trim_start_matches("::") == name) {
                 for m in &mut lc.methods {
                     if m.params.iter().any(|p| p.from_kwrest || p.rest) {
                         restore_source_keywords(&mut m.params);
                     }
                 }
                 out.push(lc);
+                continue;
+            }
+            if let Some(owner) = wanted.iter().find(|w| {
+                let owner = w.as_str().trim_start_matches("::");
+                name.starts_with(owner) && name[owner.len()..].starts_with("::")
+            }) {
+                let owner_str = owner.as_str().trim_start_matches("::");
+                let prefix = format!("{owner_str}::");
+                let short = name.strip_prefix(&prefix).unwrap_or(&name).to_string();
+                let mut inner = lc;
+                inner.name = crate::ident::ClassId(Symbol::from(short.as_str()));
+                if let Some(parent) = &inner.parent {
+                    let p = parent.0.as_str().trim_start_matches("::");
+                    if let Some(rest) = p.strip_prefix(&prefix) {
+                        inner.parent = Some(crate::ident::ClassId(Symbol::from(rest)));
+                    }
+                }
+                for m in &mut inner.methods {
+                    restore_source_keywords(&mut m.params);
+                }
+                nested.push((owner_str.to_string(), inner));
             }
         }
     }
@@ -20185,7 +20279,7 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
             .position(|w| w == &lc.name.0)
             .unwrap_or(usize::MAX)
     });
-    Ok(out)
+    Ok(SharedTestHelpers { modules: out, nested })
 }
 
 /// Each `test/test_helpers/` or `test/support/` file that is not spliced into
@@ -20521,8 +20615,24 @@ fn carry_included_test_helpers(
             let already_carried = tm.inner_classes.iter().any(|c| c.name == *module);
             for lc in classes {
                 if !tm.inner_classes.iter().any(|c| c.name == lc.name) {
+                    if let Some(parent) = &lc.parent {
+                        let p = parent.0.as_str().trim_start_matches("::");
+                        if let Some(first) = p.split("::").next().filter(|s| !s.is_empty()) {
+                            referenced_consts.insert(Symbol::from(first));
+                        }
+                        referenced_consts.insert(Symbol::from(p));
+                    }
+                    for inc in &lc.includes {
+                        let inc_name = inc.0.as_str().trim_start_matches("::");
+                        referenced_consts.insert(Symbol::from(inc_name));
+                    }
                     for m in &lc.methods {
                         collect_referenced_names(&m.body, &mut ignored, &mut referenced_consts);
+                        for p in &m.params {
+                            if let Some(d) = &p.default {
+                                collect_referenced_names(d, &mut ignored, &mut referenced_consts);
+                            }
+                        }
                     }
                     for (_, v) in &lc.constants {
                         collect_referenced_names(v, &mut ignored, &mut referenced_consts);
@@ -20573,6 +20683,39 @@ fn carry_included_test_helpers(
             break;
         }
     }
+    // Emit superclasses before subclasses when transitively carried classes
+    // come from different helper files (e.g. `Child < Base` carried first,
+    // pulling in `Base` on the next iteration).
+    let mut final_order: Vec<LibraryClass> = Vec::with_capacity(tm.inner_classes.len());
+    let mut pending = std::mem::take(&mut tm.inner_classes);
+    while !pending.is_empty() {
+        let mut progressed = false;
+        let mut deferred = Vec::new();
+        let mut pending_names: crate::det::HashSet<String> = pending
+            .iter()
+            .map(|c| c.name.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        for lc in pending {
+            let own = lc.name.0.as_str().trim_start_matches("::");
+            let wait = lc.parent.iter().chain(&lc.includes).any(|p| {
+                let pname = p.0.as_str().trim_start_matches("::");
+                pname != own && pending_names.contains(pname)
+            });
+            if wait {
+                deferred.push(lc);
+            } else {
+                pending_names.remove(lc.name.0.as_str().trim_start_matches("::"));
+                final_order.push(lc);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            final_order.extend(deferred);
+            break;
+        }
+        pending = deferred;
+    }
+    tm.inner_classes = final_order;
 }
 
 /// Modules a file mixes into the test cases through a top-level
@@ -20661,12 +20804,188 @@ fn splice_test_case_setup(tm: &mut TestModule, case_setup: &crate::expr::Expr) {
 /// The qualified one is rewritten to the bare one here rather than by
 /// keeping the module around, so there is exactly one definition of the
 /// value in the emitted file.
+fn calls_bare_super_expr(e: &crate::expr::Expr) -> bool {
+    let mut found = false;
+    fn walk(e: &crate::expr::Expr, found: &mut bool) {
+        if *found {
+            return;
+        }
+        if matches!(&*e.node, crate::expr::ExprNode::Super { args: None, .. }) {
+            *found = true;
+            return;
+        }
+        e.node.for_each_child(&mut |c| walk(c, found));
+    }
+    walk(e, &mut found);
+    found
+}
+
+fn can_redirect_test_helper_super(m: &crate::dialect::MethodDef) -> bool {
+    if m.params.iter().filter_map(|p| p.default.as_ref()).any(calls_super) {
+        return false;
+    }
+    if m.has_anonymous_block || m.params.iter().any(|p| p.forwarding) {
+        return false;
+    }
+    if calls_bare_super_expr(&m.body)
+        && (m.unsupported_formals.is_some()
+            || m.params.iter().any(|p| p.name.as_str().is_empty()))
+    {
+        return false;
+    }
+    true
+}
+
+fn collect_test_helper_var_names(e: &crate::expr::Expr, out: &mut crate::det::HashSet<Symbol>) {
+    match &*e.node {
+        crate::expr::ExprNode::Var { name, .. }
+        | crate::expr::ExprNode::Let { name, .. } => {
+            out.insert(name.clone());
+        }
+        crate::expr::ExprNode::Assign { target, .. }
+        | crate::expr::ExprNode::OpAssign { target, .. } => {
+            if let crate::expr::LValue::Var { name, .. } = target {
+                out.insert(name.clone());
+            }
+        }
+        crate::expr::ExprNode::MultiAssign { targets, .. } => {
+            for t in targets {
+                if let crate::expr::LValue::Var { name, .. } = t {
+                    out.insert(name.clone());
+                }
+            }
+        }
+        crate::expr::ExprNode::Lambda {
+            params,
+            rest_param,
+            extra_params,
+            block_param,
+            block_locals,
+            ..
+        } => {
+            for p in params {
+                out.insert(p.clone());
+            }
+            if let Some(r) = rest_param {
+                out.insert(r.clone());
+            }
+            for p in extra_params {
+                out.insert(p.name.clone());
+            }
+            if let Some(b) = block_param {
+                out.insert(b.clone());
+            }
+            for l in block_locals {
+                out.insert(l.clone());
+            }
+        }
+        crate::expr::ExprNode::BeginRescue { rescues, .. } => {
+            for c in rescues {
+                if let Some(v) = &c.binding {
+                    out.insert(v.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    e.node.for_each_child(&mut |c| collect_test_helper_var_names(c, out));
+}
+
+fn build_test_helper_super_forward(
+    winner: &crate::dialect::MethodDef,
+) -> Option<(Vec<crate::expr::Expr>, Option<crate::expr::Expr>, Option<Symbol>)> {
+    if !can_redirect_test_helper_super(winner) {
+        return None;
+    }
+    let span = winner.body.span;
+    let var = |n: &Symbol| {
+        crate::expr::Expr::new(
+            span,
+            crate::expr::ExprNode::Var { id: crate::ident::VarId(0), name: n.clone() },
+        )
+    };
+    let mut forwarded = Vec::new();
+    let mut keywords: Vec<(crate::expr::Expr, crate::expr::Expr)> = Vec::new();
+    for p in &winner.params {
+        if p.name.as_str().is_empty() {
+            continue;
+        }
+        if (p.keyword && p.rest) || p.from_kwrest {
+            keywords.push((
+                crate::expr::Expr::new(span, crate::expr::ExprNode::KeywordSplat { value: var(&p.name) }),
+                crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Nil }),
+            ));
+        } else if p.keyword || p.from_keyword {
+            keywords.push((
+                crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: p.name.clone() } }),
+                var(&p.name),
+            ));
+        } else if p.rest {
+            forwarded.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Splat { value: var(&p.name) }));
+        } else {
+            forwarded.push(var(&p.name));
+        }
+    }
+    if !keywords.is_empty() {
+        forwarded.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Hash { entries: keywords, kwargs: true }));
+    }
+    let (block, synth_block_param) = if let Some(bp) = winner.block_param.as_ref() {
+        (Some(var(&bp.name)), None)
+    } else {
+        let mut used: crate::det::HashSet<Symbol> = winner.params.iter().map(|p| p.name.clone()).collect();
+        collect_test_helper_var_names(&winner.body, &mut used);
+        for d in winner.params.iter().filter_map(|p| p.default.as_ref()) {
+            collect_test_helper_var_names(d, &mut used);
+        }
+        let bname = (1..64)
+            .map(|i| {
+                Symbol::from(if i == 1 {
+                    "__rh_super_block".to_string()
+                } else {
+                    format!("__rh_super_block{i}")
+                })
+            })
+            .find(|candidate| !used.contains(candidate))?;
+        (Some(var(&bname)), Some(bname))
+    };
+    Some((forwarded, block, synth_block_param))
+}
+
+fn redirect_test_helper_super(
+    e: &mut crate::expr::Expr,
+    target: &Symbol,
+    forwarded: &[crate::expr::Expr],
+    forwarded_block: Option<&crate::expr::Expr>,
+) {
+    e.node.for_each_child_mut(&mut |c| redirect_test_helper_super(c, target, forwarded, forwarded_block));
+    if let crate::expr::ExprNode::Super { args, block } = &mut *e.node {
+        let call_args = match args.take() {
+            Some(explicit) => explicit,
+            None => forwarded.to_vec(),
+        };
+        let call_block = block.take().or_else(|| forwarded_block.cloned());
+        *e.node = crate::expr::ExprNode::Send {
+            recv: None,
+            method: target.clone(),
+            args: call_args,
+            block: call_block,
+            parenthesized: true,
+        };
+    }
+}
+
 pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass]) {
     // Candidate pool: every shared instance method the class does not
     // already define itself (its own definition wins, as Ruby's class
-    // body beats an included module).
+    // body beats an included module). Farther definitions from distinct
+    // ancestors/modules are kept in `shadowed` so a nearer spliced helper
+    // calling `super` can chain to them via a private synthetic method.
     let mut pool: Vec<(&LibraryClass, &crate::dialect::MethodDef)> = Vec::new();
+    let mut shadowed: crate::det::HashMap<Symbol, Vec<(&LibraryClass, &crate::dialect::MethodDef)>> =
+        crate::det::HashMap::default();
+    let mut seen_owners: crate::det::HashMap<Symbol, Vec<String>> = crate::det::HashMap::default();
     for lc in helpers {
+        let owner_key = lc.name.0.as_str().trim_start_matches("::").to_string();
         for (i, m) in lc.methods.iter().enumerate() {
             if m.receiver != MethodReceiver::Instance {
                 continue;
@@ -20681,14 +21000,41 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
             if tm.tests.iter().any(|t| t.name == m.name.as_str()) {
                 continue;
             }
-            // Not every module's definition of a name: the one that answers first (`helpers` is in lookup order)
-            // is the method, so a call reached through another helper cannot take a later module's.
+            // Multiple openings of the same class/module replace each other (never a `super` chain).
+            let owners = seen_owners.entry(m.name.clone()).or_default();
+            if owners.contains(&owner_key) {
+                continue;
+            }
+            owners.push(owner_key.clone());
+            // The first module/base in lookup order answers the name directly;
+            // farther distinct owners stay available for `super` chaining.
             if pool.iter().any(|(_, p)| p.name == m.name) {
+                shadowed.entry(m.name.clone()).or_default().push((lc, m));
                 continue;
             }
             pool.push((lc, m));
         }
     }
+
+    // Constants and nested classes defined directly on `tm` (before splicing):
+    // bare top-level constant reads inside a spliced helper (e.g. `Project.create!`
+    // spliced into a test class that defines `Project = Struct.new(...)`) must be
+    // rooted to `::Project` so `tm`'s local constant cannot shadow them.
+    let tm_local_consts: crate::det::HashSet<Symbol> = tm
+        .constants
+        .iter()
+        .map(|(n, _)| n.clone())
+        .chain(tm.inner_classes.iter().filter_map(|ic| {
+            ic.name
+                .0
+                .as_str()
+                .trim_start_matches("::")
+                .split("::")
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(Symbol::from)
+        }))
+        .collect();
 
     // Every name the class's OWN code mentions, as reachability roots.
     let mut wanted: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
@@ -20764,6 +21110,53 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
         }
         e.node.for_each_child_mut(&mut |c| rename_consts(c, renames));
     }
+    fn root_shadowed_consts(
+        e: &mut crate::expr::Expr,
+        tm_local: &crate::det::HashSet<Symbol>,
+        lc: &LibraryClass,
+        own_renames: &[(Symbol, Symbol)],
+    ) {
+        if let crate::expr::ExprNode::Const { path } = &mut *e.node
+            && let Some(first) = path.first()
+            && !first.as_str().is_empty()
+            && tm_local.contains(first)
+            && *first != lc.name.0
+            && !lc.constants.iter().any(|(c, _)| c == first)
+            && !own_renames.iter().any(|(from, to)| from == first || to == first)
+        {
+            path.insert(0, Symbol::from(""));
+            e.span = crate::span::Span::synthetic();
+        }
+        e.node.for_each_child_mut(&mut |c| root_shadowed_consts(c, tm_local, lc, own_renames));
+    }
+    let prepare_copy = |lc: &LibraryClass, src: &crate::dialect::MethodDef| -> crate::dialect::MethodDef {
+        let mut copy = src.clone();
+        copy.enclosing_class = Some(tm.name.0.clone());
+        let own = &renames[helpers.iter().position(|h| std::ptr::eq(h, lc)).unwrap_or(0)];
+        if !own.is_empty() {
+            rename_consts(&mut copy.body, own);
+            for p in &mut copy.params {
+                if let Some(d) = p.default.as_mut() {
+                    rename_consts(d, own);
+                }
+            }
+        }
+        if !tm_local_consts.is_empty() {
+            root_shadowed_consts(&mut copy.body, &tm_local_consts, lc, own);
+            for p in &mut copy.params {
+                if let Some(d) = p.default.as_mut() {
+                    root_shadowed_consts(d, &tm_local_consts, lc, own);
+                }
+            }
+        }
+        copy
+    };
+    let mut used_method_names: crate::det::HashSet<Symbol> = tm
+        .helpers
+        .iter()
+        .map(|h| h.name.clone())
+        .chain(pool.iter().map(|(_, m)| m.name.clone()))
+        .collect();
     let mut taken: Vec<crate::dialect::MethodDef> = Vec::new();
     loop {
         let mut grew = false;
@@ -20772,18 +21165,89 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
                 continue;
             }
             collect_method(m, &mut wanted, &mut consts);
-            let mut m = (*m).clone();
-            m.enclosing_class = Some(tm.name.0.clone());
-            let own = &renames[helpers.iter().position(|h| std::ptr::eq(h, *lc)).unwrap_or(0)];
-            if !own.is_empty() {
-                rename_consts(&mut m.body, own);
-                for p in &mut m.params {
-                    if let Some(d) = p.default.as_mut() {
-                        rename_consts(d, own);
+            let mut copy = prepare_copy(lc, m);
+            let mut chained_copies: Vec<crate::dialect::MethodDef> = Vec::new();
+            if calls_super(&copy.body)
+                && let Some(far_chain) = shadowed.get(&m.name)
+                && !far_chain.is_empty()
+                && can_redirect_test_helper_super(&copy)
+            {
+                // Verify the farther chain terminates cleanly before rewriting `super`.
+                let mut usable = 0usize;
+                let mut terminated = false;
+                for (_, far_m) in far_chain {
+                    usable += 1;
+                    let far_has_super = calls_super(&far_m.body)
+                        || far_m.params.iter().filter_map(|p| p.default.as_ref()).any(calls_super);
+                    if !far_has_super {
+                        terminated = true;
+                        break;
+                    }
+                    if !can_redirect_test_helper_super(far_m) {
+                        break;
+                    }
+                }
+                if terminated {
+                    let mut links: Vec<crate::dialect::MethodDef> = Vec::with_capacity(usable + 1);
+                    links.push(copy);
+                    for (far_lc, far_m) in &far_chain[..usable] {
+                        collect_method(far_m, &mut wanted, &mut consts);
+                        links.push(prepare_copy(far_lc, far_m));
+                    }
+                    let mut targets: Vec<Symbol> = Vec::with_capacity(usable);
+                    let mut ok = true;
+                    for _ in 0..usable {
+                        let Some(target) = (1..64)
+                            .map(|depth| {
+                                Symbol::from(format!(
+                                    "__super{}_{}",
+                                    if depth == 1 { String::new() } else { depth.to_string() },
+                                    m.name.as_str()
+                                ))
+                            })
+                            .find(|t| !used_method_names.contains(t))
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        used_method_names.insert(target.clone());
+                        targets.push(target);
+                    }
+                    if ok {
+                        for idx in 0..usable {
+                            if let Some((forwarded, block, synth_block_param)) =
+                                build_test_helper_super_forward(&links[idx])
+                            {
+                                if let Some(bname) = synth_block_param {
+                                    links[idx].block_param =
+                                        Some(crate::dialect::Param::positional(bname));
+                                }
+                                redirect_test_helper_super(
+                                    &mut links[idx].body,
+                                    &targets[idx],
+                                    &forwarded,
+                                    block.as_ref(),
+                                );
+                                links[idx + 1].name = targets[idx].clone();
+                                links[idx + 1].visibility =
+                                    crate::dialect::MethodVisibility::Private;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        let mut iter = links.into_iter();
+                        copy = iter.next().unwrap();
+                        chained_copies.extend(iter);
+                    } else {
+                        copy = prepare_copy(lc, m);
                     }
                 }
             }
-            taken.push(m);
+            taken.push(copy);
+            taken.extend(chained_copies);
             grew = true;
         }
         if !grew {

@@ -119,7 +119,7 @@ mod association_relation;
 mod send;
 mod active_storage;
 mod buffered_stdlib;
-pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE};
+pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value};
 pub(crate) use send::{creates_rows, indexed_pluck, string_answers};
 #[cfg(test)]
 pub(crate) use send::counted_first_last;
@@ -4456,7 +4456,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 let site = self.translate_site(ctx, &scope, &mailer, expr.decisions);
                 if translate
-                    && crate::lower::i18n_translate::tree_answer(catalog, recv.as_ref(), method.as_str(), args, block.as_ref()).is_some()
+                    && crate::lower::i18n_translate::tree_answer(catalog, recv.as_ref(), method.as_str(), args, block.as_ref(), site).is_some()
                 {
                     return Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
                 }

@@ -88,7 +88,7 @@ pub use diagnostics::{diagnose, diagnose_helper_modules, diagnose_with_coverage,
 pub use forwarding::dedup_keyword_refusals;
 
 pub use body::{stamp_expected_on_empty_return_tail, BodyTyper, ClassInfo, ConstScope, Ctx};
-pub(crate) use body::PARAM_VALUE;
+pub(crate) use body::{PARAM_VALUE, is_param_value};
 use render::{
     collect_action_render_views, collect_content_partial_literals,
     collect_dynamic_render_ivars, content_partial_view_name,
@@ -3274,7 +3274,13 @@ impl Analyzer {
                     _ => None,
                 })
                 .collect();
-            let class_side = class_state::class_bindings(methods.iter().copied(), class_body, superclasses.contains(model.name.0.as_str()), app.pins_unresolved_params);
+            let statements = model.body.iter().filter_map(|item| match item {
+                ModelBodyItem::Unknown { expr, .. } => Some(expr),
+                _ => None,
+            });
+            let statements_ran = crate::class_body::of_model(model);
+            let ran = crate::class_body::ClassBody { file: Some(model.span.file), statements: &statements_ran };
+            let class_side = class_state::class_bindings(model.name.0.as_str(), ran, methods.iter().copied(), class_body, statements, superclasses.contains(model.name.0.as_str()), app.pins_unresolved_params);
 
             if !flow_ivars.is_empty() || !class_side.is_empty() {
                 // Re-seed ctx with discovered ivars alongside @attributes.
@@ -5052,7 +5058,9 @@ impl Analyzer {
             // Each side's variables (`class_state`): an instance's, as its
             // methods write them, and the class object's.
             let mut flow_ivars = class_state::instance_writes(&lc.methods, app.pins_unresolved_params);
-            let class_side_flow = class_state::class_bindings(&lc.methods, &lc.class_ivar_initializers, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
+            let statements = lc.constants.iter().map(|(_, value)| value).chain(&lc.class_ivar_initializers).chain(&lc.unknown_calls);
+            let ran = crate::class_body::ClassBody { file: None, statements: &lc.ran };
+            let class_side_flow = class_state::class_bindings(lc_name.0.as_str(), ran, &lc.methods, &lc.class_ivar_initializers, statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
             if mailer_names.contains(&lc_name) {
                 let mut pending: Vec<ClassId> = lc.includes.clone();
                 let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
@@ -11798,6 +11806,7 @@ mod source_method_index_tests {
             includes: includes.iter().map(|i| id(i)).collect(),
             include_spans: Vec::new(),
             include_statements: Vec::new(),
+            ran: Vec::new(),
             methods,
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
@@ -14741,6 +14750,7 @@ mod concern_method_snapshot_tests {
             includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
             include_spans: Vec::new(),
             include_statements: Vec::new(),
+            ran: Vec::new(),
             methods,
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),

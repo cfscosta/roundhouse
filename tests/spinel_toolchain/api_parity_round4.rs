@@ -81,6 +81,13 @@ end
     render plain: value.pluralize.capitalize + "|" + from_hash.pluralize.capitalize + "|" + value.pluralize(1) + "|" + value.pluralize
   end
 
+  def inflected_kind
+    value = params.permit(:kind).to_h[:kind]
+    render json: { kinds: [inflected(value), inflected(JSON.parse(params[:payload])["kind"])] }
+  end
+
+  def inflected(value) = [value.humanize, value.titleize, value.underscore, value.camelize, value.dasherize].join("|")
+
   def plural_items
     rows = params.require(:items).map { it.permit(:category).to_h }
     rows.each { it[:category] = it["category"].pluralize.capitalize }
@@ -130,6 +137,7 @@ end
   post "/widgets/filtered", to: "widgets#filtered"
   get "/widgets/config_filtered", to: "widgets#config_filtered"
   get "/widgets/plural_kind", to: "widgets#plural_kind"
+  get "/widgets/inflected_kind", to: "widgets#inflected_kind"
   post "/widgets/plural_items", to: "widgets#plural_items"
   post "/widgets/invalid", to: "widgets#invalid"
   get "/widgets/labels", to: "widgets#labels"
@@ -215,6 +223,17 @@ fn api_parity_round4_fixes_run_on_spinel() {
         let plural = server.get(&format!("/widgets/plural_kind?kind={kind}"));
         assert_eq!(plural.body, expected, "pluralize {kind}:\n{}", server.log());
     }
+
+    // The other String inflections on a value of no known type, and on a number, which has none (Rails 8.1.4).
+    let inflected = server.get("/widgets/inflected_kind?kind=big_fish&payload=%7B%22kind%22%3A%22RedCar%22%7D");
+    assert_eq!(
+        inflected.body,
+        r#"{"kinds":["Big fish|Big Fish|big_fish|BigFish|big-fish","Redcar|Red Car|red_car|RedCar|RedCar"]}"#,
+        "inflections:\n{}",
+        server.log()
+    );
+    let number = server.get("/widgets/inflected_kind?kind=big_fish&payload=%7B%22kind%22%3A5%7D");
+    assert_eq!(number.status, 500, "humanize on a number: {}\n{}", number.body, server.log());
 
     // `String#pluralize` on a value read in a block over the request's list (Rails 8.1.4).
     let plural_items = server.post(

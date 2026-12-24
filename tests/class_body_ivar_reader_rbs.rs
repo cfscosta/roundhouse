@@ -40,7 +40,7 @@ fn a_class_body_hash_still_takes_the_writes() {
 fn the_class_bodys_ivar_does_not_type_an_instance_reader() {
     let rbs = rbs("class Store\n  @value = 1\n\n  def self.value\n    @value\n  end\n\n  def value\n    @value\n  end\nend\n");
     assert!(declares(&rbs, "def self.value: () -> Integer"), "{rbs}");
-    assert!(!declares(&rbs, "def value: () -> Integer"), "{rbs}");
+    assert!(!rbs.contains("def value: () -> Integer"), "{rbs}");
 }
 
 /// An instance write of the same type is the instance's own: `initialize`'s `@value = 2` still types the instance reader.
@@ -67,6 +67,16 @@ fn a_class_body_and_assignment_does_not_set_the_value() {
     }
 }
 
+/// The class body may call the reader before it sets the variable: `EARLY` is nil.
+#[test]
+fn a_class_body_value_is_nilable_to_a_reader_the_body_calls_first() {
+    let store = |body: &str| rbs(&format!("class Store\n  def self.value\n    @value\n  end\n\n{body}end\n"));
+    let early = store("  EARLY = value\n  @value = 1\n");
+    assert!(declares(&early, "def self.value: () -> Integer?"), "{early}");
+    let late = store("  @value = 1\n  LATE = value\n");
+    assert!(declares(&late, "def self.value: () -> Integer"), "{late}");
+}
+
 /// A subclass inherits the reader and not the variable: `Child.value` is nil.
 #[test]
 fn a_class_body_value_is_nilable_where_a_subclass_inherits_the_reader() {
@@ -88,4 +98,32 @@ fn neither_sides_writes_reach_the_other() {
     let rbs = rbs("class Store\n  def self.load\n    @value = \"s\"\n  end\n\n  def self.value\n    @value\n  end\n\n  def fill\n    @value = 1\n  end\n\n  def value\n    @value\n  end\nend\n");
     assert!(declares(&rbs, "def self.value: () -> String?"), "{rbs}");
     assert!(declares(&rbs, "def value: () -> Integer?"), "{rbs}");
+}
+
+/// Only a call the class body makes on this class can read the variable early: not another class's method of the name,
+/// nor the body of a lambda it keeps.
+#[test]
+fn a_class_body_value_is_set_for_a_reader_the_body_does_not_call() {
+    let store = |body: &str| rbs(&format!("class Other\n  def self.value\n    0\n  end\nend\n\nclass Store\n  def self.value\n    @value\n  end\n\n{body}  @value = 1\nend\n"));
+    for body in ["  EARLY = Other.value\n", "  CALLBACK = -> { value }\n", "  CALLBACK = lambda { value }.freeze\n", "  @callback = proc { value }\n"] {
+        let rbs = store(body);
+        assert!(declares(&rbs, "def self.value: () -> Integer"), "{body}{rbs}");
+    }
+    for body in ["  EARLY = Store.value\n", "  EARLY = self.value\n", "  EARLY = -> { value }.call\n", "  EARLY = [1].map { value }\n"] {
+        let rbs = store(body);
+        assert!(declares(&rbs, "def self.value: () -> Integer?"), "{body}{rbs}");
+    }
+}
+
+/// A Concern sets the variable at its `include`, wherever its block is written: above in the same file, or in another.
+#[test]
+fn a_concerns_value_is_set_where_the_class_includes_it() {
+    let concern = |indent: &str| format!("{indent}module Counted\n{indent}  extend ActiveSupport::Concern\n{indent}  included do\n{indent}    @value = 1\n{indent}  end\n{indent}end\n\n");
+    let reader = "  def self.value\n    @value\n  end\n\n";
+    for (outside, inside) in [(String::new(), concern("  ")), (concern(""), String::new())] {
+        for (body, returns) in [("  EARLY = value\n  include Counted\n", "Integer?"), ("  include Counted\n  LATE = value\n", "Integer")] {
+            let rbs = rbs(&format!("{outside}class Store\n{inside}{reader}{body}end\n"));
+            assert!(declares(&rbs, &format!("def self.value: () -> {returns}")), "{outside}{inside}{body}{rbs}");
+        }
+    }
 }

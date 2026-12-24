@@ -82,11 +82,9 @@ fn one_extended_object_answers_the_module_on_spinel() {
         "analysis or emit reports errors:\n{}",
         errors.join("\n")
     );
-    let box_rb =
-        std::fs::read_to_string(walk_for(&emitted, "box.rb").expect("emitted box.rb")).unwrap();
-    let test_rb =
-        std::fs::read_to_string(walk_for(&emitted, "box_test.rb").expect("emitted box_test.rb"))
-            .unwrap();
+    // By its path: the tree also carries the app's own `lib/box.rb`.
+    let box_rb = std::fs::read_to_string(emitted.join("app/models/box.rb")).expect("emitted box.rb");
+    let test_rb = std::fs::read_to_string(emitted.join("test/box_test.rb")).expect("emitted box_test.rb");
     let tests = test_rb.split("# Spinel AOT autorun").next().unwrap();
     let tests: String = tests
         .lines()
@@ -126,20 +124,4 @@ fn one_extended_object_answers_the_module_on_spinel() {
     );
     let stdout = String::from_utf8_lossy(&ran.stdout);
     assert!(stdout.contains("3 tests passed"), "spinel run:\n{stdout}");
-}
-
-fn walk_for(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = std::fs::read_dir(&dir).ok()?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.file_name().and_then(|n| n.to_str()) == Some(name) {
-                return Some(path);
-            }
-        }
-    }
-    None
 }

@@ -301,13 +301,13 @@ pub(super) fn collect(
         if !unknown_calls.is_empty() && (missing_delegate || methods.iter().any(|method| method.receiver == crate::dialect::MethodReceiver::Class && method.name.as_str() == "delegate")) {
             return Err(IngestError::Unsupported { file: file.into(), message: if missing_delegate { "Data.define blocks combining delegate and delegate_missing_to are not modeled" } else { "app-defined delegate on a Data class is not modeled" }.into() });
         }
-        factories.push(LibraryClass {
+        let mut factory = LibraryClass {
             name: id,
             is_module: false,
             parent: Some(ClassId(Symbol::from("Data"))),
             parent_span: node_span(&call.receiver().unwrap(), file),
             includes,
-            include_spans, include_statements: Vec::new(),
+            include_spans, include_statements: Vec::new(), ran: Vec::new(),
             methods,
             class_ivar_initializers: Vec::new(),
             nullable_columns: Vec::new(),
@@ -318,7 +318,9 @@ pub(super) fn collect(
             constants: factory_constants,
             conditional_definitions: Vec::new(),
             unknown_calls,
-        });
+        };
+        crate::class_body::record(&mut factory);
+        factories.push(factory);
     }
     Ok((factories, constants))
 }

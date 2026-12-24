@@ -3144,9 +3144,9 @@ end
     }
 }
 
-/// `on: :create` / `:update` become a `self.persisted?` guard (negated for
-/// `:create`) ANDed with the call's `if:`; `on: [:create, :update]` is no
-/// guard; a custom context stays the reported gap.
+/// `on: :create` / `:update` / custom contexts become `validation_context`-aware
+/// guards (falling back to `!self.persisted?` / `self.persisted?` when
+/// `validation_context.nil?`) ANDed with the call's `if:`.
 #[test]
 fn on_context_becomes_a_persisted_guard() {
     let (model, warnings, _) = ingest_widget(
@@ -3172,25 +3172,58 @@ end
         matches!(&*e.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
             if method.as_str() == "!" && args.is_empty() && is_self_persisted(r))
     };
+    let is_self_ctx = |e: &Expr| {
+        matches!(&*e.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "validation_context" && args.is_empty() && matches!(&*r.node, ExprNode::SelfRef))
+    };
+    let is_ctx_nil = |e: &Expr| {
+        matches!(&*e.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "nil?" && args.is_empty() && is_self_ctx(r))
+    };
+    let is_ctx_eq = |e: &Expr, name: &str| {
+        matches!(&*e.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "==" && is_self_ctx(r)
+                && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value: roundhouse::expr::Literal::Sym { value } } if value.as_str() == name)))
+    };
+    let is_create_guard = |e: &Expr| {
+        matches!(&*e.node, roundhouse::expr::ExprNode::BoolOp { op: roundhouse::expr::BoolOpKind::Or, left, right, .. }
+            if matches!(&*left.node, roundhouse::expr::ExprNode::BoolOp { op: roundhouse::expr::BoolOpKind::And, left: l, right: r, .. }
+                if is_ctx_nil(l) && is_not_self_persisted(r))
+                && is_ctx_eq(right, "create"))
+    };
+    let is_update_guard = |e: &Expr| {
+        matches!(&*e.node, roundhouse::expr::ExprNode::BoolOp { op: roundhouse::expr::BoolOpKind::Or, left, right, .. }
+            if matches!(&*left.node, roundhouse::expr::ExprNode::BoolOp { op: roundhouse::expr::BoolOpKind::And, left: l, right: r, .. }
+                if is_ctx_nil(l) && is_self_persisted(r))
+                && is_ctx_eq(right, "update"))
+    };
     // `live?`, the `if:` Symbol's predicate called on the record.
     let is_live_call = |e: &Expr| {
         matches!(&*e.node, ExprNode::Send { recv: None, method, args, block: None, .. }
             if method.as_str() == "live?" && args.is_empty())
     };
     let uri = rule("uri").and_then(|v| v.if_cond.as_ref());
-    assert!(uri.is_some_and(is_not_self_persisted), "on: :create is !self.persisted?: {uri:?}");
+    assert!(uri.is_some_and(is_create_guard), "on: :create guard: {uri:?}");
     let note = rule("note").and_then(|v| v.if_cond.as_ref());
-    assert!(note.is_some_and(is_self_persisted), "on: :update is self.persisted?: {note:?}");
+    assert!(note.is_some_and(is_update_guard), "on: :update guard: {note:?}");
     // `on: :create` with `if: :live?`: both guards ANDed, in either order.
     let code = rule("code").and_then(|v| v.if_cond.as_ref());
     assert!(
         code.is_some_and(|e| matches!(&*e.node, roundhouse::expr::ExprNode::BoolOp { op: roundhouse::expr::BoolOpKind::And, left, right, .. }
-            if (is_not_self_persisted(left) && is_live_call(right)) || (is_live_call(left) && is_not_self_persisted(right)))),
+            if (is_create_guard(left) && is_live_call(right)) || (is_live_call(left) && is_create_guard(right)))),
         "{code:?}"
     );
-    assert!(rule("label").is_some_and(|v| v.if_cond.is_none()), "{:?}", rule("label"));
-    assert!(rule("name").is_none(), "a custom context stays a gap: {rules:?}");
-    assert!(warnings.iter().any(|w| w.contains("validates :name, on:")), "{warnings:?}");
+    let label = rule("label").and_then(|v| v.if_cond.as_ref());
+    assert!(
+        label.is_some_and(|e| matches!(&*e.node, roundhouse::expr::ExprNode::BoolOp { op: roundhouse::expr::BoolOpKind::Or, left, right, .. }
+            if matches!(&*left.node, roundhouse::expr::ExprNode::BoolOp { op: roundhouse::expr::BoolOpKind::Or, left: l, right: r, .. }
+                if is_ctx_nil(l) && is_ctx_eq(r, "create"))
+                && is_ctx_eq(right, "update"))),
+        "{label:?}"
+    );
+    let name = rule("name").and_then(|v| v.if_cond.as_ref());
+    assert!(name.is_some_and(|e| is_ctx_eq(e, "publish")), "on: :publish guard: {name:?}");
+    assert!(!warnings.iter().any(|w| w.contains("validates :name, on:")), "{warnings:?}");
 }
 
 /// `uniqueness:` becomes a `Uniqueness` rule with its options; `conditions:`

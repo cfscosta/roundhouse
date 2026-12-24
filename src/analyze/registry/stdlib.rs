@@ -944,10 +944,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("time_fragment", Ty::Str),
         ("written", Ty::Str),
     ], &[]);
-    // `Rack::Utils` — the two encoding-negotiation functions and
-    // `unescape_path`, ported into `runtime/ruby/rack_utils.rb` (the rack
-    // gem's own on the ruby family). ONLY that surface, the IPAddr rule. A pair is
-    // `[name, quality]`; the name is nil for an empty header part.
+    // Register the Rack::Utils calls backed by runtime/ruby/rack_utils.rb
+    // (the rack gem on the Ruby family). A pair is [name, quality], and
+    // the name is nil for an empty header part.
     let q_pair = Ty::Tuple {
         elems: vec![Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }, Ty::Float].into(),
     };
@@ -955,6 +954,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("q_values", Ty::Array { elem: std::sync::Arc::new(q_pair) }),
         ("select_best_encoding", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
         ("unescape_path", Ty::Str),
+        ("escape_html", Ty::Str),
     ], &[]);
     // `Rack::BodyProxy`, ported into `runtime/ruby/rack_body_proxy.rb` (the rack gem's own on the ruby family): the
     // body a middleware hands up, its block run once the server closes it.

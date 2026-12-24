@@ -1255,6 +1255,7 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         // not this projection), so this envelope needs none.
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: crate::class_body::of_model(model),
         methods,
         nullable_columns: nullable_column_names(table),
         unopened_name_segments: Vec::new(),
@@ -3404,6 +3405,11 @@ fn build_class_info_with_finder_inputs(
         fn_sig(vec![(Symbol::from("attribute"), Ty::Str)], Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
     );
     insert_default(&mut info.instance_methods, "valid?", fn_sig(vec![], Ty::Bool));
+    insert_default(
+        &mut info.instance_methods,
+        "validation_context",
+        fn_sig(vec![], Ty::Union { variants: vec![Ty::Sym, Ty::Nil].into() }),
+    );
     insert_default(
         &mut info.instance_methods,
         "reload",
