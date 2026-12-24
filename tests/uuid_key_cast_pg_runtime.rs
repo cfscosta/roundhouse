@@ -228,8 +228,8 @@ fn the_emitted_model_casts_its_uuid_columns() {
     let sig = std::fs::read_to_string(emitted.join("sig/runtime/active_record/relation.rbs"))
         .expect("emitted relation signatures");
     assert!(
-        sig.contains("def uuid_record_key: (Base record) -> (Integer | String)?\n"),
-        "uuid_record_key widens with the key:\n{}",
-        sig.lines().filter(|l| l.contains("uuid_record_key")).collect::<Vec<_>>().join("\n")
+        sig.contains("def record_key: (Base record) -> (Integer | String)?\n"),
+        "record_key widens with the key:\n{}",
+        sig.lines().filter(|l| l.contains("record_key")).collect::<Vec<_>>().join("\n")
     );
 }

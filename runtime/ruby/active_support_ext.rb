@@ -43,6 +43,8 @@ require_relative "active_support_number_helper"
 #
 # Other objects use Rails' optional `empty?` protocol. Their `to_s`
 # says nothing about blankness and may even return nil.
+# Not left to whichever file loads first: `module JSON` below reads to the require pass as the program's own JSON, so it writes `require "json"` nowhere (project.rs `bundled_require_gaps`).
+require "json"
 require_relative "json_builder"
 
 module ActiveSupport

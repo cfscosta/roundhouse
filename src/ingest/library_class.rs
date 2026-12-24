@@ -4771,7 +4771,15 @@ fn walk_decl_body_hosted<'pr>(
                 continue;
             }
             let name = Symbol::from(constant_id_str(&cw.name()));
-            let value = if let Some(call) = super::data_factory::declaration(&stmt) {
+            let value = if let Some((left, exclusive, _)) = visibility::endless_range_bare_marker(&statement) {
+                module_function_active = false;
+                bare_visibility_marker = true;
+                let begin = left.as_ref().map(|n| ingest_expr(n, file)).transpose()?;
+                Expr::new(
+                    super::util::node_span(&cw.value(), file),
+                    ExprNode::Range { begin, end: None, exclusive },
+                )
+            } else if let Some(call) = super::data_factory::declaration(&stmt) {
                 super::data_factory::head(&call, file)?
             } else {
                 ingest_expr(&cw.value(), file)?
@@ -7504,6 +7512,8 @@ pub struct ModelBases {
     tableless_pairs: Vec<(String, Vec<String>, Vec<String>, bool)>,
     /// Every concrete model under `app/models`, with the table its body declares (`concrete_model_table`).
     concrete: crate::det::HashMap<String, Option<String>>,
+    /// Each concrete model whose parent is one too: Rails' single-table inheritance, on the parent's table.
+    concrete_parent: crate::det::HashMap<String, String>,
     concrete_pairs: Vec<(String, Vec<String>, String, Option<String>)>,
     /// The concrete models a source gem's files declare (rails-settings-cached's `RailsSettings::Base`).
     gem_concrete: crate::det::HashSet<String>,
@@ -7670,20 +7680,39 @@ impl ModelBases {
         loop {
             let before = self.concrete.len();
             let mut found = Vec::new();
+            let mut parents = Vec::new();
             for (child, scope, parent, table) in &self.concrete_pairs {
                 if self.concrete.contains_key(child) {
                     continue;
                 }
                 let lexical = scope.iter().map(|module| format!("{module}::{parent}")).find(|c| self.concrete.contains_key(c));
-                if lexical.is_some() || self.names.contains(parent) || self.concrete.contains_key(parent) {
+                let base = self.names.contains(parent);
+                if lexical.is_some() || base || self.concrete.contains_key(parent) {
+                    if lexical.is_some() || !base {
+                        parents.push((child.clone(), lexical.unwrap_or_else(|| parent.clone())));
+                    }
                     found.push((child.clone(), table.clone()));
                 }
             }
             self.concrete.extend(found);
+            self.concrete_parent.extend(parents);
             if self.concrete.len() == before {
                 break;
             }
         }
+    }
+
+    /// The model whose table `name` is on: `name` itself, or the nearest ancestor of a single-table subclass that
+    /// declares one or starts the hierarchy.
+    pub fn table_owner<'a>(&'a self, name: &'a str) -> &'a str {
+        let mut owner = name;
+        for _ in 0..32 {
+            match self.concrete_parent.get(owner) {
+                Some(parent) if self.concrete.get(owner).is_some_and(|t| t.is_none()) => owner = parent,
+                _ => break,
+            }
+        }
+        owner
     }
 
     /// `Some(declared)` for a concrete model, the table its own body declares or `None` for Rails' default.

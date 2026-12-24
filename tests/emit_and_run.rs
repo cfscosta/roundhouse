@@ -151,6 +151,10 @@ mod create_block;
 mod active_model_attribute_alias;
 #[path = "emit_and_run/frozen_view_literals.rs"]
 mod frozen_view_literals;
+#[path = "emit_and_run/frozen_compared_literals.rs"]
+mod frozen_compared_literals;
+#[path = "emit_and_run/request_path_allocations.rs"]
+mod request_path_allocations;
 #[path = "emit_and_run/active_model_attributes.rs"]
 mod active_model_attributes;
 #[path = "emit_and_run/active_model_attributes_form.rs"]
@@ -23236,6 +23240,8 @@ mod load_time_constants;
 mod doorkeeper;
 #[path = "emit_and_run/message_bus.rs"]
 mod message_bus;
+#[path = "emit_and_run/sti_grandchild.rs"]
+mod sti_grandchild;
 #[path = "emit_and_run/content_security_policy.rs"]
 mod content_security_policy;
 #[path = "emit_and_run/find_or_create_variable_block.rs"]

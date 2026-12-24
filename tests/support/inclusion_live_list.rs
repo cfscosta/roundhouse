@@ -3,7 +3,7 @@
 
 use super::emit_and_run;
 
-const COLUMNS: &str = "create_table \"articles\", force: :cascade do |t|\n    t.string \"kind\"\n    t.string \"mode\"\n    t.string \"shade\"\n    t.string \"phase\"\n    t.string \"stage\"";
+const COLUMNS: &str = "create_table \"articles\", force: :cascade do |t|\n    t.string \"kind\"\n    t.string \"mode\"\n    t.string \"shade\"\n    t.string \"phase\"\n    t.string \"stage\"\n    t.string \"topic\"";
 
 const MODEL: &str = r#"class Article < ApplicationRecord
   has_many :comments, dependent: :destroy
@@ -15,6 +15,7 @@ const MODEL: &str = r#"class Article < ApplicationRecord
   enum :stage, { draft: "D", live: "L" }
   validates :phase, inclusion: { in: Registry::PHASES }, allow_nil: true
   validates :stage, exclusion: { in: -> { %w[live] } }
+  validates :topic, inclusion: { in: Topics::ALL }, allow_nil: true
 
   def self.dispatch(kind) = ConfigOperation.run(kind, "x")
   def self.allow(mode) = Registry.add(mode)
@@ -37,12 +38,17 @@ end
 
 const REGISTRY: &str = "class Registry\n  NAME = \"registry\"\nend\n\nclass Registry\n  MODES = %w[open]\n  PHASES = %w[open]\n\n  def self.add_phase(phase)\n    PHASES << phase\n  end\n\n  def self.add(mode)\n    MODES << mode\n  end\nend\n";
 
+// Read after the models: only a helper changes `Topics::ALL`.
+const TOPICS_HELPER: &str = "module TopicsHelper\n  def self.allow_topic(topic)\n    Topics::ALL << topic\n  end\nend\n";
+
 pub fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
         .edit("db/schema.rb", "create_table \"articles\", force: :cascade do |t|", COLUMNS)
         .edit("app/models/article.rb", "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n", MODEL)
         .write("app/models/config_operation.rb", CONFIG_OPERATION)
         .write("app/models/registry.rb", REGISTRY)
+        .write("app/models/topics.rb", "module Topics\n  ALL = %w[news]\nend\n")
+        .write("app/helpers/topics_helper.rb", TOPICS_HELPER)
 }
 
 pub const SCRIPT: &str = r##"
@@ -68,5 +74,8 @@ check("enum labels", enum_errors("open", "draft"), [])
 check("enum labels not in the sets", enum_errors("closed", "live"), ["Phase is not included in the list", "Stage is reserved"])
 Article.open_phase("closed")
 check("after the labels grew", enum_errors("closed", "draft"), [])
+check("topic not in the list", Article.new(title: "Live", body: "A body long enough to validate.", kind: "tool", mode: "open", topic: "blog").valid?, false)
+TopicsHelper.allow_topic("blog")
+check("after a helper added it", Article.new(title: "Live", body: "A body long enough to validate.", kind: "tool", mode: "open", topic: "blog").valid?, true)
 puts "live in: passed"
 "##;

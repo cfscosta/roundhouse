@@ -6544,7 +6544,10 @@ fn collect_map_bangs(stmt: &Expr) -> Vec<(bool, Symbol, Ty, bool)> {
     let mut out = Vec::new();
     stmt.node.for_each_child(&mut |child| nested(child, &mut out));
     if let Some((is_ivar, name, elem)) = map_bang(stmt) {
-        out.push((is_ivar, name, elem, true));
+        // Not certain past a `break`, which leaves the elements after it as they were.
+        let breaks = matches!(&*stmt.node, ExprNode::Send { block: Some(b), .. }
+            if matches!(&*b.node, ExprNode::Lambda { body, .. } if bytes_block_has_escaping_break(body)));
+        out.push((is_ivar, name, elem, !breaks));
     }
     out
 }
