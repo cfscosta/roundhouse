@@ -1439,3 +1439,7 @@ mod time_tag_text_app;
 mod truncate_html_safe_app;
 #[path = "spinel_toolchain/view_text_values.rs"]
 mod view_text_values;
+#[path = "support/params_named_multiparameter_app.rs"]
+mod params_named_multiparameter_app;
+#[path = "spinel_toolchain/params_named_multiparameter.rs"]
+mod params_named_multiparameter;

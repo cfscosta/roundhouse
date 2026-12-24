@@ -844,7 +844,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
             } else {
                 crate::lower::controller_to_library::params::written_scalar_ty(spec, field).unwrap_or(Ty::Str)
             };
-            register(field.clone(), ty);
+            register(crate::lower::controller_to_library::params::slot_name(field), ty);
             register(
                 crate::lower::controller_to_library::params::provided_field(field),
                 Ty::Bool,
@@ -1739,6 +1739,23 @@ fn writable_permit_fields(
             let public_writer = model_defines_public_writer(model, field);
             if writable.contains(*field) || public_writer {
                 return true;
+            }
+            // Not a drop: Rails builds the attribute from the parts, so leaving it unset would be a wrong record.
+            if let Some(base) = crate::lower::controller_to_library::params::multiparameter_base(field)
+                .filter(|base| writable.contains(base) || model_defines_public_writer(model, base))
+            {
+                crate::emit::diagnostics::push(Diagnostic::unsupported(
+                    model.span,
+                    None,
+                    "permitted multiparameter key",
+                    format!(
+                        "`:\"{field}\"` permitted by name on `{model_name}`: assigning `{base}` from parts named one by one is not lowered; permit `:{base}`, which keeps its parts",
+                        field = field.as_str(),
+                        base = base.as_str(),
+                        model_name = model.name.0.as_str(),
+                    ),
+                ));
+                return false;
             }
             let private = model_defines_writer(model, field);
             let kind = DiagnosticKind::LowerResidue {

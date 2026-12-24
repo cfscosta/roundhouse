@@ -24793,3 +24793,7 @@ fn a_declared_reader_in_a_superclass_is_trusted_on_spinel() {
 fn a_source_gems_shipped_sig_declares_its_reader_on_spinel() {
     memoized_reader::app(memoized_reader::SHIPPED_SIG).run_spinel(&memoized_reader::render_script(memoized_reader::SHIPPED_SIG)).assert_passes();
 }
+#[path = "support/params_named_multiparameter_app.rs"]
+mod params_named_multiparameter_app;
+#[path = "emit_and_run/params_named_multiparameter.rs"]
+mod params_named_multiparameter;
