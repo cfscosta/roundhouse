@@ -11058,7 +11058,6 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
                 | "Observable"
                 | "URI::MailTo"
                 | "Date::Infinity"
-                | "Net::HTTPCreated"
                 | "Net::HTTPAccepted"
                 | "Net::HTTPNoContent"
                 | "Net::HTTPPartialContent"

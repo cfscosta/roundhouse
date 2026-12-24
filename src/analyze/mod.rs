@@ -1397,6 +1397,31 @@ impl Analyzer {
         for lc in &app.library_classes {
             by_name.entry(&lc.name).or_default().push(lc);
         }
+        fn has_included_initialize(
+            defs: &[&crate::dialect::LibraryClass],
+            by_name: &HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>>,
+            seen: &mut crate::det::HashSet<ClassId>,
+        ) -> bool {
+            for class in defs {
+                for inc in &class.includes {
+                    if !seen.insert(inc.clone()) {
+                        continue;
+                    }
+                    if let Some(mod_defs) = by_name.get(inc) {
+                        if mod_defs.iter().any(|m| {
+                            m.methods.iter().any(|md| {
+                                md.name.as_str() == "initialize"
+                                    && md.receiver == crate::dialect::MethodReceiver::Instance
+                            })
+                        }) || has_included_initialize(mod_defs, by_name, seen)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
         for name in by_name.keys() {
             let mut current: Option<&ClassId> = Some(*name);
             for _ in 0..32 {
@@ -1408,11 +1433,13 @@ impl Analyzer {
                 }) {
                     break;
                 }
-                // Not the struct's constructor any more: a subclass or reopening's own `initialize` decides what `new` takes.
+                // Not the struct's constructor any more: a subclass, reopening, or
+                // included module's own `initialize` decides what `new` takes.
                 if defs.iter().any(|class| {
                     class.origin.is_none()
                         && class.methods.iter().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)
-                }) {
+                }) || has_included_initialize(defs, &by_name, &mut crate::det::HashSet::default())
+                {
                     break;
                 }
                 let struct_origin = defs.iter().find_map(|class| class.origin.as_ref());
@@ -1433,7 +1460,18 @@ impl Analyzer {
                         crate::dialect::LibraryClassOrigin::StructSuperclass { keyword_init: true, .. }
                             | crate::dialect::LibraryClassOrigin::StructConstant { keyword_init: true, .. }
                     ) => {
-                        if let Some(info) = classes.get_mut(*name) {
+                        // Predicate-member structs synthesize `def initialize(**attrs)`
+                        // which already accepts String keys and arbitrary kwargs.
+                        let takes_kwrest = defs.iter().any(|class| {
+                            class.methods.iter().any(|m| {
+                                m.name.as_str() == "initialize"
+                                    && m.receiver == crate::dialect::MethodReceiver::Instance
+                                    && m.params.iter().any(|p| p.from_kwrest || (p.keyword && p.rest))
+                            })
+                        });
+                        if !takes_kwrest
+                            && let Some(info) = classes.get_mut(*name)
+                        {
                             info.keyword_struct = true;
                         }
                         break;

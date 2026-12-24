@@ -245,8 +245,29 @@ end
         "reopened Struct with custom initialize must accept positional Hash: {reopen_errors:#?}"
     );
 
-    // 3. App-owned `Loofah::VERSION` is not refused via `Object::Loofah::VERSION` on TypeScript.
-    let (_, app_loofah_errors) = emit_and_run::empty_app()
+    // 2b. Included module custom `initialize` also overrides keyword_struct flag.
+    let (_, inc_errors) = emit_and_run::empty_app()
+        .write(
+            "app/models/from_hash.rb",
+            "module FromHash\n  def initialize(attrs)\n    self.title = attrs[\"title\"]\n  end\nend\n",
+        )
+        .write(
+            "app/models/inc_box.rb",
+            "class IncBox < Struct.new(:title, keyword_init: true)\n  include FromHash\nend\n",
+        )
+        .write(
+            "app/models/caller.rb",
+            "class Caller\n  def self.go\n    IncBox.new({ \"title\" => \"x\" })\n  end\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        inc_errors.is_empty(),
+        "Struct with included custom initialize must accept positional Hash: {inc_errors:#?}"
+    );
+
+    // 3. App-owned `Loofah::VERSION` is not refused via `Object::Loofah::VERSION` on TypeScript,
+    //    and emits `Loofah.VERSION` rather than `Object.Loofah.VERSION`.
+    let (ts_dir, app_loofah_errors) = emit_and_run::empty_app()
         .write("app/models/loofah.rb", "module Loofah\n  VERSION = \"1.0\"\nend\n")
         .write(
             "app/models/reader.rb",
@@ -256,5 +277,33 @@ end
     assert!(
         !app_loofah_errors.iter().any(|e| e.contains("Loofah::VERSION")),
         "app-defined Loofah::VERSION must not be refused as bundled constant: {app_loofah_errors:#?}"
+    );
+    let reader_ts = [
+        "src/lib/reader.ts",
+        "src/models/reader.ts",
+        "app/models/reader.ts",
+        "reader.ts",
+    ]
+    .iter()
+    .find_map(|p| std::fs::read_to_string(ts_dir.join(p)).ok())
+    .unwrap_or_else(|| {
+        fn find_reader(dir: &std::path::Path) -> Option<String> {
+            for entry in std::fs::read_dir(dir).ok()?.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(found) = find_reader(&path) {
+                        return Some(found);
+                    }
+                } else if path.file_name().and_then(|n| n.to_str()) == Some("reader.ts") {
+                    return std::fs::read_to_string(path).ok();
+                }
+            }
+            None
+        }
+        find_reader(&ts_dir).unwrap_or_default()
+    });
+    assert!(
+        reader_ts.contains("Loofah.VERSION") && !reader_ts.contains("Object.Loofah.VERSION"),
+        "expected Loofah.VERSION without Object prefix in TypeScript output:\n{reader_ts}"
     );
 }

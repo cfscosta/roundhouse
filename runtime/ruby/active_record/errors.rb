@@ -236,8 +236,5 @@ module ActiveRecord
   end
 
   class IrreversibleMigration < ActiveRecordError
-    def initialize(message = "ActiveRecord::IrreversibleMigration")
-      super(message)
-    end
   end
 end

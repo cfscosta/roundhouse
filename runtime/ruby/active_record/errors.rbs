@@ -134,6 +134,5 @@ module ActiveRecord
   end
 
   class IrreversibleMigration < ActiveRecordError
-    def initialize: (?String message) -> void
   end
 end
