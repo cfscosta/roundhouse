@@ -428,6 +428,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
     }
     let mut roots: Vec<(&LibraryClass, Vec<&LibraryClass>)> = roots.into_iter().zip(children).collect();
     order_unranked_openings(&mut roots, app);
+    hoist_nested_superclasses(&mut roots);
     super::par_render::map(app, classes, &roots, |(lc, kids)| {
         let lc: &LibraryClass = lc;
         // `underscore`, not `snake_case`: a namespaced reopen
@@ -981,6 +982,129 @@ fn order_units_with_fallback(canonical_order: &[usize], deps_by_unit: &[BTreeSet
         ordered.push(u);
     }
     ordered
+}
+
+/// When a multi-opening class keeps a cycle-broken order where a nested class
+/// in an earlier opening inherits from a sibling nested class defined in a
+/// later opening (e.g. `Storage::Writer::Conflict < Storage::Error` while the
+/// later opening also references `Writer::Conflict`), hoist the base class into
+/// the earlier opening if it has no load-time dependency on the skipped openings.
+fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryClass>)]) {
+    let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (at, (lc, _)) in roots.iter().enumerate() {
+        by_name.entry(lc.name.0.as_str().to_string()).or_default().push(at);
+    }
+    for (root_name, group) in by_name {
+        if group.len() <= 1 {
+            continue;
+        }
+        let prefix = format!("{root_name}::");
+        loop {
+            let mut moved: Option<(usize, usize, usize)> = None;
+            let mut owners: HashMap<&str, Vec<usize>> = HashMap::default();
+            for (pos, &slot) in group.iter().enumerate() {
+                for kid in &roots[slot].1 {
+                    owners.entry(kid.name.0.as_str()).or_default().push(pos);
+                }
+            }
+            'search: for (earlier, &early_slot) in group.iter().enumerate() {
+                for kid in &roots[early_slot].1 {
+                    let Some(parent) = kid.parent.as_ref() else { continue };
+                    let rooted = parent.0.as_str().starts_with("::");
+                    let raw_parent = parent.0.as_str().trim_start_matches("::");
+                    let mut target_name: Option<&str> = None;
+                    if owners.contains_key(raw_parent) {
+                        target_name = Some(raw_parent);
+                    } else if !rooted {
+                        let mut scope = kid.name.0.as_str();
+                        while let Some((outer, _)) = scope.rsplit_once("::") {
+                            let cand = format!("{outer}::{raw_parent}");
+                            if let Some((&key, _)) = owners.get_key_value(cand.as_str()) {
+                                target_name = Some(key);
+                                break;
+                            }
+                            scope = outer;
+                        }
+                    }
+                    let Some(base_name) = target_name else { continue };
+                    let Some(base_positions) = owners.get(base_name) else { continue };
+                    if base_positions.len() != 1 || base_positions[0] <= earlier {
+                        continue;
+                    }
+                    let later = base_positions[0];
+                    let later_slot = group[later];
+                    let Some(base_idx) = roots[later_slot].1.iter().position(|c| c.name.0.as_str() == base_name) else {
+                        continue;
+                    };
+                    let base = roots[later_slot].1[base_idx];
+                    if base.is_module
+                        || !base.class_ivar_initializers.is_empty()
+                        || !base.unknown_calls.is_empty()
+                        || !base.conditional_definitions.is_empty()
+                        || base.methods.iter().any(|m| {
+                            matches!(m.name.as_str(), "method_added" | "singleton_method_added" | "inherited")
+                        })
+                    {
+                        continue;
+                    }
+                    let Some(rel) = base_name.strip_prefix(&prefix) else { continue };
+                    let mut intermediate_blocked = false;
+                    let mut walk = root_name.clone();
+                    let segs: Vec<&str> = rel.split("::").collect();
+                    for seg in &segs[..segs.len().saturating_sub(1)] {
+                        walk.push_str("::");
+                        walk.push_str(seg);
+                        if owners.get(walk.as_str()).is_some_and(|ps| ps.iter().all(|&p| p > earlier)) {
+                            intermediate_blocked = true;
+                            break;
+                        }
+                    }
+                    if intermediate_blocked {
+                        continue;
+                    }
+                    let mut later_symbols: BTreeSet<&str> = BTreeSet::new();
+                    for &mid_slot in &group[(earlier + 1)..=later] {
+                        let (mid_lc, mid_kids) = &roots[mid_slot];
+                        for (cname, _) in &mid_lc.constants {
+                            later_symbols.insert(cname.as_str());
+                        }
+                        for mk in mid_kids {
+                            if mk.name.0.as_str() == base_name {
+                                continue;
+                            }
+                            if let Some(short) = mk.name.0.as_str().strip_prefix(&prefix).and_then(|r| r.split("::").next()) {
+                                later_symbols.insert(short);
+                            }
+                            for (cname, _) in &mk.constants {
+                                later_symbols.insert(cname.as_str());
+                            }
+                        }
+                    }
+                    let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
+                    for (_, v) in &base.constants {
+                        walk_load_time_paths(v, base, &mut BTreeSet::new(), &mut paths);
+                    }
+                    for cls in base.parent.iter().chain(&base.includes) {
+                        paths.insert(cls.0.as_str().split("::").map(str::to_string).collect());
+                    }
+                    let depends_on_later = paths.iter().any(|p| {
+                        p.iter()
+                            .map(String::as_str)
+                            .filter(|s| !s.is_empty())
+                            .any(|s| later_symbols.contains(s))
+                    });
+                    if depends_on_later {
+                        continue;
+                    }
+                    moved = Some((later_slot, base_idx, early_slot));
+                    break 'search;
+                }
+            }
+            let Some((from_slot, base_idx, to_slot)) = moved else { break };
+            let base = roots[from_slot].1.remove(base_idx);
+            roots[to_slot].1.insert(0, base);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -9466,13 +9590,16 @@ fn rewrite_helper_calls(
         }
         if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node {
             let m = method.as_str();
-            let needs_shadow_guard = matches!(m, "controller" | "controller_path" | "controller_name" | "action_name");
+            let needs_method_shadow_guard = matches!(m, "controller" | "controller_path" | "controller_name" | "action_name");
+            // A param of the same name is the local a render passed
+            // (Rails mixes the helpers beneath a template's locals),
+            // except `flash`, which a layout takes as the controller's own.
             if (m == "request" || m == "controller" || m == "cookies" || m == "session"
                 || m == "flash" || m == "params"
                 || m == "controller_path" || m == "controller_name" || m == "action_name")
                 && args.is_empty()
-                && (!needs_shadow_guard
-                    || (!own_methods.contains(method) && !own_params.contains(method)))
+                && (m == "flash" || !own_params.contains(method))
+                && (!needs_method_shadow_guard || !own_methods.contains(method))
             {
                 let span = expr.span;
                 let current = Expr::new(
@@ -10527,24 +10654,117 @@ fn url_for_options_of(stem: &str, mut args: Vec<Expr>, owner: Option<Expr>) -> E
 
 pub(crate) fn rewrite_url_helpers_absolute(expr: &mut Expr) {
     expr.node.for_each_child_mut(&mut rewrite_url_helpers_absolute);
-    let matches = matches!(
-        &*expr.node,
+    let trailing_kind = match &*expr.node {
         ExprNode::Send { recv: Some(uh), method, args, block: None, .. }
             if method.as_str().ends_with("_url")
                 && !args.is_empty()
-                && matches!(&*args[args.len() - 1].node, ExprNode::Hash { .. })
-                && is_url_helpers_chain(uh)
-    );
-    if !matches {
+                && is_url_helpers_chain(uh) =>
+        {
+            match &*args[args.len() - 1].node {
+                ExprNode::Hash { entries, .. } => {
+                    let has_splat = entries
+                        .iter()
+                        .any(|(k, _)| matches!(&*k.node, ExprNode::KeywordSplat { .. }));
+                    Some(if has_splat { 2u8 } else { 1u8 })
+                }
+                ExprNode::KeywordSplat { .. } => Some(3u8),
+                _ if args[args.len() - 1].decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => Some(4u8),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let Some(trailing_kind) = trailing_kind else {
         return;
-    }
+    };
     let span = expr.span;
     let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
     let ExprNode::Send { method, mut args, .. } = node else { unreachable!() };
     // Split leading positional path args (e.g. the record in
-    // `user_url(sender, host:)`) from the trailing kwargs hash.
-    let trailing = args.pop().unwrap();
+    // `user_url(sender, host:)`) from the trailing kwargs/splat hash.
+    let mut trailing = args.pop().unwrap();
     let positional = args;
+    if trailing_kind >= 2 {
+        // Dynamic keyword splat (`root_url(task: id, **default_url_options)`):
+        // fold any literal pairs with the splat(s) into one options Hash and
+        // pass to `ActionView::ViewHelpers.url_for_options(RouteHelpers.<stem>_path(*pos), options)`.
+        let options = if trailing_kind == 4 {
+            trailing.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+            trailing
+        } else if trailing_kind == 3 {
+            let ExprNode::KeywordSplat { value } = *trailing.node else { unreachable!() };
+            value
+        } else {
+            let ExprNode::Hash { entries, .. } = *trailing.node else { unreachable!() };
+            let mut acc: Option<Expr> = None;
+            let mut pending: Vec<(Expr, Expr)> = Vec::new();
+            let flush = |acc: Option<Expr>, pending: &mut Vec<(Expr, Expr)>, span: Span| -> Option<Expr> {
+                if pending.is_empty() {
+                    return acc;
+                }
+                let h = Expr::new(span, ExprNode::Hash { entries: std::mem::take(pending), kwargs: false });
+                Some(match acc {
+                    None => h,
+                    Some(prev) => Expr::new(span, ExprNode::Send {
+                        recv: Some(prev),
+                        method: Symbol::from("merge"),
+                        args: vec![h],
+                        block: None,
+                        parenthesized: true,
+                    }),
+                })
+            };
+            for (k, v) in entries {
+                if let ExprNode::KeywordSplat { value } = *k.node {
+                    acc = flush(acc, &mut pending, span);
+                    acc = Some(match acc {
+                        None => value,
+                        Some(prev) => Expr::new(span, ExprNode::Send {
+                            recv: Some(prev),
+                            method: Symbol::from("merge"),
+                            args: vec![value],
+                            block: None,
+                            parenthesized: true,
+                        }),
+                    });
+                } else {
+                    pending.push((k, v));
+                }
+            }
+            flush(acc, &mut pending, span)
+                .unwrap_or_else(|| Expr::new(span, ExprNode::Hash { entries: vec![], kwargs: false }))
+        };
+        let stem = method.as_str().trim_end_matches("_url");
+        let path_call = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    span,
+                    ExprNode::Const { path: vec![Symbol::from("RouteHelpers")] },
+                )),
+                method: Symbol::from(format!("{stem}_path")),
+                args: positional,
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let mut call = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    span,
+                    ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] },
+                )),
+                method: Symbol::from("url_for_options"),
+                args: vec![path_call, options],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        call.ty = Some(crate::ty::Ty::Str);
+        *expr = call;
+        return;
+    }
     let ExprNode::Hash { entries, .. } = &*trailing.node else { unreachable!() };
     let mut host: Option<Expr> = None;
     let mut protocol: Option<Expr> = None;
@@ -15194,9 +15414,14 @@ fn emit_library_class_decl_inner(
         .filter_map(|class| resolve(&class.split("::").map(str::to_string).collect(), false))
         .collect();
     // A base class with subclasses (e.g. `ApplicationController`) that renders
-    // a view must require `app/views` AFTER the class body: a view can require
-    // one of its subclasses, and loading `app/views` at the top would reopen the
-    // subclass before `class ApplicationController` is defined.
+    // a view must not require `app/views`, not even at its tail: in a 2-level
+    // hierarchy (`ApplicationController` -> `Admin::BaseController` ->
+    // `Admin::ItemsController`), requiring `app/views` from
+    // `ApplicationController` while `Admin::BaseController` is mid-load pulls
+    // in a view that requires `Admin::ItemsController`, hitting
+    // `Admin::BaseController`'s mid-load short-circuit (`NameError`).
+    // `boot.rb` loads `app/views` right after `app/models`, before any method
+    // body runs.
     let has_subclasses = !subclass_requires.is_empty() || parents.values().any(|p| *p == name);
     let views_require = has_subclasses.then(|| relpath(&out_dir, "app/views"));
     let mut tail_requires: BTreeSet<String> = BTreeSet::new();
@@ -15219,7 +15444,10 @@ fn emit_library_class_decl_inner(
             body_requires.extend(paths.iter().filter_map(|p| resolve(p, true)));
         } else {
             for r in resolve_all(&m.body, false) {
-                if subclass_requires.contains(&r) || views_require.as_ref() == Some(&r) {
+                if views_require.as_ref() == Some(&r) {
+                    continue;
+                }
+                if subclass_requires.contains(&r) {
                     tail_requires.insert(r);
                 } else {
                     body_requires.insert(r);

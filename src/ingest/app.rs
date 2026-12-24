@@ -1565,7 +1565,11 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     for (_, _, entries) in &support_batches {
         app_files.extend(entries.iter().filter(|entry| !ignored_lib_file(entry)).cloned());
     }
+    if let Ok(boot_sources) = boot_source_files(vfs, dir, &crate::det::HashSet::default()) {
+        app_files.extend(boot_sources);
+    }
     let required_lib_files = required_ignored_lib_files(vfs, dir, app_files, &ignored_lib_file);
+    let required_lib_set: crate::det::HashSet<PathBuf> = required_lib_files.iter().cloned().collect();
     // Last, so a file a support root already reached is ingested once.
     support_batches.push((
         String::new(),
@@ -1752,7 +1756,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                 && sub != "extras"
                 && !gem_libs.iter().any(|lib| support_dir.starts_with(lib));
             let (ingested, mut aliases) = super::inherited_alias::capturing(|| {
-                if autoloaded {
+                if autoloaded || required_lib_set.contains(&entry) {
                     super::library_class::ingest_app_library_classes(&source, &path_str)
                 } else {
                     ingest_library_classes(&source, &path_str)
@@ -2400,30 +2404,76 @@ end
                 }
             }
         }
-        // App-defined config keys — `config.app_version = …` in
-        // application.rb or an initializer, read back as
-        // `Rails.application.config.app_version`. Rails' config object
-        // takes arbitrary keys, so the assignment IS the definition;
-        // each becomes a reader on this reopen and `lower::config_reader`
-        // rewrites the reads. Framework keys are skipped: they either
-        // already have a synthesized reader above (`time_zone`) or are
-        // the railtie noise ingest deliberately does not model.
+        // App-defined config keys — `config.app_version = …` / `config.x.* = …`
+        // in application.rb, config/environments/<env>.rb, or an initializer,
+        // read back as `Rails.application.config.<key>`. Rails' config object
+        // takes arbitrary keys, so the assignment IS the definition; each
+        // becomes a reader on this reopen and `lower::config_reader` rewrites
+        // the reads. Framework keys are skipped: they either already have a
+        // synthesized reader above (`time_zone`) or are the railtie noise
+        // ingest deliberately does not model.
         {
-            let mut sources: Vec<(String, Vec<u8>)> = vec![(
-                dir.join("config/application.rb").display().to_string(),
-                source.clone(),
-            )];
+            let app_path = dir.join("config/application.rb").display().to_string();
+            let mut initializers: Vec<(String, Vec<u8>)> = Vec::new();
             let init_dir = dir.join("config/initializers");
             if vfs.is_dir(&init_dir) {
                 for entry in read_rb_files(vfs, &init_dir)? {
                     if let Ok(bytes) = vfs.read(&entry) {
-                        sources.push((entry.display().to_string(), bytes));
+                        initializers.push((entry.display().to_string(), bytes));
                     }
                 }
             }
-            let mut assignments: Vec<(Vec<String>, String)> = Vec::new();
-            for (path, bytes) in &sources {
-                assignments.extend(extract_config_assignments(bytes, path));
+            let env_dir = dir.join("config/environments");
+            let mut environments: Vec<(String, String, Vec<u8>)> = Vec::new();
+            if vfs.is_dir(&env_dir) {
+                let mut paths = read_rb_files(vfs, &env_dir)?;
+                paths.sort();
+                for entry in paths {
+                    if let Some(env) = entry.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+                        && let Ok(bytes) = vfs.read(&entry)
+                    {
+                        environments.push((env, entry.display().to_string(), bytes));
+                    }
+                }
+            }
+            fn prog_contains_def(prog: &str) -> bool {
+                struct HasDef(bool);
+                impl<'pr> ruby_prism::Visit<'pr> for HasDef {
+                    fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {
+                        self.0 = true;
+                    }
+                }
+                let parsed = ruby_prism::parse(prog.as_bytes());
+                let mut v = HasDef(false);
+                ruby_prism::Visit::visit(&mut v, &parsed.node());
+                v.0
+            }
+            // Collect all distinct keys across application.rb, environments/*.rb,
+            // and initializers/*.rb in discovery order. Skip environment-only
+            // entries whose program contains a nested `def` (test-only mocks
+            // that cannot be represented in method IR on any target).
+            let mut all_assignments: Vec<(Vec<String>, String)> = Vec::new();
+            let app_assignments = extract_config_assignments(&source, &app_path);
+            all_assignments.extend(app_assignments.iter().cloned());
+            for (_, path, bytes) in &environments {
+                for (segments, value) in extract_config_assignments(bytes, path) {
+                    if setting_program(bytes, path, &segments)
+                        .is_some_and(|p| !prog_contains_def(&p))
+                    {
+                        all_assignments.push((segments, value));
+                    }
+                }
+            }
+            for (path, bytes) in &initializers {
+                all_assignments.extend(extract_config_assignments(bytes, path));
+            }
+            let mut unique_keys: Vec<(Vec<String>, String)> = Vec::new();
+            let mut seen_names: crate::det::HashSet<String> = crate::det::HashSet::default();
+            for (segments, value) in &all_assignments {
+                let name = segments.join("_");
+                if seen_names.insert(name) {
+                    unique_keys.push((segments.clone(), value.clone()));
+                }
             }
             // ONCE PER PROCESS. An initializer runs at boot, so the
             // value an assignment writes is built one time and every
@@ -2437,29 +2487,72 @@ end
             // pool it could see, never saw the tasks.
             //
             // Three methods per leaf. `<key>__build` is the expression
-            // verbatim (app code; the analyzer types it, and
-            // `lower::config_reader` reads the reader's type off it).
+            // (or per-environment program in Rails boot order: application ->
+            // environment -> initializers), typed by the analyzer so
+            // `lower::config_reader` reads the reader's type off it.
             // `<key>` builds once under the lock into a per-key slot and
-            // answers it. `<key>=` is the write a test makes
-            // (campfire's `test_helper` replaces the pool before every
-            // test). The slot is a one-element Array constant, not an
-            // ivar: `Rails.application` constructs its object per call,
-            // so instance state would not survive two reads — and the
-            // single-element-Array holder is the shape every stub slot
-            // in the runtime already uses, typed by its push on spinel.
+            // answers it. `<key>=` is the write a test makes.
             let mut slots: Vec<(String, String)> = Vec::new();
-            for (segments, value) in &assignments {
+            for (segments, raw_value) in &unique_keys {
                 let name = segments.join("_");
                 if FRAMEWORK_CONFIG_KEYS.contains(&name.as_str())
                     || methods.iter().any(|m| m.name.as_str() == name)
                 {
                     continue;
                 }
+                let app_prog = setting_program(&source, &app_path, segments);
+                let env_progs: Vec<(&str, String)> = environments
+                    .iter()
+                    .filter_map(|(env, path, bytes)| {
+                        setting_program(bytes, path, segments)
+                            .filter(|p| !prog_contains_def(p))
+                            .map(|p| (env.as_str(), p))
+                    })
+                    .collect();
+                let init_progs: Vec<String> = initializers
+                    .iter()
+                    .filter_map(|(path, bytes)| setting_program(bytes, path, segments))
+                    .collect();
+                // Keep single-source application/initializer assignments in their
+                // direct expression form when no environment file overrides them,
+                // so type inference stays exact (no `| nil` widening).
+                let single_non_env = env_progs.is_empty()
+                    && ((app_prog.is_some() && init_progs.is_empty())
+                        || (app_prog.is_none() && init_progs.len() == 1));
+                let (helpers, build_body) = if single_non_env {
+                    (String::new(), format!("  {raw_value}"))
+                } else {
+                    let mut helpers = String::new();
+                    let mut source_call = |program: String| {
+                        let index = helpers.matches("\ndef ").count() + usize::from(helpers.starts_with("def "));
+                        helpers.push_str(&format!("def {name}__from_{index}(__value)\n{program}__value\nend\n"));
+                        format!("{name}__from_{index}")
+                    };
+                    let from_app = app_prog.map(&mut source_call);
+                    let mut arms = String::new();
+                    for (env, prog) in env_progs {
+                        let helper = source_call(prog);
+                        arms.push_str(&format!("  when {env:?}\n    __value = {helper}(__value)\n"));
+                    }
+                    let from_inits: Vec<String> = init_progs.into_iter().map(&mut source_call).collect();
+                    let mut body = match from_app {
+                        Some(helper) => format!("  __value = {helper}(nil)\n"),
+                        None => String::from("  __value = nil\n"),
+                    };
+                    if !arms.is_empty() {
+                        body.push_str(&format!("  case Rails.env.to_s\n{arms}  end\n"));
+                    }
+                    for helper in from_inits {
+                        body.push_str(&format!("  __value = {helper}(__value)\n"));
+                    }
+                    body.push_str("  __value");
+                    (helpers, body)
+                };
                 let slot = format!("{}_SLOT", name.to_uppercase());
                 if let Ok(mut synth) = crate::runtime_src::parse_methods(&format!(
-                    "def {name}__build\n  {value}\nend\n\
-                     def {name}\n  slot = {slot}\n  CONFIG_LOCK.synchronize do\n    slot.push({name}__build) if slot.empty?\n  end\n  slot[0]\nend\n\
-                     def {name}=(value)\n  CONFIG_LOCK.synchronize do\n    {slot}.clear\n    {slot}.push(value)\n  end\n  value\nend\n"
+                    "{helpers}def {name}__build\n{build_body}\nend\n\
+                     def {name}\n  slot = {slot}\n  if slot.empty?\n    if CONFIG_LOCK.owned?\n      slot.push({name}__build)\n    else\n      CONFIG_LOCK.synchronize do\n        slot.push({name}__build) if slot.empty?\n      end\n    end\n  end\n  slot[0]\nend\n\
+                     def {name}=(value)\n  if CONFIG_LOCK.owned?\n    {slot}.clear\n    {slot}.push(value)\n  else\n    CONFIG_LOCK.synchronize do\n      {slot}.clear\n      {slot}.push(value)\n    end\n  end\n  value\nend\n"
                 )) {
                     methods.append(&mut synth);
                     slots.push((name, slot));
@@ -2491,12 +2584,15 @@ end
             {
                 use std::collections::BTreeMap;
                 let mut groups: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
-                for (segments, _) in &assignments {
+                for (segments, _) in &unique_keys {
                     if segments.len() >= 2 {
-                        groups
+                        let entry = groups
                             .entry(segments[..segments.len() - 1].to_vec())
-                            .or_default()
-                            .push(segments[segments.len() - 1].clone());
+                            .or_default();
+                        let leaf = &segments[segments.len() - 1];
+                        if !entry.contains(leaf) {
+                            entry.push(leaf.clone());
+                        }
                     }
                 }
                 let prefixes: Vec<Vec<String>> = groups.keys().cloned().collect();
@@ -2653,6 +2749,8 @@ end
     // `config/database.yml`'s `pragmas:`, run on each connection after
     // the Db shim's own (see `database_yml`).
     app.database_pragmas = super::database_yml::database_pragmas(vfs, dir);
+    app.database_pragma_options = super::database_yml::database_pragma_options(vfs, dir);
+    app.database_timeouts = super::database_yml::database_timeouts(vfs, dir);
     // Its pool size, the connections a test's threads can hold at once.
     app.database_pool_sizes = super::database_yml::database_pool_sizes(vfs, dir);
     // Its configurations, resolved at build time; registered as a source
@@ -13921,19 +14019,79 @@ fn boot_required_files<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Files in a directory `config.autoload_lib(ignore:)` names that the
-/// app's own Ruby loads with a literal top-level `require_relative`, or
-/// with `require` through `lib/`, which Rails puts on the load path, and
-/// the files those load in turn, sorted.
+/// Extract a literal app-relative path from a top-level
+/// `require Rails.root.join("a", "b.rb")(.to_s)` call.
+fn literal_rails_root_require(call: &ruby_prism::CallNode<'_>) -> Option<String> {
+    if call.receiver().is_some()
+        || call.block().is_some()
+        || super::util::constant_id_str(&call.name()) != "require"
+    {
+        return None;
+    }
+    let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+    let [one] = args.as_slice() else { return None };
+    let join_call = match one.as_call_node() {
+        Some(c)
+            if super::util::constant_id_str(&c.name()) == "to_s"
+                && c.arguments().is_none()
+                && c.block().is_none() =>
+        {
+            c.receiver()?.as_call_node()?
+        }
+        Some(c) => c,
+        None => return None,
+    };
+    if super::util::constant_id_str(&join_call.name()) != "join" || join_call.block().is_some() {
+        return None;
+    }
+    let root_call = join_call.receiver()?.as_call_node()?;
+    if super::util::constant_id_str(&root_call.name()) != "root"
+        || root_call.arguments().is_some()
+        || root_call.block().is_some()
+    {
+        return None;
+    }
+    let recv = root_call.receiver()?;
+    let is_rails = recv
+        .as_constant_read_node()
+        .is_some_and(|c| super::util::constant_id_str(&c.name()) == "Rails")
+        || recv.as_constant_path_node().is_some_and(|p| {
+            p.parent().is_none() && p.name().is_some_and(|n| super::util::constant_id_str(&n) == "Rails")
+        });
+    if !is_rails {
+        return None;
+    }
+    let raw_segs: Vec<String> = join_call
+        .arguments()?
+        .arguments()
+        .iter()
+        .map(|arg| super::util::string_value(&arg))
+        .collect::<Option<Vec<_>>>()?;
+    if raw_segs.iter().any(|s| s.starts_with('/')) {
+        return None;
+    }
+    let segs: Vec<String> = raw_segs.into_iter().filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return None;
+    }
+    Some(segs.join("/"))
+}
+
+/// Files outside the autoloaded roots — either in a directory
+/// `config.autoload_lib(ignore:)` names or in another in-app directory — that
+/// the app's own Ruby loads with a literal top-level `require_relative`,
+/// `require` through `lib/`, or `require Rails.root.join(...)(.to_s)`, and the
+/// files those load in turn, sorted.
 ///
-/// Zeitwerk neither autoloads nor eager loads an ignored file, but Ruby
-/// still loads it when a model requires it, so its constants are defined
-/// for the whole process once the model is. A file nothing requires stays
-/// out of the app.
+/// Zeitwerk neither autoloads nor eager loads such files, but Ruby still loads
+/// them when a model or service requires them, so their constants are defined
+/// for the whole process once the requiring file loads. A file nothing requires
+/// stays out of the app.
 ///
-/// A target must be an existing `.rb` file inside the app, reached
-/// without a symbolic link. A required file outside the ignored
-/// directories is left to the walk that already reads it.
+/// A target must be an existing `.rb` file inside the app, reached without a
+/// symbolic link. Files under already-walked or non-library roots (`app/`,
+/// non-ignored `lib/`, `config/`, `db/`, `test/`, `spec/`, `vendor/`) are left
+/// to the walks that handle them.
 fn required_ignored_lib_files<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
@@ -13941,10 +14099,12 @@ fn required_ignored_lib_files<V: Vfs + ?Sized>(
     ignored_lib_file: &dyn Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
     let lib = dir.join("lib");
+    let excluded_roots = ["app", "lib", "config", "db", "test", "spec", "vendor"].map(|name| dir.join(name));
     let mut out: Vec<PathBuf> = Vec::new();
     let mut pending = app_files;
     pending.sort();
     pending.dedup();
+    let initial_files: crate::det::HashSet<PathBuf> = pending.iter().cloned().collect();
     while let Some(file) = pending.pop() {
         let Ok(source) = vfs.read(&file) else { continue };
         if !source.windows(7).any(|w| w == b"require") {
@@ -13953,18 +14113,26 @@ fn required_ignored_lib_files<V: Vfs + ?Sized>(
         let parsed = super::prism::parse_silent(&source);
         let Some(program) = parsed.node().as_program_node() else { continue };
         for statement in program.statements().body().iter() {
-            let Some((request, relative)) =
-                statement.as_call_node().and_then(|call| super::file_program::literal_require(&call))
-            else {
-                continue;
-            };
-            let base = if relative { file.parent().unwrap_or(dir) } else { lib.as_path() };
+            let Some(call) = statement.as_call_node() else { continue };
+            let (base, request, allow_outside_lib) =
+                if let Some((request, relative)) = super::file_program::literal_require(&call) {
+                    let base = if relative { file.parent().unwrap_or(dir) } else { lib.as_path() };
+                    (base, request, relative)
+                } else if let Some(request) = literal_rails_root_require(&call) {
+                    (dir, request, true)
+                } else {
+                    continue;
+                };
             let Some(mut target) = normalize_engine_library_require(dir, base, &request) else { continue };
             if target.extension().is_none() {
                 target.set_extension("rb");
             }
+            let eligible = ignored_lib_file(&target)
+                || (allow_outside_lib
+                    && !initial_files.contains(&target)
+                    && !excluded_roots.iter().any(|root| target.starts_with(root)));
             if target.extension().is_some_and(|e| e == "rb")
-                && ignored_lib_file(&target)
+                && eligible
                 && !out.contains(&target)
                 && vfs.exists(&target)
                 && !vfs.is_dir(&target)

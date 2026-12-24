@@ -92,6 +92,7 @@ pub mod session;
 pub mod timings;
 pub mod treeshake;
 pub mod source_gem_shake;
+pub mod spinel_signatures;
 pub mod version;
 pub mod schema;
 pub mod span;

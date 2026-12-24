@@ -287,7 +287,7 @@ SPINEL_TEST_FLAGS ?= -O 0 --no-inline-hot
 # falsified hypothesis rather than a build that never happened.
 TEST_SUPPORT := $(shell find test -type f -name '*.rb' -not -name '*_test.rb' 2>/dev/null)
 
-$(BUILD)/test/%: test/%.rb $(RUBY_SRC) $(TEST_SUPPORT)
+$(BUILD)/test/%: test/%.rb $(RUBY_SRC) $(RBS_SRC) $(TEST_SUPPORT)
 	@mkdir -p $(dir $@)
 	$(SPINEL) --rbs sig $(SPINEL_TEST_FLAGS) $< -o $@
 

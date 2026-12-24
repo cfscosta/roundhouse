@@ -510,6 +510,11 @@ module ActiveRecord
       []
     end
 
+    # The subset of `schema_attribute_api_names` backed by generated casting writers (no user override).
+    def self.schema_attribute_api_casting_names
+      []
+    end
+
     # The public reader of an `attribute` name, as serialization reads it; a model with any overrides it.
     def _attribute_api_read(_name)
       nil

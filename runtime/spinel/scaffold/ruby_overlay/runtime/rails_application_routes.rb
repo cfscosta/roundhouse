@@ -280,9 +280,99 @@ module Rails
       include Dispatch
       extend Dispatch
 
-      def self.root_url(host: "localhost", protocol: "http")
-        "#{protocol}://#{host}#{RouteHelpers.root_path}"
+      def self.root_url(**kwargs)
+        opts = kwargs.key?(:host) || kwargs[:only_path] ? kwargs : { host: "localhost", protocol: "http" }.merge(kwargs)
+        method_missing(:root_url, **opts)
       end
     end
+  end
+
+  # CRuby/JRuby ActionMailer options object on `Rails.application.config.action_mailer`.
+  # Singleton per process so test stubs (`config.action_mailer.stub(:default_url_options, ...)`)
+  # apply across repeated `Rails.application.config` reads and also intercept
+  # compile-time lowered `Rails.application.action_mailer_default_url_options` calls.
+  class ActionMailerOptions
+    def self.shared
+      @shared ||= new
+    end
+
+    def default_url_options
+      Rails.application.action_mailer_default_url_options
+    end
+
+    def default_url_options=(value)
+      Thread.current[:__rh_action_mailer_default_url_options] = [-> { value }]
+      value
+    end
+
+    def delivery_method
+      Rails.application.action_mailer_delivery_method
+    end
+
+    def smtp_settings
+      Rails.application.action_mailer_smtp_settings
+    end
+
+    def raise_delivery_errors
+      Rails.application.action_mailer_raise_delivery_errors
+    end
+
+    def perform_deliveries
+      Rails.application.action_mailer_perform_deliveries
+    end
+
+    def stub(name, val_or_callable, *block_args, **block_kwargs, &block)
+      return super unless name.to_sym == :default_url_options
+      prev = Thread.current[:__rh_action_mailer_default_url_options]
+      getter = if val_or_callable.respond_to?(:call)
+        -> { val_or_callable.call(*block_args, **block_kwargs) }
+      else
+        -> { val_or_callable }
+      end
+      Thread.current[:__rh_action_mailer_default_url_options] = [getter]
+      begin
+        super
+      ensure
+        Thread.current[:__rh_action_mailer_default_url_options] = prev
+      end
+    end
+  end
+
+  class FrameworkConfig
+    def action_mailer
+      ActionMailerOptions.shared
+    end
+  end
+
+  module ActionMailerStubOverride
+    def action_mailer_default_url_options
+      override = Thread.current[:__rh_action_mailer_default_url_options]
+      return override.first.call unless override.nil?
+      defined?(super) ? super : {}
+    end
+  end
+
+  Application.prepend(ActionMailerStubOverride)
+end
+
+module ActionView
+  module ViewHelpers
+    # Extend `url_for_options(path, options)` on CRuby/JRuby via prepend
+    # (load-order independent of `action_view/view_helpers_ext.rb`) so dynamic
+    # `**options` calls append extra query params and `:anchor` via
+    # `RouteHelpers._append_extra_query` and honor `only_path: true`.
+    module UrlForOptionsQueryExt
+      def url_for_options(path, options)
+        if options.is_a?(Hash) && !options.empty?
+          if defined?(::RouteHelpers) && ::RouteHelpers.respond_to?(:_append_extra_query)
+            path = ::RouteHelpers._append_extra_query(path, options, true)
+          end
+          return path if options[:only_path]
+        end
+        super(path, options)
+      end
+    end
+
+    singleton_class.prepend(UrlForOptionsQueryExt)
   end
 end

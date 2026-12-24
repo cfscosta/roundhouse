@@ -710,6 +710,17 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
             *count += if conditions == 0 && agree { bodies[0] } else { 2 };
             return;
         }
+        // An `if` runs one branch, so it yields as often as the branch
+        // that yields more (a yield in its condition runs every time).
+        if let ExprNode::If { cond, then_branch, else_branch } = &*e.node {
+            let mut conditions = 0;
+            yields(cond, nested, &mut conditions, in_block);
+            let (mut then_n, mut else_n) = (0, 0);
+            yields(then_branch, nested, &mut then_n, in_block);
+            yields(else_branch, nested, &mut else_n, in_block);
+            *count += if conditions == 0 { then_n.max(else_n) } else { 2 };
+            return;
+        }
         let iterates = match &*e.node {
             ExprNode::While { .. } => true,
             ExprNode::Send { method, block: Some(_), .. } => matches!(
@@ -748,18 +759,24 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
         };
         let full = format!("{dir}/_{base}");
         let partial = app.views.iter().find(|v| v.name.as_str() == full)?;
-        if partial.strict_locals.is_some() {
-            return Some("the partial declares strict locals, and the yielded body would take its first local's slot");
-        }
         let (mut count, mut in_block) = (0, false);
         yields(&partial.body, false, &mut count, &mut in_block);
         if count != 1 || in_block {
             return Some("the partial does not yield exactly once at its top level; Rails runs the block at each `yield`, which a captured string doesn't");
         }
         // The lowering's own answer (its effective record local, every
-        // format of the partial): a partial outside it reads that local.
+        // format of the partial): a partial outside it keeps its record
+        // (it reads it, or declares strict locals) and takes the captured
+        // body by name (`lower::view_to_library::YIELD_BODY`).
         let Some(record) = carrying.get(partial.name.as_str()) else {
-            return Some("the partial's yielded body rides its record local, which this partial (or another format of it) also reads");
+            let declares = |p: &crate::dialect::View| {
+                p.strict_locals.iter().flatten().any(|l| l.name.as_str() == crate::lower::view_to_library::YIELD_BODY)
+                    || crate::lower::view_to_library::reads_local(&p.body, crate::lower::view_to_library::YIELD_BODY)
+            };
+            if declares(partial) {
+                return Some("the partial has its own `yield_body` local, the name a block render passes the captured body in");
+            }
+            return None;
         };
         let passed = locals.is_some_and(|ls| {
             ls.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == record.as_str()))

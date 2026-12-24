@@ -45,6 +45,8 @@ module ActionView
     def self.builder_xml_chars: (String s) -> String
   def self.h: (untyped value) -> String
   def self.tag_attr: (String key, untyped value) -> String
+  def self.escaped_or_nil: (untyped value) -> String?
+  def self.nested_tag_attr: (String key, untyped value) -> String
     # Percent-encoding for a query-string value; ASCII-only (see the .rb).
     def self.url_encode: (String s) -> String
     def self.erb_url_encode: (String s) -> String
@@ -340,6 +342,7 @@ module ActionView
     def self.form_input_tag: (String ty, String name, String id, String value_attr, Hash[Symbol, untyped] opts) -> String
     def self.form_text_area_tag: (String name, String id, String escaped_body, Hash[Symbol, untyped] opts) -> String
     def self.attr_value_text: (String name, untyped v) -> String
+    def self.nested_attr_text: (String name, untyped v) -> String
     # Rails' ERB::Util.xml_name_escape on an attribute name (ASCII
     # rule exact; a non-ASCII character becomes "_").
     def self.xml_name_escape: (String name) -> String

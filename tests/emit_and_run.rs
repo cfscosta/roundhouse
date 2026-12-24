@@ -110,6 +110,8 @@ mod temporal_fields;
 mod form_builder_fields;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]
 mod time_zone_tzinfo;
+#[path = "emit_and_run/class_side_new_initialize.rs"]
+mod class_side_new_initialize;
 
 #[path = "support/singleton_url_options_app.rs"]
 mod singleton_url_options_app;
@@ -5943,6 +5945,161 @@ fn rest_client_is_refused_off_ruby_and_jruby() {
             .map(|(path, _)| path.clone())
             .collect();
         assert!(hits.is_empty(), "{target:?} emitted a RestClient reference in {hits:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const NET_SSH_LIB: &str = "class SshKeys
+  TYPE = \"ssh-ed25519\".freeze
+
+  def self.public_blob(seed)
+    ssh_string(TYPE) + ssh_string(Ed25519::SigningKey.new(seed).verify_key.to_bytes)
+  end
+
+  # The unencrypted openssh-key-v1 file ssh-keygen writes for an ed25519 key.
+  def self.private_pem(seed)
+    public_bytes = Ed25519::SigningKey.new(seed).verify_key.to_bytes
+    check = \"abcd\"
+    body = check + check + ssh_string(TYPE) + ssh_string(public_bytes) + ssh_string(seed + public_bytes) + ssh_string(\"t\")
+    body += (1..(-body.bytesize % 8)).to_a.pack(\"C*\")
+    data = \"openssh-key-v1\\0\" + ssh_string(\"none\") + ssh_string(\"none\") + ssh_string(\"\") + [1].pack(\"N\") +
+      ssh_string(public_blob(seed)) + ssh_string(body)
+    \"-----BEGIN OPENSSH PRIVATE KEY-----\\n\" + [data].pack(\"m0\") + \"\\n-----END OPENSSH PRIVATE KEY-----\\n\"
+  end
+
+  def self.parse(pem)
+    Net::SSH::KeyFactory.load_data_private_key(pem, nil, false).public_key.to_blob
+  rescue OpenSSL::PKey::PKeyError, Net::SSH::Exception, ArgumentError, NotImplementedError => e
+    \"invalid: \" + e.class.name
+  end
+
+  def self.reach(port)
+    Net::SSH.start(\"127.0.0.1\", \"nobody\", port: port, timeout: 2, non_interactive: true, config: false,
+      auth_methods: [\"publickey\"], use_agent: false) do |ssh|
+      ssh.exec!(\"true\")
+    end
+  rescue Net::SSH::ConnectionTimeout, Errno::ECONNREFUSED
+    :refused
+  rescue Net::SSH::AuthenticationFailed
+    :auth
+  end
+
+  def self.status(uri)
+    Net::HTTP.get_response(uri).code
+  end
+
+  def self.ssh_string(value)
+    [value.bytesize].pack(\"N\") + value.b
+  end
+end
+";
+
+/// net-ssh runs as the real gem on Ruby, with ed25519 behind it: an
+/// openssh ed25519 key built by `Ed25519` parses through
+/// `Net::SSH::KeyFactory`, garbage is rescued as a key error, and a
+/// connection to a closed port is rescued as refused.
+#[test]
+fn net_ssh_runs_as_the_real_gem_on_ruby() {
+    let run = emit_and_run::real_blog()
+        .write("app/models/ssh_keys.rb", NET_SSH_LIB)
+        .run_ruby(
+            r##"require "socket"
+seed = ("\x07" * 32).b
+raise "parse" unless SshKeys.parse(SshKeys.private_pem(seed)) == SshKeys.public_blob(seed)
+raise SshKeys.parse("nope") unless SshKeys.parse("nope").start_with?("invalid: ")
+server = TCPServer.new("127.0.0.1", 0)
+port = server.addr[1]
+server.close
+r = SshKeys.reach(port)
+raise r.inspect unless r == :refused
+"##,
+        );
+    run.assert_passes();
+    let gemfile = std::fs::read_to_string(run.emitted.join("Gemfile")).expect("Gemfile");
+    for gem in ["net-ssh", "ed25519"] {
+        assert!(gemfile.contains(&format!("gem {gem:?}")), "Gemfile does not declare {gem}:\n{gemfile}");
+    }
+}
+
+/// Off Ruby and JRuby, each Net::SSH and Ed25519 reference is refused;
+/// `Net::HTTP` beside them is not net-ssh's and stays.
+#[test]
+fn net_ssh_is_refused_off_ruby_and_jruby() {
+    let dir = scratch::dir("rh-net-ssh-targets");
+    for (path, text) in [
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema.define do\n  create_table \"posts\", force: :cascade do |t|\n    t.string \"title\"\n  end\nend\n",
+        ),
+        ("config/routes.rb", "Rails.application.routes.draw do\n  get \"/posts\", to: \"posts#index\"\nend\n"),
+        ("app/models/post.rb", "class Post < ApplicationRecord\nend\n"),
+        ("app/models/ssh_keys.rb", NET_SSH_LIB),
+        (
+            "app/controllers/posts_controller.rb",
+            "class PostsController < ApplicationController\n  def index\n    render plain: SshKeys.reach(22).inspect\n  end\nend\n",
+        ),
+    ] {
+        let full = dir.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    let mut app = roundhouse::ingest::ingest_app(&dir).expect("ingest");
+    let lower_diags = roundhouse::session::analyze_and_lower(&mut app);
+    assert!(
+        lower_diags.iter().all(|d| d.severity != roundhouse::diagnostic::Severity::Error),
+        "check is not clean: {lower_diags:?}"
+    );
+    for target in [roundhouse::project::BuildTarget::Ruby, roundhouse::project::BuildTarget::Jruby] {
+        let (errors, files) = oj_target_errors_and_text(&app, &dir, target);
+        assert!(
+            !errors.iter().any(|e| e.contains("Net::SSH") || e.contains("Ed25519")),
+            "{target:?} refused a gem it ships:\n{}",
+            errors.join("\n")
+        );
+        let gemfile = files.get("Gemfile").map(String::as_str).unwrap_or("");
+        assert!(gemfile.contains("gem \"net-ssh\""), "{target:?} Gemfile:\n{gemfile}");
+        assert!(gemfile.contains("gem \"ed25519\""), "{target:?} Gemfile:\n{gemfile}");
+    }
+    for target in [
+        roundhouse::project::BuildTarget::Spinel,
+        roundhouse::project::BuildTarget::Roda,
+        roundhouse::project::BuildTarget::Python,
+        roundhouse::project::BuildTarget::Crystal,
+        roundhouse::project::BuildTarget::Typescript,
+        roundhouse::project::BuildTarget::Rust,
+        roundhouse::project::BuildTarget::Go,
+        roundhouse::project::BuildTarget::Elixir,
+        roundhouse::project::BuildTarget::CSharp,
+        roundhouse::project::BuildTarget::Kotlin,
+        roundhouse::project::BuildTarget::Swift,
+    ] {
+        let (errors, files) = oj_target_errors_and_text(&app, &dir, target);
+        for site in [
+            "`Net::SSH.start`",
+            "`Net::SSH::KeyFactory`",
+            "`Net::SSH::Exception`",
+            "`Net::SSH::ConnectionTimeout`",
+            "`Ed25519::SigningKey`",
+        ] {
+            assert!(
+                errors.iter().any(|e| e.contains(site) && e.contains("only the ruby and jruby trees ship")),
+                "{target:?} did not refuse {site}:\n{}",
+                errors.join("\n")
+            );
+        }
+        assert!(
+            !errors.iter().any(|e| e.contains("`Net::HTTP") && e.contains("only the ruby and jruby trees ship")),
+            "{target:?} refused Net::HTTP as net-ssh's:\n{}",
+            errors.join("\n")
+        );
+        let hits: Vec<_> = files
+            .iter()
+            .filter(|(path, text)| {
+                !path.ends_with(".map") && path.contains("ssh_keys") && (text.contains("Net::SSH") || text.contains("Ed25519::"))
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert!(hits.is_empty(), "{target:?} emitted a Net::SSH or Ed25519 reference in {hits:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -17232,6 +17389,10 @@ mod preload_scope_order_app;
 mod preload_scope_order;
 #[path = "emit_and_run/yield_partial_render.rs"]
 mod yield_partial_render;
+#[path = "support/data_attribute_app.rs"]
+mod data_attribute_app;
+#[path = "emit_and_run/data_attribute_values.rs"]
+mod data_attribute_values;
 #[path = "emit_and_run/string_bytes.rs"]
 mod string_bytes;
 #[path = "support/helper_escaping_app.rs"]
@@ -22089,6 +22250,8 @@ mod helper_render_partial;
 mod interpolated_partial;
 #[path = "emit_and_run/deep_hash_transforms.rs"]
 mod deep_hash_transforms;
+#[path = "emit_and_run/arithmetic_grouping.rs"]
+mod arithmetic_grouping;
 #[path = "emit_and_run/indifferent_ivar.rs"]
 mod indifferent_ivar;
 #[path = "emit_and_run/library_class_state.rs"]
@@ -22303,6 +22466,8 @@ mod validates_rule_gaps;
 
 #[path = "emit_and_run/render_partial_block.rs"]
 mod render_partial_block;
+#[path = "emit_and_run/partial_request_local.rs"]
+mod partial_request_local;
 
 #[path = "emit_and_run/python_route_format.rs"]
 mod python_route_format;
