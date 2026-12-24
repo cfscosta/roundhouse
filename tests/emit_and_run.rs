@@ -17430,6 +17430,10 @@ mod helper_text_methods;
 mod pluralize_words;
 #[path = "emit_and_run/javascript_include_tag_extname.rs"]
 mod javascript_include_tag_extname;
+#[path = "support/time_tag_text_app.rs"]
+mod time_tag_text_app;
+#[path = "support/truncate_html_safe_app.rs"]
+mod truncate_html_safe_app;
 #[path = "emit_and_run/truncate_html_safe.rs"]
 mod truncate_html_safe;
 #[path = "emit_and_run/current_delegate_method.rs"]
