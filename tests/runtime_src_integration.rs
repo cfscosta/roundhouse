@@ -1621,7 +1621,8 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1378 with `Params.indifferent_merge` and its siblings (+18, in params.rb): Parameters hold values of any
     // class, under a String or a Symbol, as `indifferent_read` beside them reads. The ceiling is the measure.
     // MEASURED 1380 with `temporal_attr` (+2, view_helpers.rb): a field's value is a date, a time or a column's text.
-    const CEILING: usize = 1380;
+    // MEASURED 1386 with `nested_attr_text`, its caller and `escaped_or_nil` (+6, view_helpers.rb): what a template shows is of any class.
+    const CEILING: usize = 1386;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

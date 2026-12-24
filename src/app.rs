@@ -762,6 +762,16 @@ pub struct App {
     /// `ingest::database_yml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub database_pragmas: Vec<(String, Vec<String>)>,
+    /// `config/database.yml`'s per-environment `pragmas:` for the primary
+    /// database with typed YAML scalar values, exposed in
+    /// `ActiveRecord::Base.connection_db_config.configuration_hash[:pragmas]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub database_pragma_options: Vec<(String, Vec<(String, crate::database::PragmaValue)>)>,
+    /// `config/database.yml`'s per-environment `timeout:` for the primary
+    /// database (in milliseconds), exposed in `configuration_hash[:timeout]`
+    /// and applied to SQLite's busy handler.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub database_timeouts: Vec<(String, u32)>,
     /// `config/database.yml`'s per-environment pool size for the primary
     /// database (`max_connections:`, or `pool:`), when a literal: the
     /// Db shims' pool when `configure` is not given one (see
@@ -1837,6 +1847,8 @@ impl App {
             app_requires: Vec::new(),
             sql_functions: Vec::new(),
             database_pragmas: Vec::new(),
+            database_pragma_options: Vec::new(),
+            database_timeouts: Vec::new(),
             database_pool_sizes: Vec::new(),
             databases: Vec::new(),
             model_databases: indexmap::IndexMap::new(),

@@ -743,6 +743,12 @@ module Rails
       nil
     end
 
+    # `Rails.application.load_seed` runs the app's `db/seeds.rb`. Default is a
+    # no-op; apps that emit `db/seeds.rb` reopen this method to run `Seeds.run`.
+    def load_seed
+      nil
+    end
+
     # The key every signed message derives from — see the parked slot
     # on `Rails` itself, which the scaffold fills from the environment.
     def secret_key_base
