@@ -99,3 +99,18 @@ fn neither_sides_writes_reach_the_other() {
     assert!(declares(&rbs, "def self.value: () -> String?"), "{rbs}");
     assert!(declares(&rbs, "def value: () -> Integer?"), "{rbs}");
 }
+
+/// Only a call the class body makes on this class can read the variable early: not another class's method of the name,
+/// nor the body of a lambda it keeps.
+#[test]
+fn a_class_body_value_is_set_for_a_reader_the_body_does_not_call() {
+    let store = |body: &str| rbs(&format!("class Other\n  def self.value\n    0\n  end\nend\n\nclass Store\n  def self.value\n    @value\n  end\n\n{body}  @value = 1\nend\n"));
+    for body in ["  EARLY = Other.value\n", "  CALLBACK = -> { value }\n", "  CALLBACK = lambda { value }.freeze\n", "  @callback = proc { value }\n"] {
+        let rbs = store(body);
+        assert!(declares(&rbs, "def self.value: () -> Integer"), "{body}{rbs}");
+    }
+    for body in ["  EARLY = Store.value\n", "  EARLY = self.value\n", "  EARLY = -> { value }.call\n", "  EARLY = [1].map { value }\n"] {
+        let rbs = store(body);
+        assert!(declares(&rbs, "def self.value: () -> Integer?"), "{body}{rbs}");
+    }
+}

@@ -68,17 +68,50 @@ pub(crate) fn instance_bindings<'a>(
         .collect()
 }
 
-/// Whether `e` calls one of `own`: bare, on `self` or on a constant.
-fn calls_any(e: &Expr, own: &HashSet<&Symbol>) -> bool {
+/// Whether `statement`, one the class body runs, calls one of `own`, the
+/// class methods of `class`. Not one it only keeps a lambda with, whose body
+/// runs later. A lambda it hands to a call may run there and then.
+fn calls_own(statement: &Expr, class: &str, own: &HashSet<&Symbol>) -> bool {
+    let value = match &*statement.node {
+        ExprNode::Assign { value, .. } | ExprNode::OpAssign { value, .. } => value,
+        _ => statement,
+    };
+    !is_lambda(value) && calls_any(value, class, own)
+}
+
+/// `-> { … }`, `lambda { … }` or `proc { … }`, frozen or not.
+fn is_lambda(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lambda { .. } => true,
+        ExprNode::Send { recv: None, method, args, block: Some(_), .. } => args.is_empty() && matches!(method.as_str(), "lambda" | "proc"),
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. } => args.is_empty() && method.as_str() == "freeze" && is_lambda(r),
+        _ => false,
+    }
+}
+
+/// Whether `e` calls one of `own`: bare, on `self` or on `class` by name.
+fn calls_any(e: &Expr, class: &str, own: &HashSet<&Symbol>) -> bool {
     if let ExprNode::Send { recv, method, .. } = &*e.node
         && own.contains(method)
-        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef | ExprNode::Const { .. }))
+        && recv.as_ref().is_none_or(|r| match &*r.node {
+            ExprNode::SelfRef => true,
+            ExprNode::Const { path } => names(path, class),
+            _ => false,
+        })
     {
         return true;
     }
     let mut found = false;
-    e.node.for_each_child(&mut |c| found = found || calls_any(c, own));
+    e.node.for_each_child(&mut |c| found = found || calls_any(c, class, own));
     found
+}
+
+/// Whether `path` can name `class`: in full, or by its last segments, as a
+/// body nested in the same modules writes it.
+fn names(path: &[Symbol], class: &str) -> bool {
+    let written: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+    let full: Vec<&str> = class.split("::").filter(|s| !s.is_empty()).collect();
+    full.ends_with(&written)
 }
 
 /// The class object's variables as its class methods read them: what the
@@ -88,6 +121,7 @@ fn calls_any(e: &Expr, own: &HashSet<&Symbol>) -> bool {
 /// body runs, call a class method, and no class inherits the reader
 /// (`subclassed`): a subclass's own `@x` is unset.
 pub(crate) fn class_bindings<'a>(
+    class: &str,
     methods: impl IntoIterator<Item = &'a MethodDef> + Clone,
     class_body: impl IntoIterator<Item = &'a Expr>,
     statements: impl IntoIterator<Item = &'a Expr>,
@@ -97,7 +131,7 @@ pub(crate) fn class_bindings<'a>(
     let mut loaded: HashMap<Symbol, Ty> = HashMap::default();
     let mut set: HashSet<Symbol> = HashSet::default();
     let own: HashSet<&Symbol> = methods.clone().into_iter().filter(|m| m.receiver == MethodReceiver::Class).map(|m| &m.name).collect();
-    let calls: Vec<Span> = statements.into_iter().filter(|e| calls_any(e, &own)).map(|e| e.span).collect();
+    let calls: Vec<Span> = statements.into_iter().filter(|e| calls_own(e, class, &own)).map(|e| e.span).collect();
     for expr in class_body {
         // Offsets of two files give no order: such a call may be the earlier.
         let called = calls.iter().any(|at| at.file != expr.span.file || at.start <= expr.span.start);
