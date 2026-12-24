@@ -423,7 +423,9 @@ impl<'a> BodyTyper<'a> {
         // it is scalar; the catalog deliberately supplies no fallback type.
         // The runtime reads the groups itself and answers a Hash or a value.
         if !recv.is_some_and(|expr| self.direct_relation_chain(expr, model, instance_self)) {
-            return matches!(recv_ty, Some(Ty::Relation { .. })).then_some(Ty::Untyped);
+            let relation = matches!(recv_ty, Some(Ty::Relation { .. }))
+                || recv.is_some_and(|expr| self.relation_behind_scopes(expr, model, instance_self));
+            return relation.then_some(Ty::Untyped);
         }
         Some(union_of(value_ty, Ty::Nil))
     }
@@ -559,6 +561,17 @@ impl<'a> BodyTyper<'a> {
             }
             _ => false,
         }
+    }
+
+    /// A direct chain with the model's own scopes, or class methods that answer a relation, along it.
+    fn relation_behind_scopes(&self, expr: &Expr, model: &ClassId, instance_self: Option<&Ty>) -> bool {
+        let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*expr.node else { return false };
+        let Some(cls) = self.classes().get(model) else { return false };
+        let scope = !cls.materializing_scopes.contains(method)
+            && cls.class_methods.get(method).is_some_and(|ty| matches!(unwrap_fn_ret(ty), Ty::Relation { of } if of == *model));
+        let builder = crate::catalog::lookup(method.as_str(), crate::catalog::ReceiverContext::Relation)
+            .is_some_and(|entry| entry.chain == crate::catalog::ChainKind::Builder);
+        (scope || builder) && (self.direct_relation_chain(recv, model, instance_self) || self.relation_behind_scopes(recv, model, instance_self))
     }
 
     /// `owner.<assoc>` where `<assoc>` is a has_many of the owner's model
