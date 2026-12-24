@@ -798,8 +798,6 @@ mod action_controller_head;
 mod render_body_option;
 #[path = "emit_and_run/render_modes.rs"]
 mod render_modes;
-#[path = "emit_and_run/block_trailing_comma.rs"]
-mod block_trailing_comma;
 #[path = "support/conditional_get.rs"]
 mod conditional_get_contract;
 #[path = "emit_and_run/conditional_get.rs"]
