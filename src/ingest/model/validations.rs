@@ -621,10 +621,9 @@ fn push_condition(
 
 /// `on:` as a guard on the record. Rails runs a validation in the context
 /// `valid?` / `save` use: `:create` for a new record, `:update` for a
-/// persisted one. So `on: :create` is `!self.persisted?`, `on: :update` is
-/// `self.persisted?`, and an array naming both is no guard at all
-/// (`Some(None)`). A custom context (`on: :publish`, run only by
-/// `valid?(:publish)`) is not modeled (`None`, a gap).
+/// persisted one, and custom contexts when `validation_context` matches.
+/// When `validation_context` is `nil` (default `valid?` / `save`), `:create`
+/// checks `!self.persisted?` and `:update` checks `self.persisted?`.
 ///
 /// `self.persisted?` rather than a bare `new_record?`: `persisted?` is
 /// synthesized per model on every target, while `new_record?` lives on
