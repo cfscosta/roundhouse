@@ -20,17 +20,37 @@ module ActiveRecord
       entries = names.map { |name| [name, options] }
       entries << [block, options] if block
       @__runtime_callbacks ||= Hash.new { |h, k| h[k] = [] }
+      @__prepended_runtime_callbacks ||= Hash.new { |h, k| h[k] = [] }
       # Rails replaces a symbol registered again, with the later options.
       @__runtime_callbacks[kind].reject! { |callback, _| callback.is_a?(Symbol) && names.include?(callback) }
+      @__prepended_runtime_callbacks[kind].reject! { |callback, _| callback.is_a?(Symbol) && names.include?(callback) }
       if @__skipped_runtime_callbacks && @__skipped_runtime_callbacks[kind]
         @__skipped_runtime_callbacks[kind].reject! { |cb| entries.any? { |e, _| e == cb } }
       end
+      restored_compiled = []
+      if @__skipped_compiled_callbacks && @__skipped_compiled_callbacks[kind]
+        @__skipped_compiled_callbacks[kind].reject! do |cb|
+          if names.include?(cb)
+            restored_compiled << cb
+            true
+          else
+            false
+          end
+        end
+      end
+      if options.empty? && !prepend && !restored_compiled.empty?
+        entries.reject! { |callback, _| restored_compiled.include?(callback) }
+      end
       if prepend
-        @__runtime_callbacks[kind].unshift(*entries)
+        @__prepended_runtime_callbacks[kind].unshift(*entries)
       else
         @__runtime_callbacks[kind].concat(entries)
       end
       ActiveRecord::Base.__bump_runtime_callbacks_version!
+      __ensure_callback_hook!(kind)
+    end
+
+    def self.__ensure_callback_hook!(kind)
       __runtime_callbacks_module.module_eval do
         next if method_defined?(kind == :after_initialize ? :initialize : kind, false)
         if kind == :after_initialize
@@ -40,7 +60,13 @@ module ActiveRecord
             # `super`, only passes on.
             outer = !@__runtime_initializing
             @__runtime_initializing = true
-            super(*args, **kwargs, &blk)
+            prev_kind = Thread.current[:__rh_active_callback_kind]
+            Thread.current[:__rh_active_callback_kind] = :after_initialize
+            begin
+              super(*args, **kwargs, &blk)
+            ensure
+              Thread.current[:__rh_active_callback_kind] = prev_kind
+            end
             return unless outer
             @__runtime_initializing = false
             # Not on a loaded record's empty shell: the hydration factory runs them once its columns are set.
@@ -49,9 +75,39 @@ module ActiveRecord
         else
           # Rails runs callbacks in declaration order, and a gem's `include` comes before the app's own.
           define_method(kind) do
-            __run_runtime_callbacks_once(kind) { super() }
+            __run_runtime_callbacks_once(kind) do
+              next nil if self.class.__compiled_callback_skipped?(kind, :__all__)
+              prev_kind = Thread.current[:__rh_active_callback_kind]
+              Thread.current[:__rh_active_callback_kind] = kind
+              begin
+                super()
+              ensure
+                Thread.current[:__rh_active_callback_kind] = prev_kind
+              end
+            end
           end
         end
+      end
+    end
+
+    def self.__compiled_callback_skipped?(kind, filter)
+      skipped = @__skipped_compiled_callbacks && @__skipped_compiled_callbacks[kind]
+      return true if skipped && (skipped.include?(:__all__) || skipped.include?(filter))
+      superclass.respond_to?(:__compiled_callback_skipped?) && superclass.__compiled_callback_skipped?(kind, filter)
+    end
+
+    def self.__ensure_compiled_filter_wrapper!(filter)
+      return unless filter.is_a?(Symbol)
+      was_private = private_method_defined?(filter)
+      return unless was_private || method_defined?(filter)
+      __runtime_callbacks_module.module_eval do
+        next if method_defined?(filter, false) || private_method_defined?(filter, false)
+        define_method(filter) do |*args, **kwargs, &blk|
+          active_kind = Thread.current[:__rh_active_callback_kind]
+          return nil if active_kind && self.class.__compiled_callback_skipped?(active_kind, filter)
+          super(*args, **kwargs, &blk)
+        end
+        private filter if was_private
       end
     end
 
@@ -79,6 +135,7 @@ module ActiveRecord
     def self.skip_callback(name, *filter_list, **options)
       unknown = options.keys - %i[raise]
       raise ArgumentError, "roundhouse: skip_callback option #{unknown.inspect} is not supported at run time" unless unknown.empty?
+      raise_if_missing = options.fetch(:raise, true)
       type = if filter_list.first.is_a?(Symbol) && %i[before after around].include?(filter_list.first)
         filter_list.shift
       else
@@ -86,21 +143,49 @@ module ActiveRecord
       end
       kind = __normalize_callback_kind(name, type)
       changed = false
-      if @__runtime_callbacks && @__runtime_callbacks[kind]
-        before_len = @__runtime_callbacks[kind].length
-        if filter_list.empty?
+      if filter_list.empty?
+        if @__runtime_callbacks && @__runtime_callbacks[kind] && !@__runtime_callbacks[kind].empty?
           @__runtime_callbacks[kind].clear
-        else
-          @__runtime_callbacks[kind].reject! { |callback, _| filter_list.include?(callback) }
-        end
-        changed = @__runtime_callbacks[kind].length != before_len
-      end
-      if !filter_list.empty? && superclass.respond_to?(:__runtime_callbacks_for)
-        inherited = superclass.__runtime_callbacks_for(kind)
-        matched = filter_list.select { |f| inherited.any? { |cb, _| cb == f } }
-        unless matched.empty?
-          ((@__skipped_runtime_callbacks ||= {})[kind] ||= []).concat(matched)
           changed = true
+        end
+        if @__prepended_runtime_callbacks && @__prepended_runtime_callbacks[kind] && !@__prepended_runtime_callbacks[kind].empty?
+          @__prepended_runtime_callbacks[kind].clear
+          changed = true
+        end
+        ((@__skipped_compiled_callbacks ||= {})[kind] ||= []) << :__all__
+        __ensure_callback_hook!(kind)
+        changed = true
+      else
+        effective_runtime = __runtime_callbacks_for(kind).map(&:first)
+        has_compiled_hook = kind == :after_initialize || method_defined?(kind) || private_method_defined?(kind)
+        filter_list.each do |filter|
+          in_runtime = effective_runtime.include?(filter)
+          in_compiled = has_compiled_hook && filter.is_a?(Symbol) && (method_defined?(filter) || private_method_defined?(filter))
+          if !in_runtime && !in_compiled
+            raise ArgumentError, "Callback #{filter.inspect} has not been defined" if raise_if_missing
+            next
+          end
+          if @__runtime_callbacks && @__runtime_callbacks[kind]
+            before_len = @__runtime_callbacks[kind].length
+            @__runtime_callbacks[kind].reject! { |callback, _| callback == filter }
+            changed = true if @__runtime_callbacks[kind].length != before_len
+          end
+          if @__prepended_runtime_callbacks && @__prepended_runtime_callbacks[kind]
+            before_len = @__prepended_runtime_callbacks[kind].length
+            @__prepended_runtime_callbacks[kind].reject! { |callback, _| callback == filter }
+            changed = true if @__prepended_runtime_callbacks[kind].length != before_len
+          end
+          if in_runtime && superclass.respond_to?(:__runtime_callbacks_for) && superclass.__runtime_callbacks_for(kind).any? { |cb, _| cb == filter }
+            ((@__skipped_runtime_callbacks ||= {})[kind] ||= []) << filter
+            changed = true
+          end
+          if in_compiled
+            list = ((@__skipped_compiled_callbacks ||= {})[kind] ||= [])
+            list << filter unless list.include?(filter)
+            __ensure_callback_hook!(kind)
+            __ensure_compiled_filter_wrapper!(filter)
+            changed = true
+          end
         end
       end
       ActiveRecord::Base.__bump_runtime_callbacks_version! if changed
@@ -164,10 +249,12 @@ module ActiveRecord
     end
 
     def self.__runtime_callbacks_for(kind)
-      own = @__runtime_callbacks ? @__runtime_callbacks[kind] : []
-      base = superclass.respond_to?(:__runtime_callbacks_for) ? superclass.__runtime_callbacks_for(kind) + own : own
+      own_pre = @__prepended_runtime_callbacks ? @__prepended_runtime_callbacks[kind] : []
+      own_post = @__runtime_callbacks ? @__runtime_callbacks[kind] : []
+      base = superclass.respond_to?(:__runtime_callbacks_for) ? superclass.__runtime_callbacks_for(kind) : []
+      combined = own_pre + base + own_post
       skipped = @__skipped_runtime_callbacks && @__skipped_runtime_callbacks[kind]
-      skipped && !skipped.empty? ? base.reject { |cb, _| skipped.include?(cb) } : base
+      skipped && !skipped.empty? ? combined.reject { |cb, _| skipped.include?(cb) } : combined
     end
 
     def self.__resolved_runtime_callbacks_for(kind)

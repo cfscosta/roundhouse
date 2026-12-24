@@ -39,12 +39,24 @@ const PERSON_RB: &str = r#"class Person < ApplicationRecord
 end
 "#;
 
-const SECRET_RB: &str = r#"class Secret < ApplicationRecord
+const SECRET_RB: &str = r##"class Secret < ApplicationRecord
   belongs_to :person
   encrypts :token
   validates :label, presence: true
+  before_save :strip_label
+  before_save :tag_label
+
+  def tag_label
+    self.label = "#{label}!"
+  end
+
+  private
+
+  def strip_label
+    self.label = label.to_s.strip
+  end
 end
-"#;
+"##;
 
 const TEST_HELPER_RB: &str = r#"ENV["RAILS_ENV"] ||= "test"
 require_relative "../config/environment"
@@ -102,17 +114,32 @@ class SecretSuiteTest < ActiveSupport::TestCase
     # 2. Nested class under support class loads without TypeError
     assert_equal "conn:api.local", FakeService.new("api.local").connect
 
-    # 4. Dynamic set_callback and skip_callback on ActiveRecord::Base
+    # 4. Dynamic set_callback and skip_callback on ActiveRecord::Base (runtime + compiled callbacks)
     events = []
     cb = ->(rec) { events << rec.label }
     Secret.set_callback(:save, :before, cb)
     begin
-      create_secret_for(label: "hooked")
+      tagged = create_secret_for(label: "  hooked  ")
+      assert_equal "hooked!", tagged.label
     ensure
       Secret.skip_callback(:save, :before, cb)
     end
     create_secret_for(label: "unhooked")
-    assert_equal [ "hooked" ], events
+    assert_equal [ "  hooked  " ], events
+
+    Secret.skip_callback(:save, :before, :tag_label)
+    begin
+      untagged = create_secret_for(label: "  raw  ")
+      assert_equal "raw", untagged.label
+      untagged.tag_label
+      assert_equal "raw!", untagged.label
+    ensure
+      Secret.set_callback(:save, :before, :tag_label)
+    end
+    retagged = create_secret_for(label: "again")
+    assert_equal "again!", retagged.label
+    assert_raises(ArgumentError) { Secret.skip_callback(:save, :before, :never_defined_cb) }
+    assert_nil Secret.skip_callback(:save, :before, :never_defined_cb, raise: false)
   end
 end
 "#;
