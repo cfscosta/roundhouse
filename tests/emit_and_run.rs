@@ -22120,6 +22120,8 @@ mod jbuilder_record_values;
 mod jbuilder_dynamic_partial;
 #[path = "emit_and_run/jbuilder_dynamic_partial.rs"]
 mod jbuilder_dynamic_partial_test;
+#[path = "emit_and_run/jbuilder_partial_local_types.rs"]
+mod jbuilder_partial_local_types;
 #[path = "emit_and_run/nil_operand.rs"]
 mod nil_operand;
 #[path = "emit_and_run/descendant_ivar.rs"]
