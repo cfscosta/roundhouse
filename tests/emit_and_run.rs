@@ -17242,6 +17242,8 @@ mod to_json_escapes_app;
 mod to_json_escapes;
 #[path = "emit_and_run/string_to_d.rs"]
 mod string_to_d;
+#[path = "emit_and_run/helper_text_methods.rs"]
+mod helper_text_methods;
 #[path = "emit_and_run/pluralize_words.rs"]
 mod pluralize_words;
 #[path = "emit_and_run/current_delegate_method.rs"]
@@ -22180,6 +22182,10 @@ mod solid_queue_worker_contract;
 mod solid_queue_surface;
 #[path = "emit_and_run/included_block_attribute_writes.rs"]
 mod included_block_attribute_writes;
+#[path = "support/included_block_app.rs"]
+mod included_block_app;
+#[path = "emit_and_run/included_block_statements.rs"]
+mod included_block_statements;
 #[path = "emit_and_run/controller_surface.rs"]
 mod controller_surface;
 #[path = "emit_and_run/rack_attack.rs"]
@@ -23236,6 +23242,8 @@ mod rails_settings_cached;
 mod simple_form;
 #[path = "emit_and_run/classvar_block_initializers.rs"]
 mod classvar_block_initializers;
+#[path = "emit_and_run/conditional_model_declaration.rs"]
+mod conditional_model_declaration;
 #[path = "emit_and_run/concern_class_settings.rs"]
 mod concern_class_settings;
 #[path = "emit_and_run/load_time_constants.rs"]
