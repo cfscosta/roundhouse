@@ -6375,6 +6375,7 @@ fn splice_concern_class_methods_into_includers(
     let copies = |order: Vec<ClassId>, mut taken: HashSet<Symbol>, own: &mut [&mut crate::dialect::MethodDef], prepended: &HashSet<ClassId>| {
         let mut added: Vec<crate::dialect::MethodDef> = Vec::new();
         let mut provenance: HashMap<Symbol, ClassId> = HashMap::default();
+        let mut chain_origin: HashMap<Symbol, Symbol> = HashMap::default();
         for (idx, concern) in order.iter().enumerate() {
             let Some((methods, consts)) = class_side.get(concern) else { continue };
             for m in methods {
@@ -6394,10 +6395,7 @@ fn splice_concern_class_methods_into_includers(
                     continue;
                 }
                 let chained = |name: &Symbol| {
-                    *name == m.name
-                        || name.as_str().strip_prefix("__super").is_some_and(|rest| {
-                            rest.ends_with(&format!("_{}", m.name.as_str()))
-                        })
+                    *name == m.name || chain_origin.get(name) == Some(&m.name)
                 };
                 // Find the active end of the `super` chain: either the last copied
                 // concern method still calling `super`, or the includer's own last
@@ -6432,6 +6430,7 @@ fn splice_concern_class_methods_into_includers(
                     continue;
                 };
                 taken.insert(target.clone());
+                chain_origin.insert(target.clone(), m.name.clone());
                 if let Some(bname) = synth_block_param {
                     winner.block_param = Some(crate::dialect::Param::positional(bname));
                 }
@@ -6444,6 +6443,91 @@ fn splice_concern_class_methods_into_includers(
             }
         }
         (added, provenance)
+    };
+
+    // Precompute each class's superclass-inherited module sets so repeated
+    // `include C` on a subclass skips modules already held by its parent chain
+    // (preserving Ruby's `super` dispatch into the superclass).
+    let model_parent_map: HashMap<ClassId, ClassId> = app
+        .models
+        .iter()
+        .filter_map(|m| m.parent.as_ref().map(|p| (m.name.clone(), p.clone())))
+        .collect();
+    let model_own_modules: HashMap<ClassId, Vec<ClassId>> = app
+        .models
+        .iter()
+        .map(|m| {
+            let empty: HashSet<ClassId> = HashSet::default();
+            let prepends = crate::analyze::model_prepends(m);
+            let prepend_groups: Vec<Vec<ClassId>> = prepends.iter().rev().map(|p| vec![p.clone()]).collect();
+            let mut mods = crate::app::include_ancestors(prepend_groups, &empty, &app.library_classes);
+            for id in crate::app::include_ancestors(crate::app::model_include_groups(m), &empty, &app.library_classes) {
+                if !mods.contains(&id) {
+                    mods.push(id);
+                }
+            }
+            (m.name.clone(), mods)
+        })
+        .collect();
+    let lc_parent_map: HashMap<ClassId, ClassId> = app
+        .library_classes
+        .iter()
+        .filter(|lc| !lc.is_module)
+        .filter_map(|lc| lc.parent.as_ref().map(|p| (lc.name.clone(), p.clone())))
+        .collect();
+    let lc_own_groups: HashMap<ClassId, Vec<Vec<ClassId>>> = app
+        .library_classes
+        .iter()
+        .filter(|lc| !lc.is_module)
+        .map(|lc| {
+            let stmts = include_statements(lc);
+            let groups = if stmts.is_empty() && !lc.includes.is_empty() {
+                lc.includes.iter().map(|id| vec![id.clone()]).collect()
+            } else {
+                stmts
+            };
+            (lc.name.clone(), groups)
+        })
+        .collect();
+    let lc_own_modules: HashMap<ClassId, Vec<ClassId>> = app
+        .library_classes
+        .iter()
+        .filter(|lc| !lc.is_module)
+        .map(|lc| {
+            let empty: HashSet<ClassId> = HashSet::default();
+            let groups = lc_own_groups.get(&lc.name).cloned().unwrap_or_default();
+            let mut mods = crate::app::include_ancestors(groups, &empty, &app.library_classes);
+            let mut extra: Vec<ClassId> = lc.includes.iter().filter(|id| !mods.contains(id)).cloned().collect();
+            while !extra.is_empty() {
+                let id = extra.remove(0);
+                if mods.contains(&id) {
+                    continue;
+                }
+                mods.push(id.clone());
+                if let Some(nested) = module_includes.get(&id) {
+                    extra.extend(nested.iter().cloned());
+                }
+            }
+            (lc.name.clone(), mods)
+        })
+        .collect();
+    let inherited_for_class = |start_parent: Option<&ClassId>,
+                               parents: &HashMap<ClassId, ClassId>,
+                               own_mods: &HashMap<ClassId, Vec<ClassId>>|
+     -> HashSet<ClassId> {
+        let mut inherited: HashSet<ClassId> = HashSet::default();
+        let mut seen: HashSet<ClassId> = HashSet::default();
+        let mut cur = start_parent.cloned();
+        while let Some(pid) = cur {
+            if !seen.insert(pid.clone()) {
+                break;
+            }
+            if let Some(mods) = own_mods.get(&pid) {
+                inherited.extend(mods.iter().cloned());
+            }
+            cur = parents.get(&pid).cloned();
+        }
+        inherited
     };
 
     let mut spliced: HashMap<ClassId, HashMap<Symbol, ClassId>> = HashMap::default();
@@ -6476,9 +6560,12 @@ fn splice_concern_class_methods_into_includers(
             }
         }
         let empty_inherited: HashSet<ClassId> = HashSet::default();
-        let prepend_groups: Vec<Vec<ClassId>> = prepends.iter().map(|p| vec![p.clone()]).collect();
+        let inherited = inherited_for_class(model.parent.as_ref(), &model_parent_map, &model_own_modules);
+        // `model_prepends` already returns nearest-first ancestor order; reverse
+        // so `include_ancestors` (which places later groups first) preserves it.
+        let prepend_groups: Vec<Vec<ClassId>> = prepends.iter().rev().map(|p| vec![p.clone()]).collect();
         let mut order = crate::app::include_ancestors(prepend_groups, &empty_inherited, &app.library_classes);
-        for id in crate::app::model_include_ancestors(model, &app.library_classes) {
+        for id in crate::app::include_ancestors(crate::app::model_include_groups(model), &inherited, &app.library_classes) {
             if !order.contains(&id) {
                 order.push(id);
             }
@@ -6503,7 +6590,6 @@ fn splice_concern_class_methods_into_includers(
         }
     }
     let no_prepends: HashSet<ClassId> = HashSet::default();
-    let empty_inherited: HashSet<ClassId> = HashSet::default();
     let lc_orders: Vec<Vec<ClassId>> = app
         .library_classes
         .iter()
@@ -6511,18 +6597,19 @@ fn splice_concern_class_methods_into_includers(
             if lc.is_module {
                 return Vec::new();
             }
-            let stmts = include_statements(lc);
-            let groups = if stmts.is_empty() && !lc.includes.is_empty() {
-                lc.includes.iter().map(|id| vec![id.clone()]).collect()
-            } else {
-                stmts
-            };
-            let mut order = crate::app::include_ancestors(groups, &empty_inherited, &app.library_classes);
+            let inherited = inherited_for_class(lc.parent.as_ref(), &lc_parent_map, &lc_own_modules);
+            let groups = lc_own_groups.get(&lc.name).cloned().unwrap_or_default();
+            let mut order = crate::app::include_ancestors(groups, &inherited, &app.library_classes);
             // Append any synthetic `lc.includes` entries absent from `unknown_calls`.
-            let mut extra: Vec<ClassId> = lc.includes.iter().filter(|id| !order.contains(id)).cloned().collect();
+            let mut extra: Vec<ClassId> = lc
+                .includes
+                .iter()
+                .filter(|id| !order.contains(id) && !inherited.contains(id))
+                .cloned()
+                .collect();
             while !extra.is_empty() {
                 let id = extra.remove(0);
-                if order.contains(&id) {
+                if order.contains(&id) || inherited.contains(&id) {
                     continue;
                 }
                 order.push(id.clone());

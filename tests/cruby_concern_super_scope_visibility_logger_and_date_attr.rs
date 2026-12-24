@@ -71,6 +71,14 @@ const STEP_A_RB: &str = r#"module StepA
     def trace_chain
       [ "A" ]
     end
+
+    def f
+      :tail_f
+    end
+
+    def other_f
+      :tail_other_f
+    end
   end
 end
 "#;
@@ -82,6 +90,28 @@ const STEP_B_RB: &str = r#"module StepB
     def trace_chain
       [ "B" ] + super
     end
+
+    def other_f
+      [ :near_other_f, super ]
+    end
+  end
+end
+"#;
+
+const BASE_DELEGATOR_RB: &str = r#"class BaseDelegator
+  include StepA
+
+  def self.f
+    :parent_f
+  end
+end
+"#;
+
+const CHILD_DELEGATOR_RB: &str = r#"class ChildDelegator < BaseDelegator
+  include StepA
+
+  def self.f
+    [ :child_f, super ]
   end
 end
 "#;
@@ -118,6 +148,14 @@ const API_KEY_RB: &str = r#"class ApiKey < ApplicationRecord
 
     def trace_chain
       [ "own" ] + super
+    end
+
+    def f
+      [ :own_f, super ]
+    end
+
+    def other_f
+      [ :own_other_f, super ]
     end
   end
 end
@@ -162,6 +200,10 @@ const RATING_RB: &str = r#"class Rating < ApplicationRecord
   class << self
     def summary_count
       filtered_rows.count
+    end
+
+    def matching(filtered)
+      filtered ? filtered_rows : all
     end
 
     private
@@ -230,6 +272,9 @@ class ConcernSuperScopeLoggerTest < ActionDispatch::IntegrationTest
     assert_equal :missing, ApiKey.transform_value(2)
     assert_equal 6, ApiKey.transform_value(2) { |n| n * 3 }
     assert_equal [ "own", "B", "A" ], ApiKey.trace_chain
+    assert_equal [ :own_f, :tail_f ], ApiKey.f
+    assert_equal [ :own_other_f, [ :near_other_f, :tail_other_f ] ], ApiKey.other_f
+    assert_equal [ :child_f, :parent_f ], ChildDelegator.f
 
     # 2. Private class method with query root called bare from sibling class method
     Rating.create!(kind: "csat", score: 5)
@@ -237,6 +282,9 @@ class ConcernSuperScopeLoggerTest < ActionDispatch::IntegrationTest
     assert_equal 1, Rating.summary_count
     assert_equal 1, Rating.where(score: 5).summary_count
     assert_equal 0, Rating.where(score: 99).summary_count
+    assert_equal 1, Rating.where(score: 5).matching(true).count
+    assert_equal 0, Rating.where(score: 99).matching(true).count
+    assert_equal 1, Rating.where(score: 10).matching(false).count
     refute Rating.where(score: 5).respond_to?(:filtered_rows)
 
     # 3. Union receiver (Group | Roster::UnassignedGroup) + relation threading across concern super
@@ -309,6 +357,8 @@ fn cruby_concern_super_scope_visibility_logger_and_date_attr_pass() {
         .write("app/models/concerns/step_b.rb", STEP_B_RB)
         .write("app/models/concerns/matchable.rb", MATCHABLE_RB)
         .write("app/models/api_key.rb", API_KEY_RB)
+        .write("app/models/base_delegator.rb", BASE_DELEGATOR_RB)
+        .write("app/models/child_delegator.rb", CHILD_DELEGATOR_RB)
         .write("app/models/group.rb", GROUP_RB)
         .write("app/models/member.rb", MEMBER_RB)
         .write("app/models/roster.rb", ROSTER_RB)

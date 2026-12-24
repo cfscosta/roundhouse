@@ -953,6 +953,12 @@ pub fn survey_assoc_class_methods(
             if let ModelBodyItem::Scope { scope, .. } = item {
                 collect_implicit_self_sends(&scope.body, &model.name, &mut implicit_demand);
             }
+            if let ModelBodyItem::Method { method, .. } = item
+                && method.receiver == crate::dialect::MethodReceiver::Class
+                && scopes.get(&model.name).is_some_and(|s| s.contains_key(&method.name))
+            {
+                collect_implicit_self_sends(&method.body, &model.name, &mut implicit_demand);
+            }
             // A uniqueness condition's bare class method runs on the relation the lowering hands it, as a scope's does.
             if let ModelBodyItem::Validation { validation, .. } = item {
                 for rule in &validation.rules {
@@ -1576,6 +1582,11 @@ pub struct AssocRegistry {
     /// receiver whose name camelizes to a model must not guess the model's
     /// association when a value object defines the same method.
     non_model_assoc_methods: HashSet<Symbol>,
+    /// Concrete non-model classes known from `app.library_classes` (`Data.define`,
+    /// `Struct`, POROs): receivers typed as one of these classes (or a union
+    /// mixing a model with a non-model class) must not fall through to model
+    /// association guessing.
+    non_model_classes: HashSet<ClassId>,
     /// Every name in `has_many_unseedable`, `has_many_owner_key` or
     /// `has_many_poly`, for the owner-less question
     /// `is_unseedable(None, _)` asks. Built with `has_many_by_name`,
@@ -1945,25 +1956,33 @@ impl AssocRegistry {
     }
 
     /// True when `owner`'s inferred type proves it can hold a concrete non-model
-    /// value (e.g. a value object in `Group | UnassignedGroup`).
+    /// value (e.g. a value object in `Group | UnassignedGroup` or a known
+    /// non-model library class).
     /// Such receivers must not fall through to untyped variable-name guessing,
     /// because the lowered `ActiveRecord::Relation` seed reads `<owner>.<assoc>_target`
     /// which the non-model variant does not define.
     fn owner_has_non_model_type(&self, owner: &Expr) -> bool {
         use crate::ty::Ty;
-        let is_concrete_non_model = |ty: &Ty| match ty {
+        let is_non_model_class = |id: &ClassId| {
+            !self.is_model(id)
+                && !self.model_parents.values().any(|p| p == id)
+                && !matches!(id.0.as_str(), "Object" | "BasicObject" | "ActiveRecord::Base")
+        };
+        let is_concrete_non_model = |ty: &Ty, in_mixed_union: bool| match ty {
             Ty::Nil | Ty::Untyped | Ty::Var { .. } => false,
             Ty::Class { id, .. } => {
-                !self.is_model(id)
-                    && !self.model_parents.values().any(|p| p == id)
-                    && !matches!(id.0.as_str(), "Object" | "BasicObject" | "ActiveRecord::Base")
+                self.non_model_classes.contains(id)
+                    || (in_mixed_union && is_non_model_class(id))
             }
             _ => true,
         };
         match owner.ty.as_ref() {
             None => false,
-            Some(Ty::Union { variants }) => variants.iter().any(is_concrete_non_model),
-            Some(other) => is_concrete_non_model(other),
+            Some(Ty::Union { variants }) => {
+                let has_model = variants.iter().any(|v| matches!(v, Ty::Class { id, .. } if self.is_model(id)));
+                variants.iter().any(|v| is_concrete_non_model(v, has_model))
+            }
+            Some(other) => is_concrete_non_model(other, false),
         }
     }
     /// The arm of a union-typed owner that its name camelizes to, when
@@ -2207,6 +2226,7 @@ impl AssocRegistry {
             has_many_deleting,
             has_many_by_name: _,
             non_model_assoc_methods: _,
+            non_model_classes: _,
             unseedable_names: _,
             tables: _,
             has_many_unseedable,
@@ -2731,6 +2751,9 @@ impl AssocRegistry {
                 continue;
             }
             let from_non_model_class = !lc.is_module && !self.tables.contains_key(&lc.name);
+            if from_non_model_class {
+                self.non_model_classes.insert(lc.name.clone());
+            }
             for m in &lc.methods {
                 if m.receiver == crate::dialect::MethodReceiver::Instance && !m.name_span.is_synthetic() {
                     mark(&m.name, from_non_model_class);
