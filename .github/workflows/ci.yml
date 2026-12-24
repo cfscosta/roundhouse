@@ -2855,6 +2855,17 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/route_query_options-an_array_query_option_runs_on_rust.json" \
             --select route_query_options::an_array_query_option_runs_on_rust
+      - name: cargo test --test route_query_options hash on rust
+        if: ${{ !cancelled() && matrix.target == 'rust' }}
+        env:
+          # One target for every emitted project these steps build, so the dependency graph compiles once.
+          CARGO_BUILD_TARGET_DIR: ${{ runner.temp }}/emitted-rust-target
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/route_query_options-a_hash_query_option_runs_on_rust.json" \
+            --select route_query_options::a_hash_query_option_runs_on_rust
       - name: cargo test --test truncate_separator on go
         if: ${{ !cancelled() && matrix.target == 'go' }}
         run: |
@@ -3039,6 +3050,14 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/validation_gaps-validation_gaps_runs_on_typescript.json" \
             --select validation_gaps::validation_gaps_runs_on_typescript
+      - name: cargo test --test route_query_options on typescript
+        if: ${{ !cancelled() && matrix.target == 'typescript' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/route_query_options-query_options_run_on_typescript.json" \
+            --select route_query_options::query_options_run_on_typescript
       - name: cargo test --test framework_tests_typescript -- --ignored
         if: ${{ !cancelled() && matrix.target == 'typescript' }}
         run: |

@@ -504,24 +504,23 @@ pub fn lower_rust_route_helpers(app: &App) -> Vec<LibraryFunction> {
     lower_route_helpers(app, HelperForm { boxed_for: Some("rust"), ..HelperForm::STRICT }, crate::lower::routes::strict_id_models)
 }
 
-/// The same helpers with a Hash query option kept a scalar, for the
-/// TypeScript emit: its helper takes the option as `any`, and the Hash
-/// rendering's `keys` throws on the object it is passed, where the
-/// scalar form renders.
-pub fn lower_routes_to_library_functions_without_hash_query(app: &App) -> Vec<LibraryFunction> {
-    lower_route_helpers(app, HelperForm { hash_query: false, ..HelperForm::STRICT }, crate::lower::routes::strict_id_models)
+/// [`lower_routes_to_library_functions`] for the TypeScript emit.
+pub fn lower_typescript_route_helpers(app: &App) -> Vec<LibraryFunction> {
+    let form = HelperForm { boxed_for: Some("typescript"), generated: false, ..HelperForm::STRICT };
+    lower_route_helpers(app, form, crate::lower::routes::strict_id_models)
 }
 
 #[derive(Clone, Copy)]
 struct HelperForm {
-    hash_query: bool,
+    /// With `App::generated_route_helpers`.
+    generated: bool,
     /// The target whose Array options hold untyped elements: the key's name alone would type `ids` Integer.
     boxed_for: Option<&'static str>,
     cruby: bool,
 }
 
 impl HelperForm {
-    const STRICT: Self = Self { hash_query: true, boxed_for: None, cruby: false };
+    const STRICT: Self = Self { generated: true, boxed_for: None, cruby: false };
 }
 
 /// A route's `:id` models by its controller and `as:` name: `routes::id_models` in the Ruby family,
@@ -594,10 +593,7 @@ fn lower_route_helpers(app: &App, form: HelperForm, id_models: IdModels) -> Vec<
             }
         }
     }
-    let mut query_keys = query_param_demand(app, &helper_shape);
-    if !form.hash_query {
-        query_keys.values_mut().flatten().for_each(|key| key.hash = false);
-    }
+    let query_keys = query_param_demand(app, &helper_shape);
     if let Some(target) = form.boxed_for {
         report_unrendered_containers(app, &helper_shape, &query_keys, target);
     }
@@ -686,11 +682,11 @@ fn lower_route_helpers(app: &App, form: HelperForm, id_models: IdModels) -> Vec<
     if app_splats_into_a_route_helper(app)
         || app_merges_into_url_options(app)
         || view_splits_optional_route_query_hash(app, &funcs)
-        || (form.hash_query && !app.generated_route_helpers.is_empty())
+        || (form.generated && !app.generated_route_helpers.is_empty())
     {
-        funcs.push(build_query_suffix_helper(&module_path, form.hash_query));
+        funcs.push(build_query_suffix_helper(&module_path, form.generated));
     }
-    for m in app.generated_route_helpers.iter().filter(|_| form.hash_query) {
+    for m in app.generated_route_helpers.iter().filter(|_| form.generated) {
         funcs.push(LibraryFunction {
             module_path: module_path.clone(),
             name: m.name.clone(),
@@ -2753,7 +2749,7 @@ fn append_query_string(path: Expr, keys: &[QueryKey], form: HelperForm) -> Expr 
             // `map` is refused by the Python emit.
             let sub = Symbol::from("rh_query_key");
             let var = |name: &Symbol| Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
-            let value = || send_method(var_ref(key_name), "[]", vec![var(&sub)]);
+            let value = || with_ty(send_method(container_ref(key), "[]", vec![with_ty(var(&sub), Ty::Sym)]), Ty::Untyped);
             let assigned = with_ty(
                 Expr::new(
                     Span::synthetic(),
@@ -2765,13 +2761,13 @@ fn append_query_string(path: Expr, keys: &[QueryKey], form: HelperForm) -> Expr 
                 ),
                 Ty::Str,
             );
-            let named = send_method(lit_str(format!("{key_name}%5B")), "+", vec![url_encode(var(&sub))]);
-            let named = send_method(named, "+", vec![lit_str("%5D".to_string())]);
+            let named = with_ty(send_method(lit_str(format!("{key_name}%5B")), "+", vec![url_encode(with_ty(var(&sub), Ty::Sym))]), Ty::Str);
+            let named = with_ty(send_method(named, "+", vec![lit_str("%5D".to_string())]), Ty::Str);
             let body = with_ty(send_method(named, "+", vec![assigned]), Ty::Str);
             let mapped = Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
-                    recv: Some(send_method(var_ref(key_name), "keys", Vec::new())),
+                    recv: Some(with_ty(send_method(container_ref(key), "keys", Vec::new()), Ty::Array { elem: std::sync::Arc::new(Ty::Sym) })),
                     method: Symbol::from("map"),
                     args: Vec::new(),
                     block: Some(Expr::new(

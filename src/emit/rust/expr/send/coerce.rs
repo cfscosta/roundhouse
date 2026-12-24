@@ -629,7 +629,7 @@ fn hash_literal_into_value(entries: &[(Expr, Expr)]) -> String {
     format!("serde_json::Value::Object(serde_json::Map::from_iter([{}]))", pairs.join(", "))
 }
 
-/// An Array literal boxed element by element: `vec!` can't unify mixed or nil ones.
+/// An Array or Hash literal boxed element by element: `vec!` and `HashMap::from` can't unify mixed or nil ones.
 pub(crate) fn value_container_literal(arg: &Expr, slot: &crate::ty::Ty, emit: &dyn Fn(&Expr) -> String) -> Option<String> {
     use crate::ty::Ty;
     let mut arg = arg;
@@ -643,6 +643,10 @@ pub(crate) fn value_container_literal(arg: &Expr, slot: &crate::ty::Ty, emit: &d
     match (&*arg.node, slot) {
         (ExprNode::Array { elements, .. }, Ty::Array { elem }) if matches!(**elem, Ty::Untyped) => {
             Some(format!("vec![{}]", elements.iter().map(boxed).collect::<Vec<_>>().join(", ")))
+        }
+        (ExprNode::Hash { entries, .. }, Ty::Hash { value, .. }) if matches!(**value, Ty::Untyped) => {
+            let pairs: Vec<String> = entries.iter().map(|(k, v)| format!("(({}).to_string(), {})", emit(k), boxed(v))).collect();
+            Some(format!("std::collections::HashMap::from([{}])", pairs.join(", ")))
         }
         _ => None,
     }

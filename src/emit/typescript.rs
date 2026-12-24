@@ -290,7 +290,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     let mut view_lcs = crate::lower::preliminary_view_classes(&app.views, &vctx);
     let view_extras = library::extras_from_lcs(&view_lcs);
 
-    let route_helper_funcs = crate::lower::lower_routes_to_library_functions_without_hash_query(app);
+    let route_helper_funcs = crate::lower::lower_typescript_route_helpers(app);
     let route_helper_extras = library::extras_from_funcs(&route_helper_funcs);
 
     // Collect controller `permit(...)` declarations once so the model
@@ -2624,64 +2624,7 @@ fn js_class_member(
     }
     let body_uses_yield = body_contains_yield(&m.body);
     if !kwarg_pieces.is_empty() {
-        // Each kwarg name appears in two slots: the destructuring
-        // pattern (must be a valid binding) and the type annotation
-        // (the original Ruby symbol, callers spell it that way).
-        // When the Ruby name shadows a TS reserved word (`with`,
-        // `class`, `default`), rename in the pattern via `:`-rename
-        // and use the escaped local in the body. The body emit
-        // already escapes via `escape_reserved` when reading the
-        // local, so the pattern's `original: escaped` keeps the
-        // type annotation untouched while the binding is JS-legal.
-        // Optional kwargs default to `null` in the destructuring
-        // pattern so omitted args produce `null` (matching Ruby's
-        // `nil` default) rather than `undefined`. Without this,
-        // `x.nil?` (which the emit lowers to `x === null`) returns
-        // false for omitted kwargs — a Ruby `if !x.nil? && cond`
-        // would pull in untaken branches with undefined values.
-        let names: Vec<String> = kwarg_pieces
-            .iter()
-            .map(|(n, _, opt, default_s)| {
-                let escaped = escape_reserved(n);
-                let pat = if escaped == *n {
-                    n.clone()
-                } else {
-                    format!("{n}: {escaped}")
-                };
-                match (opt, default_s) {
-                    (true, Some(d)) => format!("{pat} = {d}"),
-                    (true, None) => format!("{pat} = null"),
-                    _ => pat,
-                }
-            })
-            .collect();
-        let typed: Vec<String> = kwarg_pieces
-            .iter()
-            .map(|(n, t, opt, _)| {
-                let marker = if *opt { "?" } else { "" };
-                format!("{n}{marker}: {t}")
-            })
-            .collect();
-        // If every kwarg is optional, the kwarg object itself is
-        // optional — call sites omitting kwargs entirely
-        // (`fill_timestamps()`) still type-check. TS forbids `?` on
-        // a destructuring binding pattern in an implementation
-        // signature, so spell the optional via `= {}` default.
-        let default = if kwarg_pieces.iter().all(|(_, _, opt, _)| *opt) {
-            Some(Js::synth(JsExpr::Object(vec![])))
-        } else {
-            None
-        };
-        // The destructuring pattern and its object type ride the
-        // JsParam name/ty slots as pre-rendered text — they're
-        // binding syntax, not expressions, so the printer treats
-        // them opaquely.
-        param_slots.push(JsParam {
-            name: format!("{{ {} }}", names.join(", ")),
-            optional: false,
-            ty: Some(TsType(format!("{{ {} }}", typed.join(", ")))),
-            default,
-        });
+        param_slots.push(keyword_object_param(&kwarg_pieces));
     }
     // Inject a `__block: (...args: any[]) => any` parameter when the
     // method body uses `yield`. The yield-emit code in expr.rs
@@ -2777,6 +2720,70 @@ fn js_class_member(
     })
 }
 
+/// Pieces are `(name, ts type, optional, default)`.
+fn keyword_object_param(kwarg_pieces: &[(String, String, bool, Option<String>)]) -> js_ast::JsParam {
+    use js_ast::{Js, JsExpr, JsParam, TsType};
+
+    // Each kwarg name appears in two slots: the destructuring
+    // pattern (must be a valid binding) and the type annotation
+    // (the original Ruby symbol, callers spell it that way).
+    // When the Ruby name shadows a TS reserved word (`with`,
+    // `class`, `default`), rename in the pattern via `:`-rename
+    // and use the escaped local in the body. The body emit
+    // already escapes via `escape_reserved` when reading the
+    // local, so the pattern's `original: escaped` keeps the
+    // type annotation untouched while the binding is JS-legal.
+    // Optional kwargs default to `null` in the destructuring
+    // pattern so omitted args produce `null` (matching Ruby's
+    // `nil` default) rather than `undefined`. Without this,
+    // `x.nil?` (which the emit lowers to `x === null`) returns
+    // false for omitted kwargs — a Ruby `if !x.nil? && cond`
+    // would pull in untaken branches with undefined values.
+    let names: Vec<String> = kwarg_pieces
+        .iter()
+        .map(|(n, _, opt, default_s)| {
+            let escaped = escape_reserved(n);
+            let pat = if escaped == *n {
+                n.clone()
+            } else {
+                format!("{n}: {escaped}")
+            };
+            match (opt, default_s) {
+                (true, Some(d)) => format!("{pat} = {d}"),
+                (true, None) => format!("{pat} = null"),
+                _ => pat,
+            }
+        })
+        .collect();
+    let typed: Vec<String> = kwarg_pieces
+        .iter()
+        .map(|(n, t, opt, _)| {
+            let marker = if *opt { "?" } else { "" };
+            format!("{n}{marker}: {t}")
+        })
+        .collect();
+    // If every kwarg is optional, the kwarg object itself is
+    // optional — call sites omitting kwargs entirely
+    // (`fill_timestamps()`) still type-check. TS forbids `?` on
+    // a destructuring binding pattern in an implementation
+    // signature, so spell the optional via `= {}` default.
+    let default = if kwarg_pieces.iter().all(|(_, _, opt, _)| *opt) {
+        Some(Js::synth(JsExpr::Object(vec![])))
+    } else {
+        None
+    };
+    // The destructuring pattern and its object type ride the
+    // JsParam name/ty slots as pre-rendered text — they're
+    // binding syntax, not expressions, so the printer treats
+    // them opaquely.
+    JsParam {
+        name: format!("{{ {} }}", names.join(", ")),
+        optional: false,
+        ty: Some(TsType(format!("{{ {} }}", typed.join(", ")))),
+        default,
+    }
+}
+
 /// Emit a `LibraryFunction` as a top-level `export function` (no
 /// surrounding class). Body emission shares the param-typing /
 /// return-typing / body-typing machinery with `emit_class_member`,
@@ -2838,11 +2845,23 @@ pub(super) fn js_library_function(
     // `String(undefined)` = "/articles/1.undefined" on every call that
     // omitted it. `?` and `= <default>` give the CALLER the same
     // option to omit; only the callee sees the difference.
-    let param_list: Vec<JsParam> = func
+    let is_keyword: Vec<bool> = match func.signature.as_ref() {
+        Some(Ty::Fn(fn_ty)) => fn_ty
+            .params
+            .iter()
+            .filter(|p| !matches!(p.kind, crate::ty::ParamKind::Block))
+            .map(|p| matches!(p.kind, crate::ty::ParamKind::Keyword { .. }))
+            .collect(),
+        _ => vec![false; func.params.len()],
+    };
+    let mut param_list: Vec<JsParam> = func
         .params
         .iter()
         .zip(sig_param_tys.iter())
         .zip(sig_param_optional.iter())
+        .zip(is_keyword.iter())
+        .filter(|(_, keyword)| !**keyword)
+        .map(|(slot, _)| slot)
         .map(|((p, ty), optional)| {
             let has_default = *optional && p.default.is_some();
             JsParam {
@@ -2854,6 +2873,17 @@ pub(super) fn js_library_function(
             }
         })
         .collect();
+    let kwarg_pieces: Vec<(String, String, bool, Option<String>)> = func
+        .params
+        .iter()
+        .zip(sig_param_tys.iter().zip(sig_param_optional.iter()))
+        .zip(is_keyword.iter())
+        .filter(|(_, keyword)| **keyword)
+        .map(|((p, (ty, optional)), _)| (p.name.as_str().to_string(), ts_ty(ty), *optional, p.default.as_ref().map(expr::emit_expr)))
+        .collect();
+    if !kwarg_pieces.is_empty() {
+        param_list.push(keyword_object_param(&kwarg_pieces));
+    }
 
     let raw_name = func.name.as_str();
     let mname = escape_for_function_name(raw_name);
