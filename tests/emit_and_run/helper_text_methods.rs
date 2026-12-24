@@ -24,6 +24,9 @@ const HELPERS: &str = r##"module ArticlesHelper
   def v_unless(text) = link_to_unless(true, "x", "/")
   def v_unless_not(text) = link_to_unless(false, text, "/")
   def v_unless_block(text) = link_to_unless(true, "x", "/") { |name| "<#{name}>" }
+  def v_truncate_more(text) = truncate("abcdef", length: 3) { "<b>" }
+  def v_icon(text) = favicon_link_tag("/f.png", "rel" => "apple-touch-icon")
+  def v_public(text) = audio_tag("a.mp3", skip_pipeline: true)
   def v_striplinks(text) = strip_links("<a href='/'>x</a>")
   def v_strip_text(text) = strip_links(text)
   def v_fav(text) = favicon_link_tag("/x.ico")
@@ -51,6 +54,9 @@ const VIEW: &str = r##"[truncate]<%= v_truncate(@article.title) %>
 [unless]<%= v_unless(@article.title) %>
 [unless_not]<%= v_unless_not(@article.title) %>
 [unless_block]<%= v_unless_block(@article.title) %>
+[truncate_more]<%= v_truncate_more(@article.title) %>
+[icon]<%= v_icon(@article.title) %>
+[public]<%= v_public(@article.title) %>
 [striplinks]<%= v_striplinks(@article.title) %>
 [strip_text]<%= v_strip_text(@article.title) %>
 [fav]<%= v_fav(@article.title) %>
@@ -82,6 +88,9 @@ ccc
 [unless]x
 [unless_not]<a href="/">&lt;i&gt;abc</a>
 [unless_block]&lt;x&gt;
+[truncate_more]...&lt;b&gt;
+[icon]<link rel="apple-touch-icon" type="image/x-icon" href="/f.png" />
+[public]<audio src="/audios/a.mp3"></audio>
 [striplinks]x
 [strip_text]&lt;i&gt;abc&lt;/i&gt;
 [fav]<link rel="icon" type="image/x-icon" href="/x.ico" />

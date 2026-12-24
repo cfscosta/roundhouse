@@ -290,7 +290,8 @@ fn fold_send(
 /// Asked of the lowercase word too: `naming` reads `People` as regular, and the runtime answers `Person`.
 fn folded_singular(s: &str) -> Option<String> {
     let named = naming::singularize(s);
-    let agrees = named == regular_singular(s) && naming::singularize(&s.to_lowercase()) == named.to_lowercase();
+    // Not a word the runtime's `^oxen` rewrites, which `naming` knows as the whole word only.
+    let agrees = !s.to_lowercase().starts_with("oxen") && named == regular_singular(s) && naming::singularize(&s.to_lowercase()) == named.to_lowercase();
     agrees.then_some(named)
 }
 
@@ -469,7 +470,7 @@ mod tests {
         for (word, one) in [("widgets", "widget"), ("LeafRecords", "LeafRecord"), ("Categories", "Category")] {
             assert_eq!(folded_singular(word).as_deref(), Some(one));
         }
-        for word in ["people", "People", "Children", "Movies"] {
+        for word in ["people", "People", "Children", "Movies", "oxenham"] {
             assert_eq!(folded_singular(word), None, "{word}");
         }
     }

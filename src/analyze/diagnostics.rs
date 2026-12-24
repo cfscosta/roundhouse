@@ -1021,8 +1021,9 @@ fn unlowered_simple_format(app: &App) -> Vec<Diagnostic> {
     for view in &app.views {
         visit(&view.body, Some(app.unreachable_views.contains(&view.name)), &mut out);
     }
-    // An app helper's runs on CRuby and JRuby (`ViewHelpers.simple_format_text`).
-    for lc in app.library_classes.iter().filter(|lc| !(app.native_object_extend && app.helper_modules.contains(&lc.name))) {
+    // An app helper's runs on CRuby and JRuby (`ViewHelpers.simple_format_text`), and so does one of a module a helper includes.
+    let in_a_view = |name: &ClassId| app.helper_modules.contains(name) || app.helper_method_index.values().any(|owner| owner == name);
+    for lc in app.library_classes.iter().filter(|lc| !(app.native_object_extend && in_a_view(&lc.name))) {
         for method in &lc.methods {
             visit(&method.body, None, &mut out);
         }

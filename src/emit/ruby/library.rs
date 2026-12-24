@@ -9646,11 +9646,22 @@ fn rewrite_helper_calls(
                 // `{ action: "feed" }` in the address's place, or none, is `url_for`'s to resolve from the request.
                 let routed = method.as_str() == "auto_discovery_link_tag"
                     && args.get(1).is_none_or(|url| matches!(&*url.node, ExprNode::Hash { .. }));
-                if !routed && (runtime == Runtime::Shared || runtime == Runtime::Overlay && cruby) {
+                let option = |name: &str| args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { entries, .. }
+                    if entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name))));
+                let refused = if routed {
+                    Some("takes a path or URL here, not `url_for` options")
+                } else if method.as_str() == "stylesheet_path" && args.len() != 1 {
+                    Some("takes the source alone here")
+                } else if method.as_str() == "truncate" && !cruby && (option("escape") || block.is_some()) {
+                    Some("with `escape:` or a block has a runtime on CRuby and JRuby only")
+                } else {
+                    None
+                };
+                if refused.is_none() && (runtime == Runtime::Shared || runtime == Runtime::Overlay && cruby) {
                     Some(view_helpers_path())
                 } else {
-                    let why = if routed {
-                        format!("`{method}` takes a path or URL here, not `url_for` options")
+                    let why = if let Some(refused) = refused {
+                        format!("`{method}` {refused}")
                     } else if runtime == Runtime::None {
                         format!("`{method}` has no runtime yet")
                     } else {
@@ -9672,7 +9683,7 @@ fn rewrite_helper_calls(
         if path == view_helpers_path()
             && let Some((runtime, _)) = text_helper(method.as_str())
         {
-            method = Symbol::from(runtime);
+            method = Symbol::from(if runtime == "truncate" && MARKS_AT_RUN_TIME.with(|m| m.get()) { "truncate_text" } else { runtime });
         }
         if path.len() == 1 && path[0].as_str() == "Inflector"
             && method.as_str() == "pluralize"

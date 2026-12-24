@@ -38,6 +38,19 @@ module ActionView
       def current_cycle(name = "default") = __cycles[name]&.current_value
       def reset_cycle(name = "default") = __cycles[name]&.reset
 
+      # Not `truncate`, the shared name for `String#truncate`, which knows no `escape:` and no block.
+      def truncate_text(text, options = {}, &block)
+        return unless text
+        length = options.fetch(:length, 30)
+        short = truncate(text, length: length, omission: options[:omission] || "...", separator: options[:separator])
+        short = options[:escape] == false ? SafeString.new(short) : h(short)
+        block && text.length > length ? SafeString.new("#{short}#{shown(block.call)}") : short
+      end
+
+      # What Rails' `capture` keeps of a block's value: a String, escaped unless it is html_safe.
+      def shown(value) = value.is_a?(String) ? h(value) : SafeString.new("")
+      private :shown
+
       def excerpt(text, phrase, options = {})
         return unless text && phrase
         separator = options[:separator] || ""
@@ -70,6 +83,7 @@ module ActionView
       end
 
       def to_sentence(array, options = {})
+        raise ArgumentError, "to_sentence reads no locale here: pass its connectors instead of locale:" if options.key?(:locale)
         options = { words_connector: ", ", two_words_connector: " and ", last_word_connector: ", and " }.merge(options)
         case array.length
         when 0 then SafeString.new("")
@@ -95,17 +109,20 @@ module ActionView
       end
 
       def link_to_unless(condition, name, options = {}, html_options = {}, &block)
-        return h(block.arity <= 1 ? block.call(name) : block.call(name, options, html_options)) if condition && block
+        return shown(block.arity <= 1 ? block.call(name) : block.call(name, options, html_options)) if condition && block
         # Not escaped here for a name left bare: `link_to_if` has done it.
         SafeString.new(link_to_if(!condition, name, options, html_options, &block))
       end
 
       def favicon_link_tag(source = "favicon.ico", options = {})
-        SafeString.new(tag("link", { rel: "icon", type: "image/x-icon", href: image_path(source) }.merge(options)))
+        options = options.transform_keys(&:to_sym)
+        href = media_path("image", source, options.delete(:skip_pipeline))
+        SafeString.new(tag("link", { rel: "icon", type: "image/x-icon", href: href }.merge(options)))
       end
 
       def auto_discovery_link_tag(type = :rss, url = {}, tag_options = {})
         mime = tag_options[:type] || { rss: "application/rss+xml", atom: "application/atom+xml", json: "application/json" }[type]
+        raise ArgumentError, "auto_discovery_link_tag takes a path or URL here, not url_for options" if url.is_a?(Hash)
         raise ArgumentError, "You should pass :type tag_option key explicitly, because you have passed #{type} type other than :rss, :atom, or :json." if mime.nil?
         SafeString.new(tag("link", rel: tag_options[:rel] || "alternate", type: mime, title: tag_options[:title] || type.to_s.upcase, href: url))
       end
@@ -126,7 +143,8 @@ module ActionView
 
       def video_tag(*sources)
         media_tag("video", sources) do |options|
-          options[:poster] = image_path(options[:poster]) if options[:poster]
+          public_poster = options.delete(:poster_skip_pipeline)
+          options[:poster] = media_path("image", options[:poster], public_poster) if options[:poster]
           options[:width], options[:height] = dimensions(options.delete(:size)) if options[:size]
         end
       end
@@ -137,15 +155,25 @@ module ActionView
       end
       private :dimensions
 
+      # An attachment is its route, and past the pipeline a name is a file of its kind's public folder.
+      def media_path(type, source, skip_pipeline)
+        return source.route_url if source.respond_to?(:route_url)
+        source = source.to_s
+        return asset_path(source) unless skip_pipeline
+        source.start_with?("/") || source.include?("://") ? source : "/#{type}s/#{source}"
+      end
+      private :media_path
+
       def media_tag(type, sources)
         options = sources.last.is_a?(Hash) ? sources.pop.transform_keys(&:to_sym) : {}
         sources = sources.flatten
+        skip_pipeline = options.delete(:skip_pipeline)
         yield options if block_given?
         if sources.size > 1
-          inner = sources.map { |source| tag("source", { src: asset_path(source) }) }.join
+          inner = sources.map { |source| tag("source", { src: media_path(type, source, skip_pipeline) }) }.join
           return SafeString.new(content_tag_html(type, inner, options))
         end
-        SafeString.new(content_tag(type, nil, options.merge(src: asset_path(sources.first))))
+        SafeString.new(content_tag(type, nil, options.merge(src: media_path(type, sources.first, skip_pipeline))))
       end
       private :media_tag
     end
