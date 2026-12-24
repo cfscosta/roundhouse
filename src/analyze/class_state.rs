@@ -7,7 +7,8 @@
 //! - The class object's `@x` is written by the class body, which runs
 //!   when the class loads, before any class method can be called, so its
 //!   value is never nil there; and by class methods, whose writes may not
-//!   have run, so one only they write is nilable.
+//!   have run, so one only they write is nilable. A subclass inherits the
+//!   methods and not the variables, so it is nilable where one exists.
 //! - An instance's `@x` is written by instance methods. It is nilable
 //!   unless `initialize` writes it as one of its own statements, which
 //!   runs before any other method can.
@@ -15,13 +16,20 @@
 //! An instance method's write never reaches the class object's `@x`, nor
 //! a class method's an instance's: they are different variables.
 
-use crate::det::HashMap;
+use crate::det::{HashMap, HashSet};
 use crate::dialect::{MethodDef, MethodReceiver};
-use crate::expr::Expr;
+use crate::expr::{Expr, ExprNode, LValue, OpAssignOp};
 use crate::ident::Symbol;
 use crate::ty::Ty;
 
 use super::body::union_of;
+
+/// The names of the app's classes that another one inherits from.
+pub(crate) fn superclasses(app: &crate::App) -> HashSet<String> {
+    let parents = app.library_classes.iter().filter_map(|c| c.parent.as_ref());
+    let parents = parents.chain(app.models.iter().filter_map(|m| m.parent.as_ref())).chain(app.controllers.iter().filter_map(|c| c.parent.as_ref()));
+    parents.map(|p| p.0.as_str().trim_start_matches("::").to_string()).collect()
+}
 
 /// What the instance methods among `methods` write to their instance's
 /// variables, as written (not yet nilable): [`instance_bindings`] widens
@@ -61,15 +69,23 @@ pub(crate) fn instance_bindings<'a>(
 
 /// The class object's variables as its class methods read them: what the
 /// class body (`class_body`, its statements that write one) sets, joined
-/// with the class methods' writes to it; and, nilable, what only class
-/// methods write.
+/// with the class methods' writes to it. Nilable, unless the class body
+/// surely sets it (`@x &&= 1` doesn't) and no class inherits the reader
+/// (`subclassed`): a subclass's own `@x` is unset.
 pub(crate) fn class_bindings<'a>(
     methods: impl IntoIterator<Item = &'a MethodDef> + Clone,
     class_body: impl IntoIterator<Item = &'a Expr>,
+    subclassed: bool,
     untyped_keys: bool,
 ) -> HashMap<Symbol, Ty> {
     let mut loaded: HashMap<Symbol, Ty> = HashMap::default();
+    let mut set: HashSet<Symbol> = HashSet::default();
     for expr in class_body {
+        match &*expr.node {
+            ExprNode::Assign { target: LValue::Ivar { name }, .. } => drop(set.insert(name.clone())),
+            ExprNode::OpAssign { target: LValue::Ivar { name }, op, .. } if !matches!(op, OpAssignOp::AndAnd) => drop(set.insert(name.clone())),
+            _ => {}
+        }
         super::extract_ivar_assignments(expr, &mut loaded);
     }
     // Started from the class body's values, not empty: an index write
@@ -85,7 +101,7 @@ pub(crate) fn class_bindings<'a>(
     written
         .into_iter()
         .map(|(name, ty)| {
-            let ty = if loaded.contains_key(&name) { ty } else { union_of(ty, Ty::Nil) };
+            let ty = if !subclassed && set.contains(&name) { ty } else { union_of(ty, Ty::Nil) };
             (name, ty)
         })
         .collect()

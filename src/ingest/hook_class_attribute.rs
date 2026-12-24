@@ -72,7 +72,6 @@ enum Kind {
 }
 
 pub(super) fn expand(app: &mut App) {
-    fold_block_writes(app);
     expand_class_bodies(app);
     expand_model_bodies(app);
     expand_hooks(app);
@@ -81,106 +80,6 @@ pub(super) fn expand(app: &mut App) {
 /// The names a `class_attribute` declaration this reads declares.
 pub(super) fn class_attribute_names(call: &Expr) -> Option<Vec<Symbol>> {
     declaration(call, None).filter(|d| matches!(d.kind, Kind::ClassAttribute { .. })).map(|d| d.names)
-}
-
-/// What a Concern's `included do` block writes to the attributes it
-/// declares, as those attributes' defaults (responders' `self.responder =
-/// …` and `clear_respond_to`), where the seeds run as the block does
-/// (`seeds_run_like_the_block`): a seed is plain class state on every
-/// target, and the write it replaces is a statement only the Ruby family
-/// writes back. A block that does more with them keeps its statements,
-/// which run in their place.
-fn fold_block_writes(app: &mut App) {
-    for i in 0..app.library_classes.len() {
-        let lc = &app.library_classes[i];
-        if lc.is_module || lc.origin.is_some() {
-            continue;
-        }
-        let Some(blocks) = app.included_blocks.get(&lc.name) else { continue };
-        let extends = lc.unknown_calls.iter().any(is_extend);
-        let mut folded: Vec<(usize, Option<Expr>)> = Vec::new();
-        for block in blocks {
-            let calls: Vec<(usize, &Expr)> = lc.unknown_calls.iter().enumerate().filter(|(_, c)| block.part.contains(c.span)).collect();
-            let class_attribute = |e: &Expr| declaration(e, None).filter(|d| matches!(d.kind, Kind::ClassAttribute { .. }));
-            let declared = calls.iter().take_while(|(_, c)| class_attribute(c).is_some()).count();
-            let decls: Vec<Decl> = calls[..declared].iter().filter_map(|(_, c)| class_attribute(c)).collect();
-            let rest: Vec<(usize, &Expr)> = calls[declared..]
-                .iter()
-                .filter(|(_, c)| !matches!(&*c.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "private_class_method"))
-                .copied()
-                .collect();
-            if decls.is_empty() || rest.is_empty() {
-                continue;
-            }
-            let Some(module) = app.library_classes.iter().find(|c| c.is_module && c.unknown_calls.iter().any(|call| call.span.contains(block.part))) else {
-                continue;
-            };
-            let calls_a_method = rest.iter().any(|(_, c)| matches!(&*c.node, ExprNode::Send { recv: None, .. }));
-            let mut writes = Vec::new();
-            if (calls_a_method && extends)
-                || !rest.iter().all(|(_, c)| class_attribute(c).is_none() && block_writes(c, module, &app.library_classes, &decls, &mut writes))
-                || !seeds_run_like_the_block(&decls, &writes)
-            {
-                continue;
-            }
-            for (index, call) in &calls[..declared] {
-                folded.push((*index, Some(with_defaults(call, &writes))));
-            }
-            folded.extend(rest.iter().map(|(index, _)| (*index, None)));
-        }
-        if folded.is_empty() {
-            continue;
-        }
-        let calls = std::mem::take(&mut app.library_classes[i].unknown_calls);
-        app.library_classes[i].unknown_calls = calls
-            .into_iter()
-            .enumerate()
-            .flat_map(|(at, call)| match folded.iter().find(|(index, _)| *index == at) {
-                Some((_, Some(decl))) => split_seq(decl.clone()),
-                Some((_, None)) => Vec::new(),
-                None => vec![call],
-            })
-            .collect();
-    }
-}
-
-fn split_seq(e: Expr) -> Vec<Expr> {
-    match *e.node {
-        ExprNode::Seq { exprs } => exprs,
-        node => vec![Expr { node: Box::new(node), ..e }],
-    }
-}
-
-/// A `class_attribute` call with no default as one call per name, each
-/// with the value last written to it as its `default:`.
-fn with_defaults(call: &Expr, writes: &[(Symbol, Expr)]) -> Expr {
-    let ExprNode::Send { args, .. } = &*call.node else { return call.clone() };
-    let options: Vec<(Expr, Expr)> = args
-        .iter()
-        .find_map(|a| match &*a.node {
-            ExprNode::Hash { entries, .. } => Some(entries.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    let exprs = args
-        .iter()
-        .filter_map(|arg| {
-            let ExprNode::Lit { value: Literal::Sym { value: name } } = &*arg.node else { return None };
-            let mut entries = options.clone();
-            if let Some((_, value)) = writes.iter().rev().find(|(n, _)| n == name) {
-                entries.push((Expr::new(call.span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("default") } }), value.clone()));
-            }
-            let mut one = call.clone();
-            if let ExprNode::Send { args, .. } = &mut *one.node {
-                *args = vec![arg.clone()];
-                if !entries.is_empty() {
-                    args.push(Expr::new(call.span, ExprNode::Hash { entries, kwargs: true }));
-                }
-            }
-            Some(one)
-        })
-        .collect();
-    Expr::new(call.span, ExprNode::Seq { exprs })
 }
 
 /// `private_class_method :name, :name=` of what a block declared
@@ -204,82 +103,6 @@ fn make_private(added: &mut [MethodDef], private: &[Symbol]) {
         }
         m.visibility = crate::dialect::MethodVisibility::Private;
     }
-}
-
-/// Seeds run in declaration order, one per declared name, with a
-/// `default:` in place of a written value. Writes that follow that order,
-/// in a block with no default and no name declared twice, evaluate
-/// exactly as the block would.
-fn seeds_run_like_the_block(decls: &[Decl], writes: &[(Symbol, Expr)]) -> bool {
-    let order: Vec<&Symbol> = decls.iter().flat_map(|d| &d.names).collect();
-    let position = |name: &Symbol| order.iter().position(|n| *n == name);
-    let unique = order.iter().enumerate().all(|(i, name)| !order[..i].contains(name));
-    writes.is_empty() || (unique && decls.iter().all(|d| d.default.is_none()) && writes.windows(2).all(|w| position(&w[0].0) < position(&w[1].0)))
-}
-
-/// `stmt` read as writes to the block's declared attributes, appended
-/// to `out` in the order they run. False for anything else.
-fn block_writes(
-    stmt: &Expr,
-    module: &crate::dialect::LibraryClass,
-    classes: &[crate::dialect::LibraryClass],
-    decls: &[Decl],
-    out: &mut Vec<(Symbol, Expr)>,
-) -> bool {
-    if let Some(write) = attribute_write(stmt, decls) {
-        out.push(write);
-        return true;
-    }
-    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*stmt.node else { return false };
-    if !args.is_empty() {
-        return false;
-    }
-    let Some(called) = module
-        .methods
-        .iter()
-        .find(|m| &m.name == method && matches!(m.receiver, MethodReceiver::Class) && m.params.is_empty())
-    else {
-        return false;
-    };
-    // Ruby answers with a class's own method ahead of the Concern's. Any class's, not only an includer's: the splice has not settled who includes what through other modules.
-    let shadowed = classes.iter().filter(|c| !c.is_module).flat_map(|c| c.methods.iter()).any(|m| {
-        &m.name == method && matches!(m.receiver, MethodReceiver::Class) && m.name_span != called.name_span
-    });
-    if shadowed {
-        return false;
-    }
-    let body: Vec<&Expr> = match &*called.body.node {
-        ExprNode::Seq { exprs } => exprs.iter().collect(),
-        _ => vec![&called.body],
-    };
-    // All of the method or none of it: a partly read body would drop what it does besides.
-    let Some(writes) = body.iter().map(|e| attribute_write(e, decls)).collect::<Option<Vec<_>>>() else {
-        return false;
-    };
-    out.extend(writes);
-    true
-}
-
-fn is_extend(call: &Expr) -> bool {
-    matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "extend")
-}
-
-/// `self.name = value` for a name one of `decls` declares.
-fn attribute_write(e: &Expr, decls: &[Decl]) -> Option<(Symbol, Expr)> {
-    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node else { return None };
-    let name = Symbol::from(method.as_str().strip_suffix('=')?);
-    let [value] = args.as_slice() else { return None };
-    (matches!(&*recv.node, ExprNode::SelfRef) && decls.iter().any(|d| d.names.contains(&name)) && !reads_the_class(value))
-        .then(|| (name, value.clone()))
-}
-
-fn reads_the_class(e: &Expr) -> bool {
-    if matches!(&*e.node, ExprNode::SelfRef | ExprNode::Ivar { .. } | ExprNode::Send { recv: None, .. }) {
-        return true;
-    }
-    let mut found = false;
-    e.node.for_each_child(&mut |c| found = found || reads_the_class(c));
-    found
 }
 
 /// A bare read of one of the Concern's own constants, spelled from the top so it still names it in the includer.

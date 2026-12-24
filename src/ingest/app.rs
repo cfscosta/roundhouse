@@ -5597,12 +5597,29 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
                 let text = path.and_then(|path| super::sources::with_text(&path, |text| text.get(at.start as usize..at.end as usize).map(str::to_string)));
                 text.flatten().is_some_and(|text| text.starts_with("include") || text.starts_with("prepend"))
             };
-            if let Some(at) = seed_at.filter(|at| !at.is_synthetic() && at.file == model.span.file && written(at)) {
-                let hook = if prepended { "prepended" } else { "included" };
-                for id in run_order {
-                    for part in super::included_blocks::block_spans(&app.library_classes, id, hook) {
-                        model_blocks.push((model_name.clone(), crate::app::IncludedBlock { part, at }));
+            if let Some(at) = seed_at.filter(|at| !at.is_synthetic() && written(at)) {
+                // One a recorded block writes runs where that block does,
+                // between the statements above it and those below it.
+                let outer = model_blocks.iter().position(|(m, block)| *m == model_name && block.part.contains(at));
+                let place = match outer {
+                    Some(k) => {
+                        let (model, block) = model_blocks[k].clone();
+                        let below = crate::span::Span { start: at.start, ..block.part };
+                        model_blocks[k].1.part.end = at.start;
+                        model_blocks.insert(k + 1, (model, crate::app::IncludedBlock { part: below, ..block }));
+                        Some((k + 1, block.at))
                     }
+                    None if at.file == model.span.file => Some((model_blocks.len(), at)),
+                    None => None,
+                };
+                if let Some((k, at)) = place {
+                    let hook = if prepended { "prepended" } else { "included" };
+                    let ran: Vec<_> = run_order
+                        .iter()
+                        .flat_map(|id| super::included_blocks::block_spans(&app.library_classes, id, hook))
+                        .map(|part| (model_name.clone(), crate::app::IncludedBlock { part, at }))
+                        .collect();
+                    model_blocks.splice(k..k, ran);
                 }
             }
             let items: Vec<ModelBodyItem> = run_order

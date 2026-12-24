@@ -325,3 +325,21 @@ fn a_macros_constant_follows_the_one_it_reads() {
 fn a_macros_constant_follows_the_one_it_reads_far_down_a_file() {
     stored_field_app(&"  # a comment line above the call\n".repeat(60)).run_ruby(STORED_FIELD_CHECK).assert_passes();
 }
+
+/// The values are Ruby's. What a macro computes, and what it writes to the class between, keep the order the macro
+/// ran them in, for each of its calls: written in another file or the class's own, called on a plain class or a
+/// model, directly or from a Concern's block.
+#[test]
+fn a_macros_constants_and_class_state_keep_the_order_it_ran_them_in() {
+    let steps = "  def self.install(name, given)\n    @value = given\n    held = @value.to_s\n    @value = held + \"!\"\n    last = @value.to_s\n    define_method(name) { [given, held, last] }\n  end\n";
+    let filler = "  # A comment to move the call down its file.\n".repeat(40);
+    emit_and_run::real_blog()
+        .write("app/models/step_base.rb", &format!("class StepBase\n{steps}end\n"))
+        .write("app/models/step_child.rb", "class StepChild < StepBase\n  install :one, 1\n  install :two, 1 + 1\nend\n")
+        .write("app/models/step_far.rb", &format!("class StepFar < StepBase\n{filler}  install :one, 1\n  install :two, 2\nend\n"))
+        .write("app/models/step_own.rb", &format!("class StepOwn\n{steps}\n  install :one, 1\n  install :two, 2\nend\n"))
+        .write("app/models/concerns/stepped.rb", "module Stepped\n  extend ActiveSupport::Concern\n\n  included do\n    install :one, 1\n    install :two, 2\n  end\nend\n")
+        .write("app/models/step_mixed.rb", "class StepMixed < StepBase\n  include Stepped\nend\n")
+        .run_ruby("want = [[1, \"1\", \"1!\"], [2, \"2\", \"2!\"]]\n[StepChild, StepFar, StepOwn, StepMixed].each do |c|\n  got = [c.new.one, c.new.two]\n  raise \"#{c}: #{got.inspect}\" unless got == want\nend\nputs \"ok\"\n")
+        .assert_passes();
+}

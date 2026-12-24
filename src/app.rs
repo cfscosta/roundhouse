@@ -63,14 +63,23 @@ pub struct IncludedBlock {
     pub at: Span,
 }
 
-/// Where a statement a Concern's block gave a class runs in its body: at
-/// `offset` in the class's own file, then by block, then by its place in
-/// the block. See [`App::block_position`].
+/// Where an item of a class body runs: at `offset` in the class's own
+/// file; there, for what a Concern's block gave the class, by block and by
+/// its place in the block ([`App::block_position`]); and for what a class
+/// macro's call ran, by its `step` in that call (`ExprCold::macro_step`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct BlockPosition {
+pub struct BodyPosition {
     pub offset: u32,
     pub block: usize,
     pub within: u32,
+    pub step: u32,
+}
+
+impl BodyPosition {
+    /// What the class itself writes at `offset`.
+    pub fn own(offset: u32) -> Self {
+        BodyPosition { offset, block: 0, within: 0, step: 0 }
+    }
 }
 
 /// One item of [`App::concern_guarded_items`]: the guard, the item, and
@@ -1379,13 +1388,13 @@ impl App {
     /// gave it to the class; `None` for what the class writes itself, which
     /// runs at its own offset. Comparing `span.start` across the two compares
     /// offsets of different files.
-    pub fn block_position(&self, class: &ClassId, span: Span) -> Option<BlockPosition> {
+    pub fn block_position(&self, class: &ClassId, span: Span) -> Option<BodyPosition> {
         let blocks = self.included_blocks.get(class)?;
         let block = blocks.iter().position(|b| b.part.contains(span))?;
         let at = blocks[block].at;
         // No statement of the class ran it (an `on_load` hook): after them all.
         let offset = if at.is_synthetic() { u32::MAX } else { at.end };
-        Some(BlockPosition { offset, block, within: span.start })
+        Some(BodyPosition { offset, block, within: span.start, step: 0 })
     }
 
     /// Each of the app's classes and its superclass, a leading `::`

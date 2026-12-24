@@ -66,6 +66,14 @@ struct Part {
     module: ClassId,
     call: Span,
     part: Span,
+    /// The class reaches it through a module that is no Concern. Ruby ran
+    /// the block on that module, so what it defines is an ancestor's.
+    ancestor: bool,
+}
+
+/// Whether an opening of `module` extends `ActiveSupport::Concern`.
+fn is_concern(app: &App, module: &ClassId) -> bool {
+    app.library_classes.iter().any(|c| c.is_module && c.name == *module && crate::app::extends_active_support_concern(c))
 }
 
 /// The spans of `module`'s `included do` (or `prepended do`) blocks, over
@@ -121,13 +129,14 @@ fn hook_order(lc: &LibraryClass) -> Vec<usize> {
 
 /// `module`'s block on an includer, after the Concerns it includes itself,
 /// and split where the block includes another.
-fn run(app: &App, module: &ClassId, seen: &mut HashSet<ClassId>, out: &mut Vec<Part>) {
+fn run(app: &App, module: &ClassId, ancestor: bool, seen: &mut HashSet<ClassId>, out: &mut Vec<Part>) {
     if !seen.insert(module.clone()) {
         return;
     }
+    let concern = is_concern(app, module);
     for opening in app.library_classes.iter().filter(|c| c.is_module && c.name == *module) {
         for k in hook_order(opening) {
-            run(app, &opening.includes[k], seen, out);
+            run(app, &opening.includes[k], ancestor || !concern, seen, out);
         }
     }
     for call in included_calls(app, module) {
@@ -138,16 +147,16 @@ fn run(app: &App, module: &ClassId, seen: &mut HashSet<ClassId>, out: &mut Vec<P
             if method.as_str() != "include" || !call.span.contains(expr.span) {
                 continue;
             }
-            out.push(Part { module: module.clone(), call: call.span, part: Span { start: from, end: expr.span.start, ..call.span } });
+            out.push(Part { module: module.clone(), call: call.span, part: Span { start: from, end: expr.span.start, ..call.span }, ancestor });
             from = expr.span.start;
             for arg in args.iter().rev() {
                 if let ExprNode::Const { path } = &*arg.node {
                     let name = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
-                    run(app, &ClassId(Symbol::from(name)), seen, out);
+                    run(app, &ClassId(Symbol::from(name)), ancestor, seen, out);
                 }
             }
         }
-        out.push(Part { module: module.clone(), call: call.span, part: Span { start: from, ..call.span } });
+        out.push(Part { module: module.clone(), call: call.span, part: Span { start: from, ..call.span }, ancestor });
     }
 }
 
@@ -232,7 +241,7 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
                 at = Some(*span);
             }
             let mut ran = Vec::new();
-            run(app, &lc.includes[k], &mut seen, &mut ran);
+            run(app, &lc.includes[k], false, &mut seen, &mut ran);
             parts.extend(ran.into_iter().map(|part| (part, at.unwrap_or_else(Span::synthetic))));
         }
         if parts.is_empty() {
@@ -242,7 +251,7 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
         if on_rails(app, &class) {
             carried.rails.insert(class.clone());
         }
-        for (Part { module, call, part }, at) in parts {
+        for (Part { module, call, part, ancestor }, at) in parts {
             carried.ran.insert((class.clone(), module.clone()));
             carried.blocks.insert(call);
             // Read for each includer: a `cattr_*`'s instance accessors name the class.
@@ -265,7 +274,7 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
                 .collect();
             let taken = match &body {
                 Some((body, defs)) => {
-                    let block = Block { module: &module, part, at, body, defs, written: &written };
+                    let block = Block { module: &module, part, at, ancestor, body, defs, written: &written };
                     Merge { app, i, line: &line, constants: &constants, block, taken: Vec::new() }.run()
                 }
                 None => Vec::new(),
@@ -401,6 +410,8 @@ struct Block<'a> {
     part: Span,
     /// The `include` that runs it.
     at: Span,
+    /// See [`Part`].
+    ancestor: bool,
     /// The whole block, read as the class's body.
     body: &'a DeclBody,
     /// The spans of the block's `def`s, which are not taken here.
@@ -470,6 +481,9 @@ impl Merge<'_> {
         let stands = if self.block.part.contains(own) {
             // Of two the block itself defines, the later one.
             own.start > m.name_span.start
+        } else if self.block.ancestor {
+            // A class's own method is ahead of an ancestor's, wherever each is written.
+            true
         } else {
             // The class's own, written below the `include` or where the order isn't read.
             (own.is_synthetic() || own.file != at.file || own.start >= at.start) && !self.from_earlier_block(own)
@@ -572,7 +586,8 @@ impl Merge<'_> {
                 self.give(copy);
             } else if callable.takes(self.app, call) {
                 self.taken.push(call.span);
-                if !self.class().unknown_calls.contains(call) {
+                // Not by `==`, which leaves the span out: a block may write one statement twice.
+                if !self.class().unknown_calls.iter().any(|c| c.span == call.span && c == call) {
                     self.class_mut().unknown_calls.push(call.clone());
                 }
             }
@@ -770,8 +785,16 @@ pub(super) fn finish(app: &mut App, carried: &Carried) {
     // reported on the model, as one the block runs there.
     let mut models: HashMap<ClassId, ClassId> = HashMap::default();
     for model in &app.models {
-        for module in crate::analyze::model_includes(model) {
-            models.entry(module).or_insert_with(|| model.name.clone());
+        // A Concern's own Concerns run their blocks on the model too.
+        let mut modules = crate::analyze::model_includes(model);
+        while let Some(module) = modules.pop() {
+            if models.contains_key(&module) {
+                continue;
+            }
+            if is_concern(app, &module) {
+                modules.extend(app.library_classes.iter().filter(|c| c.is_module && c.name == module).flat_map(|c| c.includes.iter().cloned()));
+            }
+            models.insert(module, model.name.clone());
         }
     }
     for (module, model) in &models {

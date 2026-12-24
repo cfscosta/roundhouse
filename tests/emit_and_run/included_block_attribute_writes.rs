@@ -168,3 +168,17 @@ fn a_method_two_concerns_define_is_not_called_silently() {
         assert!(errors.iter().any(|e| e.contains("`reset_unit`")), "{errors:#?}");
     }
 }
+
+/// The values are the block's, each read where it stands and from the Concern's constants, whether or not a
+/// controller includes the Concern too.
+#[test]
+fn a_block_shared_with_a_controller_runs_the_same_on_a_plain_class() {
+    let concern = "module Sized\n  extend ActiveSupport::Concern\n\n  DEFAULT = 7\n\n  included do\n    class_attribute :page_size, :unit\n    @seen = page_size\n    self.page_size = DEFAULT\n    reset_unit\n  end\n\n  class_methods do\n    def reset_unit\n      self.unit = DEFAULT\n    end\n\n    def seen\n      @seen\n    end\n  end\nend\n";
+    for controller in ["", "  include Sized\n"] {
+        app(concern)
+            .write("app/controllers/things_controller.rb", &format!("class ThingsController < ActionController::Base\n{controller}end\n"))
+            .write("app/models/listing.rb", "class Listing\n  DEFAULT = 9\n  include Sized\nend\n")
+            .run_ruby("got = [Listing.seen, Listing.page_size, Listing.unit]\nraise got.inspect unless got == [nil, 7, 7]\nputs \"ALL OK\"\n")
+            .assert_passes();
+    }
+}

@@ -224,3 +224,61 @@ fn a_class_variable_accessor_with_no_default_sits_beside_an_attribute() {
         .run_ruby("Host.mode = 2\nraise [Host.limit, Host.mode].inspect unless [Host.limit, Host.mode] == [3, 2]\nputs \"ALL OK\"\n")
         .assert_passes();
 }
+
+const NOTING: &str = "  def self.note(value)\n    (@notes ||= []) << value\n  end\n\n  def self.notes\n    @notes\n  end\n";
+
+fn concern(name: &str, body: &str) -> String {
+    format!("module {name}\n  extend ActiveSupport::Concern\n\n{body}end\n")
+}
+
+/// A Concern the block includes runs between the statements above and below that `include`, on a model as on a plain
+/// class, and one it includes in turn inside that.
+#[test]
+fn an_include_in_a_block_runs_where_it_stands() {
+    let block = |note: &str, include: &str| format!("  included do\n    self.last = :{note}\n    note :{note}\n{include}    note :{note}_end\n  end\n");
+    let base = emit_and_run::real_blog()
+        .write("app/models/concerns/outermost.rb", &concern("Outermost", &block("a", "    include Middle\n").replace("    self.last", "    class_attribute :last\n    self.last")))
+        .write("app/models/concerns/middle.rb", &concern("Middle", &block("b", "    include Innermost\n")))
+        .write("app/models/concerns/innermost.rb", &concern("Innermost", &block("c", "")));
+    let host = |parent: &str| format!("class Nesting{parent}\n{NOTING}\n  note :top\n  include Outermost\n  note :bottom\nend\n");
+    base.write("app/models/nesting.rb", &host(""))
+        .write("app/models/nesting_row.rb", &host(" < ApplicationRecord").replace("Nesting ", "NestingRow ").replace("  note :top", "  self.table_name = \"articles\"\n  note :top"))
+        .run_ruby("want = %i[top a b c c_end b_end a_end bottom]\n[Nesting, NestingRow].each { |c| raise [c, c.notes, c.last].inspect unless c.notes == want && c.last == :c }\nputs \"ok\"\n")
+        .assert_passes();
+}
+
+#[test]
+fn a_statement_written_twice_runs_twice() {
+    emit_and_run::empty_app()
+        .write("app/models/concerns/noted.rb", &concern("Noted", "  included do\n    note :x\n    note :x\n  end\n"))
+        .write("app/models/host.rb", &format!("class Host\n{NOTING}\n  include Noted\nend\n"))
+        .run_ruby("raise Host.notes.inspect unless Host.notes == %i[x x]\nputs \"ok\"\n")
+        .assert_passes();
+}
+
+/// Ruby runs the block on the plain module that includes the Concern: what it defines is an ancestor's to the class,
+/// behind the class's own method, and there for a class with none.
+#[test]
+fn a_block_run_on_a_plain_module_defines_an_ancestors_method() {
+    emit_and_run::empty_app()
+        .write("app/models/concerns/flagged.rb", &concern("Flagged", "  included do\n    alias_method :flag, :base_flag\n  end\n\n  def base_flag\n    :module\n  end\n"))
+        .write("app/models/concerns/wrapper.rb", "module Wrapper\n  include Flagged\nend\n")
+        .write("app/models/own.rb", "class Own\n  def flag\n    :own\n  end\n\n  include Wrapper\nend\n")
+        .write("app/models/bare.rb", "class Bare\n  include Wrapper\nend\n")
+        .write("app/models/direct.rb", "class Direct\n  def flag\n    :own\n  end\n\n  include Flagged\nend\n")
+        .run_ruby("got = [Own, Bare, Direct].map { |c| c.new.flag }\nraise got.inspect unless got == %i[own module module]\nputs \"ok\"\n")
+        .assert_passes();
+}
+
+/// One the model reaches through another Concern runs its block on the model too.
+#[test]
+fn a_dropped_statement_of_a_concerns_concern_is_an_error_on_the_model() {
+    for include in ["Inner", "Outer"] {
+        let errors = emit_and_run::real_blog()
+            .write("app/models/concerns/inner.rb", &concern("Inner", "  included do\n    undef_method :title\n  end\n"))
+            .write("app/models/concerns/outer.rb", &concern("Outer", "  include Inner\n"))
+            .write("app/models/story.rb", &format!("class Story < ApplicationRecord\n  self.table_name = \"articles\"\n  include {include}\nend\n"))
+            .check_errors();
+        assert!(errors.iter().any(|e| e.contains("`undef_method :title`") && e.contains("Story")), "{include}: {errors:#?}");
+    }
+}

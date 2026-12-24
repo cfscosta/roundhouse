@@ -17,32 +17,37 @@ fn rbs(source: &str) -> String {
         .map(|f| f.content).collect::<Vec<_>>().join("\n")
 }
 
+/// Whether a line of `rbs` is `signature`, whole: `Integer` is also the start of `Integer?`.
+fn declares(rbs: &str, signature: &str) -> bool {
+    rbs.lines().any(|line| line.trim() == signature)
+}
+
 #[test]
 fn an_index_write_through_the_reader_keeps_the_class_bodys_object() {
     let rbs = rbs("require \"concurrent\"\nclass Store\n  @stores = Concurrent::Map.new\n\n  def self.stores\n    @stores\n  end\n\n  def self.put(name)\n    stores[name] = 1\n  end\nend\n");
-    assert!(rbs.contains("def self.stores: () -> Concurrent::Map"), "{rbs}");
+    assert!(declares(&rbs, "def self.stores: () -> Concurrent::Map"), "{rbs}");
     assert!(!rbs.contains("Hash["), "{rbs}");
 }
 
 #[test]
 fn a_class_body_hash_still_takes_the_writes() {
     let rbs = rbs("class Store\n  @stores = {}\n\n  def self.stores\n    @stores\n  end\n\n  def self.put(name)\n    stores[name.to_s] = 1\n  end\nend\n");
-    assert!(rbs.contains("def self.stores: () -> Hash[String, Integer]"), "{rbs}");
+    assert!(declares(&rbs, "def self.stores: () -> Hash[String, Integer]"), "{rbs}");
 }
 
 /// The class body's ivar is the class object's: an instance reader of the same name reads an ivar no instance assigns.
 #[test]
 fn the_class_bodys_ivar_does_not_type_an_instance_reader() {
     let rbs = rbs("class Store\n  @value = 1\n\n  def self.value\n    @value\n  end\n\n  def value\n    @value\n  end\nend\n");
-    assert!(rbs.contains("def self.value: () -> Integer"), "{rbs}");
-    assert!(!rbs.contains("def value: () -> Integer"), "{rbs}");
+    assert!(declares(&rbs, "def self.value: () -> Integer"), "{rbs}");
+    assert!(!declares(&rbs, "def value: () -> Integer"), "{rbs}");
 }
 
 /// An instance write of the same type is the instance's own: `initialize`'s `@value = 2` still types the instance reader.
 #[test]
 fn an_instance_write_of_the_class_bodys_type_still_types_the_instance_reader() {
     let rbs = rbs("class Store\n  @value = 1\n\n  def initialize\n    @value = 2\n  end\n\n  def value\n    @value\n  end\nend\n");
-    assert!(rbs.contains("def value: () -> Integer"), "{rbs}");
+    assert!(declares(&rbs, "def value: () -> Integer"), "{rbs}");
 }
 
 /// The class body runs before any class method can be called, so what it assigns is never nil to a class-side
@@ -50,14 +55,30 @@ fn an_instance_write_of_the_class_bodys_type_still_types_the_instance_reader() {
 #[test]
 fn a_class_body_value_is_not_nilable_on_the_class_side() {
     let rbs = rbs("class Store\n  @warned = {}\n\n  class << self\n    attr_reader :warned\n  end\n\n  def self.warn(hazard)\n    warned[hazard.to_s] = true\n  end\nend\n");
-    assert!(rbs.contains("def self.warned: () -> Hash[String, bool]"), "{rbs}");
+    assert!(declares(&rbs, "def self.warned: () -> Hash[String, bool]"), "{rbs}");
+}
+
+/// `@value &&= 1` leaves an unset variable nil; `||=` sets it.
+#[test]
+fn a_class_body_and_assignment_does_not_set_the_value() {
+    for (op, returns) in [("&&=", "Integer?"), ("||=", "Integer")] {
+        let rbs = rbs(&format!("class Store\n  @value {op} 1\n\n  def self.value\n    @value\n  end\nend\n"));
+        assert!(declares(&rbs, &format!("def self.value: () -> {returns}")), "{op}\n{rbs}");
+    }
+}
+
+/// A subclass inherits the reader and not the variable: `Child.value` is nil.
+#[test]
+fn a_class_body_value_is_nilable_where_a_subclass_inherits_the_reader() {
+    let rbs = rbs("class Store\n  @value = 1\n\n  def self.value\n    @value\n  end\nend\n\nclass Child < Store\nend\n");
+    assert!(declares(&rbs, "def self.value: () -> Integer?"), "{rbs}");
 }
 
 /// An ivar only a class method writes may not have been written yet: nilable.
 #[test]
 fn a_class_methods_own_write_is_nilable() {
     let rbs = rbs("class Store\n  def self.load\n    @value = 1\n  end\n\n  def self.value\n    @value\n  end\nend\n");
-    assert!(rbs.contains("def self.value: () -> Integer?"), "{rbs}");
+    assert!(declares(&rbs, "def self.value: () -> Integer?"), "{rbs}");
 }
 
 /// An instance method's write is the instance's variable, not the class object's, and a class method's is not the
@@ -65,6 +86,6 @@ fn a_class_methods_own_write_is_nilable() {
 #[test]
 fn neither_sides_writes_reach_the_other() {
     let rbs = rbs("class Store\n  def self.load\n    @value = \"s\"\n  end\n\n  def self.value\n    @value\n  end\n\n  def fill\n    @value = 1\n  end\n\n  def value\n    @value\n  end\nend\n");
-    assert!(rbs.contains("def self.value: () -> String?"), "{rbs}");
-    assert!(rbs.contains("def value: () -> Integer?"), "{rbs}");
+    assert!(declares(&rbs, "def self.value: () -> String?"), "{rbs}");
+    assert!(declares(&rbs, "def value: () -> Integer?"), "{rbs}");
 }

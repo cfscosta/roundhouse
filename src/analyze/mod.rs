@@ -3059,6 +3059,7 @@ impl Analyzer {
         // each one before controllers so a round carries model returns
         // into controller bodies. Dispatch reads the registry.
         let _typing_models = crate::timings::begin("typing: models");
+        let superclasses = class_state::superclasses(app);
         for model in &mut app.models {
             // A model the round did not move feeds nothing but the
             // registry, and the harvest at the top of the round already
@@ -3200,7 +3201,7 @@ impl Analyzer {
                     _ => None,
                 })
                 .collect();
-            let class_side = class_state::class_bindings(methods.iter().copied(), class_body, app.pins_unresolved_params);
+            let class_side = class_state::class_bindings(methods.iter().copied(), class_body, superclasses.contains(model.name.0.as_str()), app.pins_unresolved_params);
 
             if !flow_ivars.is_empty() || !class_side.is_empty() {
                 // Re-seed ctx with discovered ivars alongside @attributes.
@@ -4715,6 +4716,7 @@ impl Analyzer {
         // Identify mailers by parent chain up front; the harvest itself
         // rides the library-class typing loop below, after each method
         // body has been typed once.
+        let superclasses = class_state::superclasses(app);
         let mailer_names: crate::det::HashSet<ClassId> = {
             let parent_of: HashMap<&ClassId, Option<&ClassId>> = app
                 .library_classes
@@ -4977,7 +4979,7 @@ impl Analyzer {
             // Each side's variables (`class_state`): an instance's, as its
             // methods write them, and the class object's.
             let mut flow_ivars = class_state::instance_writes(&lc.methods, app.pins_unresolved_params);
-            let class_side_flow = class_state::class_bindings(&lc.methods, &lc.class_ivar_initializers, app.pins_unresolved_params);
+            let class_side_flow = class_state::class_bindings(&lc.methods, &lc.class_ivar_initializers, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
             if mailer_names.contains(&lc_name) {
                 let mut pending: Vec<ClassId> = lc.includes.clone();
                 let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();

@@ -14668,28 +14668,33 @@ fn emit_library_class_decl_inner(
     // macro includes, devise's `devise_modules`) has an offset that says
     // nothing here: it runs ahead of the model's own statements, in the order
     // ingest gave it. The rest stand where they are written.
-    let own = |offset: u32| crate::app::BlockPosition { offset, block: 0, within: 0 };
+    let own = crate::app::BodyPosition::own;
     let position = |span: &crate::span::Span| {
         let foreign = model_file.is_some_and(|file| span.file != file);
         in_block(span).unwrap_or(own(if foreign { 0 } else { span.start }))
     };
+    // A statement a macro's call ran has the call's place, and its own among what that call ran.
+    let statement = |e: &Expr| match e.cold().macro_step {
+        Some(step) => crate::app::BodyPosition { step: step.index, ..position(&step.at) },
+        None => position(&e.span),
+    };
     let mut body: Vec<_> = eager.iter().map(|&i| {
-        (position(&lc.constants[i].1.span), BodyItem::Constant(i, &lc.constants[i].1))
+        (statement(&lc.constants[i].1), BodyItem::Constant(i, &lc.constants[i].1))
     }).collect();
     body.extend(lc.class_ivar_initializers.iter().filter(|init| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
         // synthetic mattr/cattr `@@` seeds on the partitioned path below.
         !ordered_body || source_ordered_initializer(init)
     }).map(|init| {
-        (position(&init.span), BodyItem::Initializer(init))
+        (statement(init), BodyItem::Initializer(init))
     }));
     // Where the source has them: a method defined before the call is the macro's to override, one after it overrides the macro's.
     if ordered_body {
-        body.extend(replayed_in_place.iter().map(|call| (position(&call.span), BodyItem::Initializer(call))));
+        body.extend(replayed_in_place.iter().map(|call| (statement(call), BodyItem::Initializer(call))));
     }
     body.extend(constant_calls.iter().filter(|call| {
         !(ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, **call)))
-    }).map(|call| (position(&call.span), BodyItem::Call(call))));
+    }).map(|call| (statement(call), BodyItem::Call(call))));
     // Concern-spliced and other foreign-file methods keep foreign
     // `name_span` offsets; interleave only same-file declarations.
     let body_file = model_file.or_else(|| lc.class_ivar_initializers.iter().find_map(|init| {
@@ -15659,7 +15664,7 @@ fn emit_library_class_decl_inner(
         }
         render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
     };
-    let render_body = |s: &mut String, items: &[(crate::app::BlockPosition, BodyItem<'_>)]| {
+    let render_body = |s: &mut String, items: &[(crate::app::BodyPosition, BodyItem<'_>)]| {
         for (_, item) in items {
             match item {
                 BodyItem::Constant(i, _) => render_constants(s, &[*i]),
