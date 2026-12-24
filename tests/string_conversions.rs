@@ -74,3 +74,12 @@ fn a_collection_answers_as_json() {
     );
     assert!(f.is_empty(), "as_json dispatch failures: {f:?}");
 }
+
+/// Asked of the lowered tree, as `--survey` does: the sum is a call of the runtime's `Duration.add` there.
+#[test]
+fn a_durations_sum_with_a_value_of_no_known_type_is_no_unknown_method() {
+    let f = failures(
+        "  def index\n    render plain: moved(Date.new(params[:year]&.to_i, 1, 1))\n  end\n\n  def moved(from)\n    (from + 1.year - 1.day).strftime('%Y')\n  end",
+    );
+    assert!(!f.iter().any(|d| d.contains("Duration") || d.contains("strftime")), "{f:?}");
+}
