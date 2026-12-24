@@ -77,7 +77,8 @@ raise "helper direct=#{NavHelper.nav_path(:projects).inspect}" unless NavHelper.
 raise "private helper must not leak" if Tools::Lookup::PATHS.respond_to?(:secret_nav)
 puts "ok"
 "#,
-        );
+        )
+        .assert_passes();
 }
 
 #[test]
