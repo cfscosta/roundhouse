@@ -197,6 +197,22 @@ class CgiIoTest < Minitest::Test
     assert_equal "hello", req[:params]["message"]["body"]
   end
 
+  def test_mixed_literal_and_escaped_utf8_in_query_and_form
+    ["q=é%C3%A9", "q=%C3%A9é", "q=é%C3%A9".b].each do |input|
+      query = CgiIo.parse_request({ "QUERY_STRING" => input }, StringIO.new)
+      refute query[:bad_request]
+      assert_equal "éé", query[:params]["q"]
+      env = { "REQUEST_METHOD" => "POST", "CONTENT_TYPE" => "application/x-www-form-urlencoded",
+              "CONTENT_LENGTH" => input.bytesize.to_s }
+      form = CgiIo.parse_request(env, StringIO.new(input))
+      refute form[:bad_request]
+      assert_equal "éé", form[:body_params]["q"]
+    end
+    nested = CgiIo.parse_request({ "QUERY_STRING" => "item[é%C3%A9]=ok" }, StringIO.new)
+    assert_equal "ok", nested[:params]["item"]["éé"]
+    assert CgiIo.parse_request({ "QUERY_STRING" => "q=a%FFé" }, StringIO.new)[:bad_request]
+  end
+
   def test_parse_request_rejects_conflicting_form_shapes
     body = "ids=1&ids[]=2"
     env = { "REQUEST_METHOD" => "PATCH", "PATH_INFO" => "/articles",

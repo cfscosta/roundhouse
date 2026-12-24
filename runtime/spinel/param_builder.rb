@@ -40,7 +40,9 @@ module ParamBuilder
   # value, kept apart in `present` so the arrays stay String-typed.
   # Appends to the three arrays; false when a %-escape is malformed.
   def self.split(s, keys, values, present)
-    parts = s.split("&")
+    # Literal and percent-escaped bytes can appear in the same component.
+    # Split and decode as bytes, then validate the completed UTF-8 string.
+    parts = s.b.split("&")
     i = 0
     while i < parts.length
       part = parts[i]
@@ -74,7 +76,7 @@ module ParamBuilder
   # `URI.decode_www_form_component`: `+` is a space, `%XX` a byte, and a
   # `%` not followed by two hex digits is an error (nil), as Ruby raises.
   def self.decode(s)
-    out = +""
+    out = "".b
     i = 0
     n = s.length
     while i < n
