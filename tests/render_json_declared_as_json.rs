@@ -167,7 +167,7 @@ fn the_json_arm_serves_each_records_writer() {
         "the json arm was dropped:\n{src}"
     );
     assert!(
-        src.contains(r#""[" + @stories.map { |item| item.as_json_str }.join(",") + "]""#),
+        src.contains(r#""[".freeze + @stories.map { |item| item.as_json_str }.join(",") + "]".freeze"#),
         "{src}"
     );
     assert!(src.contains(r#"content_type: "application/json; charset=utf-8""#), "{src}");

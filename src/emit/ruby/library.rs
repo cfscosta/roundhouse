@@ -13,6 +13,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use super::super::EmittedFile;
+use super::frozen_literals::CoreChanges;
 use crate::App;
 use crate::dialect::{AccessorKind, LibraryClass, LibraryClassOrigin, MethodDef, MethodReceiver, MethodVisibility};
 use crate::expr::{Expr, ExprNode, LValue, Literal, Pattern};
@@ -11339,6 +11340,16 @@ fn route_helpers_of(app: &App) -> std::rc::Rc<RouteHelpers> {
     }
 }
 
+/// What the app's source changes about Ruby's core methods, read once per
+/// installed lookup index.
+fn core_changes_of(app: &App) -> std::rc::Rc<CoreChanges> {
+    let read = || std::rc::Rc::new(CoreChanges::of(app));
+    match NameIndex::current(app) {
+        Some(index) => index.core_changes.get_or_init(read).clone(),
+        None => read(),
+    }
+}
+
 /// The app's route helpers as the emit's passes read them, from one run of
 /// the builder the emit ships.
 struct RouteHelpers {
@@ -14181,7 +14192,9 @@ fn emit_library_class_decl_in(
         }
     });
     let guarded = read_statement_cleanup(lc);
-    let lc = guarded.as_ref();
+    // Literals no code can observe go out frozen (`frozen_literals`): Ruby-family only, like the pass above.
+    let frozen = super::frozen_literals::freeze_unobservable(guarded.as_ref(), &core_changes_of(app));
+    let lc = frozen.as_ref();
     let path = out_path.clone();
     super::expr::with_emitted_file(&path, || {
         super::expr::with_core_class_reopen(is_core_class_name(lc.name.0.as_str()), || {
@@ -15876,6 +15889,9 @@ fn emit_library_class_decl_inner(
             rewrite_renamed_concern_super(&mut copy.body, &lc.name, orig, &params, block_param.as_ref());
         }
         render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
+        if super::record_reads::marks_as_written(lc, m) {
+            writeln!(s, "{body_pad}alias_method :_attributes_as_written, :attributes").unwrap();
+        }
     };
     let render_body = |s: &mut String, items: &[(u32, BodyItem<'_>)]| {
         for (_, item) in items {
@@ -16625,6 +16641,8 @@ struct NameIndex {
     written: HashMap<String, crate::rbs::Spellings>,
     /// `route_helpers_of` this app, built at the first ask.
     route_helpers: std::cell::OnceCell<std::rc::Rc<RouteHelpers>>,
+    /// `core_changes_of` this app, read at the first ask.
+    core_changes: std::cell::OnceCell<std::rc::Rc<CoreChanges>>,
     source_ptr: usize,
     source_len: usize,
 }
@@ -16667,6 +16685,7 @@ impl NameIndex {
             library_classes,
             first_modules_bare: std::cell::OnceCell::new(),
             route_helpers: std::cell::OnceCell::new(),
+            core_changes: std::cell::OnceCell::new(),
             constant_paths: std::cell::OnceCell::new(),
             file_constant_owners: std::cell::OnceCell::new(),
             written: declared_spellings(app),

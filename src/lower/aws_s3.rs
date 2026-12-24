@@ -15,7 +15,7 @@ pub const GEM: &str = "aws-sdk-s3";
 pub const CLASSES: &[&str] = &["Bucket", "Client", "CopyOutput", "CopyResult", "Listed", "ListOutput", "Object", "Output", "Presigner", "Resource"];
 
 const HEADERS: &[&str] = &[
-    "acl", "cache_control", "content_disposition", "content_encoding", "content_language", "content_type", "metadata_directive", "server_side_encryption",
+    "acl", "cache_control", "content_disposition", "content_encoding", "content_language", "content_type", "expires", "metadata_directive", "server_side_encryption",
     "ssekms_key_id", "storage_class", "tagging",
 ];
 const SETTINGS: &[&str] = &["region", "credentials", "access_key_id", "secret_access_key", "session_token", "endpoint", "force_path_style"];

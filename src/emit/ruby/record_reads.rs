@@ -254,24 +254,45 @@ fn build_lazy_json_snapshot(attrs: &MethodDef) -> Option<MethodDef> {
     }
     let mut snap = attrs.clone();
     snap.name = Symbol::from("_attributes_snapshot");
-    snap.body = body;
+    snap.body = where_attributes_is_as_written(body);
     Some(snap)
 }
 
-/// `instance._note_hydrated` -> `instance._note_hydrated_as(instance.attributes)`.
+/// `instance._note_hydrated` -> `instance._note_hydrated_as_built`.
 fn keep_the_row_attributes_built(e: &mut Expr) {
-    if let ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized } = &mut *e.node
+    if let ExprNode::Send { recv: Some(_), method, args, block: None, .. } = &mut *e.node
         && method.as_str() == "_note_hydrated"
         && args.is_empty()
     {
-        let attributes = Symbol::from("attributes");
-        let row = ExprNode::Send { recv: Some(recv.clone()), method: attributes, args: vec![], block: None, parenthesized: false };
-        *method = Symbol::from("_note_hydrated_as");
-        args.push(Expr::new(e.span, row));
-        *parenthesized = true;
+        *method = Symbol::from("_note_hydrated_as_built");
         return;
     }
     e.node.for_each_child_mut(&mut keep_the_row_attributes_built);
+}
+
+/// `if self.class._attributes_as_written? then <body> else super end`: what `body` answers in place of `attributes`
+/// holds only while `attributes` is the method the compiler read.
+fn where_attributes_is_as_written(body: Expr) -> Expr {
+    let span = body.span;
+    let ask = |recv: Expr, method: &str| {
+        let method = Symbol::from(method);
+        Expr::new(span, ExprNode::Send { recv: Some(recv), method, args: vec![], block: None, parenthesized: false })
+    };
+    let cond = ask(ask(Expr::new(span, ExprNode::SelfRef), "class"), "_attributes_as_written?");
+    let copy = Expr::new(span, ExprNode::Super { args: None, block: None });
+    Expr::new(span, ExprNode::If { cond, then_branch: body, else_branch: copy })
+}
+
+/// Whether `method` is the `attributes` that a row of `lc` takes its baseline from: the class marks it where it writes
+/// it, and Ruby is asked at the class's first row whether `attributes` is that method still. A macro, a hook or a
+/// gem may have written another since, which no pass sees.
+pub(super) fn marks_as_written(lc: &LibraryClass, method: &MethodDef) -> bool {
+    fn asks(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "_note_hydrated_as_built" | "_attributes_as_written?"));
+        e.node.for_each_child(&mut |child| found |= asks(child));
+        found
+    }
+    method.receiver == MethodReceiver::Instance && method.name.as_str() == "attributes" && lc.methods.iter().any(|m| asks(&m.body))
 }
 
 /// `[:id, :title]` -> `[:id, :title].freeze`: a literal of names frozen where it is written is one Array on CRuby,
