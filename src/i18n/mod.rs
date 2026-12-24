@@ -121,7 +121,7 @@ impl OpaqueValue {
         match value {
             Value::Null => Some(OpaqueValue::Nil),
             Value::Bool(b) => Some(OpaqueValue::Bool(*b)),
-            Value::Number(n) if n.is_f64() => n.as_f64().map(OpaqueValue::Float),
+            Value::Number(n) if n.is_f64() => n.as_f64().filter(|f| f.is_finite()).map(OpaqueValue::Float),
             Value::Number(n) => n.as_i64().map(OpaqueValue::Int),
             Value::String(s) if s.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)) => None,
             Value::String(s) if s.chars().count() > 1 && s.starts_with(':') => {
@@ -146,7 +146,14 @@ impl OpaqueValue {
         let mut entries = Vec::with_capacity(map.len());
         for (k, v) in map {
             let key = match k {
-                Value::String(s) if !s.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)) => s.clone(),
+                Value::String(s) if s.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)) => return None,
+                Value::String(s) if s.chars().count() > 1 && s.starts_with(':') => {
+                    match (colons.quoted.contains(s), colons.plain.contains(s)) {
+                        (false, true) => s[1..].to_string(),
+                        _ => return None,
+                    }
+                }
+                Value::String(s) => s.clone(),
                 _ => return None,
             };
             entries.push((key, Self::from_yaml(v, colons)?));
@@ -2057,5 +2064,24 @@ mod tests {
         }
         assert!(c.subset_for("activerecord", &keys(&["user"])).entries.contains_key("activerecord.models.users"));
         assert!(!c.subset_for("activerecord", &keys(&["user"])).entries.contains_key("zz"));
+    }
+
+    #[test]
+    fn opaque_hashes_rejects_nonfinite_floats_and_normalizes_plain_symbol_keys() {
+        let c = catalog(&[(
+            "config/locales/en.yml",
+            "en:\n  good:\n    - :label: A\n      score: 0.5\n  bad_inf:\n    - score: .inf\n  bad_nan:\n    - score: .nan\n  bad_quoted_key:\n    - \":quoted\": A\n  bad_ambiguous:\n    - :both: A\n    - \":both\": B\n",
+        )]);
+        assert_eq!(
+            c.values.get("good"),
+            Some(&Opaque::Hashes(vec![vec![
+                ("label".to_string(), OpaqueValue::Str("A".to_string())),
+                ("score".to_string(), OpaqueValue::Float(0.5)),
+            ]]))
+        );
+        assert_eq!(c.values.get("bad_inf"), None);
+        assert_eq!(c.values.get("bad_nan"), None);
+        assert_eq!(c.values.get("bad_quoted_key"), None);
+        assert_eq!(c.values.get("bad_ambiguous"), None);
     }
 }

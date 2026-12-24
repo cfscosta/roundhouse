@@ -1311,6 +1311,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 super::helpers::turbo_stream_block_method(method.as_str(), sa),
                 block.as_ref().map(|b| &*b.node),
             ) {
+                let target_sym = Symbol::from("_ts_target");
                 let cap = "_ts_cap";
                 let cap_ctx = ViewCtx {
                     accumulator: cap.to_string(),
@@ -1318,12 +1319,34 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         params.iter().chain(extra_params.iter().map(|p| &p.name)).map(|p| p.as_str().to_string()),
                     )
                 };
-                let mut out = vec![assign_accumulator_string_new(cap)];
-                out.extend(walk_body(body, &cap_ctx));
+                let mut out = vec![
+                    Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Assign {
+                            target: LValue::Var { id: VarId(0), name: target_sym.clone() },
+                            value: super::helpers::turbo_stream_target(&sa[0], ctx),
+                        },
+                    ),
+                    assign_accumulator_string_new(cap),
+                ];
+                if body_writes_erb_buf(body) {
+                    out.extend(walk_body(body, &cap_ctx));
+                } else {
+                    match &*body.node {
+                        ExprNode::Seq { exprs } if !exprs.is_empty() => {
+                            let (last, lead) = exprs.split_last().unwrap();
+                            for s in lead {
+                                out.extend(walk_stmt(s, &cap_ctx));
+                            }
+                            out.extend(emit_io_append(last, &cap_ctx));
+                        }
+                        _ => out.extend(emit_io_append(body, &cap_ctx)),
+                    }
+                }
                 out.push(accumulator_append_call(
                     super::helpers::turbo_stream_fragment_with_method_call(
                         method.as_str(),
-                        super::helpers::turbo_stream_target(&sa[0], ctx),
+                        var_ref(target_sym),
                         accumulator_result_ref(cap),
                         turbo_method,
                     ),
@@ -1949,13 +1972,21 @@ fn turbo_stream_collection_fragment(
         )),
         false,
     );
-    let mut out = prelude;
+    let target_sym = Symbol::from("_ts_target");
+    let mut out = vec![Expr::new(
+        Span::synthetic(),
+        ExprNode::Assign {
+            target: LValue::Var { id: VarId(0), name: target_sym.clone() },
+            value: super::helpers::turbo_stream_target(target, ctx),
+        },
+    )];
+    out.extend(prelude);
     out.push(assign_accumulator_string_new(cap));
     out.push(each);
     out.push(accumulator_append_call(
         super::helpers::turbo_stream_fragment_with_method_call(
             action,
-            super::helpers::turbo_stream_target(target, ctx),
+            var_ref(target_sym),
             accumulator_result_ref(cap),
             turbo_method,
         ),

@@ -462,7 +462,8 @@ module I18n
     elsif token.start_with?("b")
       token[1, token.length - 1].to_s == "true"
     else
-      interpolate_runtime(token[1, token.length - 1].to_s, options, false)
+      raw = token[1, token.length - 1].to_s
+      options[:deep_interpolation] == true ? interpolate_runtime(raw, options, false) : raw
     end
   end
 

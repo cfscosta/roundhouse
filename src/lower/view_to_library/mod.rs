@@ -1335,7 +1335,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     // it).
     let mut rewritten = rewritten;
     let mut prelude: Vec<Expr> = Vec::new();
-    let mut bound_form_info: Option<(String, String, Symbol, bool, Option<String>, Vec<(Symbol, Literal)>)> = None;
+    let mut bound_form_info: Option<(String, String, Symbol, bool, String)> = None;
     if let Some(binding) = form_binding {
         let record_var = Symbol::from(binding.record_local.as_str());
         let form_method_var = Symbol::from("f_method");
@@ -1345,14 +1345,15 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             .and_then(|class| ctx.model_param_keys.get(class))
             .cloned()
             .unwrap_or_else(|| binding.model_name.clone());
-        bound_form_info = Some((
-            binding.form_local.clone(),
-            model_name.clone(),
-            record_var.clone(),
-            binding.recordless,
-            binding.builder.clone(),
-            binding.builder_options.clone(),
-        ));
+        if binding.builder.is_none() {
+            bound_form_info = Some((
+                binding.form_local.clone(),
+                model_name.clone(),
+                record_var.clone(),
+                binding.recordless,
+                binding.id_prefix.clone(),
+            ));
+        }
         let overridden = binding.builder.as_ref().and_then(|b| ctx.builder_overrides.get(b)).cloned().unwrap_or_default();
         rewritten = self::form_with::rewrite_form_object_reads(
             &rewritten,
@@ -1457,28 +1458,23 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     body_stmts.extend(prelude);
     stamp_view_string_locals(&mut rewritten, &ctx.locals);
     let walked_stmts = walk_counting(&rewritten, &ctx);
-    // If a bound form partial still forwards its builder local (`f`) to an
-    // unbound child partial or helper, materialize a matching FormBuilder
-    // instance so the local resolves instead of raising NameError.
-    if let Some((form_local, model_name, record_var, recordless, builder_name, builder_options)) = bound_form_info
+    // If a stock bound form partial still forwards its builder local (`f`) to
+    // an unbound child partial or helper, materialize a matching FormBuilder
+    // instance so the local resolves instead of raising NameError. Custom
+    // builders already receive the caller's builder parameter and are left intact.
+    if let Some((form_local, model_name, record_var, recordless, id_prefix)) = bound_form_info
         && walked_stmts.iter().any(|s| self::form_with::expr_references_form_param(s, &form_local))
     {
-        let builder_const = match builder_name {
-            Some(ref b) => Expr::new(
-                Span::synthetic(),
-                ExprNode::Const { path: b.split("::").map(Symbol::from).collect() },
-            ),
-            None => Expr::new(
-                Span::synthetic(),
-                ExprNode::Const {
-                    path: vec![
-                        Symbol::from("ActionView"),
-                        Symbol::from("Helpers"),
-                        Symbol::from("FormBuilder"),
-                    ],
-                },
-            ),
-        };
+        let builder_const = Expr::new(
+            Span::synthetic(),
+            ExprNode::Const {
+                path: vec![
+                    Symbol::from("ActionView"),
+                    Symbol::from("Helpers"),
+                    Symbol::from("FormBuilder"),
+                ],
+            },
+        );
         let record_arg = if recordless {
             Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
         } else {
@@ -1494,10 +1490,10 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             None,
             true,
         );
-        let mut opt_entries: Vec<(Expr, Expr)> = builder_options
-            .into_iter()
-            .map(|(k, v)| (lit_sym(k), Expr::new(Span::synthetic(), ExprNode::Lit { value: v })))
-            .collect();
+        let mut opt_entries: Vec<(Expr, Expr)> = Vec::new();
+        if !id_prefix.is_empty() {
+            opt_entries.push((lit_sym(Symbol::from("namespace")), lit_str(id_prefix)));
+        }
         opt_entries.push((
             lit_sym(Symbol::from("allow_method_names_outside_object")),
             Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),

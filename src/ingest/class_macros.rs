@@ -98,17 +98,19 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let model_name = app.models[model_index].name.clone();
         let ancestors = ancestors(&named, &parents, &model_name);
         let mut table = class_method_table(app, &named, &ancestors);
-        // Include concern-spliced class methods (`class_methods do ... end` /
-        // `module ClassMethods`) that `model_macros` left unexpanded (e.g.
-        // macros delegating to helper methods or mixing `define_method` with
-        // block-form `validate`/`after_save` declarations).
+        // Track macro-entry eligibility separately from helper dispatch lookup:
+        // ancestors and concern-spliced class methods may enter expansion, while
+        // the model's own class methods override ancestor/concern helpers during
+        // dispatch without turning ordinary model class methods into entry macros.
+        let mut eligible_entries: HashSet<Symbol> = table.keys().cloned().collect();
         if let Some(origins) = app.concern_spliced_class_methods.get(&model_name) {
-            for m in app.models[model_index]
-                .methods()
-                .filter(|m| m.receiver == MethodReceiver::Class && origins.contains_key(&m.name))
-            {
-                table.insert(m.name.clone(), m.clone());
-            }
+            eligible_entries.extend(origins.keys().cloned());
+        }
+        for m in app.models[model_index]
+            .methods()
+            .filter(|m| m.receiver == MethodReceiver::Class)
+        {
+            table.insert(m.name.clone(), m.clone());
         }
         // Not the model's own: the `on_load` reopen of ActiveRecord::Base carries the hook's very definitions (audited's Concern).
         let own_names: HashSet<Symbol> =
@@ -121,7 +123,11 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         }
         let macros: HashSet<Symbol> = table
             .keys()
-            .filter(|name| (hooks.contains_key(*name) && !own_names.contains(*name)) || reaches_definition(name, &table, 0) || reaches_class_body_effect(name, &table, 0))
+            .filter(|name| {
+                (hooks.contains_key(*name) && !own_names.contains(*name))
+                    || (eligible_entries.contains(*name)
+                        && (reaches_definition(name, &table, 0) || reaches_class_body_effect(name, &table, 0)))
+            })
             .cloned()
             .collect();
         if macros.is_empty() {
@@ -3545,12 +3551,17 @@ fn collect_locals(e: &Expr, out: &mut HashSet<Symbol>) {
     });
 }
 
-/// A local a `define_method` block reads, assigned again after it: the defined method reads the later value when it runs.
+/// A local a deferred block (`define_method`, `define_singleton_method`, or
+/// block-form validation/callback declaration) reads, assigned again after it:
+/// the deferred block observes the later value when it runs.
 fn reassigned_capture(body: &Expr) -> Option<Symbol> {
     let mut captured: HashSet<Symbol> = HashSet::default();
     let mut found = None;
     visit(body, &mut |e| match &*e.node {
-        ExprNode::Send { method, block: Some(block), .. } if matches!(method.as_str(), "define_method" | "define_singleton_method") => {
+        ExprNode::Send { method, block: Some(block), .. }
+            if matches!(method.as_str(), "define_method" | "define_singleton_method")
+                || BLOCK_CLASS_BODY_DECLARATIONS.contains(&method.as_str()) =>
+        {
             let mut own = block_params(block);
             collect_locals(block, &mut own);
             visit(block, &mut |r| {

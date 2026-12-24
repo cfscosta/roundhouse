@@ -62,6 +62,10 @@ module DecimalPrice
       names.each { |name| define_decimal_price(name) }
     end
 
+    def install_extra_rule
+      extra_rule
+    end
+
     private
 
     def define_decimal_price(name)
@@ -92,7 +96,12 @@ const WIDGET_RB: &str = r#"
 class Widget < ApplicationRecord
   include DecimalPrice
 
+  def self.extra_rule
+    validates :title, length: { minimum: 2 }
+  end
+
   decimal_price :price
+  install_extra_rule
   validates :title, presence: true
 end
 "#;
@@ -119,6 +128,8 @@ en:
         tags: []
         meta:
           owner: Lin
+    templated:
+      - :label: "Hi %{who}"
 "#;
 
 const ROUTES_RB: &str = r#"
@@ -161,13 +172,15 @@ end
 
 const WIDGET_PANEL_PARTIAL: &str = r#"<div class="panel"><%= widget.title %></div>"#;
 
-const WIDGET_UPDATE_TURBO_STREAM: &str = r#"<%= turbo_stream.replace "widget_panel", method: :morph, partial: "widgets/panel", locals: { widget: @widget } %>
+const WIDGET_UPDATE_TURBO_STREAM: &str = r##"<%= turbo_stream.replace "widget_panel", method: :morph, partial: "widgets/panel", locals: { widget: @widget } %>
 <%= turbo_stream.update "widget_banner", method: :morph do %>
   <span>Banner: <%= @widget.title %></span>
 <% end %>
-"#;
+<%= turbo_stream.update("widget_inline_text", method: :morph) { "Quick" } %>
+<% slot = "before" %><%= turbo_stream.update("widget_#{slot}", method: :morph) do %><% slot = "after" %><span><%= slot %></span><% end %>
+"##;
 
-const WIDGET_NEW_HTML: &str = r#"<%= form_with model: @widget, scope: :custom_widget, url: widgets_path do |f| %>
+const WIDGET_NEW_HTML: &str = r#"<%= form_with model: @widget, scope: :custom_widget, namespace: :editor, url: widgets_path do |f| %>
   <%= render "widgets/fields", f: f, widget: @widget %>
 <% end %>
 "#;
@@ -213,6 +226,8 @@ class ParityBatchHTest < ActionDispatch::IntegrationTest
     assert_includes response.body, '<div class="panel">Gear</div>'
     assert_includes response.body, '<turbo-stream method="morph" action="update" target="widget_banner">'
     assert_includes response.body, "<span>Banner: Gear</span>"
+    assert_includes response.body, '<turbo-stream method="morph" action="update" target="widget_inline_text"><template>Quick</template></turbo-stream>'
+    assert_includes response.body, '<turbo-stream method="morph" action="update" target="widget_before"><template><span>after</span></template></turbo-stream>'
 
     post inline_morph_widget_path(widget), as: :turbo_stream
     assert_response :success
@@ -225,6 +240,7 @@ class ParityBatchHTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_includes response.body, 'name="custom_widget[title]"'
     assert_includes response.body, 'name="custom_widget[price]"'
+    assert_includes response.body, 'id="editor_custom_widget_title"'
   end
 
   test "I18n YAML sequence of mappings returns symbolized Hashes with typed values" do
@@ -239,6 +255,14 @@ class ParityBatchHTest < ActionDispatch::IntegrationTest
     assert_equal ["first", :beta], first[:tags]
     assert_equal({ owner: "Ada" }, first[:meta])
     assert_equal false, rows.last[:active]
+
+    key = ["sample.templated"].first
+    raw = I18n.t(key, other: "x")
+    assert_equal [{ label: "Hi %{who}" }], raw
+    deep = I18n.t(key, who: "Ada", deep_interpolation: true)
+    assert_equal [{ label: "Hi Ada" }], deep
+    skipped = I18n.t(key, who: "Ada", deep_interpolation: true, skip_interpolation: true)
+    assert_equal [{ label: "Hi %{who}" }], skipped
   end
 
   test "concern class_methods macro expands define_method alongside block validate and after_save" do
@@ -251,6 +275,10 @@ class ParityBatchHTest < ActionDispatch::IntegrationTest
     bad = Widget.new(title: "Broken", price: "not-a-number")
     refute bad.valid?
     assert bad.errors[:price].any?
+
+    short = Widget.new(title: "X", price: "1.00")
+    refute short.valid?
+    assert short.errors[:title].any?
   end
 
   test "test class constants resolve earlier Struct.new constants and nested migration constants" do
@@ -276,7 +304,7 @@ fn cruby_turbo_morph_form_partials_i18n_hashes_class_macros_and_test_consts() {
             )
             .write(
                 "app/models/application_record.rb",
-                "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+                "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n\n  def self.extra_rule\n    validates :title, length: { minimum: 99 }\n  end\nend\n",
             )
             .write("app/models/concerns/decimal_price.rb", DECIMAL_PRICE_CONCERN_RB)
             .write("app/models/widget.rb", WIDGET_RB)
@@ -297,4 +325,38 @@ fn cruby_turbo_morph_form_partials_i18n_hashes_class_macros_and_test_consts() {
     app()
         .run_tests(&["test/models/parity_batch_h_test.rb"])
         .assert_passes();
+}
+
+#[test]
+fn class_macro_rejects_reassigned_capture_in_block_validate() {
+    let errors = emit_and_run::empty_app()
+        .write("db/schema.rb", SCHEMA)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write(
+            "app/models/concerns/reassigned_rule.rb",
+            r#"
+module ReassignedRule
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def install_rule(flag)
+      validate { errors.add(:base, :invalid) if flag }
+      flag = true
+    end
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord\n  include ReassignedRule\n  install_rule false\nend\n",
+        )
+        .check_errors();
+    assert!(
+        errors.iter().any(|e| e.contains("reassigns `flag`")),
+        "expected reassigned capture diagnostic for block validate, got: {errors:#?}"
+    );
 }
