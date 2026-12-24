@@ -1591,6 +1591,8 @@ fn str_differs_from_to_s(e: &Expr) -> bool {
     match &*e.node {
         ExprNode::Lit { value } => matches!(value, Literal::Nil | Literal::Bool { .. }),
         ExprNode::StringInterp { .. } => false,
+        // Not left to its type: the shared lowering adds this receiver after typing.
+        ExprNode::Send { recv: Some(r), .. } if matches!(&*r.node, ExprNode::Const { path } if matches!(path.as_slice(), [c] if c.as_str() == "RouteHelpers")) => false,
         _ => e.ty.as_ref().is_none_or(may_differ),
     }
 }

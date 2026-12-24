@@ -57,7 +57,7 @@ pub struct OverlayLcs {
 pub fn lower_overlay(app: &App) -> OverlayLcs {
     let params_specs =
         crate::lower::controller_to_library::params::collect_specs(&app.controllers);
-    let (models, model_registry) = crate::lower::lower_models_with_registry_params_and_views(
+    let (mut models, model_registry) = crate::lower::lower_models_with_registry_params_and_views(
         &app.models,
         &app.schema,
         &app.views,
@@ -130,7 +130,39 @@ pub fn lower_overlay(app: &App) -> OverlayLcs {
         &crate::lower::routes::helper_id_segments(app),
         &crate::lower::routes::direct_helper_names(app),
     );
+    // Not always: without a routes module there is no `RouteHelpers` to import.
+    if route_helpers.is_some() {
+        qualify_model_route_helpers(&mut models, app);
+    }
     OverlayLcs { controllers, models, views, route_helpers, importmap, route_table, fixtures, tests }
+}
+
+fn qualify_model_route_helpers(models: &mut [LibraryClass], app: &App) {
+    crate::lower::route_helper_receiver::qualify_lcs(models, app);
+    let direct_helpers = crate::lower::routes::direct_helper_names(app);
+    let own_to_param = crate::lower::routes::own_to_param_models(&app.models);
+    let id_segments = crate::lower::routes::ruby_family_helper_id_segments(app);
+    for m in models.iter_mut().flat_map(|lc| &mut lc.methods) {
+        if crate::lower::controller_to_library::rewrites::project_route_helper_ids_in_place(
+            &mut m.body,
+            &direct_helpers,
+            &own_to_param,
+            &id_segments,
+        ) {
+            call_to_param(&mut m.body);
+        }
+    }
+}
+
+/// Not left as the lowering writes it: Python reads an unparenthesized send as an attribute.
+fn call_to_param(e: &mut crate::expr::Expr) {
+    if let crate::expr::ExprNode::Send { recv: Some(_), method, args, parenthesized, .. } = &mut *e.node
+        && method.as_str() == "to_param"
+        && args.is_empty()
+    {
+        *parenthesized = true;
+    }
+    e.node.for_each_child_mut(&mut call_to_param);
 }
 
 /// Emit the overlay file set. Fails loudly on the first class the
@@ -328,6 +360,7 @@ fn emit_models(models: &[LibraryClass]) -> Result<String, String> {
         // top: view_helpers.py imports only Base and the stdlib —
         // no models↔view_helpers cycle to break.
         ("ViewHelpers.", "from app.v2.view_helpers import ViewHelpers\n"),
+        ("RouteHelpers.", "from app.v2.route_helpers import RouteHelpers\n"),
         ("I18n.", "from app.i18n_locale import I18n\n"),
         ("InvalidLocale", "from app.i18n_locale import InvalidLocale\n"),
     ] {

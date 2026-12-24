@@ -739,3 +739,62 @@ if got != want:
     raise AssertionError(f"{got!r}")
 "#);
 }
+
+/// #1644: a model's route helper calls answer as Rails 8.1.4's do.
+#[test]
+#[ignore]
+fn model_calls_route_helpers() {
+    let app = with_widget_model(page_app())
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :widgets, only: [:index, :show] do\n    resources :parts, only: [:show]\n  end\n  resources :gadgets, only: [:index, :show]\n  get \"docs\", to: \"pages#show\"\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"widgets\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"gadgets\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"parts\", force: :cascade do |t|\n    t.integer \"widget_id\"\n  end\nend\n")
+        .write("app/models/widget.rb", r##"class Widget < ApplicationRecord
+  include Rails.application.routes.url_helpers
+
+  def link
+    widgets_path(page: "2")
+  end
+
+  def me
+    widget_path(self)
+  end
+
+  def tagged
+    "go: #{widgets_path}"
+  end
+
+  def filtered(query)
+    widgets_path(**query)
+  end
+
+  def docs_path
+    "own"
+  end
+
+  def docs
+    docs_path
+  end
+end
+"##)
+        .write("app/models/gadget.rb", "class Gadget < ApplicationRecord\n  include Rails.application.routes.url_helpers\n\n  def to_param\n    \"g-#{id}\"\n  end\n\n  def me\n    gadget_path(self)\n  end\nend\n")
+        .write("app/models/part.rb", "class Part < ApplicationRecord\n  include Rails.application.routes.url_helpers\n  belongs_to :widget\n\n  def nested\n    widget_part_path(widget, self)\n  end\nend\n");
+    assert_probe_passes(app, r#"import app.schema_sql
+from app import db
+from app.v2.models import Gadget, Part, Widget
+
+db.setup_test_db(app.schema_sql.CREATE_TABLES)
+widget = Widget.create_bang({"name": "w"})
+part = Part.create_bang({"widget_id": widget.id})
+got = [
+    Widget().link(),
+    widget.me(),
+    widget.tagged(),
+    widget.filtered({"page": "3"}),
+    widget.docs(),
+    Gadget({"id": 7}).me(),
+    part.nested(),
+]
+want = ["/widgets?page=2", "/widgets/1", "go: /widgets", "/widgets?page=3", "own", "/gadgets/g-7", "/widgets/1/parts/1"]
+if got != want:
+    raise AssertionError(f"{got!r}")
+"#);
+}
