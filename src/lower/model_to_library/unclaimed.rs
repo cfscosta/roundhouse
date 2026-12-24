@@ -62,7 +62,7 @@ fn in_a_condition(statement: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
             ExprNode::Seq { exprs } => exprs.iter().for_each(|e| branch(e, out)),
             ExprNode::Send { recv, method, .. }
                 if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
-                    && !matches!(method.as_str(), "raise" | "require" | "require_relative" | "puts" | "warn" | "private" | "protected" | "public") =>
+                    && !matches!(method.as_str(), "raise" | "require" | "require_relative" | "puts" | "warn" | "private" | "protected" | "public" | "private_constant") =>
             {
                 out.push(Unclaimed {
                     span: e.span,

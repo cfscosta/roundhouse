@@ -107,6 +107,13 @@ end
         .write("app/models/doc.rb", doc)
         .run_ruby("doc = Doc.keep(\"n.txt\", \"hi\")\nraise doc.file.path unless File.binread(doc.file.path) == \"hi\" && doc.file.path.end_with?(\"/tmp/store_branch/1/original/n.txt\")\ndoc.destroy\n")
         .assert_passes();
+    // The class body's `a` is not the lambda's.
+    let shadowed = "class Doc < ApplicationRecord\n  LIMIT = 10\n  private_constant :LIMIT if ENV[\"HIDE_LIMIT\"]\n  a = :unrelated\n  puts a if ENV[\"SHOW\"]\n  has_attached_file :file, styles: ->(a) { a = a.to_s; {} }\nend\n";
+    let errors = app().write("app/models/doc.rb", shadowed).check_errors();
+    assert!(errors.is_empty(), "{errors:#?}");
+    let both = "class Doc < ApplicationRecord\n  if Rails.env.test?\n    has_attached_file :file\n  else\n    has_attached_file :file, path: \"/files/:id\"\n  end\nend\n";
+    let (_, errors) = app().write("app/models/doc.rb", both).emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("has_attached_file")), "{errors:#?}");
     let one_only = "class Doc < ApplicationRecord\n  if Rails.env.test?\n    has_attached_file :file\n  end\nend\n";
     let errors = app().write("app/models/doc.rb", one_only).check_errors();
     assert!(errors.iter().any(|e| e.contains("has_attached_file")), "{errors:#?}");

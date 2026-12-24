@@ -319,6 +319,7 @@ module Paperclip
 
     # `original`'s own style comes first, and the others are made from what it leaves.
     def _make_styles
+      @converted = styles.key?(:original)
       names = styles.keys.map { |style| style.to_s }
       (names.select { |name| name == "original" } + names.reject { |name| name == "original" }).each do |name|
         begin

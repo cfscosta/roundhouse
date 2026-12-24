@@ -71,10 +71,7 @@ pub(crate) fn attachments(app: &App) -> Vec<crate::span::Span> {
         .iter()
         .flat_map(|(_, replaced)| replaced)
         .filter_map(|(declaration, _)| match declaration {
-            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
-                ExprNode::Send { method, .. } if method.as_str() == "has_attached_file" => Some(expr.span),
-                _ => None,
-            },
+            ModelBodyItem::Unknown { expr, .. } => attachment(expr).map(|_| expr.span),
             _ => None,
         })
         .collect()
@@ -735,6 +732,12 @@ fn with_locals_written_out(mut options: Expr, model: &Model, at: usize) -> Optio
     }
     /// The locals the options assign themselves, in a lambda of theirs (`a.type&.start_with?` is one too).
     fn own(expr: &Expr, out: &mut Vec<Symbol>) {
+        if let ExprNode::Lambda { params, .. } = &*expr.node {
+            let mut inside = Vec::new();
+            expr.node.for_each_child(&mut |child| own(child, &mut inside));
+            out.extend(inside.into_iter().filter(|name| !params.contains(name)));
+            return;
+        }
         if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } = &*expr.node {
             out.push(name.clone());
         }
