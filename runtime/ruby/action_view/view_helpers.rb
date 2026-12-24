@@ -2162,7 +2162,16 @@ module ActionView
       in_year = year + 1 if thursday >= day_number(year + 1, 1, 1)
       days = thursday - day_number(in_year, 1, 1)
       week = days / 7 + 1
-      in_year.to_s.rjust(4, "0") + "-W" + week.to_s.rjust(2, "0")
+      zero_padded(in_year, 4) + "-W" + zero_padded(week, 2)
+    end
+
+    # Not `rjust`, which four targets have no emit for.
+    def self.zero_padded(number, width)
+      text = number.to_s
+      while text.length < width
+        text = "0" + text
+      end
+      text
     end
 
     # Days since 0000-03-01, a Wednesday. Not since 1970: a remainder of a negative count is not every target's same one.

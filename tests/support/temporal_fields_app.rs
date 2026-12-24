@@ -35,6 +35,8 @@ const VIEW: &str = r##"<%= form_with(model: @entry, url: "/x") do |f| %>
 [18]<%= f.time_field :at_time, value: Time.utc(2021, 1, 3, 4, 5, 6), step: 60 %>
 [19]<%= f.datetime_local_field :at_time, min: Date.new(2020, 1, 1), max: Time.utc(2021, 1, 3, 4, 5, 6) %>
 [20]<%= f.datetime_field :at_time, value: Date.new(2020, 1, 1), min: "2020-01-01T00:00:00" %>
+[21]<%= f.time_field :at_time, value: Time.utc(2026, 11, 1, 9, 30, 15.123r), max: "10:00:00.000" %>
+[22]<%= f.week_field :on_date, min: "2026-W44" %>
 <% end %>
 "##;
 
@@ -58,6 +60,8 @@ const WANT: &str = r##"[1]<input value="2026-11-01" type="date" name="entry[on_d
 [18]<input value="04:05:06.000" step="60" type="time" name="entry[at_time]" id="entry_at_time" />
 [19]<input min="2020-01-01T00:00:00" max="2021-01-03T04:05:06" value="2026-11-01T09:30:15" type="datetime-local" name="entry[at_time]" id="entry_at_time" />
 [20]<input value="2020-01-01T00:00:00" min="2020-01-01T00:00:00" type="datetime-local" name="entry[at_time]" id="entry_at_time" />
+[21]<input value="09:30:15.123" max="10:00:00.000" type="time" name="entry[at_time]" id="entry_at_time" />
+[22]<input min="2026-W44" value="2026-W44" type="week" name="entry[on_date]" id="entry_on_date" />
 "##;
 
 const BLANK: &str = r##"[1]<input type="date" name="entry[on_date]" id="entry_on_date" />
@@ -80,6 +84,8 @@ const BLANK: &str = r##"[1]<input type="date" name="entry[on_date]" id="entry_on
 [18]<input value="04:05:06.000" step="60" type="time" name="entry[at_time]" id="entry_at_time" />
 [19]<input min="2020-01-01T00:00:00" max="2021-01-03T04:05:06" type="datetime-local" name="entry[at_time]" id="entry_at_time" />
 [20]<input value="2020-01-01T00:00:00" min="2020-01-01T00:00:00" type="datetime-local" name="entry[at_time]" id="entry_at_time" />
+[21]<input value="09:30:15.123" max="10:00:00.000" type="time" name="entry[at_time]" id="entry_at_time" />
+[22]<input min="2026-W44" type="week" name="entry[on_date]" id="entry_on_date" />
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
@@ -94,7 +100,7 @@ pub fn app() -> emit_and_run::Overlay {
 pub fn script() -> String {
     format!(
         "entry = Entry.new(title: \"t\", on_date: Date.new(2026, 11, 1), at_time: Time.utc(2026, 11, 1, 9, 30, 15), at_clock: Time.utc(2000, 1, 1, 8, 5, 0))\nentry.save!\n\
-         check = ->(page, want) {{ page.lines.select {{ |line| line.start_with?(\"[\") }}.zip(want.lines).each {{ |got, line| raise \"want #{{line}}got  #{{got}}\" unless got == line }} }}\n\
+         check = ->(page, want) {{ page.lines.select {{ |line| line.start_with?(\"[\") }}.then {{ |got| got.zip(want.lines).each {{ |line, other| raise \"want #{{other}}got  #{{line}}\" unless line == other }}; raise \"size\" unless got.size == want.lines.size }} }}\n\
          check.(Views::Entries.show(Entry.find(entry.id)), {WANT:?})\ncheck.(Views::Entries.show(Entry.new), {BLANK:?})\nputs \"temporal fields passed\"\n"
     )
 }

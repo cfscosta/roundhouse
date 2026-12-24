@@ -456,14 +456,38 @@ fn holds_time(ty: Option<&Ty>) -> bool {
     }
 }
 
-/// Whether a written-out `min:` or `max:` is what Rails' reparse would write again: every digit where the format has one.
+/// Whether a written-out `min:` or `max:` is what Rails' reparse would write again: the format's shape, and a day and an
+/// hour there are. Never a month's: `DateTime.parse` reads no `2026-11`, and Rails then writes no bound.
 fn already_formatted(kind: &str, text: &str) -> bool {
     let shape = match kind {
         "date" => "0000-00-00",
         "datetime-local" => "0000-00-00T00:00:00",
+        "week" => "0000-W00",
+        "time" => "00:00:00.000",
         _ => return false,
     };
-    text.len() == shape.len() && text.bytes().zip(shape.bytes()).all(|(c, s)| if s == b'0' { c.is_ascii_digit() } else { c == s })
+    if text.len() != shape.len() || !text.bytes().zip(shape.bytes()).all(|(c, s)| if s == b'0' { c.is_ascii_digit() } else { c == s }) {
+        return false;
+    }
+    let number = |at: usize, len: usize| text[at..at + len].parse::<u32>().unwrap_or(0);
+    let clock = |at: usize| number(at, 2) < 24 && number(at + 3, 2) < 60 && number(at + 6, 2) < 60;
+    let day = || {
+        let (year, month) = (number(0, 4), number(5, 2));
+        let last = match month {
+            4 | 6 | 9 | 11 => 30,
+            2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+            2 => 28,
+            _ => 31,
+        };
+        (1..=12).contains(&month) && (1..=last).contains(&number(8, 2))
+    };
+    match kind {
+        "date" => day(),
+        "datetime-local" => day() && clock(11),
+        // Not week 53, which only some years have.
+        "week" => (1..=52).contains(&number(6, 2)),
+        _ => clock(0),
+    }
 }
 
 /// The `form.datetime_local_field` calls whose value is a datetime or
