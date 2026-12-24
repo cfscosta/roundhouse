@@ -150,11 +150,63 @@ def work_verdict(directory):
     return "regressions", f"compile work on real-blog grew {(ratio - 1) * 100:.1f}%" + (f" (most in {most})" if most else ""), line
 
 
-def verdict(directory, shards, lanes, candidate, baseline):
+def said(log):
+    path = Path(log)
+    lines = path.read_text(errors="replace").splitlines() if path.is_file() else []
+    # Not the last line: make's own "Error 1" follows the compiler's sentence, which is what says what to change.
+    for wanted in ("spinel: ", "error"):
+        for line in lines:
+            if wanted in line and "the generated C is kept at" not in line:
+                return line.strip()[:300]
+    return (lines[-1].strip()[:300] if lines else "no output")
+
+
+def read_campfire(directory):
+    directory = Path(directory)
+
+    def status(name):
+        path = directory / f"{name}.status"
+        text = path.read_text().strip() if path.is_file() else ""
+        return int(text) if text.lstrip("-").isdigit() else None
+
+    built = {}
+    for revision in REVISIONS:
+        code = status(revision)
+        built[revision] = None if code is None else {"ok": code == 0, "said": "" if code == 0 else said(directory / f"{revision}.log")}
+    emitted = status("emit")
+    return {"emitted": None if emitted is None else emitted == 0, "emit_said": "" if emitted in (None, 0) else said(directory / "emit.log"), **built}
+
+
+def campfire_verdict(directory):
+    path = Path(directory) / "campfire.json"
+    if not path.is_file():
+        return "undetermined", "Campfire's build: no result"
+    built = json.loads(path.read_text())
+    if built.get("emitted") is not True:
+        # Not the candidate's: the tree is roundhouse's to emit, before either compiler reads it.
+        return "shared", f"Campfire was not emitted, so neither revision built it: {built.get('emit_said') or 'no result'}"
+    candidate, baseline = built.get("candidate"), built.get("baseline")
+    if candidate is None:
+        return "undetermined", "Campfire's build: no result on the candidate"
+    if candidate["ok"]:
+        return None, ""
+    if baseline is None:
+        return "undetermined", f"Campfire does not build on the candidate, and was not built on the pinned revision: {candidate['said']}"
+    if baseline["ok"]:
+        return "regressions", f"Campfire's build: {candidate['said']}"
+    return "shared", f"Campfire's build: {candidate['said']}"
+
+
+def verdict(directory, shards, lanes, candidate, baseline, campfire=False):
     found = {key: [] for key in HEADINGS}
     key, note, work_line = work_verdict(directory)
     if key:
         found[key].append(note)
+    # Not in every verdict: a roll before this job existed, and the tests of the rest, have no Campfire build to read.
+    if campfire:
+        key, note = campfire_verdict(directory)
+        if key:
+            found[key].append(note)
     for lane, result in lanes:
         if result != "success":
             # Not a regression: these lanes have no run on the pinned revision to be compared with.
@@ -196,11 +248,14 @@ def main():
     wor.add_argument("--candidate-log", required=True)
     wor.add_argument("--baseline-log", required=True)
     wor.add_argument("--out", required=True)
+    cam = sub.add_parser("campfire")
+    cam.add_argument("--dir", required=True)
     ver = sub.add_parser("verdict")
     ver.add_argument("--dir", required=True)
     ver.add_argument("--toolchain-shards", type=int, required=True)
     ver.add_argument("--framework-shards", required=True)
     ver.add_argument("--lane", action="append", default=[])
+    ver.add_argument("--campfire", action="store_true")
     ver.add_argument("--candidate", required=True)
     ver.add_argument("--baseline", required=True)
     ver.add_argument("--out", required=True)
@@ -225,6 +280,11 @@ def main():
         for revision in REVISIONS:
             print(f"{revision}: {counted[revision]['units']} units")
         return 0
+    if args.command == "campfire":
+        built = read_campfire(args.dir)
+        (Path(args.dir) / "campfire.json").write_text(json.dumps(built))
+        print(json.dumps(built))
+        return 0
     if args.command in ("names", "limit"):
         summary = json.loads(Path(args.summary).read_text())
         if args.command == "limit":
@@ -240,7 +300,7 @@ def main():
     shards = [("toolchain", i) for i in range(args.toolchain_shards)]
     shards += [("framework", shard["shard"]) for shard in json.loads(args.framework_shards)]
     lanes = [tuple(lane.split("=", 1)) for lane in args.lane]
-    result, report = verdict(args.dir, shards, lanes, args.candidate, args.baseline)
+    result, report = verdict(args.dir, shards, lanes, args.candidate, args.baseline, campfire=args.campfire)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "verdict.json").write_text(json.dumps(result))

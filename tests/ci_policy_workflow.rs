@@ -1686,6 +1686,7 @@ fn only_the_roll_follows_spinel_master_and_only_its_last_job_may_write() {
     for job in [
         "spinel-build-baseline",
         "spinel-roll-work",
+        "spinel-roll-campfire",
         "spinel-roll-verdict",
     ] {
         assert!(
