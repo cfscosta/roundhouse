@@ -1148,7 +1148,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         if let Some(name) = super::form_with::form_param_ref_name(r) {
             if let Some(binding) = ctx
                 .form_records
-                .iter()
+                .iter().rev()
                 .find(|b| b.form_param == name)
             {
                 if let Some(fb) = classify_form_builder_method(method.as_str())
@@ -1175,7 +1175,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     } = &*inner.node
     {
         if let Some(name) = super::form_with::form_param_ref_name(r) {
-            if let Some(binding) = ctx.form_records.iter().find(|b| b.form_param == name) {
+            if let Some(binding) = ctx.form_records.iter().rev().find(|b| b.form_param == name) {
                 if let Some(fb) = classify_form_builder_method(method.as_str())
                     && !binding.overridden.contains(method.as_str())
                 {
@@ -3145,7 +3145,8 @@ fn value_block_as_template(shown: &Expr, ctx: &ViewCtx) -> Option<Expr> {
     let name = if builder { "tag" } else { method.as_str() };
     let form = matches!(method.as_str(), "button" | "label")
         && recv.as_ref().and_then(|r| super::form_with::form_param_ref_name(r))
-            .is_some_and(|name| ctx.form_records.iter().any(|b| b.form_param == name && !b.overridden.contains(method.as_str())));
+            .and_then(|name| ctx.form_records.iter().rev().find(|b| b.form_param == name))
+            .is_some_and(|b| !b.overridden.contains(method.as_str()));
     let helper = builder || form || recv.is_none() && matches!(name, "content_tag" | "button_tag" | "label_tag" | "link_to" | "button_to");
     if !helper || !form && ctx.app_helper_names.contains(name) || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
         return None;
