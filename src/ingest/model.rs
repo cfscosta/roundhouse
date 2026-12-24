@@ -3144,8 +3144,6 @@ impl ConstTaint {
             reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
-            ignore_nested_writes: true,
-            nested_scope_depth: 0,
             element_escapes: Default::default(),
         };
         fn visit_load_time(scan: &mut ConstTaint, stmts: &[Node<'_>]) {
