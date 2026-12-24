@@ -114,3 +114,15 @@ fn a_macros_methods_run_where_it_defines_them() {
         assert_eq!((ran.get(label.wrapping_sub(1)).map(String::as_str), ran.get(label + 1).map(String::as_str)), (Some(""), Some("")), "{path} {define}: {ran:?}");
     }
 }
+
+/// A `Data.define` block's `include` is recorded, ahead of what the Concern it brings runs.
+#[test]
+fn a_data_blocks_include_is_recorded() {
+    let app = ingest(&[
+        ("app/models/concerns/counted.rb", COUNTED),
+        ("app/services/shape.rb", "class Shape\n  Point = Data.define(:x) do\n    include Counted\n  end\nend\n"),
+    ]);
+    let point = app.library_classes.iter().find(|c| c.name.0.as_str().ends_with("Point")).unwrap();
+    assert_eq!(roundhouse::class_body::unrecorded(point).count(), 0);
+    assert_eq!(ran(&app, point.name.0.as_str())[0], "include Counted");
+}
