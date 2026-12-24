@@ -1151,3 +1151,72 @@ func TestNullableDatetime(t *testing.T) {
 }
 "#);
 }
+
+#[test]
+#[ignore]
+fn a_nullable_column_in_a_case_builds() {
+    let app = emit_and_run::real_blog()
+        .edit(
+            "db/schema.rb",
+            "  create_table \"articles\"",
+            "  create_table \"users\", force: :cascade do |t|\n    t.string \"name\"\n    t.string \"type\"\n    t.integer \"age\"\n  end\n\n  create_table \"articles\"",
+        )
+        .write("app/models/admin.rb", "class Admin < User\nend\n")
+        .write(
+            "app/models/user.rb",
+            r#"class User < ApplicationRecord
+  def short_name?
+    name.nil? || name.length < 3
+  end
+
+  def role
+    case name
+    when "root" then "R"
+    when "" then "E"
+    else "O"
+    end
+  end
+
+  def ager
+    case age
+    when 0 then "zero"
+    when 7 then "seven"
+    else "other"
+    end
+  end
+
+  def kind
+    case type
+    when nil then "none"
+    when "Admin" then "adm"
+    else "?"
+    end
+  end
+end
+"#,
+        );
+    assert_probe_passes(app, "TestNullableCase", r#"package v2
+
+import "testing"
+
+func TestNullableCase(t *testing.T) {
+	setupTest()
+	for _, c := range []struct {
+		attrs map[string]interface{}
+		want  string
+		short bool
+	}{
+		{map[string]interface{}{}, "user O other none", true},
+		{map[string]interface{}{"type": "Admin", "name": "Al"}, "admin O other adm", true},
+		{map[string]interface{}{"name": "", "age": int64(0)}, "user E zero none", true},
+		{map[string]interface{}{"name": "root", "age": int64(7)}, "user R seven none", false},
+	} {
+		u := NewUser(c.attrs)
+		got := u.DomPrefix() + " " + u.Role() + " " + u.Ager() + " " + u.Kind()
+		if got != c.want || u.ShortNamePred() != c.short {
+			t.Errorf("%v: got %q %v, want %q %v", c.attrs, got, u.ShortNamePred(), c.want, c.short)
+		}
+	}
+}
+"#);
+}

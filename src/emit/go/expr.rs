@@ -825,6 +825,12 @@ fn emit_case(
     result_ty: Option<&Ty>,
 ) -> String {
     let scrutinee_s = emit_expr(ctx, scrutinee);
+    // Not the pointer: Go compares it with no literal, and the boxed value matches a `when` only when present
+    let boxed = nullable_read_go_ty(scrutinee).and_then(|ptr| any_helper(&ptr));
+    let scrutinee_s = match boxed {
+        Some(any) => format!("{any}({scrutinee_s})"),
+        None => scrutinee_s,
+    };
     let go_ret = super::ty::go_ty_stub(result_ty);
     let mut out = format!("func() {go_ret} {{\n\tswitch {scrutinee_s} {{\n");
     // Use the tail-aware return emitter for each arm body so Assign
@@ -838,7 +844,11 @@ fn emit_case(
         let body_s = emit_return_body(&arm_ctx, &arm.body);
         match &arm.pattern {
             crate::expr::Pattern::Lit { value } => {
-                let pat_s = emit_literal(value);
+                let pat_s = match value {
+                    // Not the bare literal: it would box as Go's `int`, which equals no int64
+                    Literal::Int { .. } if boxed.is_some() => format!("int64({})", emit_literal(value)),
+                    _ => emit_literal(value),
+                };
                 out.push_str(&format!("\tcase {pat_s}:\n{body_s}"));
             }
             crate::expr::Pattern::Wildcard | crate::expr::Pattern::Bind { .. } => {
@@ -851,8 +861,23 @@ fn emit_case(
         }
     }
     out.push_str("\t}\n");
-    out.push_str(&format!("\treturn {}\n}}()", go_case_zero(result_ty)));
+    // Not after a default when every arm returns: `go vet` fails on the unreachable statement
+    let defaults = arms.iter().any(|a| !matches!(a.pattern, crate::expr::Pattern::Lit { .. }));
+    if !(defaults && arms.iter().all(|a| always_returns(&a.body))) {
+        out.push_str(&format!("\treturn {}\n", go_case_zero(result_ty)));
+    }
+    out.push_str("}()");
     out
+}
+
+fn always_returns(body: &Expr) -> bool {
+    match &*body.node {
+        ExprNode::Seq { exprs } => exprs.last().is_some_and(always_returns),
+        ExprNode::Let { body, .. } => always_returns(body),
+        ExprNode::If { then_branch, else_branch, .. } => always_returns(then_branch) && always_returns(else_branch),
+        ExprNode::While { .. } => false,
+        _ => true,
+    }
 }
 
 /// Trailing-return fallback for `emit_case`'s IIFE — Go's flow
@@ -2216,10 +2241,8 @@ pub(super) fn emit_send(
             // A nullable COLUMN field is a real Go pointer, so the test
             // is `== nil` — NOT the empty-as-nil comparison the
             // go_ty_stub convention uses for framework `String?` slots.
-            if let ExprNode::Ivar { name } = &*r.node {
-                if nullable_column_go_ty(name.as_str()).is_some() {
-                    return format!("{recv_s} == nil");
-                }
+            if nullable_read_go_ty(r).is_some_and(|ptr| ptr.starts_with('*')) {
+                return format!("{recv_s} == nil");
             }
             if is_time(r) {
                 return format!("{recv_s}.IsZero()");
@@ -4872,15 +4895,18 @@ fn box_nullable_column_arg(method: &str, arg: &Expr, arg_s: &str) -> Option<Stri
     if !UNTYPED_ARG_HELPERS.contains(&method) {
         return None;
     }
-    let go_ty = nullable_read_go_ty(arg)?;
-    let f = match go_ty.as_str() {
+    let f = any_helper(&nullable_read_go_ty(arg)?)?;
+    Some(format!("{f}({arg_s})"))
+}
+
+fn any_helper(ptr: &str) -> Option<&'static str> {
+    Some(match ptr {
         "*string" => "AnyString",
         "*int64" => "AnyInt64",
         "*float64" => "AnyFloat64",
         "*bool" => "AnyBool",
         _ => return None,
-    };
-    Some(format!("{f}({arg_s})"))
+    })
 }
 
 /// A nullable column read (`@title`, `article.title`) stored into a map
