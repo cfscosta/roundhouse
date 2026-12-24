@@ -220,13 +220,19 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                         });
                         items.extend(replay(&extend, &model.name, &mut defaults));
                     }
+                    // The call's own arguments, which Ruby evaluates ahead of all it runs.
+                    let mut arguments = items.len();
                     for (index, mut statement) in run.out.into_iter().enumerate() {
                         if run.replayed.contains(&index) {
                             items.extend(replay(&statement, &model.name, &mut defaults));
                         } else {
                             // At the call, not the gem's line: the model's body orders its statements by offset.
                             if let ExprNode::Assign { target: LValue::Const { .. }, value } = &mut *statement.node {
-                                place_captured(value, expr.span, index);
+                                if !place_captured(value, expr.span, index) {
+                                    items.insert(arguments, ModelBodyItem::Unknown { expr: statement, leading_comments: Vec::new(), leading_blank_line: false });
+                                    arguments += 1;
+                                    continue;
+                                }
                             } else {
                                 place(&mut statement, expr.span, index);
                             }
@@ -1516,11 +1522,13 @@ fn place(statement: &mut Expr, call: Span, index: usize) {
 }
 
 /// The same for a captured value, but one that is an argument of the call: that stands where it is written,
-/// evaluated ahead of all the call runs.
-fn place_captured(value: &mut Expr, call: Span, index: usize) {
-    if !call.contains(value.span) {
+/// evaluated ahead of all the call runs, and the answer is false.
+fn place_captured(value: &mut Expr, call: Span, index: usize) -> bool {
+    let run = !call.contains(value.span);
+    if run {
         ran_by(value, call, index);
     }
+    run
 }
 
 fn slot_prefix(class: &str) -> String {

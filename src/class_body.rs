@@ -62,8 +62,8 @@ pub fn insert(ran: &mut Vec<BodyStatement>, late: Vec<BodyStatement>) {
     }
 }
 
-/// What ran on a model, whose body is in order already. What its Concerns'
-/// blocks gave it stands after the `include`.
+/// What ran on a model: its body, which is in run order already. What a
+/// Concern's block or a macro gave it stands after the `include` or call.
 pub fn of_model(model: &Model) -> Vec<BodyStatement> {
     let mut at = 0;
     let items = model.body.iter().map(|item| match item {
@@ -80,13 +80,9 @@ pub fn of_model(model: &Model) -> Vec<BodyStatement> {
     let mut ran: Vec<BodyStatement> = Vec::new();
     for (span, step) in items.filter(|(span, _)| !span.is_synthetic()) {
         let own = step.map_or(span, |step| step.at);
-        if own.file == model.span.file && own.start < at {
-            // A macro call's own argument, which Ruby evaluates ahead of all the call runs.
-            insert(&mut ran, vec![BodyStatement { span, step, at: own.start }]);
-            continue;
-        }
+        // One written above where the body has come to is what an `include` or a call ran there.
         if own.file == model.span.file {
-            at = own.start;
+            at = at.max(own.start);
         }
         ran.push(BodyStatement { span, step, at });
     }

@@ -79,3 +79,11 @@ fn an_unrecorded_statement_is_found() {
     assert!(kinds(class).is_empty());
     assert_eq!(ran(&app, "Tally"), ["@first = 1", "30", "@last = 2"]);
 }
+
+/// A Concern the model's own file writes above the `include` runs there too.
+#[test]
+fn a_nested_concerns_block_runs_at_the_include() {
+    let nested = "  module Counted\n    extend ActiveSupport::Concern\n    included do\n      @inside = 10\n    end\n  end\n";
+    let app = ingest(&[("app/models/post.rb", &format!("class Post < ApplicationRecord\n{nested}  @above = 1\n  include Counted\n  @below = 2\nend\n"))]);
+    assert_eq!(ran(&app, "Post"), ["@above = 1", "include Counted", "@inside = 10", "@below = 2"]);
+}
