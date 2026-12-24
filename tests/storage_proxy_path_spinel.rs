@@ -196,6 +196,54 @@ fn active_content_types_are_served_as_rails_serves_them_on_cruby() {
 }
 
 #[test]
+fn legacy_storage_redirects_serve_the_canonical_signed_blob_and_variant() {
+    app()
+        .edit("db/schema.rb", "\nend\n", r#"
+  create_table "active_storage_variant_records", force: :cascade do |t|
+    t.bigint "blob_id", null: false
+    t.string "variation_digest", null: false
+  end
+end
+"#)
+        .run_ruby(r##"
+require "rack/mock"
+require_relative "app/models/doc"
+
+doc = Doc.create!(name: "fixture")
+doc.file.attach("original bytes", "fixture.png", "image/png")
+original = doc.file.blob
+image = ActiveStorage::Blob.create_and_upload!("scaled bytes", "fixture.png", "image/png")
+variation = ActiveStorage::Variation.new("thumb", 10, 10, "")
+adapter = ActiveRecord.adapter
+variant_id = adapter.insert("active_storage_variant_records", {
+  "blob_id" => original.id, "variation_digest" => variation.digest
+})
+adapter.insert("active_storage_attachments", {
+  "name" => "image", "record_type" => "ActiveStorage::VariantRecord",
+  "record_id" => variant_id, "blob_id" => image.id, "created_at" => ActiveSupport.db_now
+})
+
+get = ->(path) { Main.run_app(Rack::MockRequest.env_for("http://local.test#{path}")) }
+[
+  ["blobs", "#{original.signed_id}/fixture.png", "original bytes"],
+  ["representations", "#{original.signed_id}/#{variation.encode}/fixture.png", "scaled bytes"],
+].each do |prefix, suffix, expected|
+  %W[/rails/active_storage/#{prefix}/redirect/#{suffix} /rails/active_storage/#{prefix}/#{suffix}].each do |path|
+    status, headers, _ = get.call(path)
+    raise "missing redirect for #{prefix}" unless status == 302
+    disk_path = URI.parse(headers.fetch("location")).request_uri
+    status, headers, body = get.call(disk_path)
+    raise "wrong #{prefix} download" unless status == 200 && body.to_a.join == expected
+    raise "wrong #{prefix} type" unless headers["content-type"] == "image/png"
+  end
+end
+status, _, _ = get.call("/rails/active_storage/blobs/invalid/fixture.png")
+raise "unverified legacy blob" unless status == 404
+"##)
+        .assert_passes();
+}
+
+#[test]
 #[ignore = "requires the Spinel toolchain"]
 fn active_content_types_are_served_as_rails_serves_them_on_spinel() {
     app()
@@ -203,4 +251,23 @@ fn active_content_types_are_served_as_rails_serves_them_on_spinel() {
             "Db.configure(\":memory:\")\nSchema.statements.each {{ |sql| Db.exec(sql) }}\nActiveRecord.adapter = SqliteAdapter\n{SERVING_SCRIPT}"
         ))
         .assert_passes();
+}
+
+#[test]
+fn legacy_storage_paths_redirect_without_shadowing_explicit_routes() {
+    app().run_ruby(r#"
+routes = ActiveStorage::Routes.table
+[
+  ["blobs/token/photo.png", :active_storage_blobs_redirect, "signed_id"],
+  ["blobs/redirect/token/photo.png", :active_storage_blobs_redirect, "signed_id"],
+  ["blobs/proxy/token/photo.png", :active_storage_blobs_proxy, "signed_id"],
+  ["representations/token/key/photo.png", :active_storage_representations_redirect, "signed_blob_id"],
+  ["representations/redirect/token/key/photo.png", :active_storage_representations_redirect, "signed_blob_id"]
+].each do |suffix, controller, param|
+  route = ActionDispatch::Router.match("GET", "/rails/active_storage/" + suffix, routes)
+  raise suffix unless route && route.controller == controller && route.action == :show
+  raise suffix unless route.path_params[param] == "token"
+  raise suffix if param == "signed_blob_id" && route.path_params["variation_key"] != "key"
+end
+"#).assert_passes();
 }
