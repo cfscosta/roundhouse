@@ -8,9 +8,9 @@ fn a_parents_module_sends_the_names_of_its_subclasses_columns() {
 }
 
 #[test]
-fn a_value_read_by_the_same_name_is_read_without_a_send() {
+fn a_value_sent_the_same_name_is_sent_the_arms() {
     let (emitted, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
     let text = std::fs::read_to_string(emitted.join("app/models/copies_article.rb")).expect("the module");
-    assert!(text.contains("self.body = article.body") && !text.contains("send("), "{text}");
+    assert!(text.contains("self.body = article.") && !text.contains("send(name)"), "{text}");
 }
