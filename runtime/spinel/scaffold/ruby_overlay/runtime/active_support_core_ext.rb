@@ -190,7 +190,7 @@ class Numeric
 end
 
 class SafeString < String
-  def initialize(value)
+  def initialize(value = "")
     super(value)
     @html_safe = true
   end
@@ -338,6 +338,10 @@ class SafeString < String
   rescue ArgumentError
     # C-level Proc has no Ruby binding.
   end
+end
+
+module ActiveSupport
+  SafeBuffer = ::SafeString unless const_defined?(:SafeBuffer, false)
 end
 
 class String
