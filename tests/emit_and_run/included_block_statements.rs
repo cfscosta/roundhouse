@@ -339,3 +339,15 @@ fn a_guard_a_plain_module_does_not_pass_leaves_nothing_out() {
         assert_eq!(errors.iter().any(|e| e.contains("Wrapper")), dropped, "{guarded}: {errors:#?}");
     }
 }
+
+/// Each statement of a block sees the class as those before it left it: an alias between two definitions of its name
+/// copies the first, and a call reaches a class-side writer the block has made by then. The values are Ruby's.
+#[test]
+fn a_block_takes_its_steps_in_order() {
+    let block = "  included do\n    alias_method :before, :value\n    attr_reader :value\n    alias_method :between, :value\n    alias_method :value, :other\n    alias_method :after, :value\n\n    class << self\n      attr_accessor :unit\n    end\n    self.unit = 7\n  end\n";
+    emit_and_run::empty_app()
+        .write("app/models/concerns/stepped.rb", &concern("Stepped", block))
+        .write("app/models/host.rb", "class Host\n  def value\n    :original\n  end\n\n  def other\n    :other\n  end\n\n  include Stepped\nend\n")
+        .run_ruby("host = Host.new\ngot = [host.before, host.between, host.after, host.value, Host.unit]\nraise got.inspect unless got == [:original, nil, :other, :other, 7]\nputs \"ok\"\n")
+        .assert_passes();
+}

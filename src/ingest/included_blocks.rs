@@ -296,14 +296,15 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
                 .filter(|stmt| part.contains(stmt.span))
                 .cloned()
                 .collect();
+            // Before it runs, so what it gives the class is a block's from then on.
+            app.included_blocks.entry(class.clone()).or_default().push(IncludedBlock { part, at });
             let taken = match &body {
                 Some((body, defs)) => {
                     let block = Block { module: &module, part, at, body, defs, written: &written };
-                    Merge { app, i, line: &line, constants: &constants, block, taken: Vec::new(), before: Vec::new() }.run()
+                    Merge { app, i, line: &line, constants: &constants, block, taken: Vec::new() }.run()
                 }
                 None => Vec::new(),
             };
-            app.included_blocks.entry(class.clone()).or_default().push(IncludedBlock { part, at });
             // `before_action … if respond_to?(:before_action)` on a plain module runs nothing: it answers no such call.
             let skipped = |stmt: &Expr| {
                 app.library_classes[i].is_module
@@ -473,19 +474,57 @@ struct Merge<'a> {
     block: Block<'a>,
     /// The span of each statement the class took.
     taken: Vec<Span>,
-    /// By the alias's span: see [`Merge::alias_sources`].
-    before: Vec<(Span, Option<MethodDef>)>,
 }
 
-impl Merge<'_> {
+/// What a block does to the class at one place.
+enum Step<'a> {
+    Defines(MethodDef),
+    Runs(&'a Expr),
+}
+
+impl<'a> Merge<'a> {
     fn run(mut self) -> Vec<Span> {
-        self.alias_sources();
-        self.accessors();
-        self.accessors_a_def_hides();
         self.class_variable_seeds();
         self.visibility_markers();
-        self.statements();
+        let mut callable = Callable::of(&self);
+        let copied = self.copied_defs();
+        for step in self.steps(copied) {
+            match step {
+                Step::Defines(method) => {
+                    self.taken.push(method.name_span);
+                    callable.defined(&method);
+                    self.give(method);
+                }
+                Step::Runs(call) => self.statement(call, &mut callable),
+            }
+        }
         self.taken
+    }
+
+    /// The block's steps, in the order it takes them: each sees the class
+    /// as those before it left it.
+    fn steps(&self, copied: Vec<MethodDef>) -> Vec<Step<'a>> {
+        let Block { part, body, written, .. } = self.block;
+        // The walk applies `private_class_method` to the methods it knows, and not to a `class_attribute`'s; and an
+        // `alias_method` to the first method of the name, where a later one may have replaced it.
+        let again = |s: &&Expr| {
+            alias_names(s).is_some() || matches!(&*s.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "private_class_method")
+        };
+        let written: Vec<&Expr> = written.iter().filter(again).collect();
+        let walked = |m: &MethodDef| written.iter().any(|s| s.span.contains(m.name_span));
+        let mut calls: Vec<&Expr> = body.unknown_calls.iter().filter(|c| part.contains(c.span)).chain(written.iter().copied()).collect();
+        calls.sort_by_key(|c| c.span.start);
+        calls.dedup_by_key(|c| c.span);
+        let mut steps: Vec<(u32, Step<'a>)> = self
+            .accessors()
+            .filter(|m| !walked(m))
+            .chain(self.accessors_a_def_hides())
+            .chain(copied)
+            .map(|m| (m.name_span.start, Step::Defines(m)))
+            .chain(calls.into_iter().map(|c| (c.span.start, Step::Runs(c))))
+            .collect();
+        steps.sort_by_key(|(at, _)| *at);
+        steps.into_iter().map(|(_, step)| step).collect()
     }
 
     fn class(&self) -> &LibraryClass {
@@ -496,8 +535,8 @@ impl Merge<'_> {
         &mut self.app.library_classes[self.i]
     }
 
-    /// Whether a block that ran before this one gave the class `span`.
-    fn from_earlier_block(&self, span: Span) -> bool {
+    /// Whether a block gave the class `span`: this one so far, or one before it.
+    fn from_a_block(&self, span: Span) -> bool {
         self.app.block_position(&self.class().name, span).is_some()
     }
 
@@ -508,8 +547,7 @@ impl Merge<'_> {
             && !span.is_synthetic()
             && span.file == at.file
             && span.start > at.start
-            && !self.block.part.contains(span)
-            && !self.from_earlier_block(span)
+            && !self.from_a_block(span)
     }
 
     fn is_def(&self, m: &MethodDef) -> bool {
@@ -525,47 +563,32 @@ impl Merge<'_> {
         };
         let own = self.class().methods[k].name_span;
         let at = self.block.at;
-        let stands = if self.block.part.contains(own) {
-            // Of two the block itself defines, the later one.
-            own.start > m.name_span.start
-        } else {
-            // The class's own, written below the `include` or where the order isn't read.
-            (own.is_synthetic() || own.file != at.file || own.start >= at.start) && !self.from_earlier_block(own)
-        };
+        // The class's own, written below the `include` or where the order isn't read. One a block gave ran before this.
+        let stands = (own.is_synthetic() || own.file != at.file || own.start >= at.start) && !self.from_a_block(own);
         if !stands {
             self.class_mut().methods[k] = m;
         }
     }
 
-    /// What each `alias_method` names before the block defines anything: its
-    /// accessors are given ahead of its statements, and one written below
-    /// the alias may take the name.
-    fn alias_sources(&mut self) {
-        for call in &self.block.body.unknown_calls {
-            if let Some((_, from)) = alias_names(call).filter(|_| self.block.part.contains(call.span)) {
-                let found = aliased(self.app, self.i, self.line, self.block.at, &from, self.constants);
-                self.before.push((call.span, found));
-            }
-        }
+    /// The block's `def`s an earlier pass has copied onto the class, taken
+    /// off it: each is there only from its own step on.
+    fn copied_defs(&mut self) -> Vec<MethodDef> {
+        let (part, defs) = (self.block.part, self.block.defs);
+        self.class_mut().methods.extract_if(.., |m| part.contains(m.name_span) && defs.iter().any(|d| d.contains(m.name_span))).collect()
     }
 
     /// The methods the block's `attr_*`, `cattr_*` and `class << self` make.
-    fn accessors(&mut self) {
-        let body = self.block.body;
-        for method in &body.methods {
-            // A class-side accessor on a controller's or model's class is those passes' own.
-            let theirs = self.line.framework && method.receiver == MethodReceiver::Class;
-            if theirs || self.is_def(method) || !self.block.part.contains(method.name_span) {
-                continue;
-            }
-            self.taken.push(method.name_span);
-            self.give(method.clone());
-        }
+    fn accessors(&self) -> impl Iterator<Item = MethodDef> + '_ {
+        // A class-side accessor on a controller's or model's class is those passes' own.
+        let theirs = |m: &MethodDef| self.line.framework && m.receiver == MethodReceiver::Class;
+        self.block.body.methods.iter().filter(move |m| !theirs(m) && !self.is_def(m) && self.block.part.contains(m.name_span)).cloned()
     }
 
     /// The walk keeps a block's `def` over an `attr_*` of the name wherever
     /// each stands; the later one is the class's.
-    fn accessors_a_def_hides(&mut self) {
+    fn accessors_a_def_hides(&self) -> Vec<MethodDef> {
+        let class = &self.class().name;
+        let mut out = Vec::new();
         for stmt in self.block.written {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*stmt.node else { continue };
             let (reader, writer) = match method.as_str() {
@@ -575,19 +598,13 @@ impl Merge<'_> {
                 _ => continue,
             };
             for name in args.iter().filter_map(symbol) {
-                let class = self.class().name.clone();
-                let reader = reader.then(|| super::library_class::synth_attr_reader(&class, name, MethodReceiver::Instance));
-                let writer = writer.then(|| super::library_class::synth_attr_writer(&class, name, MethodReceiver::Instance));
-                for mut accessor in reader.into_iter().chain(writer) {
-                    let hidden = self.block.body.methods.iter().any(|m| m.name == accessor.name && m.receiver == accessor.receiver && self.is_def(m));
-                    if hidden {
-                        accessor.name_span = stmt.span;
-                        self.taken.push(stmt.span);
-                        self.give(accessor);
-                    }
-                }
+                let reader = reader.then(|| super::library_class::synth_attr_reader(class, name, MethodReceiver::Instance));
+                let writer = writer.then(|| super::library_class::synth_attr_writer(class, name, MethodReceiver::Instance));
+                let hidden = |a: &MethodDef| self.block.body.methods.iter().any(|m| m.name == a.name && m.receiver == a.receiver && self.is_def(m));
+                out.extend(reader.into_iter().chain(writer).filter(hidden).map(|accessor| MethodDef { name_span: stmt.span, ..accessor }));
             }
         }
+        out
     }
 
     /// `mattr_*`'s seeds: a synthesized `@@name = …` has no place, so the
@@ -618,38 +635,25 @@ impl Merge<'_> {
         }
     }
 
-    /// The statements that run on the class, in order.
-    fn statements(&mut self) {
-        let Block { part, body, written, .. } = self.block;
-        // The walk applies `private_class_method` to the methods it knows, and not to a `class_attribute`'s.
-        let markers = written.iter().filter(|s| matches!(&*s.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "private_class_method"));
-        let mut calls: Vec<&Expr> = body.unknown_calls.iter().filter(|c| part.contains(c.span)).chain(markers).collect();
-        calls.sort_by_key(|c| c.span.start);
-        calls.dedup_by_key(|c| c.span);
-        let mut callable = Callable::of(self);
-        for call in calls {
-            if self.line.framework && !matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if THREAD_DECLS.contains(&method.as_str())) {
-                continue;
-            }
-            if matches!(&*call.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }) {
-                self.taken.push(call.span);
-                self.class_mut().class_ivar_initializers.push(call.clone());
-            } else if let Some((to, from)) = alias_names(call) {
-                let below = |m: &MethodDef| self.block.part.contains(m.name_span) && m.name_span.start > call.span.start;
-                let source = aliased(self.app, self.i, self.line, self.block.at, &from, self.constants)
-                    .filter(|m| !below(m))
-                    .or_else(|| self.before.iter().find(|(span, _)| *span == call.span).and_then(|(_, m)| m.clone()));
-                let Some(source) = source else { continue };
-                let mut copy = super::library_class::copy_aliased_method(&source, to.as_str());
-                copy.name_span = call.span;
-                self.taken.push(call.span);
-                self.give(copy);
-            } else if callable.takes(self.app, call) {
-                self.taken.push(call.span);
-                // Not by `==`, which leaves the span out: a block may write one statement twice.
-                if !self.class().unknown_calls.iter().any(|c| c.span == call.span && c == call) {
-                    self.class_mut().unknown_calls.push(call.clone());
-                }
+    /// A statement that runs on the class.
+    fn statement(&mut self, call: &Expr, callable: &mut Callable) {
+        if self.line.framework && !matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if THREAD_DECLS.contains(&method.as_str())) {
+            return;
+        }
+        if matches!(&*call.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }) {
+            self.taken.push(call.span);
+            self.class_mut().class_ivar_initializers.push(call.clone());
+        } else if let Some((to, from)) = alias_names(call) {
+            let Some(source) = aliased(self.app, self.i, self.line, self.block.at, &from, self.constants) else { return };
+            let mut copy = super::library_class::copy_aliased_method(&source, to.as_str());
+            copy.name_span = call.span;
+            self.taken.push(call.span);
+            self.give(copy);
+        } else if callable.takes(self.app, call) {
+            self.taken.push(call.span);
+            // Not by `==`, which leaves the span out: a block may write one statement twice.
+            if !self.class().unknown_calls.iter().any(|c| c.span == call.span && c == call) {
+                self.class_mut().unknown_calls.push(call.clone());
             }
         }
     }
@@ -670,6 +674,15 @@ struct Callable {
 }
 
 impl Callable {
+    /// The block gave the class `method`, which a later statement may call.
+    fn defined(&mut self, method: &MethodDef) {
+        if method.receiver == MethodReceiver::Class {
+            self.answered.insert(method.name.clone());
+            self.mixed.remove(&method.name);
+            self.unsure.remove(&method.name);
+        }
+    }
+
     fn of(merge: &Merge<'_>) -> Self {
         let (app, lc) = (&*merge.app, merge.class());
         let module_methods = |module: &ClassId| -> HashSet<Symbol> {
@@ -692,7 +705,7 @@ impl Callable {
                 unsure.insert(name);
             }
         }
-        let extended = lc.unknown_calls.iter().filter(|c| merge.from_earlier_block(c.span)).filter_map(|c| extended_methods(app, c)).flatten();
+        let extended = lc.unknown_calls.iter().filter(|c| merge.from_a_block(c.span)).filter_map(|c| extended_methods(app, c)).flatten();
         unsure.extend(extended.filter(|name| mixed.contains(name)));
         let attributes = lc.unknown_calls.iter().filter_map(super::hook_class_attribute::class_attribute_names).flatten().collect();
         Callable { answered, mixed, unsure, attributes }
