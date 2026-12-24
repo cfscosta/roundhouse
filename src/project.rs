@@ -4717,6 +4717,12 @@ fn target_files_inner(
             emit::diagnostics::push(diagnostic);
         }
     }
+    // Not in `check`: the CRuby and JRuby trees reopen `Hash`, so the call they are given runs.
+    if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
+        for diagnostic in crate::lower::deep_merge::diagnose(app) {
+            emit::diagnostics::push(diagnostic);
+        }
+    }
     report_json_store(app, target);
     report_attribute_casts(app, target);
     report_render_modes(app, target);

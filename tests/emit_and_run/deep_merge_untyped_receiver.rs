@@ -121,14 +121,17 @@ fn a_form_with_no_safe_answer_is_an_error() {
         ("  def self.view(given, more)\n    given.deep_merge(more)\n  end\n", "statically typed as a Hash"),
         ("  def self.view(given)\n    given.deep_merge({ a: 1 }) { |_key, old, _new| old }\n  end\n", "no-block"),
     ] {
-        let errors = app(body).check_errors();
+        let (_tree, errors) = app(body).emit(BuildTarget::Spinel);
         assert!(matches!(errors.as_slice(), [e] if e.contains(detail)), "{body}\n{errors:#?}");
+        // CRuby's tree has `Hash#deep_merge`.
+        let (_tree, errors) = app(body).emit(BuildTarget::Ruby);
+        assert!(errors.is_empty(), "{body}\n{errors:#?}");
     }
 }
 
 #[test]
 fn a_column_with_its_own_writer_is_no_json_write() {
     let own = "  def settings=(value)\n    super(value.transform_values(&:to_s))\n  end\n\n  def paint\n    self.settings = (settings || {}).deep_merge({ color: 1 })\n    save!\n  end\n";
-    let errors = app(own).check_errors();
+    let (_tree, errors) = app(own).emit(BuildTarget::Spinel);
     assert!(errors.iter().any(|e| e.contains("decoded JSON value")), "{errors:#?}");
 }
