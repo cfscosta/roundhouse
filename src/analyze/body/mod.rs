@@ -2215,10 +2215,17 @@ impl<'a> BodyTyper<'a> {
         let rooted = owner.first().is_some_and(|s| s.as_str().is_empty());
         let owner_suffix = written_class_id(owner);
         let mut candidates: Vec<ClassId> = Vec::new();
+        let enclosing_id = match ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref()) {
+            Some(Ty::Class { id, args }) if id.0.as_str() == "Class" => match args.first() {
+                Some(Ty::Class { id, .. }) => Some(id.0.as_str()),
+                _ => None,
+            },
+            Some(Ty::Class { id, .. }) => Some(id.0.as_str()),
+            _ => None,
+        };
         if !rooted
-            && let Some(Ty::Class { id, .. }) = ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref())
+            && let Some(mut prefix) = enclosing_id
         {
-            let mut prefix = id.0.as_str();
             loop {
                 candidates.push(ClassId(Symbol::from(format!("{prefix}::{}", owner_suffix.0.as_str()))));
                 match prefix.rsplit_once("::") {

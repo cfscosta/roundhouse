@@ -2745,7 +2745,16 @@ impl Analyzer {
             let owner = if lc.is_file_constants() { ClassId(Symbol::from("Object")) } else { lc.name.clone() };
             for (name, value) in &lc.constants {
                 let self_ty = Ty::Class { id: owner.clone(), args: vec![].into() };
-                let id = declaration_id(name, value);
+                let id = declaration_id(name, value).or_else(|| {
+                    matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. }))
+                        .then(|| {
+                            rubydex::model::ids::declaration_id_from_lookup_name(&format!(
+                                "{}::{}",
+                                owner.0.as_str(),
+                                name.as_str()
+                            ))
+                        })
+                });
                 entries.push((self_ty, name.clone(), id, value.clone(), true));
             }
         }
