@@ -333,6 +333,9 @@ fn build_library_class(
     if let Some(p) = &params_param {
         request_params_to_local(&mut rewritten, p);
     }
+    if let Some(names) = partial_key.as_ref().and_then(|k| partials.run_time.get(k)) {
+        bare_reads_to_locals(&mut rewritten, names);
+    }
     // A partial's `local_assigns[:x]` is its parameter `x`, nil when
     // the caller did not pass it — the ERB lowering's reading.
     if is_partial {
@@ -389,6 +392,12 @@ fn build_library_class(
         bound_names: std::rc::Rc::new({
             let mut names = crate::det::HashSet::default();
             collect_local_names(&rewritten, &mut names);
+            names.extend(method.params.iter().map(|p| p.name.clone()));
+            names
+        }),
+        own_locals: std::rc::Rc::new({
+            let mut names = crate::det::HashSet::default();
+            collect_names(&rewritten, false, &mut names);
             names.extend(method.params.iter().map(|p| p.name.clone()));
             names
         }),
@@ -721,6 +730,7 @@ struct Ctx {
     /// `merge_hash0`), its assignments and block parameters. A
     /// generated local is named apart from these (`fresh_local`).
     bound_names: std::rc::Rc<crate::det::HashSet<Symbol>>,
+    own_locals: std::rc::Rc<crate::det::HashSet<Symbol>>,
     /// Every name `fresh_local` has handed out for this template, so
     /// two generated locals are never given the same name.
     allocated: std::rc::Rc<std::cell::RefCell<crate::det::HashSet<Symbol>>>,
@@ -4812,9 +4822,17 @@ fn partial_call_with(
                     if let Some((iv, _)) = ivars.and_then(|ivs| ivs.iter().find(|(_, q)| q == p)) {
                         return var_ref(ctx.partials.ivar_param(ctx.partial_key.as_ref(), iv));
                     }
+                    // Not nil: with no local, the partial's bare name is a helper's or a `NameError`.
+                    let unbound = ctx.partials.run_time.get(&key).and_then(|names| names.iter().find(|(_, q)| q == p)).map(
+                        |(name, _)| {
+                            // Not the bare name where it is a local here, which the partial does not see.
+                            let recv = ctx.own_locals.contains(p).then(|| Expr::new(Span::synthetic(), ExprNode::SelfRef));
+                            send(recv, name.as_str(), Vec::new(), None, false)
+                        },
+                    );
                     match locals.iter().position(|(k, _)| binds(k, p)) {
                         Some(i) => locals.remove(i).1,
-                        None if dyn_locals.is_empty() => nil_lit(),
+                        None if dyn_locals.is_empty() => unbound.unwrap_or_else(nil_lit),
                         None => {
                             let local = fresh_local(&format!("jb_local{n}_{p}"), ctx);
                             let assign = |value: Expr| {
@@ -4823,7 +4841,6 @@ fn partial_call_with(
                                     ExprNode::Assign { target: LValue::Var { id: VarId(0), name: local.clone() }, value },
                                 )
                             };
-                            bind.push(assign(nil_lit()));
                             // The name a caller passes for this parameter:
                             // `class` for `class_` (`safe_local`).
                             let raw = p
@@ -4832,15 +4849,24 @@ fn partial_call_with(
                                 .filter(|r| crate::naming::safe_local(r) == p.as_str())
                                 .unwrap_or(p.as_str())
                                 .to_string();
-                            for (k, v) in dyn_locals {
-                                bind.push(Expr::new(
+                            let given = |k: &Symbol, v: &Symbol, otherwise: Expr| {
+                                Expr::new(
                                     Span::synthetic(),
                                     ExprNode::If {
                                         cond: send(Some(var_ref(k.clone())), "==", vec![lit_str(raw.clone())], None, false),
                                         then_branch: assign(var_ref(v.clone())),
-                                        else_branch: seq(Vec::new()),
+                                        else_branch: otherwise,
                                     },
-                                ));
+                                )
+                            };
+                            match unbound {
+                                Some(unbound) => {
+                                    bind.push(dyn_locals.iter().fold(assign(unbound), |rest, (k, v)| given(k, v, rest)));
+                                }
+                                None => {
+                                    bind.push(assign(nil_lit()));
+                                    bind.extend(dyn_locals.iter().map(|(k, v)| given(k, v, seq(Vec::new()))));
+                                }
                             }
                             var_ref(local)
                         }
@@ -4861,7 +4887,9 @@ fn partial_call_with(
 /// order — a `json.partial!` locals key, the `as:` of a collection or
 /// one-record render, the record's own name for `json.partial!
 /// @record` — then the `local_assigns[:x]` keys the partial reads that
-/// no call passes, then the ivars of its closure. Rails binds a partial's locals by those names, never by the
+/// no call passes, then the names it reads bare when a call passes it a
+/// local under a run-time key (`run_time`), then the ivars of its
+/// closure. Rails binds a partial's locals by those names, never by the
 /// partial's file name, so two callers that pass different keys give
 /// the partial one parameter per key, each caller passing nil for the
 /// keys it does not. A partial no template renders by a recognized call
@@ -4897,6 +4925,7 @@ pub(crate) struct PartialParams {
     /// call (`collect_mentioned_names`): a local a call passes that is
     /// not among them is never read.
     names: crate::det::HashMap<(String, String), crate::det::HashSet<Symbol>>,
+    run_time: crate::det::HashMap<(String, String), Vec<(Symbol, Symbol)>>,
     /// Every jbuilder partial's path (`jbuilder_partial_paths`), which a
     /// path built at run time is matched against.
     paths: Vec<String>,
@@ -4934,6 +4963,7 @@ fn partial_params(app: &App) -> PartialParams {
         }
     }
     let mut out = PartialParams { closures, stems, paths: jbuilder_partial_paths(&views), ..Default::default() };
+    let run_time = run_time_keyed_partials(&views, &out.stems, &out.paths);
     for v in &views {
         let (dir, base) = split_view_name(v.name.as_str());
         let Some(stem) = base.strip_prefix('_') else { continue };
@@ -4947,6 +4977,17 @@ fn partial_params(app: &App) -> PartialParams {
             if !names.contains(&n) {
                 names.push(n);
             }
+        }
+        if run_time.contains(&key) {
+            let mut read = Vec::new();
+            for n in bare_local_reads(&v.body) {
+                let param = Symbol::from(crate::naming::safe_local(n.as_str()));
+                if !names.contains(&param) {
+                    names.push(param.clone());
+                    read.push((n, param));
+                }
+            }
+            out.run_time.insert(key.clone(), read);
         }
         if names.is_empty() {
             let arg_name = infer_view_arg(stem, dir, true, &known_models);
@@ -4989,6 +5030,74 @@ fn partial_params(app: &App) -> PartialParams {
         out.ivars.insert(key, ivars);
     }
     out
+}
+
+fn run_time_keyed_partials(views: &[&View], stems: &PartialStems, paths: &[String]) -> crate::det::HashSet<(String, String)> {
+    fn walk(e: &Expr, visit: &mut dyn FnMut(&Expr)) {
+        if let ExprNode::Send { recv: Some(recv), block: None, .. } = &*e.node {
+            if is_json_receiver(recv) {
+                if let JbStmt::PartialDynamic { path, dyn_locals, .. } = classify(e) {
+                    if !dyn_locals.is_empty() {
+                        visit(path);
+                    }
+                }
+            }
+        }
+        e.node.for_each_child(&mut |c| walk(c, visit));
+    }
+    let mut out = crate::det::HashSet::default();
+    for v in views {
+        let (dir, _) = split_view_name(v.name.as_str());
+        walk(&v.body, &mut |path| {
+            for candidate in dynamic_partial_candidates(path, dir, paths) {
+                let (mod_path, method) = partial_target(&candidate, dir, stems);
+                out.insert(partial_key(&mod_path, &method));
+            }
+        });
+    }
+    out
+}
+
+fn bare_local_reads(body: &Expr) -> Vec<Symbol> {
+    // Not parameters: a call would run them ahead of the partial, or the lowering reads them by name.
+    const NOT_A_LOCAL: &[&str] = &[
+        "abort", "binding", "caller", "exit", "fail", "gets", "json", "lambda", "local_assigns", "local_variables", "loop",
+        "params", "proc", "puts", "raise", "rand", "sleep", "yield",
+    ];
+    fn walk(e: &Expr, reads: &mut Vec<Symbol>, own: &mut Vec<Symbol>) {
+        match &*e.node {
+            ExprNode::Send { recv: None, method, args, block: None, parenthesized: false } if args.is_empty() => {
+                let name = method.as_str();
+                let route = name.ends_with("_url") || name.ends_with("_path");
+                if is_plain_method_name(name) && !name.ends_with(['?', '!']) && !route && !NOT_A_LOCAL.contains(&name) && !reads.contains(method) {
+                    reads.push(method.clone());
+                }
+            }
+            ExprNode::Var { name, .. } | ExprNode::Assign { target: LValue::Var { name, .. }, .. } => own.push(name.clone()),
+            ExprNode::Defined { operand } => {
+                if let ExprNode::Send { recv: None, method, .. } = &*operand.node {
+                    own.push(method.clone());
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, reads, own));
+    }
+    let (mut reads, mut own) = (Vec::new(), Vec::new());
+    walk(body, &mut reads, &mut own);
+    reads.retain(|n| !own.contains(n));
+    reads
+}
+
+// Not left as a call: the emitters would take it for the helper of that name.
+fn bare_reads_to_locals(e: &mut Expr, names: &[(Symbol, Symbol)]) {
+    if let ExprNode::Send { recv: None, method, args, block: None, parenthesized: false } = &*e.node {
+        if let Some((_, param)) = names.iter().find(|(n, _)| args.is_empty() && n == method) {
+            *e.node = ExprNode::Var { id: VarId(0), name: param.clone() };
+            return;
+        }
+    }
+    e.node.for_each_child_mut(&mut |c| bare_reads_to_locals(c, names));
 }
 
 /// Whether a template's every render is a non-empty value: a lone
@@ -5199,6 +5308,10 @@ pub(crate) fn jbuilder_ivar_closures(
 /// parameter name takes none of them. A `for` loop needs no arm: it
 /// ingests as plain assignments around an `each`.
 fn collect_local_names(e: &Expr, out: &mut crate::det::HashSet<Symbol>) {
+    collect_names(e, true, out);
+}
+
+fn collect_names(e: &Expr, bare: bool, out: &mut crate::det::HashSet<Symbol>) {
     let mut patterns = Vec::new();
     match &*e.node {
         ExprNode::Var { name, .. }
@@ -5225,7 +5338,7 @@ fn collect_local_names(e: &Expr, out: &mut crate::det::HashSet<Symbol>) {
         ExprNode::MatchPredicate { pattern, .. } | ExprNode::MatchRequired { pattern, .. } => {
             pattern.bound_names(&mut patterns);
         }
-        ExprNode::Send { recv: None, method, args, .. } if args.is_empty() => {
+        ExprNode::Send { recv: None, method, args, .. } if bare && args.is_empty() => {
             out.insert(method.clone());
         }
         ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => {
@@ -5238,7 +5351,7 @@ fn collect_local_names(e: &Expr, out: &mut crate::det::HashSet<Symbol>) {
         _ => {}
     }
     out.extend(patterns);
-    e.node.for_each_child(&mut |c| collect_local_names(c, out));
+    e.node.for_each_child(&mut |c| collect_names(c, bare, out));
 }
 
 /// Every name `e` reads as a local or calls without a receiver, with

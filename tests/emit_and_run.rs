@@ -22132,6 +22132,8 @@ mod jbuilder_block_next;
 mod jbuilder_late_values;
 #[path = "emit_and_run/jbuilder_partial_empty_value.rs"]
 mod jbuilder_partial_empty_value;
+#[path = "emit_and_run/jbuilder_partial_run_time_key.rs"]
+mod jbuilder_partial_run_time_key;
 #[path = "support/jbuilder_dynamic_partial.rs"]
 mod jbuilder_dynamic_partial;
 #[path = "emit_and_run/jbuilder_dynamic_partial.rs"]
