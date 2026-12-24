@@ -38,7 +38,7 @@ pub fn app() -> Overlay {
 }
 
 pub const SCRIPT: &str = r#"article = Article.create!(title: "extremes", body: "long enough a body")
-ids = [["a", "x"], ["b", "y"], ["a", "z"]].map { |name, text| article.comments.create!(commenter: name, body: text).id }
+ids = [["a", "x"], ["b", "y"], ["a", "z"]].map { |name, text| Comment.create!(article_id: article.id, commenter: name, body: text).id }
 raise "maximum: #{article.next_after("a")}" unless article.next_after("a") == ids[2] + 1
 raise "none: #{article.next_after("zz")}" unless article.next_after("zz") == 1
 raise "minimum: #{article.first_of("a")}" unless article.first_of("a") == ids[0]
