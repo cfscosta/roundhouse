@@ -66,6 +66,7 @@ pub(crate) mod source_gem_autoload;
 mod metal_actions;
 mod uncalled_definers;
 mod job_class_lookup;
+mod schema_conditions;
 mod settled_conditionals;
 mod dry_monads;
 mod dry_validation;
@@ -91,6 +92,7 @@ mod json_response_config;
 mod active_job_config;
 mod caches_page;
 mod boot_program;
+mod seed_helpers;
 mod engine_config;
 mod engine_helpers;
 mod interpolated_renders;
@@ -103,6 +105,7 @@ mod controller_class_methods;
 mod controller_delegates;
 mod active_model_super;
 mod queue_adapter_reader;
+mod included_blocks;
 mod library_concern_items;
 mod unreached_gem_modules;
 mod gem_load_program;
@@ -304,6 +307,7 @@ pub(crate) fn rails_application_class() -> crate::dialect::LibraryClass {
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),

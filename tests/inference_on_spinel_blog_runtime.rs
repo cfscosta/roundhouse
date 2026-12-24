@@ -715,7 +715,7 @@ fn untyped_subexpressions_baseline() {
     // (+2 in active_record/relation.rb), so an unsaved record is
     // `IS NULL` as in Rails.
     // MEASURED 1470 on an unsaved record in a uuid IN list (1467): the
-    // list's untyped elements reach `uuid_record_key` (+3 in
+    // list's untyped elements reach `record_key` (+3 in
     // active_record/relation.rb), so the record is the list's nil arm.
     // MEASURED 1471 on merging main 2d9d16d0c (1465) with the uuid casts'
     // +6 (1470 less 1464), which add up.
@@ -858,7 +858,12 @@ fn untyped_subexpressions_baseline() {
     // +2 on body-error guards so deferred touch flushes run inside a protected inner `ensure`
     // before outer savepoint release / `COMMIT` cleanup.
     // +3 with `restore_attributes` over a declared default (active_record/).
-    const CEILING: usize = 1740;
+    // +1 on the list of an owner with no id (`_null_without` in active_record/relation.rb): its `key` is unseeded here;
+    // relation.rbs types it.
+    // +9 on validation context options (`save(validate:, context:)`, `save!(validate:, context:)`,
+    // `valid?(context = nil)`, `invalid?(context = nil)`, `validate!(context = nil)`, `validation_context`)
+    // in `active_record/connection.rb`; `connection.rbs` types them for the RBS-paired gate.
+    const CEILING: usize = 1750;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

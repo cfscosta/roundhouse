@@ -1936,7 +1936,7 @@ impl AssocRegistry {
     /// that reader is the one Rails calls. A method defined under a name the app computes may be any of them that the
     /// name's texts allow, on a record of the class that defines it. On CRuby a record also answers for itself, stubs
     /// included, as the program runs (`_reader_replaced?`).
-    fn own_readers(&self, app: &crate::App) -> crate::det::HashSet<(ClassId, Symbol)> {
+    pub(super) fn own_readers(&self, app: &crate::App) -> crate::det::HashSet<(ClassId, Symbol)> {
         use crate::dialect::ModelBodyItem;
         /// The calls whose block has the `self` around them. Any other may run its block on another object.
         const LOOPS: &[&str] = &["each", "each_key", "each_pair", "each_value", "each_with_index", "map", "times"];
@@ -3967,7 +3967,7 @@ fn is_relation_expr(e: &Expr, ctx: &Ctx, locals: &Locals) -> bool {
             }
             let hop = is_relation_chain_method(name)
                 || crate::catalog::is_relation_context_builder(name)
-                || matches!(name, "where_scope" | "preloaded" | "_inversed_from" | "skip_preloading!" | "page" | "per");
+                || matches!(name, "where_scope" | "_null_without" | "preloaded" | "_inversed_from" | "skip_preloading!" | "page" | "per");
             hop && is_relation_expr(r, ctx, locals)
         }
         _ => false,
@@ -4350,6 +4350,25 @@ pub(crate) fn counted_terminal(method: &Symbol, args: &[Expr], block: Option<&Ex
         .map(Symbol::from)
 }
 
+/// The first mention of an association's `owner` in an answer that names it
+/// many times over, and what every later one reads. Rails reads it once, and
+/// an owner that is a call (`Author.first`, a has_one reader, a helper) is
+/// read once here too: its first mention assigns it to a local
+/// (`(owner = …).is_a?`). The local is named by the call's place, as
+/// `memoize_finder_owner`'s: no other call assigns it.
+fn owner_read_once(owner: &Expr, aname: &Symbol, span: crate::span::Span) -> (Expr, Expr) {
+    if owner_repeats_safely(owner) {
+        return (owner.clone(), owner.clone());
+    }
+    let name = Symbol::from(format!("__rh_{aname}_{}_owner", span.start));
+    let mut bound = syn(span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
+    bound.ty = owner.ty.clone();
+    let target = crate::expr::LValue::Var { id: crate::ident::VarId(0), name };
+    let mut assign = syn(span, ExprNode::Assign { target, value: owner.clone() });
+    assign.ty = owner.ty.clone();
+    (assign, bound)
+}
+
 /// `@room` names the model `Room` — the naming convention
 /// `apply_route_param_lowering`'s third signal and the view lowerer's
 /// `ivar_ty` already commit to, used here as the middle rung between a
@@ -4477,6 +4496,21 @@ pub(crate) fn owner_name_class(owner: &Expr) -> Option<ClassId> {
         _ => return None,
     };
     Some(ClassId(Symbol::from(crate::naming::camelize(name).as_str())))
+}
+
+/// `<attrs>.except(:a, …)`, or `attrs` when there is nothing to leave out.
+fn except_keys(span: crate::span::Span, attrs: Expr, names: &[Symbol]) -> Expr {
+    if names.is_empty() {
+        return attrs;
+    }
+    let args = names.iter().map(|name| syn(span, ExprNode::Lit { value: Literal::Sym { value: name.clone() } })).collect();
+    syn(span, ExprNode::Send { recv: Some(attrs), method: Symbol::from("except"), args, block: None, parenthesized: true })
+}
+
+/// `<attrs>.merge(entries)`.
+fn merge_last(span: crate::span::Span, attrs: Expr, entries: Vec<(Expr, Expr)>) -> Expr {
+    let args = vec![syn(span, ExprNode::Hash { entries, kwargs: true })];
+    syn(span, ExprNode::Send { recv: Some(attrs), method: Symbol::from("merge"), args, block: None, parenthesized: true })
 }
 
 /// The `(owner model, target, foreign key)` a `<owner>.<has_many>` read
@@ -4669,6 +4703,7 @@ fn build_association_seed(
         ExprNode::Send { method, .. } if method.as_str() == "id"
     );
     let guard_sql = format!("{} IS NOT NULL", fk.as_str());
+    let key = syn(span, ExprNode::Lit { value: Literal::Sym { value: fk.clone() } });
     let fk_hash = syn(
         span,
         ExprNode::Hash {
@@ -4708,6 +4743,21 @@ fn build_association_seed(
                         value: Literal::Str { value: guard_sql },
                     },
                 )],
+                block: None,
+                parenthesized: true,
+            },
+        );
+    } else {
+        // An owner not saved yet has no `id`: its list is empty
+        // (`null_scope?` in Rails), where `fk: nil` would find the rows of
+        // nobody. The relation looks at the key it was just given: naming
+        // the owner here would run it once more.
+        seed = syn(
+            span,
+            ExprNode::Send {
+                recv: Some(seed),
+                method: Symbol::from("_null_without"),
+                args: vec![key],
                 block: None,
                 parenthesized: true,
             },
@@ -6904,6 +6954,16 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 ),
                             };
                             let preset: Vec<(Expr, Expr)> = std::iter::once(fk_entry).chain(type_entry.clone()).collect();
+                            // With the key (not the owner) as the preset, a caller's `<belongs_to>: other` would be assigned
+                            // after the column and win. Rails sets the owner's key last, so it is dropped.
+                            let dropped = if inverse.is_none() {
+                                ctx.assocs.belongs_to_names_for_fk(&target, &fk)
+                            } else {
+                                Vec::new()
+                            };
+                            let names_owner = |key: &Expr| {
+                                matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if dropped.contains(value))
+                            };
                             let merged: Option<Vec<Expr>> = if args.is_empty() {
                                 Some(vec![syn(
                                     span,
@@ -6911,8 +6971,13 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 )])
                             } else if args.len() == 1 {
                                 match &*args[0].node {
-                                    ExprNode::Hash { entries, kwargs: true } => {
+                                    ExprNode::Hash { entries, kwargs: true }
+                                        // Not `evaluates_without_effects`, whose `merge` may be the app's: this value is not run at all.
+                                        if entries.iter().all(|(k, v)| !names_owner(k) || matches!(&*v.node,
+                                            ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } | ExprNode::SelfRef)) =>
+                                    {
                                         let mut entries = entries.clone();
+                                        entries.retain(|(k, _)| !names_owner(k));
                                         entries.extend(preset.clone());
                                         Some(vec![syn(
                                             span,
@@ -6980,6 +7045,11 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                     ExprNode::Array { .. }
                                     | ExprNode::Splat { .. }
                                     | ExprNode::KeywordSplat { .. } => None,
+                                    // Not the literal without that entry: its value runs code, which Ruby runs too.
+                                    ExprNode::Hash { entries, kwargs: true } => {
+                                        let hash = syn(span, ExprNode::Hash { entries: entries.clone(), kwargs: false });
+                                        Some(vec![merge_last(span, except_keys(span, hash, &dropped), preset.clone())])
+                                    }
                                     _ if ctx.controller_body => None,
                                     // The owner is read after the value
                                     // here, before it in Ruby: only a
@@ -7000,47 +7070,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                         None
                                     }
                                     _ => {
-                                        // With the key (not the owner) as the
-                                        // preset, a caller's `<belongs_to>:
-                                        // other` would be assigned after the
-                                        // column and win. Rails sets the
-                                        // owner's key last, so it is dropped.
-                                        let mut attrs = args[0].clone();
-                                        let dropped = if inverse.is_none() {
-                                            ctx.assocs.belongs_to_names_for_fk(&target, &fk)
-                                        } else {
-                                            Vec::new()
-                                        };
-                                        if !dropped.is_empty() {
-                                            attrs = syn(
-                                                span,
-                                                ExprNode::Send {
-                                                    recv: Some(attrs),
-                                                    method: Symbol::from("except"),
-                                                    args: dropped
-                                                        .into_iter()
-                                                        .map(|name| {
-                                                            syn(span, ExprNode::Lit { value: Literal::Sym { value: name } })
-                                                        })
-                                                        .collect(),
-                                                    block: None,
-                                                    parenthesized: true,
-                                                },
-                                            );
-                                        }
-                                        Some(vec![syn(
-                                            span,
-                                            ExprNode::Send {
-                                                recv: Some(attrs),
-                                                method: Symbol::from("merge"),
-                                                args: vec![syn(
-                                                    span,
-                                                    ExprNode::Hash { entries: preset.clone(), kwargs: true },
-                                                )],
-                                                block: None,
-                                                parenthesized: true,
-                                            },
-                                        )])
+                                        Some(vec![merge_last(span, except_keys(span, args[0].clone(), &dropped), preset.clone())])
                                     }
                                 }
                             } else {
@@ -7164,6 +7194,9 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             _ => None,
                         };
                         if is_scope || is_chain || is_term || assoc_cm.is_some() || extracted.is_some() {
+                            // `foreign_key: :parent` names the other side's association, and `where` asks its column:
+                            // the seed's guard looks for the key under that name.
+                            let fk = ctx.assocs.belongs_to_fk(&target, &fk).cloned().unwrap_or(fk);
                             let seed = build_association_seed(
                                 span, &target, fk, owner_id, type_entry.clone(), ir, aname,
                                 assoc_cm.is_some(), inverse.is_some(),
@@ -7199,22 +7232,8 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             // search can list.
                             if let Some(model) = counted_model {
                                 let ty = expr.ty.clone();
-                                // The answer names the owner many times over. Rails reads it once, and an owner
-                                // that is a call (`Author.first`, a has_one reader, a helper) is read once here too:
-                                // its first mention, the condition's first operand, which always runs, assigns it to
-                                // a local (`(owner = …).is_a?`), and every other mention reads that local. The local
-                                // is named by the call's place, as `memoize_finder_owner`'s: no other call assigns it.
-                                let (first, rest) = if owner_repeats_safely(ir) {
-                                    (ir.clone(), ir.clone())
-                                } else {
-                                    let name = Symbol::from(format!("__rh_{aname}_{}_owner", span.start));
-                                    let mut bound = syn(span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
-                                    bound.ty = ir.ty.clone();
-                                    let target = crate::expr::LValue::Var { id: crate::ident::VarId(0), name };
-                                    let mut assign = syn(span, ExprNode::Assign { target, value: ir.clone() });
-                                    assign.ty = ir.ty.clone();
-                                    (assign, bound)
-                                };
+                                // The condition's first operand, which always runs, is the owner's first mention.
+                                let (first, rest) = owner_read_once(ir, aname, span);
                                 let read = |m: String| put(span, Some(rest.clone()), Symbol::from(m), vec![], None, false);
                                 let either = |op, left, right| {
                                     syn(span, ExprNode::BoolOp { op, surface: crate::expr::BoolOpSurface::Symbol, left, right })
@@ -7264,6 +7283,18 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                     None,
                                     true,
                                 );
+                                return None;
+                            }
+                            // `first(n)` and `last(n)` too, with their count.
+                            if held
+                                && let Some(counted) = counted_terminal(&method, &args, block.as_ref())
+                                && matches!(counted.as_str(), "first_n" | "last_n")
+                            {
+                                let (first, rest) = owner_read_once(ir, aname, span);
+                                let mut seed = seed;
+                                replace_owner(&mut seed, ir, &rest);
+                                let with_count = std::iter::once(seed).chain(args).collect();
+                                *expr = put(span, Some(first), Symbol::from(format!("__{aname}_{counted}")), with_count, None, true);
                                 return None;
                             }
                             if let Some(aname) = extracted {

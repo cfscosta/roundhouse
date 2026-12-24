@@ -266,6 +266,13 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
     },
 ];
 
+/// The no-argument rows that name nothing but an inflection. Not `classify` or `foreign_key`: a reflection answers those
+/// too, so a receiver of no settled type may be one.
+pub(crate) const INFLECTION_ONLY_NAMES: &[&str] = &[
+    "humanize", "titleize", "titlecase", "underscore", "demodulize", "singularize", "upcase_first", "downcase_first",
+    "camelize", "camelcase", "dasherize", "deconstantize", "strip_heredoc",
+];
+
 /// Model methods and unknown model-body expressions. A block-form
 /// callback spliced from a concern is still `Unknown` here (lobsters'
 /// `after_initialize` / `TypeID.new(self.class.to_s.parameterize)`).

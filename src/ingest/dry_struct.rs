@@ -329,6 +329,7 @@ fn expand_nested(
                 includes: Vec::new(),
                 include_spans: Vec::new(),
                 include_statements: Vec::new(),
+                ran: Vec::new(),
                 methods: Vec::new(),
                 nullable_columns: Vec::new(),
                 unopened_name_segments: Vec::new(),
@@ -430,6 +431,7 @@ fn inline_attributes_from(app: &mut App, parent_of: &HashMap<String, Option<Stri
         }
         for (ci, ui, calls) in rewrites.into_iter().rev() {
             app.library_classes[ci].unknown_calls.splice(ui..=ui, calls);
+            crate::class_body::record(&mut app.library_classes[ci]);
         }
     }
 }

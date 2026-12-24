@@ -106,6 +106,17 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
         Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: ClassId(Symbol::from("ActiveRecord::Column")), args: vec![].into() }) }
     });
     base.class_methods.entry(Symbol::from("column_names")).or_insert_with(|| Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
+    base.class_methods.entry(Symbol::from("attribute_names")).or_insert_with(|| Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
+    base.class_methods.entry(Symbol::from("quoted_table_name")).or_insert(Ty::Str);
+    let raw_conn = classes.entry(ClassId(Symbol::from("ActiveRecord::RawConnection"))).or_default();
+    raw_conn.instance_methods.entry(Symbol::from("busy_handler_timeout=")).or_insert(Ty::Int);
+    raw_conn.instance_methods.entry(Symbol::from("busy_timeout=")).or_insert(Ty::Int);
+    raw_conn.instance_methods.entry(Symbol::from("busy_handler_timeout")).or_insert(Ty::Union {
+        variants: vec![Ty::Int, Ty::Nil].into(),
+    });
+    let type_val = classes.entry(ClassId(Symbol::from("ActiveRecord::Type::Value"))).or_default();
+    type_val.instance_methods.entry(Symbol::from("deserialize")).or_insert(Ty::Untyped);
+    type_val.instance_methods.entry(Symbol::from("cast")).or_insert(Ty::Untyped);
     const BASE: &str = include_str!("../../../runtime/ruby/active_record/base.rbs");
     const KEYS: &str = include_str!("../../../runtime/spinel/active_record_attribute_keys.rbs");
     let id = ClassId(Symbol::from("ActiveRecord::Base"));
@@ -850,12 +861,30 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
 
     let quoted = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Quoted")), args: vec![].into() };
     let case_node = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Case")), args: vec![].into() };
+    let pred_and_alias: Vec<(&str, Ty)> = vec![
+        ("eq", arel_node.clone()),
+        ("not_eq", arel_node.clone()),
+        ("gt", arel_node.clone()),
+        ("gteq", arel_node.clone()),
+        ("lt", arel_node.clone()),
+        ("lteq", arel_node.clone()),
+        ("in", arel_node.clone()),
+        ("not_in", arel_node.clone()),
+        ("matches", arel_node.clone()),
+        ("as", sql_literal.clone()),
+        ("to_s", Ty::Str),
+        ("to_sql", Ty::Str),
+    ];
+    let mut sql_lit_methods = pred_and_alias.clone();
+    for agg in ["count", "sum", "minimum", "maximum", "average"] {
+        sql_lit_methods.push((agg, arel_node.clone()));
+    }
     register_node(classes, "Arel::Nodes", &[("build_quoted", quoted.clone())], &[]);
-    register_node(classes, "Arel::Nodes::Node", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
-    register_node(classes, "Arel::Nodes::SqlLiteral", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
+    register_node(classes, "Arel::Nodes::Node", &[], &pred_and_alias);
+    register_node(classes, "Arel::Nodes::SqlLiteral", &[], &sql_lit_methods);
     register_node(classes, "Arel::Nodes::Quoted", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
     register_node(classes, "Arel::Nodes::Not", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
-    register_node(classes, "Arel::Nodes::NamedFunction", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
+    register_node(classes, "Arel::Nodes::NamedFunction", &[], &pred_and_alias);
     // An ordering's `expr` is what it sorts by: the column's attribute
     // for a term `relation.order_values` builds from a Symbol or Hash,
     // or the SQL literal an app ordering wraps
@@ -878,20 +907,19 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ],
         );
     }
-    register_node(classes, "Arel::Nodes::Predicate", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
-    register_node(classes, "Arel::Nodes::Grouping", &[], &[("expr", Ty::Untyped), ("to_s", Ty::Str), ("to_sql", Ty::Str)]);
-    register_node(
-        classes,
-        "Arel::Nodes::Case",
-        &[],
-        &[
-            ("when", case_node.clone()),
-            ("then", case_node.clone()),
-            ("else", case_node),
-            ("to_s", Ty::Str),
-            ("to_sql", Ty::Str),
-        ],
-    );
+    let mut predicate_methods = pred_and_alias.clone();
+    for comb in ["and", "or", "not"] {
+        predicate_methods.push((comb, arel_node.clone()));
+    }
+    register_node(classes, "Arel::Nodes::Predicate", &[], &predicate_methods);
+    let mut grouping_methods = pred_and_alias.clone();
+    grouping_methods.push(("expr", Ty::Untyped));
+    register_node(classes, "Arel::Nodes::Grouping", &[], &grouping_methods);
+    let mut case_methods = pred_and_alias;
+    case_methods.push(("when", case_node.clone()));
+    case_methods.push(("then", case_node.clone()));
+    case_methods.push(("else", case_node));
+    register_node(classes, "Arel::Nodes::Case", &[], &case_methods);
 
     // `Model.arel_table` → table; `table[:col]` → attribute. A table
     // also delegates query-builder calls to a select manager
@@ -911,25 +939,36 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     for pred in [
         "eq", "not_eq", "in", "not_in", "gt", "gteq", "lt", "lteq",
         "matches", "does_not_match", "between", "eq_any", "in_any",
-        "asc", "desc", "count", "sum", "minimum", "maximum", "average",
+        "asc", "desc", "count", "sum", "minimum", "maximum", "average", "as",
     ] {
         arel_attribute.instance_methods.insert(Symbol::from(pred), arel_node.clone());
     }
     arel_attribute.instance_methods.insert(Symbol::from("name"), Ty::Str);
+    arel_attribute.instance_methods.insert(Symbol::from("to_s"), Ty::Str);
+    arel_attribute.instance_methods.insert(Symbol::from("to_sql"), Ty::Str);
     classes.insert(ClassId(Symbol::from("Arel::Attribute")), arel_attribute);
 
-    // `Arel::Node` boolean combinators chain into nodes; `where(node)`
-    // already accepts any argument type.
+    // `Arel::Node` boolean combinators, predicates, and aggregates chain into nodes;
+    // `where(node)` already accepts any argument type.
     let mut arel_node_cls = ClassInfo::default();
-    for m in ["and", "or", "not"] {
+    for m in [
+        "and", "or", "not",
+        "eq", "not_eq", "gt", "gteq", "lt", "lteq", "in", "not_in", "matches",
+        "count", "sum", "minimum", "maximum", "average", "as",
+    ] {
         arel_node_cls.instance_methods.insert(Symbol::from(m), arel_node.clone());
     }
+    arel_node_cls.instance_methods.insert(Symbol::from("to_s"), Ty::Str);
+    arel_node_cls.instance_methods.insert(Symbol::from("to_sql"), Ty::Str);
     classes.insert(ClassId(Symbol::from("Arel::Node")), arel_node_cls);
 
-    // `relation.arel` / `Model.arel` → select manager; `.exists` →
+    // `relation.arel` / `Model.arel` → select manager; `.exists` / `.as` →
     // node; further builder calls stay on the manager.
     let mut arel_select = ClassInfo::default();
     arel_select.instance_methods.insert(Symbol::from("exists"), arel_node.clone());
+    arel_select.instance_methods.insert(Symbol::from("as"), sql_literal);
+    arel_select.instance_methods.insert(Symbol::from("to_s"), Ty::Str);
+    arel_select.instance_methods.insert(Symbol::from("to_sql"), Ty::Str);
     for m in ["where", "project", "join", "on", "group", "order", "take", "skip"] {
         arel_select.instance_methods.insert(Symbol::from(m), arel_select_mgr.clone());
     }

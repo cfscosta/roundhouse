@@ -119,6 +119,8 @@ pub(super) enum RegexRecipePart {
 
 #[derive(Default)]
 pub(in crate::ingest) struct EnumConstants {
+    /// What would answer a model's `column_names.include?` otherwise than its table does.
+    pub(in crate::ingest) column_exceptions: crate::ingest::schema_conditions::Exceptions,
     values: crate::det::HashMap<String, EnumConstant>,
     /// [`Names`] of `values`' keys, with how many keys that was: names are
     /// only ever added, so the count says whether it is still current.
@@ -255,6 +257,22 @@ impl EnumConstants {
         std::rc::Rc::new(found)
     }
 
+    /// `class` and every class and module recorded above it, or None where one of them includes what no source names.
+    pub(in crate::ingest) fn ancestry_of(&self, class: &str) -> Option<crate::det::HashSet<String>> {
+        let ancestry = self.resolved_ancestry(&self.names());
+        let mut pending = vec![class.to_string()];
+        let mut seen = crate::det::HashSet::default();
+        while let Some(owner) = pending.pop() {
+            if ancestry.unknown.contains(&owner) {
+                return None;
+            }
+            if seen.insert(owner.clone()) {
+                pending.extend(ancestry.edges.get(&owner).into_iter().flatten().cloned());
+            }
+        }
+        Some(seen)
+    }
+
     fn resolved_ancestry(&self, names: &Names) -> std::rc::Rc<ResolvedAncestry> {
         let state = (self.values.len(), self.ancestor_edges.len(), self.unknown_ancestors.len());
         if let Some((counted, resolved)) = &*self.resolved_ancestry.borrow() {
@@ -309,6 +327,47 @@ impl EnumConstants {
     /// must not fold it from a built-in table, whichever way it is spelled.
     pub(in crate::ingest) fn top_level_names(&self) -> std::rc::Rc<crate::det::HashSet<String>> {
         self.names().top_level.clone()
+    }
+
+    /// Qualified names of classes/modules declared with `class`/`module` in
+    /// certain positions across the app and never written via `NAME = ...`
+    /// or reached by reflective/rebinding taint. Each distinct canonical name
+    /// refers to a distinct Ruby `Class` or `Module` object.
+    pub(in crate::ingest) fn distinct_class_names(&self) -> std::rc::Rc<crate::det::HashSet<String>> {
+        if self.reflected.contains("Object") {
+            return std::rc::Rc::new(Default::default());
+        }
+        let mut out = crate::det::HashSet::default();
+        for (name, table) in &self.owner_consts {
+            if table.is_none()
+                || self.write_counts.contains_key(name)
+                || !matches!(self.values.get(name), Some(EnumConstant::Namespace))
+                || !self.namespace_chain_valid(name)
+            {
+                continue;
+            }
+            let last = name.rsplit("::").next().unwrap_or(name.as_str());
+            if self.foreign_rebinding_taint.contains(last) || self.reflected.contains(last) {
+                continue;
+            }
+            let mut ancestor = name.as_str();
+            let mut blocked = false;
+            while let Some((parent, _)) = ancestor.rsplit_once("::") {
+                let p_last = parent.rsplit("::").next().unwrap_or(parent);
+                if self.write_counts.contains_key(parent)
+                    || self.reflected.contains(p_last)
+                    || self.foreign_rebinding_taint.contains(p_last)
+                {
+                    blocked = true;
+                    break;
+                }
+                ancestor = parent;
+            }
+            if !blocked {
+                out.insert(name.clone());
+            }
+        }
+        std::rc::Rc::new(out)
     }
 
     /// The names of the constants recorded so far. Every model class asks,

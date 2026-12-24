@@ -199,7 +199,10 @@ module Db
     # one process queue on the write permit (`exec`) and never reach
     # this; it is for a writer in ANOTHER process (a clustered Puma
     # sibling, a console, a migration).
-    db.busy_handler_timeout = 5000
+    busy_timeout = 5000
+    # >>> generated: database-timeout
+    # <<< generated: database-timeout
+    db.busy_handler_timeout = busy_timeout
     # The app's SQL functions (`create_function` / `create_aggregate`
     # in an initializer), per connection as Rails' adapter registers
     # them. Defined only when the app has some (runtime/sql_functions.rb
@@ -470,13 +473,7 @@ module Db
 
   def self.note_data_write(sql)
     return nil if sql.nil?
-    # A bound blob may carry a NUL. Splitting that as UTF-8 raises
-    # ArgumentError and aborts the write. The first word is ASCII
-    # either way; anything else is a real write.
-    bytes = sql.to_s.b
-    bytes = bytes.sub(/\A[ \t\r\n]+/, "")
-    word = bytes.split(" ".b, 2).first.to_s.upcase
-    return nil if word == "BEGIN" || word == "COMMIT" || word == "ROLLBACK" || word == "SAVEPOINT" || word == "RELEASE" || word == "END"
+    return nil unless txn_word(sql).nil?
     @write_generation = write_generation + 1
     nil
   end
@@ -916,11 +913,7 @@ module Db
     # Any exec is (per the Db contract) DDL or a write — Rails
     # invalidates the whole query cache on write; so do we.
     complete_before_write(sql)
-    Fiber[:rh_qc_gen] = qc_generation + 1
-    # The slot, not `own_qcache`: a write made by a fiber or a thread the
-    # request started still empties the cache the request reads through.
-    qcache = Fiber[:rh_qcache]
-    qcache.clear unless qcache.nil?
+    empty_query_cache
     conn = sql == "BEGIN" && !in_lease? ? reserve_txn_connection : current_dbh
     # A write can't run inside the request's read snapshot: if another
     # connection committed since the snapshot began, SQLite refuses the
@@ -934,7 +927,8 @@ module Db
         begin
           yield(conn, sql)
         ensure
-          release_permit if sql == "ROLLBACK" || (sql == "COMMIT" && !conn.transaction_active?)
+          word = txn_word(sql)
+          release_permit if word == "ROLLBACK" || ((word == "COMMIT" || word == "END") && !conn.transaction_active?)
         end
       elsif conn.transaction_active?
         # Inside a transaction that began WITHOUT the permit (its wait
@@ -961,6 +955,8 @@ module Db
         end
       end
     ensure
+      # Again: another thread sharing the cache can read the old rows while the write runs.
+      empty_query_cache
       release_txn_pin_if_idle(conn)
     end
   end
@@ -1453,6 +1449,8 @@ module Db
     # (`release_open_statements`).
     Fiber[:rh_qcache_owner] = Fiber.current
     Fiber[:rh_qcache] = {}
+    # Shared, not an integer in the slot: a child thread copies the slot, and its write must reach this fiber's captures.
+    Fiber[:rh_qc_gen] = [Object.new]
   end
 
   # This fiber's query cache, or nil. Fiber storage is copied into a
@@ -1473,6 +1471,20 @@ module Db
   # these bindings do not expose it, so the leading verb decides (past any
   # leading comments), and for a CTE the verb after its definitions.
   QC_LEADING_TRIVIA = %r{\A(?:\s+|/\*.*?\*/|--[^\n]*(?:\n|\z))*}m
+  # Atomic, unlike QC_LEADING_TRIVIA: more follows it here, and backtracking over a long run of spaces is exponential.
+  SQL_TRIVIA = %r{(?>(?:\s+|/\*.*?\*/|--[^\n]*(?:\n|\z))*)}m
+  TXN_WORD = /\A#{SQL_TRIVIA}(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i
+  ROLLBACK_TO = /\A#{SQL_TRIVIA}ROLLBACK\b#{SQL_TRIVIA}(?:TRANSACTION\b#{SQL_TRIVIA})?TO\b/i
+
+  def self.txn_word(sql)
+    # Bytes: a bound value may hold invalid UTF-8, which a regexp refuses.
+    raw = sql.to_s.b
+    word = raw[TXN_WORD, 1]
+    return nil if word.nil?
+    word = word.upcase
+    word == "ROLLBACK" && raw.match?(ROLLBACK_TO) ? "ROLLBACK TO" : word
+  end
+
   QC_WRITE_VERB = /\A(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|ROLLBACK)\b/i
   # Quoted literals, quoted identifiers and comments, whose words are not verbs.
   QC_NOT_SQL_WORDS = %r{'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|/\*.*?\*/|--[^\n]*}m
@@ -1500,20 +1512,24 @@ module Db
   end
 
   # A prepared write (a ROLLBACK too) first completes this fiber's partial
-  # replays and marks the ones reading on from an open statement stale, as
-  # `Db.write` does.
+  # replays and marks the ones reading on from an open statement stale, and
+  # empties the query cache, as `Db.write` does.
   def self.note_prepared_write(sql)
     is_write = write_sql?(sql)
     if is_write
       Fiber[:rh_exec_rowid] = nil
       Fiber[:rh_exec_changes] = nil
     end
+    return nil if !is_write
     partials = own_partials(false)
-    return nil if partials.nil? || partials.empty? || !is_write
-    # A ROLLBACK runs even when a completion fails, as through `Db.write`.
-    raw = sql.to_s
-    raw = raw.b unless raw.valid_encoding?
-    complete_before_write(raw.sub(QC_LEADING_TRIVIA, ""))
+    if !partials.nil? && !partials.empty?
+      # A ROLLBACK runs even when a completion fails, as through `Db.write`.
+      raw = sql.to_s
+      raw = raw.b unless raw.valid_encoding?
+      complete_before_write(raw.sub(QC_LEADING_TRIVIA, ""))
+    end
+    empty_query_cache
+    nil
   end
 
 
@@ -1522,12 +1538,21 @@ module Db
   ensure
     # Off even when a completion raised, as the Spinel shim's `qc_end`.
     Fiber[:rh_qcache] = nil
+    Fiber[:rh_qc_gen] = nil
   end
 
-  # Writes this fiber has made, for `finalize` to tell a capture a write
-  # crossed.
   def self.qc_generation
-    Fiber[:rh_qc_gen] || 0
+    gen = Fiber[:rh_qc_gen]
+    gen.nil? ? nil : gen[0]
+  end
+
+  # The slots, not `own_qcache`: a write by a fiber or thread the request started must reach the request's cache too.
+  def self.empty_query_cache
+    gen = Fiber[:rh_qc_gen]
+    # A new object, not a count: two threads adding to one count can lose a write.
+    gen[0] = Object.new unless gen.nil?
+    qcache = Fiber[:rh_qcache]
+    qcache.clear unless qcache.nil?
   end
 
   # A replay handle over a cached result. One whose result is partial (the
@@ -1719,7 +1744,7 @@ module Db
       return replay_handle(hit, sql)
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
-    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
+    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
     conn  = current_dbh
     begin_snapshot(conn)
     cache = conn.instance_variable_get(:@rh_stmt_cache)
@@ -1738,7 +1763,7 @@ module Db
         stmt = conn.prepare(sql)
       rescue StandardError
         if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-          ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+          ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
         end
         raise
       end
@@ -1752,7 +1777,7 @@ module Db
           stmt = conn.prepare(sql)
         rescue StandardError
           if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
           end
           raise
         end
@@ -1762,7 +1787,7 @@ module Db
           stmt = conn.prepare(sql)
         rescue StandardError
           if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
           end
           raise
         end
@@ -1804,7 +1829,7 @@ module Db
       end
     end
     handle = { stmt: stmt, row: nil, cached: cached, capture: nil, open: open, sql: sql }
-    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if t0
+    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0 if t0
     open[stmt] = handle
     handle[:capture] = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation } if !qcache.nil? && !parameterized
     handle
@@ -1858,19 +1883,19 @@ module Db
       return replay_handle(hit, sql)
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
-    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
+    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
     conn = current_dbh
     begin_snapshot(conn)
     begin
       stmt = conn.prepare(sql)
     rescue StandardError
       if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-        ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+        ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
       end
       raise
     end
     handle = statement_handle(open_statements(conn), stmt, sql, false, !qcache.nil? && !parameterized)
-    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if t0
+    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0 if t0
     handle
   end
 
@@ -1928,12 +1953,14 @@ module Db
       note_prepared_write(entry[:sql])
     end
     if entry[:sql_spent]
-      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
       begin
         row = entry[:stmt].step
-      ensure
-        entry[:sql_spent] += Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+      rescue Exception
+        entry[:sql_spent] += Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0
+        raise
       end
+      entry[:sql_spent] += Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0
       flush_statement_timing(entry) if row.nil?
     else
       row = entry[:stmt].step
@@ -1971,6 +1998,89 @@ module Db
     end
     Db.raise_statement_error(error.message, error.is_a?(SQLite3::BusyException)) if error.is_a?(SQLite3::Exception)
     raise error
+  end
+
+  def self._current_row(handle)
+    handle[:row]
+  end
+
+  def self._stmt_columns(handle)
+    if (r = handle[:replay])
+      r[:names]
+    else
+      handle[:stmt].columns
+    end
+  end
+
+  def self._stmt_types(handle)
+    if (r = handle[:replay])
+      r[:types]
+    else
+      stmt = handle[:stmt]
+      stmt && stmt.respond_to?(:types) ? stmt.types : nil
+    end
+  end
+
+  def self._row_int(v)
+    v.to_i
+  end
+
+  def self._row_int_opt(v)
+    v.nil? ? nil : v.to_i
+  end
+
+  def self._row_float(v)
+    v.to_f
+  end
+
+  def self._row_float_opt(v)
+    v.nil? ? nil : v.to_f
+  end
+
+  def self._row_bool(v)
+    v.to_i != 0
+  end
+
+  def self._row_bool_opt(v)
+    v.nil? ? nil : v.to_i != 0
+  end
+
+  def self._row_text(v)
+    return "" if v.nil?
+    s = v.is_a?(String) ? v : v.to_s
+    if s.encoding == Encoding::BINARY
+      utf8 = s.dup.force_encoding(Encoding::UTF_8)
+      return utf8 if utf8.valid_encoding?
+    end
+    s
+  end
+
+  def self._row_text_opt(v)
+    return nil if v.nil?
+    s = v.is_a?(String) ? v : v.to_s
+    if s.encoding == Encoding::BINARY
+      utf8 = s.dup.force_encoding(Encoding::UTF_8)
+      return utf8 if utf8.valid_encoding?
+    end
+    s
+  end
+
+  def self._row_binary(v)
+    v.nil? ? "" : v.to_s
+  end
+
+  def self._row_binary_opt(v)
+    v.nil? ? nil : v.to_s
+  end
+
+  def self._row_value(v, col_type)
+    if v.is_a?(String) && v.encoding == Encoding::BINARY
+      unless col_type && col_type.to_s.casecmp?("blob")
+        utf8 = v.dup.force_encoding(Encoding::UTF_8)
+        return utf8 if utf8.valid_encoding?
+      end
+    end
+    v
   end
 
   def self.column_int(handle, i)
@@ -2091,7 +2201,7 @@ module Db
         # A capture a write crossed holds rows from both sides of it;
         # Rails' cache never sees those (the write empties it after the
         # read), so it is not published.
-        if !qcache.nil? && !qcache.key?(c[:sql]) && c[:gen] == qc_generation
+        if !qcache.nil? && !qcache.key?(c[:sql]) && c[:gen].equal?(qc_generation)
           qcache[c[:sql]] = c
         end
       end
@@ -2241,9 +2351,10 @@ module Db
   end
 
   def self.flush_statement_timing(entry)
-    spent = entry[:sql_spent]
-    return if spent.nil?
+    spent_ns = entry[:sql_spent]
+    return if spent_ns.nil?
     entry[:sql_spent] = nil
+    spent = spent_ns / 1_000_000_000.0
     sql = entry[:sql]
     if write_sql?(sql)
       conn = current_dbh

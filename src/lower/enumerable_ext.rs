@@ -555,13 +555,17 @@ fn ground_untyped_pluck(expr: &mut Expr) -> bool {
     let span = expr.span;
     let ExprNode::Send { recv, method, args, parenthesized, .. } = &mut *expr.node else { return false };
     let Some(receiver) = recv.as_ref() else { return false };
-    if args.is_empty() || !matches!(receiver.ty.as_ref(), None | Some(Ty::Untyped | Ty::Var { .. })) {
+    if args.is_empty()
+        || !(matches!(receiver.ty.as_ref(), None | Some(Ty::Untyped | Ty::Var { .. })) || receiver.ty.as_ref().is_some_and(crate::analyze::is_param_value))
+    {
         return false;
     }
+    // Not `pluck`: the request's Hashes are keyed by Strings here, where Rails' Parameters take a Symbol as well.
+    let helper = if receiver.ty.as_ref().is_some_and(crate::analyze::is_param_value) { "pluck_param" } else { "pluck" };
     let receiver = recv.take().expect("checked above");
     *recv = Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] }));
     args.insert(0, receiver);
-    *method = Symbol::from("pluck");
+    *method = Symbol::from(helper);
     *parenthesized = true;
     true
 }

@@ -43,6 +43,8 @@ require_relative "active_support_number_helper"
 #
 # Other objects use Rails' optional `empty?` protocol. Their `to_s`
 # says nothing about blankness and may even return nil.
+# Not left to whichever file loads first: `module JSON` below reads to the require pass as the program's own JSON, so it writes `require "json"` nowhere (project.rs `bundled_require_gaps`).
+require "json"
 require_relative "json_builder"
 
 module ActiveSupport
@@ -432,7 +434,24 @@ module ActiveSupport
     full = error.message
     unless name == "base"
       human = names.key?(name) ? names[name].to_s : humanize(name.tr(".", "_"))
-      full = before + human + between + error.message + after
+      key = name.include?("[") ? name.gsub(/\[\d+\]/, "") : name
+      dot = key.rindex(".")
+      if !dot.nil?
+        ns_key = "__format." + key[0, dot].to_s + ".*"
+        if names.key?("__format." + key)
+          full = interpolate(names["__format." + key].to_s, { "attribute" => human, "message" => error.message })
+        elsif names.key?(ns_key)
+          full = interpolate(names[ns_key].to_s, { "attribute" => human, "message" => error.message })
+        else
+          full = before + human + between + error.message + after
+        end
+      elsif names.key?("__format." + key)
+        full = interpolate(names["__format." + key].to_s, { "attribute" => human, "message" => error.message })
+      elsif names.key?("__format")
+        full = interpolate(names["__format"].to_s, { "attribute" => human, "message" => error.message })
+      else
+        full = before + human + between + error.message + after
+      end
     end
     errors << full
     details << ActiveRecord::ErrorDetail.new(name, error.kind, error.message, full, error.symbolic, error.optionless)
@@ -485,7 +504,24 @@ module ActiveSupport
     implied += 1 if options.key?("__value")
     full = text
     unless name == "base"
-      full = before + human + between + text + after
+      key = name.include?("[") ? name.gsub(/\[\d+\]/, "") : name
+      dot = key.rindex(".")
+      if !dot.nil?
+        ns_key = "__format." + key[0, dot].to_s + ".*"
+        if overrides.key?("__format." + key)
+          full = interpolate(overrides["__format." + key].to_s, { "attribute" => human, "message" => text })
+        elsif overrides.key?(ns_key)
+          full = interpolate(overrides[ns_key].to_s, { "attribute" => human, "message" => text })
+        else
+          full = before + human + between + text + after
+        end
+      elsif overrides.key?("__format." + key)
+        full = interpolate(overrides["__format." + key].to_s, { "attribute" => human, "message" => text })
+      elsif overrides.key?("__format")
+        full = interpolate(overrides["__format"].to_s, { "attribute" => human, "message" => text })
+      else
+        full = before + human + between + text + after
+      end
     end
     ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.length == implied)
   end
@@ -769,6 +805,25 @@ module ActiveSupport
     return list.map { |element| keys.map { |key| element[key] } } if keys.length > 1
 
     list.map { |element| element[keys[0]] }
+  end
+
+  def self.pluck_param(list, *keys)
+    raise NoMethodError, "undefined method 'pluck' for #{list.nil? ? "nil" : "an instance of #{list.class}"}" unless list.is_a?(Array)
+    return list.map { |element| keys.map { |key| param_item(element, key) } } if keys.length > 1
+
+    list.map { |element| param_item(element, keys[0]) }
+  end
+
+  def self.param_item(element, key)
+    element.is_a?(Hash) && key.is_a?(Symbol) ? element[key.to_s] : element[key]
+  end
+
+  # `compact_blank` on a request parameter, an Array or a Hash as the request had it.
+  def self.compact_blank(value)
+    return value.reject { |item| blank?(item) } if value.is_a?(Array)
+    return value.reject { |_key, item| blank?(item) } if value.is_a?(Hash)
+
+    raise NoMethodError, "undefined method 'compact_blank' for #{value.nil? ? "nil" : "an instance of #{value.class}"}"
   end
 
   # The receiver-first forms of ActiveSupport's Array, String, Hash and Integer methods (`lower::core_ext_calls`).

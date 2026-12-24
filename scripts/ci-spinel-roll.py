@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -96,7 +97,30 @@ def judge(failed_before, on_candidate, on_baseline):
     return "shared", ""
 
 
-def shard_verdict(directory, kind, shard):
+STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ")
+COLOUR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def said_by(log, kind, name):
+    path = Path(log)
+    if not path.is_file():
+        return ""
+    lines = [STAMP.sub("", COLOUR.sub("", line)) for line in path.read_text(errors="replace").splitlines()]
+    # Not the whole log: a shard runs many tests, and another one's refusal would be quoted for this one.
+    if kind == "toolchain":
+        starts = [i for i, line in enumerate(lines) if line.startswith(f"thread '{name}'")]
+        ends = lambda i: next((j for j in range(i + 1, len(lines)) if lines[j].startswith(("thread '", "test "))), len(lines))
+    else:
+        starts = [i for i, line in enumerate(lines) if line.strip() in (f"##[group]{name}", f"::group::{name}")]
+        ends = lambda i: next((j for j in range(i + 1, len(lines)) if lines[j].startswith(("##[endgroup]", "::endgroup::"))), len(lines))
+    for start in starts:
+        # Not a block with nothing of the compiler's in it: a test that failed its own assertion has no sentence to quote.
+        if quoted := said_in(lines[start + 1 : ends(start)], last=False):
+            return quoted
+    return ""
+
+
+def shard_verdict(directory, kind, shard, logs=None):
     found = {key: [] for key in HEADINGS}
     label = f"{kind} shard {shard}"
     summary_path = Path(directory) / f"{kind}-{shard}.json"
@@ -109,6 +133,9 @@ def shard_verdict(directory, kind, shard):
     )
     for name in summary["failed"] + summary["unsettled"]:
         key, note = judge(name in summary["failed"], candidate.get(name), baseline.get(name))
+        # Not the name alone: what the compiler refused is what says whether the change is Spinel's to make or this repository's.
+        if key == "regressions" and note == "failed" and logs and (quoted := said_by(Path(logs) / f"{kind}-{shard}.log", kind, name)):
+            note = quoted
         found[key].append(f"`{name}` ({label})" + (f": {note}" if note else ""))
     for name in summary["unchecked"]:
         found["undetermined"].append(f"`{name}` ({label}): not run again, more than {MAX_SUSPECTS} failed in this shard")
@@ -150,17 +177,92 @@ def work_verdict(directory):
     return "regressions", f"compile work on real-blog grew {(ratio - 1) * 100:.1f}%" + (f" (most in {most})" if most else ""), line
 
 
-def verdict(directory, shards, lanes, candidate, baseline):
+def said(log):
+    path = Path(log)
+    return said_in(path.read_text(errors="replace").splitlines() if path.is_file() else [])
+
+
+# Not any line with "error" in it: a test's own assertion prints what it expected, and a response body may hold the word.
+TOOL_ERROR = re.compile(r"^(LLVM ERROR|error:|fatal error:)|\b(clang|gcc|cc|cc1|ld|collect2)(\+\+)?(-\d+)?: (fatal )?error:|: fatal error: ")
+
+
+def said_in(lines, last=True):
+    # Not the last line: make's own "Error 1" follows the compiler's sentence, which is what says what to change.
+    # Not the first line Spinel wrote either: its warnings come before a refusal, and a build that passes prints them too.
+    said_lines = [line.strip() for line in lines if "warning:" not in line and "the generated C is kept at" not in line]
+    told = [line for line in said_lines if "spinel: " in line]
+    at_a_line = [line for line in told if re.search(r"spinel: \S+:\d+: ", line)]
+    # Not "spinel: C compilation failed" before it: the C compiler's own line names the Ruby line the C came from.
+    c_errors = [line for line in said_lines if re.search(r"\S+:\d+: error: ", line)]
+    # Not make's "Error 1", nor Spinel's "C compilation failed" before the C compiler's own word: "LLVM ERROR: out of memory" is the one that says why.
+    errors = [line for line in said_lines if TOOL_ERROR.search(line)]
+    for found in (at_a_line, c_errors, errors, told):
+        if found:
+            return found[0][:300]
+    # Not for a test: its last line is its own, or a warning, and "failed" says more than either.
+    if not last:
+        return ""
+    return (lines[-1].strip()[:300] if lines else "no output")
+
+
+def read_campfire(directory):
+    directory = Path(directory)
+
+    def status(name):
+        path = directory / f"{name}.status"
+        text = path.read_text().strip() if path.is_file() else ""
+        return int(text) if text.lstrip("-").isdigit() else None
+
+    built = {}
+    for revision in REVISIONS:
+        code = status(revision)
+        # Not a failure: timeout(1) ends a build at its limit with 124, or 137 once it has to kill it, and a build that was stopped has not said whether it builds.
+        stopped = code in (124, 137)
+        built[revision] = None if code is None else {"ok": code == 0, "stopped": stopped, "said": "" if code == 0 else "stopped at the build's limit" if stopped else said(directory / f"{revision}.log")}
+    emitted = status("emit")
+    return {"emitted": None if emitted is None else emitted == 0, "emit_said": "" if emitted in (None, 0) else said(directory / "emit.log"), **built}
+
+
+def campfire_verdict(directory):
+    path = Path(directory) / "campfire.json"
+    if not path.is_file():
+        return "undetermined", "Campfire's build: no result"
+    built = json.loads(path.read_text())
+    if built.get("emitted") is None:
+        return "undetermined", "Campfire's build: the emit left no result"
+    if built["emitted"] is not True:
+        # Not the candidate's: the tree is roundhouse's to emit, before either compiler reads it.
+        return "shared", f"Campfire was not emitted, so neither revision built it: {built.get('emit_said') or 'no result'}"
+    candidate, baseline = built.get("candidate"), built.get("baseline")
+    if candidate is None:
+        return "undetermined", "Campfire's build: no result on the candidate"
+    if candidate["ok"]:
+        return None, ""
+    # Not shared: a pinned revision's build that was stopped, or never ran, has not shown that it fails too.
+    if baseline is None or baseline.get("stopped"):
+        why = "was not built" if baseline is None else "was stopped at the build's limit"
+        return "undetermined", f"Campfire does not build on the candidate, and {why} on the pinned revision: {candidate['said']}"
+    if baseline["ok"]:
+        return "regressions", f"Campfire's build: {candidate['said']}"
+    return "shared", f"Campfire's build: {candidate['said']}"
+
+
+def verdict(directory, shards, lanes, candidate, baseline, campfire=False, logs=None):
     found = {key: [] for key in HEADINGS}
     key, note, work_line = work_verdict(directory)
     if key:
         found[key].append(note)
+    # Not in every verdict: a roll before this job existed, and the tests of the rest, have no Campfire build to read.
+    if campfire:
+        key, note = campfire_verdict(directory)
+        if key:
+            found[key].append(note)
     for lane, result in lanes:
         if result != "success":
             # Not a regression: these lanes have no run on the pinned revision to be compared with.
             found["undetermined"].append(f"{lane}: {result or 'no result'}")
     for kind, shard in shards:
-        for key, items in shard_verdict(directory, kind, shard).items():
+        for key, items in shard_verdict(directory, kind, shard, logs).items():
             found[key].extend(items)
     advance = not found["regressions"] and not found["undetermined"]
     lines = [
@@ -196,11 +298,15 @@ def main():
     wor.add_argument("--candidate-log", required=True)
     wor.add_argument("--baseline-log", required=True)
     wor.add_argument("--out", required=True)
+    cam = sub.add_parser("campfire")
+    cam.add_argument("--dir", required=True)
     ver = sub.add_parser("verdict")
     ver.add_argument("--dir", required=True)
     ver.add_argument("--toolchain-shards", type=int, required=True)
     ver.add_argument("--framework-shards", required=True)
     ver.add_argument("--lane", action="append", default=[])
+    ver.add_argument("--campfire", action="store_true")
+    ver.add_argument("--logs")
     ver.add_argument("--candidate", required=True)
     ver.add_argument("--baseline", required=True)
     ver.add_argument("--out", required=True)
@@ -225,6 +331,11 @@ def main():
         for revision in REVISIONS:
             print(f"{revision}: {counted[revision]['units']} units")
         return 0
+    if args.command == "campfire":
+        built = read_campfire(args.dir)
+        (Path(args.dir) / "campfire.json").write_text(json.dumps(built))
+        print(json.dumps(built))
+        return 0
     if args.command in ("names", "limit"):
         summary = json.loads(Path(args.summary).read_text())
         if args.command == "limit":
@@ -240,7 +351,7 @@ def main():
     shards = [("toolchain", i) for i in range(args.toolchain_shards)]
     shards += [("framework", shard["shard"]) for shard in json.loads(args.framework_shards)]
     lanes = [tuple(lane.split("=", 1)) for lane in args.lane]
-    result, report = verdict(args.dir, shards, lanes, args.candidate, args.baseline)
+    result, report = verdict(args.dir, shards, lanes, args.candidate, args.baseline, campfire=args.campfire, logs=args.logs)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "verdict.json").write_text(json.dumps(result))

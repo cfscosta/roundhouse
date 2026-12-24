@@ -135,6 +135,8 @@ coverage, and test-result artifacts retain failure evidence without matrix
 output races. The runner and its contracts are
 [`ci-unit-tests.py`](../../scripts/ci-unit-tests.py) and
 [`ci_unit_tests_test.py`](../../tests/ci_unit_tests_test.py).
+Listing the archive's tests is stopped after four minutes and run once more; the
+log then shows where each stuck thread waited.
 
 ### Focus labels (narrow fix rounds)
 
@@ -217,12 +219,15 @@ and alone, gets a limit of its own; and the three together get 150 minutes. The 
 both hold:
 
 - no test fails on the candidate that passes on the pinned revision;
+- Campfire builds on the candidate, or does not build on the pinned
+  revision either (`spinel-roll (Campfire build)`, which builds it on the
+  pinned revision only when the candidate's build fails);
 - compiling real-blog does not take over a tenth more work on the candidate,
   in the units of Spinel's counting compiler (`build/spinel-work`), which do
   not depend on the runner;
 - nothing is left undecided: a shard that did not report, a ninth failure in
   one shard, a test the limit stopped on the pinned revision that did not
-  pass on the candidate either, compile work that was not counted, or a failed `spinel-build` or `spinel-compare` (those
+  pass on the candidate either, compile work that was not counted, a Campfire build without an answer, or a failed `spinel-build` or `spinel-compare` (those
   two have no second run).
 
 A test that fails on both revisions does not hold the pin: the failure is
@@ -256,7 +261,7 @@ test still runs each time: what is skipped is its compile, which is most of
 its seconds.
 
 `spinel-objects` gathers what the shards compiled into one store per Spinel
-revision, of at most 300 binaries, and drops those used longest ago. A pull
+revision, of at most 160 binaries, and drops those used longest ago. A pull
 request reads the store `main` saved and saves beside it only what it
 compiled itself (`ci-spinel-objects.py add`, `merge --base`), so a second
 push that leaves a test's tree as it was takes the first push's binary. It
@@ -292,6 +297,15 @@ for its inputs when the store is on (`scratch::dir_named`), not for the
 process. A command the wrapper does not know the outputs of (a flag outside
 its list, no `-o`) compiles as before. A roll's second run on the pinned revision compiles
 without the store, which holds the candidate's binaries.
+
+The stores are trimmed every quarter of an hour (`cache-trim.yml`,
+`scripts/ci-cache-trim.py`): a store of a Spinel revision that is not the
+pin, an hour after it was saved; a save that a newer one of the same
+store replaced; and what a pull request added, once it is closed. The
+repository's caches share 10 GB, and past it GitHub drops whichever was
+used longest ago. Each move of the pin left about 2 GB of stores that no
+run reads, and they pushed out caches every run reads (the Rust builds,
+the suites' recorded seconds).
 
 ### The C compiler in the Spinel lanes
 

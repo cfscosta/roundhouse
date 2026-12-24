@@ -27,33 +27,23 @@ fn app() -> emit_and_run::Overlay {
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
 }
 
-fn rb_files(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            rb_files(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rb") {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                out.push((path, text));
-            }
-        }
-    }
+/// The emitted class, by its path: the tree also carries the app's own file
+/// under `lib/`, which declares no namespace.
+fn emitted_addon(tree: &std::path::Path, namespace: &str) -> String {
+    let path = tree.join("app/models").join(namespace).join("addon.rb");
+    let addon = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("the addon is not in the Spinel tree: {}: {error}", path.display()));
+    assert!(addon.contains("::Addon"), "{} does not define the addon:\n{addon}", path.display());
+    addon
 }
 
 #[test]
 fn a_class_the_runtime_defines_under_a_reopened_namespace_is_not_declared_a_module() {
     let (tree, errors) = app().emit(BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
-    let mut files = Vec::new();
-    rb_files(&tree, &mut files);
-    let (path, addon) = files
-        .iter()
-        .find(|(_, text)| text.contains("Addon"))
-        .expect("the addon is in the Spinel tree");
+    let addon = emitted_addon(&tree, "action_text/attachables/missing_attachable");
     assert!(
         !addon.lines().any(|l| l.trim() == "module ActionText::Attachables::MissingAttachable"),
-        "{} declares the runtime's class a module:\n{addon}",
-        path.display()
+        "the addon declares the runtime's class a module:\n{addon}"
     );
 }
 
@@ -90,16 +80,10 @@ fn alias_app() -> emit_and_run::Overlay {
 fn a_namespace_the_program_writes_as_a_constant_is_not_declared_a_module() {
     let (tree, errors) = alias_app().emit(BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
-    let mut files = Vec::new();
-    rb_files(&tree, &mut files);
-    let (path, addon) = files
-        .iter()
-        .find(|(_, text)| text.contains("Addon"))
-        .expect("the addon is in the Spinel tree");
+    let addon = emitted_addon(&tree, "net/widget/parts");
     assert!(
         !addon.lines().any(|l| l.trim() == "module Net::Widget::Parts"),
-        "{} declares the program's constant a module:\n{addon}",
-        path.display()
+        "the addon declares the program's constant a module:\n{addon}"
     );
 }
 

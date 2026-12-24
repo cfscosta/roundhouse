@@ -205,7 +205,17 @@ module ActionView
     # `push_escaped_attr`); an inline `nil?` guard ran it twice. Same
     # shape as `to_query_value`, which the strict targets already compile.
     def self.tag_attr(key, value)
-      value.nil? ? "" : " #{key}=\"#{html_escape(value.to_s)}\""
+      value.nil? ? "" : " #{key}=\"#{attr_escape(attr_value_text(key, value))}\""
+    end
+
+    # The text side of `<%= text || tag %>`, escaped where there is one.
+    def self.escaped_or_nil(value)
+      value.nil? || value.is_a?(FalseClass) ? nil : html_escape(value.to_s)
+    end
+
+    # The same for a value inside a `data:` or `aria:` Hash.
+    def self.nested_tag_attr(key, value)
+      value.nil? ? "" : " #{key}=\"#{attr_escape(nested_attr_text(key, value))}\""
     end
 
     # Percent-encoding for a QUERY-STRING VALUE — what Rails' `url_for`
@@ -1879,6 +1889,26 @@ module ActionView
       name.bytes.map { |b| sanitize_id_byte(b) }.join("")
     end
 
+    # Rails' `sanitized_value`, a value's part of a radio button's or a
+    # check box's id. A character past ASCII is kept: Rails drops the
+    # ones that are no letter.
+    def self.sanitized_id_value(text)
+      # Not `chars`, which C# has no emit for.
+      out = ""
+      i = 0
+      while i < text.length
+        out = out + id_value_char(text[i, 1].to_s)
+        i += 1
+      end
+      out.downcase
+    end
+
+    def self.id_value_char(c)
+      return "_" if " .\t\n\r".include?(c)
+      return "" if "!\"\#$%&'()*+,/:;<=>?@[\\]^`{|}~".include?(c)
+      c
+    end
+
     # Rails' `tag` skips a nil name and writes any other, `""` included.
     def self.name_attr(name)
       if name.nil?
@@ -2104,6 +2134,61 @@ module ActionView
         i += 1
       end
       out + "</select>\n"
+    end
+
+    # One attribute of a date or time field, `kind` its input's type, in Rails 8.1.4's format of a date's or a time's
+    # text: `YYYY-MM-DD`, or that and `HH:MM:SS`, a fraction and a zone after it. Nothing for nil or an empty text.
+    def self.temporal_attr(name, kind, value)
+      return "" if value.nil?
+      text = temporal_text(kind, value.to_s)
+      text == "" ? "" : " #{name}=\"#{html_escape(text)}\""
+    end
+
+    def self.temporal_text(kind, s)
+      return s if s.length < 10
+      return s[0, 10].to_s if kind == "date"
+      return s[0, 7].to_s if kind == "month"
+      return iso_week_text(s[0, 4].to_s.to_i, s[5, 2].to_s.to_i, s[8, 2].to_s.to_i) if kind == "week"
+      clock = s.length >= 19 ? s[11, 8].to_s : "00:00:00"
+      return s[0, 10].to_s + "T" + clock if kind == "datetime-local"
+      fraction = ""
+      i = s.length > 20 && s[19, 1].to_s == "." ? 20 : s.length
+      while i < s.length && i < 23 && "0123456789".include?(s[i, 1].to_s)
+        fraction = fraction + s[i, 1].to_s
+        i += 1
+      end
+      clock + "." + (fraction + "000")[0, 3].to_s
+    end
+
+    # `%G-W%V`: the week of the year its Thursday is in.
+    # A local for each grouped sum: most strict emitters write `(n + 2) % 7` without its parentheses.
+    def self.iso_week_text(year, month, day)
+      n = day_number(year, month, day)
+      shifted = n + 2
+      weekday = shifted % 7
+      thursday = n - weekday + 3
+      in_year = year
+      in_year = year - 1 if thursday < day_number(year, 1, 1)
+      in_year = year + 1 if thursday >= day_number(year + 1, 1, 1)
+      days = thursday - day_number(in_year, 1, 1)
+      week = days / 7 + 1
+      zero_padded(in_year, 4) + "-W" + zero_padded(week, 2)
+    end
+
+    # Not `rjust`, which four targets have no emit for, nor a loop over the text, which Elixir has none for.
+    def self.zero_padded(number, width)
+      text = number.to_s
+      return text if text.length >= width
+      padded = "0000" + text
+      padded[padded.length - width, width].to_s
+    end
+
+    # Days since 0000-03-01, a Wednesday. Not since 1970: a remainder of a negative count is not every target's same one.
+    def self.day_number(year, month, day)
+      y = month <= 2 ? year - 1 : year
+      m = month <= 2 ? month + 9 : month - 3
+      fifths = 153 * m + 2
+      365 * y + y / 4 - y / 100 + y / 400 + fifths / 5 + day - 1
     end
 
     # ` value="…"` for a `form.datetime_local_field` on a datetime or
@@ -2362,12 +2447,7 @@ module ActionView
                 # included, after the dasherize.
                 inner_name = xml_name_escape(k.to_s + "-" + inner_k.to_s.tr("_", "-"))
                 unless inner_v.nil? || inner_name == ""
-                  # Coerce untyped Hash values to String before
-                  # html_escape; html_escape's contract is
-                  # `(String) -> String` and the untyped values flowing
-                  # through Hash[String, untyped] need explicit
-                  # stringification.
-                  out = out + " #{inner_name}=\"#{attr_escape(inner_v.to_s)}\""
+                  out = out + " #{inner_name}=\"#{attr_escape(nested_attr_text(inner_name, inner_v))}\""
                 end
               end
             end
@@ -2439,6 +2519,14 @@ module ActionView
     # reopen of THIS method required by both ruby-family boots — the
     # same split `to_query_value` makes for `Hash#to_query`.
     def self.attr_value_text(name, v)
+      v.to_s
+    end
+
+    # The same for a value under `data:` or `aria:`, named in full
+    # (`data-items`). Rails writes a list or a Hash there as JSON, or as
+    # an `aria:` one's tokens: the ruby families' reopen, beside the one
+    # above and for its reason.
+    def self.nested_attr_text(name, v)
       v.to_s
     end
 

@@ -119,7 +119,7 @@ mod association_relation;
 mod send;
 mod active_storage;
 mod buffered_stdlib;
-pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE};
+pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value};
 pub(crate) use send::{creates_rows, indexed_pluck, string_answers};
 #[cfg(test)]
 pub(crate) use send::counted_first_last;
@@ -474,6 +474,7 @@ pub struct ClassInfo {
     /// segment alone.
     pub app_declared: bool,
     pub positional_struct: bool,
+    pub keyword_struct: bool,
 }
 
 impl ClassInfo {
@@ -2214,10 +2215,17 @@ impl<'a> BodyTyper<'a> {
         let rooted = owner.first().is_some_and(|s| s.as_str().is_empty());
         let owner_suffix = written_class_id(owner);
         let mut candidates: Vec<ClassId> = Vec::new();
+        let enclosing_id = match ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref()) {
+            Some(Ty::Class { id, args }) if id.0.as_str() == "Class" => match args.first() {
+                Some(Ty::Class { id, .. }) => Some(id.0.as_str()),
+                _ => None,
+            },
+            Some(Ty::Class { id, .. }) => Some(id.0.as_str()),
+            _ => None,
+        };
         if !rooted
-            && let Some(Ty::Class { id, .. }) = ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref())
+            && let Some(mut prefix) = enclosing_id
         {
-            let mut prefix = id.0.as_str();
             loop {
                 candidates.push(ClassId(Symbol::from(format!("{prefix}::{}", owner_suffix.0.as_str()))));
                 match prefix.rsplit_once("::") {
@@ -4070,8 +4078,7 @@ impl<'a> BodyTyper<'a> {
                 if let Some(t) = expect_hash_arg_ty(recv.as_ref(), recv_ty.as_ref(), method.as_str(), args, upload_array_fields) {
                     return t;
                 }
-                // Not `Integer?`: `nil.to_fs` raises in Rails, so only a number that cannot be nil types.
-                if matches!(recv_ty, Some(Ty::Int) | Some(Ty::Float))
+                if recv_ty.as_ref().and_then(crate::lower::number_to_fs::number_of).is_some()
                     && block.is_none()
                     && crate::lower::number_to_fs::is_number_to_fs(method, args)
                 {
@@ -4238,6 +4245,43 @@ impl<'a> BodyTyper<'a> {
                         construct: Symbol::from("Struct keyword construction"),
                         detail: "keyword construction of a `Struct.new(...)` without `keyword_init:` is not modeled: the emitted constructor is positional and would bind the keywords to its first member".to_string(),
                     }));
+                }
+                // Ruby's native `Struct.new(..., keyword_init: true)` accepts String keys and a single positional Hash,
+                // whereas the emitted named-keyword `initialize(a: nil, ...)` only accepts Symbol keyword arguments.
+                if method.as_str() == "new"
+                    && matches!(recv_ty.as_ref(), Some(Ty::Class { id, .. }) if self.classes.get(id).is_some_and(|c| c.keyword_struct))
+                {
+                    let is_own_diag = matches!(
+                        crate::expr::ExprCold::diagnostic(&expr.cold),
+                        Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. })
+                            if construct.as_str() == "Struct keyword construction"
+                    );
+                    if is_own_diag {
+                        crate::expr::ExprCold::set_diagnostic(&mut expr.cold, None);
+                    }
+                    if crate::expr::ExprCold::diagnostic(&expr.cold).is_none() {
+                        let is_symbol_splat = |value: &Expr| -> bool {
+                            matches!(&*value.node, ExprNode::Hash { entries, .. } if entries.is_empty())
+                                || matches!(&value.ty, Some(Ty::Hash { key, .. }) if matches!(key.as_ref(), Ty::Sym))
+                        };
+                        let non_symbol_keyword_arg = args.iter().any(|arg| match &*arg.node {
+                            ExprNode::Hash { kwargs: true, entries } => entries.iter().any(|(k, _)| match &*k.node {
+                                ExprNode::Lit { value: crate::expr::Literal::Sym { .. } } => false,
+                                ExprNode::KeywordSplat { value } => !is_symbol_splat(value),
+                                _ => true,
+                            }),
+                            ExprNode::Hash { kwargs: false, .. } => true,
+                            ExprNode::KeywordSplat { value } => !is_symbol_splat(value),
+                            _ => matches!(&arg.ty, Some(Ty::Hash { .. })),
+                        });
+                        if non_symbol_keyword_arg {
+                            crate::expr::ExprCold::set_diagnostic(&mut expr.cold, Some(crate::diagnostic::DiagnosticKind::Unsupported {
+                                target: None,
+                                construct: Symbol::from("Struct keyword construction"),
+                                detail: "`Struct.new(..., keyword_init: true)` construction with String keys or a positional Hash is not modeled: the emitted initializer takes Symbol keyword arguments".to_string(),
+                            }));
+                        }
+                    }
                 }
                 // `PTY.spawn(..., &maybe)` when `maybe` is nilable: Ruby
                 // may take the block (nil) or not (tuple). Presence was
@@ -4412,7 +4456,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 let site = self.translate_site(ctx, &scope, &mailer, expr.decisions);
                 if translate
-                    && crate::lower::i18n_translate::tree_answer(catalog, recv.as_ref(), method.as_str(), args, block.as_ref()).is_some()
+                    && crate::lower::i18n_translate::tree_answer(catalog, recv.as_ref(), method.as_str(), args, block.as_ref(), site).is_some()
                 {
                     return Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
                 }
@@ -6545,7 +6589,10 @@ fn collect_map_bangs(stmt: &Expr) -> Vec<(bool, Symbol, Ty, bool)> {
     let mut out = Vec::new();
     stmt.node.for_each_child(&mut |child| nested(child, &mut out));
     if let Some((is_ivar, name, elem)) = map_bang(stmt) {
-        out.push((is_ivar, name, elem, true));
+        // Not certain past a `break`, which leaves the elements after it as they were.
+        let breaks = matches!(&*stmt.node, ExprNode::Send { block: Some(b), .. }
+            if matches!(&*b.node, ExprNode::Lambda { body, .. } if bytes_block_has_escaping_break(body)));
+        out.push((is_ivar, name, elem, !breaks));
     }
     out
 }

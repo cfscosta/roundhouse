@@ -48,6 +48,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     let app_path = class("Rails::AppPath");
     rails_cls.class_methods.insert(Symbol::from("root"), app_path.clone());
     rails_cls.class_methods.insert(Symbol::from("public_path"), app_path.clone());
+    rails_cls.class_methods.insert(Symbol::from("backtrace_cleaner"), class("Rails::BacktraceCleaner"));
     register_application_surface(&mut rails_cls, classes);
     classes.insert(ClassId(Symbol::from("Rails")), rails_cls);
     register_stdlib_class(classes, "Rails::AppPath", &[], &[
@@ -212,7 +213,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "seconds", "second", "minutes", "minute", "hours", "hour", "days", "day", "weeks", "week",
         "fortnights", "fortnight", "months", "month", "years", "year",
     ];
-    let class_side: Vec<(&str, Ty)> = units.iter().map(|u| (*u, duration_ty())).collect();
+    let mut class_side: Vec<(&str, Ty)> = units.iter().map(|u| (*u, duration_ty())).collect();
+    // What `lower::duration` writes for `x + 1.day`.
+    class_side.extend([("add", Ty::Untyped), ("sub", Ty::Untyped), ("after_time", time_ty()), ("before_time", time_ty())]);
     let int_or_float = || Ty::Union { variants: vec![Ty::Int, Ty::Float].into() };
     register_stdlib_class(classes, "ActiveSupport::Duration", &class_side, &[
         ("ago", time_ty()), ("until", time_ty()), ("before", time_ty()),
@@ -235,6 +238,12 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // do not duplicate unvalidated return declarations here. DateTime
     // keeps its existing timestamp representation.
     classes.insert(ClassId(Symbol::from("Date")), ClassInfo::default());
+    let date_inf = class("Date::Infinity");
+    register_stdlib_class(classes, "Date::Infinity", &[("new", date_inf.clone())], &[
+        ("<=>", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ("+@", date_inf.clone()),
+        ("-@", date_inf),
+    ]);
     for name in ["DateTime"] {
         let mut cls = ClassInfo::default();
         cls.class_methods.insert(Symbol::from("current"), Ty::Untyped);
@@ -935,10 +944,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("time_fragment", Ty::Str),
         ("written", Ty::Str),
     ], &[]);
-    // `Rack::Utils` — the two encoding-negotiation functions and
-    // `unescape_path`, ported into `runtime/ruby/rack_utils.rb` (the rack
-    // gem's own on the ruby family). ONLY that surface, the IPAddr rule. A pair is
-    // `[name, quality]`; the name is nil for an empty header part.
+    // Register the Rack::Utils calls backed by runtime/ruby/rack_utils.rb
+    // (the rack gem on the Ruby family). A pair is [name, quality], and
+    // the name is nil for an empty header part.
     let q_pair = Ty::Tuple {
         elems: vec![Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }, Ty::Float].into(),
     };
@@ -946,6 +954,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("q_values", Ty::Array { elem: std::sync::Arc::new(q_pair) }),
         ("select_best_encoding", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
         ("unescape_path", Ty::Str),
+        ("escape_html", Ty::Str),
     ], &[]);
     // `Rack::BodyProxy`, ported into `runtime/ruby/rack_body_proxy.rb` (the rack gem's own on the ruby family): the
     // body a middleware hands up, its block run once the server closes it.
@@ -1374,6 +1383,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActiveRecord::RecordNotDestroyed", Some(("record", Ty::Untyped))),
         ("ActiveRecord::StaleObjectError", Some(("record", Ty::Untyped))),
         ("ActiveRecord::ReadOnlyRecord", None),
+        ("ActiveRecord::IrreversibleMigration", None),
         ("ActiveRecord::ConnectionNotEstablished", None),
         ("ActiveRecord::ConnectionFailed", None),
         ("ActiveRecord::ConnectionTimeoutError", None),
@@ -1663,8 +1673,52 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
     // `res.is_a?(Net::HTTPSuccess)` — lobsters' Github; spinel's
     // `packages/net` defines the same response family.
-    for response in ["Net::HTTPInformation", "Net::HTTPRedirection", "Net::HTTPOK", "Net::HTTPSuccess", "Net::HTTPClientError", "Net::HTTPServerError"] {
-        register_stdlib_class(classes, response, &[], &[]);
+    for response in [
+        "Net::HTTPInformation",
+        "Net::HTTPSuccess",
+        "Net::HTTPOK",
+        "Net::HTTPCreated",
+        "Net::HTTPAccepted",
+        "Net::HTTPNoContent",
+        "Net::HTTPPartialContent",
+        "Net::HTTPRedirection",
+        "Net::HTTPMovedPermanently",
+        "Net::HTTPFound",
+        "Net::HTTPSeeOther",
+        "Net::HTTPNotModified",
+        "Net::HTTPTemporaryRedirect",
+        "Net::HTTPPermanentRedirect",
+        "Net::HTTPClientError",
+        "Net::HTTPBadRequest",
+        "Net::HTTPUnauthorized",
+        "Net::HTTPForbidden",
+        "Net::HTTPNotFound",
+        "Net::HTTPMethodNotAllowed",
+        "Net::HTTPNotAcceptable",
+        "Net::HTTPRequestTimeout",
+        "Net::HTTPConflict",
+        "Net::HTTPGone",
+        "Net::HTTPPreconditionFailed",
+        "Net::HTTPPayloadTooLarge",
+        "Net::HTTPUnprocessableEntity",
+        "Net::HTTPUnprocessableContent",
+        "Net::HTTPTooManyRequests",
+        "Net::HTTPServerError",
+        "Net::HTTPInternalServerError",
+        "Net::HTTPNotImplemented",
+        "Net::HTTPBadGateway",
+        "Net::HTTPServiceUnavailable",
+        "Net::HTTPGatewayTimeout",
+    ] {
+        register_stdlib_class(classes, response, &[], &[
+            ("code", Ty::Str), ("body", str_or_nil.clone()), ("message", Ty::Str),
+            ("http_version", Ty::Str),
+            ("content_type", str_or_nil.clone()),
+            ("[]", str_or_nil.clone()),
+            ("key?", Ty::Bool),
+        ]);
+        classes.entry(ClassId(Symbol::from(response))).or_default().parent =
+            Some(ClassId(Symbol::from("Net::HTTPResponse")));
     }
     // The implementation is bundled on Ruby/Spinel. Other targets
     // report the missing runtime at project emission.

@@ -39,8 +39,8 @@ begin
   # rows that request cached.
   Db.exec("CREATE TABLE cache_owner_rows (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
   Db.exec("INSERT INTO cache_owner_rows (id, body) VALUES (1, 'old')")
-  read_body = lambda do
-    stmt = Db.prepare("SELECT body FROM cache_owner_rows WHERE id = 1")
+  read_body = lambda do |sql = "SELECT body FROM cache_owner_rows WHERE id = 1"|
+    stmt = Db.prepare(sql)
     begin
       Db.step?(stmt) ? Db.column_text(stmt, 0) : ""
     ensure
@@ -87,6 +87,79 @@ begin
   go << true
   expect_text("a thread the request started reads the row as it is now", "new", started_inside.value)
   puts "jruby: a thread a request starts does not read the request's query cache"
+
+  # A child thread's write stops the parent's open capture from being published (#2490).
+  Db.with_connection do
+    Db.query_cache_begin
+    begin
+      {
+        "exec" => ->(v) { Db.exec("UPDATE cache_owner_rows SET body = '#{v}' WHERE id = 1") },
+        "exec_returning" => ->(v) { Db.finalize(Db.exec_returning("UPDATE cache_owner_rows SET body = '#{v}' WHERE id = 1 RETURNING id")) },
+      }.each do |name, write|
+        # Its own SQL: one read before would answer from the cache, with no capture open.
+        body_sql = "SELECT body FROM cache_owner_rows WHERE id = 1 AND '#{name}' = '#{name}'"
+        open = Db.prepare(body_sql)
+        nil while Db.step?(open)
+        Thread.new { Db.with_connection { write.call(name) } }.join
+        Db.finalize(open)
+        expect_text("a capture a child thread's #{name} crossed", name, read_body.call(body_sql))
+
+        running = Queue.new
+        finish = Queue.new
+        writer = Thread.new do
+          Db.with_connection do
+            conn = Db.current_dbh
+            raw = conn.raw
+            conn.define_singleton_method(:raw) do
+              running << true
+              finish.pop
+              raw
+            end
+            begin
+              write.call("late #{name}")
+            ensure
+              conn.singleton_class.send(:remove_method, :raw)
+            end
+          end
+        end
+        raise "the child's write did not start" if running.pop(timeout: 10).nil?
+        expect_text("a read beside the child's running #{name}", name, read_body.call)
+        finish << true
+        writer.join
+        expect_text("the same read once that #{name} is done", "late #{name}", read_body.call)
+      end
+    ensure
+      Db.query_cache_end
+    end
+  end
+  puts "jruby: a child thread's write stops the parent's open capture"
+
+  # A comment before COMMIT or ROLLBACK does not keep the connection pinned (#2493).
+  [
+    ["ROLLBACK", false], ["/* cleanup */ ROLLBACK", false], ["-- end\nCOMMIT", false],
+    [" \n/* a */ -- b\n end", false], ["/* c */ ROLLBACK TRANSACTION", false],
+    ["ROLLBACK TO sp", true], ["/* c */ ROLLBACK TO sp", true],
+    ["ROLLBACK /* c */ TRANSACTION TO SAVEPOINT sp", true], ["/* ROLLBACK */ SELECT 1", true],
+  ].each do |sql, open|
+    # Its own thread: outside a lease, the BEGIN pins a connection to it.
+    Thread.new do
+      free_before = Db.instance_variable_get(:@free).size
+      Db.exec("BEGIN")
+      Db.exec("SAVEPOINT sp")
+      conn = Db.current_dbh
+      Db.exec(sql)
+      raise "#{sql.inspect} left in_txn #{conn.in_txn}" unless conn.in_txn == open
+      pinned = Db.instance_variable_get(:@free).size < free_before
+      raise "#{sql.inspect} left the connection #{pinned ? "pinned" : "free"}" unless pinned == open
+      Db.exec("ROLLBACK") if open
+    end.join
+  end
+  Db.with_connection do
+    Db.exec("/* c */ BEGIN")
+    raise "a commented BEGIN is not seen as open" unless Db.current_dbh.in_txn
+    Db.exec("/* c */ ROLLBACK")
+  end
+  puts "jruby: a commented COMMIT or ROLLBACK ends the transaction"
 
   # The same copy carries the transaction state. A thread started
   # inside a request's transaction leases a connection of its own with

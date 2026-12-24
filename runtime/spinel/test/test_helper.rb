@@ -2772,6 +2772,10 @@ module RequestDispatch
     dispatch_request("HEAD", path, params, xhr_headers(headers, xhr), as, env)
   end
 
+  def options(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
+    dispatch_request("OPTIONS", path, params, xhr_headers(headers, xhr), as, env)
+  end
+
   # Rails' `xhr: true` on an integration verb (`Integration::Session#
   # process`): the request says it is an XMLHttpRequest and, unless the
   # test named an Accept under any spelling (`"Accept"`, `HTTP_ACCEPT`:
@@ -2850,6 +2854,14 @@ module RequestDispatch
   def flash
     @__flash = ActionDispatch::Flash.new if @__flash.nil?
     @__flash
+  end
+
+  # The integration session's `ActionDispatch::Session`, shared across
+  # requests in the same test and reset by `reset!`, matching Rails'
+  # `ActionDispatch::Integration::Session#session`.
+  def session
+    @__session = ActionDispatch::Session.new if @__session.nil?
+    @__session
   end
 
   # `host! "once.campfire.test"` — the Host every subsequent request in

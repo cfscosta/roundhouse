@@ -227,12 +227,14 @@ pub fn lower_test_modules_with_inner_full(
     // typed so `Validatable.new` resolves. Each inner class also
     // carries an inferred `new -> Self` constructor so the
     // typer sees `Validatable.new()` returning a Validatable.
+    let fixture_names: Vec<crate::ident::Symbol> =
+        fixtures.iter().map(|f| f.name.clone()).collect();
     let inner_classes_per_module: Vec<Vec<LibraryClass>> = test_modules
         .iter()
         .map(|tm| {
             let mut inners = tm.inner_classes.clone();
-            if ruby_family {
-                for inner in &mut inners {
+            for inner in &mut inners {
+                if ruby_family {
                     for method in &mut inner.methods {
                         for p in &mut method.params {
                             if p.from_keyword {
@@ -244,6 +246,24 @@ pub fn lower_test_modules_with_inner_full(
                                 p.rest = true;
                                 p.default = None;
                                 p.from_kwrest = false;
+                            }
+                        }
+                    }
+                }
+                if inner.is_module && !fixture_names.is_empty() {
+                    let active_fixtures: Vec<crate::ident::Symbol> = fixture_names
+                        .iter()
+                        .filter(|f| !inner.methods.iter().any(|im| &im.name == *f))
+                        .cloned()
+                        .collect();
+                    if !active_fixtures.is_empty() {
+                        for method in &mut inner.methods {
+                            method.body =
+                                crate::lower::rewrite_fixture_calls(&method.body, &active_fixtures);
+                            for p in &mut method.params {
+                                if let Some(d) = p.default.as_mut() {
+                                    *d = crate::lower::rewrite_fixture_calls(d, &active_fixtures);
+                                }
                             }
                         }
                     }
@@ -297,8 +317,6 @@ pub fn lower_test_modules_with_inner_full(
     // so each call lands at concrete dispatch instead of relying on a
     // runtime fixture-lookup helper. Done before typing so the body-typer
     // sees the rewritten Const-receiver Sends.
-    let fixture_names: Vec<crate::ident::Symbol> =
-        fixtures.iter().map(|f| f.name.clone()).collect();
     let mut out: Vec<LoweredTestModule> = Vec::new();
     let mut all_lcs: Vec<LibraryClass> = test_modules
         .iter()
@@ -311,6 +329,11 @@ pub fn lower_test_modules_with_inner_full(
                     }
                 }
                 m.body = crate::lower::rewrite_fixture_calls(&m.body, &fixture_names);
+                for p in &mut m.params {
+                    if let Some(d) = p.default.as_mut() {
+                        *d = crate::lower::rewrite_fixture_calls(d, &fixture_names);
+                    }
+                }
             }
             lc
         })
@@ -981,6 +1004,7 @@ fn build_library_class(
         includes: tm.includes.clone(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),

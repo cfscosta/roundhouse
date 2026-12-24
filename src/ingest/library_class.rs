@@ -288,12 +288,13 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
         let owner = ClassId(Symbol::from(path.join("::")));
         let DeclBody {
             includes,
-            include_spans, include_statements,
+            include_spans, include_statements, ran,
             methods,
             constants,
             unknown_calls,
+            class_body_calls: _,
             class_initializers,
-            class_attributes: _,
+            class_attributes: _, noted: _,
             conditional_definitions,
         } = match walk_decl_body(block.body(), &owner, file, DeclBodyMode::Instance) {
             Ok(body) => body,
@@ -306,7 +307,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             parent: None,
             parent_span: Span::synthetic(),
             includes,
-            include_spans, include_statements,
+            include_spans, include_statements, ran,
             methods,
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
@@ -941,7 +942,9 @@ fn ingest_library_classes_impl(
                     }
                     class.constants.extend(reopening.constants);
                     class.unknown_calls.extend(reopening.unknown_calls);
+                    crate::class_body::insert(&mut class.ran, reopening.ran);
                 }
+                crate::class_body::record(&mut class);
                 class.constants.sort_by_key(|(_, value)| value.span.start);
                 if let Some(crate::dialect::LibraryClassOrigin::DataDefine { class_constant_start, .. }) = &mut class.origin {
                     *class_constant_start = (first_class_constant < class.constants.len()).then_some(first_class_constant);
@@ -1035,6 +1038,7 @@ fn ingest_library_classes_impl(
             let mut consts = file_constants;
             consts.extend(std::mem::take(&mut host.constants));
             host.constants = consts;
+            crate::class_body::record(host);
         }
     }
     if file_level {
@@ -1149,7 +1153,7 @@ fn data_block_classes(
         let name = ClassId(Symbol::from(format!("{}::{}", owner.0.as_str(), constant_id_str(&cw.name()))));
         // Not a carried marker: a Data block's `private_class_method :new` names the constructor Data defines.
         let visibility = Visibility::resolve_library(block.body().as_ref(), file, None, Some(&name))?;
-        let DeclBody { includes, include_spans, include_statements, methods, constants, unknown_calls, class_initializers, class_attributes: _, conditional_definitions } =
+        let DeclBody { includes, include_spans, include_statements, ran, methods, constants, unknown_calls, class_body_calls: _, class_initializers, class_attributes: _, noted: _, conditional_definitions } =
             walk_decl_body_with_visibility(block.body(), &name, file, DeclBodyMode::Instance, &visibility)?;
         debug_assert!(includes.is_empty() && constants.is_empty() && unknown_calls.is_empty());
         out.push(LibraryClass {
@@ -1158,7 +1162,7 @@ fn data_block_classes(
             parent: None,
             parent_span: Span::synthetic(),
             includes,
-            include_spans, include_statements,
+            include_spans, include_statements, ran,
             methods,
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
@@ -1277,7 +1281,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     let visibility = Visibility::resolve_data(body().as_ref(), file, &owner)?;
-    let DeclBody { includes, include_spans, include_statements, methods, constants, mut unknown_calls, mut class_initializers, class_attributes: _, conditional_definitions } =
+    let DeclBody { includes, include_spans, include_statements, ran, methods, constants, mut unknown_calls, class_body_calls: _, mut class_initializers, class_attributes: _, noted: _, conditional_definitions } =
         walk_decl_body_with_visibility(body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     class_initializers.extend(take_class_ivar_initializers(&mut unknown_calls));
     for call in &mut unknown_calls {
@@ -1292,7 +1296,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         parent: None,
         parent_span: Span::synthetic(),
         includes,
-        include_spans, include_statements,
+        include_spans, include_statements, ran,
         methods,
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -1785,12 +1789,13 @@ pub(super) fn library_class_and_struct_base(
 
     let DeclBody {
         mut includes,
-        mut include_spans, mut include_statements,
+        mut include_spans, mut include_statements, ran,
         mut methods,
         mut constants,
         mut unknown_calls,
+        class_body_calls: _,
         mut class_initializers,
-        class_attributes: _, conditional_definitions,
+        class_attributes: _, noted: _, conditional_definitions,
     } = walk_decl_body(class.body(), &owner, file, DeclBodyMode::Instance)?;
     // Not the write under a superclass: Ruby skips `X = … unless defined?(X)` when the parent holds `X`, which this body cannot see.
     if class.superclass().is_some()
@@ -1909,7 +1914,7 @@ pub(super) fn library_class_and_struct_base(
                 source_parent_span
             },
             includes,
-            include_spans, include_statements,
+            include_spans, include_statements, ran,
             methods,
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
@@ -2755,6 +2760,7 @@ fn struct_base_class(owner: &ClassId, members: &[Symbol], keyword_init: bool) ->
         crate::dialect::LibraryClassOrigin::StructSuperclass {
             owner: owner.0.clone(),
             members: members.to_vec(),
+            keyword_init,
         },
     )
 }
@@ -2892,6 +2898,7 @@ fn struct_library_class(base: ClassId, methods: Vec<MethodDef>, origin: crate::d
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -3181,7 +3188,7 @@ fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>, enclosing: &[ruby_pr
                 // class of their own (`struct_constant_shell`), as for a
                 // `class X < Struct.new(…)`.
                 own_initialize = statements.body().iter().any(|stmt| {
-                    stmt.as_def_node().is_some_and(|def| def.receiver().is_none() && constant_id_str(&def.name()) == "initialize")
+                    struct_block_def(&stmt).is_some_and(|def| def.receiver().is_none() && constant_id_str(&def.name()) == "initialize")
                 });
                 // Not one whose block also reaches `@a` for a member `a`: a Struct
                 // member is no instance variable in Ruby, and the generated class
@@ -3199,7 +3206,7 @@ fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>, enclosing: &[ruby_pr
                 if own_initialize
                     && !keyword_init
                     && !positional_written
-                    && statements.body().iter().any(|stmt| stmt.as_def_node().is_some_and(|def| initialize_passes_keywords_to_super(&def)))
+                    && statements.body().iter().any(|stmt| struct_block_def(&stmt).is_some_and(|def| initialize_passes_keywords_to_super(&def)))
                 {
                     return None;
                 }
@@ -3210,6 +3217,18 @@ fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>, enclosing: &[ruby_pr
         }
     };
     Some(StructConstant { name: Symbol::from(""), members, keyword_init, positional_written, own_initialize, body })
+}
+
+/// The method `stmt` defines: `def m`, or one a visibility word wraps (`private def m`).
+fn struct_block_def<'pr>(stmt: &ruby_prism::Node<'pr>) -> Option<ruby_prism::DefNode<'pr>> {
+    if let Some(def) = stmt.as_def_node() {
+        return Some(def);
+    }
+    let call = stmt.as_call_node()?;
+    if call.receiver().is_some() || !matches!(constant_id_str(&call.name()).as_ref(), "private" | "public" | "protected") {
+        return None;
+    }
+    call.arguments()?.arguments().iter().find_map(|arg| arg.as_def_node())
 }
 
 fn struct_block_declaration(stmt: &ruby_prism::Node<'_>) -> bool {
@@ -3324,7 +3343,11 @@ fn struct_constant_shell(id: &ClassId, spec: &StructConstant<'_>) -> (Option<Lib
     let base = struct_library_class(
         base_id,
         constructor,
-        crate::dialect::LibraryClassOrigin::StructSuperclass { owner: id.0.clone(), members: spec.members.clone() },
+        crate::dialect::LibraryClassOrigin::StructSuperclass {
+            owner: id.0.clone(),
+            members: spec.members.clone(),
+            keyword_init: spec.keyword_init,
+        },
     );
     class.origin = None;
     class.parent = Some(base.name.clone());
@@ -3352,6 +3375,7 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
         class.constants.extend(body.constants);
         class.unknown_calls.extend(body.unknown_calls);
         class.class_ivar_initializers.extend(body.class_initializers);
+        class.ran = body.ran;
     }
     Ok(base.into_iter().chain([class]).collect())
 }
@@ -3402,12 +3426,13 @@ pub(super) fn library_class_from_module_node_with_scope(
     let visibility = Visibility::resolve_library(module.body().as_ref(), file, Some(&owner), None)?;
     let DeclBody {
         includes,
-        include_spans, include_statements,
+        include_spans, include_statements, ran,
         methods,
         constants,
         mut unknown_calls,
+        class_body_calls: _,
         mut class_initializers,
-        class_attributes: _, conditional_definitions,
+        class_attributes: _, noted: _, conditional_definitions,
     } = walk_decl_body_with_visibility(module.body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     class_initializers.extend(take_class_ivar_initializers(&mut unknown_calls));
     let mut methods = methods;
@@ -3418,7 +3443,7 @@ pub(super) fn library_class_from_module_node_with_scope(
         parent: None,
         parent_span: Span::synthetic(),
         includes,
-        include_spans, include_statements,
+        include_spans, include_statements, ran,
         methods,
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -3570,9 +3595,16 @@ pub(super) struct DeclBody {
     pub(super) include_spans: Vec<Span>,
     /// `LibraryClass::include_statements`, for the same includes.
     pub(super) include_statements: Vec<u32>,
+    /// `LibraryClass::ran`, as the walk goes ([`DeclBody::note`]).
+    pub(super) ran: Vec<crate::class_body::BodyStatement>,
+    /// How much of each list `ran` has.
+    pub(super) noted: [usize; 5],
     pub(super) methods: Vec<MethodDef>,
     pub(super) constants: Vec<(Symbol, Expr)>,
     pub(super) unknown_calls: Vec<Expr>,
+    /// Calls rewritten out of `class << self` (`include M` -> `extend M`) that
+    /// belong on the enclosing class body rather than inside `class << self`.
+    pub(super) class_body_calls: Vec<Expr>,
     pub(super) class_initializers: Vec<Expr>,
     /// `mattr_*` / `cattr_*` attribute names declared in this body —
     /// used when folding ClassMethods seeds onto the enclosing module.
@@ -3582,7 +3614,37 @@ pub(super) struct DeclBody {
 }
 
 impl DeclBody {
+    /// Adds what the walk has taken since the last note to `ran`.
+    fn note(&mut self) {
+        let [constants, initializers, calls, methods, includes] = self.noted;
+        let spans = self.constants.iter().skip(constants).map(|(_, value)| value.span)
+            .chain(self.class_initializers.iter().skip(initializers).map(|e| e.span))
+            .chain(self.unknown_calls.iter().skip(calls).map(|e| e.span))
+            .chain(self.methods.iter().skip(methods).map(|m| m.name_span))
+            .chain(self.include_spans.iter().skip(includes).copied());
+        self.ran.extend(spans.filter(|s| !s.is_synthetic()).map(crate::class_body::BodyStatement::own));
+        self.settle();
+    }
+
+    /// The same for what was put anywhere in the lists, not at their ends:
+    /// each where it is written.
+    fn note_late(&mut self) {
+        let mut walked = std::mem::take(&mut self.ran);
+        let known: HashSet<Span> = walked.iter().map(|s| s.span).collect();
+        self.noted = [0; 5];
+        self.note();
+        let late = std::mem::take(&mut self.ran).into_iter().filter(|s| !known.contains(&s.span)).collect();
+        crate::class_body::insert(&mut walked, late);
+        self.ran = walked;
+    }
+
+    fn settle(&mut self) {
+        self.noted = [self.constants.len(), self.class_initializers.len(), self.unknown_calls.len(), self.methods.len(), self.include_spans.len()];
+    }
+
     fn extend(&mut self, other: Self) {
+        self.note();
+        self.ran.extend(other.ran);
         crate::dialect::include_statements::extended(
             &mut self.include_statements,
             &self.include_spans,
@@ -3596,9 +3658,11 @@ impl DeclBody {
         self.methods.extend(other.methods);
         self.constants.extend(other.constants);
         self.unknown_calls.extend(other.unknown_calls);
+        self.class_body_calls.extend(other.class_body_calls);
         self.class_initializers.extend(other.class_initializers);
         self.class_attributes.extend(other.class_attributes);
         self.conditional_definitions.extend(other.conditional_definitions);
+        self.settle();
     }
 
     fn finalize_classvars(
@@ -4615,6 +4679,7 @@ fn walk_decl_body_hosted<'pr>(
     let class_side = super::multi_constants::ClassSide::of(owner, &statements);
     let mut local_history: Vec<Expr> = Vec::new();
     for statement in statements {
+        out.note();
         // Not dropped with the body's other locals: a constant built from them (fugit's `NHOURS = sixties[0, 13]…`) replays their writes ahead of its value.
         if !const_locals.is_empty()
             && statement.as_constant_write_node().is_none()
@@ -4780,6 +4845,12 @@ fn walk_decl_body_hosted<'pr>(
                     ExprNode::Range { begin, end: None, exclusive },
                 )
             } else if let Some(call) = super::data_factory::declaration(&stmt) {
+                if matches!(mode, DeclBodyMode::SingletonClass { .. }) {
+                    return Err(IngestError::Unsupported {
+                        file: file.into(),
+                        message: "Data.define block inside `class << self` is not modeled".into(),
+                    });
+                }
                 super::data_factory::head(&call, file)?
             } else {
                 ingest_expr(&cw.value(), file)?
@@ -5015,7 +5086,10 @@ fn walk_decl_body_hosted<'pr>(
                 inner.unknown_calls = kept;
             }
             // The class's own singleton: its statements run, and its
-            // constants live, there (`expr::SINGLETON_BODY`).
+            // constants live, there (`expr::SINGLETON_BODY`). Rewritten
+            // `include M` -> `extend M` calls target the enclosing class
+            // body, so they move out without `SINGLETON_BODY`.
+            let hoisted_class_calls = std::mem::take(&mut inner.class_body_calls);
             if own {
                 for call in &mut inner.unknown_calls {
                     call.decisions |= crate::expr::SINGLETON_BODY;
@@ -5024,6 +5098,7 @@ fn walk_decl_body_hosted<'pr>(
                     value.decisions |= crate::expr::SINGLETON_BODY;
                 }
             }
+            out.unknown_calls.extend(hoisted_class_calls);
             out.extend(inner);
             continue;
         }
@@ -5434,7 +5509,7 @@ fn walk_decl_body_hosted<'pr>(
                                 if let ExprNode::Send { method, .. } = &mut *expr.node {
                                     *method = Symbol::from("extend");
                                 }
-                                out.unknown_calls.push(expr);
+                                out.class_body_calls.push(expr);
                                 continue;
                             }
                             // `include Resolvers.for(:product)`: a module
@@ -5511,14 +5586,19 @@ fn walk_decl_body_hosted<'pr>(
                             }) =>
                     {
                         if let Ok(mut expr) = ingest_expr(&stmt, file) {
-                            if let ExprNode::Send { args, .. } = &mut *expr.node {
-                                if let Some(first) = args.first_mut() {
+                            if let ExprNode::Send { method, args, .. } = &mut *expr.node {
+                                if args.len() > 1
+                                    && args[1..].iter().all(|a| matches!(&*a.node, ExprNode::Const { .. }))
+                                {
+                                    *method = Symbol::from("extend");
+                                    args.remove(0);
+                                } else if let Some(first) = args.first_mut() {
                                     first.node = Box::new(ExprNode::Lit {
                                         value: crate::expr::Literal::Sym { value: Symbol::from("extend") },
                                     });
                                 }
                             }
-                            out.unknown_calls.push(expr);
+                            out.class_body_calls.push(expr);
                         }
                     }
                     "attr_reader" | "attr_writer" | "attr_accessor"
@@ -5809,6 +5889,7 @@ fn walk_decl_body_hosted<'pr>(
     // the promoted method here, and a private instance copy appended at
     // the end. The promoted copy's sibling bare calls are retargeted to
     // the module spelling, since its `self` is the module.
+    out.note();
     if !module_function_named.is_empty() {
         let mut promoted: Vec<Symbol> = Vec::new();
         for pos in &direct_def_positions {
@@ -6062,6 +6143,8 @@ fn walk_decl_body_hosted<'pr>(
             }
         }
     }
+    // What a `class_eval` loop's strings gave it is placed at the loop.
+    out.note_late();
     out.finalize_classvars(&class_attributes, &class_attr_defaults, file)?;
     Ok(out)
 }
@@ -7512,6 +7595,8 @@ pub struct ModelBases {
     tableless_pairs: Vec<(String, Vec<String>, Vec<String>, bool)>,
     /// Every concrete model under `app/models`, with the table its body declares (`concrete_model_table`).
     concrete: crate::det::HashMap<String, Option<String>>,
+    /// Each concrete model whose parent is one too: Rails' single-table inheritance, on the parent's table.
+    concrete_parent: crate::det::HashMap<String, String>,
     concrete_pairs: Vec<(String, Vec<String>, String, Option<String>)>,
     /// The concrete models a source gem's files declare (rails-settings-cached's `RailsSettings::Base`).
     gem_concrete: crate::det::HashSet<String>,
@@ -7678,20 +7763,39 @@ impl ModelBases {
         loop {
             let before = self.concrete.len();
             let mut found = Vec::new();
+            let mut parents = Vec::new();
             for (child, scope, parent, table) in &self.concrete_pairs {
                 if self.concrete.contains_key(child) {
                     continue;
                 }
                 let lexical = scope.iter().map(|module| format!("{module}::{parent}")).find(|c| self.concrete.contains_key(c));
-                if lexical.is_some() || self.names.contains(parent) || self.concrete.contains_key(parent) {
+                let base = self.names.contains(parent);
+                if lexical.is_some() || base || self.concrete.contains_key(parent) {
+                    if lexical.is_some() || !base {
+                        parents.push((child.clone(), lexical.unwrap_or_else(|| parent.clone())));
+                    }
                     found.push((child.clone(), table.clone()));
                 }
             }
             self.concrete.extend(found);
+            self.concrete_parent.extend(parents);
             if self.concrete.len() == before {
                 break;
             }
         }
+    }
+
+    /// The model whose table `name` is on: `name` itself, or the nearest ancestor of a single-table subclass that
+    /// declares one or starts the hierarchy.
+    pub fn table_owner<'a>(&'a self, name: &'a str) -> &'a str {
+        let mut owner = name;
+        for _ in 0..32 {
+            match self.concrete_parent.get(owner) {
+                Some(parent) if self.concrete.get(owner).is_some_and(|t| t.is_none()) => owner = parent,
+                _ => break,
+            }
+        }
+        owner
     }
 
     /// `Some(declared)` for a concrete model, the table its own body declares or `None` for Rails' default.
@@ -9175,36 +9279,6 @@ const CONCERN_MODEL_MACROS: &[&str] = &[
 
 /// Unclaimed direct `included do` statements run in each includer's
 /// class body. Visibility and definition statements keep their refusal.
-/// `self.table_name = …` and the other Active Record class settings, alone or under a modifier `if` (Doorkeeper's
-/// `self.strict_loading_by_default = false if respond_to?(:strict_loading_by_default)`): a carried statement that
-/// writes a setting and defines no method, so it cannot change an accessor the block carries beside it.
-fn writes_a_framework_class_setting(item: &crate::dialect::ModelBodyItem) -> bool {
-    use crate::expr::{ExprNode, Literal};
-    const SETTINGS: &[&str] = &[
-        "table_name=", "primary_key=", "inheritance_column=", "abstract_class=", "strict_loading_by_default=",
-        "ignored_columns=", "record_timestamps=", "store_full_sti_class=", "sequence_name=", "table_name_prefix=",
-        "table_name_suffix=", "implicit_order_column=", "lock_optimistically=", "locking_column=",
-    ];
-    fn setting(e: &crate::expr::Expr) -> bool {
-        match &*e.node {
-            ExprNode::Send { recv: Some(r), method, block: None, .. } => matches!(&*r.node, ExprNode::SelfRef) && SETTINGS.contains(&method.as_str()),
-            ExprNode::If { cond, then_branch, else_branch } => {
-                let empty = match &*else_branch.node {
-                    ExprNode::Lit { value: Literal::Nil } => true,
-                    ExprNode::Seq { exprs } => exprs.is_empty(),
-                    _ => false,
-                };
-                empty
-                    && setting(then_branch)
-                    && matches!(&*cond.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "respond_to?")
-            }
-            _ => false,
-        }
-    }
-    let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { return false };
-    setting(expr)
-}
-
 fn carries_to_includer(item: &crate::dialect::ModelBodyItem) -> bool {
     use crate::expr::ExprNode;
     let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { return false };
@@ -9519,6 +9593,10 @@ pub(in crate::ingest) struct ConcernModelScan {
     /// controller splice leaves a hook's alias out where another statement
     /// may define its name (#2349).
     pub hook_definers: Vec<(ClassId, Vec<(Option<Symbol>, Span)>)>,
+    /// The statements of a Concern's `included do` that the items above
+    /// leave out, keyed by module: each is an error on a model that
+    /// includes the module (`included_blocks::finish`).
+    pub dropped: Vec<(ClassId, Vec<Span>)>,
 }
 
 /// Same as [`ingest_concern_model_items`], with the app-wide constant
@@ -9545,6 +9623,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
     let mut prepended_out: Vec<(ClassId, Vec<ModelBodyItem>)> = Vec::new();
     let mut hook_aliases_out: Vec<(ClassId, Vec<Expr>)> = Vec::new();
     let mut hook_definers_out: Vec<(ClassId, Vec<(Option<Symbol>, Span)>)> = Vec::new();
+    let mut dropped_out: Vec<(ClassId, Vec<Span>)> = Vec::new();
     for (scope, module) in find_all_modules_with_scope(&root) {
         let Some(name_path) = module_name_path(&module) else { continue };
         let mut full_path: Vec<String> = scope.clone();
@@ -9590,6 +9669,8 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         let mut prepended_items: Vec<ModelBodyItem> = Vec::new();
         let mut hook_aliases: Vec<Expr> = Vec::new();
         let mut hook_definers: Vec<(Option<Symbol>, Span)> = Vec::new();
+        // The `included do` statements no includer model is given.
+        let mut dropped: Vec<Span> = Vec::new();
         for stmt in flatten_statements(body) {
             let Some(call) = stmt.as_call_node() else { continue };
             if call.receiver().is_some() {
@@ -9611,8 +9692,11 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                 hook_definers.extend(hook_statement_definers(&direct, file));
             }
             let _named = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::named_only(&direct));
+            let loop_visibility = super::define_method_loop::named_visibility(&direct);
             let block_start = items.len();
             let mut unclaimed = false;
+            // The names the block's `def`s define.
+            let mut defined: Vec<Symbol> = Vec::new();
             let mut stmts = Vec::new();
             walk_concern_dsl(block.body().unwrap(), &id, file, &concern_consts, &mut stmts);
             for dsl in stmts {
@@ -9719,6 +9803,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                         Err(err) => {
                             super::survey::record(&err);
                             unclaimed = true;
+                            dropped.extend((!prepended).then(|| super::util::node_span(&inner, file)));
                             continue;
                         }
                     }
@@ -9766,6 +9851,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                         Err(err) => {
                             super::survey::record(&err);
                             unclaimed = true;
+                            dropped.extend((!prepended).then(|| super::util::node_span(&inner, file)));
                             continue;
                         }
                     }
@@ -9781,6 +9867,32 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     && inner.as_singleton_class_node().is_some_and(|sc| sc.expression().as_self_node().is_some() && only_defs(sc.body()))
                 {
                     continue;
+                }
+                // What a model's own body reads beyond one call per item
+                // (`class << self`, `alias`, a `define_method` loop), read the
+                // same way: the block runs as the includer's class body.
+                if is_concern && is_direct && !prepended {
+                    let read = super::model::read_body_form(&inner, &inner, &id, file, &items[block_start..], block_visibility.as_ref(), &loop_visibility);
+                    match read {
+                        Some(Ok(read)) => {
+                            // The controller splice claims the alias itself.
+                            if let Some(call) = inner.as_call_node()
+                                && let Ok(expr) = super::expr::ingest_expr(&call.as_node(), file)
+                                && is_literal_alias_method(&expr)
+                            {
+                                hook_aliases.push(expr);
+                            }
+                            items.extend(read);
+                            continue;
+                        }
+                        Some(Err(err)) => {
+                            super::survey::record(&err);
+                            unclaimed = true;
+                            dropped.extend((!prepended).then(|| super::util::node_span(&inner, file)));
+                            continue;
+                        }
+                        None => {}
+                    }
                 }
                 match super::model::ingest_model_body_items(&inner, &id, file, Vec::new(), None, &concern_consts) {
                     Ok(parsed) => {
@@ -9816,10 +9928,18 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                                     } else if matches!(&item, ModelBodyItem::Unknown { expr, .. }
                                         if matches!(&*expr.node, crate::expr::ExprNode::Lit { .. }))
                                     {
+                                    } else if is_concern && is_direct && super::visibility::conditional_definition(&inner).is_some() {
+                                        // A conditional definition, as a model's
+                                        // own body refuses it (`model::ingest_model`):
+                                        // only one branch defines what it holds.
+                                        unclaimed = true;
+                                        dropped.extend((!prepended).then(|| super::util::node_span(&inner, file)));
                                     } else if is_concern && is_direct && carries_to_includer(&item) {
-                                        // General class-body replay is not available
-                                        // here. Keep accessor admission conservative.
-                                        unclaimed |= !writes_a_framework_class_setting(&item);
+                                        // Carried in the block's order, where the
+                                        // `include` stands, as the includer's body
+                                        // would run it: an accessor beside it is
+                                        // as admitted as one beside the same
+                                        // statement written in the body.
                                         items.push(item);
                                     } else {
                                         if is_concern && is_direct && !prepended
@@ -9829,6 +9949,13 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                                             hook_aliases.push(expr.clone());
                                         }
                                         unclaimed = true;
+                                        // A bare marker's effect is the block's
+                                        // `def`s' visibility, which they carry
+                                        // (`block_visibility`).
+                                        let marker = inner.as_call_node().is_some_and(|c| super::visibility::marker(&c) && c.arguments().is_none());
+                                        if !prepended && !marker {
+                                            dropped.push(super::util::node_span(&inner, file));
+                                        }
                                     }
                                 }
                                 // A direct `def` is `class_eval`ed on each
@@ -9843,10 +9970,9 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                                     if let Some(visibility) = &block_visibility {
                                         visibility.apply(&inner, method);
                                     }
+                                    // An accessor of its name is redefined.
+                                    defined.push(method.name.clone());
                                     items.push(item);
-                                    // Still unclaimed for a carried accessor:
-                                    // the def may redefine it.
-                                    unclaimed = true;
                                 }
                                 _ => unclaimed = true,
                             }
@@ -9855,15 +9981,26 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     Err(err) => {
                         super::survey::record(&err);
                         unclaimed = true;
+                        dropped.extend((!prepended).then(|| super::util::node_span(&inner, file)));
                     }
                 }
             }
             // A dropped statement can alter a carried accessor's
             // visibility or definition. Defer the refusal until a
             // model actually includes it; dormant blocks stay inert.
-            if unclaimed && items[block_start..].iter().any(is_candidate) {
+            if (unclaimed || !defined.is_empty()) && items[block_start..].iter().any(is_candidate) {
+                let redefines = |item: &ModelBodyItem| {
+                    let ModelBodyItem::Unknown { expr, .. } = item else { return true };
+                    let crate::expr::ExprNode::Send { args, .. } = &*expr.node else { return true };
+                    args.iter().any(|arg| match &*arg.node {
+                        crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => {
+                            defined.iter().any(|d| d == value || d.as_str() == format!("{}=", value.as_str()))
+                        }
+                        _ => true,
+                    })
+                };
                 for item in &mut items[block_start..] {
-                    if is_candidate(item) {
+                    if is_candidate(item) && (unclaimed || redefines(item)) {
                         decline(item, "alongside unmodeled included-block statements is not supported");
                     }
                 }
@@ -9887,6 +10024,9 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         if !hook_definers.is_empty() {
             hook_definers_out.push((id.clone(), hook_definers));
         }
+        if !dropped.is_empty() {
+            dropped_out.push((id.clone(), dropped));
+        }
         if !items.is_empty() {
             out.push((id, items));
         }
@@ -9899,6 +10039,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         prepended: prepended_out,
         hook_aliases: hook_aliases_out,
         hook_definers: hook_definers_out,
+        dropped: dropped_out,
     }
 }
 
@@ -10368,6 +10509,7 @@ fn file_constants_holder(file: &str, constants: &[(Symbol, Expr)]) -> LibraryCla
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -10436,5 +10578,6 @@ fn hoist_block_constants(lc: &mut LibraryClass, constants: Vec<super::data_facto
         let at = lc.constants.iter().position(|(n, _)| *n == factory).unwrap_or(lc.constants.len());
         lc.constants.insert(at, (name, value));
     }
+    crate::class_body::record(lc);
     Ok(())
 }

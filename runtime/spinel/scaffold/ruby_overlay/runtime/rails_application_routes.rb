@@ -16,6 +16,7 @@
 # `RouteTable` that `recognize_path` reads.
 require "uri"
 require "openssl"
+require_relative "active_support_ordered_options"
 
 module ActionController
   # Raised by `recognize_path` for a verb that Rails does not accept.
@@ -32,6 +33,18 @@ module Rails
 
     def routes
       RouteSet
+    end
+
+    def eager_load!
+      nil
+    end
+
+    def reload_routes!
+      nil
+    end
+
+    def self.dynamic_config_x
+      @dynamic_config_x ||= ActiveSupport::OrderedOptions.new
     end
 
     # Rails' `ActiveSupport::CachingKeyGenerator` over `secret_key_base`
@@ -130,6 +143,14 @@ module Rails
 
       def self.url_helpers
         UrlHelpers
+      end
+
+      def self.draw_paths
+        if defined?(::Rails) && ::Rails.respond_to?(:root)
+          [::Rails.root.join("config/routes")]
+        else
+          []
+        end
       end
 
       RoutePathSpec = Struct.new(:spec)
@@ -280,9 +301,247 @@ module Rails
       include Dispatch
       extend Dispatch
 
-      def self.root_url(host: "localhost", protocol: "http")
-        "#{protocol}://#{host}#{RouteHelpers.root_path}"
+      def self.root_url(**kwargs)
+        opts = kwargs.key?(:host) || kwargs[:only_path] ? kwargs : { host: "localhost", protocol: "http" }.merge(kwargs)
+        method_missing(:root_url, **opts)
       end
     end
+  end
+
+  class ConfigXProxy < ActiveSupport::OrderedOptions
+    UNSET = Object.new.freeze
+    private_constant :UNSET
+
+    def initialize(app, raw_hash = nil)
+      super()
+      @__app = app
+      @__raw_keys = raw_hash.is_a?(Hash) ? raw_hash.keys.map(&:to_sym) : []
+    end
+
+    def _dynamic_stubs
+      Thread.current[:__rh_config_x_dynamic_stubs] ||= {}
+    end
+
+    def [](key)
+      sym = key.to_sym
+      getter = :"x_#{sym}"
+      return @__app.public_send(getter) if @__app.respond_to?(getter)
+      stubs = _dynamic_stubs
+      if stubs.key?(sym)
+        entry = stubs[sym]
+        return entry.respond_to?(:call) ? entry.call : entry
+      end
+      dyn = Rails::Application.dynamic_config_x
+      return dyn[sym] if dyn.key?(sym)
+      nil
+    end
+
+    def []=(key, value)
+      sym = key.to_sym
+      setter = :"x_#{sym}="
+      @__app.public_send(setter, value) if @__app.respond_to?(setter)
+      Rails::Application.dynamic_config_x[sym] = value
+      value
+    end
+
+    def key?(key)
+      sym = key.to_sym
+      @__app.respond_to?(:"x_#{sym}") || _dynamic_stubs.key?(sym) || Rails::Application.dynamic_config_x.key?(sym)
+    end
+    alias_method :has_key?, :key?
+    alias_method :include?, :key?
+
+    def fetch(key, default = UNSET, &block)
+      return self[key] if key?(key)
+      return block.call(key) if block
+      return default unless default.equal?(UNSET)
+      raise KeyError.new("key not found: #{key.inspect}", receiver: self, key: key)
+    end
+
+    def dig(key, *rest)
+      val = self[key]
+      return val if rest.empty? || val.nil?
+      raise TypeError, "#{val.class} does not have #dig method" unless val.respond_to?(:dig)
+      val.dig(*rest)
+    end
+
+    def to_h
+      out = {}
+      @__raw_keys.each { |k| out[k] = self[k] }
+      Rails::Application.dynamic_config_x.each_key { |k| out[k] = self[k] }
+      _dynamic_stubs.each_key { |k| out[k] = self[k] }
+      out
+    end
+    alias_method :to_hash, :to_h
+
+    def method_missing(name, *args, &block)
+      str = name.to_s
+      if str.end_with?("=")
+        key = str.chomp("=")
+        self[key] = args.first
+      elsif str.end_with?("?") && args.empty? && block.nil?
+        key = str.chomp("?")
+        val = self[key]
+        !val.nil? && val != false && !(val.respond_to?(:empty?) && val.empty?)
+      elsif str.end_with?("!")
+        super
+      elsif args.empty? && block.nil?
+        sym = str.to_sym
+        return self[sym] if key?(sym)
+        nil
+      else
+        super
+      end
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      key = name.to_s.chomp("=").chomp("?")
+      key?(key) || super
+    end
+
+    def stub(name, val_or_callable, *block_args, **block_kwargs, &block)
+      getter = :"x_#{name}"
+      if @__app.respond_to?(getter)
+        app_class = @__app.class
+        seq = ($__minitest_stub_seq = ($__minitest_stub_seq || 0) + 1)
+        backup = :"__rh_config_x_stub_#{name}_#{seq}"
+        app_class.alias_method(backup, getter)
+        app_class.define_method(getter) do |*a, **kw, &blk|
+          if val_or_callable.respond_to?(:call)
+            kw.empty? ? val_or_callable.call(*a, &blk) : val_or_callable.call(*a, **kw, &blk)
+          else
+            if blk
+              block_kwargs.empty? ? blk.call(*block_args) : blk.call(*block_args, **block_kwargs)
+            end
+            val_or_callable
+          end
+        end
+        begin
+          return super(name, val_or_callable, *block_args, **block_kwargs, &block)
+        ensure
+          app_class.alias_method(getter, backup)
+          app_class.remove_method(backup)
+        end
+      end
+      sym = name.to_sym
+      stubs = _dynamic_stubs
+      had_prev = stubs.key?(sym)
+      prev = stubs[sym]
+      stubs[sym] = if val_or_callable.respond_to?(:call)
+        -> { val_or_callable.call(*block_args, **block_kwargs) }
+      else
+        val_or_callable
+      end
+      begin
+        super
+      ensure
+        if had_prev
+          stubs[sym] = prev
+        else
+          stubs.delete(sym)
+        end
+      end
+    end
+  end
+
+  module ConfigXOverlay
+    def x
+      raw = defined?(super) ? super : {}
+      ConfigXProxy.new(self, raw)
+    end
+  end
+
+  # CRuby/JRuby ActionMailer options object on `Rails.application.config.action_mailer`.
+  # Singleton per process so test stubs (`config.action_mailer.stub(:default_url_options, ...)`)
+  # apply across repeated `Rails.application.config` reads and also intercept
+  # compile-time lowered `Rails.application.action_mailer_default_url_options` calls.
+  class ActionMailerOptions
+    def self.shared
+      @shared ||= new
+    end
+
+    def default_url_options
+      Rails.application.action_mailer_default_url_options
+    end
+
+    def default_url_options=(value)
+      Thread.current[:__rh_action_mailer_default_url_options] = [-> { value }]
+      value
+    end
+
+    def delivery_method
+      Rails.application.action_mailer_delivery_method
+    end
+
+    def smtp_settings
+      Rails.application.action_mailer_smtp_settings
+    end
+
+    def raise_delivery_errors
+      Rails.application.action_mailer_raise_delivery_errors
+    end
+
+    def perform_deliveries
+      Rails.application.action_mailer_perform_deliveries
+    end
+
+    def stub(name, val_or_callable, *block_args, **block_kwargs, &block)
+      return super unless name.to_sym == :default_url_options
+      prev = Thread.current[:__rh_action_mailer_default_url_options]
+      getter = if val_or_callable.respond_to?(:call)
+        -> { val_or_callable.call(*block_args, **block_kwargs) }
+      else
+        -> { val_or_callable }
+      end
+      Thread.current[:__rh_action_mailer_default_url_options] = [getter]
+      begin
+        super
+      ensure
+        Thread.current[:__rh_action_mailer_default_url_options] = prev
+      end
+    end
+  end
+
+  class FrameworkConfig
+    def x
+      Rails.application.x
+    end
+
+    def action_mailer
+      ActionMailerOptions.shared
+    end
+  end
+
+  module ActionMailerStubOverride
+    def action_mailer_default_url_options
+      override = Thread.current[:__rh_action_mailer_default_url_options]
+      return override.first.call unless override.nil?
+      defined?(super) ? super : {}
+    end
+  end
+
+  Application.prepend(ConfigXOverlay)
+  Application.prepend(ActionMailerStubOverride)
+end
+
+module ActionView
+  module ViewHelpers
+    # Extend `url_for_options(path, options)` on CRuby/JRuby via prepend
+    # (load-order independent of `action_view/view_helpers_ext.rb`) so dynamic
+    # `**options` calls append extra query params and `:anchor` via
+    # `RouteHelpers._append_extra_query` and honor `only_path: true`.
+    module UrlForOptionsQueryExt
+      def url_for_options(path, options)
+        if options.is_a?(Hash) && !options.empty?
+          if defined?(::RouteHelpers) && ::RouteHelpers.respond_to?(:_append_extra_query)
+            path = ::RouteHelpers._append_extra_query(path, options, true)
+          end
+          return path if options[:only_path]
+        end
+        super(path, options)
+      end
+    end
+
+    singleton_class.prepend(UrlForOptionsQueryExt)
   end
 end

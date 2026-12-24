@@ -184,6 +184,7 @@ module ActiveRecord
     def self._friendly_slug_column: () -> String
     def self._friendly_history: () -> bool
     def self.schema_attribute_api_names: () -> Array[Symbol]
+    def self.schema_attribute_api_casting_names: () -> Array[Symbol]
     def _attribute_api_read: (Symbol name) -> untyped
     def self.schema_columns: () -> Array[Symbol]
     def self._resolve_attribute_alias: (String name) -> String
@@ -390,6 +391,7 @@ module ActiveRecord
     def fill_timestamps: (bool creating) -> void
     def stamps_timestamps?: () -> bool
 
+    def validation_context: () -> Symbol?
     def valid?: () -> bool
     def invalid?: () -> bool
     def validate!: () -> bool

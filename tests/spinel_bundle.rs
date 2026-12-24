@@ -504,3 +504,30 @@ mod objects {
         assert_eq!(here, key("rev-a", &there, f.compiler(), &[]).unwrap());
     }
 }
+
+#[test]
+fn a_build_that_does_not_combine_says_how_it_ended() {
+    let killed = "a.rb:1: warning: --rbs: ignored\n\nspinel: compiling\nsignal: 9 (SIGKILL)";
+    assert_eq!(emit_and_run::bundle::last_lines(killed), "spinel: compiling | signal: 9 (SIGKILL)");
+    let long = format!("{}\nsignal: 9 (SIGKILL)", "x".repeat(900));
+    assert!(emit_and_run::bundle::last_lines(&long).ends_with(" | signal: 9 (SIGKILL)"));
+    assert_eq!(emit_and_run::bundle::last_lines(""), "");
+}
+
+#[test]
+fn a_refusal_names_the_case_whose_script_or_file_it_points_into() {
+    use emit_and_run::bundle::{contract, refusal_lines, refusal_names, scripts_refused};
+    let scripts = ["puts 1\nputs 2\n", "def helper\n  3\nend\nputs helper\n", "puts 4\n"];
+    let program = contract(&scripts);
+    let line = 1 + program.lines().position(|l| l == "def helper").unwrap();
+    let refusal = format!("a.rb:1: warning: --rbs: ignored\nspinel: contract.rb:{line}: a def under a condition only the run time decides\nspinel: 1 refusal, nothing written\n");
+    assert_eq!(scripts_refused(&refusal_lines(&refusal), &scripts), [1]);
+    for (i, text) in ["puts 1", "puts helper", "puts 4"].iter().enumerate() {
+        let line = 1 + program.lines().position(|l| l.trim() == *text).unwrap();
+        assert_eq!(scripts_refused(&[&format!("spinel: contract.rb:{line}: no")], &scripts), [i], "{program}");
+    }
+    assert!(scripts_refused(&["spinel: contract.rb:1: the boot", "spinel: app/models/contract.rb:4: no"], &scripts).is_empty());
+    let call = "spinel: app/app/models/config_operation.rb:7: unsupported call: node 1 (CallNode `send`)\n";
+    assert!(refusal_names(&refusal_lines(call), &["app/models/config_operation.rb"], ""));
+    assert!(!refusal_names(&refusal_lines(call), &["app/models/note.rb"], ""));
+}

@@ -357,8 +357,11 @@ fn model_for(model: &Model, schema: &Schema) -> String {
             ModelBodyItem::Validation { validation, .. } => {
                 // A Symbol or lambda `if:` / `unless:` is lowered on the
                 // library path. Emitting the Sequel helper with no guard
-                // would check records Rails skips.
-                if validation.if_cond.is_some() || validation.unless_cond.is_some() {
+                // would check records Rails skips. Combined `on: [:create, :update]`
+                // carries only the validation_context guard, which is unconditional
+                // on Sequel (where custom validation contexts do not exist).
+                let has_if = validation.if_cond.as_ref().is_some_and(|c| !is_create_and_update_only_guard(c));
+                if has_if || validation.unless_cond.is_some() {
                     validate_lines.push(format!(
                         "    # ROUNDHOUSE-TODO: conditional validation on :{} not emitted",
                         validation.attribute
@@ -608,6 +611,43 @@ fn model_for(model: &Model, schema: &Schema) -> String {
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+fn is_validation_context_read(expr: &crate::expr::Expr) -> bool {
+    matches!(
+        &*expr.node,
+        crate::expr::ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "validation_context" && args.is_empty() && matches!(&*r.node, crate::expr::ExprNode::SelfRef)
+    )
+}
+
+fn is_validation_context_nil(expr: &crate::expr::Expr) -> bool {
+    matches!(
+        &*expr.node,
+        crate::expr::ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "nil?" && args.is_empty() && is_validation_context_read(r)
+    )
+}
+
+fn is_validation_context_eq(expr: &crate::expr::Expr, sym: &str) -> bool {
+    matches!(
+        &*expr.node,
+        crate::expr::ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "=="
+                && is_validation_context_read(r)
+                && matches!(args.as_slice(), [arg] if matches!(&*arg.node, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == sym))
+    )
+}
+
+/// True when `expr` is solely the `on: [:create, :update]` guard synthesized by `context_guard`.
+fn is_create_and_update_only_guard(expr: &crate::expr::Expr) -> bool {
+    let crate::expr::ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, left, right, .. } = &*expr.node else {
+        return false;
+    };
+    let crate::expr::ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, left: ll, right: lr, .. } = &*left.node else {
+        return false;
+    };
+    is_validation_context_nil(ll) && is_validation_context_eq(lr, "create") && is_validation_context_eq(right, "update")
 }
 
 fn association_line(assoc: &Association) -> String {

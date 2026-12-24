@@ -1,0 +1,31 @@
+name: Cache trim
+
+# Not left to GitHub's own eviction: past 10 GB it drops the caches used longest ago, and the stores of a pin the
+# roll has left behind are read by no run but were pushing out caches that every run reads (docs/ci/README.md).
+on:
+  schedule:
+    # Not hourly: a store saved over an older one leaves the older for the next trim, and at a gigabyte a save three of them stood between two hourly runs.
+    - cron: '8,23,38,53 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: cache-trim
+  cancel-in-progress: false
+
+jobs:
+  trim:
+    # Not in a fork: its schedule would run against caches that are not this repository's to keep.
+    if: ${{ github.repository == 'roundhouse-rb/roundhouse' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Delete the Spinel binary stores no run reads any more
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-cache-trim.py --repo "$GITHUB_REPOSITORY" --pin "$(cat .github/spinel-revision)" --apply | tee -a "$GITHUB_STEP_SUMMARY"
