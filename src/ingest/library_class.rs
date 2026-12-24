@@ -1059,26 +1059,93 @@ fn ingest_library_classes_impl(
 /// reports. So does one below any code the file's class bodies run after
 /// the factory: the write moves up to the factory, and that code could tell
 /// (`Sel.const_defined?(:LEVELS)`).
+pub(super) fn is_rails_root_path(value: &Expr) -> bool {
+    match &*value.node {
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "freeze" && args.is_empty() =>
+        {
+            is_rails_root_path(recv)
+        }
+        // `Rails.root` / `Rails.root.join("config/examples")`: pure runtime
+        // Pathname construction with no user-code side effects between writes.
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "root"
+                && args.is_empty()
+                && matches!(
+                    &*recv.node,
+                    ExprNode::Const { path }
+                        if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).eq(["Rails"])
+                ) =>
+        {
+            true
+        }
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "join"
+                && !args.is_empty()
+                && args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Str { .. } })) =>
+        {
+            is_rails_root_path(recv)
+        }
+        _ => false,
+    }
+}
+
 fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[LibraryClass], factories: &[LibraryClass]) {
     let runs = |statement: &Expr| match &*statement.node {
         ExprNode::Assign { value, .. } => !data_literal(value),
         _ => !data_literal(statement),
     };
+    let file_defines_rails = classes.iter().chain(factories).chain(openings.iter()).any(|c| {
+        c.name.0.as_str() == "Rails" || c.name.0.as_str().ends_with("::Rails")
+    });
+    let file_defines_name = |target: &str| {
+        classes.iter().chain(factories).chain(openings.iter()).any(|c| {
+            let cname = c.name.0.as_str();
+            cname == target || cname.ends_with(&format!("::{target}"))
+        })
+    };
+    const SAFE_STDLIB_INCLUDES: &[&str] = &[
+        "Enumerable",
+        "Comparable",
+        "Kernel",
+        "Forwardable",
+        "Singleton",
+        "MonitorMixin",
+        "Observable",
+    ];
     let running: Vec<u32> = classes.iter().chain(factories).chain(openings.iter())
         .flat_map(|class| {
-            class.constants.iter().map(|(_, value)| value)
+            let mut spans: Vec<u32> = class.constants.iter().map(|(_, value)| value)
                 .chain(&class.class_ivar_initializers)
                 .chain(&class.unknown_calls)
                 .filter(|statement| runs(statement))
                 .map(|statement| statement.span.start)
                 .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
+                .collect();
+            if class.includes.len() == class.include_spans.len() {
+                for (inc, span) in class.includes.iter().zip(&class.include_spans) {
+                    let raw = inc.0.as_str();
+                    let rooted = raw.starts_with("::");
+                    let name = raw.trim_start_matches("::");
+                    let resolves_to_stdlib = SAFE_STDLIB_INCLUDES.contains(&name)
+                        && !file_defines_name(name)
+                        && (rooted || !class.name.0.as_str().contains("::"));
+                    if !resolves_to_stdlib {
+                        spans.push(span.start);
+                    }
+                }
+            } else {
+                spans.extend(class.include_spans.iter().map(|span| span.start));
+            }
+            spans
         })
         .collect();
     for opening in openings {
         let [(_, value)] = opening.constants.as_slice() else { continue };
         let Some(origin) = classes.iter().find(|class| class.name == opening.name).and_then(|class| class.origin.as_ref()) else { continue };
         let crate::dialect::LibraryClassOrigin::DataFactory { declaration_span } = origin else { continue };
-        if data_literal(value)
+        let allowed_value = data_literal(value) || (!file_defines_rails && is_rails_root_path(value));
+        if allowed_value
             && value.span.start >= declaration_span.end
             && !running.iter().any(|at| (declaration_span.end..value.span.start).contains(at))
         {

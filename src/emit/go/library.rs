@@ -59,6 +59,17 @@ pub fn emit_library_class_with_registry(
     variadic_ctors: &crate::det::HashSet<String>,
     ar_chain: &crate::det::HashSet<String>,
 ) -> Result<String, String> {
+    let mut controller_chain = crate::det::HashSet::default();
+    controller_chain.insert("ActionControllerBase".to_string());
+    emit_library_class_with_chains(class, variadic_ctors, ar_chain, &controller_chain)
+}
+
+pub fn emit_library_class_with_chains(
+    class: &LibraryClass,
+    variadic_ctors: &crate::det::HashSet<String>,
+    ar_chain: &crate::det::HashSet<String>,
+    controller_chain: &crate::det::HashSet<String>,
+) -> Result<String, String> {
     super::expr::enter_constant_scope(class.name.0.as_str());
     // Module-singleton shape: a Ruby `module X` whose body is just
     // `class << self; attr_accessor :slot; end` (and/or `def self.foo`
@@ -179,7 +190,11 @@ pub fn emit_library_class_with_registry(
     // Class methods aren't included either; implicit-self calls to
     // them inside other class methods route through the existing
     // SelfRef-in-class-method bare-fn path (`ClassName_method()`).
-    let self_methods = collect_self_methods(&class.methods, &fields);
+    let self_methods = collect_self_methods(
+        &class.methods,
+        &fields,
+        controller_chain.contains(&name),
+    );
     let wire_self = ar_chain.contains(&name);
     if let Some(init) = class.methods.iter().find(|m| {
         matches!(m.receiver, MethodReceiver::Instance) && m.name.as_str() == "initialize"
@@ -372,7 +387,7 @@ fn emit_ar_class_method_wrappers(name: &str) -> String {
 /// trivial ivar reader that a struct field already serves.
 pub(super) fn emitted_instance_methods(class: &LibraryClass) -> Vec<String> {
     let fields = collect_fields(&class.methods, &class.nullable_columns);
-    let mut names: Vec<String> = collect_self_methods(&class.methods, &fields).iter().cloned().collect();
+    let mut names: Vec<String> = collect_self_methods(&class.methods, &fields, false).iter().cloned().collect();
     names.sort();
     names
 }
@@ -384,8 +399,12 @@ pub(super) fn emitted_instance_methods(class: &LibraryClass) -> Vec<String> {
 fn collect_self_methods(
     methods: &[crate::dialect::MethodDef],
     fields: &[Field],
+    is_controller: bool,
 ) -> std::rc::Rc<crate::det::HashSet<String>> {
     let mut set: crate::det::HashSet<String> = crate::det::HashSet::default();
+    if is_controller && !fields.iter().any(|f| f.ruby_name == "no_store") {
+        set.insert("no_store".to_string());
+    }
     for m in methods {
         if !matches!(m.receiver, MethodReceiver::Instance) {
             continue;

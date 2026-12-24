@@ -2834,9 +2834,16 @@ pub(super) fn emit_send(
                 if is_known_class_method(method) {
                     return format!("{recv_s}.{go_m}()");
                 }
-                // Not every `clear`: a reader of that name is a field; the transpiled Session's (`reset_session`) is a method.
+                // Not every `clear`: a reader of that name is a field; the transpiled Session's (`reset_session`) and CacheControlStore's (`no_store`) are methods.
                 if method == "clear"
-                    && matches!(r.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActionDispatch::Session")
+                    && matches!(
+                        r.ty.as_ref().map(Ty::peel_nilable),
+                        Some(Ty::Class { id, .. })
+                            if matches!(
+                                id.0.as_str(),
+                                "ActionDispatch::Session" | "ActionController::CacheControlStore"
+                            )
+                    )
                 {
                     return format!("{recv_s}.{go_m}()");
                 }

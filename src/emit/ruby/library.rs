@@ -4685,6 +4685,19 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             _ => false,
         })
     });
+    let has_restrict_dependent = app.models.iter().any(|m| {
+        m.body.iter().any(|item| matches!(
+            item,
+            crate::dialect::ModelBodyItem::Association {
+                assoc: crate::dialect::Association::HasMany { dependent, .. }
+                    | crate::dialect::Association::HasOne { dependent, .. },
+                ..
+            } if matches!(
+                dependent,
+                crate::dialect::Dependent::RestrictWithError | crate::dialect::Dependent::RestrictWithException
+            )
+        ))
+    });
     // An app that asks this pass for nothing but a has_many's `size`, `empty?` and `any?` gets those three rewritten
     // in its methods, and none of what the pass does to a body whole: no relation seeded from an ivar another method
     // bound, no copy of a shared concern's methods.
@@ -4696,6 +4709,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         && !crate::lower::scope_chain::any_assoc_extensions(&assocs)
         && !wants_model_chain
         && !has_uniqueness_conditions
+        && !has_restrict_dependent
         && query_arguments.is_empty()
         && app.relation_params.chained.is_empty();
     if cardinality_alone && !wants_cardinality {
@@ -16219,6 +16233,7 @@ fn emit_library_class_decl_inner(
                 }
                 writeln!(s, "{body_pad}end").unwrap();
                 // `X::NAME = …` below the factory: in its block, a bare write would be the owner's.
+                below_constants.sort_by_key(|(_, value)| value.span.start);
                 for (name, value) in below_constants {
                     writeln!(s, "{body_pad}{}::{} = {}", cname.as_str(), name.as_str(), super::emit_expr(value).trim_end()).unwrap();
                 }
@@ -17564,7 +17579,7 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
             matches!(
                 &*call.node,
                 ExprNode::Send { recv: None, method, .. }
-                    if matches!(method.as_str(), "discard_on" | "retry_on")
+                    if matches!(method.as_str(), "discard_on" | "retry_on" | "limits_concurrency")
             )
         }));
     }
@@ -19221,8 +19236,9 @@ fn apply_dynamic_human_attribute_name(lcs: &mut [LibraryClass], app: &App) {
             continue;
         }
         let arms: String = names.iter().map(|(attr, name)| format!("    when {} then {}\n", super::expr::ruby_quoted(attr), super::expr::ruby_quoted(name))).collect();
+        let default_loc = super::expr::ruby_quoted(&app.i18n.locale);
         let src = format!(
-            "def self.human_attribute_name(attr, options = {{}})\n  case attr.to_s\n{arms}  else ActiveSupport.humanize(attr.to_s.tr(\".\", \"_\"))\n  end\nend\n"
+            "def self.human_attribute_name(attr, options = {{}})\n  if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale) && ::I18n.locale.to_s != {default_loc}\n    return super\n  end\n  case attr.to_s\n{arms}  else ActiveSupport.humanize(attr.to_s.tr(\".\", \"_\"))\n  end\nend\n"
         );
         let Ok(mut methods) = crate::runtime_src::parse_methods(&src) else { continue };
         for m in &mut methods {

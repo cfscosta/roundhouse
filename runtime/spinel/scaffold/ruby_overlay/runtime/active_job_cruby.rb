@@ -264,6 +264,61 @@ module ActiveJob
   end
 
   module ClassErrorHandling
+    DEFAULT_CONCURRENCY_GROUP = ->(*) { self.class.name }
+    CONCURRENCY_ON_CONFLICT_BEHAVIOUR = %i[block discard].freeze
+
+    def limits_concurrency(key:, to: 1, group: DEFAULT_CONCURRENCY_GROUP, duration: nil, on_conflict: :block)
+      @rh_concurrency_key = key
+      @rh_concurrency_limit = to
+      @rh_concurrency_group = group
+      @rh_concurrency_duration = if duration.nil?
+        if defined?(SolidQueue) && SolidQueue.respond_to?(:default_concurrency_control_period)
+          SolidQueue.default_concurrency_control_period
+        elsif defined?(ActiveSupport::Duration) && ActiveSupport::Duration.respond_to?(:seconds)
+          ActiveSupport::Duration.seconds(180)
+        else
+          180
+        end
+      else
+        duration
+      end
+      sym = on_conflict.respond_to?(:to_sym) ? on_conflict.to_sym : nil
+      @rh_concurrency_on_conflict = CONCURRENCY_ON_CONFLICT_BEHAVIOUR.include?(sym) ? sym : :block
+      nil
+    end
+
+    def concurrency_key
+      return @rh_concurrency_key if instance_variable_defined?(:@rh_concurrency_key)
+      superclass.respond_to?(:concurrency_key) ? superclass.concurrency_key : nil
+    end
+
+    def concurrency_limit
+      return @rh_concurrency_limit if instance_variable_defined?(:@rh_concurrency_limit)
+      superclass.respond_to?(:concurrency_limit) ? superclass.concurrency_limit : nil
+    end
+
+    def concurrency_group
+      return @rh_concurrency_group if instance_variable_defined?(:@rh_concurrency_group)
+      superclass.respond_to?(:concurrency_group) ? superclass.concurrency_group : DEFAULT_CONCURRENCY_GROUP
+    end
+
+    def concurrency_duration
+      return @rh_concurrency_duration if instance_variable_defined?(:@rh_concurrency_duration)
+      return superclass.concurrency_duration if superclass.respond_to?(:concurrency_duration)
+      if defined?(SolidQueue) && SolidQueue.respond_to?(:default_concurrency_control_period)
+        SolidQueue.default_concurrency_control_period
+      elsif defined?(ActiveSupport::Duration) && ActiveSupport::Duration.respond_to?(:seconds)
+        ActiveSupport::Duration.seconds(180)
+      else
+        180
+      end
+    end
+
+    def concurrency_on_conflict
+      return @rh_concurrency_on_conflict if instance_variable_defined?(:@rh_concurrency_on_conflict)
+      superclass.respond_to?(:concurrency_on_conflict) ? superclass.concurrency_on_conflict : :block
+    end
+
     def discard_on(*exceptions, report: false, &block)
       @rh_job_handlers ||= []
       @rh_job_handlers << { kind: :discard, exceptions: exceptions, report: report, block: block }
@@ -409,9 +464,73 @@ module ActiveJob
     end
   end
 
+  # Prepended onto `ActiveJob::Base` so `concurrency_key` stays active even
+  # when `runtime/solid_queue_runner.rb` later defines a fallback stub on
+  # `ActiveJob::Base`.
+  module ConcurrencyControls
+    def concurrency_limit
+      self.class.concurrency_limit
+    end
+
+    def concurrency_duration
+      self.class.concurrency_duration
+    end
+
+    def concurrency_on_conflict
+      self.class.concurrency_on_conflict
+    end
+
+    def concurrency_key
+      spec = self.class.concurrency_key
+      return nil if spec.nil?
+      param = _rh_compute_concurrency_parameter(spec)
+      group = _rh_compute_concurrency_parameter(self.class.concurrency_group)
+      parts = if defined?(ActiveRecord::Base) && param.is_a?(ActiveRecord::Base)
+        [group, param.class.name, param.id]
+      else
+        [group, param]
+      end
+      parts.compact.join("/")
+    end
+
+    def concurrency_limited?
+      key = concurrency_key
+      !key.nil? && !key.empty?
+    end
+
+    private
+
+    def _rh_compute_concurrency_parameter(option)
+      case option
+      when String, Symbol
+        option.to_s
+      when Proc
+        args = @arguments || []
+        instance_exec(*args, &option)
+      end
+    end
+  end
+
   class Base
-    attr_accessor :arguments, :executions, :exception_executions
+    attr_accessor :arguments, :exception_executions
+    attr_writer :executions
     singleton_class.prepend(ActiveJob::ClassErrorHandling)
+    prepend ActiveJob::ConcurrencyControls
+
+    # Leave `@executions` unset (`nil`) until `perform` or an explicit writer
+    # sets it so `ErrorHandling#perform` still restores serialized Solid Queue
+    # retry counters on freshly initialized job instances, while `#executions`
+    # reads `0` beforehand.
+    def initialize(*arguments)
+      @arguments = arguments
+      @executions = nil
+      @exception_executions = {}
+    end
+    ruby2_keywords(:initialize)
+
+    def executions
+      @executions.nil? ? 0 : @executions
+    end
 
     def self.inherited(subclass)
       super

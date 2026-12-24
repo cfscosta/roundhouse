@@ -202,6 +202,7 @@ pub(in crate::analyze) fn register(
     // public: true`) — side-effecting header writes.
     app_ctrl.class_methods.insert(Symbol::from("expires_in"), Ty::Nil);
     app_ctrl.class_methods.insert(Symbol::from("expires_now"), Ty::Nil);
+    app_ctrl.class_methods.insert(Symbol::from("no_store"), Ty::Nil);
     // actionpack-page_caching's surface, on the class and the instance
     // alike (runtime/spinel/action_controller_page_caching.rb).
     app_ctrl.class_methods.insert(Symbol::from("page_cache_directory"), Ty::Str);
