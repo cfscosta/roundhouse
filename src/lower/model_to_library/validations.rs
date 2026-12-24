@@ -2587,10 +2587,9 @@ fn inline_comparison_check(msgs: Messages, attr: &Symbol, checks: &[(Symbol, Exp
         );
         let count = send(var(&name), "to_s", vec![]);
         let build_comparison_error = |err_kind: &str| -> Expr {
-            // Static numeric literal bounds select exact I18n plural forms (`.one` vs `.other`) at lowering time.
+            // Not a Float: `format_float` drops the `.0` that Ruby's `to_s` keeps in the message.
             let literal_count = match &*bound.node {
                 ExprNode::Lit { value: Literal::Int { value } } => Some(value.to_string()),
-                ExprNode::Lit { value: Literal::Float { value } } => Some(format_float(*value)),
                 _ => None,
             };
             if let Some(lit) = literal_count {

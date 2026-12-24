@@ -59,6 +59,7 @@ const PROJECT_RB: &str = r#"class Project < ApplicationRecord
   validates :client, presence: { message: :required }
   validates :ends_on, comparison: { greater_than_or_equal_to: :starts_on, message: :before_start }, if: :starts_on?
   validates :quota, comparison: { greater_than_or_equal_to: 1, message: :min_quota }, allow_nil: true
+  validates :quota, comparison: { less_than: 100.0 }, allow_nil: true
   validates :reason, presence: true, on: :reason
   validates :starts_on, presence: true, on: :create
 
@@ -139,6 +140,11 @@ p2 = Project.new(client: client, starts_on: Date.new(2026, 5, 10), ends_on: Date
 raise "p2 should be invalid" if p2.valid?
 raise "p2 msg=#{p2.errors.inspect}" unless p2.errors.any? { |m| m.include?("cannot be before start (2026-05-10)") }
 raise "p2 plural msg=#{p2.errors.inspect}" unless p2.errors.any? { |m| m.include?("needs at least 1 unit") && !m.include?("units") }
+
+# A Float bound keeps its `.0`
+p_float = Project.new(client: client, starts_on: Date.new(2026, 5, 10), quota: 200)
+raise "p_float should be invalid" if p_float.valid?
+raise "p_float msg=#{p_float.errors.inspect}" unless p_float.errors.any? { |m| m.include?("must be less than 100.0") }
 
 # Zero-arg valid?/save overrides on ActiveRecord still work through save!/invalid?/validate!
 raise "client surface" unless client.check_surface == [true, true]
