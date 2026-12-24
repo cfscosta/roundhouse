@@ -1760,20 +1760,19 @@ fn report_time_tag_calls(app: &App, target: BuildTarget) {
         return;
     }
     // A template no request reaches keeps its errors as warnings, as analysis
-    // does. By the view's name: a view body's own span can be synthetic (a
-    // Jbuilder template's leading `return if …` guard).
+    // does.
     fn collect(e: &crate::expr::Expr, calls: &crate::det::HashSet<crate::span::Span>, out: &mut crate::det::HashSet<crate::span::Span>) {
         if calls.contains(&e.span) {
             out.insert(e.span);
         }
         e.node.for_each_child(&mut |c| collect(c, calls, out));
     }
-    let calls: crate::det::HashSet<crate::span::Span> = app.time_tag_calls.iter().copied().collect();
+    let calls: crate::det::HashSet<crate::span::Span> = app.time_tag_calls.iter().map(|(span, _)| *span).collect();
     let mut unreachable = crate::det::HashSet::default();
     for v in app.views.iter().filter(|v| app.unreachable_views.contains(&v.name)) {
         collect(&v.body, &calls, &mut unreachable);
     }
-    for span in &app.time_tag_calls {
+    for (span, _) in &app.time_tag_calls {
         let mut d = crate::diagnostic::Diagnostic::unsupported(
             *span,
             Some(crate::ident::Symbol::from(target.as_str())),

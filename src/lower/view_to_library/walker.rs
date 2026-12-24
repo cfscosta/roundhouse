@@ -2138,6 +2138,14 @@ fn receiver_classes(r: &Expr) -> Option<(Vec<String>, bool)> {
 /// String on the left (`"!" + truncate(x)`) is a plain String in Rails,
 /// so it isn't one.
 pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    // Not the whole `||` escaped: the text of a `time_tag` before its default (`lower::time_tag_text`) may be marked.
+    if let ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface, left, right } = &*e.node
+        && matches!(&*right.node, ExprNode::Send { recv: Some(_), method, .. } if method.as_str() == "localize")
+    {
+        let left = safe_buffer_value(left, ctx)?;
+        let right = view_helpers_call("html_escape", vec![right.clone()]);
+        return Some(Expr::new(e.span, ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: *surface, left, right }));
+    }
     let ExprNode::Send { recv: Some(r), method, args, block: None, parenthesized } = &*e.node else {
         return None;
     };
