@@ -21585,6 +21585,63 @@ fn a_qualified_data_define_file_runs_natively() {
         .assert_passes();
 }
 
+/// `STATES.each { |state| define_method(:"#{state}?") { … } }` in a
+/// `Data.define` block nested in a class: the loop reads the enclosing
+/// class's constant and defines one predicate per element on the Data class.
+fn data_define_method_loop_app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .write("app/models/preparation.rb", r##"class Preparation
+  STATES = %w[done running failed pending].freeze
+
+  Step = Data.define(:name, :state) do
+    STATES.each { |state| define_method(:"#{state}?") { self.state == state } }
+
+    def to_h
+      { "name" => name, "state" => state }
+    end
+  end
+
+  def self.step(name, state) = Step.new(name, state)
+end
+"##)
+        .write("app/controllers/data_probe_controller.rb", r#"class DataProbeController < ApplicationController
+  def index
+    step = Preparation.step("build", "running")
+    @running = step.running?
+    @done = step.done?
+    @hash = step.to_h
+  end
+end
+"#)
+}
+
+const DATA_DEFINE_METHOD_LOOP: &str = r#"
+step = Preparation.step("build", "running")
+raise "the matching predicate is false" unless step.running?
+raise "another predicate is true" if step.done? || step.failed? || step.pending?
+raise "a predicate is missing" unless %i[done? running? failed? pending?].all? { |name| step.respond_to?(name) }
+raise "pending lost" unless Preparation::Step.new("wait", "pending").pending?
+raise "the def beside the loop lost" unless step.to_h == { "name" => "build", "state" => "running" }
+puts "Data.define method loop passed"
+"#;
+
+#[test]
+fn a_constant_loop_in_a_data_define_block_defines_its_predicates() {
+    data_define_method_loop_app()
+        .run_ruby(&format!(r#"{DATA_DEFINE_METHOD_LOOP}
+raise "not a Data class" unless Preparation::Step.superclass == Data && Preparation::Step.members == [:name, :state]
+"#))
+        .assert_passes();
+}
+
+#[test]
+#[ignore = "requires the native Spinel compiler"]
+fn a_constant_loop_in_a_data_define_block_runs_natively() {
+    data_define_method_loop_app()
+        .run_spinel(DATA_DEFINE_METHOD_LOOP)
+        .assert_passes();
+}
+
 /// A model's methods that call each other, a column and an association on implicit `self`.
 fn implicit_self_app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()

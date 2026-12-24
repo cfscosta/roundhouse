@@ -4785,6 +4785,12 @@ fn walk_decl_body_hosted<'pr>(
                     ExprNode::Range { begin, end: None, exclusive },
                 )
             } else if let Some(call) = super::data_factory::declaration(&stmt) {
+                if matches!(mode, DeclBodyMode::SingletonClass { .. }) {
+                    return Err(IngestError::Unsupported {
+                        file: file.into(),
+                        message: "Data.define block inside `class << self` is not modeled".into(),
+                    });
+                }
                 super::data_factory::head(&call, file)?
             } else {
                 ingest_expr(&cw.value(), file)?
