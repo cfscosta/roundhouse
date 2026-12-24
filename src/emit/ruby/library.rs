@@ -7193,6 +7193,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
         // from the controller lowering itself).
         let is_helper_module = helper_modules.contains(&lc.name) && !controller_names.contains(&lc.name);
         CURRENT_HELPER.with(|c| *c.borrow_mut() = is_helper_module.then(|| lc.name.0.as_str().to_string()));
+        VIEW_CONTEXT.with(|v| v.set(is_helper_module || lc.name.0.as_str().starts_with("Views::")));
         // Helper and view module functions have no controller context —
         // a bare `request` read there resolves to the per-dispatch
         // `ActionController::Current.request` (controllers keep their
@@ -8361,6 +8362,8 @@ thread_local! {
     static ELEMENT_HELPERS: std::cell::RefCell<std::collections::HashSet<(String, String)>> = Default::default();
     /// Each helper module's own methods, and the module whose method body is being rewritten.
     static HELPER_METHODS: std::cell::RefCell<HashMap<String, std::collections::HashSet<String>>> = Default::default();
+    /// Whether the class being lowered is a helper module or a template: Action View's own names are bare in both.
+    static VIEW_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CURRENT_HELPER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Whether a String keeps Rails' html-safe mark at run time (`App::native_object_extend`).
     static MARKS_AT_RUN_TIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -8721,6 +8724,51 @@ pub(crate) fn is_view_helper_markup(method: &str) -> bool {
             | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "image_tag_around"
             | "button_to_html" | "render_yield" | "get_yield" | "get_slot" | "html_escape"
     )
+}
+
+/// Action View's helpers an app helper calls bare that `is_framework_view_helper` does not list: the runtime's name
+/// for each, and whether the shared runtime has it (else the CRuby overlay's `action_view_text_helpers_cruby.rb`).
+/// `Runtime::None` is a name the analyzer types that nothing answers yet: reported, where the page used to raise.
+fn text_helper(name: &str) -> Option<(&'static str, Runtime)> {
+    use Runtime::{None as Unanswered, Overlay, Shared};
+    Some(match name {
+        "truncate" => ("truncate", Shared),
+        "word_wrap" => ("word_wrap", Shared),
+        "escape_javascript" | "j" => ("escape_javascript", Shared),
+        // Not `simple_format`: the shared one is the template lowering's, with the wrapper's tag second.
+        "simple_format" => ("simple_format_text", Overlay),
+        "highlight" => ("highlight", Overlay),
+        "excerpt" => ("excerpt", Overlay),
+        "cycle" => ("cycle", Overlay),
+        "current_cycle" => ("current_cycle", Overlay),
+        "reset_cycle" => ("reset_cycle", Overlay),
+        "to_sentence" => ("to_sentence", Overlay),
+        "escape_once" => ("escape_once", Overlay),
+        "cdata_section" => ("cdata_section", Overlay),
+        "strip_links" => ("strip_links", Overlay),
+        "link_to_unless" => ("link_to_unless", Overlay),
+        "favicon_link_tag" => ("favicon_link_tag", Overlay),
+        "audio_tag" => ("audio_tag", Overlay),
+        "video_tag" => ("video_tag", Overlay),
+        "auto_discovery_link_tag" => ("auto_discovery_link_tag", Overlay),
+        "field_set_tag" => ("field_set_tag", Overlay),
+        "option_groups_from_collection_for_select" => ("option_groups_from_collection_for_select", Overlay),
+        "stylesheet_path" => ("stylesheet_href", Shared),
+        "action_cable_meta_tag" => ("", Unanswered),
+        "collection_select" => ("", Unanswered),
+        "link_to_unless_current" => ("", Unanswered),
+        "preload_link_tag" => ("", Unanswered),
+        "sanitize_css" => ("", Unanswered),
+        "time_zone_options_for_select" => ("", Unanswered),
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Runtime {
+    Shared,
+    Overlay,
+    None,
 }
 
 /// The framework helpers that answer an element (a safe buffer), not text.
@@ -9624,6 +9672,35 @@ fn rewrite_helper_calls(
                 Some(view_helpers_path())
             } else if route_helpers.contains(method) {
                 Some(vec![Symbol::from("RouteHelpers")])
+            } else if let Some((_, runtime)) = text_helper(method.as_str()).filter(|_| VIEW_CONTEXT.with(|v| v.get())) {
+                let cruby = MARKS_AT_RUN_TIME.with(|m| m.get());
+                // `{ action: "feed" }` in the address's place, or none, is `url_for`'s to resolve from the request.
+                let routed = method.as_str() == "auto_discovery_link_tag"
+                    && args.get(1).is_none_or(|url| matches!(&*url.node, ExprNode::Hash { .. }));
+                let option = |name: &str| args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { entries, .. }
+                    if entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name))));
+                let refused = if routed {
+                    Some("takes a path or URL here, not `url_for` options")
+                } else if method.as_str() == "stylesheet_path" && args.len() != 1 {
+                    Some("takes the source alone here")
+                } else if method.as_str() == "truncate" && !cruby && (option("escape") || block.is_some()) {
+                    Some("with `escape:` or a block has a runtime on CRuby and JRuby only")
+                } else {
+                    None
+                };
+                if refused.is_none() && (runtime == Runtime::Shared || runtime == Runtime::Overlay && cruby) {
+                    Some(view_helpers_path())
+                } else {
+                    let why = if let Some(refused) = refused {
+                        format!("`{method}` {refused}")
+                    } else if runtime == Runtime::None {
+                        format!("`{method}` has no runtime yet")
+                    } else {
+                        format!("`{method}` has a runtime on CRuby and JRuby only")
+                    };
+                    crate::emit::diagnostics::report_unsupported(expr.span, if cruby { "ruby" } else { "spinel" }, method.as_str(), why);
+                    None
+                }
             } else {
                 None
             }
@@ -9633,7 +9710,12 @@ fn rewrite_helper_calls(
     if let Some(path) = path {
         let span = expr.span;
         let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
-        let ExprNode::Send { method, mut args, block, .. } = node else { unreachable!() };
+        let ExprNode::Send { mut method, mut args, block, .. } = node else { unreachable!() };
+        if path == view_helpers_path()
+            && let Some((runtime, _)) = text_helper(method.as_str())
+        {
+            method = Symbol::from(if runtime == "truncate" && MARKS_AT_RUN_TIME.with(|m| m.get()) { "truncate_text" } else { runtime });
+        }
         if path.len() == 1 && path[0].as_str() == "Inflector"
             && method.as_str() == "pluralize"
             && crate::lower::view::pluralize_call_args_valid(&args)
