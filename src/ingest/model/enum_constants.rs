@@ -317,7 +317,11 @@ impl EnumConstants {
         }
         let mut out = crate::det::HashSet::default();
         for (name, table) in &self.owner_consts {
-            if table.is_none() || self.write_counts.contains_key(name) {
+            if table.is_none()
+                || self.write_counts.contains_key(name)
+                || !matches!(self.values.get(name), Some(EnumConstant::Namespace))
+                || !self.namespace_chain_valid(name)
+            {
                 continue;
             }
             let last = name.rsplit("::").next().unwrap_or(name.as_str());
@@ -328,7 +332,10 @@ impl EnumConstants {
             let mut blocked = false;
             while let Some((parent, _)) = ancestor.rsplit_once("::") {
                 let p_last = parent.rsplit("::").next().unwrap_or(parent);
-                if self.reflected.contains(p_last) || self.foreign_rebinding_taint.contains(p_last) {
+                if self.write_counts.contains_key(parent)
+                    || self.reflected.contains(p_last)
+                    || self.foreign_rebinding_taint.contains(p_last)
+                {
                     blocked = true;
                     break;
                 }

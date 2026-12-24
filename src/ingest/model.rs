@@ -3281,6 +3281,9 @@ impl ConstTaint {
             return;
         }
         self.taint_root(value);
+        if let Some(root) = shallow_container_root(value) {
+            self.element_escapes.insert(root);
+        }
     }
 
     /// Taint the constant `chain` is rooted at: as a whole, or, when the
@@ -4092,10 +4095,29 @@ impl ClassConsts {
             if let Some(first) = segs.first() {
                 self.defined_names.insert(first.clone());
             }
-            if segs.len() == 1 && !is_rooted_constant_path(&path) {
-                self.local_defined_classes.insert(segs[0].clone());
+        }
+        fn record_local_classes(node: &Node<'_>, prefix: &str, out: &mut crate::det::HashSet<String>) {
+            let (path, body) = if let Some(m) = node.as_module_node() {
+                (m.constant_path(), m.body())
+            } else if let Some(c) = node.as_class_node() {
+                (c.constant_path(), c.body())
+            } else {
+                return;
+            };
+            if is_rooted_constant_path(&path) {
+                return;
+            }
+            let Some(segs) = constant_path_of(&path) else { return };
+            let joined = segs.join("::");
+            let full = if prefix.is_empty() { joined } else { format!("{prefix}::{joined}") };
+            out.insert(full.clone());
+            if let Some(stmts) = body.and_then(|b| b.as_statements_node()) {
+                for stmt in stmts.body().iter() {
+                    record_local_classes(&stmt, &full, out);
+                }
             }
         }
+        record_local_classes(stmt, "", &mut self.local_defined_classes);
         let Some(cw) = stmt.as_constant_write_node() else { return };
         self.collect_write(
             constant_id_str(&cw.name()).to_string(),
@@ -4453,16 +4475,33 @@ impl ClassConsts {
         }
         let first = &path[0];
         if !self.written_const_names.contains(first) {
-            for owner in &self.lexical_owners {
+            for (idx, owner) in self.lexical_owners.iter().enumerate() {
                 let candidate = format!("{owner}::{joined}");
+                if idx == 0 {
+                    // For the current class body itself, require the nested
+                    // class/module to have been declared before this statement;
+                    // a later `class RootErr` in the same body must not capture
+                    // an earlier `RootErr` reference.
+                    if self.local_defined_classes.contains(&joined)
+                        && self.app_class_names.contains(&candidate)
+                    {
+                        return Some(HashKeyTag::Class(candidate));
+                    }
+                    continue;
+                }
                 if self.app_class_names.contains(&candidate) {
                     return Some(HashKeyTag::Class(candidate));
                 }
             }
         }
+        let nested_class_shadows = self
+            .app_class_names
+            .iter()
+            .any(|c| c.split("::").skip(1).any(|seg| seg == first));
         if self.app_class_names.contains(&joined)
             && !self.defined_names.contains(first)
             && !self.app_nested_names.contains(first)
+            && !nested_class_shadows
         {
             return Some(HashKeyTag::Class(joined));
         }
@@ -4561,19 +4600,17 @@ impl ClassConsts {
             return self.hash_keys_of(node);
         }
         if let Some(key) = const_key(node) {
-            return self.load_hash_keys.get(&key).or_else(|| self.hash_keys.get(&key)).cloned();
+            return self.load_hash_keys.get(&key).cloned();
         }
         self.hash_keys_of(node)
     }
 
     fn load_hash_values_of(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
         self.hash_values_in(node, &self.load_hash_values)
-            .or_else(|| self.hash_values_of(node))
     }
 
     fn load_hash_flat_values_of(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
         self.hash_flat_values_in(node, &self.load_hash_flat_values, true)
-            .or_else(|| self.hash_flat_values_of(node))
     }
 
     fn load_list(&self, node: &Node<'_>) -> Option<Vec<Literal>> {
@@ -4615,7 +4652,7 @@ impl ClassConsts {
             return None;
         }
         if let Some(key) = const_key(node) {
-            return self.load_lists.get(&key).or_else(|| self.lists.get(&key)).cloned();
+            return self.load_lists.get(&key).cloned();
         }
         let mut out = Vec::new();
         for el in node.as_array_node()?.elements().iter() {
@@ -4646,8 +4683,7 @@ impl ClassConsts {
     }
 
     fn enum_load_labels(&self, node: &Node<'_>) -> Option<Vec<String>> {
-        self.load_list(node)
-            .or_else(|| self.list(node))?
+        self.load_list(node)?
             .into_iter()
             .map(|lit| match lit {
                 Literal::Str { value } => Some(value),

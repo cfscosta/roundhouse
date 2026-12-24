@@ -292,4 +292,52 @@ end
     )
     .expect("cross-file distinct class keys should fold cleanly");
     assert_eq!(stage_labels(&cross_file_app), vec!["auth_failed".to_string(), "timed_out".to_string()]);
+
+    // 5. Shallow container escaping through a local (`values = H.values; values.first.replace(...)`) refuses fold.
+    assert!(
+        ingest_job(
+            &[],
+            r#"class Job < ApplicationRecord
+  H = { a: "draft" }
+  values = H.values
+  values.first.replace("live")
+  enum :stage, H.values.index_with(&:itself)
+end
+"#,
+        )
+        .is_err(),
+        "escaped shallow container must refuse stale fold"
+    );
+
+    // 6. Later-declared nested class (`class RootErr` after `H = { RootErr => ..., ::RootErr => ... }`) refuses fold.
+    assert!(
+        ingest_job(
+            &[("app/services/root_err.rb", "class RootErr < StandardError; end\n")],
+            r#"class Job < ApplicationRecord
+  H = { RootErr => "old", ::RootErr => "live" }.freeze
+  class RootErr < StandardError; end
+  enum :stage, H.values.index_with(&:itself)
+end
+"#,
+        )
+        .is_err(),
+        "later-declared nested class key must refuse fold"
+    );
+
+    // 7. Class paths beneath an assigned namespace alias (`B = A; class B::Err; end`) refuse fold.
+    assert!(
+        ingest_job(
+            &[(
+                "app/services/namespace_alias.rb",
+                "module A\n  class Err < StandardError; end\nend\nB = A\nclass B::Err; end\n",
+            )],
+            r#"class Job < ApplicationRecord
+  H = { ::A::Err => "old", ::B::Err => "live" }.freeze
+  enum :stage, H.values.index_with(&:itself)
+end
+"#,
+        )
+        .is_err(),
+        "class path under assigned namespace alias must refuse fold"
+    );
 }
