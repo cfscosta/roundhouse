@@ -152,6 +152,7 @@ module Paperclip
       clear
       return self if source.nil?
       _queued["original"] = source.data
+      @converted = ""
       _write("file_name", source.name.gsub(%r{[&$+,/:;=?@<>\[\]\{\}|\\^~%# ]}, "_"))
       _write("content_type", source.content_type.strip)
       _write("file_size", source.data.bytesize)
@@ -319,6 +320,7 @@ module Paperclip
 
     # `original`'s own style comes first, and the others are made from what it leaves.
     def _make_styles
+      @converted = styles.key?(:original) ? _extension("original") : ""
       names = styles.keys.map { |style| style.to_s }
       (names.select { |name| name == "original" } + names.reject { |name| name == "original" }).each do |name|
         begin
