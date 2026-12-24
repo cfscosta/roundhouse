@@ -289,6 +289,10 @@ module ActiveStorage
           :active_storage_blobs_proxy, :show
         ),
         ActionDispatch::Router::Route.new(
+          "GET", "/rails/active_storage/blobs/:signed_id/*filename",
+          :active_storage_blobs_redirect, :show
+        ),
+        ActionDispatch::Router::Route.new(
           "GET", "/rails/active_storage/representations/redirect/:signed_blob_id/:variation_key/*filename",
           :active_storage_representations_redirect, :show
         ),

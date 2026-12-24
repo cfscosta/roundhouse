@@ -308,7 +308,11 @@ module I18n
     end
     unless matched_at.empty?
       kind = opaque.fetch(matched_at, []).first.to_s
-      return translate_items(matched_full, options) if kind == "A"
+      if kind == "A"
+        fields = opaque.fetch(matched_at, [])
+        return translate_nullable_items(matched_full, options) if fields.any? { |f| f == "n" }
+        return translate_items(matched_full, options)
+      end
       return translate_integer(matched_full, options) if kind == "I"
       return translate_float(matched_full, options) if kind == "F"
       return translate_boolean(matched_full, options) if kind == "B"
@@ -361,6 +365,21 @@ module I18n
     return [] if found.length < 2
     items = found[1, found.length - 1] || []
     items.map { |item| item.start_with?("y") ? item[1, item.length - 1].to_s.to_sym : interpolate_runtime(item[1, item.length - 1].to_s, options, false) }
+  end
+
+  def self.translate_nullable_items(full, options)
+    found = opaque_fields(full, options)
+    return [] if found.length < 2
+    items = found[1, found.length - 1] || []
+    items.map do |item|
+      if item == "n"
+        nil
+      elsif item.start_with?("y")
+        item[1, item.length - 1].to_s.to_sym
+      else
+        interpolate_runtime(item[1, item.length - 1].to_s, options, false)
+      end
+    end
   end
 
   def self.translate_strings(full, options)
