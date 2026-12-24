@@ -92,6 +92,11 @@ module ActionDispatch
         @data.bytesize
       end
 
+      def pos
+        raise IOError, "closed stream" if @closed
+        @pos
+      end
+
       def rewind
         raise IOError, "closed stream" if @closed
         @pos = 0
@@ -101,6 +106,11 @@ module ActionDispatch
       def close
         @closed = true
         nil
+      end
+
+      def close!
+        close
+        unlink
       end
 
       def closed?

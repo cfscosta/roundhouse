@@ -16,6 +16,14 @@ form.file_parts.each { |part| CgiIo.assign_form_pair(params, part.name, part.fil
 files = params["prompt"]["attachments"]
 raise "array" unless files.is_a?(Array) && files.length == 2
 raise "order" unless files.map(&:original_filename) == ["first.jpg", "second.jpg"]
+file = form.file_parts[0].file.tempfile
+path = file.path
+raise "position" unless file.pos == 0
+raise "read" unless file.read(2).to_s.bytesize == 2 && file.pos == 2
+file.rewind
+raise "rewind" unless file.pos == 0
+file.close!
+raise "cleanup" unless file.closed? && !File.exist?(path)
 puts "PASS"
 "##;
 
@@ -51,4 +59,40 @@ fn repeated_file_parts_run_with_emitted_rbs() {
 #[test]
 fn a_text_part_is_utf8_as_rack_tags_it() {
     app().run_ruby(TEXT_PART_CONTRACT).assert_passes();
+}
+
+#[test]
+fn emitted_ruby_multipart_upload_exposes_a_rewound_tempfile() {
+    app()
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  post '/upload', to: 'uploads#create'\nend\n",
+        )
+        .write("app/controllers/uploads_controller.rb", r#"class UploadsController < ActionController::API
+  def create
+    upload = params[:file]
+    file = upload.tempfile
+    render json: {
+      name: upload.original_filename,
+      type: upload.content_type,
+      position: file.pos,
+      suffix: File.extname(file.path),
+      bytes: file.read.bytes,
+      memoized: upload.tempfile.equal?(file)
+    }
+  ensure
+    file.close! if file
+  end
+end
+"#)
+        .run_ruby(r##"require "rack"
+body = "--tempfile-test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"package.tar.gz\"\r\nContent-Type: application/octet-stream\r\n\r\n\xFF\x00A\r\nB\r\n--tempfile-test--\r\n".b
+app, = Rack::Builder.parse_file("config.ru")
+response = Rack::MockRequest.new(app).post("http://localhost/upload",
+  "CONTENT_TYPE" => "multipart/form-data; boundary=tempfile-test", input: body)
+raise "upload status #{response.status}: #{response.body}" unless response.status == 200
+expected = {"name" => "package.tar.gz", "type" => "application/octet-stream", "position" => 0, "suffix" => ".gz", "bytes" => [255, 0, 65, 13, 10, 66], "memoized" => true}
+raise "upload changed: #{response.body}" unless JSON.parse(response.body) == expected
+"##)
+        .assert_passes();
 }
