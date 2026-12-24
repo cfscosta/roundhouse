@@ -1708,7 +1708,15 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "Net::HTTPServiceUnavailable",
         "Net::HTTPGatewayTimeout",
     ] {
-        register_stdlib_class(classes, response, &[], &[]);
+        register_stdlib_class(classes, response, &[], &[
+            ("code", Ty::Str), ("body", Ty::Str), ("message", Ty::Str),
+            ("http_version", Ty::Str),
+            ("content_type", str_or_nil.clone()),
+            ("[]", str_or_nil.clone()),
+            ("key?", Ty::Bool),
+        ]);
+        classes.entry(ClassId(Symbol::from(response))).or_default().parent =
+            Some(ClassId(Symbol::from("Net::HTTPResponse")));
     }
     // The implementation is bundled on Ruby/Spinel. Other targets
     // report the missing runtime at project emission.

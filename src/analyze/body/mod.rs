@@ -474,6 +474,7 @@ pub struct ClassInfo {
     /// segment alone.
     pub app_declared: bool,
     pub positional_struct: bool,
+    pub keyword_struct: bool,
 }
 
 impl ClassInfo {
@@ -4238,6 +4239,30 @@ impl<'a> BodyTyper<'a> {
                         construct: Symbol::from("Struct keyword construction"),
                         detail: "keyword construction of a `Struct.new(...)` without `keyword_init:` is not modeled: the emitted constructor is positional and would bind the keywords to its first member".to_string(),
                     }));
+                }
+                // Ruby's native `Struct.new(..., keyword_init: true)` accepts String keys and a single positional Hash,
+                // whereas the emitted named-keyword `initialize(a: nil, ...)` only accepts Symbol keyword arguments.
+                if method.as_str() == "new"
+                    && crate::expr::ExprCold::diagnostic(&expr.cold).is_none()
+                    && matches!(recv_ty.as_ref(), Some(Ty::Class { id, .. }) if self.classes.get(id).is_some_and(|c| c.keyword_struct))
+                {
+                    let non_symbol_keyword_arg = args.iter().any(|arg| match &*arg.node {
+                        ExprNode::Hash { kwargs: true, entries } => entries.iter().any(|(k, _)| match &*k.node {
+                            ExprNode::Lit { value: crate::expr::Literal::Sym { .. } } => false,
+                            ExprNode::KeywordSplat { value } => !matches!(&value.ty, Some(Ty::Hash { key, .. }) if matches!(key.as_ref(), Ty::Sym)),
+                            _ => true,
+                        }),
+                        ExprNode::Hash { kwargs: false, .. } => true,
+                        ExprNode::KeywordSplat { value } => !matches!(&value.ty, Some(Ty::Hash { key, .. }) if matches!(key.as_ref(), Ty::Sym)),
+                        _ => matches!(&arg.ty, Some(Ty::Hash { .. })),
+                    });
+                    if non_symbol_keyword_arg {
+                        crate::expr::ExprCold::set_diagnostic(&mut expr.cold, Some(crate::diagnostic::DiagnosticKind::Unsupported {
+                            target: None,
+                            construct: Symbol::from("Struct keyword construction"),
+                            detail: "`Struct.new(..., keyword_init: true)` construction with String keys or a positional Hash is not modeled: the emitted initializer takes Symbol keyword arguments".to_string(),
+                        }));
+                    }
                 }
                 // `PTY.spawn(..., &maybe)` when `maybe` is nilable: Ruby
                 // may take the block (nil) or not (tuple). Presence was

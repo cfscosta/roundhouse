@@ -1403,20 +1403,29 @@ impl Analyzer {
                 if class.methods.iter().any(|m| m.name.as_str() == "new" && m.receiver == crate::dialect::MethodReceiver::Class) {
                     break;
                 }
-                if matches!(
-                    class.origin,
+                match class.origin {
                     Some(
                         crate::dialect::LibraryClassOrigin::StructSuperclass { keyword_init: false, .. }
                             // Omitted `keyword_init`, Ruby binds keywords by member name; written
                             // `false`, it passes them as one Hash to the first member. Inference
                             // binds them by name either way, so both stay refused.
                             | crate::dialect::LibraryClassOrigin::StructConstant { keyword_init: false, .. }
-                    )
-                ) {
-                    if let Some(info) = classes.get_mut(&lc.name) {
-                        info.positional_struct = true;
+                    ) => {
+                        if let Some(info) = classes.get_mut(&lc.name) {
+                            info.positional_struct = true;
+                        }
+                        break;
                     }
-                    break;
+                    Some(
+                        crate::dialect::LibraryClassOrigin::StructSuperclass { keyword_init: true, .. }
+                            | crate::dialect::LibraryClassOrigin::StructConstant { keyword_init: true, .. }
+                    ) => {
+                        if let Some(info) = classes.get_mut(&lc.name) {
+                            info.keyword_struct = true;
+                        }
+                        break;
+                    }
+                    _ => {}
                 }
                 // Not the struct's constructor any more: a subclass's own `initialize` (campfire's `Sound::Image`) decides what `new` takes.
                 if class.methods.iter().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance) {

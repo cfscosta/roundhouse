@@ -148,3 +148,50 @@ fn positional_struct_superclass_still_refuses_keyword_construction() {
         "positional Struct superclass must still refuse keyword construction: {errors:#?}"
     );
 }
+
+#[test]
+fn keyword_init_struct_refuses_string_keys_and_object_bigdecimal_is_gated_on_ts() {
+    let (_, str_key_errors) = emit_and_run::empty_app()
+        .write(
+            "app/models/kw_box.rb",
+            "class KwBox < Struct.new(:title, :count, keyword_init: true)\nend\n",
+        )
+        .write(
+            "app/models/caller.rb",
+            "class Caller\n  def self.go\n    KwBox.new('title' => 'a', 'count' => 1)\n  end\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        str_key_errors.iter().any(|e| e.contains("Struct keyword construction")),
+        "keyword_init Struct must refuse String keys: {str_key_errors:#?}"
+    );
+
+    let (_, narrowed_errors) = emit_and_run::empty_app()
+        .write(
+            "app/models/http_reader.rb",
+            r##"class HttpReader
+  def self.summary(response)
+    if response.is_a?(Net::HTTPNotFound)
+      "#{response.code}:#{response.body}:#{response['x-id']}"
+    end
+  end
+end
+"##,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        narrowed_errors.is_empty(),
+        "narrowed Net::HTTPNotFound must retain Net::HTTPResponse readers: {narrowed_errors:#?}"
+    );
+
+    let (_, ts_errors) = emit_and_run::empty_app()
+        .write(
+            "app/models/rounder.rb",
+            "class Rounder\n  def self.mode\n    Object::BigDecimal::ROUND_HALF_UP\n  end\nend\n",
+        )
+        .emit(BuildTarget::Typescript);
+    assert!(
+        ts_errors.iter().any(|e| e.contains("BigDecimal::ROUND_HALF_UP")),
+        "Object::BigDecimal::ROUND_HALF_UP must be refused on TypeScript: {ts_errors:#?}"
+    );
+}

@@ -212,22 +212,24 @@ pub(super) fn register(
     for id in &factory_ids {
         let mut cursor = id;
         let mut seen = HashSet::default();
-        let positional = loop {
+        let (positional, keyword) = loop {
             if !seen.insert(cursor) {
-                break false;
+                break (false, false);
             }
             let Some(info) = classes.get(cursor) else {
-                break false;
+                break (false, false);
             };
             if !factory_ids.contains(cursor) {
-                break info.positional_struct;
+                break (info.positional_struct, info.keyword_struct);
             }
             let Some(parent) = &info.parent else {
-                break false;
+                break (false, false);
             };
             cursor = parent;
         };
-        classes.get_mut(id).unwrap().positional_struct = positional;
+        let entry = classes.get_mut(id).unwrap();
+        entry.positional_struct = positional;
+        entry.keyword_struct = keyword;
     }
     factories
 }

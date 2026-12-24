@@ -11901,7 +11901,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         // and Spinel (`spinel-nokogiri`), while `Loofah::VERSION` and
         // `Rails::HTML::Sanitizer::VERSION` exist only on Ruby/JRuby.
         if let crate::expr::ExprNode::Const { path } = &*expr.node {
-            let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect();
+            let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| matches!(*s, "" | "Object")).collect();
             match segs.as_slice() {
                 ["Nokogiri", "VERSION"] if !matches!(target, "jruby" | "spinel") => {
                     emit::diagnostics::report_unsupported(
