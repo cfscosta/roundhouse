@@ -283,6 +283,8 @@ SPINEL_TIMING_KINDS = ("framework", "toolchain")
 # Not the toolchain seconds alone: a test's wall seconds grow with what shares its runner, and the plan that put them there is made from them.
 SPINEL_TOOLCHAIN_CPU = "toolchain_cpu"
 SPINEL_TIMING_STORED = (*SPINEL_TIMING_KINDS, SPINEL_TOOLCHAIN_CPU)
+# A copy of what the cache held on 2026-12-24, for a test it has no seconds of.
+SPINEL_TIMINGS_COMMITTED = Path(__file__).resolve().parent.parent / ".github/spinel-timings.json"
 # ci-spinel-framework.sh runs a shard's suites four at a time (nproc on ubuntu-latest), and these alone after them.
 SPINEL_FRAMEWORK_PARALLEL = 4
 SPINEL_FRAMEWORK_SERIAL = ("spinel_pg_db",)
@@ -1317,11 +1319,22 @@ def load_spinel_timings(raw):
 
 def spinel_timings_from_env():
     path = os.environ.get("CI_SPINEL_TIMINGS_FILE", "")
-    try:
-        raw = Path(path).read_text() if path else os.environ.get("CI_SPINEL_TIMINGS", "")
-    except (OSError, UnicodeError):
-        raw = ""
-    return load_spinel_timings(raw)
+    # Not the kept seconds alone: the cache drops them once the repository is over its 10 GB, and every suite then
+    # weighed the same until main had run them all again (2026-12-24, framework shards stopped at their budget for an hour).
+    if path:
+        return spinel_timings_over_committed(path)
+    return load_spinel_timings(os.environ.get("CI_SPINEL_TIMINGS", ""))
+
+
+def spinel_timings_over_committed(path, committed=SPINEL_TIMINGS_COMMITTED):
+    """The kept seconds at path, and the committed ones for each test those lack."""
+    def read(file):
+        try:
+            return load_spinel_timings(Path(file).read_text())
+        except (OSError, UnicodeError):
+            return {}
+    kept, seeds = read(path), read(committed)
+    return {kind: {**seeds.get(kind, {}), **kept.get(kind, {})} for kind in SPINEL_TIMING_STORED if kind in seeds or kind in kept}
 
 
 def spinel_test_seconds(test, timings=None):
@@ -1440,8 +1453,9 @@ def spinel_toolchain_plan(tests, count=SPINEL_TOOLCHAIN_SHARDS, timings=None, un
         max(
             spinel_makespan([spinel_toolchain_seconds(t, timings) for t in mine], SPINEL_TOOLCHAIN_THREADS)
             + (tail if i == count - 1 else 0),
-            load / SPINEL_TOOLCHAIN_THREADS,
-            most,
+            load / SPINEL_TOOLCHAIN_CORES,
+            # Not its own seconds: the shard's other tests run beside it, and view_component's compile met its deadline there.
+            most * SPINEL_TOOLCHAIN_THREADS / SPINEL_TOOLCHAIN_CORES,
         )
         for i, (mine, load, most) in enumerate(zip(shards, loads, longest))
     ]
@@ -1931,10 +1945,7 @@ def main():
         tests = [line.strip() for line in sys.stdin if line.strip()]
         return run_tests(args.kind, tests, args.parallel, command)
     if args.command == "merge-timings":
-        try:
-            previous = load_spinel_timings(Path(args.previous).read_text())
-        except (OSError, UnicodeError):
-            previous = {}
+        previous = spinel_timings_over_committed(args.previous)
         records = []
         for path in sorted(Path(args.records).glob("*.jsonl")) if Path(args.records).is_dir() else []:
             for line in path.read_text().splitlines():
