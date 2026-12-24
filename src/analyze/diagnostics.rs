@@ -88,6 +88,59 @@ fn builder_defines(app: &App, id: &crate::ident::ClassId, method: &str) -> bool 
     false
 }
 
+/// A template's form whose `builder:` is no class name (`builder: compact ? CompactBuilder : nil`), in an app with builders of
+/// its own: the form's fields are written at compile time as Rails' builder writes them, so the one chosen never ran.
+fn form_builders_chosen_at_render(app: &App) -> Vec<Diagnostic> {
+    // The `builder:` of an options Hash, or of one splatted into it (`model: post, **{ builder: … }`).
+    fn given_builder(options: &Expr) -> Option<&Expr> {
+        match &*options.node {
+            ExprNode::KeywordSplat { value } => given_builder(value),
+            // The last of two `builder:` keys is the Hash's.
+            ExprNode::Hash { entries, .. } => entries.iter().rev().find_map(|(k, v)| match &*k.node {
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "builder" => Some(v),
+                _ => None,
+            }),
+            // How ingest writes the splat; the last one given wins.
+            ExprNode::Send { recv: Some(first), method, args, .. } if method.as_str() == "merge" => {
+                args.iter().rev().find_map(given_builder).or_else(|| given_builder(first))
+            }
+            _ => None,
+        }
+    }
+    fn visit(app: &App, expr: &Expr, out: &mut Vec<Diagnostic>) {
+        // On nothing, or on a form's builder: another object's `fields(builder: …)` is its own method.
+        let on_a_form = |recv: &Option<Expr>| match recv {
+            None => true,
+            Some(r) => matches!(r.ty.as_ref(), Some(Ty::Class { id, .. })
+                if id.0.as_str() == "ActionView::Helpers::FormBuilder" || descends_from_form_builder(app, id)),
+        };
+        if let ExprNode::Send { recv, method, args, .. } = &*expr.node
+            && matches!(method.as_str(), "form_with" | "form_for" | "fields_for" | "fields")
+            && on_a_form(recv)
+            // An app's own `fields` is no form's.
+            && !(recv.is_none() && (app.helper_method_index.contains_key(method) || app.view_visible_controller_methods.contains(method)))
+        {
+            for arg in args {
+                let chosen = given_builder(arg).filter(|v| !matches!(&*v.node, ExprNode::Const { .. } | ExprNode::Lit { value: crate::expr::Literal::Nil }));
+                if let Some(value) = chosen {
+                    out.push(Diagnostic::unsupported(
+                        value.span,
+                        None,
+                        "form builder",
+                        format!("`{method}` with a `builder:` chosen at render: the form's fields are written at compile time, which needs the class by name"),
+                    ));
+                }
+            }
+        }
+        expr.node.for_each_child(&mut |child| visit(app, child, out));
+    }
+    let mut out = Vec::new();
+    if app.library_classes.iter().any(|c| descends_from_form_builder(app, &c.name)) {
+        app.views.iter().for_each(|view| visit(app, &view.body, &mut out));
+    }
+    out
+}
+
 fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
     type Overrides = crate::det::HashMap<String, crate::det::HashSet<String>>;
     fn visit(app: &App, overrides: &Overrides, expr: &Expr, out: &mut Vec<Diagnostic>) {
@@ -1607,6 +1660,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     }
     out.extend(attribute_macro_refusals(app));
     out.extend(unlowered_form_builder_calls(app));
+    out.extend(form_builders_chosen_at_render(app));
     out.extend(unlowered_current_page(app));
     out.extend(helper_stylesheet_link_tags(app));
     out.extend(unlowered_time_tags(app));

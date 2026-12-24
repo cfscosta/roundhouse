@@ -63,21 +63,23 @@ const VIEW: &str = r##"[0]<%= tag.div data: { c: [1, 2] } %>
 [50]<%= link_to("/") { nil } %>
 [51]<%= tag.p { @article.title.present? && true } %>
 [52]<%= tag.p { @article.title.presence || tag.i("x") } %>
-[53]<%= tag.div data: { "foo bar" => @article.title, "a<b" => "x" } %>
-[54]<%= tag.div data: { "caf\u00e9" => "ok" } %>
-[55]<%= @article.body.presence || (@article.body.presence || tag.i("none")) %>
-[56]<%= @article.title && (@article.body.presence || tag.i("none")) %>
-[57]<%= @article.title != "q" ? (@article.title.presence || tag.b("none")) : "x" %>
-[58]<%= @article.title != "q" ? (@article.body.presence || tag.b("none")) : "x" %>
-[59]<%= tag.p { (@article.title = "z").size } %>
-[60]<%= tag.p { @article.title } %>
-[61]<%= tag.p { (@article.title = "y").present? && true } %>
+[53]<%= tag.div data: { on: Date.new(2020, 1, 2), at: Time.utc(2020, 1, 2, 3, 4, 5), span: 1..3, text: ("a\\b".."z<"), n: 1.5, y: true } %>
+[54]<%= tag.div "data-on": Date.new(2020, 1, 2) %>
+[55]<%= tag.div data: { "foo bar" => @article.title, "a<b" => "x" } %>
+[56]<%= tag.div data: { "caf\u00e9" => "ok" } %>
+[57]<%= @article.body.presence || (@article.body.presence || tag.i("none")) %>
+[58]<%= @article.title && (@article.body.presence || tag.i("none")) %>
+[59]<%= @article.title != "q" ? (@article.title.presence || tag.b("none")) : "x" %>
+[60]<%= @article.title != "q" ? (@article.body.presence || tag.b("none")) : "x" %>
+[61]<%= tag.p { (@article.title = "z").size } %>
 [62]<%= tag.p { @article.title } %>
+[63]<%= tag.p { (@article.title = "y").present? && true } %>
+[64]<%= tag.p { @article.title } %>
 <%= form_with(url: "/x") do |f| %>
-[63]<%= f.button(type: "button") { "<x>" } %>
-[64]<%= f.label(:title, class: "k") { "<L>" } %>
-[65]<%= f.text_field :q, data: { a: [1], b: { c: 1 } } %>
-[66]<%= f.text_field :q, data: { optional: nil, off: false }, aria: { label: nil } %>
+[65]<%= f.button(type: "button") { "<x>" } %>
+[66]<%= f.label(:title, class: "k") { "<L>" } %>
+[67]<%= f.text_field :q, data: { a: [1], b: { c: 1 } } %>
+[68]<%= f.text_field :q, data: { optional: nil, off: false }, aria: { label: nil } %>
 <% end %>
 "##;
 
@@ -135,20 +137,22 @@ x</textarea>
 [50]<a href="/"></a>
 [51]<p></p>
 [52]<p>&lt;i&gt;abc&lt;/i&gt;</p>
-[53]<div data-foo_bar="&lt;i&gt;abc&lt;/i&gt;" data-a_b="x"></div>
-[54]<div data-café="ok"></div>
-[55]<i>none</i>
-[56]<i>none</i>
-[57]&lt;i&gt;abc&lt;/i&gt;
-[58]<b>none</b>
-[59]<p></p>
-[60]<p>z</p>
+[53]<div data-on="&quot;2020-01-02&quot;" data-at="&quot;2020-01-02T03:04:05.000Z&quot;" data-span="&quot;1..3&quot;" data-text="&quot;a\\b..z\u003c&quot;" data-n="1.5" data-y="true"></div>
+[54]<div data-on="2020-01-02"></div>
+[55]<div data-foo_bar="&lt;i&gt;abc&lt;/i&gt;" data-a_b="x"></div>
+[56]<div data-café="ok"></div>
+[57]<i>none</i>
+[58]<i>none</i>
+[59]&lt;i&gt;abc&lt;/i&gt;
+[60]<b>none</b>
 [61]<p></p>
-[62]<p>y</p>
-[63]<button name="button" type="button">&lt;x&gt;</button>
-[64]<label class="k" for="title">&lt;L&gt;</label>
-[65]<input data-a="[1]" data-b="{&quot;c&quot;:1}" type="text" name="q" id="q" />
-[66]<input data-off="false" type="text" name="q" id="q" />
+[62]<p>z</p>
+[63]<p></p>
+[64]<p>y</p>
+[65]<button name="button" type="button">&lt;x&gt;</button>
+[66]<label class="k" for="title">&lt;L&gt;</label>
+[67]<input data-a="[1]" data-b="{&quot;c&quot;:1}" type="text" name="q" id="q" />
+[68]<input data-off="false" type="text" name="q" id="q" />
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
@@ -161,7 +165,7 @@ pub fn app() -> emit_and_run::Overlay {
 pub fn script() -> String {
     format!(
         "page = Views::DataAttributes.show(Article.new(title: \"<i>abc</i>\", body: \"\"))\nwant = {WANT:?}\n\
-         page = page[0...page.index(\"<form\")] + page[page.index(\"[63]\")...page.index(\"</form>\")]\n\
+         page = page[0...page.index(\"<form\")] + page[page.index(\"[65]\")...page.index(\"</form>\")]\n\
          page.lines.zip(want.lines).each {{ |got, line| raise \"want #{{line}}got  #{{got}}\" unless got == line }}\n\
          raise \"size\" unless page.lines.size == want.lines.size\nputs \"data attributes passed\"\n"
     )
