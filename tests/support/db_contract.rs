@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 pub mod pg_test_url;
 
 /// Checks in contract_cases.rb; every lane runs all of them.
-pub const CONTRACT_CHECKS: usize = 136;
+pub const CONTRACT_CHECKS: usize = 140;
 /// Checks in postgres_cases.rb; every PostgreSQL lane runs all of them.
 pub const POSTGRES_CHECKS: usize = 45;
 
