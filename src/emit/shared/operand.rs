@@ -21,6 +21,7 @@
 //!     `(Float | untyped) * Float`). Checked recursively so nested
 //!     unions collapse the same way.
 
+use crate::expr::{Expr, ExprNode};
 use crate::ty::Ty;
 
 /// Whether an operand type should suppress binop classification — i.e.
@@ -62,9 +63,85 @@ pub fn is_set_receiver(t: Option<&Ty>) -> bool {
     matches!(t, Some(Ty::Class { id, .. }) if id.0.as_str() == "Set")
 }
 
+/// An infix operator's strength in Ruby, loosest first, for the ones a target writes infix too.
+fn infix_strength(method: &str) -> Option<u8> {
+    Some(match method {
+        "==" | "!=" | "<" | "<=" | ">" | ">=" => 0,
+        "|" | "^" => 1,
+        "&" => 2,
+        "<<" | ">>" => 3,
+        "+" | "-" => 4,
+        "*" | "/" | "%" => 5,
+        _ => return None,
+    })
+}
+
+/// `emitted`, the text of `operand` of the infix operator `parent`, in parentheses where the text alone would be read as
+/// another expression: Ruby's tree has `(a + b) % c`, and `a + b % c` is not it. `right` is the argument's side.
+pub fn grouped_operand(parent: &str, operand: &Expr, right: bool, emitted: String) -> String {
+    let ExprNode::Send { recv: Some(_), method, args, block: None, .. } = &*operand.node else { return emitted };
+    let (Some(outer), Some(inner)) = (infix_strength(parent), infix_strength(method.as_str())) else { return emitted };
+    // A target may write the operator as a call, which needs none. Crystal's floored `/` is infix still.
+    let infix = emitted.contains(&format!(" {} ", method.as_str())) || method.as_str() == "/" && emitted.contains(" // ");
+    if args.len() != 1 || !infix || is_wrapped(&emitted) {
+        return emitted;
+    }
+    // The bitwise operators' strength against the others is not the same in every target.
+    let bitwise = |s: u8| (1..=3).contains(&s);
+    // Joining Strings to the right makes no difference, and is how a long one is built.
+    let joins = parent == "+" && method.as_str() == "+" && matches!(operand.ty, Some(Ty::Str));
+    let needs = inner < outer || inner == outer && (right && !joins || inner == 0) || inner != outer && (bitwise(inner) || bitwise(outer));
+    if needs { format!("({emitted})") } else { emitted }
+}
+
+/// An Integer's `/` or `%` by an Integer, which Ruby floors (`-7 / 2` is -4, `-7 % 3` is 2) and most targets' own operator
+/// does not: `Some(true)` for the division.
+pub fn floors(method: &str, lhs: &Expr, rhs: &Expr) -> Option<bool> {
+    match method {
+        "/" if matches!(super::div_pow::classify_div_pow(lhs, rhs), super::div_pow::DivPowCase::IntFloor) => Some(true),
+        "%" if matches!(super::modulo::classify_modulo(lhs, rhs), super::modulo::ModuloCase::IntFloor) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the text is one parenthesized expression already.
+fn is_wrapped(s: &str) -> bool {
+    if !s.starts_with('(') || !s.ends_with(')') {
+        return false;
+    }
+    let mut depth = 0i32;
+    // Not the parentheses of a String in the text.
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, c) in s.char_indices() {
+        if quoted {
+            quoted = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+            continue;
+        }
+        match c {
+            '"' => quoted = true,
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && i + 1 < s.len() {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrapper_encloses_the_whole_text() {
+        assert!(is_wrapped("(a + (b))"));
+        assert!(is_wrapped("(\")\" + a)"));
+        assert!(!is_wrapped("(a) + (b)"));
+        assert!(!is_wrapped("(\"(\".size | 1) + b(2)"));
+    }
 
     #[test]
     fn missing_var_and_untyped_are_gradual() {

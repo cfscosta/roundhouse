@@ -317,7 +317,8 @@ pub(super) fn try_binary_operator(
         if matches!(method, "<" | ">" | "<=" | ">=") && stringish(r) && stringish(&args[0]) {
             return Some(format!("(&*({lhs})) {method} (&*({}))", emit_expr(&args[0])));
         }
-        return Some(format!("{} {} {}", lhs, method, emit_expr(&args[0])));
+        let rhs = crate::emit::shared::operand::grouped_operand(method, &args[0], true, emit_expr(&args[0]));
+        return Some(format!("{lhs} {method} {rhs}"));
     }
     None
 }
