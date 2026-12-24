@@ -2933,6 +2933,7 @@ fn through_join_destroy(
     owner_fk: &Symbol,
     src_fk: &Symbol,
     owner_as: Option<&Symbol>,
+    abort_on_false: bool,
 ) -> Expr {
     let target = Symbol::from("__target");
     let id_ivar = Expr::new(Span::synthetic(), ExprNode::Ivar { name: Symbol::from("id") });
@@ -2970,24 +2971,51 @@ fn through_join_destroy(
         },
     );
     let row = Symbol::from("__row");
+    let row_destroy = Expr::new(
+        Span::synthetic(),
+        ExprNode::Send {
+            recv: Some(var_ref(row.clone())),
+            method: Symbol::from("destroy"),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        },
+    );
+    let row_body = if abort_on_false {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond: row_destroy,
+                then_branch: nil_lit(),
+                else_branch: Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: None,
+                        method: Symbol::from("throw"),
+                        args: vec![Expr::new(
+                            Span::synthetic(),
+                            ExprNode::Lit {
+                                value: Literal::Sym { value: Symbol::from("abort") },
+                            },
+                        )],
+                        block: None,
+                        parenthesized: true,
+                    },
+                ),
+            },
+        )
+    } else {
+        row_destroy
+    };
     let row_block = Expr::new(
         Span::synthetic(),
         ExprNode::Lambda {
             extra_params: Vec::new(),
             rest_param: None,
-            params: vec![row.clone()],
+            params: vec![row],
             block_param: None,
             block_locals: Vec::new(),
-            body: Expr::new(
-                Span::synthetic(),
-                ExprNode::Send {
-                    recv: Some(var_ref(row)),
-                    method: Symbol::from("destroy"),
-                    args: vec![],
-                    block: None,
-                    parenthesized: false,
-                },
-            ),
+            body: row_body,
             block_style: crate::expr::BlockStyle::Brace,
         },
     );
@@ -3009,11 +3037,11 @@ fn through_join_destroy(
             params: vec![target],
             block_param: None,
             block_locals: Vec::new(),
-            body: rows,
+            body: seq(vec![rows, nil_lit()]),
             block_style: crate::expr::BlockStyle::Brace,
         },
     );
-    Expr::new(
+    let cascade = Expr::new(
         Span::synthetic(),
         ExprNode::Send {
             recv: Some(Expr::new(
@@ -3031,7 +3059,8 @@ fn through_join_destroy(
             block: Some(target_block),
             parenthesized: false,
         },
-    )
+    );
+    seq(vec![cascade, nil_lit()])
 }
 
 pub(super) fn dependent_destroy_stmt(
@@ -3218,6 +3247,7 @@ pub(super) fn dependent_destroy_stmt(
                             owner_fk,
                             src_fk,
                             thr_as.as_ref(),
+                            matches!(runtime_relation, super::RuntimeRelation::Present),
                         );
                         cascade.inherit_span(span);
                         return Some(cascade);

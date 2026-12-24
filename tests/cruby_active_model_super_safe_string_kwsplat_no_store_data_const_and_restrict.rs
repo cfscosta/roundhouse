@@ -530,33 +530,23 @@ race_badge3.define_singleton_method(:_adapter_insert) do
   Badge.create!(code: "BRONZE")
   super()
 end
-raised_invalid_noval = false
-begin
-  race_badge3.save_unvalidated
-rescue ActiveRecord::RecordInvalid => e
-  raised_invalid_noval = e.record == race_badge3 && race_badge3.errors[:code].any?
-end
-check("save(validate: false) routes through create_or_update", raised_invalid_noval, true)
+check("save(validate: false) routes through create_or_update and returns false on RecordInvalid", race_badge3.save_unvalidated, false)
+check("save(validate: false) records uniqueness error on RecordInvalid", race_badge3.errors[:code].any?, true)
 
 existing_badge = Badge.create!(code: "COPPER")
 race_update = Badge.create!(code: "IRON")
-raised_update_invalid = false
-begin
-  race_update.update_attribute(:code, existing_badge.code)
-rescue ActiveRecord::RecordInvalid => e
-  raised_update_invalid = e.record == race_update && race_update.errors[:code].any?
-end
-check("update_attribute routes through create_or_update and propagates RecordInvalid", raised_update_invalid, true)
+check("update_attribute routes through create_or_update and returns false on RecordInvalid", race_update.update_attribute(:code, existing_badge.code), false)
+check("update_attribute records uniqueness error on RecordInvalid", race_update.errors[:code].any?, true)
 
-# save!(validate: false) raises when create_or_update returns false
+# save!(validate: false) raises RecordNotSaved when create_or_update returns false
 refusing = RefusingBadge.new(code: "PLATINUM")
 raised_bang_noval = false
 begin
   refusing.save_unvalidated!
-rescue ActiveRecord::RecordInvalid => e
+rescue ActiveRecord::RecordNotSaved => e
   raised_bang_noval = e.record == refusing
 end
-check("save!(validate: false) raises when create_or_update returns false", raised_bang_noval, true)
+check("save!(validate: false) raises RecordNotSaved when create_or_update returns false", raised_bang_noval, true)
 
 puts "ALL_8_BUCKETS_PASSED"
 "##;

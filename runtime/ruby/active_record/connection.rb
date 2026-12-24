@@ -2669,12 +2669,7 @@ module ActiveRecord
     # extracted post-validation half directly.
     def update_attribute(name, value)
       self[name] = value
-      status = false
-      self.class.transaction do
-        status = create_or_update
-        raise ActiveRecord::Rollback unless status
-      end
-      status
+      save_after_validation
     end
 
     # Rails' `save` runs inside a transaction (`with_transaction_
@@ -2759,18 +2754,35 @@ module ActiveRecord
     end
 
     # Validation-skipping entry point (targeted by `save(validate: false)`
-    # lowering): routes through `create_or_update` so overrides intercept
-    # persistence consistently across `save`, `save(validate: false)`, and
-    # `update_attribute`.
+    # lowering and `update_attribute`): runs `create_or_update` inside a
+    # transaction and rescues `ActiveRecord::RecordInvalid => false`, matching
+    # Rails 8.1 `ActiveRecord::Persistence#save(validate: false)`.
     def save_after_validation
-      create_or_update
+      status = false
+      @_save_halted = false
+      self.class.transaction do
+        begin
+          status = create_or_update
+        rescue ActiveRecord::RecordInvalid
+          status = false
+        end
+        raise ActiveRecord::Rollback unless status
+      end
+      status
     end
 
+    # Validation-skipping bang entry point (`save!(validate: false)`): runs
+    # `create_or_update` inside a transaction, lets `RecordInvalid` raised by
+    # an override propagate (rolling back), and raises `RecordNotSaved` for any
+    # falsy persistence result, matching Rails 8.1 `ActiveRecord::Persistence#save!`.
     def save_after_validation!
       @_save_halted = false
-      return self if save_after_validation
-      raise RecordNotSaved.new("Failed to save the record", self) if @_save_halted
-      raise RecordInvalid, self
+      status = false
+      self.class.transaction do
+        status = create_or_update
+        raise RecordNotSaved.new("Failed to save the record", self) unless status
+      end
+      self
     end
 
     # base.rb's body with each before_* hook able to halt the save, as

@@ -1098,15 +1098,35 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
     let file_defines_rails = classes.iter().chain(factories).chain(openings.iter()).any(|c| {
         c.name.0.as_str() == "Rails" || c.name.0.as_str().ends_with("::Rails")
     });
+    const SAFE_STDLIB_INCLUDES: &[&str] = &[
+        "Enumerable",
+        "Comparable",
+        "Kernel",
+        "Forwardable",
+        "Singleton",
+        "MonitorMixin",
+        "Observable",
+    ];
     let running: Vec<u32> = classes.iter().chain(factories).chain(openings.iter())
         .flat_map(|class| {
-            class.constants.iter().map(|(_, value)| value)
+            let mut spans: Vec<u32> = class.constants.iter().map(|(_, value)| value)
                 .chain(&class.class_ivar_initializers)
                 .chain(&class.unknown_calls)
                 .filter(|statement| runs(statement))
                 .map(|statement| statement.span.start)
                 .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
-                .chain(class.include_spans.iter().map(|span| span.start))
+                .collect();
+            if class.includes.len() == class.include_spans.len() {
+                for (inc, span) in class.includes.iter().zip(&class.include_spans) {
+                    let name = inc.0.as_str().trim_start_matches("::");
+                    if !SAFE_STDLIB_INCLUDES.contains(&name) {
+                        spans.push(span.start);
+                    }
+                }
+            } else {
+                spans.extend(class.include_spans.iter().map(|span| span.start));
+            }
+            spans
         })
         .collect();
     for opening in openings {
