@@ -176,7 +176,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
     /// rewrites: `NumberField` (and `RangeField`) turn `in:`/`within:`
     /// into `min`/`max`; `SearchField` expands `autosave:`/`onsearch:`;
     /// `DatetimeLocalField` reparses `min:`/`max:` and reads
-    /// `include_seconds:`.
+    /// `include_seconds:`. A range written out with an end to read is lowered (`form_builder::range_bounds`).
     fn rewritten_option(method: &str, args: &[Expr]) -> Option<&'static str> {
         let rewritten: &[&'static str] = match method {
             "number_field" | "range_field" => &["in", "within"],
@@ -185,7 +185,12 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             _ => return None,
         };
         let (_, opts) = crate::lower::classify_form_builder_args(args);
-        opts?.iter().find_map(|(k, _)| {
+        opts?.iter().find_map(|(k, v)| {
+            if let ExprNode::Range { begin: Some(_), end: Some(end), exclusive } = &*v.node
+                && (!exclusive || matches!(&*end.node, ExprNode::Lit { value: crate::expr::Literal::Int { .. } }))
+            {
+                return None;
+            }
             let key = match &*k.node {
                 ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str(),
                 ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
