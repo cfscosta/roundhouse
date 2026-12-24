@@ -4776,7 +4776,11 @@ jobs:
     needs: [plan, spinel-build, spinel-build-baseline, spinel-framework, spinel-toolchain, spinel-compare, spinel-roll-work, spinel-roll-campfire]
     if: ${{ !cancelled() && inputs.spinel_baseline != '' && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # The shards' logs, for what the candidate's compiler said of a test it alone fails.
+      actions: read
     outputs:
       advance: ${{ steps.verdict.outputs.advance }}
     steps:
@@ -4786,6 +4790,22 @@ jobs:
           pattern: spinel-roll-*
           path: spinel-roll
           merge-multiple: true
+      # Not the tests' names alone in the issue: seven tests once stopped at one line of this repository's runtime, and the line was only in the logs (#3074).
+      - name: Fetch the shards' logs
+        # Not fatal: without them the verdict is the same, and names the tests without quoting the compiler.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p spinel-roll-logs
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | test("spinel-(toolchain|framework) \\(suite, [0-9]+\\)$")) | "\(.id) \(.name | capture("spinel-(?<kind>toolchain|framework) \\(suite, (?<shard>[0-9]+)\\)$") | "\(.kind)-\(.shard)")"' |
+            while read -r id shard; do
+              # Not `gh api`: it refuses a response with terminal colours in it unless given a flag older versions do not have.
+              curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" -o "spinel-roll-logs/$shard.log" || rm -f "spinel-roll-logs/$shard.log"
+            done
+          ls -la spinel-roll-logs
       - name: Compare the candidate with the pinned Spinel
         id: verdict
         env:
@@ -4799,7 +4819,7 @@ jobs:
           python3 scripts/ci-spinel-roll.py verdict --dir spinel-roll --toolchain-shards 7 \
             --framework-shards "$FRAMEWORK_SHARDS" --candidate "$CANDIDATE" --baseline "$BASELINE" \
             --lane "spinel-build=$BUILD" --lane "spinel-build (pinned compiler)=$BUILD_BASELINE" --lane "spinel-compare=$COMPARE" \
-            --campfire --out spinel-roll-verdict >> "$GITHUB_STEP_SUMMARY"
+            --campfire --logs spinel-roll-logs --out spinel-roll-verdict >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: spinel-roll-verdict

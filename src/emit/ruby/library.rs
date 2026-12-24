@@ -7336,12 +7336,17 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
     // called bare, so a receiver never reaches one. The index names one
     // module per method, so a second helper defining it is only in
     // `app.helper_modules`.
-    let app_defines_pluralize = app.models.iter().any(|m| m.methods().any(|d| d.name.as_str() == "pluralize"))
-        || lcs
-            .iter()
-            .chain(app.library_classes.iter())
-            .filter(|lc| !helper_modules.contains(&lc.name) && !app.helper_modules.contains(&lc.name))
-            .any(|lc| lc.methods.iter().any(|m| m.name.as_str() == "pluralize"));
+    let defined = |name: &str, in_helpers: bool| {
+        app.models.iter().any(|m| m.methods().any(|d| d.name.as_str() == name))
+            || lcs
+                .iter()
+                .chain(app.library_classes.iter())
+                .filter(|lc| in_helpers || (!helper_modules.contains(&lc.name) && !app.helper_modules.contains(&lc.name)))
+                .any(|lc| lc.methods.iter().any(|m| m.name.as_str() == name))
+    };
+    let app_defines_pluralize = defined("pluralize", false);
+    let inflections: Vec<&'static str> =
+        crate::lower::string_core_ext::INFLECTION_ONLY_NAMES.iter().copied().filter(|name| !defined(name, true)).collect();
     let app_framework_helper_names: BTreeSet<String> = app
         .models
         .iter()
@@ -7618,6 +7623,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                     mark_markup(default, app);
                 }
                 ground_string_pluralize(default, app_defines_pluralize);
+                ground_open_inflections(default, &inflections);
                 if let Some(ivars) = ivars {
                     rewrite_helper_ivars(default, ivars);
                 }
@@ -7639,6 +7645,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 mark_markup(&mut m.body, app);
             }
             ground_string_pluralize(&mut m.body, app_defines_pluralize);
+            ground_open_inflections(&mut m.body, &inflections);
             // A CONTROLLER IVAR read in a helper body. Rails mixes
             // helpers into the view instance, which carries the
             // controller's assigns, so `@room` there IS the
@@ -9367,6 +9374,38 @@ fn ground_string_pluralize(expr: &mut Expr, app_defines_pluralize: bool) {
         block: None,
         parenthesized: true,
     };
+}
+
+/// The no-argument inflections (`humanize`, `titleize`, …) on a receiver of no settled type, as
+/// [`ground_string_pluralize`] does `pluralize`: Spinel's String has none of them. A typed String was grounded by
+/// `lower::string_core_ext`. `names` are those no class of the app defines.
+fn ground_open_inflections(expr: &mut Expr, names: &[&'static str]) {
+    expr.node.for_each_child_mut(&mut |c| ground_open_inflections(c, names));
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node else { return };
+    if !args.is_empty() || !names.contains(&method.as_str()) || !r.ty.as_ref().is_some_and(pluralize_receiver_may_be_string) {
+        return;
+    }
+    let constant = |name: &str| Expr::new(expr.span, ExprNode::Const { path: vec![Symbol::from(name)] });
+    let word = std::mem::replace(r, constant("ActiveSupport"));
+    args.push(if matches!(word.ty, Some(crate::ty::Ty::Str)) {
+        word
+    } else {
+        // Not the word itself: the inflections answer for a number too, where Ruby has no such method.
+        let name = Expr::new(expr.span, ExprNode::Lit { value: Literal::Str { value: method.to_string() } });
+        Expr::new(
+            expr.span,
+            ExprNode::Send {
+                recv: Some(constant("Inflector")),
+                method: Symbol::from("inflection_receiver"),
+                args: vec![word, name],
+                block: None,
+                parenthesized: true,
+            },
+        )
+    });
+    if let ExprNode::Send { parenthesized, .. } = &mut *expr.node {
+        *parenthesized = true;
+    }
 }
 
 /// A String or a value of no settled type, possibly nilable (a Hash read

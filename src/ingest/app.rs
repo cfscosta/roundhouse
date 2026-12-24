@@ -856,7 +856,7 @@ pub fn ingest_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
                 .into_iter()
                 .filter(|g| !auto.contains(g))
                 .collect();
-                if more.is_empty() || auto.len() >= 32 {
+                if more.is_empty() {
                     super::prism::rewind(strict);
                     if let (Some(source), IngestError::Unsupported { file, .. }) = (source, &err) {
                         super::sources::register(file, &source);
@@ -871,7 +871,7 @@ pub fn ingest_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
         };
         let (more, extensions) = super::auto_source_gems::candidates_with_extensions(&app, vfs, dir);
         let more: Vec<String> = more.into_iter().filter(|g| !auto.contains(g)).collect();
-        if more.is_empty() || auto.len() >= 32 {
+        if more.is_empty() {
             if let Some(lock) = app.gem_lock.as_ref() {
                 let roots = crate::i18n::gems::gem_roots(vfs, dir);
                 for gem in &extensions {
@@ -20723,8 +20723,24 @@ fn carry_included_test_helpers(
             let already_carried = tm.inner_classes.iter().any(|c| c.name == *module);
             for lc in classes {
                 if !tm.inner_classes.iter().any(|c| c.name == lc.name) {
+                    if let Some(parent) = &lc.parent {
+                        let p = parent.0.as_str().trim_start_matches("::");
+                        if let Some(first) = p.split("::").next().filter(|s| !s.is_empty()) {
+                            referenced_consts.insert(Symbol::from(first));
+                        }
+                        referenced_consts.insert(Symbol::from(p));
+                    }
+                    for inc in &lc.includes {
+                        let inc_name = inc.0.as_str().trim_start_matches("::");
+                        referenced_consts.insert(Symbol::from(inc_name));
+                    }
                     for m in &lc.methods {
                         collect_referenced_names(&m.body, &mut ignored, &mut referenced_consts);
+                        for p in &m.params {
+                            if let Some(d) = &p.default {
+                                collect_referenced_names(d, &mut ignored, &mut referenced_consts);
+                            }
+                        }
                     }
                     for (_, v) in &lc.constants {
                         collect_referenced_names(v, &mut ignored, &mut referenced_consts);
@@ -20775,6 +20791,39 @@ fn carry_included_test_helpers(
             break;
         }
     }
+    // Emit superclasses before subclasses when transitively carried classes
+    // come from different helper files (e.g. `Child < Base` carried first,
+    // pulling in `Base` on the next iteration).
+    let mut final_order: Vec<LibraryClass> = Vec::with_capacity(tm.inner_classes.len());
+    let mut pending = std::mem::take(&mut tm.inner_classes);
+    while !pending.is_empty() {
+        let mut progressed = false;
+        let mut deferred = Vec::new();
+        let mut pending_names: crate::det::HashSet<String> = pending
+            .iter()
+            .map(|c| c.name.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        for lc in pending {
+            let own = lc.name.0.as_str().trim_start_matches("::");
+            let wait = lc.parent.iter().chain(&lc.includes).any(|p| {
+                let pname = p.0.as_str().trim_start_matches("::");
+                pname != own && pending_names.contains(pname)
+            });
+            if wait {
+                deferred.push(lc);
+            } else {
+                pending_names.remove(lc.name.0.as_str().trim_start_matches("::"));
+                final_order.push(lc);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            final_order.extend(deferred);
+            break;
+        }
+        pending = deferred;
+    }
+    tm.inner_classes = final_order;
 }
 
 /// Modules a file mixes into the test cases through a top-level

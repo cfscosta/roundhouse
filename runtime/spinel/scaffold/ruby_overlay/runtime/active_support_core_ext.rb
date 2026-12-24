@@ -200,6 +200,8 @@ class SafeString < String
   end
 
   def html_safe
+    return self if @html_safe
+    return dup.html_safe if frozen?
     @html_safe = true
     self
   end
@@ -2525,6 +2527,8 @@ if defined?(Rails::Application)
 end
 
 module ActiveSupport
+  SafeBuffer = ::SafeString unless const_defined?(:SafeBuffer, false)
+
   # Rails' `ActiveSupport::CurrentAttributes.reset_all`: reset every
   # thread-local CurrentAttributes instance (stored by `ingest::current_attributes`
   # under `:__current_attrs_*`) after each request and around each test.
@@ -2541,4 +2545,88 @@ module ActiveSupport
     end
     nil
   end
+
+  # Extend `ActiveSupport::TimeZoneInfo` on CRuby with TZInfo period/offset
+  # conversion methods used by scheduling gems (e.g. `et-orbi` / `fugit`).
+  class TimeZoneInfo
+    def _tzinfo_real
+      return @__tzinfo_real if defined?(@__tzinfo_real)
+      @__tzinfo_real = begin
+        require "tzinfo" unless defined?(::TZInfo::Timezone)
+        ::TZInfo::Timezone.get(@name)
+      rescue LoadError, StandardError
+        nil
+      end
+    end
+
+    def utc_to_local(time)
+      if (real = _tzinfo_real)
+        return real.utc_to_local(time)
+      end
+      zone = ActiveSupport::TimeZone.lookup(@name)
+      t = time.respond_to?(:to_time) ? time.to_time : time
+      if zone && zone.respond_to?(:at)
+        zoned = zone.at(t.utc)
+        return Time.utc(zoned.year, zoned.month, zoned.day, zoned.hour, zoned.min, zoned.sec, zoned.usec)
+      end
+      offset = zone ? zone.utc_offset : 0
+      Time.utc(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec) + offset
+    end
+
+    def local_to_utc(time, dst = nil)
+      if (real = _tzinfo_real)
+        return dst.nil? ? real.local_to_utc(time) : real.local_to_utc(time, dst)
+      end
+      zone = ActiveSupport::TimeZone.lookup(@name)
+      t = time.respond_to?(:to_time) ? time.to_time : time
+      if zone && zone.respond_to?(:local)
+        zoned = zone.local(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec)
+        return zoned.respond_to?(:getutc) ? zoned.getutc : Time.at(zoned.to_i, zoned.usec).utc
+      end
+      offset = zone ? zone.utc_offset : 0
+      Time.utc(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec) - offset
+    end
+
+    def period_for_utc(time)
+      if (real = _tzinfo_real)
+        return real.period_for_utc(time)
+      end
+      nil
+    end
+
+    def period_for_local(time, dst = nil)
+      if (real = _tzinfo_real)
+        return dst.nil? ? real.period_for_local(time) : real.period_for_local(time, dst)
+      end
+      nil
+    end
+  end
+end
+
+# ActiveSupport's `DateAndTime::Calculations#next_occurring` / `#prev_occurring`.
+module RoundhouseDayOfWeekCalculations
+  DAYS_INTO_WEEK = {
+    sunday: 0, monday: 1, tuesday: 2, wednesday: 3,
+    thursday: 4, friday: 5, saturday: 6
+  }.freeze
+
+  def next_occurring(day_of_week)
+    target = DAYS_INTO_WEEK.fetch(day_of_week.to_sym)
+    delta = (target - wday) % 7
+    delta = 7 if delta == 0
+    is_a?(::Date) ? self + delta : ActiveSupport.days_since(self, delta)
+  end
+
+  def prev_occurring(day_of_week)
+    target = DAYS_INTO_WEEK.fetch(day_of_week.to_sym)
+    delta = (wday - target) % 7
+    delta = 7 if delta == 0
+    is_a?(::Date) ? self - delta : ActiveSupport.days_ago(self, delta)
+  end
+end
+
+::Date.include(RoundhouseDayOfWeekCalculations) unless ::Date.method_defined?(:next_occurring)
+::Time.include(RoundhouseDayOfWeekCalculations) unless ::Time.method_defined?(:next_occurring)
+if defined?(ActiveSupport::TimeWithZone) && !ActiveSupport::TimeWithZone.method_defined?(:next_occurring)
+  ActiveSupport::TimeWithZone.include(RoundhouseDayOfWeekCalculations)
 end

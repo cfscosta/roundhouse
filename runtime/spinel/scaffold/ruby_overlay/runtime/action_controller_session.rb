@@ -38,6 +38,22 @@ module ActionDispatch
     def to_cookie
       to_h.map { |k, v| "#{CgiIo.url_encode(k)}=#{CgiIo.url_encode(JSON.generate(v))}" }.join("&")
     end
+
+    def dig(key, *rest)
+      val = self[key]
+      return val if val.nil? || rest.empty?
+      rest.each_with_index do |k, idx|
+        return nil if val.nil?
+        if val.is_a?(Hash)
+          val = val.key?(k) ? val[k] : (val.key?(k.to_s) ? val[k.to_s] : (k.is_a?(String) && val.key?(k.to_sym) ? val[k.to_sym] : nil))
+        elsif val.respond_to?(:dig)
+          return val.dig(k, *rest[(idx + 1)..])
+        else
+          return nil
+        end
+      end
+      val
+    end
   end
 end
 
