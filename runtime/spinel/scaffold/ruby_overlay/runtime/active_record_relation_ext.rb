@@ -882,6 +882,13 @@ module ActiveRecord
     end
 
     def to_json(*args)
+      first = args.first
+      if args.length == 1 && first.is_a?(Hash)
+        escape = first.key?(:escape) ? first[:escape] : true
+        as_json_opts = first.key?(:escape) ? first.reject { |k, _| k == :escape } : first
+        payload = as_json_opts.empty? ? as_json : as_json(as_json_opts)
+        return escape == false ? ::JSON.generate(payload) : ActiveSupport::JSON.encode(payload)
+      end
       to_a.map { |rec| rec.as_json }.to_json(*args)
     end
 

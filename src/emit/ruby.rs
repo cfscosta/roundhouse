@@ -1672,6 +1672,19 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                      \x20\x20\x20\x20out = \"#{out}##{ActionView::ViewHelpers.url_encode(anchor_val.to_s)}\" unless anchor_val.nil?\n\
                      \x20\x20\x20\x20out\n\
                      \x20\x20end\n\n\
+                     \x20\x20singleton_methods(false).each do |name|\n\
+                     \x20\x20\x20\x20text = name.to_s\n\
+                     \x20\x20\x20\x20next unless text.end_with?(\"_path\")\n\
+                     \x20\x20\x20\x20url_name = :\"#{text.delete_suffix(\"_path\")}_url\"\n\
+                     \x20\x20\x20\x20next if respond_to?(url_name)\n\
+                     \x20\x20\x20\x20define_singleton_method(url_name) do |*args, **kwargs|\n\
+                     \x20\x20\x20\x20\x20\x20path_kwargs = kwargs.reject { |k, _| %i[host protocol port only_path subdomain domain trailing_slash script_name].include?(k) }\n\
+                     \x20\x20\x20\x20\x20\x20path = public_send(name, *args, **path_kwargs)\n\
+                     \x20\x20\x20\x20\x20\x20return path if kwargs[:only_path]\n\
+                     \x20\x20\x20\x20\x20\x20url_opts = kwargs.select { |k, _| %i[host protocol port].include?(k) }\n\
+                     \x20\x20\x20\x20\x20\x20ActionView::ViewHelpers.url_for_options(path, url_opts)\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20end\n\n\
                      \x20\x20def self.included(base)\n\
                      \x20\x20\x20\x20singleton_methods(false).each do |name|\n\
                      \x20\x20\x20\x20\x20\x20next if name == :included || name == :_append_extra_query || base.method_defined?(name)\n\

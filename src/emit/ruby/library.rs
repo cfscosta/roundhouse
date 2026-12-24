@@ -10396,24 +10396,117 @@ fn url_for_options_of(stem: &str, mut args: Vec<Expr>, owner: Option<Expr>) -> E
 
 pub(crate) fn rewrite_url_helpers_absolute(expr: &mut Expr) {
     expr.node.for_each_child_mut(&mut rewrite_url_helpers_absolute);
-    let matches = matches!(
-        &*expr.node,
+    let trailing_kind = match &*expr.node {
         ExprNode::Send { recv: Some(uh), method, args, block: None, .. }
             if method.as_str().ends_with("_url")
                 && !args.is_empty()
-                && matches!(&*args[args.len() - 1].node, ExprNode::Hash { .. })
-                && is_url_helpers_chain(uh)
-    );
-    if !matches {
+                && is_url_helpers_chain(uh) =>
+        {
+            match &*args[args.len() - 1].node {
+                ExprNode::Hash { entries, .. } => {
+                    let has_splat = entries
+                        .iter()
+                        .any(|(k, _)| matches!(&*k.node, ExprNode::KeywordSplat { .. }));
+                    Some(if has_splat { 2u8 } else { 1u8 })
+                }
+                ExprNode::KeywordSplat { .. } => Some(3u8),
+                _ if args[args.len() - 1].decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => Some(4u8),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let Some(trailing_kind) = trailing_kind else {
         return;
-    }
+    };
     let span = expr.span;
     let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
     let ExprNode::Send { method, mut args, .. } = node else { unreachable!() };
     // Split leading positional path args (e.g. the record in
-    // `user_url(sender, host:)`) from the trailing kwargs hash.
-    let trailing = args.pop().unwrap();
+    // `user_url(sender, host:)`) from the trailing kwargs/splat hash.
+    let mut trailing = args.pop().unwrap();
     let positional = args;
+    if trailing_kind >= 2 {
+        // Dynamic keyword splat (`root_url(task: id, **default_url_options)`):
+        // fold any literal pairs with the splat(s) into one options Hash and
+        // pass to `ActionView::ViewHelpers.url_for_options(RouteHelpers.<stem>_path(*pos), options)`.
+        let options = if trailing_kind == 4 {
+            trailing.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+            trailing
+        } else if trailing_kind == 3 {
+            let ExprNode::KeywordSplat { value } = *trailing.node else { unreachable!() };
+            value
+        } else {
+            let ExprNode::Hash { entries, .. } = *trailing.node else { unreachable!() };
+            let mut acc: Option<Expr> = None;
+            let mut pending: Vec<(Expr, Expr)> = Vec::new();
+            let flush = |acc: Option<Expr>, pending: &mut Vec<(Expr, Expr)>, span: Span| -> Option<Expr> {
+                if pending.is_empty() {
+                    return acc;
+                }
+                let h = Expr::new(span, ExprNode::Hash { entries: std::mem::take(pending), kwargs: false });
+                Some(match acc {
+                    None => h,
+                    Some(prev) => Expr::new(span, ExprNode::Send {
+                        recv: Some(prev),
+                        method: Symbol::from("merge"),
+                        args: vec![h],
+                        block: None,
+                        parenthesized: true,
+                    }),
+                })
+            };
+            for (k, v) in entries {
+                if let ExprNode::KeywordSplat { value } = *k.node {
+                    acc = flush(acc, &mut pending, span);
+                    acc = Some(match acc {
+                        None => value,
+                        Some(prev) => Expr::new(span, ExprNode::Send {
+                            recv: Some(prev),
+                            method: Symbol::from("merge"),
+                            args: vec![value],
+                            block: None,
+                            parenthesized: true,
+                        }),
+                    });
+                } else {
+                    pending.push((k, v));
+                }
+            }
+            flush(acc, &mut pending, span)
+                .unwrap_or_else(|| Expr::new(span, ExprNode::Hash { entries: vec![], kwargs: false }))
+        };
+        let stem = method.as_str().trim_end_matches("_url");
+        let path_call = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    span,
+                    ExprNode::Const { path: vec![Symbol::from("RouteHelpers")] },
+                )),
+                method: Symbol::from(format!("{stem}_path")),
+                args: positional,
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let mut call = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    span,
+                    ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] },
+                )),
+                method: Symbol::from("url_for_options"),
+                args: vec![path_call, options],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        call.ty = Some(crate::ty::Ty::Str);
+        *expr = call;
+        return;
+    }
     let ExprNode::Hash { entries, .. } = &*trailing.node else { unreachable!() };
     let mut host: Option<Expr> = None;
     let mut protocol: Option<Expr> = None;

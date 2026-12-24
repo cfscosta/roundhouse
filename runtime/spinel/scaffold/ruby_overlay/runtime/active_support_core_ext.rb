@@ -820,6 +820,13 @@ class String
     end
   end
 
+  unless method_defined?(:titleize)
+    def titleize(keep_id_suffix: false)
+      underscore.humanize(keep_id_suffix: keep_id_suffix).gsub(/\b(?<!\w['’`()])[a-z]/) { |m| m.capitalize }
+    end
+    alias_method :titlecase, :titleize unless method_defined?(:titlecase)
+  end
+
   unless method_defined?(:dasherize)
     def dasherize
       tr("_", "-")

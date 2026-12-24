@@ -2183,6 +2183,56 @@ module ActiveRecord
       select_all(sql).to_a.first
     end
   end
+
+  # Parity methods on `ActiveRecord::ErrorDetail` so lowered `errors.where(...)`
+  # and `errors.details[...]` consumers can inspect `.type`, `.options`, `.details`,
+  # and hash-style `[:error]` / `pluck(:error)` on CRuby/JRuby.
+  class ErrorDetail
+    def type
+      @symbolic ? @kind.to_sym : @kind
+    end
+    alias raw_type type
+
+    def options
+      {}
+    end
+
+    def details
+      { error: type }
+    end
+
+    def [](key)
+      case key
+      when :error, "error", :type, "type" then type
+      when :attribute, "attribute" then @attribute.to_sym
+      when :message, "message" then @message
+      when :full_message, "full_message" then @full_message
+      else nil
+      end
+    end
+  end
+
+  class Base
+    # Rails' `ActiveRecord::Base#to_json(options = nil)`: route Hash options
+    # (`only:`, `except:`, `methods:`, `include:`) through `as_json(options)`
+    # instead of forwarding them to `JSON::Ext::Generator::State#_configure`.
+    def to_json(options = nil)
+      if defined?(::JSON::State) && options.is_a?(::JSON::State)
+        as_json.to_json(options)
+      elsif options.is_a?(Hash)
+        escape = options.key?(:escape) ? options[:escape] : true
+        as_json_opts = options.key?(:escape) ? options.reject { |k, _| k == :escape } : options
+        payload = as_json_opts.empty? ? as_json : as_json(as_json_opts)
+        if escape == false
+          ::JSON.generate(payload)
+        else
+          ActiveSupport::JSON.encode(payload)
+        end
+      else
+        ActiveSupport::JSON.encode(as_json)
+      end
+    end
+  end
 end
 
 # Lazy dirty-tracking baseline for JSON / serialized columns on CRuby/JRuby:
