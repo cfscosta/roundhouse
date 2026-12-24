@@ -151,6 +151,7 @@ pub mod expect_string_key;
 pub(crate) mod forgery_strategy;
 pub mod defined_ivar_memo;
 pub mod defined_const_fold;
+mod csp_targets;
 mod diverging_args;
 pub mod controller_class_render;
 pub mod dirty_predicate_kwargs;
@@ -683,6 +684,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // turns `Model.create!(p.merge(...)) { }` into the `Model.new(...)`
     // shape this pass matches.
     ("params_merge", &["create_block"]),
+    // A merge into a permitted params object is `params_merge`'s, by its `merge`.
+    ("params_keyed_calls", &["params_permit", "params_merge"]),
     // Reads `render json: <expr>` while it is still spelled that way,
     // and rewrites the sites it can serve to `render plain:
     // <v>.as_json_str` before `controller_to_library` lowers whatever
@@ -918,6 +921,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     diverging_args::apply(app);
     ran!("diverging_args");
     let mut diags = unported_rails_subclasses::apply_unported_rails_subclass_drop(app);
+    diags.extend(csp_targets::apply(app, target));
     ran!("unported_rails_subclasses");
     spliced_concern_bodies::apply_spliced_concern_body_prune(app);
     ran!("spliced_concern_bodies");
@@ -1158,6 +1162,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("create_block");
     diags.extend(params_merge::apply_params_merge_lowering(app));
     ran!("params_merge");
+    params_permit::apply_keyed_calls_on_parameters(app);
+    ran!("params_keyed_calls");
     diags.extend(as_json_poro::implicit_serializer_renders(app));
     as_json_poro::apply_as_json_synthesis(app, registry);
     ran!("as_json_poro");
