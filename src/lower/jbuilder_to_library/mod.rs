@@ -4750,9 +4750,9 @@ fn partial_params(app: &App) -> PartialParams {
     let mut bound: crate::det::HashMap<(String, String), Vec<Symbol>> =
         crate::det::HashMap::default();
     for (_, sites) in &edges {
-        for (key, _, names) in sites {
+        for PartialSite { key, locals, .. } in sites {
             let entry = bound.entry(key.clone()).or_default();
-            for n in names {
+            for (n, _) in locals {
                 let n = Symbol::from(crate::naming::safe_local(n.as_str()));
                 if !entry.contains(&n) {
                     entry.push(n);
@@ -4857,16 +4857,18 @@ fn partial_always_filled(partial_path: &str, ctx: &Ctx) -> bool {
     ctx.partials.filled.contains(&partial_key(&mod_path, &method))
 }
 
-/// Each jbuilder template's partial renders: the partial's key, its
-/// view name when the app has a jbuilder template for it, and the
-/// local names the render binds.
-type RenderSites = Vec<((String, String), Option<Symbol>, Vec<Symbol>)>;
+pub(crate) struct PartialSite {
+    key: (String, String),
+    pub(crate) target: Option<Symbol>,
+    pub(crate) locals: Vec<(Symbol, crate::ty::Ty)>,
+    pub(crate) binds_any_name: bool,
+}
 
 fn render_edges(
     views: &[&View],
     models: &[crate::dialect::Model],
     stems: &PartialStems,
-) -> Vec<(Symbol, RenderSites)> {
+) -> Vec<(Symbol, Vec<PartialSite>)> {
     let mut partial_views: crate::det::HashMap<(String, String), Symbol> =
         crate::det::HashMap::default();
     for v in views {
@@ -4883,14 +4885,10 @@ fn render_edges(
             let (dir, _) = split_view_name(v.name.as_str());
             let mut sites = Vec::new();
             let records = record_partial::record_sites(&v.body, models);
-            collect_partial_sites(&v.body, dir, &records, stems, &paths, &mut sites);
-            let sites = sites
-                .into_iter()
-                .map(|(key, names)| {
-                    let target = partial_views.get(&key).cloned();
-                    (key, target, names)
-                })
-                .collect();
+            collect_partial_sites(&v.body, dir, &records, stems, &paths, &Default::default(), &mut sites);
+            for site in &mut sites {
+                site.target = partial_views.get(&site.key).cloned();
+            }
             (v.name.clone(), sites)
         })
         .collect()
@@ -4944,7 +4942,7 @@ fn template_param_ty(name: &str, known_models: &[String]) -> crate::ty::Ty {
 /// cycle contributes what was found before it closed.
 fn ivar_closures(
     views: &[&View],
-    edges: &[(Symbol, RenderSites)],
+    edges: &[(Symbol, Vec<PartialSite>)],
 ) -> crate::det::HashMap<Symbol, Vec<Symbol>> {
     use crate::det::{HashMap, HashSet};
     fn visit(
@@ -4982,7 +4980,7 @@ fn ivar_closures(
     let bodies: HashMap<Symbol, &Expr> = views.iter().map(|v| (v.name.clone(), &v.body)).collect();
     let children: HashMap<Symbol, Vec<Symbol>> = edges
         .iter()
-        .map(|(name, sites)| (name.clone(), sites.iter().filter_map(|(_, t, _)| t.clone()).collect()))
+        .map(|(name, sites)| (name.clone(), sites.iter().filter_map(|s| s.target.clone()).collect()))
         .collect();
     let mut done = HashMap::default();
     for v in views {
@@ -4996,12 +4994,16 @@ fn ivar_closures(
 /// partials it renders, so a partial is typed with its renderers'
 /// ivars as an ERB partial is.
 pub(crate) fn jbuilder_render_edges(app: &App) -> Vec<(Symbol, Vec<Symbol>)> {
-    let stems = PartialStems::of(&app.views);
-    let views: Vec<&View> = app.views.iter().filter(|v| v.jbuilder && !v.analysis_only).collect();
-    render_edges(&views, &app.models, &stems)
+    jbuilder_partial_sites(&app.views, &app.models)
         .into_iter()
-        .map(|(name, sites)| (name, sites.into_iter().filter_map(|(_, t, _)| t).collect()))
+        .map(|(name, sites)| (name, sites.into_iter().filter_map(|s| s.target).collect()))
         .collect()
+}
+
+pub(crate) fn jbuilder_partial_sites(views: &[View], models: &[crate::dialect::Model]) -> Vec<(Symbol, Vec<PartialSite>)> {
+    let stems = PartialStems::of(views);
+    let views: Vec<&View> = views.iter().filter(|v| v.jbuilder && !v.analysis_only).collect();
+    render_edges(&views, models, &stems)
 }
 
 /// Each jbuilder template's ivar closure, keyed by view name — the
@@ -5113,53 +5115,96 @@ fn collect_mentioned_names(e: &Expr, out: &mut crate::det::HashSet<Symbol>) {
     e.node.for_each_child(&mut |c| collect_mentioned_names(c, out));
 }
 
-/// Every partial render in a jbuilder template, with the local names
-/// it binds. Calls with a block are skipped (no partial call has one)
+fn assigns_local(e: &Expr, name: &Symbol) -> bool {
+    if matches!(&*e.node, ExprNode::Assign { target: LValue::Var { name: n, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name: n, .. }, .. } if n == name) {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || assigns_local(c, name));
+    found
+}
+
+/// Every partial render in a jbuilder template, with the locals it
+/// binds. Calls with a block are skipped (no partial call has one)
 /// and walked into, so the collection blocks' own partial calls count.
+// `elements`: analysis leaves a `json.items(col) do |x|` parameter untyped, so its type is not on the node.
 fn collect_partial_sites(
     e: &Expr,
     dir: &str,
     records: &record_partial::RecordSites,
     stems: &PartialStems,
     paths: &[String],
-    out: &mut Vec<((String, String), Vec<Symbol>)>,
+    elements: &crate::det::HashMap<Symbol, crate::ty::Ty>,
+    out: &mut Vec<PartialSite>,
 ) {
+    let mut site = |path: &str, locals: Vec<(Symbol, crate::ty::Ty)>, binds_any_name: bool| {
+        let (mod_path, method) = partial_target(path, dir, stems);
+        out.push(PartialSite { key: partial_key(&mod_path, &method), target: None, locals, binds_any_name });
+    };
+    let type_of = |value: &Expr| match (&value.ty, &*value.node) {
+        (Some(ty), _) if !ty.is_unknown() => ty.clone(),
+        (_, ExprNode::Var { name, .. }) => elements.get(name).cloned().unwrap_or(crate::ty::Ty::Untyped),
+        _ => crate::ty::Ty::Untyped,
+    };
+    let typed = |locals: Vec<(Symbol, &Expr)>| -> Vec<(Symbol, crate::ty::Ty)> {
+        locals.into_iter().map(|(name, value)| (name, type_of(value))).collect()
+    };
     if let ExprNode::Send { recv: Some(recv), block: None, .. } = &*e.node {
         if is_json_receiver(recv) {
-            let site = match classify(e) {
-                JbStmt::Partial { partial_path, locals } => {
-                    Some((partial_path, locals.into_iter().map(|(k, _)| k).collect()))
+            match classify(e) {
+                JbStmt::Partial { partial_path, locals } => site(&partial_path, typed(locals), false),
+                JbStmt::ArrayPartial { partial_path, item_var, collection } => {
+                    let element = type_of(collection).collection_elem().unwrap_or(crate::ty::Ty::Untyped);
+                    site(&partial_path, vec![(item_var, element)], false);
                 }
-                JbStmt::ArrayPartial { partial_path, item_var, .. } => Some((partial_path, vec![item_var])),
-                JbStmt::PairPartial { partial_path, as_name, .. } => Some((partial_path, vec![as_name])),
+                JbStmt::PairPartial { partial_path, as_name, arg, .. } => {
+                    // Not the argument's own type: Jbuilder never renders the partial for nil, and renders a collection by element.
+                    let ty = type_of(arg);
+                    let one = ty.collection_elem().unwrap_or_else(|| ty.peel_nilable().clone());
+                    site(&partial_path, vec![(as_name, one)], false);
+                }
                 // Only the record is bound: the literal locals are passed
                 // only to partials that never read them.
                 JbStmt::PartialRecord { arg, as_name, .. } => {
-                    for (path, local, _) in record_partial_path(arg, as_name.as_ref(), dir, records).map(|r| r.branches).unwrap_or_default() {
-                        let (mod_path, method) = partial_target(&path, dir, stems);
-                        out.push((partial_key(&mod_path, &method), vec![local]));
+                    for (path, local, model) in record_partial_path(arg, as_name.as_ref(), dir, records).map(|r| r.branches).unwrap_or_default() {
+                        let record = crate::ty::Ty::Class { id: ClassId(Symbol::from(model.as_str())), args: vec![].into() };
+                        site(&path, vec![(local, record)], false);
                     }
-                    None
                 }
                 // Each partial the path may name is rendered with the
                 // call's locals.
-                JbStmt::PartialDynamic { path, locals, .. } => {
-                    let names: Vec<Symbol> = locals.into_iter().map(|(k, _)| k).collect();
+                JbStmt::PartialDynamic { path, locals, dyn_locals } => {
+                    let locals = typed(locals);
                     for candidate in dynamic_partial_candidates(path, dir, paths) {
-                        let (mod_path, method) = partial_target(&candidate, dir, stems);
-                        out.push((partial_key(&mod_path, &method), names.clone()));
+                        site(&candidate, locals.clone(), !dyn_locals.is_empty());
                     }
-                    None
                 }
-                _ => None,
-            };
-            if let Some((path, names)) = site {
-                let (mod_path, method) = partial_target(&path, dir, stems);
-                out.push((partial_key(&mod_path, &method), names));
+                _ => {}
             }
         }
     }
-    e.node.for_each_child(&mut |c| collect_partial_sites(c, dir, records, stems, paths, out));
+    if let ExprNode::Send { recv, args, block: Some(block), .. } = &*e.node
+        && let ExprNode::Lambda { params, body, .. } = &*block.node
+    {
+        let mut inner = elements.clone();
+        for param in params {
+            inner.remove(param);
+        }
+        if let ([param], Some(collection)) = (params.as_slice(), args.first())
+            && recv.as_ref().is_some_and(is_json_receiver)
+            && let Some(element) = type_of(collection).collection_elem()
+            // Not for a parameter the block assigns: a later read is no longer the element.
+            && !assigns_local(body, param)
+        {
+            inner.insert(param.clone(), element);
+        }
+        for child in recv.iter().chain(args) {
+            collect_partial_sites(child, dir, records, stems, paths, elements, out);
+        }
+        collect_partial_sites(body, dir, records, stems, paths, &inner, out);
+        return;
+    }
+    e.node.for_each_child(&mut |c| collect_partial_sites(c, dir, records, stems, paths, elements, out));
 }
 
 /// The `local_assigns[:x]` keys a template reads, in first-seen order.

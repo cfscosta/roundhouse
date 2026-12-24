@@ -863,7 +863,9 @@ fn untyped_subexpressions_baseline() {
     // +9 on validation context options (`save(validate:, context:)`, `save!(validate:, context:)`,
     // `valid?(context = nil)`, `invalid?(context = nil)`, `validate!(context = nil)`, `validation_context`)
     // in `active_record/connection.rb`; `connection.rbs` types them for the RBS-paired gate.
-    const CEILING: usize = 1750;
+    // +8 with a record created through a has_many saved with its join's row (active_record/): `save_in_list` and the paths that create
+    // hand it the record, the list's name and its owner, unseeded here; relation.rbs and connection.rbs type them.
+    const CEILING: usize = 1758;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

@@ -744,14 +744,23 @@ pub fn guard_required_segments(funcs: &mut [LibraryFunction], app: &App, cruby: 
             Some(Ty::Fn(fn_ty)) => fn_ty.params.iter().map(|p| (*p.ty).clone()).collect(),
             _ => Vec::new(),
         };
-        let required: Vec<(Symbol, Ty)> = f
+        let has_extra = f.params.iter().any(|p| p.keyword && p.rest && p.name.as_str() == "__rh_extra");
+        let positional_segs: Vec<(usize, Symbol, Ty, bool)> = f
             .params
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.default.is_none() && !p.keyword && !p.rest)
-            .map(|(i, p)| (p.name.clone(), param_tys.get(i).cloned().unwrap_or(Ty::Untyped)))
+            .filter(|(_, p)| !p.keyword && !p.rest)
+            .map(|(i, p)| {
+                let is_required = p.default.is_none();
+                (i, p.name.clone(), param_tys.get(i).cloned().unwrap_or(Ty::Untyped), is_required)
+            })
             .collect();
-        if required.is_empty() {
+        let required: Vec<(Symbol, Ty)> = positional_segs
+            .iter()
+            .filter(|(_, _, _, is_req)| *is_req)
+            .map(|(_, name, ty, _)| (name.clone(), ty.clone()))
+            .collect();
+        if required.is_empty() && !(cruby && has_extra && !positional_segs.is_empty()) {
             continue;
         }
         let read = |name: &Symbol, ty: &Ty| with_ty(Expr::new(span, ExprNode::Var { id: VarId(0), name: name.clone() }), ty.clone());
@@ -761,93 +770,114 @@ pub fn guard_required_segments(funcs: &mut [LibraryFunction], app: &App, cruby: 
                 ty,
             )
         };
-        let blank = |name: &Symbol, ty: &Ty| {
-            let text = send(read(name, ty), "to_s", vec![], Ty::Str);
-            send(text, "empty?", vec![], Ty::Bool)
-        };
-        let cond = required
-            .iter()
-            .map(|(n, t)| blank(n, t))
-            .reduce(|a, b| {
-                with_ty(
-                    Expr::new(
-                        span,
-                        ExprNode::BoolOp {
-                            op: crate::expr::BoolOpKind::Or,
-                            surface: crate::expr::BoolOpSurface::Symbol,
-                            left: a,
-                            right: b,
-                        },
-                    ),
-                    Ty::Bool,
-                )
-            })
-            .expect("a required segment");
-        let array = |elements: Vec<Expr>| Expr::new(span, ExprNode::Array { elements, style: ArrayStyle::Brackets });
-        let error_class = Expr::new(
-            span,
-            ExprNode::Const { path: vec![Symbol::from("ActionController"), Symbol::from("UrlGenerationError")] },
-        );
-        // Each value as a `String?` (`p.nil? ? nil : p.to_s`): Rails shows a
-        // given value as its `to_param` and a nil as `nil`, and the runtime
-        // takes them typed.
-        let opt_str = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
-        let shown = |name: &Symbol, ty: &Ty| {
-            with_ty(
-                Expr::new(
-                    span,
-                    ExprNode::If {
-                        cond: send(read(name, ty), "nil?", vec![], Ty::Bool),
-                        then_branch: with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Nil }), Ty::Nil),
-                        else_branch: send(read(name, ty), "to_s", vec![], Ty::Str),
-                    },
-                ),
-                opt_str.clone(),
-            )
-        };
-        let error = send(
-            error_class,
-            "missing_segments",
-            vec![
-                lit_str(controller.clone()),
-                lit_str(action.clone()),
-                array(required.iter().map(|(n, _)| lit_str(n.as_str().to_string())).collect()),
-                array(required.iter().map(|(n, t)| shown(n, t)).collect()),
-            ],
-            Ty::Untyped,
-        );
-        let raise = with_ty(
-            Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("raise"), args: vec![error], block: None, parenthesized: false }),
-            Ty::Nil,
-        );
-        let guard = with_ty(
-            Expr::new(
-                span,
-                ExprNode::If {
-                    cond,
-                    then_branch: raise,
-                    else_branch: with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Nil }), Ty::Nil),
-                },
-            ),
-            Ty::Nil,
-        );
-        let ty = f.body.ty.clone();
-        let body = std::mem::replace(&mut f.body, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+        let nil_lit = || with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Nil }), Ty::Nil);
         let mut stmts = Vec::new();
+        if cruby && has_extra && !positional_segs.is_empty() {
+            // On CRuby, Rails accepts route path segments by keyword as well as
+            // positionally (e.g. `edit_item_path(id: 0)` or overriding a route
+            // default `account_item_path(account_id: 1, id: 7)`). Default
+            // positional segments to `nil` in the Ruby method body (leaving
+            // `f.signature` unchanged so emitted `.rbs` keeps the route's
+            // required/optional contract), extract matching keys from
+            // `**__rh_extra`, and fall back to any original segment default
+            // before coercion and the missing-segment guard.
+            let mut orig_defaults: Vec<Option<Expr>> = Vec::with_capacity(positional_segs.len());
+            for (idx, _, _, _) in &positional_segs {
+                let prev = f.params[*idx].default.take();
+                f.params[*idx].default = Some(nil_lit());
+                orig_defaults.push(prev);
+            }
+            let extra_sym = Symbol::from("__rh_extra");
+            let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
+            for ((_, name, pty, _), orig_default) in positional_segs.iter().zip(orig_defaults) {
+                let sym_key = lit_sym(name.clone());
+                let is_nil = send(read(name, pty), "nil?", vec![], Ty::Bool);
+                let has_key = send(read(&extra_sym, &hash_ty), "key?", vec![sym_key.clone()], Ty::Bool);
+                let extracted = send(read(&extra_sym, &hash_ty), "delete", vec![sym_key], Ty::Untyped);
+                let non_nil_default = orig_default
+                    .filter(|d| !matches!(&*d.node, ExprNode::Lit { value: Literal::Nil }));
+                let stmt = if let Some(default_expr) = non_nil_default {
+                    let chosen = with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::If {
+                                cond: has_key,
+                                then_branch: extracted,
+                                else_branch: default_expr,
+                            },
+                        ),
+                        pty.clone(),
+                    );
+                    let assign = Expr::new(
+                        span,
+                        ExprNode::Assign {
+                            target: crate::expr::LValue::Var { id: VarId(0), name: name.clone() },
+                            value: chosen,
+                        },
+                    );
+                    with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::If {
+                                cond: is_nil,
+                                then_branch: assign,
+                                else_branch: nil_lit(),
+                            },
+                        ),
+                        Ty::Nil,
+                    )
+                } else {
+                    let cond = with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::BoolOp {
+                                op: crate::expr::BoolOpKind::And,
+                                surface: crate::expr::BoolOpSurface::Symbol,
+                                left: is_nil,
+                                right: has_key,
+                            },
+                        ),
+                        Ty::Bool,
+                    );
+                    let assign = Expr::new(
+                        span,
+                        ExprNode::Assign {
+                            target: crate::expr::LValue::Var { id: VarId(0), name: name.clone() },
+                            value: extracted,
+                        },
+                    );
+                    with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::If {
+                                cond,
+                                then_branch: assign,
+                                else_branch: nil_lit(),
+                            },
+                        ),
+                        Ty::Nil,
+                    )
+                };
+                stmts.push(stmt);
+            }
+        }
         if cruby {
             // On CRuby/JRuby, untyped values (such as a `Data.define` struct
-            // member holding an ActiveRecord record) may reach a generated
-            // `RouteHelpers.*_path(record)` without call-site `.id`/`.to_param`
-            // projection. Coerce any `ActiveRecord::Base` segment via
-            // `to_param` before the emptiness guard and interpolation, matching
-            // Rails' `ActionDispatch::Routing::RouteSet`.
+            // member holding an ActiveRecord record, or a record passed by
+            // keyword `id: record`) may reach a generated `RouteHelpers.*_path`
+            // without call-site `.id`/`.to_param` projection. Coerce any
+            // `ActiveRecord::Base` segment via `to_param` before the emptiness
+            // guard and interpolation, matching Rails' `ActionDispatch::Routing::RouteSet`.
             let ar_base = Expr::new(
                 span,
                 ExprNode::Const {
                     path: vec![Symbol::from("ActiveRecord"), Symbol::from("Base")],
                 },
             );
-            for (name, pty) in &required {
+            for (_, name, pty, _) in &positional_segs {
+                if name.as_str() == "format" {
+                    continue;
+                }
                 let is_record = send(read(name, pty), "is_a?", vec![ar_base.clone()], Ty::Bool);
                 let to_param = send(read(name, pty), "to_param", vec![], Ty::Untyped);
                 let assign = Expr::new(
@@ -866,14 +896,88 @@ pub fn guard_required_segments(funcs: &mut [LibraryFunction], app: &App, cruby: 
                         ExprNode::If {
                             cond: is_record,
                             then_branch: assign,
-                            else_branch: with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Nil }), Ty::Nil),
+                            else_branch: nil_lit(),
                         },
                     ),
                     Ty::Nil,
                 ));
             }
         }
-        stmts.push(guard);
+        if !required.is_empty() {
+            let blank = |name: &Symbol, ty: &Ty| {
+                let text = send(read(name, ty), "to_s", vec![], Ty::Str);
+                send(text, "empty?", vec![], Ty::Bool)
+            };
+            let cond = required
+                .iter()
+                .map(|(n, t)| blank(n, t))
+                .reduce(|a, b| {
+                    with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::BoolOp {
+                                op: crate::expr::BoolOpKind::Or,
+                                surface: crate::expr::BoolOpSurface::Symbol,
+                                left: a,
+                                right: b,
+                            },
+                        ),
+                        Ty::Bool,
+                    )
+                })
+                .expect("a required segment");
+            let array = |elements: Vec<Expr>| Expr::new(span, ExprNode::Array { elements, style: ArrayStyle::Brackets });
+            let error_class = Expr::new(
+                span,
+                ExprNode::Const { path: vec![Symbol::from("ActionController"), Symbol::from("UrlGenerationError")] },
+            );
+            // Each value as a `String?` (`p.nil? ? nil : p.to_s`): Rails shows a
+            // given value as its `to_param` and a nil as `nil`, and the runtime
+            // takes them typed.
+            let opt_str = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+            let shown = |name: &Symbol, ty: &Ty| {
+                with_ty(
+                    Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond: send(read(name, ty), "nil?", vec![], Ty::Bool),
+                            then_branch: nil_lit(),
+                            else_branch: send(read(name, ty), "to_s", vec![], Ty::Str),
+                        },
+                    ),
+                    opt_str.clone(),
+                )
+            };
+            let error = send(
+                error_class,
+                "missing_segments",
+                vec![
+                    lit_str(controller.clone()),
+                    lit_str(action.clone()),
+                    array(required.iter().map(|(n, _)| lit_str(n.as_str().to_string())).collect()),
+                    array(required.iter().map(|(n, t)| shown(n, t)).collect()),
+                ],
+                Ty::Untyped,
+            );
+            let raise = with_ty(
+                Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("raise"), args: vec![error], block: None, parenthesized: false }),
+                Ty::Nil,
+            );
+            let guard = with_ty(
+                Expr::new(
+                    span,
+                    ExprNode::If {
+                        cond,
+                        then_branch: raise,
+                        else_branch: nil_lit(),
+                    },
+                ),
+                Ty::Nil,
+            );
+            stmts.push(guard);
+        }
+        let ty = f.body.ty.clone();
+        let body = std::mem::replace(&mut f.body, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
         stmts.push(body);
         f.body = Expr { ty, ..Expr::new(span, ExprNode::Seq { exprs: stmts }) };
     }

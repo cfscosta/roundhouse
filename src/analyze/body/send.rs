@@ -284,7 +284,8 @@ impl<'a> BodyTyper<'a> {
     /// walking the same refiners (`having`, `distinct`, `select`, …) —
     /// so the type this reports and the method the lowering actually
     /// emits cannot disagree. `average` switches to a grouped Hash in
-    /// Rails too, but no runtime method answers it.
+    /// Rails too, but no runtime method answers it, so
+    /// `analyze::diagnostics` refuses it.
     ///
     /// The key type is the grouped COLUMN's, read off the schema the
     /// same way `column_projection` does — `group(:feed_id).count.keys`

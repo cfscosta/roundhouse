@@ -694,7 +694,7 @@ fn keyword_shaped(arg: &Expr) -> bool {
 /// A receiver read from the request's params (`params`, `@params`,
 /// `params.require(:a)`, `params[:a]`): strong params' `extract!`, which
 /// `lower::params_permit` owns.
-fn rooted_in_params(e: &Expr) -> bool {
+pub(super) fn rooted_in_params(e: &Expr) -> bool {
     if matches!(e.ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActionController::Parameters") {
         return true;
     }

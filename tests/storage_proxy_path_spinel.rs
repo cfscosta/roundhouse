@@ -204,3 +204,27 @@ fn active_content_types_are_served_as_rails_serves_them_on_spinel() {
         ))
         .assert_passes();
 }
+
+#[test]
+fn legacy_blob_paths_redirect_without_shadowing_the_proxy() {
+    app().run_ruby(r##"
+require "rack/mock"
+require_relative "app/models/doc"
+
+doc = Doc.create!(name: "fixture")
+doc.file.attach("original bytes", "fixture.png", "image/png")
+suffix = "#{doc.file.blob.signed_id}/fixture.png"
+get = ->(path) { Main.run_app(Rack::MockRequest.env_for("http://local.test#{path}")) }
+
+["", "redirect/"].each do |prefix|
+  status, headers, _ = get.call("/rails/active_storage/blobs/#{prefix}#{suffix}")
+  raise "missing redirect" unless status == 302
+  status, _, body = get.call(URI.parse(headers.fetch("location")).request_uri)
+  raise "wrong download" unless status == 200 && body.to_a.join == "original bytes"
+end
+status, _, body = get.call("/rails/active_storage/blobs/proxy/#{suffix}")
+raise "proxy shadowed" unless status == 200 && body.to_a.join == "original bytes"
+status, _, _ = get.call("/rails/active_storage/blobs/invalid/fixture.png")
+raise "unverified legacy blob" unless status == 404
+"##).assert_passes();
+}

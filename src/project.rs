@@ -2023,7 +2023,13 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     let own = |needle: &dyn Fn(&str) -> bool| {
         files.iter().any(|(p, text)| p.ends_with(".rb") && !p.starts_with("runtime/") && needle(text))
     };
-    let mut requires = String::new();
+    // A mixed receiver may implement its own predicate. Keep the original
+    // call and let String answer both ActiveSupport aliases, even via send.
+    let mut requires = String::from("class String\n");
+    for (alias, method) in crate::lower::string_core_ext::STRING_ALIASES {
+        requires.push_str(&format!("  alias_method :{alias}, :{method}\n"));
+    }
+    requires.push_str("end\n");
     let mut sigs = Vec::new();
     if own(&|text| text.contains("OrderedOptions")) {
         requires.push_str("require_relative \"runtime/ordered_options_spinel\"\n");
@@ -2054,17 +2060,12 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     if safe {
         sigs.push("safe_string_spinel");
     }
-    if requires.is_empty() && !safe {
-        return Ok(());
-    }
     let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
         return Err("boot.rb missing for the ActiveSupport requires".into());
     };
-    if !requires.is_empty() {
-        let anchor = "require_relative \"runtime/rails\"\n";
-        let at = boot.find(anchor).ok_or("boot.rb missing the rails require (ActiveSupport anchor)")?;
-        boot.insert_str(at + anchor.len(), &requires);
-    }
+    let anchor = "require_relative \"runtime/rails\"\n";
+    let at = boot.find(anchor).ok_or("boot.rb missing the rails require (ActiveSupport anchor)")?;
+    boot.insert_str(at + anchor.len(), &requires);
     if safe {
         let anchor = "require_relative \"runtime/action_controller\"\n";
         let at = boot.find(anchor).ok_or("boot.rb missing the action_controller require (safe String anchor)")?;
@@ -2926,13 +2927,13 @@ fn report_json_store(app: &App, target: BuildTarget) {
     }
 }
 
-/// `attribute :x, :integer` (and `:string`, `:float`, `:decimal`, `:datetime`) casts in the Ruby family's writers
-/// (`emit::ruby::library`); a strict target's synthesized writer casts only `:boolean`, and would keep the value as
-/// assigned.
+/// `attribute :x, :integer` (and `:string`, `:float`, `:decimal`, `:date`, `:datetime`) casts in the Ruby family's writers
+/// (`emit::ruby::library`); a strict target's synthesized writer casts only `:boolean`, and Spinel does not cast `:date`.
 fn report_attribute_casts(app: &App, target: BuildTarget) {
-    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog) {
         return;
     }
+    let spinel = matches!(target, BuildTarget::Spinel);
     for model in &app.models {
         for item in &model.body {
             let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
@@ -2942,7 +2943,11 @@ fn report_attribute_casts(app: &App, target: BuildTarget) {
             }
             let Some(decl) = crate::lower::model_to_library::markers::attribute_api_decl(args) else { continue };
             let Some(ty) = decl.ty else { continue };
-            let over_column = app.schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name));
+            if spinel && ty.as_str() != "date" {
+                continue;
+            }
+            let over_column = !spinel
+                && app.schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name));
             if over_column || ty.as_str() == "boolean" || !crate::lower::model_to_library::unclaimed::ATTRIBUTE_CASTS.contains(&ty.as_str()) {
                 continue;
             }
@@ -2978,6 +2983,26 @@ fn report_render_modes(app: &App, target: BuildTarget) {
     for controller in &app.controllers {
         for action in controller.actions() {
             visit(&action.body, target);
+        }
+    }
+}
+
+/// Not lowered elsewhere: only the Ruby family's models have `to_gid_param` (`lower::broadcasts::push_to_gid_param`).
+fn report_record_broadcast_streams(app: &App, target: BuildTarget) {
+    use crate::lower::broadcasts::{broadcasts_to, broadcasts_to_args, BroadcastsToStream};
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog) {
+        return;
+    }
+    for model in &app.models {
+        for (expr, args) in model.body.iter().filter_map(broadcasts_to_args) {
+            if matches!(broadcasts_to(model, args), Ok(decl) if matches!(decl.stream, BroadcastsToStream::Record { .. })) {
+                crate::emit::diagnostics::report_unsupported(
+                    expr.span,
+                    target.as_str(),
+                    "broadcasts_to",
+                    "its stream is a record, and this target's models have no `to_gid_param` to name it with",
+                );
+            }
         }
     }
 }
@@ -4697,9 +4722,16 @@ fn target_files_inner(
             emit::diagnostics::push(diagnostic);
         }
     }
+    // Not in `check`: the CRuby and JRuby trees reopen `Hash`, so the call they are given runs.
+    if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
+        for diagnostic in crate::lower::deep_merge::diagnose(app) {
+            emit::diagnostics::push(diagnostic);
+        }
+    }
     report_json_store(app, target);
     report_attribute_casts(app, target);
     report_render_modes(app, target);
+    report_record_broadcast_streams(app, target);
     report_native_ruby_syntax(app, target);
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);
@@ -7857,11 +7889,16 @@ fn apply_app_initializers(files: &mut [(String, String)], app: &App, target: Req
     // above it, at its indentation.
     let sites: &[(&str, &str, bool)] = match target {
         // Both lines are in `Main.start`, the body of the server's entry.
-        RequireTarget::Spinel => &[("main.rb", "      SidekiqWorker.cli(argv)", false), ("main.rb", "    Thread.new do", true)],
+        RequireTarget::Spinel => &[
+            ("main.rb", "      SidekiqWorker.cli(argv)", false),
+            ("main.rb", "    Thread.new do", true),
+            ("test/test_helper.rb", "class TestSkipped < Exception", false),
+        ],
         RequireTarget::RubyFamily => &[
             ("main.rb", "  env = {", false),
             ("config.ru", "use ThrusterCache::Middleware", true),
             ("sidekiq.rb", "SidekiqWorker.cli(ARGV)", false),
+            ("test/test_helper.rb", "class TestSkipped < Exception", false),
         ],
     };
     let runner = crate::app::AFTER_INITIALIZE_RUNNER;
@@ -11420,6 +11457,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "cast_decimal"),
     ("ActiveSupport", "numericality_number"),
     ("ActiveSupport", "cast_boolean"),
+    ("ActiveSupport", "cast_date"),
     ("ActiveSupport", "cast_datetime"),
     ("ActiveSupport", "change_time_usec"),
     ("ActiveSupport", "change_time"),

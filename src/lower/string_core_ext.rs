@@ -325,9 +325,9 @@ pub(crate) fn rewrite_fused_node(expr: &mut Expr) -> bool {
 }
 
 /// ActiveSupport's underscore-style aliases of a String's own predicates.
-/// Analysis types them as the predicates they alias, and no runtime
-/// defines them, so they become the core method on the same receiver.
-const STRING_ALIASES: &[(&str, &str)] = &[("starts_with?", "start_with?"), ("ends_with?", "end_with?")];
+/// Known Strings use the core method directly. Spinel also installs these
+/// aliases on String for calls that retain the original method name.
+pub(crate) const STRING_ALIASES: &[(&str, &str)] = &[("starts_with?", "start_with?"), ("ends_with?", "end_with?")];
 
 fn rewrite_alias(expr: &mut Expr) -> bool {
     let ExprNode::Send { recv: Some(receiver), method, block: None, .. } = &mut *expr.node else {

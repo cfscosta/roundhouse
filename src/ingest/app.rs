@@ -6244,33 +6244,309 @@ fn splice_concern_class_methods_into_includers(
         }
     }
 
-    let copies = |mut queue: Vec<ClassId>, mut taken: HashSet<Symbol>| {
-        // Transitive closure of the includer's includes, in ancestor order.
-        let mut order: Vec<ClassId> = Vec::new();
-        let mut seen: HashSet<ClassId> = HashSet::default();
-        while !queue.is_empty() {
-            let id = queue.remove(0);
-            if !seen.insert(id.clone()) {
+    let concern_chain_terminates = |order: &[ClassId], start: usize, name: &Symbol, prepended: &HashSet<ClassId>| -> bool {
+        for concern in &order[start..] {
+            if prepended.contains(concern) {
                 continue;
             }
-            order.push(id.clone());
-            if let Some(nested) = module_includes.get(&id) {
-                queue.extend(nested.iter().cloned());
+            let Some((methods, _)) = class_side.get(concern) else { continue };
+            if let Some(cm) = methods.iter().rev().find(|m| &m.name == name) {
+                if !calls_super(&cm.body) {
+                    return true;
+                }
             }
         }
-        let mut added = Vec::new();
+        false
+    };
+
+    fn collect_expr_var_names(e: &crate::expr::Expr, out: &mut HashSet<Symbol>) {
+        match &*e.node {
+            crate::expr::ExprNode::Var { name, .. }
+            | crate::expr::ExprNode::Let { name, .. } => {
+                out.insert(name.clone());
+            }
+            crate::expr::ExprNode::Assign { target, .. }
+            | crate::expr::ExprNode::OpAssign { target, .. } => {
+                if let crate::expr::LValue::Var { name, .. } = target {
+                    out.insert(name.clone());
+                }
+            }
+            crate::expr::ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let crate::expr::LValue::Var { name, .. } = t {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+            crate::expr::ExprNode::Lambda {
+                params,
+                rest_param,
+                extra_params,
+                block_param,
+                block_locals,
+                ..
+            } => {
+                for p in params {
+                    out.insert(p.clone());
+                }
+                if let Some(r) = rest_param {
+                    out.insert(r.clone());
+                }
+                for p in extra_params {
+                    out.insert(p.name.clone());
+                }
+                if let Some(b) = block_param {
+                    out.insert(b.clone());
+                }
+                for l in block_locals {
+                    out.insert(l.clone());
+                }
+            }
+            crate::expr::ExprNode::BeginRescue { rescues, .. } => {
+                for c in rescues {
+                    if let Some(v) = &c.binding {
+                        out.insert(v.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| collect_expr_var_names(c, out));
+    }
+
+    let build_forwarded = |winner: &crate::dialect::MethodDef| -> Option<(Vec<crate::expr::Expr>, Option<crate::expr::Expr>, Option<Symbol>)> {
+        if winner.params.iter().filter_map(|p| p.default.as_ref()).any(calls_super) {
+            return None;
+        }
+        if winner.has_anonymous_block || winner.params.iter().any(|p| p.forwarding) {
+            return None;
+        }
+        let bare = calls_bare_super(&winner.body);
+        if bare
+            && (winner.unsupported_formals.is_some()
+                || winner.params.iter().any(|p| p.name.as_str().is_empty()))
+        {
+            return None;
+        }
+        let span = winner.body.span;
+        let var = |n: &Symbol| {
+            crate::expr::Expr::new(span, crate::expr::ExprNode::Var { id: crate::ident::VarId(0), name: n.clone() })
+        };
+        let mut forwarded = Vec::new();
+        let mut keywords: Vec<(crate::expr::Expr, crate::expr::Expr)> = Vec::new();
+        for p in &winner.params {
+            if p.name.as_str().is_empty() {
+                continue;
+            }
+            if (p.keyword && p.rest) || p.from_kwrest {
+                keywords.push((
+                    crate::expr::Expr::new(span, crate::expr::ExprNode::KeywordSplat { value: var(&p.name) }),
+                    crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Nil }),
+                ));
+            } else if p.keyword {
+                keywords.push((
+                    crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: p.name.clone() } }),
+                    var(&p.name),
+                ));
+            } else if p.rest {
+                forwarded.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Splat { value: var(&p.name) }));
+            } else {
+                forwarded.push(var(&p.name));
+            }
+        }
+        if !keywords.is_empty() {
+            forwarded.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Hash { entries: keywords, kwargs: true }));
+        }
+        let (block, synth_block_param) = if let Some(bp) = winner.block_param.as_ref() {
+            (Some(var(&bp.name)), None)
+        } else {
+            let mut used: HashSet<Symbol> = winner.params.iter().map(|p| p.name.clone()).collect();
+            collect_expr_var_names(&winner.body, &mut used);
+            for d in winner.params.iter().filter_map(|p| p.default.as_ref()) {
+                collect_expr_var_names(d, &mut used);
+            }
+            let bname = (1..64)
+                .map(|i| {
+                    Symbol::from(if i == 1 {
+                        "__rh_super_block".to_string()
+                    } else {
+                        format!("__rh_super_block{i}")
+                    })
+                })
+                .find(|candidate| !used.contains(candidate))?;
+            (Some(var(&bname)), Some(bname))
+        };
+        Some((forwarded, block, synth_block_param))
+    };
+
+    let copies = |order: Vec<ClassId>, mut taken: HashSet<Symbol>, own: &mut [&mut crate::dialect::MethodDef], prepended: &HashSet<ClassId>| {
+        let mut added: Vec<crate::dialect::MethodDef> = Vec::new();
         let mut provenance: HashMap<Symbol, ClassId> = HashMap::default();
+        let mut chain_origin: HashMap<Symbol, Symbol> = HashMap::default();
+        let mut reserved: HashSet<Symbol> = taken.clone();
         for concern in &order {
+            if let Some((methods, _)) = class_side.get(concern) {
+                for m in methods {
+                    reserved.insert(m.name.clone());
+                }
+            }
+        }
+        for (idx, concern) in order.iter().enumerate() {
             let Some((methods, consts)) = class_side.get(concern) else { continue };
             for m in methods {
-                if !taken.insert(m.name.clone()) {
+                if taken.insert(m.name.clone()) {
+                    provenance.insert(m.name.clone(), concern.clone());
+                    added.push(concern_class_method_copy(m, concern, consts));
                     continue;
                 }
-                provenance.insert(m.name.clone(), concern.clone());
-                added.push(concern_class_method_copy(m, concern, consts));
+                // An includer (or nearer included concern) overrides this concern's
+                // class method and delegates via `super`: keep the shadowed concern
+                // copy under a private synthetic name and rewrite `super` to it,
+                // matching Ruby's `singleton_class` ancestor chain across all targets.
+                if prepended.contains(concern) {
+                    continue;
+                }
+                if !concern_chain_terminates(&order, idx, &m.name, prepended) {
+                    continue;
+                }
+                let chained = |name: &Symbol| {
+                    *name == m.name || chain_origin.get(name) == Some(&m.name)
+                };
+                // Find the active end of the `super` chain: either the last copied
+                // concern method still calling `super`, or the includer's own last
+                // class-side definition of `m.name` calling `super`.
+                let winner: Option<&mut crate::dialect::MethodDef> = added
+                    .iter_mut()
+                    .rev()
+                    .find(|cm| chained(&cm.name) && calls_super(&cm.body))
+                    .or_else(|| {
+                        own.iter_mut()
+                            .rev()
+                            .find(|om| om.name == m.name)
+                            .filter(|om| calls_super(&om.body))
+                            .map(|om| &mut **om)
+                    });
+                let Some(winner) = winner else {
+                    continue;
+                };
+                let Some((forwarded, block, synth_block_param)) = build_forwarded(winner) else {
+                    continue;
+                };
+                let Some(target) = (1..64)
+                    .map(|depth| {
+                        Symbol::from(format!(
+                            "__super{}_{}",
+                            if depth == 1 { String::new() } else { depth.to_string() },
+                            m.name.as_str()
+                        ))
+                    })
+                    .find(|t| !taken.contains(t) && !reserved.contains(t))
+                else {
+                    continue;
+                };
+                taken.insert(target.clone());
+                reserved.insert(target.clone());
+                chain_origin.insert(target.clone(), m.name.clone());
+                if let Some(bname) = synth_block_param {
+                    winner.block_param = Some(crate::dialect::Param::positional(bname));
+                }
+                redirect_class_super(&mut winner.body, &target, &forwarded, block.as_ref());
+                let mut shadowed = concern_class_method_copy(m, concern, consts);
+                shadowed.name = target.clone();
+                shadowed.visibility = crate::dialect::MethodVisibility::Private;
+                provenance.insert(target, concern.clone());
+                added.push(shadowed);
             }
         }
         (added, provenance)
+    };
+
+    // Precompute each class's superclass-inherited module sets so repeated
+    // `include C` on a subclass skips modules already held by its parent chain
+    // (preserving Ruby's `super` dispatch into the superclass).
+    let model_parent_map: HashMap<ClassId, ClassId> = app
+        .models
+        .iter()
+        .filter_map(|m| m.parent.as_ref().map(|p| (m.name.clone(), p.clone())))
+        .collect();
+    let model_own_modules: HashMap<ClassId, Vec<ClassId>> = app
+        .models
+        .iter()
+        .map(|m| {
+            let empty: HashSet<ClassId> = HashSet::default();
+            let prepends = crate::analyze::model_prepends(m);
+            let prepend_groups: Vec<Vec<ClassId>> = prepends.iter().rev().map(|p| vec![p.clone()]).collect();
+            let mut mods = crate::app::include_ancestors(prepend_groups, &empty, &app.library_classes);
+            for id in crate::app::include_ancestors(crate::app::model_include_groups(m), &empty, &app.library_classes) {
+                if !mods.contains(&id) {
+                    mods.push(id);
+                }
+            }
+            (m.name.clone(), mods)
+        })
+        .collect();
+    let lc_parent_map: HashMap<ClassId, ClassId> = app
+        .library_classes
+        .iter()
+        .filter(|lc| !lc.is_module)
+        .filter_map(|lc| lc.parent.as_ref().map(|p| (lc.name.clone(), p.clone())))
+        .collect();
+    let lc_groups_by_index: Vec<Vec<Vec<ClassId>>> = app
+        .library_classes
+        .iter()
+        .map(|lc| {
+            if lc.is_module {
+                return Vec::new();
+            }
+            let stmts = include_statements(lc);
+            if stmts.is_empty() && !lc.includes.is_empty() {
+                lc.includes.iter().map(|id| vec![id.clone()]).collect()
+            } else {
+                stmts
+            }
+        })
+        .collect();
+    let mut lc_own_modules: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
+    for (lc, groups) in app.library_classes.iter().zip(&lc_groups_by_index) {
+        if lc.is_module {
+            continue;
+        }
+        let empty: HashSet<ClassId> = HashSet::default();
+        let entry = lc_own_modules.entry(lc.name.clone()).or_default();
+        for id in crate::app::include_ancestors(groups.clone(), &empty, &app.library_classes) {
+            if !entry.contains(&id) {
+                entry.push(id);
+            }
+        }
+        let mut extra: Vec<ClassId> = lc.includes.iter().filter(|id| !entry.contains(id)).cloned().collect();
+        while !extra.is_empty() {
+            let id = extra.remove(0);
+            if entry.contains(&id) {
+                continue;
+            }
+            entry.push(id.clone());
+            if let Some(nested) = module_includes.get(&id) {
+                extra.extend(nested.iter().cloned());
+            }
+        }
+    }
+    let inherited_for_class = |start_parent: Option<&ClassId>,
+                               parents: &HashMap<ClassId, ClassId>,
+                               own_mods: &HashMap<ClassId, Vec<ClassId>>|
+     -> HashSet<ClassId> {
+        let mut inherited: HashSet<ClassId> = HashSet::default();
+        let mut seen: HashSet<ClassId> = HashSet::default();
+        let mut cur = start_parent.cloned();
+        while let Some(pid) = cur {
+            if !seen.insert(pid.clone()) {
+                break;
+            }
+            if let Some(mods) = own_mods.get(&pid) {
+                inherited.extend(mods.iter().cloned());
+            }
+            cur = parents.get(&pid).cloned();
+        }
+        inherited
     };
 
     let mut spliced: HashMap<ClassId, HashMap<Symbol, ClassId>> = HashMap::default();
@@ -6286,8 +6562,9 @@ fn splice_concern_class_methods_into_includers(
         // copy appended to the body answers after the class's own, so a
         // name both define is refused rather than copied with the wrong
         // precedence.
-        for id in crate::analyze::model_prepends(model) {
-            let Some((methods, _)) = class_side.get(&id) else { continue };
+        let prepends = crate::analyze::model_prepends(model);
+        for id in &prepends {
+            let Some((methods, _)) = class_side.get(id) else { continue };
             for m in methods.iter().filter(|m| taken.contains(&m.name)) {
                 super::prism::push(crate::diagnostic::Diagnostic::unsupported(
                     m.name_span,
@@ -6301,7 +6578,27 @@ fn splice_concern_class_methods_into_includers(
                 ));
             }
         }
-        let (added, provenance) = copies(crate::analyze::model_mixins(model), taken);
+        let empty_inherited: HashSet<ClassId> = HashSet::default();
+        let inherited = inherited_for_class(model.parent.as_ref(), &model_parent_map, &model_own_modules);
+        // `model_prepends` already returns nearest-first ancestor order; reverse
+        // so `include_ancestors` (which places later groups first) preserves it.
+        let prepend_groups: Vec<Vec<ClassId>> = prepends.iter().rev().map(|p| vec![p.clone()]).collect();
+        let mut order = crate::app::include_ancestors(prepend_groups, &empty_inherited, &app.library_classes);
+        for id in crate::app::include_ancestors(crate::app::model_include_groups(model), &inherited, &app.library_classes) {
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        let prepended: HashSet<ClassId> = prepends.into_iter().collect();
+        let mut own_class_methods: Vec<&mut crate::dialect::MethodDef> = model
+            .body
+            .iter_mut()
+            .filter_map(|item| match item {
+                ModelBodyItem::Method { method, .. } if method.receiver == MethodReceiver::Class => Some(method),
+                _ => None,
+            })
+            .collect();
+        let (added, provenance) = copies(order, taken, &mut own_class_methods, &prepended);
         model.body.extend(added.into_iter().map(|method| ModelBodyItem::Method {
             method,
             leading_comments: Vec::new(),
@@ -6311,18 +6608,67 @@ fn splice_concern_class_methods_into_includers(
             spliced.insert(model.name.clone(), provenance);
         }
     }
-    for lc in &mut app.library_classes {
+    let no_prepends: HashSet<ClassId> = HashSet::default();
+    let lc_orders: Vec<Vec<ClassId>> = app
+        .library_classes
+        .iter()
+        .zip(lc_groups_by_index)
+        .map(|(lc, groups)| {
+            if lc.is_module {
+                return Vec::new();
+            }
+            let inherited = inherited_for_class(lc.parent.as_ref(), &lc_parent_map, &lc_own_modules);
+            let mut order = crate::app::include_ancestors(groups, &inherited, &app.library_classes);
+            // Append any synthetic `lc.includes` entries absent from `unknown_calls`.
+            let mut extra: Vec<ClassId> = lc
+                .includes
+                .iter()
+                .filter(|id| !order.contains(id) && !inherited.contains(id))
+                .cloned()
+                .collect();
+            while !extra.is_empty() {
+                let id = extra.remove(0);
+                if order.contains(&id) || inherited.contains(&id) {
+                    continue;
+                }
+                order.push(id.clone());
+                if let Some(nested) = module_includes.get(&id) {
+                    extra.extend(nested.iter().cloned());
+                }
+            }
+            order
+        })
+        .collect();
+    let mut lc_taken_by_class: HashMap<ClassId, HashSet<Symbol>> = HashMap::default();
+    for lc in &app.library_classes {
         if lc.is_module {
             continue;
         }
-        let taken = lc.methods.iter()
+        let entry = lc_taken_by_class.entry(lc.name.clone()).or_default();
+        for m in lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class) {
+            entry.insert(m.name.clone());
+        }
+    }
+    for (lc, order) in app.library_classes.iter_mut().zip(lc_orders) {
+        if lc.is_module {
+            continue;
+        }
+        let taken = lc_taken_by_class.get(&lc.name).cloned().unwrap_or_default();
+        let mut own_class_methods: Vec<&mut crate::dialect::MethodDef> = lc
+            .methods
+            .iter_mut()
             .filter(|m| m.receiver == MethodReceiver::Class)
-            .map(|m| m.name.clone())
             .collect();
-        let (added, provenance) = copies(lc.includes.clone(), taken);
+        let (added, provenance) = copies(order, taken, &mut own_class_methods, &no_prepends);
+        {
+            let taken_entry = lc_taken_by_class.entry(lc.name.clone()).or_default();
+            for m in &added {
+                taken_entry.insert(m.name.clone());
+            }
+        }
         lc.methods.extend(added);
         if !provenance.is_empty() {
-            spliced.insert(lc.name.clone(), provenance);
+            spliced.entry(lc.name.clone()).or_default().extend(provenance);
         }
     }
     app.concern_spliced_class_methods = spliced;
@@ -8366,6 +8712,41 @@ pub(super) fn calls_super(e: &crate::expr::Expr) -> bool {
     let mut found = matches!(&*e.node, crate::expr::ExprNode::Super { .. });
     e.node.for_each_child(&mut |c| found |= calls_super(c));
     found
+}
+
+fn calls_bare_super(e: &crate::expr::Expr) -> bool {
+    let mut found = matches!(&*e.node, crate::expr::ExprNode::Super { args: None, .. });
+    e.node.for_each_child(&mut |c| found |= calls_bare_super(c));
+    found
+}
+
+fn redirect_class_super(
+    e: &mut crate::expr::Expr,
+    target: &crate::ident::Symbol,
+    forwarded: &[crate::expr::Expr],
+    block: Option<&crate::expr::Expr>,
+) {
+    if let crate::expr::ExprNode::Super { args, block: super_block } = &mut *e.node {
+        if let Some(list) = args.as_mut() {
+            for arg in list.iter_mut() {
+                redirect_class_super(arg, target, forwarded, block);
+            }
+        }
+        if let Some(sb) = super_block.as_mut() {
+            redirect_class_super(sb, target, forwarded, block);
+        }
+        let resolved_args = args.take().unwrap_or_else(|| forwarded.to_vec());
+        let resolved_block = super_block.take().or_else(|| block.cloned());
+        *e.node = crate::expr::ExprNode::Send {
+            recv: None,
+            method: target.clone(),
+            args: resolved_args,
+            block: resolved_block,
+            parenthesized: true,
+        };
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| redirect_class_super(c, target, forwarded, block));
 }
 
 /// Each `super` of a spliced method, as the call to the shadowed definition kept under `target`; a bare one passes

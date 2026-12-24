@@ -4080,6 +4080,9 @@ pub(crate) fn emit_relation_scope_delegates(app: &App) -> Option<EmittedFile> {
         let mut names: Vec<&Symbol> = per.keys().collect();
         names.sort_by_key(|n| n.as_str());
         for n in names {
+            if per[n].is_private {
+                continue;
+            }
             let key = n.as_str().to_string();
             if RELATION_BUILTINS.contains(&key.as_str())
                 || by_name.contains_key(&key)
@@ -7051,12 +7054,15 @@ fn through_owner_type_predicate(table: &str, as_interface: &Option<Symbol>, owne
 /// and for "never loaded". A caller that chains on further clears that
 /// memo and re-queries, which is what every chain method here does and
 /// what Rails does to a loaded relation.
+///
+/// The relation knows whose list it is (`_inversed_from`): it creates
+/// only while its owner is saved.
 fn through_reader_body(name: &Symbol, relation: Expr) -> Expr {
     let span = Span::synthetic;
     // Last in the chain, after any scope graft: the scope's conditions
     // belong to the QUERY, and this hands the finished relation the
     // records an eager load already fetched.
-    Expr::new(
+    let preloaded = Expr::new(
         span(),
         ExprNode::Send {
             recv: Some(relation),
@@ -7070,6 +7076,19 @@ fn through_reader_body(name: &Symbol, relation: Expr) -> Expr {
                     span(),
                     ExprNode::Ivar { name: Symbol::from(format!("{}_loaded", name.as_str())) },
                 ),
+            ],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    Expr::new(
+        span(),
+        ExprNode::Send {
+            recv: Some(preloaded),
+            method: Symbol::from("_inversed_from"),
+            args: vec![
+                Expr::new(span(), ExprNode::SelfRef),
+                Expr::new(span(), ExprNode::Lit { value: Literal::Sym { value: name.clone() } }),
             ],
             block: None,
             parenthesized: true,
@@ -8371,6 +8390,7 @@ fn is_framework_view_helper(name: &str) -> bool {
     matches!(
         name,
         "image_tag"
+            | "favicon_link_tag"
             // pagy9.rb's `Pagy::Frontend#pagy_url_for`, shipped only for an app locking a pagy before 43.
             | "pagy_url_for"
             // `include ActionView::RecordIdentifier` brings `dom_id`
@@ -8951,7 +8971,7 @@ enum Runtime {
 pub(crate) fn is_view_helper_element(method: &str) -> bool {
     matches!(
         method,
-            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "button_to_raw" | "mail_to" | "image_tag" | "content_tag"
+            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "button_to_raw" | "mail_to" | "image_tag" | "favicon_link_tag" | "content_tag"
                 | "javascript_include_tag" | "javascript_tag" | "label_tag" | "submit_tag" | "form_tag" | "form_with"
                 // The rest of FormTagHelper — the BUILDER-LESS field
                 // tags, which return an element exactly the way
@@ -14614,6 +14634,29 @@ fn emit_library_class_decl_in(
     synthesized_siblings: &[(String, String)],
     nested: &[NestedBlock],
 ) -> EmittedFile {
+    emit_library_class_decl_in_with_requires(
+        lc,
+        app,
+        classes,
+        classes,
+        factories,
+        out_path,
+        synthesized_siblings,
+        nested,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_library_class_decl_in_with_requires(
+    lc: &LibraryClass,
+    app: &App,
+    classes: &[LibraryClass],
+    require_classes: &[LibraryClass],
+    factories: &[DataFactoryOwner],
+    out_path: PathBuf,
+    synthesized_siblings: &[(String, String)],
+    nested: &[NestedBlock],
+) -> EmittedFile {
     RENDERED.with(|rendered| {
         if let Some(rendered) = rendered.borrow_mut().as_mut() {
             rendered.push(lc.clone());
@@ -14626,7 +14669,16 @@ fn emit_library_class_decl_in(
     let path = out_path.clone();
     super::expr::with_emitted_file(&path, || {
         super::expr::with_core_class_reopen(is_core_class_name(lc.name.0.as_str()), || {
-            emit_library_class_decl_inner(lc, app, classes, factories, out_path, synthesized_siblings, nested)
+            emit_library_class_decl_inner(
+                lc,
+                app,
+                classes,
+                require_classes,
+                factories,
+                out_path,
+                synthesized_siblings,
+                nested,
+            )
         })
     })
 }
@@ -14645,6 +14697,29 @@ pub(super) fn emit_library_class_decl_with_synthesized(
     synthesized_siblings: &[(String, String)],
 ) -> EmittedFile {
     emit_library_class_decl_with_nested(lc, app, out_path, synthesized_siblings, &[])
+}
+
+pub(super) fn emit_library_class_decl_with_synthesized_in(
+    lc: &LibraryClass,
+    app: &App,
+    classes: &[LibraryClass],
+    out_path: PathBuf,
+    synthesized_siblings: &[(String, String)],
+) -> EmittedFile {
+    // Keep the widened `classes` scope for constant and nesting resolution
+    // (e.g. `FakeService::Connection`), while restricting emitted `app/models/`
+    // requires and `subclass_requires` to classes that actually have emitted
+    // files (`app.library_classes`).
+    emit_library_class_decl_in_with_requires(
+        lc,
+        app,
+        classes,
+        &app.library_classes,
+        &[],
+        out_path,
+        synthesized_siblings,
+        &[],
+    )
 }
 
 fn emit_library_class_decl_with_nested(
@@ -14847,10 +14922,12 @@ fn rewrite_renamed_concern_super(
 /// Assemble a library class's Ruby file with its requires and declarations.
 /// Reattach lifted Data methods by declaration span, preserving the factory's
 /// position and including dependencies from its methods and parameter defaults.
+#[allow(clippy::too_many_arguments)]
 fn emit_library_class_decl_inner(
     lc: &LibraryClass,
     app: &App,
     classes: &[LibraryClass],
+    require_classes: &[LibraryClass],
     factories: &[DataFactoryOwner],
     out_path: PathBuf,
     synthesized_siblings: &[(String, String)],
@@ -15125,7 +15202,7 @@ fn emit_library_class_decl_inner(
             }
             let guarded = read_statement_cleanup(module);
             let rendered = super::expr::with_emitted_file(&path, || {
-                emit_library_class_decl_inner(guarded.as_ref(), app, classes, factories, path.clone(), &[], &[])
+                emit_library_class_decl_inner(guarded.as_ref(), app, classes, require_classes, factories, path.clone(), &[], &[])
             });
             rendered.content.lines().map(str::trim_start).filter(|l| l.starts_with("require")).all(|line| {
                 line.strip_prefix("require_relative ")
@@ -15227,7 +15304,7 @@ fn emit_library_class_decl_inner(
             .iter()
             .find(|(n, _)| n == first)
             .map(|(_, a)| a.clone())
-            .or_else(|| require_path_for_body_const(path, app, classes, name))?;
+            .or_else(|| require_path_for_body_const(path, app, require_classes, name))?;
         if !load_time && !load_time_bodies && anchor.starts_with("app/models/") {
             return None;
         }
@@ -15446,7 +15523,7 @@ fn emit_library_class_decl_inner(
     // A subclass's file requires this one as it loads (its superclass): a method body naming the subclass
     // (ApplicationController's `devise_controller?`, `is_a?(::DeviseController)`) requires it after the class, where
     // the cycle finds this class defined.
-    let parents: HashMap<&str, &str> = classes
+    let parents: HashMap<&str, &str> = require_classes
         .iter()
         .filter_map(|c| c.parent.as_ref().map(|p| (c.name.0.as_str(), p.0.as_str().trim_start_matches("::"))))
         .chain(app.controllers.iter().filter_map(|c| c.parent.as_ref().map(|p| (c.name.0.as_str(), p.0.as_str().trim_start_matches("::")))))
@@ -18953,6 +19030,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                     "integer" => "cast_integer",
                     "float" => "cast_float",
                     "decimal" => "cast_decimal",
+                    "date" => "cast_date",
                     "datetime" => "cast_datetime",
                     _ => continue,
                 };

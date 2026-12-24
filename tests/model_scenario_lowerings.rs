@@ -131,11 +131,14 @@ fn controller() -> String {
 #[test]
 fn a_constructor_on_an_owner_expression_names_the_owner_once() {
     let src = controller();
+    // Read into a local, which is asked whether it is saved before it is handed over.
+    let (before, _) = src.split_once(" = Room.find(1))").unwrap_or_else(|| panic!("no local for the owner:\n{src}"));
+    let owner = before.rsplit('(').next().unwrap();
     assert!(
         // The Ruby family hands the owner OBJECT to the automatic
         // inverse (`Message belongs_to :room`), as Rails sets it; the
         // writer stores the same foreign key.
-        src.contains("Message.create!(body: \"one\", room: Room.find(1))"),
+        src.contains(&format!("Message.create!(body: \"one\", room: {owner})")) && src.matches("Room.find(1)").count() == 1,
         "the owner expression goes to the inverse, evaluated once:\n{src}"
     );
     assert!(!src.contains(".messages.create!"), "no constructor may stay on the reader:\n{src}");

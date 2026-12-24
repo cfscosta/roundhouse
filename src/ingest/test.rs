@@ -1262,7 +1262,8 @@ fn collect_top_level_classes<'pr>(
     }
     if let Some(m) = node.as_module_node() {
         let mut inner = scope.to_vec();
-        inner.extend(module_name_path(&m).unwrap_or_default());
+        // One entry, not one per segment: `module Models::Admin` does not open `Models`.
+        inner.push(module_name_path(&m).unwrap_or_default().join("::"));
         if let Some(body) = m.body() {
             collect_top_level_classes(&body, &inner, out);
         }
@@ -1762,7 +1763,7 @@ pub(crate) const UNHARNESSED_TEST_BASES: [&str; 3] = [
 /// already (a reopen): a framework base in [`UNHARNESSED_TEST_BASES`], or
 /// a class in `left_out`. A parent written relative to the enclosing
 /// modules (`Base` inside `module Mailers`) is looked up innermost module
-/// first, approximately as Ruby does: the first candidate in `left_out`
+/// first, as Ruby does: the first candidate in `left_out`
 /// or in `kept` (test classes with a harness) decides, so a kept inner
 /// class shadows a left-out outer one.
 fn unharnessed_class(
