@@ -32,7 +32,10 @@ module ActiveSupport
   # `String#remove(*patterns)` — literal substring delete, not a Regexp
   # rewrite. Patterns that are not strings are stringified once.
   def self.remove(text, pattern)
-    text.to_s.split(pattern.to_s).join("")
+    s = text.to_s
+    # Not split by " ", which splits at tabs and newlines too.
+    return s.gsub(" ", "") if pattern.to_s == " "
+    s.split(pattern.to_s).join("")
   end
 
   # `String#strip_heredoc`: Rails removes `scan(/^[ \t]*(?=\S)/).min` from each line's start,

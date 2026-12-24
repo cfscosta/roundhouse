@@ -355,7 +355,9 @@ fn rewrite_with_options(expr: &mut Expr) -> bool {
         },
         ("foreign_key", [a]) if matches!(a.ty, Some(Ty::Bool)) => ("foreign_key", a.clone()),
         ("remove", [_, _, ..])
-            if args.iter().all(|a| matches!(&a.ty, Some(Ty::Str)) || matches!(&a.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Regexp")) =>
+            // Patterns written out: nested, a later argument would be read after the first removal.
+            if args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { .. }))
+                && args.iter().all(|a| matches!(&a.ty, Some(Ty::Str)) || matches!(&a.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Regexp")) =>
         {
             let mut removed = receiver.clone();
             for pattern in args.drain(..) {
