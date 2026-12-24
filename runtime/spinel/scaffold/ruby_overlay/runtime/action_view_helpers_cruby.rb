@@ -398,6 +398,72 @@ module ActionView
       end
     end
 
+    # turbo-rails drive & frame helpers for templates/helpers that reach
+    # `ActionView::ViewHelpers` dynamically (including `turbo_frame_tag` with
+    # splatted `**attributes` and `turbo_refreshes_with` inside `content_for`).
+    def self.turbo_refresh_method_tag(method = :replace)
+      m = method.to_s
+      raise ArgumentError, "Invalid refresh method: #{m}" unless m == "replace" || m == "morph"
+      SafeString.new(%(<meta name="turbo-refresh-method" content="#{html_escape(m)}">))
+    end
+
+    def self.turbo_refresh_scroll_tag(scroll = :reset)
+      s = scroll.to_s
+      raise ArgumentError, "Invalid refresh scroll: #{s}" unless s == "reset" || s == "preserve"
+      SafeString.new(%(<meta name="turbo-refresh-scroll" content="#{html_escape(s)}">))
+    end
+
+    def self.turbo_refreshes_with(method: :replace, scroll: :reset)
+      SafeString.new("#{turbo_refresh_method_tag(method)}\n#{turbo_refresh_scroll_tag(scroll)}")
+    end
+
+    def self.turbo_page_requires_reload
+      SafeString.new('<meta name="turbo-visit-control" content="reload">')
+    end
+
+    def self.turbo_exempts_page_from_cache
+      SafeString.new('<meta name="turbo-cache-control" content="no-cache">')
+    end
+
+    def self.turbo_exempts_page_from_preview
+      SafeString.new('<meta name="turbo-cache-control" content="no-preview">')
+    end
+
+    def self.turbo_frame_tag(*ids, src: nil, target: nil, **attributes, &block)
+      attrs = {}
+      attributes.each { |k, v| attrs[k] = v }
+      unless ids.empty?
+        id = if ids.first.respond_to?(:to_key)
+          ids.length > 1 ? dom_id(ids[0], ids[1]) : dom_id(ids[0])
+        else
+          ids.map(&:to_s).join("_")
+        end
+        attrs.delete("id")
+        attrs[:id] = id
+      end
+      unless src.nil?
+        attrs.delete("src")
+        attrs[:src] = src
+      end
+      unless target.nil?
+        attrs.delete("target")
+        attrs[:target] = target
+      end
+      body = if block
+        captured = block.call
+        if captured.nil?
+          ""
+        elsif captured.is_a?(SafeString)
+          captured.to_s
+        else
+          html_escape(captured.to_s)
+        end
+      else
+        ""
+      end
+      SafeString.new("<turbo-frame#{render_attrs(attrs)}>#{body}</turbo-frame>")
+    end
+
     # Rails' `text_area_tag`: omit default `:name`/`:id` when `opts` supplies
     # an explicit override so rendered `<textarea>` elements never carry
     # duplicate `id=` or `name=` attributes.

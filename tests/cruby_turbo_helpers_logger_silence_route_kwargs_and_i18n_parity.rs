@@ -1,0 +1,291 @@
+//! End-to-end CRuby regression suite for:
+//! 1. `ActionView::ViewHelpers.turbo_refreshes_with`, `turbo_page_requires_reload`,
+//!    and dynamic `turbo_frame_tag` with splatted `**attributes`, record `dom_id`,
+//!    and block capture.
+//! 2. `ActiveSupport::Logger.new` with Ruby `Logger` args/kwargs (`level:`,
+//!    `progname:`, `formatter:`), severity gating, `silence`, and
+//!    `Rails::Logger#silence` / `ActiveSupport::TaggedLogging#silence`.
+//! 3. CRuby `RouteHelpers` accepting path segments by keyword (e.g.
+//!    `edit_item_path(id: 0)` and `edit_item_path(id: record)`) while still
+//!    raising `ActionController::UrlGenerationError` when a required segment is
+//!    omitted.
+//! 4. `ActiveRecord::Base#assign_attributes` accepting generated `*Params` and
+//!    permitted `ActionController::Parameters` while rejecting unpermitted
+//!    parameters and plain Arrays.
+//! 5. Template `<%# locals: (page:, message: t("error_pages.show.#{page}.message")) -%>`
+//!    defaults rendered with `locals: { page: page, message: message }.compact`.
+//! 6. `I18n.t(key, default: nil)` and `default: [:missing, nil]` returning `nil`
+//!    on CRuby instead of a missing-translation string or exception.
+//! 7. YAML sequence translations containing `~` (null), such as
+//!    `date.month_names`, returning a nullable Array with `nil` preserved.
+
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
+const SCHEMA: &str = r#"ActiveRecord::Schema[8.1].define(version: 2026_01_01_000001) do
+  create_table "items", force: :cascade do |t|
+    t.string "name", null: false
+  end
+end
+"#;
+
+const ITEM_RB: &str = r#"class Item < ApplicationRecord
+  def self.description_of(key)
+    I18n.t("catalog.items.#{key}.description", default: nil)
+  end
+
+  def self.description_with_chain(key)
+    I18n.t("catalog.items.#{key}.description", default: [:"catalog.items.fallback.description", nil])
+  end
+
+  def self.description_with_missing_chain(key)
+    I18n.t("catalog.items.#{key}.description", default: [:"catalog.items.absent.description", nil])
+  end
+
+  def self.month_name(index)
+    I18n.t("date.month_names")[index]
+  end
+
+  def self.month_names_all
+    I18n.t("date.month_names")
+  end
+end
+"#;
+
+const ITEMS_CONTROLLER_RB: &str = r#"class ItemsController < ApplicationController
+  def index
+    @item = Item.first
+    @frame_attrs = {
+      class: "live-results",
+      target: "_top",
+      data: { controller: "frame-loader", action: "turbo:frame-load->frame-loader#ready" }
+    }
+  end
+
+  def edit
+    @item = Item.find(params[:id])
+    render plain: "edit #{@item.id}"
+  end
+
+  def update
+    @item = Item.find(params[:id])
+    @item.assign_attributes(item_params)
+    @item.save!
+    render plain: @item.name
+  end
+
+  def missing
+    render_error_page(:not_found, status: :not_found, message: params[:custom].presence)
+  end
+
+  private
+
+  def item_params
+    params.require(:item).permit(:name)
+  end
+
+  def render_error_page(page, status:, message: nil)
+    render "error_pages/show", status: status, locals: { page: page, message: message }.compact
+  end
+end
+"#;
+
+const LAYOUT_HTML_ERB: &str = r#"<!DOCTYPE html>
+<html>
+  <head><%= yield :head %></head>
+  <body><%= yield %></body>
+</html>
+"#;
+
+const ITEMS_INDEX_HTML_ERB: &str = r#"<% content_for :head, turbo_refreshes_with(method: :morph, scroll: :preserve) %>
+<%= turbo_frame_tag "items-list", **@frame_attrs do %>
+  <p class="item-body">Frame content</p>
+<% end %>
+<% if @item %>
+  <%= turbo_frame_tag @item, :card, class: "record-frame" %>
+<% end %>
+"#;
+
+const ERROR_PAGES_SHOW_HTML_ERB: &str = r#"<%# locals: (page:, message: t("error_pages.show.#{page}.message")) -%>
+<h1 class="error-title"><%= t("error_pages.show.#{page}.title") %></h1>
+<p class="error-message"><%= message %></p>
+"#;
+
+const LOCALE_EN_YML: &str = r#"en:
+  date:
+    month_names:
+      - ~
+      - January
+      - February
+      - March
+  catalog:
+    items:
+      known:
+        description: "Known description"
+      fallback:
+        description: "Fallback description"
+  error_pages:
+    show:
+      not_found:
+        title: "Not Found"
+        message: "The page could not be found."
+"#;
+
+const ROUTES_RB: &str = r#"Rails.application.routes.draw do
+  resources :items, only: [:index, :edit, :update]
+  get "/missing", to: "items#missing", as: :missing
+  root "items#index"
+end
+"#;
+
+const TEST_HELPER_RB: &str = r#"require "rails/test_help"
+
+module ActiveSupport
+  class TestCase
+  end
+end
+"#;
+
+const PARITY_TEST_RB: &str = r##"require "test_helper"
+require "stringio"
+
+class ItemsControllerTest < ActionDispatch::IntegrationTest
+  test "turbo helpers render refreshes meta tags and splatted turbo_frame_tag" do
+    item = Item.create!(name: "Initial")
+    get items_path
+    assert_response :success
+    assert_includes response.body, '<meta name="turbo-refresh-method" content="morph">'
+    assert_includes response.body, '<meta name="turbo-refresh-scroll" content="preserve">'
+    assert_includes response.body, 'id="items-list"'
+    assert_includes response.body, 'class="live-results"'
+    assert_includes response.body, 'target="_top"'
+    assert_includes response.body, 'data-controller="frame-loader"'
+    assert_includes response.body, "<p class=\"item-body\">Frame content</p>\n</turbo-frame>"
+    assert_includes response.body, %(id="card_item_#{item.id}")
+    assert_equal '<meta name="turbo-visit-control" content="reload">', ActionView::ViewHelpers.turbo_page_requires_reload.to_s
+  end
+
+  test "ActiveSupport::Logger kwargs and silence and Rails.logger.silence" do
+    buf = StringIO.new
+    logger = ActiveSupport::Logger.new(buf, level: :warn)
+    logger.info("skipped_info")
+    logger.warn("kept_warn")
+    refute_includes buf.string, "skipped_info"
+    assert_includes buf.string, "kept_warn"
+
+    logger.silence(::Logger::FATAL) do
+      logger.error("silenced_error")
+      logger.fatal("kept_fatal")
+    end
+    refute_includes buf.string, "silenced_error"
+    assert_includes buf.string, "kept_fatal"
+    assert_equal ::Logger::WARN, logger.level
+
+    buf2 = StringIO.new
+    logger2 = ActiveSupport::Logger.new(buf2, 0, 1024)
+    logger2.info("two_pos_args_ok")
+    assert_includes buf2.string, "two_pos_args_ok"
+
+    tagged = ActiveSupport::TaggedLogging.new(logger2)
+    tagged.silence(::Logger::ERROR) do
+      tagged.warn("tagged_silenced")
+      tagged.error("tagged_kept")
+    end
+    refute_includes buf2.string, "tagged_silenced"
+    assert_includes buf2.string, "tagged_kept"
+
+    before_lvl = Rails.logger.level
+    Rails.logger.silence(::Logger::ERROR) do
+      assert_equal 3, Rails.logger.level
+    end
+    assert_equal before_lvl, Rails.logger.level
+  end
+
+  test "RouteHelpers accept keyword segments and raise UrlGenerationError when missing" do
+    item = Item.create!(name: "RouteItem")
+    assert_equal "/items/0/edit", RouteHelpers.edit_item_path(id: 0)
+    assert_equal "/items/#{item.id}/edit", RouteHelpers.edit_item_path(id: item)
+    assert_equal "/items/9/edit", RouteHelpers.edit_item_path(9)
+    assert_equal "/items/4/edit?tab=details", RouteHelpers.edit_item_path(id: 4, tab: "details")
+
+    assert_raises(ActionController::UrlGenerationError) do
+      RouteHelpers.edit_item_path
+    end
+  end
+
+  test "assign_attributes accepts generated Params and permitted Parameters and rejects invalid inputs" do
+    item = Item.create!(name: "Before")
+    patch item_path(item), params: { item: { name: "Renamed" } }
+    assert_response :success
+    assert_equal "Renamed", response.body
+    assert_equal "Renamed", Item.find(item.id).name
+
+    permitted = ActionController::Parameters.new(name: "FromParams").permit(:name)
+    item.assign_attributes(permitted)
+    assert_equal "FromParams", item.name
+
+    unpermitted = ActionController::Parameters.new(name: "Blocked")
+    assert_raises(ActiveModel::ForbiddenAttributesError) do
+      item.assign_attributes(unpermitted)
+    end
+
+    assert_raises(ArgumentError) do
+      item.assign_attributes(["name", "Bad"])
+    end
+  end
+
+  test "template strict locals default applies with locals compact" do
+    get missing_path
+    assert_response :not_found
+    assert_includes response.body, "Not Found"
+    assert_includes response.body, "The page could not be found."
+
+    get missing_path(custom: "Custom explanation")
+    assert_response :not_found
+    assert_includes response.body, "Custom explanation"
+    refute_includes response.body, "The page could not be found."
+  end
+
+  test "I18n default nil and nullable YAML sequences" do
+    assert_equal "Known description", Item.description_of(:known)
+    assert_nil Item.description_of(:missing)
+    assert_equal "Fallback description", Item.description_with_chain(:missing)
+    assert_nil Item.description_with_missing_chain(:missing)
+
+    assert_equal [nil, "January", "February", "March"], Item.month_names_all
+    assert_equal "January", Item.month_name(1)
+    assert_nil Item.month_name(0)
+  end
+end
+"##;
+
+#[test]
+fn turbo_helpers_logger_silence_route_kwargs_params_and_i18n_parity() {
+    let app = || {
+        emit_and_run::empty_app()
+            .write("db/schema.rb", SCHEMA)
+            .write(
+                "app/controllers/application_controller.rb",
+                "class ApplicationController < ActionController::Base\nend\n",
+            )
+            .write(
+                "app/models/application_record.rb",
+                "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+            )
+            .write("app/models/item.rb", ITEM_RB)
+            .write("app/controllers/items_controller.rb", ITEMS_CONTROLLER_RB)
+            .write("app/views/layouts/application.html.erb", LAYOUT_HTML_ERB)
+            .write("app/views/items/index.html.erb", ITEMS_INDEX_HTML_ERB)
+            .write("app/views/error_pages/show.html.erb", ERROR_PAGES_SHOW_HTML_ERB)
+            .write("config/locales/en.yml", LOCALE_EN_YML)
+            .write("config/routes.rb", ROUTES_RB)
+            .write("test/test_helper.rb", TEST_HELPER_RB)
+            .write("test/controllers/items_controller_test.rb", PARITY_TEST_RB)
+    };
+
+    let errors = app().check_errors();
+    assert!(errors.is_empty(), "unexpected check errors: {errors:#?}");
+    app()
+        .run_tests(&["test/controllers/items_controller_test.rb"])
+        .assert_passes();
+}

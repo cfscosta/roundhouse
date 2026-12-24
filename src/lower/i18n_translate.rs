@@ -687,15 +687,39 @@ pub(crate) fn value_answer(catalog: &Catalog, recv: Option<&Expr>, method: &str,
     let array = |elem: Ty| Ty::Array { elem: std::sync::Arc::new(elem) };
     Some(match first {
         Opaque::Array(_) => {
-            let items = found.iter().flat_map(|v| match v {
-                Opaque::Array(items) => items.iter().map(|(sym, _)| *sym).collect(),
-                _ => Vec::new(),
-            });
-            let (strings, symbols) = items.fold((false, false), |(s, y), sym| (s || !sym, y || sym));
-            match (strings, symbols) {
-                (_, false) => (full, "translate_strings", array(Ty::Str)),
-                (false, true) => (full, "translate_symbols", array(Ty::Sym)),
-                (true, true) => (full, "translate_items", array(Ty::Union { variants: vec![Ty::Str, Ty::Sym].into() })),
+            let (mut strings, mut symbols, mut nils) = (false, false, false);
+            for v in &found {
+                if let Opaque::Array(items) = v {
+                    for item in items {
+                        match item {
+                            crate::i18n::OpaqueItem::Str(_) => strings = true,
+                            crate::i18n::OpaqueItem::Sym(_) => symbols = true,
+                            crate::i18n::OpaqueItem::Nil => nils = true,
+                        }
+                    }
+                }
+            }
+            if nils {
+                let mut variants = Vec::new();
+                if strings {
+                    variants.push(Ty::Str);
+                }
+                if symbols {
+                    variants.push(Ty::Sym);
+                }
+                variants.push(Ty::Nil);
+                let elem = if variants.len() == 1 {
+                    Ty::Nil
+                } else {
+                    Ty::Union { variants: variants.into() }
+                };
+                (full, "translate_nullable_items", array(elem))
+            } else {
+                match (strings, symbols) {
+                    (_, false) => (full, "translate_strings", array(Ty::Str)),
+                    (false, true) => (full, "translate_symbols", array(Ty::Sym)),
+                    (true, true) => (full, "translate_items", array(Ty::Union { variants: vec![Ty::Str, Ty::Sym].into() })),
+                }
             }
         }
         Opaque::Int(_) => (full, "translate_integer", Ty::Int),
@@ -989,6 +1013,13 @@ pub fn apply_i18n_translate_lowering(app: &mut App) {
     super::for_each_test_body(app, &mut |body| rewrite(body, &catalog, Site::Other));
     for view in &mut app.views {
         let name = view.name.as_str().to_string();
+        if let Some(strict_locals) = &mut view.strict_locals {
+            for param in strict_locals.iter_mut() {
+                if let Some(default) = &mut param.default {
+                    rewrite_default(default, &catalog, Site::View(Some(&name)));
+                }
+            }
+        }
         rewrite(&mut view.body, &catalog, Site::View(Some(&name)));
     }
     app.i18n_table = TABLE.with(|t| std::mem::take(&mut t.borrow_mut().1));

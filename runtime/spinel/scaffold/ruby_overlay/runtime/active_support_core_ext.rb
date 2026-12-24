@@ -1862,6 +1862,34 @@ if defined?(Rails::Logger)
         self
       end
 
+      def debug?
+        (@level || 0) <= 0
+      end
+
+      def info?
+        (@level || 0) <= 1
+      end
+
+      def warn?
+        (@level || 0) <= 2
+      end
+
+      def error?
+        (@level || 0) <= 3
+      end
+
+      def fatal?
+        (@level || 0) <= 4
+      end
+
+      def silence(temporary_level = 3)
+        previous = @level || 0
+        self.level = temporary_level
+        yield self
+      ensure
+        @level = previous
+      end
+
       { debug: 0, info: 1, warn: 2, error: 3, fatal: 4 }.each do |lvl, sev|
         orig = :"_rh_orig_#{lvl}"
         next if method_defined?(orig)
