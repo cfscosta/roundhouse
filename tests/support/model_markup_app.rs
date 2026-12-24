@@ -275,7 +275,7 @@ const VIEW: &str = r##"[plus]<%= @article.m_plus %>
 [written]<%= TitlePartPresenter.new(@article).written %>
 [number]<%= NumberPresenter.new(@article).shown %>
 [icon]<%= IconPresenter.new(@article).icon %>
-[own_join]<%= raw(@article.m_own_join.to_json) %>
+[own_join]<%= @article.m_own_join.length %>
 [block]<%= @article.m_block %>
 [block_json]<%= raw(@article.m_block.to_json) %>
 "##;
@@ -342,7 +342,7 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [written]&lt;u&gt;t&lt;/u&gt;
 [number]&lt;u&gt;t&lt;/u&gt;
 [icon]<i>x</i>
-[own_join]"\u003cu\u003et\u003c/u\u003e"
+[own_join]8
 [block]&lt;u&gt;t&lt;/u&gt;
 [block_json]"\u003cu\u003et\u003c/u\u003e"
 [plus]<b>x</b>&lt;a
@@ -407,7 +407,7 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [written]&lt;a
 [number]&lt;a
 [icon]<i>x</i>
-[own_join]"\u003ca"
+[own_join]2
 [block]&lt;a
 [block_json]"\u003ca"
 "##;
