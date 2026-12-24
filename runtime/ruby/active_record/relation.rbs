@@ -331,6 +331,9 @@ module ActiveRecord
     def preloaded: (untyped records, bool loaded) -> Relation
     def _null_without: (Symbol key) -> Relation
     def refuse_unsaved_owner: () -> void
+    def list_owner: () -> Base?
+    def list_name: () -> Symbol?
+    def save_in_list: (Base record, bool bang) -> bool
     def _inversed_from: (Base owner, Symbol name) -> Relation
     def klass: () -> Class
     def model: () -> Class
@@ -429,6 +432,7 @@ module ActiveRecord
     def ordered_spawn: () -> Relation
     def row_at: (Array[Base] rows, Integer index) -> Base?
     def row_from_end: (Array[Base] rows, Integer index) -> Base?
+    def one_row: () -> Base?
     def first_n: (Integer | Float | String n) -> Array[Base]
     def last_n: (Integer | Float | String n) -> Array[Base]
     def count: () ?{ (Base) -> bool } -> Integer

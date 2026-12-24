@@ -1506,6 +1506,12 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, crate::analyze::indifferent::CLASS, &[], &[]);
     // Not answered here beyond `new`: the dispatch arm for `ActiveSupport::StringInquirer` types its predicates and String surface.
     register_stdlib_class(classes, "ActiveSupport::StringInquirer", &[("new", Ty::Str)], &[]);
+    register_stdlib_class(
+        classes,
+        "ActiveSupport::EnvironmentInquirer",
+        &[("new", Ty::Class { id: ClassId(Symbol::from("ActiveSupport::StringInquirer")), args: vec![].into() })],
+        &[("local?", Ty::Bool)],
+    );
     // `ActiveRecord::Type::Boolean` is a subclass with the same casting; `deserialize` casts the same way for a boolean.
     register_stdlib_class(classes, "ActiveRecord::Type::String", &[], &[
         ("cast", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),

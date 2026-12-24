@@ -38,14 +38,22 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
 
     let controllers: HashSet<crate::ident::ClassId> = app.controllers.iter().map(|c| c.name.clone()).collect();
     let own_redirect_back = app.controllers.iter().any(|c| c.actions().any(|a| a.name.as_str() == "redirect_back"));
+    let types_stand = matches!(
+        target,
+        crate::build_target::BuildTarget::Spinel | crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby
+    ) && super::render_content_type::app_sets_content_type(app);
     super::for_each_owned_hook_body(app, &mut |owner, body| {
         let site = (owner, &fold);
         let tokens = (owner, &token_generators);
+        let types_stand = types_stand && owner.is_some_and(|o| controllers.contains(o));
         let in_controller = !own_redirect_back && owner.is_some_and(|o| controllers.contains(o));
         walk_postorder(body, &mut |e| {
             rewrite_hook_node(e, skip_exclude, skip_in, skip_to_date, skip_including, skip_string_access, &tokens, &site);
             if in_controller {
                 super::redirect_back::rewrite_node(e);
+            }
+            if types_stand {
+                super::render_content_type::rewrite_node(e);
             }
         });
     });

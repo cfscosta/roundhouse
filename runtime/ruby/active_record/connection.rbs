@@ -132,6 +132,7 @@ module ActiveRecord
     def readonly?: () -> bool
     def readonly!: () -> Base
     def _raise_readonly_record_error: () -> nil
+    def _save_in_list: (Symbol name, Base record, bool bang) -> bool
     def assign_attributes: (Hash[String | Symbol, untyped] attributes) -> nil
     def attributes=: (Hash[String | Symbol, untyped] attributes) -> nil
     def _assign_attributes_hash: (Hash[String | Symbol, untyped] attributes) -> nil

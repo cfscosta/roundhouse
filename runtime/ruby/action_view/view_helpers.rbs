@@ -203,6 +203,7 @@ module ActionView
   
     # `name` is the asset stem (e.g., "application" → /assets/application.css).
     def self.stylesheet_link_tag: (String name, ?Hash[Symbol, untyped] opts) -> String
+    def self.favicon_link_tag: (?String source, ?Hash[Symbol, untyped] opts) -> String
     def self.stylesheet_href: (String source) -> String
     def self.asset_url?: (String source) -> bool
     def self.scheme_letter_count: (String s) -> Integer

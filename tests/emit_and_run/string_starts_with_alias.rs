@@ -22,9 +22,29 @@ end
   end
 end
 "##)
+        .write("app/models/custom_label.rb", r##"class CustomLabel
+  def starts_with?(prefix)
+    prefix != "Ask"
+  end
+
+  def ends_with?(first, second)
+    first == "!" && second == "?"
+  end
+end
+"##)
         .write("app/models/probe.rb", r##"module Probe
   def self.check(label, ok)
     raise "#{label} differs from Rails" unless ok
+  end
+
+  def self.kind(value)
+    return "question" if value&.starts_with?("Ask")
+    return "loud" if value&.ends_with?("!", "?")
+    "plain"
+  end
+
+  def self.indirect(value)
+    value.public_send(:starts_with?, "Ask")
   end
 
   def self.run
@@ -35,6 +55,14 @@ end
     check("starts_with? false", !loud.question?)
     check("ends_with? of several", asked.plain?)
     check("ends_with? true", !loud.plain?)
+    check("mixed prefix", kind("Ask me") == "question")
+    check("first suffix", kind("Hey!") == "loud")
+    check("second suffix", kind("Really?") == "loud")
+    check("neither", kind("ordinary") == "plain")
+    check("nil", kind(nil) == "plain")
+    check("custom predicates", kind(CustomLabel.new) == "loud")
+    check("indirect String", indirect("Ask me"))
+    check("indirect custom", !indirect(CustomLabel.new))
   end
 end
 "##)

@@ -796,6 +796,8 @@ mod assoc_pluck_typed;
 mod action_controller_head;
 #[path = "emit_and_run/render_body_option.rs"]
 mod render_body_option;
+#[path = "emit_and_run/render_modes.rs"]
+mod render_modes;
 #[path = "support/conditional_get.rs"]
 mod conditional_get_contract;
 #[path = "emit_and_run/conditional_get.rs"]
@@ -23467,6 +23469,12 @@ mod deprecation;
 mod loaded_begin;
 #[path = "emit_and_run/class_eval_definer_call.rs"]
 mod class_eval_definer_call;
+#[path = "emit_and_run/defined_syntax_operand.rs"]
+mod defined_syntax_operand;
+#[path = "emit_and_run/class_owner_constant_alias.rs"]
+mod class_owner_constant_alias;
+#[path = "emit_and_run/migration_repeated_options.rs"]
+mod migration_repeated_options;
 #[path = "emit_and_run/custom_form_builder.rs"]
 mod custom_form_builder;
 #[path = "emit_and_run/controller_name_constantize.rs"]
@@ -23669,6 +23677,8 @@ mod has_many_as_inverse_of_belongs_to;
 mod has_many_create_then_update;
 #[path = "emit_and_run/has_many_list_answers.rs"]
 mod has_many_list_answers;
+#[path = "emit_and_run/has_many_list_writes.rs"]
+mod has_many_list_writes;
 #[path = "emit_and_run/has_many_load_merges_held_records.rs"]
 mod has_many_load_merges_held_records;
 #[path = "emit_and_run/has_many_through_before_add.rs"]

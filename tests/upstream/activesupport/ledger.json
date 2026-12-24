@@ -1,0 +1,388 @@
+{
+  "activesupport/test/cache/cache_key_test.rb": {
+    "CacheKeyTest#test_entry_legacy_optional_ivars": {
+      "kind": "out_of_scope",
+      "reason": "`ActiveSupport::Cache::Entry` is how the gem keeps a value. The runtime keeps its own."
+    },
+    "CacheKeyTest#test_expand_cache_key_array_with_something_that_responds_to_cache_key": {
+      "kind": "unsupported",
+      "reason": "A String in a key's list is taken as text, so a `cache_key` defined on that one String is not read."
+    },
+    "CacheKeyTest#test_set_and_get_namespace": {
+      "kind": "unsupported",
+      "reason": "`MemoryStore` takes no namespace: `namespace` and `namespace=` raise NoMethodError."
+    }
+  },
+  "activesupport/test/configuration_file_test.rb": {
+    "ConfigurationFileTest#test_backtrace_contains_YAML_path": {
+      "kind": "unsupported",
+      "reason": "An error raised by a file's ERB names `(erb)`, not the file."
+    },
+    "ConfigurationFileTest#test_backtrace_contains_YAML_path_(when_Pathname_given)": {
+      "kind": "unsupported",
+      "reason": "An error raised by a file's ERB names `(erb)`, not the file."
+    }
+  },
+  "activesupport/test/core_ext/array/conversions_test.rb": {
+    "ToFsTest#test_to_fs_db": {
+      "kind": "unsupported",
+      "reason": "`Array#to_fs(:db)` has no runtime: a call raises NoMethodError."
+    },
+    "ToXmlTest#test_to_xml_dups_options": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "ToXmlTest#test_to_xml_with_block": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "ToXmlTest#test_to_xml_with_dasherize_false": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "ToXmlTest#test_to_xml_with_dasherize_true": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "ToXmlTest#test_to_xml_with_dedicated_name": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "ToXmlTest#test_to_xml_with_empty": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "ToXmlTest#test_to_xml_with_hash_elements": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "ToXmlTest#test_to_xml_with_indent_set": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "ToXmlTest#test_to_xml_with_instruct": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "ToXmlTest#test_to_xml_with_non_hash_different_type_elements": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "ToXmlTest#test_to_xml_with_non_hash_elements": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "ToXmlTest#test_to_xml_with_options": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    }
+  },
+  "activesupport/test/core_ext/enumerable_test.rb": {
+    "EnumerableTests#test_doesnt_bust_constant_cache": {
+      "kind": "out_of_scope",
+      "reason": "Counts the constant caches that extending an object with Enumerable clears. The answer of no method depends on it."
+    }
+  },
+  "activesupport/test/core_ext/hash_ext_test.rb": {
+    "HashToXmlTest#test_all_caps_key_from_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_array_with_multiple_entries_from_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_array_with_one_entry_from_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_date_type_from_xml_with_surrounding_whitespace": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_datetime_xml_type_with_far_future_date": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_datetime_xml_type_with_non_utc_time": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_datetime_xml_type_with_utc_time": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_empty_array_from_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_empty_array_with_whitespace_from_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_empty_cdata_from_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_empty_string_works_for_typecast_xml_value": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_escaping_to_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_expansion_count_is_limited": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_file_from_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_file_from_xml_with_defaults": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_from_trusted_xml_allows_symbol_and_yaml_types": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_from_xml_array_many": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_from_xml_array_one": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_from_xml_disallows_symbol_and_yaml_types_by_default": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_from_xml_raises_on_disallowed_type_attributes": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_kernel_method_names_to_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_multiple_records_from_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_multiple_records_from_xml_with_attributes_other_than_type_ignores_them_without_exploding": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_one_level": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_one_level_camelize_lower": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_one_level_camelize_true": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_one_level_dasherize_false": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_one_level_dasherize_true": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_one_level_with_nils": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_one_level_with_skipping_types": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_one_level_with_types": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_one_level_with_yielding": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_roundtrip_to_xml_from_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_single_record_from_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_single_record_from_xml_with_attributes_other_than_type": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_single_record_from_xml_with_nil_values": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_tag_with_attrs_and_whitespace": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_three_levels_with_array": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_to_xml_dups_options": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_two_levels": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_two_levels_with_array": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_two_levels_with_second_level_overriding_to_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_type_trickles_through_when_unknown": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_unescaping_from_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    },
+    "HashToXmlTest#test_xsd_like_types_from_xml": {
+      "kind": "unsupported",
+      "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
+    }
+  },
+  "activesupport/test/digest_test.rb": {
+    "DigestTest#test_with_default_hash_digest_class": {
+      "kind": "out_of_scope",
+      "reason": "The gem alone digests with MD5. An app on current defaults (`load_defaults 7.0` or later) digests with SHA256, which the runtime does."
+    }
+  },
+  "activesupport/test/ordered_options_test.rb": {
+    "OrderedOptionsTest#test_inheritable_option_inspect": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_can_override_parent": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_continues_lookup_in_parent": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_count": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_dup": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_each": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_equality": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_equality_with_non_hash_returns_false": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_inheritable_copy": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_key": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_overridden": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_overridden_with_nil": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_pp": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_to_a": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_to_h": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_to_s": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_inheritable_options_with_bang": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    },
+    "OrderedOptionsTest#test_nested_inheritable_options_to_h": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::InheritableOptions` has no runtime; `check` reports the constant."
+    }
+  },
+  "activesupport/test/parameter_filter_test.rb": {
+    "ParameterFilterTest#test_precompile_filters": {
+      "kind": "unsupported",
+      "reason": "`ParameterFilter.precompile_filters` has no runtime: a call raises NoMethodError."
+    }
+  },
+  "activesupport/test/transliterate_test.rb": {
+    "TransliterateTest#test_parameterize_does_not_mutate_a_non_frozen_gb18030_argument": {
+      "kind": "unsupported",
+      "reason": "`ActiveSupport::Inflector.parameterize` has no runtime; `String#parameterize` does."
+    },
+    "TransliterateTest#test_transliterate_handles_nil": {
+      "kind": "unsupported",
+      "reason": "`transliterate` takes `nil` and other objects by their `to_s`, where Rails raises ArgumentError."
+    },
+    "TransliterateTest#test_transliterate_handles_strings_with_incompatible_encodings": {
+      "kind": "unsupported",
+      "reason": "`transliterate` answers UTF-8 whatever encoding it is given, and does not refuse one Rails does."
+    },
+    "TransliterateTest#test_transliterate_handles_strings_with_valid_gb18030_encodings": {
+      "kind": "unsupported",
+      "reason": "`transliterate` answers UTF-8 whatever encoding it is given, and does not refuse one Rails does."
+    },
+    "TransliterateTest#test_transliterate_handles_strings_with_valid_us_ascii_encodings": {
+      "kind": "unsupported",
+      "reason": "`transliterate` answers UTF-8 whatever encoding it is given, and does not refuse one Rails does."
+    },
+    "TransliterateTest#test_transliterate_handles_unknown_object": {
+      "kind": "unsupported",
+      "reason": "`transliterate` takes `nil` and other objects by their `to_s`, where Rails raises ArgumentError."
+    },
+    "TransliterateTest#test_transliterate_respects_the_locale_argument": {
+      "kind": "unsupported",
+      "reason": "`transliterate` reads no locale: rules stored in an I18n backend are not applied."
+    },
+    "TransliterateTest#test_transliterate_should_work_with_custom_i18n_rules_and_uncomposed_utf8": {
+      "kind": "unsupported",
+      "reason": "`transliterate` reads no locale: rules stored in an I18n backend are not applied."
+    }
+  }
+}

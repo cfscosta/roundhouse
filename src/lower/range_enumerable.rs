@@ -24,7 +24,13 @@ pub(crate) fn iterated_elem(ty: Option<&Ty>) -> Option<Ty> {
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {
-    let ExprNode::Send { recv: Some(r), method, .. } = &mut *expr.node else { return };
+    let ExprNode::Send { recv: Some(r), method, args, .. } = &mut *expr.node else { return };
+    let is_range = |e: &Expr| matches!(e.ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == "Range");
+    // Rails prepends these onto Range, which costs every `case` over a range; only a range asked about a range differs.
+    if matches!(method.as_str(), "include?" | "===") && is_range(r) && matches!(args.as_slice(), [a] if is_range(a)) {
+        *method = Symbol::from("cover?");
+        return;
+    }
     if !THROUGH_ARRAY.contains(&method.as_str()) {
         return;
     }

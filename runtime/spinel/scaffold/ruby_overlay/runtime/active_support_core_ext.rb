@@ -593,12 +593,14 @@ end
 class Array
   # AS `to_sentence` with its three connector options, :en defaults:
   # "a", "a and b", "a, b, and c".
-  def to_sentence(words_connector: ", ", two_words_connector: " and ", last_word_connector: ", and ")
+  def to_sentence(options = {})
+    options.assert_valid_keys(:words_connector, :two_words_connector, :last_word_connector, :locale)
+    raise ArgumentError, "to_sentence reads no locale here: pass its connectors instead of locale:" if options.key?(:locale)
     case length
-    when 0 then ""
-    when 1 then self[0].to_s
-    when 2 then "#{self[0]}#{two_words_connector}#{self[1]}"
-    else "#{self[0..-2].join(words_connector)}#{last_word_connector}#{self[-1]}"
+    when 0 then +""
+    when 1 then "#{self[0]}"
+    when 2 then "#{self[0]}#{options.fetch(:two_words_connector, " and ")}#{self[1]}"
+    else "#{self[0..-2].join(options.fetch(:words_connector, ", "))}#{options.fetch(:last_word_connector, ", and ")}#{self[-1]}"
     end
   end
 
@@ -801,7 +803,8 @@ end
 class String
   unless method_defined?(:camelize)
     def camelize(first_letter = :upper)
-      s = sub(/^[a-z\d]*/) { |m| first_letter == :lower ? m : m.capitalize }
+      raise ArgumentError, "Invalid option, use either :upper or :lower." unless first_letter == :upper || first_letter == :lower
+      s = first_letter == :lower ? sub(/\A\w/) { |m| m.downcase } : sub(/^[a-z\d]*/) { |m| m.capitalize }
       s.gsub(%r{(?:_|(/))([a-z\d]*)}i) { "#{$1}#{$2.capitalize}" }.gsub("/", "::")
     end
   end
@@ -816,7 +819,7 @@ class String
   unless method_defined?(:humanize)
     def humanize(capitalize: true, keep_id_suffix: false)
       s = tr("_", " ").lstrip
-      s = s.delete_suffix(" id") unless keep_id_suffix
+      s = s.delete_suffix(" id") if !keep_id_suffix && end_with?("_id")
       s = s.downcase
       capitalize ? s.sub(/\A[[:alpha:]]/) { |m| m.upcase } : s
     end
@@ -1958,7 +1961,10 @@ module ActiveSupport
     # short 32-hex-char SHA-256 digest used for cache keys and view digests.
     class Digest
       class << self
-        attr_writer :hash_digest_class
+        def hash_digest_class=(klass)
+          raise ArgumentError, "#{klass} is expected to implement hexdigest class method" unless klass.respond_to?(:hexdigest)
+          @hash_digest_class = klass
+        end
 
         def hash_digest_class
           @hash_digest_class ||= ::Digest::SHA256
@@ -2546,6 +2552,38 @@ module ActiveSupport
     nil
   end
 
+  unless const_defined?(:StringInquirer, false)
+    class StringInquirer < String
+      def method_missing(method_name, *args, &block)
+        name = method_name.to_s
+        if name.end_with?("?") && args.empty? && block.nil?
+          self == name.delete_suffix("?")
+        else
+          super
+        end
+      end
+
+      def respond_to_missing?(method_name, include_private = false)
+        method_name.to_s.end_with?("?") || super
+      end
+    end
+  end
+
+  unless const_defined?(:EnvironmentInquirer, false)
+    class EnvironmentInquirer < StringInquirer
+      LOCAL_ENVIRONMENTS = %w[development test].freeze
+
+      def initialize(env)
+        raise ArgumentError, "'local' is a reserved environment name" if env.to_s == "local"
+        super(env.to_s)
+      end
+
+      def local?
+        LOCAL_ENVIRONMENTS.include?(self)
+      end
+    end
+  end
+
   # Extend `ActiveSupport::TimeZoneInfo` on CRuby with TZInfo period/offset
   # conversion methods used by scheduling gems (e.g. `et-orbi` / `fugit`).
   class TimeZoneInfo
@@ -2629,4 +2667,20 @@ end
 ::Time.include(RoundhouseDayOfWeekCalculations) unless ::Time.method_defined?(:next_occurring)
 if defined?(ActiveSupport::TimeWithZone) && !ActiveSupport::TimeWithZone.method_defined?(:next_occurring)
   ActiveSupport::TimeWithZone.include(RoundhouseDayOfWeekCalculations)
+end
+
+module ActiveSupport
+  # Prepended, not reopened: the shared `filter_hash` may load after this file.
+  module IndifferentParameterFilter
+    private
+
+    def filter_hash(params, full_parent_key, original_params)
+      filtered = super
+      params.is_a?(HashWithIndifferentAccess) ? HashWithIndifferentAccess.new(filtered) : filtered
+    end
+  end
+
+  class ParameterFilter
+    prepend IndifferentParameterFilter
+  end
 end
