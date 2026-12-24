@@ -204,3 +204,22 @@ end
 "##,
     );
 }
+
+/// Only the Ruby family's controllers can pick a mode at run time; elsewhere the call is an error, not a method that is
+/// missing when the action runs.
+#[test]
+fn a_mode_picked_at_run_time_is_refused_where_no_runtime_picks_it() {
+    for (call, refused) in [
+        ("render html: note(\"<H>\"), plain: \"P\"", true),
+        ("render html: @missing, plain: \"P\"", true),
+        ("render html: \"H\", plain: \"P\"", false),
+        ("render plain: note(\"P\")", false),
+    ] {
+        let controller = format!("class ModesController < ApplicationController\n  def show\n    {call}\n  end\n\n  private\n\n  def note(text) = text\nend\n");
+        let (_tree, errors) = emit_and_run::real_blog()
+            .edit("config/routes.rb", "  root \"articles#index\"\n", "  root \"articles#index\"\n  get \"/modes\" => \"modes#show\"\n")
+            .write("app/controllers/modes_controller.rb", &controller)
+            .emit(roundhouse::project::BuildTarget::Python);
+        assert_eq!(errors.iter().any(|e| e.contains("render with several modes")), refused, "{call}: {errors:?}");
+    }
+}

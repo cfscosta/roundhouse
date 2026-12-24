@@ -1005,30 +1005,12 @@ pub(super) fn rewrite_render_to_views(
                     let mut body: Option<(Expr, Option<&str>)> = None;
                     // Not the last mode written: Rails asks the renderers first, then these in their own order,
                     // and `action:` only names a template when `template:` does not.
-                    let mode = |key: &str| entries.iter().rev().find_map(|(k, v)| {
-                        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key).then_some(v)
-                    });
-                    let given: Vec<&str> = ["json", "xml", "body", "plain", "html", "template", "action"]
-                        .into_iter().filter(|key| mode(key).is_some()).collect();
+                    let mode = |key: &str| render_mode_value(entries, key);
+                    let given = render_modes(entries);
                     let winner = given.first().copied().unwrap_or("");
                     let falsy = |v: &Expr| matches!(&*v.node, ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } });
-                    // Whether `html:` sets the type turns on its value, which a read does not show; and the type it
-                    // sets replaces a `content_type:` that may run code.
-                    let html_type_open = matches!(winner, "json" | "plain")
-                        && mode("html").is_some_and(|v| !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::StringInterp { .. })
-                            || (!falsy(v) && mode("content_type").is_some_and(|v| !plain_render_value(v))));
-                    // The modes it wins over are not sent, but their values are evaluated: one that is not a plain
-                    // read keeps the call as written, as `partial:` beside a body does, which Rails renders instead.
-                    if given.len() > 1
-                        && (given.iter().any(|key| *key != winner && !mode(key).is_some_and(plain_render_value))
-                            || html_type_open
-                            || (mode("partial").is_some() && !matches!(winner, "json" | "xml")))
-                    {
-                        // The runtime picks among these once Ruby has evaluated them all.
-                        let picked_at_run_time = entries.iter().all(|(k, _)| matches!(&*k.node,
-                            ExprNode::Lit { value: Literal::Sym { value } }
-                                if matches!(value.as_str(), "json" | "plain" | "html" | "status" | "content_type" | "location")));
-                        if picked_at_run_time && !to_string && args.len() == 1 {
+                    if render_modes_are_open(entries) {
+                        if render_picked_at_run_time(entries) && !to_string && args.len() == 1 {
                             return Some(Expr::new(e.span, ExprNode::Send {
                                 recv: None,
                                 method: Symbol::from("render_keyword_options"),
@@ -2182,6 +2164,48 @@ pub(super) fn subclass_template_hook_name(stem: &str) -> Symbol {
 fn string_render_body(e: &Expr) -> bool {
     matches!(e.ty.as_ref(), Some(Ty::Str))
         || matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. })
+}
+
+fn render_mode_value<'a>(entries: &'a [(Expr, Expr)], key: &str) -> Option<&'a Expr> {
+    entries.iter().rev().find_map(|(k, v)| {
+        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key).then_some(v)
+    })
+}
+
+/// The modes a `render` names, in the order Rails asks them.
+fn render_modes(entries: &[(Expr, Expr)]) -> Vec<&'static str> {
+    ["json", "xml", "body", "plain", "html", "template", "action"]
+        .into_iter()
+        .filter(|key| render_mode_value(entries, key).is_some())
+        .collect()
+}
+
+fn render_modes_are_open(entries: &[(Expr, Expr)]) -> bool {
+    let mode = |key: &str| render_mode_value(entries, key);
+    let given = render_modes(entries);
+    let winner = given.first().copied().unwrap_or("");
+    // Whether `html:` sets the type turns on its value, which a read does not show; and the type it sets replaces a
+    // `content_type:` that may run code.
+    let html_type = matches!(winner, "json" | "plain")
+        && mode("html").is_some_and(|v| match &*v.node {
+            ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } } => false,
+            ExprNode::Lit { .. } | ExprNode::StringInterp { .. } => mode("content_type").is_some_and(|v| !plain_render_value(v)),
+            _ => true,
+        });
+    // The modes the winner beats are not sent, but their values are evaluated; and `partial:` beside a body is what
+    // Rails renders.
+    given.len() > 1
+        && (given.iter().any(|key| *key != winner && !mode(key).is_some_and(plain_render_value))
+            || html_type
+            || (mode("partial").is_some() && !matches!(winner, "json" | "xml")))
+}
+
+/// Whether `render_keyword_options`, which only the Ruby family has, picks what this `render` sends.
+pub(crate) fn render_picked_at_run_time(entries: &[(Expr, Expr)]) -> bool {
+    render_modes_are_open(entries)
+        && entries.iter().all(|(k, _)| matches!(&*k.node,
+            ExprNode::Lit { value: Literal::Sym { value } }
+                if matches!(value.as_str(), "json" | "plain" | "html" | "status" | "content_type" | "location")))
 }
 
 fn plain_render_value(e: &Expr) -> bool {
