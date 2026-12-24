@@ -325,11 +325,11 @@ fn an_alias_reads_the_method_its_name_has_there() {
     }
 }
 
-/// A plain module answers no `before_action`, so the guarded call runs nothing there; it answers `include`, whose
-/// statement is one the output lacks.
+/// A plain module answers no `before_action`, so the guarded call runs nothing there; it answers `include`
+/// and `autoload`, whose statements the output lacks.
 #[test]
 fn a_guard_a_plain_module_does_not_pass_leaves_nothing_out() {
-    for (guarded, dropped) in [("before_action :check if respond_to?(:before_action)", false), ("include Rest.new if respond_to?(:include)", true)] {
+    for (guarded, dropped) in [("before_action :check if respond_to?(:before_action)", false), ("include Rest.new if respond_to?(:include)", true), ("autoload :Rest, \"rest\" if respond_to?(:autoload)", true)] {
         let errors = emit_and_run::empty_app()
             .write("app/models/rest.rb", "class Rest < Module\nend\n")
             .write("app/models/concerns/guarded.rb", &concern("Guarded", &format!("  included do\n    {guarded}\n  end\n")))
