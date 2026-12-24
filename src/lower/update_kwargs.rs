@@ -156,6 +156,21 @@ fn now(span: crate::span::Span) -> Expr {
     now
 }
 
+/// The local an update's receiver is bound to, apart from those of the updates written inside its values: they share
+/// the method's scope, and an inner one's binding would leave the outer writing and saving the inner record.
+fn receiver_local(update: &Expr) -> Symbol {
+    fn count(e: &Expr) -> usize {
+        let mut n = usize::from(recognized_update(e));
+        e.node.for_each_child(&mut |c| n += count(c));
+        n
+    }
+    let ExprNode::Send { args, .. } = &*update.node else { return Symbol::from("__update_rcv") };
+    match args.iter().map(count).sum::<usize>() {
+        0 => Symbol::from("__update_rcv"),
+        n => Symbol::from(format!("__update_rcv_{n}").as_str()),
+    }
+}
+
 fn rewrite(expr: &mut Expr, models: &HashSet<ClassId>, computed: &HashSet<Symbol>, diags: &mut Vec<Diagnostic>) {
     // The `try(:update!, …)`-desugared guarded form — `recv &&
     // recv.update!(…)` — rewrites as a UNIT, before child recursion
@@ -184,10 +199,10 @@ fn rewrite(expr: &mut Expr, models: &HashSet<ClassId>, computed: &HashSet<Symbol
             let span = expr.span;
             let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
             let ExprNode::BoolOp { left, right, .. } = node else { unreachable!() };
+            let local = receiver_local(&right);
             let (entries, finish) = inline_parts(&right).expect("recognized above");
             let ExprNode::Send { recv: Some(r), .. } = *right.node else { unreachable!() };
             let recv_ty = r.ty.clone();
-            let local = Symbol::from("__update_rcv");
             let bind = Expr::new(
                 span,
                 ExprNode::Assign {
@@ -252,6 +267,8 @@ fn rewrite(expr: &mut Expr, models: &HashSet<ClassId>, computed: &HashSet<Symbol
             };
         }
     }
+    // Not after the children: they no longer read as updates then.
+    let local = receiver_local(expr);
     expr.node.for_each_child_mut(&mut |c| rewrite(c, models, computed, diags));
     if !recognized_update(expr) {
         return;
@@ -278,7 +295,6 @@ fn rewrite(expr: &mut Expr, models: &HashSet<ClassId>, computed: &HashSet<Symbol
     let r = if pure && !reads_computed(&r, computed) {
         r
     } else {
-        let local = Symbol::from("__update_rcv");
         let ty = r.ty.clone();
         exprs.push(Expr::new(
             span,

@@ -133,3 +133,62 @@ puts "verb passed"
     run.assert_passes();
     assert!(run.stdout.contains("verb passed"), "{}", run.stdout);
 }
+
+const FROM_OUTSIDE: &str = r##"[Item, Special, Premium, Item].zip(%w[i s p z]) { |klass, name| klass.create!(name: name) }
+item = Item.find_by(name: "i")
+premium = Item.find_by(name: "p")
+got = [Special, Premium].map do |klass|
+  missing = begin
+    klass.find(item.id).name
+  rescue ActiveRecord::RecordNotFound
+    "not found"
+  end
+  [klass.count, klass.all.map(&:name), klass.first.name, klass.last.name, klass.exists?(item.id), klass.exists?(premium.id),
+   klass.find_by(name: "z").nil?, missing, klass.pluck(:name), klass.any?]
+end
+want = [[2, ["s", "p"], "s", "p", false, true, true, "not found", ["s", "p"], true],
+        [1, ["p"], "p", "p", false, true, true, "not found", ["p"], true]]
+raise "got #{got.inspect}" unless got == want
+got = [Premium.delete_all, Item.pluck(:name), Premium.any?, Special.destroy_all.map(&:name), Item.pluck(:name), Item.count]
+raise "deleted #{got.inspect}" unless got == [1, ["i", "s", "z"], false, ["s"], ["i", "z"], 2]
+puts "outside passed"
+"##;
+
+/// A script calls the subclass itself, with no call site for `sti_scope` to rewrite: `count` read the whole table and
+/// `delete_all` emptied it.
+#[test]
+fn a_subclass_queried_from_outside_the_app_keeps_to_its_rows() {
+    let run = app().run_ruby(FROM_OUTSIDE);
+    run.assert_passes();
+    assert!(run.stdout.contains("outside passed"), "{}", run.stdout);
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_subclass_queried_from_outside_the_app_keeps_to_its_rows_on_spinel() {
+    let run = app().run_spinel_with_db(FROM_OUTSIDE);
+    run.assert_passes();
+    assert!(run.stdout.contains("outside passed"), "{}", run.stdout);
+}
+
+/// An update inside another's value bound the same local, so the outer one saved the inner record.
+#[test]
+fn an_update_inside_an_updates_value_saves_both() {
+    let run = super::emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "  validates :title, presence: true\n",
+            "  validates :title, presence: true\n\n  def oldest\n    comments.first\n  end\n\n  def latest\n    comments.last\n  end\n\n  def both(name)\n    oldest.update!(commenter: latest.update!(commenter: name).commenter + \"!\")\n  end\n",
+        )
+        .run_ruby(
+            r##"article = Article.create!(title: "Title", body: "A body long enough")
+%w[one two].each { |name| Comment.create!(article_id: article.id, commenter: name, body: "b") }
+Article.find(article.id).both("new")
+got = Comment.order(:id).map(&:commenter)
+raise "got #{got.inspect}" unless got == ["new!", "new"]
+puts "nested passed"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("nested passed"), "{}", run.stdout);
+}

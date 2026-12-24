@@ -5492,6 +5492,34 @@ fn keep_target_unless_key_changes(write: &Expr, name: &Symbol, fk: &Symbol) -> E
     Expr::new(span, ExprNode::Seq { exprs: vec![remember, guarded] })
 }
 
+/// Class-level queries on an STI subclass, called where no lowering named it (`klass.count`, code outside the app):
+/// they read the base's whole table, and `delete_all` emptied it. Both answers come from the subclass's relation.
+fn scope_class_level_queries(lc: &mut LibraryClass) {
+    let mut define = |name: &str, body: Expr, ret: Ty| {
+        if lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == name) {
+            return;
+        }
+        lc.methods.push(crate::dialect::MethodDef {
+            visibility: crate::dialect::MethodVisibility::Public, unsupported_formals: None,
+            has_anonymous_block: false, name_span: Span::synthetic(),
+            name: Symbol::from(name), receiver: crate::dialect::MethodReceiver::Class,
+            params: vec![], body, signature: Some(Ty::Fn(Box::new(FnTy {
+                params: vec![].into(), block: None, ret: std::sync::Arc::new(ret), effects: Default::default(),
+            }))),
+            effects: Default::default(), enclosing_class: Some(lc.name.0.clone()),
+            kind: crate::dialect::AccessorKind::Method, is_async: false, mutates_self: false, block_param: None,
+        });
+    };
+    let syn = |n| Expr::new(Span::synthetic(), n);
+    define("_read_through_relation?", syn(ExprNode::Lit { value: Literal::Bool { value: true } }), Ty::Bool);
+    let all = syn(ExprNode::Send { recv: Some(syn(ExprNode::SelfRef)), method: Symbol::from("all"), args: vec![], block: None, parenthesized: false });
+    define(
+        "delete_all",
+        syn(ExprNode::Send { recv: Some(all), method: Symbol::from("delete_all"), args: vec![], block: None, parenthesized: false }),
+        Ty::Int,
+    );
+}
+
 /// Ruby-family pre-emit pass: an STI row hydrates as its SUBCLASS.
 ///
 /// `Room.first.open?` was false for a row whose `type` column says
@@ -5599,6 +5627,9 @@ pub(crate) fn apply_sti_hydration(lcs: &mut [LibraryClass], app: &App) {
                 effects: Default::default(), enclosing_class: Some(lc.name.0.clone()),
                 kind: crate::dialect::AccessorKind::Method, is_async: false, mutates_self: false, block_param: None,
             });
+        }
+        if bases.contains_key(&lc.name) {
+            scope_class_level_queries(lc);
         }
         let Some(subs) = subs_of.get(&lc.name) else { continue };
         let base = lc.name.clone();
