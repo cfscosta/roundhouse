@@ -119,6 +119,21 @@ end
   def limited(limit, count)
     books.limit(limit).first(count).map(&:title)
   end
+
+  def one_of(limit)
+    book = books.limit(limit).first
+    book.nil? ? "none" : book.title
+  end
+
+  def taken_of(limit)
+    book = books.limit(limit).take
+    book.nil? ? "none" : book.title
+  end
+
+  def found_of(limit)
+    book = books.limit(limit).find_by(pages: 0..9)
+    [book.nil? ? "none" : book.title, books.limit(limit).find_by!(pages: 2..9).title, Book.limit(limit).find_by!(title: "a").title]
+  end
 end
 "##)
         .write("app/models/crate.rb", r##"class Crate < ApplicationRecord
@@ -227,6 +242,19 @@ end
     loaded.load
     [shelf.limited(1, 2), shelf.limited(3, 2), shelf.limited(0, 2), Book.order(:id).limit(1).first(2).map(&:title),
       loaded.first(2).map(&:title), loaded.first(5).map(&:title), loaded.map(&:title)]
+  end
+
+  def self.below_one(shelf)
+    loaded = Book.order(:id)
+    loaded.load
+    [shelf.limited(-1, 2), shelf.limited(2, -1), shelf.limited(0, 2), shelf.limited(2, 0), Book.order(:id).first(-1).map(&:title),
+      Book.order(:id).limit(-1).first(2).map(&:title), loaded.first(-1).map(&:title)]
+  end
+
+  def self.openings_below_one(owner)
+    got = [owner.opening(-1), owner.opening(0)]
+    owner.shelve("x")
+    got + [owner.opening(-1), owner.opening(0)]
   end
 
   def self.counted(owner)
@@ -431,6 +459,41 @@ fn first_n_keeps_within_the_relations_own_limit() {
 #[ignore = "requires the Spinel toolchain"]
 fn first_n_keeps_within_the_relations_own_limit_on_spinel() {
     let run = app().run_spinel_with_db(LIMITS);
+    run.assert_passes();
+    assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+}
+
+const BELOW_ONE: &str = r##"shelf = Probe.three
+got = nil
+log = Db.capture_sql { got = Probe.below_one(shelf) }
+raise "a count or a limit below one: #{got.inspect}, Rails [] each time" unless got == [[]] * 7
+raise "it asks for more than the relation loaded first: #{log.inspect}" unless log.length == 1
+got = [shelf.one_of(-1), shelf.one_of(0), shelf.one_of(1), shelf.taken_of(0)]
+raise "the first of limit(-1), limit(0), limit(1), a take: #{got.inspect}, Rails none, none, a, a" unless got == ["none", "none", "a", "a"]
+got = [shelf.found_of(0), shelf.found_of(-1)]
+raise "a find_by, as a take: #{got.inspect}, Rails [a, b, a] each time" unless got == [["a", "b", "a"]] * 2
+got = [Probe.openings_below_one(shelf), Probe.openings_below_one(Shelf.new)]
+raise "a has_many's, then with a record built: #{got.inspect}, Rails [] each time" unless got == [[[], [], [], []], [[], [], [], []]]
+puts "probe passed"
+"##;
+
+/// The same count asked of the association's proxy, which the Ruby target alone has.
+const PROXY_BELOW_ONE: &str = r##"got = [shelf.books.first(-1), shelf.books.first(0), shelf.books.first(1).map(&:title)]
+raise "a proxy's first: #{got.inspect}, Rails [[], [], [a]]" unless got == [[], [], ["a"]]
+"##;
+
+/// `LIMIT -1` is every row to SQLite: a count or a limit below one asks for none.
+#[test]
+fn a_count_or_a_limit_below_one_answers_no_record() {
+    let run = app().run_ruby(&format!("{BELOW_ONE}{PROXY_BELOW_ONE}"));
+    run.assert_passes();
+    assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_count_or_a_limit_below_one_answers_no_record_on_spinel() {
+    let run = app().run_spinel_with_db(BELOW_ONE);
     run.assert_passes();
     assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
 }

@@ -2993,6 +2993,14 @@ module ActiveRecord
       loaded = @records
       return row_at(loaded, 0) unless loaded.nil?
       prior = @limit
+      # `limit(0)` and `limit(-1)` have no first row: Rails asks for the smaller of the two limits, and for none below one.
+      return nil if !prior.nil? && prior <= 0
+      one_row
+    end
+
+    # One row of the table, whatever this relation's own limit is.
+    def one_row
+      prior = @limit
       @limit = 1
       rows = to_a
       @limit = prior
@@ -3006,9 +3014,12 @@ module ActiveRecord
 
     # `take` — a row with no ordering imposed. Rails leaves the order
     # to the database; SQLite hands back the lowest rowid, which is the
-    # row `first` orders to, so one query shape serves both.
+    # row `first` orders to, so one query shape serves both. Rails'
+    # `take` puts its own limit in place of the relation's.
     def take
-      first
+      loaded = @records
+      return row_at(loaded, 0) unless loaded.nil?
+      one_row
     end
 
     # `take!` — `take`, raising `RecordNotFound` when there is no row, as
@@ -3167,7 +3178,8 @@ module ActiveRecord
     # counted carries the page size into the count.
     #
     # Loaded: the head of the rows in hand. A smaller `limit` the chain
-    # already has stays (`limit(1).first(2)` is one record).
+    # already has stays (`limit(1).first(2)` is one record), and a count or
+    # a limit below one asks for nothing: `LIMIT -1` would be every row.
     def first_n(n)
       n = sql_limit(n)
       loaded = @records
@@ -3175,7 +3187,9 @@ module ActiveRecord
         return loaded_head(loaded, n)
       end
       prior = @limit
-      @limit = capped_limit(prior, n)
+      count = capped_limit(prior, n)
+      return loaded_head([], 0) if count <= 0
+      @limit = count
       rows = to_a
       @limit = prior
       unload_records
@@ -4511,7 +4525,7 @@ module ActiveRecord
     # condition pushes nothing — so the pop is guarded by that rather
     # than issued unconditionally.
     def find_by(conditions)
-      with_borrowed_condition(conditions) { first }
+      with_borrowed_condition(conditions) { take }
     end
 
     # `find_by!` — `find_by` that raises `RecordNotFound` on no match.

@@ -1725,6 +1725,12 @@ module ActiveRecord
         super(limit)
       end
 
+      # `Array#first` raises for a count below zero, where Rails' `first` answers none.
+      def first(limit = nil)
+        return self[0] if limit.nil?
+        super(limit < 0 ? 0 : limit)
+      end
+
       def as_json(options = nil)
         map { |rec| rec.as_json(options) }
       end

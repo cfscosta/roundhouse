@@ -5327,8 +5327,8 @@ fn lower_condition_finder(
     };
     let where_name = Symbol::from("where");
     let after_where = match method.as_str() {
-        "find_by" => Some("first"),
-        "find_by!" => Some("first!"),
+        "find_by" => Some("take"),
+        "find_by!" => Some("take!"),
         "find_sole_by" => Some("sole"),
         "destroy_by" => Some("destroy_all"),
         "delete_by" => Some("delete_all"),
@@ -7394,8 +7394,8 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. }))
                             {
                                 match method.as_str() {
-                                    "find_by" => Some("first"),
-                                    "find_by!" => Some("first!"),
+                                    "find_by" => Some("take"),
+                                    "find_by!" => Some("take!"),
                                     _ => None,
                                 }
                             } else { None };

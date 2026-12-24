@@ -429,6 +429,7 @@ module ActiveRecord
     def ordered_spawn: () -> Relation
     def row_at: (Array[Base] rows, Integer index) -> Base?
     def row_from_end: (Array[Base] rows, Integer index) -> Base?
+    def one_row: () -> Base?
     def first_n: (Integer | Float | String n) -> Array[Base]
     def last_n: (Integer | Float | String n) -> Array[Base]
     def count: () ?{ (Base) -> bool } -> Integer
