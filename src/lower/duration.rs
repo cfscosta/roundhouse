@@ -417,9 +417,7 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
             };
             let operands = vec![take(recv), take(&mut args[0])];
             *expr.node = duration_call(expr.span, helper, operands);
-            if recv_is_definitely_time {
-                expr.ty = Some(Ty::Time);
-            }
+            expr.ty = if recv_is_definitely_time { Some(Ty::Time) } else { known(expr.ty.take()) };
             return;
         }
         let dur = take(&mut args[0]);
@@ -485,7 +483,7 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
             block: None,
             parenthesized: true,
         };
-        expr.ty = ty;
+        expr.ty = known(ty);
         return;
     }
 
@@ -578,6 +576,12 @@ fn duration_call(span: crate::span::Span, method: &str, args: Vec<Expr>) -> Expr
     let mut duration = Expr::new(span, ExprNode::Const { path });
     duration.ty = Some(Ty::Class { id: ClassId(Symbol::from("ActiveSupport::Duration")), args: vec![].into() });
     ExprNode::Send { recv: Some(duration), method: Symbol::from(method), args, block: None, parenthesized: true }
+}
+
+// Not the unknown the source's sum had: a check of the lowered tree reads that as a method `Duration` lacks. Not `Untyped`
+// either, which would say it of what is called on the sum.
+fn known(ty: Option<Ty>) -> Option<Ty> {
+    ty.filter(|t| !matches!(t, Ty::Var { .. }))
 }
 
 fn is_typed_duration(expr: &Expr) -> bool {

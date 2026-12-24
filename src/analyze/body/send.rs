@@ -2126,8 +2126,13 @@ impl<'a> BodyTyper<'a> {
                 // Each a value of the request again, whose own reads take a Symbol; a row of them for several keys.
                 if method.as_str() == "pluck" && !args.is_empty() {
                     let value = Ty::Union { variants: vec![param_value_ty(), Ty::Nil].into() };
-                    let several = args.len() > 1 || matches!(&*args[0].node, ExprNode::Splat { .. });
-                    let elem = if several { Ty::Array { elem: std::sync::Arc::new(value) } } else { value };
+                    let splat = args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. }));
+                    let elem = match args.len() {
+                        // How many keys a splat holds is known when it runs.
+                        _ if splat => Ty::Untyped,
+                        1 => value,
+                        _ => Ty::Array { elem: std::sync::Arc::new(value) },
+                    };
                     return Ty::Array { elem: std::sync::Arc::new(elem) };
                 }
                 return param_value_method(method, block_ret).unwrap_or_else(|| str_method(method));
@@ -4230,6 +4235,11 @@ fn date_constructor(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
         // Not only an exact String: a request parameter's other arms (nil, an Array, nested params) raise in Rails too, as `Time.parse` accepts.
         Some(Ty::Union { variants }) if *expected == Ty::Str => variants.iter().any(|v| *v == Ty::Str || is_param_value(v)),
         Some(actual) if *expected == Ty::Str && is_param_value(actual) => true,
+        // A nil part raises in Ruby too.
+        Some(Ty::Union { variants }) if matches!(expected, Ty::Union { .. }) && variants.iter().any(|v| !matches!(v, Ty::Nil)) => {
+            let Ty::Union { variants: parts } = expected else { unreachable!() };
+            variants.iter().all(|v| matches!(v, Ty::Nil) || parts.contains(v))
+        }
         Some(actual) => actual == expected || matches!(expected, Ty::Union { variants } if variants.contains(actual)),
     };
     Some(if args.len() <= expected.len()

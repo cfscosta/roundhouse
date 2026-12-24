@@ -372,6 +372,7 @@ fn ingest_roda_class(source: &[u8], file: &str, app: &mut App) -> IngestResult<S
             includes: Vec::new(),
             include_spans: Vec::new(),
             include_statements: Vec::new(),
+            ran: Vec::new(),
             methods: helper_methods,
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),

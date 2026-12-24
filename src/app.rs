@@ -63,25 +63,6 @@ pub struct IncludedBlock {
     pub at: Span,
 }
 
-/// Where an item of a class body runs: at `offset` in the class's own
-/// file; there, for what a Concern's block gave the class, by block and by
-/// its place in the block ([`App::block_position`]); and for what a class
-/// macro's call ran, by its `step` in that call (`ExprCold::macro_step`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct BodyPosition {
-    pub offset: u32,
-    pub block: usize,
-    pub within: u32,
-    pub step: u32,
-}
-
-impl BodyPosition {
-    /// What the class itself writes at `offset`.
-    pub fn own(offset: u32) -> Self {
-        BodyPosition { offset, block: 0, within: 0, step: 0 }
-    }
-}
-
 /// One item of [`App::concern_guarded_items`]: the guard, the item, and
 /// `at`, the number of the module's unconditional items
 /// (`concern_model_items`) declared before it.
@@ -1004,8 +985,8 @@ pub struct App {
     pub concern_dropped: HashMap<ClassId, Vec<Span>>,
     /// Where each class that isn't a model runs its Concerns' `included do`
     /// blocks, in run order. What a block gave the class keeps the
-    /// Concern's spans, whose offsets are another file's: anything that
-    /// orders a class body asks [`App::block_position`] first.
+    /// Concern's spans, whose offsets are another file's: what orders a class
+    /// body reads [`LibraryClass::ran`], which has them in their place.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub included_blocks: HashMap<ClassId, Vec<IncludedBlock>>,
     /// Instance-method names a concern's `included do` block (re)defines
@@ -1397,17 +1378,10 @@ pub struct ImportmapPin {
 }
 
 impl App {
-    /// Where `span`, in `class`'s body, runs, when a Concern's `included do`
-    /// gave it to the class; `None` for what the class writes itself, which
-    /// runs at its own offset. Comparing `span.start` across the two compares
-    /// offsets of different files.
-    pub fn block_position(&self, class: &ClassId, span: Span) -> Option<BodyPosition> {
-        let blocks = self.included_blocks.get(class)?;
-        let block = blocks.iter().position(|b| b.part.contains(span))?;
-        let at = blocks[block].at;
-        // No statement of the class ran it (an `on_load` hook): after them all.
-        let offset = if at.is_synthetic() { u32::MAX } else { at.end };
-        Some(BodyPosition { offset, block, within: span.start, step: 0 })
+    /// Whether a Concern's `included do` gave `class` what `span` names. Its
+    /// offsets are another file's, not to be compared with the class's own.
+    pub fn in_included_block(&self, class: &ClassId, span: Span) -> bool {
+        self.included_blocks.get(class).is_some_and(|blocks| blocks.iter().any(|b| b.part.contains(span)))
     }
 
     /// Each of the app's classes and its superclass, a leading `::`
@@ -1961,6 +1935,7 @@ mod includers_of_modules_tests {
             includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
             include_spans: Vec::new(),
             include_statements: Vec::new(),
+            ran: Vec::new(),
             methods: Vec::new(),
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
