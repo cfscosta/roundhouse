@@ -135,9 +135,10 @@ fn a_shard_scope_does_not_restore_a_closed_outer_connection() {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn a_scope_parameter_default_keeps_its_writing_scope() {
-    let note = "class Note < ApplicationRecord\n  scope :chosen, ->(row = ActiveRecord::Base.connected_to(role: :writing) { Note.create!(tag: 'default').id }) { where(id: row) }\nend\n";
-    let run = contract::app(contract::SHARDS, &contract::shards_report()).write("app/models/note.rb", note)
-        .run_spinel(&format!("{}ApplicationRecord.connected_to(role: :reading) {{ puts Note.chosen.first.tag }}", contract::BOOT));
+    // Not in `Note`: a model of its own shares the build of the tests above, and this app took four CPU minutes alone.
+    let note = "class ChosenNote < ApplicationRecord\n  self.table_name = \"notes\"\n  scope :chosen, ->(row = ActiveRecord::Base.connected_to(role: :writing) { ChosenNote.create!(tag: 'default').id }) { where(id: row) }\nend\n";
+    let run = contract::app(contract::SHARDS, &contract::shards_report()).write("app/models/chosen_note.rb", note)
+        .run_spinel(&format!("{}ApplicationRecord.connected_to(role: :reading) {{ puts ChosenNote.chosen.first.tag }}", contract::BOOT));
     run.assert_passes();
     assert_eq!(run.stdout, "default\n");
 }
@@ -174,10 +175,12 @@ fn a_shared_named_schema_supports_a_primary_default_writer() {
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn association_scopes_and_defaults_keep_their_writing_scope() {
-    let schema = "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table :notes do |t|\n    t.string :tag, null: false\n    t.integer :parent_id\n  end\nend\n";
-    let note = "class Note < ApplicationRecord\n  has_many :children, -> { where(tag: ActiveRecord::Base.connected_to(role: :writing) { ApplicationRecord.current_role.to_s }) }, class_name: 'Note', foreign_key: :parent_id\n  belongs_to :parent, class_name: 'Note', optional: true, default: -> { ActiveRecord::Base.connected_to(role: :writing) { Note.find_by(tag: ApplicationRecord.current_role.to_s) } }\nend\n";
-    let run = contract::app(contract::SHARDS, "class RouteReport\nend\n").write("db/schema.rb", schema).write("app/models/note.rb", note)
-        .run_spinel(&format!("{}owner = Note.create!(tag: \"owner\")\nNote.create!(tag: \"writing\", parent_id: owner.id)\nApplicationRecord.connected_to(role: :reading) do\n  puts \"association=\" + owner.children.count.to_s\n  fresh = Note.new(tag: \"default\")\n  fresh.valid?\n  puts \"default=\" + fresh.parent_id.to_s\nend\n", contract::BOOT));
+    // Not in `Note` and its table either, for the same build.
+    let schema = contract::SCHEMA.strip_suffix("end\n").unwrap().to_string()
+        + "  create_table :linked_notes, force: true do |t|\n    t.string :tag, null: false\n    t.integer :parent_id\n  end\nend\n";
+    let note = "class LinkedNote < ApplicationRecord\n  has_many :children, -> { where(tag: ActiveRecord::Base.connected_to(role: :writing) { ApplicationRecord.current_role.to_s }) }, class_name: 'LinkedNote', foreign_key: :parent_id\n  belongs_to :parent, class_name: 'LinkedNote', optional: true, default: -> { ActiveRecord::Base.connected_to(role: :writing) { LinkedNote.find_by(tag: ApplicationRecord.current_role.to_s) } }\nend\n";
+    let run = contract::app(contract::SHARDS, &contract::shards_report()).write("db/schema.rb", &schema).write("app/models/linked_note.rb", note)
+        .run_spinel(&format!("{}owner = LinkedNote.create!(tag: \"owner\")\nLinkedNote.create!(tag: \"writing\", parent_id: owner.id)\nApplicationRecord.connected_to(role: :reading) do\n  puts \"association=\" + owner.children.count.to_s\n  fresh = LinkedNote.new(tag: \"default\")\n  fresh.valid?\n  puts \"default=\" + fresh.parent_id.to_s\nend\n", contract::BOOT));
     run.assert_passes();
     assert_eq!(run.stdout, "association=1\ndefault=2\n");
 }
