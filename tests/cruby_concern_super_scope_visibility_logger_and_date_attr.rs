@@ -56,12 +56,51 @@ const TOKENABLE_RB: &str = r##"module Tokenable
     def token_attrs(raw)
       { digest: make_digest(raw) }
     end
+
+    def transform_value(x = 1)
+      block_given? ? yield(x) : :missing
+    end
   end
 end
 "##;
 
+const STEP_A_RB: &str = r#"module StepA
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def trace_chain
+      [ "A" ]
+    end
+  end
+end
+"#;
+
+const STEP_B_RB: &str = r#"module StepB
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def trace_chain
+      [ "B" ] + super
+    end
+  end
+end
+"#;
+
+const MATCHABLE_RB: &str = r#"module Matchable
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def matching
+      where(active: true)
+    end
+  end
+end
+"#;
+
 const API_KEY_RB: &str = r#"class ApiKey < ApplicationRecord
   include Tokenable
+  include StepA
+  include StepB
 
   class << self
     def issue!(label:)
@@ -70,6 +109,14 @@ const API_KEY_RB: &str = r#"class ApiKey < ApplicationRecord
 
     def token_attrs(raw)
       super.merge(last4: raw[-4, 4])
+    end
+
+    def transform_value(x = 1)
+      super
+    end
+
+    def trace_chain
+      [ "own" ] + super
     end
   end
 end
@@ -81,8 +128,15 @@ end
 "#;
 
 const MEMBER_RB: &str = r#"class Member < ApplicationRecord
+  include Matchable
   belongs_to :group, optional: true
   scope :active, -> { where(active: true) }
+
+  class << self
+    def matching
+      super
+    end
+  end
 end
 "#;
 
@@ -154,6 +208,7 @@ end
 
 const HOME_INDEX_ERB: &str = r#"<%= favicon_link_tag "icon.png", type: "image/png" %>
 <%= favicon_link_tag "icon.png", rel: "apple-touch-icon", type: "image/png" %>
+<%= favicon_link_tag "icon.png", skip_pipeline: true %>
 "#;
 
 const TEST_HELPER_RB: &str = r#"ENV["RAILS_ENV"] ||= "test"
@@ -171,24 +226,30 @@ class ConcernSuperScopeLoggerTest < ActionDispatch::IntegrationTest
     assert_equal "tok_abcd1234", key.digest
     assert_equal "1234", key.last4
     assert_equal "abcd1234", raw
+    assert_equal :missing, ApiKey.transform_value(2)
+    assert_equal 6, ApiKey.transform_value(2) { |n| n * 3 }
+    assert_equal [ "own", "B", "A" ], ApiKey.trace_chain
 
     # 2. Private class method with query root called bare from sibling class method
     Rating.create!(kind: "csat", score: 5)
     Rating.create!(kind: "nps", score: 10)
     assert_equal 1, Rating.summary_count
 
-    # 3. Union receiver (Group | Roster::UnassignedGroup) calling .members.active
+    # 3. Union receiver (Group | Roster::UnassignedGroup) + relation threading across concern super
     g = Group.create!(name: "Core")
     Member.create!(group: g, name: "Alice", active: true)
     Member.create!(group: g, name: "Bob", active: false)
     Member.create!(group: nil, name: "Cara", active: true)
     names = Roster.all_buckets.map { |bucket| Roster.active_names(bucket) }
     assert_equal [ [ "Alice" ], [ "Cara" ] ], names
+    assert_equal [ "Alice" ], Member.where(group_id: g.id).matching.pluck(:name)
 
     # 4. Cross-model Job.roles.keys inclusion + attribute :due_on, :date cast
     good = JobForm.new(role: "lead", due_on: "2026-07-04")
     assert good.valid?
     assert_equal Date.new(2026, 7, 4), good.due_on
+    assert_equal Date.new(25, 1, 2), JobForm.new(role: "lead", due_on: "25-01-02").due_on
+    assert_equal 42, JobForm.new(role: "lead", due_on: 42).due_on
 
     bad = JobForm.new(role: "unknown", due_on: "not-a-date")
     refute bad.valid?
@@ -218,6 +279,8 @@ class ConcernSuperScopeLoggerTest < ActionDispatch::IntegrationTest
     assert_includes response.body, 'rel="icon"'
     assert_includes response.body, 'type="image/png"'
     assert_includes response.body, 'rel="apple-touch-icon"'
+    assert_includes response.body, 'href="/images/icon.png"'
+    refute_includes response.body, 'skip_pipeline'
   end
 end
 "#;
@@ -238,6 +301,9 @@ fn cruby_concern_super_scope_visibility_logger_and_date_attr_pass() {
             "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
         )
         .write("app/models/concerns/tokenable.rb", TOKENABLE_RB)
+        .write("app/models/concerns/step_a.rb", STEP_A_RB)
+        .write("app/models/concerns/step_b.rb", STEP_B_RB)
+        .write("app/models/concerns/matchable.rb", MATCHABLE_RB)
         .write("app/models/api_key.rb", API_KEY_RB)
         .write("app/models/group.rb", GROUP_RB)
         .write("app/models/member.rb", MEMBER_RB)

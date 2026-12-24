@@ -11044,6 +11044,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         if matches!(
             name,
             "ActiveSupport::ConfigurationFile"
+                | "ActiveSupport::EnvironmentInquirer"
                 | "Arel::Nodes::Ordering"
                 | "Arel::Nodes::Ascending"
                 | "Arel::Nodes::Descending"

@@ -284,7 +284,7 @@ module ActiveSupport
         return ::Date.new($1.to_i, $2.to_i, $3.to_i) rescue nil
       end
       parts = begin
-        ::Date._parse(value)
+        ::Date._parse(value, false)
       rescue ArgumentError
         nil
       end
@@ -294,7 +294,7 @@ module ActiveSupport
       return ::Date.new(year, mon, mday) rescue nil
     end
     return value.to_date if value.respond_to?(:to_date)
-    nil
+    value
   end
 
   def self.resolve_zone_local(data, y, mo, d, h, mi, s, nsec)

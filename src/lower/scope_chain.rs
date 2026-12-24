@@ -1147,7 +1147,9 @@ pub fn build_assoc_class_methods(
                 continue;
             }
             let Some((owner_model, method)) = class_method_owner(models, target, mname) else { continue };
-            if method.visibility == crate::dialect::MethodVisibility::Private {
+            if method.visibility == crate::dialect::MethodVisibility::Private
+                && !mname.as_str().starts_with("__super")
+            {
                 continue;
             }
             let target = &owner_model.name;
@@ -1218,7 +1220,9 @@ pub fn build_assoc_class_methods(
         // The defining model: `target` itself or an ancestor
         // (`ApplicationRecord`), which then grows the parameter.
         let Some((owner_model, method)) = class_method_owner(models, target, mname) else { continue };
-        if method.visibility == crate::dialect::MethodVisibility::Private {
+        if method.visibility == crate::dialect::MethodVisibility::Private
+            && !mname.as_str().starts_with("__super")
+        {
             continue;
         }
         let target = &owner_model.name;
@@ -1469,6 +1473,11 @@ pub struct AssocRegistry {
     /// even though the receiver's class is statically unknown; ambiguous
     /// names are never tracked.
     has_many_by_name: HashMap<Symbol, Option<(ClassId, Symbol)>>,
+    /// `has_many` names also defined as instance methods (or `Data.define` /
+    /// `Struct` members) on non-model library classes: an untyped or `Ty::Var`
+    /// receiver whose name camelizes to a model must not guess the model's
+    /// association when a value object defines the same method.
+    non_model_assoc_methods: HashSet<Symbol>,
     /// Every name in `has_many_unseedable`, `has_many_owner_key` or
     /// `has_many_poly`, for the owner-less question
     /// `is_unseedable(None, _)` asks. Built with `has_many_by_name`,
@@ -1845,7 +1854,7 @@ impl AssocRegistry {
     fn owner_has_non_model_type(&self, owner: &Expr) -> bool {
         use crate::ty::Ty;
         let is_concrete_non_model = |ty: &Ty| match ty {
-            Ty::Nil | Ty::Untyped => false,
+            Ty::Nil | Ty::Untyped | Ty::Var { .. } => false,
             Ty::Class { id, .. } => {
                 !self.is_model(id)
                     && !self.model_parents.values().any(|p| p == id)
@@ -1941,7 +1950,9 @@ impl AssocRegistry {
             Some(models) => {
                 models.into_iter().map(|model| self.declaring_class(model, assoc).and_then(read)).collect()
             }
-            None if self.owner_has_non_model_type(owner) => {
+            None if self.owner_has_non_model_type(owner)
+                || self.non_model_assoc_methods.contains(assoc) =>
+            {
                 return AssocBuildTarget::Declined;
             }
             None => match self.declaring_class_by_name(owner, assoc) {
@@ -2097,6 +2108,7 @@ impl AssocRegistry {
             has_many_fk,
             has_many_deleting,
             has_many_by_name: _,
+            non_model_assoc_methods: _,
             unseedable_names: _,
             tables: _,
             has_many_unseedable,
@@ -2592,9 +2604,12 @@ impl AssocRegistry {
         library_classes: &[crate::dialect::LibraryClass],
         helper_modules: Option<&crate::det::HashSet<&crate::ident::ClassId>>,
     ) {
-        let mut mark = |name: &Symbol| {
+        let mut mark = |name: &Symbol, from_non_model_class: bool| {
             if self.has_many_by_name.contains_key(name) {
                 self.has_many_by_name.insert(name.clone(), None);
+                if from_non_model_class {
+                    self.non_model_assoc_methods.insert(name.clone());
+                }
             }
         };
         for lc in library_classes {
@@ -2617,28 +2632,29 @@ impl AssocRegistry {
             {
                 continue;
             }
+            let from_non_model_class = !lc.is_module && !self.tables.contains_key(&lc.name);
             for m in &lc.methods {
                 if m.receiver == crate::dialect::MethodReceiver::Instance && !m.name_span.is_synthetic() {
-                    mark(&m.name);
+                    mark(&m.name, from_non_model_class);
                 }
             }
             if let Some((members, _)) = lc.data_define() {
                 for member in members {
-                    mark(member);
+                    mark(member, from_non_model_class);
                 }
             }
             match lc.origin.as_ref() {
                 Some(crate::dialect::LibraryClassOrigin::StructConstant { members, .. })
                 | Some(crate::dialect::LibraryClassOrigin::StructSuperclass { members, .. }) => {
                     for member in members {
-                        mark(member);
+                        mark(member, from_non_model_class);
                     }
                 }
                 _ => {}
             }
             for (_const_name, value) in &lc.constants {
                 for member in factory_call_members(value) {
-                    mark(&member);
+                    mark(&member, from_non_model_class);
                 }
             }
         }
@@ -4572,7 +4588,9 @@ pub fn assoc_read_target(
         let (target, fk) = assocs.has_many_fk(class, aname)?.clone();
         return Some((Some(class.clone()), target, fk));
     }
-    if assocs.owner_has_non_model_type(owner) {
+    if assocs.owner_has_non_model_type(owner)
+        || assocs.non_model_assoc_methods.contains(aname)
+    {
         return None;
     }
     // The name rung decides when it names a declaring model, so the

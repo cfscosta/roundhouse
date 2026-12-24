@@ -6154,14 +6154,16 @@ fn splice_concern_class_methods_into_includers(
         false
     };
 
-    let build_forwarded = |winner: &crate::dialect::MethodDef| -> Option<(Vec<crate::expr::Expr>, Option<crate::expr::Expr>)> {
+    let build_forwarded = |winner: &crate::dialect::MethodDef| -> Option<(Vec<crate::expr::Expr>, Option<crate::expr::Expr>, Option<Symbol>)> {
         if winner.params.iter().filter_map(|p| p.default.as_ref()).any(calls_super) {
+            return None;
+        }
+        if winner.has_anonymous_block {
             return None;
         }
         let bare = calls_bare_super(&winner.body);
         if bare
-            && (winner.has_anonymous_block
-                || winner.unsupported_formals.is_some()
+            && (winner.unsupported_formals.is_some()
                 || winner.params.iter().any(|p| p.forwarding || p.name.as_str().is_empty()))
         {
             return None;
@@ -6195,24 +6197,24 @@ fn splice_concern_class_methods_into_includers(
         if !keywords.is_empty() {
             forwarded.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Hash { entries: keywords, kwargs: true }));
         }
-        let block = winner.block_param.as_ref().map(|bp| var(&bp.name));
-        Some((forwarded, block))
+        let (block, synth_block_param) = if let Some(bp) = winner.block_param.as_ref() {
+            (Some(var(&bp.name)), None)
+        } else {
+            let bname = (1..64)
+                .map(|i| {
+                    Symbol::from(if i == 1 {
+                        "__rh_super_block".to_string()
+                    } else {
+                        format!("__rh_super_block{i}")
+                    })
+                })
+                .find(|candidate| !winner.params.iter().any(|p| p.name == *candidate))?;
+            (Some(var(&bname)), Some(bname))
+        };
+        Some((forwarded, block, synth_block_param))
     };
 
-    let copies = |mut queue: Vec<ClassId>, mut taken: HashSet<Symbol>, own: &mut [&mut crate::dialect::MethodDef], prepended: &HashSet<ClassId>| {
-        // Transitive closure of the includer's includes, in ancestor order.
-        let mut order: Vec<ClassId> = Vec::new();
-        let mut seen: HashSet<ClassId> = HashSet::default();
-        while !queue.is_empty() {
-            let id = queue.remove(0);
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            order.push(id.clone());
-            if let Some(nested) = module_includes.get(&id) {
-                queue.extend(nested.iter().cloned());
-            }
-        }
+    let copies = |order: Vec<ClassId>, mut taken: HashSet<Symbol>, own: &mut [&mut crate::dialect::MethodDef], prepended: &HashSet<ClassId>| {
         let mut added: Vec<crate::dialect::MethodDef> = Vec::new();
         let mut provenance: HashMap<Symbol, ClassId> = HashMap::default();
         for (idx, concern) in order.iter().enumerate() {
@@ -6256,7 +6258,7 @@ fn splice_concern_class_methods_into_includers(
                 let Some(winner) = winner else {
                     continue;
                 };
-                let Some((forwarded, block)) = build_forwarded(winner) else {
+                let Some((forwarded, block, synth_block_param)) = build_forwarded(winner) else {
                     continue;
                 };
                 let Some(target) = (1..64)
@@ -6272,6 +6274,9 @@ fn splice_concern_class_methods_into_includers(
                     continue;
                 };
                 taken.insert(target.clone());
+                if let Some(bname) = synth_block_param {
+                    winner.block_param = Some(crate::dialect::Param::positional(bname));
+                }
                 redirect_class_super(&mut winner.body, &target, &forwarded, block.as_ref());
                 let mut shadowed = concern_class_method_copy(m, concern, consts);
                 shadowed.name = target.clone();
@@ -6312,8 +6317,15 @@ fn splice_concern_class_methods_into_includers(
                 ));
             }
         }
+        let empty_inherited: HashSet<ClassId> = HashSet::default();
+        let prepend_groups: Vec<Vec<ClassId>> = prepends.iter().map(|p| vec![p.clone()]).collect();
+        let mut order = crate::app::include_ancestors(prepend_groups, &empty_inherited, &app.library_classes);
+        for id in crate::app::model_include_ancestors(model, &app.library_classes) {
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
         let prepended: HashSet<ClassId> = prepends.into_iter().collect();
-        let mixins = crate::analyze::model_mixins(model);
         let mut own_class_methods: Vec<&mut crate::dialect::MethodDef> = model
             .body
             .iter_mut()
@@ -6322,7 +6334,7 @@ fn splice_concern_class_methods_into_includers(
                 _ => None,
             })
             .collect();
-        let (added, provenance) = copies(mixins, taken, &mut own_class_methods, &prepended);
+        let (added, provenance) = copies(order, taken, &mut own_class_methods, &prepended);
         model.body.extend(added.into_iter().map(|method| ModelBodyItem::Method {
             method,
             leading_comments: Vec::new(),
@@ -6333,7 +6345,37 @@ fn splice_concern_class_methods_into_includers(
         }
     }
     let no_prepends: HashSet<ClassId> = HashSet::default();
-    for lc in &mut app.library_classes {
+    let empty_inherited: HashSet<ClassId> = HashSet::default();
+    let lc_orders: Vec<Vec<ClassId>> = app
+        .library_classes
+        .iter()
+        .map(|lc| {
+            if lc.is_module {
+                return Vec::new();
+            }
+            let stmts = include_statements(lc);
+            let groups = if stmts.is_empty() && !lc.includes.is_empty() {
+                lc.includes.iter().map(|id| vec![id.clone()]).collect()
+            } else {
+                stmts
+            };
+            let mut order = crate::app::include_ancestors(groups, &empty_inherited, &app.library_classes);
+            // Append any synthetic `lc.includes` entries absent from `unknown_calls`.
+            let mut extra: Vec<ClassId> = lc.includes.iter().filter(|id| !order.contains(id)).cloned().collect();
+            while !extra.is_empty() {
+                let id = extra.remove(0);
+                if order.contains(&id) {
+                    continue;
+                }
+                order.push(id.clone());
+                if let Some(nested) = module_includes.get(&id) {
+                    extra.extend(nested.iter().cloned());
+                }
+            }
+            order
+        })
+        .collect();
+    for (lc, order) in app.library_classes.iter_mut().zip(lc_orders) {
         if lc.is_module {
             continue;
         }
@@ -6341,13 +6383,12 @@ fn splice_concern_class_methods_into_includers(
             .filter(|m| m.receiver == MethodReceiver::Class)
             .map(|m| m.name.clone())
             .collect();
-        let includes = lc.includes.clone();
         let mut own_class_methods: Vec<&mut crate::dialect::MethodDef> = lc
             .methods
             .iter_mut()
             .filter(|m| m.receiver == MethodReceiver::Class)
             .collect();
-        let (added, provenance) = copies(includes, taken, &mut own_class_methods, &no_prepends);
+        let (added, provenance) = copies(order, taken, &mut own_class_methods, &no_prepends);
         lc.methods.extend(added);
         if !provenance.is_empty() {
             spliced.insert(lc.name.clone(), provenance);

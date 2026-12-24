@@ -1178,8 +1178,16 @@ module ActionView
     end
 
     def self.favicon_link_tag(source = "favicon.ico", opts = EMPTY_HTML_OPTS)
-      given = opts.to_h
-      href = image_path(source.to_s)
+      skip_str = opts.fetch(:skip_pipeline, "").to_s
+      skip = !skip_str.empty? && skip_str != "false"
+      given = opts.to_h.dup
+      given.delete(:skip_pipeline)
+      src = source.to_s
+      href = if skip
+        src.start_with?("/") || src.include?("://") ? src : "/images/#{src}"
+      else
+        image_path(src)
+      end
       if given.key?(:rel) || given.key?(:type) || given.key?(:href)
         attrs = render_attrs({ rel: "icon", type: "image/x-icon", href: href }.merge(given))
         return "<link#{attrs} />"
