@@ -798,3 +798,53 @@ if got != want:
     raise AssertionError(f"{got!r}")
 "#);
 }
+
+/// #2074: a namespaced model does not replace the top-level one of its last segment.
+#[test]
+#[ignore]
+fn namespaced_model_keeps_the_top_level_class() {
+    let app = emit_and_run::real_blog()
+        .edit("app/models/article.rb", "  validates :title, presence: true\n", "  validates :title, presence: true\n\n  def self.label\n    \"top\"\n  end\n")
+        .edit("db/schema.rb", "  create_table \"comments\"", "  create_table \"admin_notes\", force: :cascade do |t|\n    t.integer \"article_id\", null: false\n    t.text \"body\"\n  end\n\n  create_table \"comments\"")
+        .write("app/models/admin/base.rb", "module Admin\n  class Base < ApplicationRecord\n    self.abstract_class = true\n\n    def shared\n      \"shared\"\n    end\n  end\nend\n")
+        .write("app/models/admin/note.rb", "module Admin\n  class Note < Base\n    self.table_name = \"admin_notes\"\n    belongs_to :article, class_name: \"Admin::Article\"\n  end\nend\n")
+        .write("app/models/admin/article.rb", r#"module Admin
+  class Article < ApplicationRecord
+    self.table_name = "articles"
+    has_many :notes, class_name: "Admin::Note", foreign_key: "article_id"
+
+    def self.label
+      "admin"
+    end
+
+    def self.labels
+      [Article.label, ::Article.label, name]
+    end
+  end
+end
+"#)
+        .write("app/views/articles/index.html.erb", "<p><%= Article.label %> <%= Admin::Article.label %> <%= Admin::Article.count %></p>\n");
+    assert_probe_passes(app, r#"import app.schema_sql
+from app import db
+from app.v2 import dispatch, models
+from app.v2.models import Admin_Article, Admin_Note, Article
+
+db.setup_test_db(app.schema_sql.CREATE_TABLES)
+made = Admin_Article.create_bang({"title": "t", "body": "a body long enough"})
+note = Admin_Note.create_bang({"article_id": made.id, "body": "n"})
+got = [
+    Article.label(),
+    Admin_Article.labels(),
+    [type(made) is Admin_Article, type(Admin_Article.find(made.id)) is Admin_Article, type(Article.find(made.id)) is Article],
+    [n.body for n in made.notes()],
+    type(note.article()) is Admin_Article,
+    note.shared(),
+]
+want = ["top", ["admin", "top", "Admin::Article"], [True, True, True], ["n"], True, "shared"]
+if got != want:
+    raise AssertionError(f"{got!r}")
+body = dispatch.handle("GET", "/articles").body
+if "<p>top admin 1</p>" not in body:
+    raise AssertionError(body)
+"#);
+}

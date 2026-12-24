@@ -32,6 +32,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use super::library::emit_library_class;
+use super::shared::class_name;
 use crate::App;
 use crate::dialect::LibraryClass;
 use crate::emit::EmittedFile;
@@ -169,6 +170,10 @@ fn call_to_param(e: &mut crate::expr::Expr) {
 /// walker can't render — the inventory test reports per-class.
 pub fn emit_overlay_files(app: &App) -> Result<Vec<EmittedFile>, String> {
     let lcs = lower_overlay(app);
+    super::shared::with_model_names(&lcs.models, || emit_lowered(app, &lcs))
+}
+
+fn emit_lowered(app: &App, lcs: &OverlayLcs) -> Result<Vec<EmittedFile>, String> {
     let mut files = Vec::new();
     files.push(file("app/v2/__init__.py", String::new()));
     files.push(file("app/v2/models.py", emit_models(&lcs.models)?));
@@ -211,7 +216,7 @@ pub fn emit_overlay_files(app: &App) -> Result<Vec<EmittedFile>, String> {
         files.push(file("app/v2/fixtures.py", emit_fixtures(&lcs.fixtures, &lcs.models)?));
     }
     for lc in &lcs.tests {
-        let (path, content) = emit_test_file(lc, &lcs)?;
+        let (path, content) = emit_test_file(lc, lcs)?;
         files.push(EmittedFile { path: PathBuf::from(path), content });
     }
     let has_layout = lcs
@@ -255,22 +260,22 @@ fn last_segment(qualified: &str) -> &str {
 /// Class-definition order: parents before subclasses (Python executes
 /// class statements top to bottom). Stable within each layer.
 fn parent_first(lcs: &[LibraryClass]) -> Vec<&LibraryClass> {
-    let names: BTreeSet<&str> =
-        lcs.iter().map(|lc| last_segment(lc.name.0.as_str())).collect();
+    let names: BTreeSet<String> =
+        lcs.iter().map(|lc| class_name(lc.name.0.as_str())).collect();
     let mut remaining: Vec<&LibraryClass> = lcs.iter().collect();
-    let mut emitted: BTreeSet<&str> = BTreeSet::new();
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     while !remaining.is_empty() {
         let before = remaining.len();
         remaining.retain(|lc| {
             let parent_pending = lc.parent.as_ref().is_some_and(|p| {
-                let p = last_segment(p.0.as_str());
-                names.contains(p) && !emitted.contains(p)
+                let p = class_name(p.0.as_str());
+                names.contains(&p) && !emitted.contains(&p)
             });
             if parent_pending {
                 true
             } else {
-                emitted.insert(last_segment(lc.name.0.as_str()));
+                emitted.insert(class_name(lc.name.0.as_str()));
                 out.push(*lc);
                 false
             }
@@ -283,7 +288,7 @@ fn parent_first(lcs: &[LibraryClass]) -> Vec<&LibraryClass> {
 fn model_names(models: &[LibraryClass]) -> Vec<String> {
     models
         .iter()
-        .map(|lc| last_segment(lc.name.0.as_str()).to_string())
+        .map(|lc| class_name(lc.name.0.as_str()))
         .collect()
 }
 
@@ -293,12 +298,12 @@ fn model_names(models: &[LibraryClass]) -> Vec<String> {
 /// it as an implicit abstract subclass), so the family file aliases
 /// each missing parent to the framework `Base` imported above.
 fn missing_parent_aliases(lcs: &[LibraryClass]) -> String {
-    let defined: BTreeSet<&str> =
-        lcs.iter().map(|lc| last_segment(lc.name.0.as_str())).collect();
-    let mut missing: Vec<&str> = lcs
+    let defined: BTreeSet<String> =
+        lcs.iter().map(|lc| class_name(lc.name.0.as_str())).collect();
+    let mut missing: Vec<String> = lcs
         .iter()
         .filter_map(|lc| lc.parent.as_ref())
-        .map(|p| last_segment(p.0.as_str()))
+        .map(|p| class_name(p.0.as_str()))
         .filter(|p| *p != "Base" && !defined.contains(p))
         .collect();
     missing.sort_unstable();
@@ -333,6 +338,11 @@ fn emit_models(models: &[LibraryClass]) -> Result<String, String> {
     for lc in parent_first(models) {
         body.push('\n');
         body.push_str(&emit_library_class(lc)?);
+        let ruby = lc.name.0.as_str();
+        if let Some(python) = super::shared::namespaced_model(ruby) {
+            // Not left to the declared name: Ruby's `name` answers the full path.
+            body.push_str(&format!("\n{python}.__name__ = {ruby:?}\n"));
+        }
     }
     let mut out = String::from(HEADER);
     out.push_str(&body_imports(&body));

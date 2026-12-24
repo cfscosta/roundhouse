@@ -704,6 +704,10 @@ fn py_const_path(path: &[crate::ident::Symbol]) -> String {
     {
         return builtin.to_string();
     }
+    let ruby = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+    if let Some(model) = super::shared::namespaced_model(&ruby) {
+        return model;
+    }
     match path.first().map(|s| s.as_str()) {
         Some("ActionDispatch" | "ActionController" | "ActionView") if path.len() >= 2 => {
             path.last().unwrap().to_string()

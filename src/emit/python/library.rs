@@ -16,27 +16,19 @@
 use std::fmt::Write;
 
 use super::expr::{emit_body, emit_expr};
-use super::shared::indent_py;
+use super::shared::{class_name, indent_py};
 use super::ty::python_ty;
 use crate::dialect::{AccessorKind, LibraryClass, MethodDef, MethodReceiver};
 use crate::expr::Expr;
 use crate::ty::{FnTy, Ty};
 
-/// Python is a flat-module target: a `Foo::Bar` library class emits as a
-/// top-level `Bar`, with cross-file references wired through
-/// `from app.x import Bar`. Drop any namespace to the last segment.
-/// Mirrors TS's `rsplit("::")` at the class-decl site.
-fn last_segment(qualified: &str) -> &str {
-    qualified.rsplit("::").next().unwrap_or(qualified)
-}
-
 /// Map a Ruby parent class to its Python equivalent. Ruby's exception
 /// root for application errors is `StandardError`; Python has no such
 /// class — `Exception` is the equivalent base. Other names pass through
-/// as their last namespace segment.
+/// under their `class_name`.
 fn python_base_class(qualified: &str) -> String {
-    let last = last_segment(qualified);
-    super::expr::python_core_error(last).map(str::to_string).unwrap_or_else(|| last.to_string())
+    let name = class_name(qualified);
+    super::expr::python_core_error(&name).map(str::to_string).unwrap_or(name)
 }
 
 /// True for the synthetic reader/writer methods `attr_accessor` /
@@ -168,17 +160,17 @@ fn emit_class_method(m: &MethodDef) -> String {
 
 /// Emit a lowered `LibraryClass` as a Python class declaration.
 pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
-    let name = last_segment(class.name.0.as_str());
+    let name = class_name(class.name.0.as_str());
     let mut out = String::new();
 
     // Parent + `include`d mixins both become Python base classes,
-    // flattened to their last segment like the class name itself.
+    // named as the class itself is.
     let mut bases: Vec<String> = Vec::new();
     if let Some(parent) = &class.parent {
         bases.push(python_base_class(parent.0.as_str()));
     }
     for inc in &class.includes {
-        bases.push(last_segment(inc.0.as_str()).to_string());
+        bases.push(class_name(inc.0.as_str()));
     }
     if bases.is_empty() {
         writeln!(out, "class {name}:").unwrap();

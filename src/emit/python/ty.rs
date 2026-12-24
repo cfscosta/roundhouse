@@ -43,10 +43,9 @@ pub fn python_ty(ty: &Ty) -> String {
         }
         Ty::Class { id, .. } => match id.0.as_str() {
             "Time" => "str".to_string(),
-            // Flatten a qualified `Foo::Bar` nominal type to its last
-            // segment — `::` is never valid in a Python annotation, and
-            // flat-module emit imports each class by its bare name.
-            other => other.rsplit("::").next().unwrap_or(other).to_string(),
+            // `::` is never valid in a Python annotation, and flat-module
+            // emit imports each class by one bare name.
+            other => super::shared::class_name(other),
         },
         Ty::Fn(_) => "object".to_string(),
         Ty::Var { .. } => "object".to_string(),
