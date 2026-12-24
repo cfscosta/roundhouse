@@ -25,6 +25,13 @@ module Inflector
     text.gsub(pattern, "")
   end
 
+  # `word` where a String's `name` was called on it, which only a String has.
+  def self.inflection_receiver(word, name)
+    raise NoMethodError, "undefined method '#{name}' for nil" if word.nil?
+    raise NoMethodError, "undefined method '#{name}' for an instance of #{word.class}" unless word.is_a?(String)
+    word.to_s
+  end
+
   # Over the shared one, which only adds an `s`: the strict targets that
   # load it have no `pluralize_word`.
   def self.pluralize_formatted(count, word)
